@@ -6,7 +6,8 @@
 
 Review Times and dates:
   - Does content comply with the requirements of:
-      - timedate.yaml
+      - description_of_data.yaml
+      - json-structure.yaml
   - Are time and dates correctly identified form content in the JSON?
       - As described in Event.Sub-event.Dates
   - Are the requirements identified in timedate.yaml fully satisfied.
