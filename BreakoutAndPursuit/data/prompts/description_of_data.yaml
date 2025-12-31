@@ -87,7 +87,7 @@ Casualties Specification:
 	- WIA = Wounded in Action
 	- PoW = Prisoner of War
 	- MIA = Missing in Action
-	- If Casualties are unknown, set the value to '0'
+	- If Casualties are unknown, set the value to empty.
 Media:
 	- External media confirmed to be related to the event
 	- Time of media creation should be concurrent to the event
