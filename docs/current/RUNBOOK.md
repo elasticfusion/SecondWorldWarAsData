@@ -52,7 +52,7 @@ restore and verify refuse a backup without it.
 
 ```bash
 # save: S3 output/ dedup/ manifests/ -> backups/<name>/, DynamoDB on-demand backup <name>,
-# every DynamoDB key + manifest.json. Names: 3-64 of [A-Za-z0-9._-]; a used name is refused.
+# every DynamoDB key, every merge pointer (id_aliases.json) + manifest.json. Names: 3-64 of [A-Za-z0-9._-]; a used name is refused.
 python3 scripts/phase_snapshot.py backup --name phase2-2026-11-17
 
 # compare live data with the backup (exit 1 on any difference); changes nothing
@@ -70,9 +70,20 @@ What a restore does:
 | S3 `output/`, `dedup/`, `manifests/` | Made an exact copy of the backup: changed or missing objects copied back, objects added since deleted. The bucket is versioned, so anything deleted or overwritten stays recoverable as an older version. |
 | DynamoDB cached Grok answers (`<cache_type>#<64-hex>`, also under `books/<book>/`) | Kept as they are, so a re-run does not pay for them again. |
 | DynamoDB run state, locks, verdict and registry caches, fetch events and claims, dedup rows (`RESET_PREFIXES` in the script) | Returned to the snapshot: rows added since are deleted; rows changed or deleted since are put back. To find those, the table backup is restored to a temporary table `<table>-snap-<name>` (a few minutes, well under a cent), compared and dropped. `--no-table-restore` skips that and only deletes added rows. |
+| DynamoDB merge pointers (`<env>-wwii-id-aliases`) | Returned to the snapshot: pointers added since are deleted (their merged-away records come back with S3, so a pointer would redirect a live id); changed or deleted ones are put back from `backups/<name>/id_aliases.json`. A backup taken before the table existed (`phase2-2026-11-17`) keeps only the `rebuild-c3` pointers (`scripts/rebuild_merge_pointers.py`: the Review UI merges of 2026-11-16 23:40 - 2026-11-17 00:41 UTC, made before that backup). |
 | `reaper#state` (the idle reaper's hourly counter) | Ignored. |
 | A snapshot row whose DynamoDB TTL has passed | Treated as absent (put back, TTL would delete it again). |
 | Any other key | Unclassified: left alone and listed; `verify` fails until its prefix is added to the script's rules. |
+
+The pointer file is checked before anything is applied: every item must be exactly what
+`src/utils/id_aliases` writes (`<entity>#<ULID>` -> a different ULID, no other fields), no key twice, no
+cycle, and as many as the manifest counts; a newer backup missing the file is refused. A refused backup
+leaves the table as it is: restore the pointers from DynamoDB point-in-time recovery (35 days) instead.
+The operator needs `dynamodb:Scan` and `dynamodb:BatchWriteItem` on `<env>-wwii-id-aliases` besides the
+cache-table rights; no Lambda or task role needs them.
+
+Both DynamoDB tables have deletion protection (`cloudformation/storage.yaml`). To delete one on purpose,
+turn it off first: `aws dynamodb update-table --table-name <table> --no-deletion-protection-enabled`.
 
 Copying a `output/content/*-parsed.json` file back fires the bucket's Phase 2 trigger (S3 -> SNS ->
 trigger Lambda). `restore --apply` refuses while its plan copies any, unless `--allow-phase2-trigger`

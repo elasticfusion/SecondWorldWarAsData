@@ -276,6 +276,7 @@ Resources:
     Properties:
       TableName: !Sub ${EnvironmentName}-wwii-api-cache
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true  # owner 2026-11-26: a delete must turn this off first
       AttributeDefinitions:
         - AttributeName: cache_key
           AttributeType: S
@@ -299,6 +300,7 @@ Resources:
     Properties:
       TableName: !Sub ${EnvironmentName}-wwii-id-aliases
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true  # owner 2026-11-26: a delete must turn this off first
       AttributeDefinitions:
         - AttributeName: alias_key
           AttributeType: S
