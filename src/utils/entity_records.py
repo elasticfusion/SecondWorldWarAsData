@@ -248,8 +248,12 @@ def merge_mentions(
     auto-merge, the Dedup Review UI, bibliography reconcile)."""
     seen = {identity(m) for m in into if isinstance(m, dict)}
     added = 0
+    if more is not None and not isinstance(more, list):
+        _said_skipped_mentions(type(more).__name__)
+        return 0
     for m in more or []:
         if not isinstance(m, dict):
+            _said_skipped_mentions(type(m).__name__)
             continue
         key = identity(m)
         if key not in seen:
@@ -257,6 +261,22 @@ def merge_mentions(
             seen.add(key)
             added += 1
     return added
+
+
+def _said_skipped_mentions(kind: str) -> None:
+    """A mention list (or entry) that is not one is never merged silently (owner 2026-11-25,
+    D2-7): counted, warned on the first and every 25th."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "entity_records",
+        "mention_skipped",
+        key=(kind,),
+        kind=kind,
+        note="a mention list or entry that is not an object was not merged, so its mentions are "
+        "not on the merged record: find the record with the wrong shape (bring_forward reports it "
+        "as schema.not_usable) and fix it, then re-run the merge",
+    )
 
 
 def set_alt_title(record: Dict[str, Any], value: Any) -> None:

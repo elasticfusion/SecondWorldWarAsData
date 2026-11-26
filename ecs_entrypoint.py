@@ -4323,9 +4323,9 @@ def _auto_merge_exact_duplicates() -> None:
 
 
 def _auto_merge_entity_type(entity_dir: Path, id_field: str) -> int:
-    """Auto-merge exact duplicates for one entity type. Returns merge count."""
-    from src.dedup.merge import merge_generic
-    from src.utils.text_utils import normalize_name_ascii
+    """Auto-merge exact duplicates for one entity type (src/dedup/exact_match: exact names, an exact
+    alias, a full-name transliteration with no conflicting fact; owner 2026-11-25, D3). Every other
+    group stays in the report for the Dedup Review UI. Returns merge count."""
 
     report_file = entity_dir / "duplicate_report.json"
     if not report_file.exists():
@@ -4354,21 +4354,10 @@ def _auto_merge_entity_type(entity_dir: Path, id_field: str) -> int:
     merged = 0
 
     for group in groups:
-        people = group.get("people", [])
-        names = [p.get("name", "") for p in people]
-        normalized = {normalize_name_ascii(n) for n in names if n}
-        if len(normalized) == 1 and len(people) >= 2:
-            merge_generic(entity_dir, people, 0, id_field)
-            merged += len(people) - 1
-        elif len(people) >= 2 and _group_cluster_canonically_mergeable(
-            entity_dir, people
-        ):
-            # people_groups: the canonical unit key is DETERMINISTIC — a clean key match
-            # with no veto IS the completed disambiguation, so auto-merge (no human gate).
-            merge_generic(entity_dir, people, 0, id_field)
-            merged += len(people) - 1
-        else:
-            remaining.append(group)
+        got, keep = _auto_merge_group(entity_dir, group, id_field)
+        merged += got
+        if keep:
+            remaining.append(group)  # left for the Dedup Review UI
 
     report[groups_key] = remaining
     # Keep the INT summary count in lock-step with the pruned list. The dedup GATE
@@ -4384,54 +4373,122 @@ def _auto_merge_entity_type(entity_dir: Path, id_field: str) -> int:
     return merged
 
 
-def _group_cluster_canonically_mergeable(entity_dir: Path, records: list) -> bool:
-    """True only for people_groups when ALL records resolve to a single canonical unit
-    key with no veto between any pair AND no nationality conflict — i.e. disambiguation
-    is complete and deterministic, so the cluster is a confident auto-merge. False for
-    other entity types, keyless/underspecified names, or any veto/nationality conflict.
+def _auto_merge_group(entity_dir: Path, group: dict, id_field: str) -> tuple:
+    """(merged away, keep in the report) for one duplicate-report group: merged when
+    src/dedup/exact_match allows it without a person, else kept for the Dedup Review UI. Members
+    already merged away are dropped first; every record is brought to the current schema (a record
+    that cannot be used keeps the group); after a partial merge or an error the group keeps only
+    the records still on disk; an error merging one group never stops the others (D2-7).
     """
-    if entity_dir.name != "people_groups":
-        return False
-    recs = [
-        r
-        for r in records
-        if isinstance(r, dict) and (r.get("name") or r.get("group_name"))
-    ]
-    if len(recs) < 2:
-        return False
+    from src.dedup.exact_match import auto_merge_rule
+    from src.dedup.merge import merge_generic
+
+    entity = entity_dir.name
+    members: list = []
     try:
-        return _all_keys_match(recs) and not _any_nationality_conflict(recs)
-    except Exception:  # noqa: BLE001 - never auto-merge on error
-        return False
+        members = _present_members(entity_dir, group)
+        if len(members) < 2:
+            return 0, False  # nothing left to review: the others were merged away
+        records = _auto_merge_records(entity_dir, members)
+        if records is None:
+            return 0, True
+        rule, why = auto_merge_rule(records, entity)
+        if rule is None:
+            _say_left_for_review(entity, len(members), why)
+            return 0, True
+        if merge_generic(entity_dir, members, 0, id_field) is None:
+            return _prune_group(entity_dir, group, members)  # said by the merge
+        logger.info(
+            "OBSERV dedup.auto_merged entity=%s rule=%s merged=%d",
+            entity,
+            rule,
+            len(members) - 1,
+        )
+        return len(members) - 1, False
+    except Exception as e:  # noqa: BLE001 - one group must never stop the dedup step
+        observe_error(
+            "dedup",
+            "auto_merge_group_failed",
+            entity=entity,
+            files=len(members),
+            error=type(e).__name__,
+            note="this duplicate group was not (fully) merged and stays in the report for review; "
+            "the rest of the dedup step went on. See the traceback logged with this line",
+        )
+        logger.error("auto-merge group traceback entity=%s", entity, exc_info=True)
+        return _prune_group(entity_dir, group, members) if members else (0, True)
 
 
-def _group_rec_name(r: dict) -> str:
-    return r.get("name") or r.get("group_name") or ""
+def _say_left_for_review(entity: str, files: int, why: str) -> None:
+    logger.info(
+        "OBSERV dedup.auto_merge_skipped entity=%s files=%d reason=%s - left for review",
+        entity,
+        files,
+        why,
+    )
 
 
-def _all_keys_match(recs: list) -> bool:
-    """True if every record resolves to a numbered canonical key matching the first (no
-    veto). Keyless/underspecified names -> False (not auto-merged)."""
-    from src.dedup.unit_key import derive_unit_key, unit_keys_match
+def _present_members(entity_dir: Path, group: dict) -> list:
+    """The group's members whose file is still on disk; the group is cut to them. A member with
+    no usable file name is kept (``_auto_merge_records`` says it and keeps the group).
+    """
+    from src.dedup.merge import member_file_name
 
-    keys = [derive_unit_key(_group_rec_name(r)) for r in recs]
-    if any(not k.numbers for k in keys):
-        return False
-    return all(unit_keys_match(keys[0], k)[0] for k in keys[1:])
+    members = [m for m in group.get("people", []) if isinstance(m, dict)]
+    present = [
+        m
+        for m in members
+        if not member_file_name(m) or (entity_dir / member_file_name(m)).exists()
+    ]
+    if len(present) < len(members):
+        logger.info(
+            "OBSERV dedup.auto_merge_member_gone entity=%s gone=%d - already merged away, "
+            "dropped from its report group",
+            entity_dir.name,
+            len(members) - len(present),
+        )
+        group["people"] = present
+    return present
 
 
-def _any_nationality_conflict(recs: list) -> bool:
-    """True if any pair has a nationality conflict (never auto-merge different nations'
-    same-number units)."""
-    from src.dedup.find_duplicate_groups import _group_nationality_conflict
+def _auto_merge_records(entity_dir: Path, members: list):
+    """Every member's record brought forward, or None (the group stays for review): a member with
+    no usable file name, or a group too big to merge unreviewed, is said here; an unreadable or
+    unusable record is said by load_for_merge (checked before any record is read)."""
+    from src.dedup.exact_match import MAX_AUTO_GROUP
+    from src.dedup.merge import load_for_merge, member_file_name
 
-    for i in range(len(recs)):
-        for j in range(i + 1, len(recs)):
-            a = {"name": _group_rec_name(recs[i]), "data": recs[i]}
-            b = {"name": _group_rec_name(recs[j]), "data": recs[j]}
-            if _group_nationality_conflict(a, b):
-                return True
-    return False
+    if len(members) > MAX_AUTO_GROUP:
+        _say_left_for_review(
+            entity_dir.name, len(members), f"more than {MAX_AUTO_GROUP} records"
+        )
+        return None
+    names = [member_file_name(m) for m in members]
+    if not all(names):
+        logger.warning(
+            "OBSERV dedup.auto_merge_member_unnamed entity=%s status=warn - a duplicate-report "
+            "member has no usable file name, so its group is left for review: re-run duplicate "
+            "detection",
+            entity_dir.name,
+        )
+        return None
+    records = [load_for_merge(entity_dir / n, entity_dir.name) for n in names]
+    return None if any(r is None for r in records) else records
+
+
+def _prune_group(entity_dir: Path, group: dict, members: list) -> tuple:
+    """After a partial merge: (merged away, keep) with the group cut to the members still on disk,
+    so a kept group never names a file the merge already removed (that would alert every run).
+    """
+    from src.dedup.merge import member_file_name
+
+    kept = [
+        m
+        for m in members
+        if not member_file_name(m) or (entity_dir / member_file_name(m)).exists()
+    ]
+    group["people"] = kept
+    return len(members) - len(kept), len(kept) >= 2
 
 
 def _extract_coords_from_place(data: dict) -> tuple:

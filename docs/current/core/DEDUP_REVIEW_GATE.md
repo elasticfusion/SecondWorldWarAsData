@@ -68,16 +68,22 @@ The ECS detector run does not pass a Grok client, so `_verify_ambiguous_matches`
 
 ## 3. Auto-merge
 
-`_auto_merge_exact_duplicates` (`ecs_entrypoint.py:3138`) runs `_auto_merge_entity_type` (3104) for people (`PersonID`), people_groups (`GroupID`), places (`PlaceID`) and equipment (`EquipmentID`). Each group in the report's `duplicates` list is merged without review (primary = first entry, `merge_generic(entity_dir, people, 0, id_field)`) only in these two cases:
+`_auto_merge_exact_duplicates` (`ecs_entrypoint.py`) runs `_auto_merge_entity_type` for people (`PersonID`), people_groups (`GroupID`), places (`PlaceID`) and equipment (`EquipmentID`). Since 2026-11-25 (owner decisions D2-7/D3, R1/R2) a group merges without review only when it matches **exactly**. `_auto_merge_group` loads every member through `merge.load_for_merge` (the record is brought to the current schema; an unreadable or unusable record keeps the group and is logged), then asks `src/dedup/exact_match.auto_merge_rule`, which checks **every pair** in the group:
 
-1. Every named entry has the same `normalize_name_ascii` form and the group has at least two entries (`ecs_entrypoint.py:3188`).
-2. `_group_cluster_canonically_mergeable` (3166): the directory is `people_groups`, and `_all_keys_match` (3191) finds every record resolves to a canonical unit key with at least one number and `unit_keys_match` against the first record, and `_any_nationality_conflict` (3202, using `find_duplicate_groups._group_nationality_conflict`) finds no conflict. The key rules are in [group-dedup-unit-key.md](../features/people_groups/group-dedup-unit-key.md).
+1. **exact:** the same name ignoring case, whitespace and markdown emphasis (`exact_key`);
+2. **alias (R2):** one record's name is exactly one of the other's `aliases`;
+3. **transliteration (R1):** the same name after `normalize_name_ascii`, only when no known fact conflicts (people: nationality, side, rank, birth/death date; units: nationality, country of origin, group type; places: country; equipment: country of origin).
+
+Every rule needs a name that identifies one record by itself (`_names_one`): not empty (`***` is empty) and, for people, at least two words. A one-word alias ("Smith") never links two people. The survivor keeps every merged-away name and alias (`merge.extend_aliases`).
 
 Never auto-merged, so they stay in the report for a human:
 
-- Any non-identical-name group for people, places and equipment.
-- Group clusters with a keyless or underspecified name (no number in the key), any veto between a pair, or a nationality conflict.
-- Any group where the key check raises. The code returns False on any exception (`ecs_entrypoint.py:3232-3233`).
+- A surname-only match, a canonical unit key match ("9th Division" / "Ninth Infantry Division"), an abbreviation or nickname, or any conflicting fact. The canonical unit-key auto-merge was removed on 2026-11-25.
+- A bare Combat Command ("CCB", "Combat Command R"): `unit_key.is_bare_combat_command`; it names a different unit in every armored division.
+- Two records linked only through a third (B and C are both aliases of A but not of each other).
+- A group of more than 50 records, a member with no file name (`dedup.auto_merge_member_unnamed`), or a group whose merge raises (`dedup.auto_merge_group_failed`; the other groups still run).
+
+If `merge_generic` merges only part of a group, `_prune_group` keeps the members still on disk, so the report never names a file already merged away.
 
 After merging, the kept groups replace the list, and `duplicate_groups` is reset to `len(remaining)` (3149-3158). The gate reads that integer and the UI reads the list, so they must agree. If they did not, the gate would block Phase 3 while the UI showed nothing to review.
 

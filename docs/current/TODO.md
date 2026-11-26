@@ -202,7 +202,13 @@ PLAN (D2):
    batch_parallel, enrich_write) move to `bring_forward` (slice A built it, 2026-11-25).
 D1 itself (hold or continue on a merge failure/timeout) is decided after D2: with D2-3 a content problem no
 longer fails the merge, so what is left is an outage (S3 error, task killed).
-7. **D2-7** every merge path uses `bring_forward` on both records before merging; a record that fails is kept out
+7. **D2-7** PARTLY FIXED IN CODE, NOT YET VALIDATED (2026-11-25, slice C): the dedup auto-merge
+   (`merge.load_for_merge`, a per-group handler in `ecs_entrypoint._auto_merge_group`) and the Dedup Review UI
+   merge (`dedup_ui_handler._load_group_for_merge` -> 422) bring every record forward first; a wrongly shaped
+   incoming mention list now warns `entity_records.mention_skipped`. STILL OPEN: the Phase 2 person merge
+   (`people._merge_person`). QA: run a dedup on dev with one deliberately mis-shaped record and check the group
+   stays in the report with a `schema.not_usable` line, and the other groups still merge.
+   Original: every merge path uses `bring_forward` on both records before merging; a record that fails is kept out
    of that merge with an alert, the rest continues. Found 2026-11-25 (same wrong shapes, real records):
    - dedup auto-merge (`dedup.merge.merge_generic`, people / units / places / equipment) RAISES when the primary's
      `event_mentions` or `aliases` is not a list or a record file is a JSON list; `ecs_entrypoint
@@ -298,8 +304,20 @@ PLAN:
    moment); and check why the survivor's `aliases` is empty (are the merged names kept elsewhere?). List the merges the
    near-title pass already made (`merged_from` + the `id_aliases` pointers) for review, so a wrong one can be split
    back.
-4. **D3-4** dedup auto-merge (`ecs_entrypoint._auto_merge_entity_type`): merge only names that are exact by the
-   rule above; a transliteration-only match or a unit-key match stays in the duplicate report for the UI.
+4. **D3-4** FIXED IN CODE, NOT YET VALIDATED (2026-11-25, slice C: `src/dedup/exact_match.auto_merge_rule`, rules
+   R1/R2; a bare Combat Command never merges on its name; the unit-key auto-merge is gone; every record brought
+   forward first, one group's error never stops the dedup step; merges keep the merged-away names and aliases;
+   the Review UI refuses (422) a merge with an unusable or unreadable record and keeps the group, instead of
+   dropping it from the report, and a merge cut short by the Lambda time limit returns 202 `partial` (group kept,
+   the page keeps the action queued), as does a merged record whose pointer or delete failed; a people merge
+   with any unusable record changes nothing (422); a person needs a 2+ word name or alias to match; every PAIR in a
+   group must match; members already merged away are dropped from the report group, and after a partial merge or
+   an error the group keeps only the records still on disk; `tests/test_dedup_merge_safety.py`, `tests/test_group_auto_merge.py`) dedup auto-merge
+   (`ecs_entrypoint._auto_merge_entity_type`): merge only names that are exact by the rule above; a
+   transliteration-only match or a unit-key match stays in the duplicate report for the UI.
+   QA: the `phase2-2026-11-17` duplicate reports are empty (resolved before the snapshot), so compare old vs new
+   auto-merge decisions on the next dedup run; expect unit-key matches ("9th Division" / "Ninth Infantry
+   Division") and surname-only transliterations to move to the UI.
 5. **Rule questions found while building slice B (for the rule log; owner to decide):** (a) the bibliography
    record key (`_match_keys` -> `_document_key`, used for the record's file name, so two Phase 2 writes of it
    share one record) drops punctuation and, for a journal / KTB / diary, the entry date ("116th Inf S-3 Jnl, 6
