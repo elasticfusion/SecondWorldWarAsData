@@ -299,7 +299,17 @@ PLAN:
    2026-11-25): the owner's Dedup Review UI merges DID happen, e.g. 2026-11-16 23:55 UTC `bernard montgomery.json`
    and `montgomery.json` were deleted and folded into `bernard l montgomery.json` (17 mentions); they left NO merge
    pointer because `dev-wwii-id-aliases` was created 2026-11-23, so the merged-away ids do not resolve (D5
-   redirects, D26-3 manifests, old citations). TO DO: rebuild pointers for pre-2026-11-23 merges from the S3
+   redirects, D26-3 manifests, old citations).
+   C3 BUILT, NOT YET APPLIED (2026-11-26): `scripts/rebuild_merge_pointers.py` rebuilds them from the Review UI's
+   own snapshots (`dedup/history/<ms>/`), not from S3 version history (old pre-Phase-0 deletions would be mistaken
+   for merges; owner 2026-11-26). Dry run on dev: 237 UI merges 2026-11-16 23:40 - 2026-11-17 00:41 UTC -> 275
+   pointers (people 126, units 81, places 53, equipment 15), each with exactly one survivor whose id is unchanged;
+   0 for review; 1 snapshot of one record skipped. `--apply` (owner approval) stores them, source `rebuild-c3`.
+   NOT COVERED: ECS auto-merges before 2026-11-23 (their backups stayed on the task, never in S3): loudly
+   unrecoverable from evidence. The merged-away names are listed as `alias_candidates` in the report, not
+   written (owner to decide; the pre-D3 merges were human-approved but some may be worth a second look).
+   QA: after `--apply`, `id_aliases.resolve("people", <bernard montgomery id>)` gives the survivor's PersonID.
+   Original: TO DO: rebuild pointers for pre-2026-11-23 merges from the S3
    version history (a deleted record's last version holds its id; the survivor is the record written at the same
    moment); and check why the survivor's `aliases` is empty (are the merged names kept elsewhere?). List the merges the
    near-title pass already made (`merged_from` + the `id_aliases` pointers) for review, so a wrong one can be split

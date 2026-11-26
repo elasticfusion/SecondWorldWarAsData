@@ -238,13 +238,15 @@ def notify_deletion(path: Path) -> None:
 from src.extraction.people import _merge_person
 
 
-def store_merge_pointer(entity: str, old_id: str, survivor_id: str) -> bool:
+def store_merge_pointer(
+    entity: str, old_id: str, survivor_id: str, source: str = "dedup"
+) -> bool:
     """Store the pointer from the merged-away id to the survivor BEFORE the secondary is deleted
     (``src/utils/id_aliases``): anything holding the old id still reaches the record. True when the
     secondary may be deleted: the pointer is stored, or there is nothing to point from (the same
     record twice, or an old id that is not a ULID: no reference can hold it). A valid old id with
     no valid survivor is refused (False): it would be deleted with nowhere to point. False: keep
-    the secondary (retried next run)."""
+    the secondary (retried next run). ``source`` names the writer on the pointer row."""
     from src.schemas import ULID_REGEX
     from src.utils import id_aliases
 
@@ -262,7 +264,7 @@ def store_merge_pointer(entity: str, old_id: str, survivor_id: str) -> bool:
             old_id,
         )
         return False
-    return id_aliases.record(entity, old_id, survivor_id, "dedup")
+    return id_aliases.record(entity, old_id, survivor_id, source)
 
 
 def load_person(people_dir: Path, filename: str) -> Dict:
