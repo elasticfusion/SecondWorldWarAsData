@@ -16,6 +16,7 @@ import scripts.phase_snapshot as ps
 REGION = "us-east-1"
 BUCKET = "dev-wwii-data-pipeline"
 TABLE = "dev-wwii-api-cache"
+ALIASES = "dev-wwii-id-aliases"
 H = "a" * 64  # a Grok request hash
 
 
@@ -79,6 +80,12 @@ def _setup():
         TableName=TABLE,
         KeySchema=[{"AttributeName": "cache_key", "KeyType": "HASH"}],
         AttributeDefinitions=[{"AttributeName": "cache_key", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    ddb.create_table(
+        TableName=ALIASES,
+        KeySchema=[{"AttributeName": "alias_key", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "alias_key", "AttributeType": "S"}],
         BillingMode="PAY_PER_REQUEST",
     )
     for k, v in {
@@ -157,7 +164,7 @@ def test_backup_then_restore_returns_to_the_snapshot_and_keeps_grok_answers():
         and live[f"places#{'b' * 64}"] == "phase3 answer"
     )
     # the temporary snapshot table is gone
-    assert ddb.list_tables()["TableNames"] == [TABLE]
+    assert sorted(ddb.list_tables()["TableNames"]) == [TABLE, ALIASES]
 
 
 @mock_aws
@@ -210,7 +217,10 @@ def test_key_list_mode_only_deletes_added_rows():
         "put": [],
         "unclassified": [],
     }
-    assert ddb.list_tables()["TableNames"] == [TABLE]  # no temporary table
+    assert sorted(ddb.list_tables()["TableNames"]) == [
+        TABLE,
+        ALIASES,
+    ]  # no temporary table
 
 
 @mock_aws
@@ -305,3 +315,162 @@ def test_cli_refuses_a_bad_name_and_a_non_dev_env():
         ps.main(["verify", "--name", "x"])
     with pytest.raises(SystemExit, match="refused"):
         ps.main(["verify", "--name", "p2-test", "--env", "prod"])
+
+
+U = "01M00000000000000000000{}"  # 23 + 3 = a 26-character ULID
+SURV = U.format("SSS")
+
+
+def _pointer(old, source="dedup", survivor=SURV):
+    return {
+        "alias_key": {"S": f"people#{old}"},
+        "entity": {"S": "people"},
+        "old_id": {"S": old},
+        "survivor_id": {"S": survivor},
+        "source": {"S": source},
+        "merged_at": {"N": "1795000000"},
+    }
+
+
+def _pointers(ddb):
+    return sorted(ps.scan_items(ddb, ALIASES, ps.ALIAS_KEY))
+
+
+A1, A2, NEW, UI, LATER = (U.format(x) for x in ("AA1", "AA2", "NEW", "AB1", "AB2"))
+
+
+def _k(old):
+    return f"people#{old}"
+
+
+@mock_aws
+def test_merge_pointers_return_to_the_snapshot():
+    """A pointer added after the backup is deleted (its merged-away record comes back with S3);
+    one deleted or changed since is put back."""
+    s3, ddb, ecs = _setup()
+    ddb.put_item(TableName=ALIASES, Item=_pointer(A1))
+    ddb.put_item(TableName=ALIASES, Item=_pointer(A2))
+    manifest = ps.backup(s3, ddb, ecs, "dev", "p2-test", log=lambda m: None)
+    assert manifest["id_aliases"] == 2
+    ddb.put_item(TableName=ALIASES, Item=_pointer(NEW))  # a Phase 3 merge
+    ddb.delete_item(TableName=ALIASES, Key={"alias_key": {"S": _k(A1)}})
+    ddb.put_item(TableName=ALIASES, Item=_pointer(A2, survivor=U.format("XXX")))
+
+    plan = ps.make_plan(s3, ddb, "dev", "p2-test", log=lambda m: None)
+    assert plan["aliases"] == {"delete": [_k(NEW)], "put": [_k(A1), _k(A2)]}
+    assert ps.report(plan, log=lambda m: None) == (3, 0)
+    opts = {"table_restore": True, "allow_phase2_trigger": False}
+    assert ps._restore(s3, ddb, "dev", "p2-test", plan, opts) == 0
+    assert _pointers(ddb) == [_k(A1), _k(A2)]
+    live = ps.scan_items(ddb, ALIASES, ps.ALIAS_KEY)
+    assert live[_k(A2)]["survivor_id"]["S"] == SURV
+
+
+def _legacy_backup(s3, ddb, ecs):
+    """A backup as phase2-2026-11-17 is: no pointer file, no pointer count in the manifest."""
+    ps.backup(s3, ddb, ecs, "dev", "p2-test", log=lambda m: None)
+    s3.delete_object(Bucket=BUCKET, Key=f"backups/p2-test/{ps.ALIAS_FILE}")
+    m = json.loads(_body(s3, "backups/p2-test/manifest.json"))
+    del m["id_aliases"]
+    s3.put_object(
+        Bucket=BUCKET, Key="backups/p2-test/manifest.json", Body=json.dumps(m).encode()
+    )
+
+
+@mock_aws
+def test_a_backup_older_than_the_pointer_table_keeps_only_the_rebuilt_pointers():
+    """phase2-2026-11-17 has no pointers: the rebuilt Review UI merges (made before it) stay,
+    any later pointer goes - and the re-check after the restore is clean."""
+    s3, ddb, ecs = _setup()
+    _legacy_backup(s3, ddb, ecs)
+    ddb.put_item(TableName=ALIASES, Item=_pointer(UI, source=ps.LEGACY_ALIAS_SOURCE))
+    ddb.put_item(TableName=ALIASES, Item=_pointer(LATER))
+    said = []
+    plan = ps.make_plan(s3, ddb, "dev", "p2-test", log=said.append)
+    assert plan["aliases"] == {"delete": [_k(LATER)], "put": []}
+    assert any("predates the merge-pointer table" in m for m in said)
+    opts = {"table_restore": True, "allow_phase2_trigger": False}
+    assert ps._restore(s3, ddb, "dev", "p2-test", plan, opts) == 0
+    assert _pointers(ddb) == [_k(UI)]
+
+
+@mock_aws
+def test_a_newer_backup_missing_its_pointer_file_is_refused():
+    s3, ddb, ecs = _setup()
+    ddb.put_item(TableName=ALIASES, Item=_pointer(A1))
+    ps.backup(s3, ddb, ecs, "dev", "p2-test", log=lambda m: None)
+    s3.delete_object(Bucket=BUCKET, Key=f"backups/p2-test/{ps.ALIAS_FILE}")
+    with pytest.raises(ps.ResetError, match="missing or unreadable"):
+        ps.make_plan(s3, ddb, "dev", "p2-test", log=lambda m: None)
+
+
+def _tamper(s3, items):
+    s3.put_object(
+        Bucket=BUCKET,
+        Key=f"backups/p2-test/{ps.ALIAS_FILE}",
+        Body=json.dumps(items).encode(),
+    )
+
+
+@pytest.mark.parametrize(
+    "items, why",
+    [
+        ([_pointer(A1), _pointer(A2)], "holds 2 pointer"),  # the manifest counts 1
+        ([{**_pointer(A1), "survivor_id": {"S": "evil"}}], "not <entity>#<ULID>"),
+        ([{**_pointer(A1), "extra": {"S": "x"}}], "unknown fields"),
+        ([{**_pointer(A1), "alias_key": {"S": f"secrets#{A1}"}}], "not <entity>"),
+        ([{**_pointer(A1), "entity": {"S": "places"}}], "disagree"),
+        ([_pointer(A1, survivor=A1)], "points at itself"),
+        ([_pointer(A1), _pointer(A1)], "listed twice"),
+        ([_pointer(A1, survivor=A2), _pointer(A2, survivor=A1)], "cycle"),
+        ({"not": "a list"}, "not a list"),
+        ([{**_pointer(A1), "alias_key": "x"}], "not <entity>"),
+    ],
+)
+@mock_aws
+def test_a_damaged_or_edited_pointer_file_is_refused_before_anything_changes(
+    items, why
+):
+    s3, ddb, ecs = _setup()
+    ddb.put_item(TableName=ALIASES, Item=_pointer(A1))
+    ps.backup(s3, ddb, ecs, "dev", "p2-test", log=lambda m: None)
+    if why == "cycle":  # the manifest must count two for the cycle check to be reached
+        m = json.loads(_body(s3, "backups/p2-test/manifest.json"))
+        m["id_aliases"] = 2
+        s3.put_object(
+            Bucket=BUCKET,
+            Key="backups/p2-test/manifest.json",
+            Body=json.dumps(m).encode(),
+        )
+    _tamper(s3, items)
+    with pytest.raises(ps.ResetError, match=why):
+        ps.make_plan(s3, ddb, "dev", "p2-test", log=lambda m: None)
+    assert _pointers(ddb) == [_k(A1)]
+
+
+@mock_aws
+def test_a_missing_pointer_table_fails_the_backup_before_anything_is_saved():
+    s3, ddb, ecs = _setup()
+    ddb.delete_table(TableName=ALIASES)
+    with pytest.raises(Exception):
+        ps.backup(s3, ddb, ecs, "dev", "p2-test", log=lambda m: None)
+    assert not ps.list_objects(s3, BUCKET, "backups/p2-test")
+    assert ps.backup_arn(ddb, TABLE, "p2-test") is None
+
+
+def test_both_tables_have_deletion_protection():
+    import yaml
+    from pathlib import Path
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+    tmpl = yaml.load(Path("cloudformation/storage.yaml").read_text(), Loader=Loader)
+    tables = [
+        r["Properties"]
+        for r in tmpl["Resources"].values()
+        if r.get("Type") == "AWS::DynamoDB::Table"
+    ]
+    assert len(tables) == 2
+    assert all(t.get("DeletionProtectionEnabled") is True for t in tables)
