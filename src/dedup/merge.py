@@ -8,7 +8,7 @@ import json
 import logging
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.entity_records import merge_mentions
 from src.utils.observe import observe_error
@@ -51,6 +51,89 @@ _ENTITY_DIR_PK = {
 # via their own mention records instead). A merge of one of these has no sub-event refs to
 # repoint — cross-entity mention refs are still handled by update_event_refs' entity-dir scan.
 _NO_SUBEVENT_REFS = {"equipment"}
+
+
+def load_for_merge(path: Path, entity: str) -> Optional[Dict]:
+    """The record in ``path`` brought to the current schema (``schema_contract.bring_forward``),
+    or None: unreadable JSON or a record that cannot be used (wrong shape, needs the upgrade
+    release, newer code) is said and left unchanged, so it is never merged into or deleted and
+    one bad record never stops a merge (owner 2026-11-25, D2-7)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        observe_error(
+            "dedup",
+            "merge_load_error",
+            entity=entity,
+            file=Path(path).name[:120],
+            error=type(e).__name__,
+            produced=0,
+            note="the record is not readable JSON, so it was not merged and was left as it is: "
+            "restore its previous S3 version (the bucket is versioned) or remove it, then "
+            "re-run the merge",
+        )
+        return None
+    return usable_for_merge(data, entity, Path(path).name)
+
+
+def member_file_name(member: Any) -> str:
+    """A duplicate-report member's file name, or "" when it has none or it is not a plain file name
+    (a path, "..": the report is built from record names, so a name is never trusted as a path).
+    """
+    name = str(member.get("filename") or "").strip() if isinstance(member, dict) else ""
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return ""
+    return name
+
+
+def usable_for_merge(data: Any, entity: str, name: str) -> Optional[Dict]:
+    """``data`` brought to the current schema, or None (said: ``schema.not_usable``). The one check
+    every merge path makes on a record it has read (the ECS dedup and the Review UI)."""
+    from src.schemas.schema_contract import bring_forward, say_unusable
+
+    out = bring_forward(data, entity)
+    if not out.usable:
+        say_unusable(logger, entity, name, out)
+        return None
+    return out.record
+
+
+_OWN_NAME_FIELDS = (
+    "name",
+    "group_name",
+    "current_name",
+    "common_name",
+    "canonical_name",
+)
+
+
+def extend_aliases(aliases: List, names: List, own: Any = ()) -> None:
+    """Append (in place) each non-empty name of ``names`` to ``aliases`` unless it is already there
+    or one of ``own`` (the record's own names), case-insensitively. The ONE alias union of every
+    merge (the ECS dedup, the Review UI): a merged-away record's names stay findable on the
+    survivor (owner 2026-11-25, D3 R2)."""
+    seen = {str(n).strip().lower() for n in own if n} | {
+        str(a).strip().lower() for a in aliases
+    }
+    for name in names:
+        text = name.strip() if isinstance(name, str) else ""
+        if text and text.lower() not in seen:
+            aliases.append(text)
+            seen.add(text.lower())
+
+
+def own_names(record: Dict) -> List:
+    """The record's own names (never added to its aliases)."""
+    return [record.get(f) for f in _OWN_NAME_FIELDS]
+
+
+def add_aliases(record: Dict, names: List) -> None:
+    """``extend_aliases`` on ``record['aliases']`` (created when absent)."""
+    aliases = record.get("aliases")
+    if not isinstance(aliases, list):
+        aliases = []
+    extend_aliases(aliases, names, own_names(record))
+    record["aliases"] = aliases
 
 
 def _ref_key_for(id_field: str) -> Optional[str]:
@@ -370,13 +453,14 @@ def _merge_one_person_secondary(
     """
     secondary_file = people_dir / person["filename"]
     if not secondary_file.exists():
-        logger.info("Skipping %s: file already merged/deleted", person["name"])
+        logger.info(
+            "Skipping %s: file already merged/deleted",
+            person.get("name", person.get("filename")),
+        )
         return primary_data, False
-    try:
-        secondary_data = load_person(people_dir, person["filename"])
-    except (OSError, json.JSONDecodeError):
-        logger.warning("Failed to load %s, skipping", person["filename"])
-        return primary_data, False
+    secondary_data = load_for_merge(secondary_file, "people")
+    if secondary_data is None:
+        return primary_data, False  # said by load_for_merge; left as it is
 
     secondary_id = secondary_data.get("PersonID", "")
     # Merge into a COPY: merge_people/_merge_person mutate the primary IN PLACE, so a blocked write
@@ -384,6 +468,11 @@ def _merge_one_person_secondary(
     # write would persist it while this secondary's file still exists (a double-count). Only adopt
     # the merged copy as the new primary_data on a CONFIRMED write.
     candidate = merge_people(copy.deepcopy(primary_data), secondary_data)
+    # the merged-away names stay findable on the survivor (they were lost: 2026-11-16 Montgomery)
+    add_aliases(
+        candidate,
+        [secondary_data.get("name"), *(secondary_data.get("aliases") or [])],
+    )
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it actually lands do we
     # destroy the secondary / repoint refs — so a blocked/crashed write never loses the secondary.
@@ -396,7 +485,8 @@ def _merge_one_person_secondary(
         return primary_data, False
 
     index_path = people_dir / "index.json"
-    update_index(index_path, person["name"], primary_person["filename"])
+    if person.get("name"):
+        update_index(index_path, person["name"], primary_person["filename"])
 
     # #30: only destroy the secondary if its backup succeeded — otherwise the delete is
     # undo-impossible. On a backup failure the primary is already persisted (the merge data is
@@ -424,12 +514,13 @@ def _merge_one_person_secondary(
 
 
 def do_merge(people_dir: Path, people: List[Dict], primary_idx: int) -> Optional[str]:
-    """Merge secondary people into primary. Returns primary name or None on failure."""
+    """Merge secondary people into primary. Returns the primary's name when EVERY secondary merged;
+    None when the primary could not be used (said by ``load_for_merge``; nothing merged) or a
+    secondary was left out (missing, unusable, or its write blocked; each said), as merge_generic.
+    """
     primary_person = people[primary_idx]
-    try:
-        primary_data = load_person(people_dir, primary_person["filename"])
-    except (OSError, json.JSONDecodeError) as e:
-        logger.error("Failed to load primary %s: %s", primary_person["filename"], e)
+    primary_data = load_for_merge(people_dir / primary_person["filename"], "people")
+    if primary_data is None:
         return None
 
     primary_id = primary_data.get("PersonID", "")
@@ -450,9 +541,11 @@ def do_merge(people_dir: Path, people: List[Dict], primary_idx: int) -> Optional
     # never modified. This ordering is what makes the merge safe against a mid-loop crash.
 
     logger.info(
-        "✓ Merged %d duplicate(s) into %s", merged_count, primary_person["name"]
+        "✓ Merged %d duplicate(s) into %s", merged_count, primary_person.get("name", "")
     )
-    return primary_person["name"]
+    if merged_count < len(people) - 1:
+        return None  # each left-out secondary was said; the caller keeps the group
+    return primary_person.get("name") or primary_person.get("filename", "")
 
 
 def merge_generic(
@@ -462,31 +555,19 @@ def merge_generic(
     id_field: str = "PersonID",
     name_fields: tuple = ("name", "current_name", "group_name", "common_name"),
 ) -> Optional[str]:
-    """Merge generic entity files (places, groups, equipment). Returns primary name."""
+    """Merge generic entity files (places, groups, equipment). Returns the primary's name when
+    EVERY secondary merged; None when the primary could not be used (said by
+    ``load_for_merge``) or a secondary was left out, so the caller keeps the group for review.
+    """
     primary = people[primary_idx]
-    try:
-        primary_data = json.loads(
-            (entity_dir / primary["filename"]).read_text(encoding="utf-8")
-        )
-    except (OSError, json.JSONDecodeError) as e:
-        # #10: a primary that can't be loaded silently returned None — the whole merge group
-        # (every secondary that would have folded into this primary) is dropped with no signal,
-        # indistinguishable from "nothing to merge". Make the loss loud at the point of loss.
-        observe_error(
-            "dedup",
-            "merge_load_error",
-            reason=type(e).__name__,
-            entity=entity_dir.name,
-            file=primary.get("filename", ""),
-            produced=0,
-            note="primary unreadable — merge group dropped",
-        )
+    primary_data = load_for_merge(entity_dir / primary["filename"], entity_dir.name)
+    if primary_data is None:
         return None
 
     primary_mentions = primary_data.get("event_mentions", [])
     aliases = primary_data.get("aliases", []) or []
     primary_file = entity_dir / primary["filename"]
-    merged_any = False
+    merged = 0
 
     for i, p in enumerate(people):
         if i == primary_idx:
@@ -501,14 +582,14 @@ def merge_generic(
             id_field,
             name_fields,
         ):
-            merged_any = True
+            merged += 1
 
     # The merged primary is persisted crash-atomically INSIDE the loop (before each secondary is
-    # deleted), so no end-of-loop write is needed. If merged_any is False the primary was unchanged.
+    # deleted), so no end-of-loop write is needed. If nothing merged the primary was unchanged.
 
     primary_name = primary.get("name", primary.get("filename", ""))
-    logger.info("✓ Merged %d into %s", len(people) - 1, primary_name)
-    return primary_name
+    logger.info("✓ Merged %d of %d into %s", merged, len(people) - 1, primary_name)
+    return primary_name if merged == len(people) - 1 else None
 
 
 def _merge_one_secondary(
@@ -531,10 +612,9 @@ def _merge_one_secondary(
     f = entity_dir / p["filename"]
     if not f.exists():
         return False
-    try:
-        secondary = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
+    secondary = load_for_merge(f, entity_dir.name)
+    if secondary is None:
+        return False  # said by load_for_merge; left as it is
 
     # Union mentions (entity_records.merge_mentions) + record the secondary name as an alias. Snapshot the
     # shared accumulation state FIRST so a blocked write can roll back — otherwise this secondary's
@@ -543,7 +623,9 @@ def _merge_one_secondary(
     # in place by callers, so snapshot/restore CONTENTS (not rebind).
     _mentions_snapshot = list(primary_mentions)
     _aliases_snapshot = list(aliases)
-    _absorb_secondary_fields(secondary, primary_mentions, aliases, name_fields)
+    _absorb_secondary_fields(
+        secondary, primary_mentions, aliases, name_fields, own_names(primary_data)
+    )
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it lands do we repoint
     # refs / delete the secondary — a blocked or crashed write must never lose the secondary.
@@ -596,15 +678,16 @@ def _absorb_secondary_fields(
     primary_mentions: List,
     aliases: List,
     name_fields: tuple,
+    own: List,
 ) -> None:
     """Union the secondary's event_mentions into primary_mentions (entity_records
-    .merge_mentions) and append its first available name field to aliases."""
+    .merge_mentions) and append its first available name field to aliases (not the primary's
+    ``own`` names)."""
     merge_mentions(primary_mentions, secondary.get("event_mentions", []))
-    for field in name_fields:
-        sec_name = secondary.get(field, "")
-        if sec_name and sec_name not in aliases:
-            aliases.append(sec_name)
-            break
+    sec_name = next(
+        (secondary.get(f) for f in name_fields if secondary.get(f)), ""
+    )  # its first name field, as before
+    extend_aliases(aliases, [sec_name, *(secondary.get("aliases") or [])], own)
 
 
 def _rebase_refs_for_merge(

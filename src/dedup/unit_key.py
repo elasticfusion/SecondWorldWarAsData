@@ -492,6 +492,13 @@ def defaulted_arm_review_reason(name1: str, name2: str) -> Optional[str]:
     return f"arm unstated on one side (defaulted infantry) vs {explicit} — review"
 
 
+def is_bare_combat_command(name: str) -> bool:
+    """True for a unit name that is a Combat Command with no parent division ("Combat Command B",
+    "CCR"): it names a different formation in every armored division (public: dedup rules use it).
+    """
+    return _is_bare_combat_command(derive_unit_key(name).numbers)
+
+
 def _is_bare_combat_command(numbers) -> bool:
     """True if the number-set has a CC letter but NO parent-division number — a bare
     Combat Command is underspecified (composition is task-organized; letter+division is

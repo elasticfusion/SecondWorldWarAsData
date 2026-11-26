@@ -34,6 +34,9 @@ class FakeStorage:
     def delete(self, path):
         self.data.pop(path, None)
 
+    def exists(self, path):
+        return path in self.data
+
     def list_files(self, prefix, pattern="*.json"):
         from fnmatch import fnmatch
 

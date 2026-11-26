@@ -439,15 +439,15 @@ def _do_merge(
             {"result": "skipped", "reason": "fewer than 2 entries after exclusions"},
         )
 
-    if entity_type == "people":
-        snapshot_id = _save_merge_snapshot(entity_type, people, storage)
-        result = _merge_people_files(people, primary_index, storage)
-        if result:
-            _remove_group_from_report(entity_type, group_index, storage, all_people)
-            return result
-    else:
-        snapshot_id = _save_merge_snapshot(entity_type, people, storage)
-        _merge_generic_files(entity_type, people, primary_index, storage)
+    snapshot_id = _save_merge_snapshot(entity_type, people, storage)
+    result = _run_merge(entity_type, people, primary_index, storage)
+    if result is not None:
+        if _keeps_group(result):
+            return (
+                result  # not (fully) merged: the group stays in the report for review
+            )
+        _remove_group_from_report(entity_type, group_index, storage, all_people)
+        return result
 
     _remove_group_from_report(entity_type, group_index, storage, all_people)
 
@@ -463,6 +463,20 @@ def _do_merge(
             "snapshot_id": snapshot_id,
         },
     )
+
+
+def _run_merge(entity_type, people, primary_index, storage):
+    """The merge itself: None when merged, else the response to return."""
+    if entity_type == "people":
+        return _merge_people_files(people, primary_index, storage)
+    return _merge_generic_files(entity_type, people, primary_index, storage)
+
+
+def _keeps_group(result):
+    """An error, a refusal or a partial merge leaves the group in the report (before, a failed
+    merge still removed it, so the duplicates left review unmerged)."""
+    status = int(result.get("statusCode", 200))
+    return status >= 400 or status == 202
 
 
 def _save_merge_snapshot(entity_type, people, storage):
@@ -548,22 +562,28 @@ def _filter_and_remap(all_people, excluded_indices, primary_index):
 
 
 def _merge_generic_files(entity_type, people, primary_index, storage):
-    """Merge entity files for non-people types (places, groups, equipment)."""
+    """Merge entity files for non-people types (places, groups, equipment). Returns None when
+    merged, a 422 response naming a record that cannot be used, a 200 'skipped' when fewer than two
+    are left, or a 202 'partial' when the Lambda ran out of time part-way (the rest stays queued).
+    Every record is brought to the current schema first (owner 2026-11-25, D2-7): a merge with an
+    unusable record is not started, so nothing is changed and the group stays for review.
+    """
     prefix = ENTITY_PREFIXES.get(entity_type, "")
     if not prefix:
-        return
+        return None
+    loaded = _load_group_for_merge(storage, prefix, people, primary_index)
+    if isinstance(loaded, dict):
+        return loaded
+    people, records, primary_index = loaded
     pk_field, ref_key = ENTITY_PK_AND_REFKEY.get(entity_type, ("", ""))
     primary = people[primary_index]
-    try:
-        primary_data = storage.read_json(f"{prefix}/{primary['filename']}")
-    except Exception:
-        return
+    primary_data = records[primary_index]
     primary_mentions = primary_data.get("event_mentions", [])
     aliases = primary_data.get("aliases", []) or []
     primary_id = primary_data.get(pk_field, "") if pk_field else ""
 
     absorbed = _absorb_secondaries(
-        storage, prefix, people, primary_index, primary_mentions, aliases
+        records, people, primary_index, primary_mentions, aliases
     )
     # Write the merged primary FIRST: only once it holds the secondaries' mentions are their refs
     # repointed and their files deleted (a failed write leaves every secondary intact).
@@ -571,8 +591,31 @@ def _merge_generic_files(entity_type, people, primary_index, storage):
     primary_data["aliases"] = aliases
     storage.write_json(f"{prefix}/{primary['filename']}", primary_data)
     _append_to_manifest([f"{prefix}/{primary['filename']}"])
+    retired = _retire_absorbed(storage, prefix, absorbed, pk_field, ref_key, primary_id)
+    return _partial_response(len(people) - 1, len(absorbed), retired)
+
+
+def _partial_response(secondaries, absorbed, retired):
+    """None when every secondary was absorbed AND retired; else a 202 'partial' (the group stays
+    in the report and the page keeps the action queued, so a retry finishes it)."""
+    if retired >= secondaries:
+        return None
+    if absorbed < secondaries:
+        why = f"{absorbed} of {secondaries} merged before the time limit"
+    else:
+        why = (
+            f"{secondaries - retired} of {secondaries} merged records could not be retired "
+            "(see the dedup_ui.retire_failed / id_aliases log lines); retry the merge"
+        )
+    return _json_response(202, {"result": "partial", "error": why})
+
+
+def _retire_absorbed(storage, prefix, absorbed, pk_field, ref_key, primary_id):
+    """Repoint each absorbed secondary's refs, store its merge pointer, then delete it. Returns how
+    many were retired (deleted); one kept is said and makes the merge partial."""
     from src.dedup.merge import store_merge_pointer
 
+    retired = 0
     for p, secondary in absorbed:
         secondary_id = secondary.get(pk_field, "") if pk_field else ""
         _rebase_event_refs_storage(storage, secondary_id, primary_id, ref_key)
@@ -581,15 +624,88 @@ def _merge_generic_files(entity_type, people, primary_index, storage):
             continue  # kept until its pointer is stored (id_aliases logged the error)
         try:
             storage.delete(f"{prefix}/{p['filename']}")
-        except Exception as e:
-            logger.warning("Could not delete %s: %s", p.get("filename"), e)
+            retired += 1
+        except Exception as e:  # noqa: BLE001 - kept; the merge is reported partial
+            logger.warning(
+                "OBSERV dedup_ui.retire_failed file=%r error=%s status=warn - the merged record "
+                "was not deleted; the group stays in the report: retry the merge",
+                str(p.get("filename", ""))[:120],
+                type(e).__name__,
+            )
+    return retired
 
 
-def _absorb_secondaries(
-    storage, prefix, people, primary_index, primary_mentions, aliases
-):
-    """Absorb every secondary into the primary lists (until the Lambda nears its timeout).
-    Returns [(entry, secondary record)] of those absorbed - nothing is deleted here."""
+def _load_group_for_merge(storage, prefix, people, primary_index):
+    """(people, records, primary_index) with every record brought to the current schema
+    (``merge.usable_for_merge``, shared with the ECS dedup), or a response: 422 naming the first
+    record that cannot be read or used (nothing merged); 200 'skipped' when fewer than two are
+    left. A secondary already gone (merged earlier) is left out, as before."""
+    from src.dedup.merge import member_file_name, usable_for_merge
+
+    entity = prefix.split("/")[-1]
+    kept, records, new_primary = [], [], 0
+    for i, p in enumerate(people):
+        name = member_file_name(p)
+        if not name:
+            return _refuse_unnamed(entity)
+        key = f"{prefix}/{name}"
+        if i != primary_index and not storage.exists(key):
+            continue  # already merged away
+        data = _read_for_merge(storage, entity, key, name)
+        if isinstance(data, dict) and "statusCode" in data:
+            return data
+        record = usable_for_merge(data, entity, name)
+        if record is None:
+            return _json_response(
+                422,
+                {
+                    "error": f"{name[:120]} cannot be merged (see the schema.not_usable log "
+                    "line); nothing was merged - fix that record first"
+                },
+            )
+        if i == primary_index:
+            new_primary = len(kept)
+        kept.append(p)
+        records.append(record)
+    if len(kept) < 2:
+        return _json_response(
+            200, {"result": "skipped", "reason": "already merged or missing files"}
+        )
+    return kept, records, new_primary
+
+
+def _refuse_unnamed(entity):
+    """422 for a group member with no usable file name (said in the log; nothing merged)."""
+    logger.warning(
+        "OBSERV dedup_ui.member_unnamed entity=%s status=warn - a duplicate-report member has no "
+        "usable file name, so nothing was merged: re-run duplicate detection",
+        entity,
+    )
+    return _json_response(
+        422, {"error": "a group member has no usable file name; nothing was merged"}
+    )
+
+
+def _read_for_merge(storage, entity, key, name):
+    """The stored record, or a 422 response when it cannot be read (said in the log)."""
+    try:
+        return storage.read_json(key)
+    except Exception as e:  # noqa: BLE001 - unreadable: the merge is not started
+        logger.warning(
+            "OBSERV dedup_ui.merge_unreadable entity=%s file=%r error=%s status=warn",
+            entity,
+            name[:120],
+            type(e).__name__,
+        )
+        return _json_response(
+            422, {"error": f"{name[:120]} could not be read; nothing was merged"}
+        )
+
+
+def _absorb_secondaries(loaded, people, primary_index, primary_mentions, aliases):
+    """Absorb every secondary (already loaded and brought forward) into the primary lists (until
+    the Lambda nears its timeout). Returns [(entry, secondary record)] of those absorbed - nothing
+    is deleted here."""
     absorbed = []
     for i, p in enumerate(people):
         if i == primary_index:
@@ -598,23 +714,23 @@ def _absorb_secondaries(
         if _lambda_context and _lambda_context.get_remaining_time_in_millis() < 10000:
             logger.warning("Lambda timeout approaching — saving partial merge")
             break
-        secondary = _absorb_secondary_generic(
-            storage, prefix, p, primary_mentions, aliases
+        absorbed.append(
+            (
+                p,
+                _absorb_secondary_generic(
+                    loaded[i], primary_mentions, aliases, loaded[primary_index]
+                ),
+            )
         )
-        if secondary is not None:
-            absorbed.append((p, secondary))
     return absorbed
 
 
-def _absorb_secondary_generic(storage, prefix, p, primary_mentions, aliases):
-    """Union one secondary's mentions (entity_records.merge_mentions - the same rule as every
-    other merge) and its name (as an alias) into the primary lists. Returns the secondary record,
-    or None when it cannot be read (then nothing of it is merged or deleted)."""
-    try:
-        secondary = storage.read_json(f"{prefix}/{p['filename']}")
-    except Exception as e:
-        logger.warning("Could not read %s: %s", p.get("filename"), e)
-        return None
+def _absorb_secondary_generic(secondary, primary_mentions, aliases, primary):
+    """Union one secondary's mentions (entity_records.merge_mentions) and its name + own aliases
+    (merge.extend_aliases: the same rules as every other merge) into the primary lists.
+    """
+    from src.dedup.merge import extend_aliases, own_names
+
     merge_mentions(primary_mentions, secondary.get("event_mentions", []))
     sec_name = secondary.get(
         "name",
@@ -623,8 +739,9 @@ def _absorb_secondary_generic(storage, prefix, p, primary_mentions, aliases):
             secondary.get("group_name", secondary.get("common_name", "")),
         ),
     )
-    if sec_name and sec_name not in aliases:
-        aliases.append(sec_name)
+    extend_aliases(
+        aliases, [sec_name, *(secondary.get("aliases") or [])], own_names(primary)
+    )
     return secondary
 
 
@@ -740,45 +857,82 @@ def _merge_people_files(people, primary_index, storage):
         people_dir = tmpdir / "people"
         people_dir.mkdir()
         available = _download_people(people, people_dir, storage)
-        if len(available) < 2:
-            return _json_response(
-                200,
-                {"result": "skipped", "reason": "already merged or missing files"},
-            )
-        # Download or create index.json
-        try:
-            index_data = storage.read_json("output/people/index.json")
-        except Exception:
-            index_data = {}
-        (people_dir / "index.json").write_text(
-            json.dumps(index_data, ensure_ascii=False), encoding="utf-8"
-        )
-        (tmpdir / "output").mkdir(exist_ok=True)
+        if isinstance(available, dict):
+            return available  # refused: nothing merged
+        prim_idx = _downloaded_primary(people, primary_index, available)
+        if isinstance(prim_idx, dict):
+            return prim_idx
+        _stage_people_index(tmpdir, storage)
 
         # Capture the real PersonIDs BEFORE the merge deletes the secondary files, so we can
         # rebase the event corpus ourselves — do_merge's own update_event_refs runs against the
         # people-only tmpdir and finds NO event files, so it never actually rebases (§1.0d).
-        prim_idx = min(primary_index, len(available) - 1)
         primary_id = _person_id_from_dir(people_dir, available[prim_idx]["filename"])
         secondary_ids = [
             _person_id_from_dir(people_dir, p["filename"])
             for i, p in enumerate(available)
             if i != prim_idx
         ]
-
-        from src.dedup.merge import do_merge as do_merge_people
-
-        try:
-            do_merge_people(people_dir, available, prim_idx)
-        except Exception as e:
-            logger.error("Merge failed: %s", e)
-            return _json_response(500, {"error": f"Merge failed: {e}"})
+        refused = _merge_people_in_temp(people_dir, available, prim_idx)
+        if refused is not None:
+            return refused
         # Rebase every event sub-event people[] ref from each merged-away PersonID -> primary
         # BEFORE _upload_merged deletes the secondary S3 files (rebase-before-delete, matching
         # the generic path — no window where an event ref points at a deleted person).
         for old_id in secondary_ids:
             _rebase_event_refs_storage(storage, old_id, primary_id, "people")
-        _upload_merged(people, primary_index, people_dir, storage)
+        _upload_merged(available, prim_idx, people_dir, storage)
+    return None
+
+
+def _downloaded_primary(people, primary_index, available):
+    """The chosen primary's index among the downloaded entries, or the response to return: 422 when
+    it was already merged away (no other record is silently made the primary), 200 'skipped' when
+    fewer than two are left."""
+    primary = people[primary_index] if primary_index < len(people) else None
+    found = next((i for i, p in enumerate(available) if p is primary), None)
+    if found is None:
+        return _json_response(
+            422, {"error": "the chosen primary was already merged away; pick another"}
+        )
+    if len(available) < 2:
+        return _json_response(
+            200, {"result": "skipped", "reason": "already merged or missing files"}
+        )
+    return found
+
+
+def _stage_people_index(tmpdir, storage):
+    """Download (or create) the people index.json next to the downloaded records."""
+    try:
+        index_data = storage.read_json("output/people/index.json")
+    except Exception:
+        index_data = {}
+    (tmpdir / "people" / "index.json").write_text(
+        json.dumps(index_data, ensure_ascii=False), encoding="utf-8"
+    )
+    (tmpdir / "output").mkdir(exist_ok=True)
+
+
+def _merge_people_in_temp(people_dir, available, prim_idx):
+    """Run the people merge on the temp copies: None when every record merged, else the response
+    (nothing is uploaded, so S3 is unchanged)."""
+    from src.dedup.merge import do_merge as do_merge_people
+
+    try:
+        if do_merge_people(people_dir, available, prim_idx) is None:
+            return _json_response(
+                422,
+                {
+                    "error": "a record in this group cannot be merged (see the "
+                    "schema.not_usable / dedup.merge_load_error log line); nothing was merged"
+                },
+            )
+    except Exception:  # noqa: BLE001 - the detail goes to the log, not the caller
+        logger.error("Merge failed", exc_info=True)
+        return _json_response(
+            500, {"error": "merge failed; nothing was merged (see the Lambda log)"}
+        )
     return None
 
 
@@ -792,22 +946,37 @@ def _person_id_from_dir(people_dir, filename):
 
 
 def _download_people(people, people_dir, storage):
-    """Download person files to temp dir. Returns list of available entries."""
+    """Download person files to the temp dir: the entries downloaded, leaving out those already
+    merged away (no longer stored), or a 422 response (nothing merged) when a member has no usable
+    file name or a stored one cannot be read - so every stored member is either merged or the
+    whole merge is refused (before, a skipped one was then deleted unmerged)."""
+    from src.dedup.merge import member_file_name
+
     available = []
     for p in people:
-        try:
-            data = storage.read_json(f"output/people/{p['filename']}")
-            (people_dir / p["filename"]).write_text(
-                json.dumps(data, ensure_ascii=False), encoding="utf-8"
+        name = member_file_name(p)
+        if not name:
+            return _refuse_unnamed("people")
+        key = f"output/people/{name}"
+        if not storage.exists(key):
+            logger.info(
+                "OBSERV dedup_ui.person_gone file=%r - already merged away, left out",
+                name[:120],
             )
-            available.append(p)
-        except Exception:
-            logger.warning("File not found, skipping: %s", p["filename"])
+            continue
+        data = _read_for_merge(storage, "people", key, name)
+        if isinstance(data, dict) and "statusCode" in data:
+            return data
+        (people_dir / name).write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8"
+        )
+        available.append(p)
     return available
 
 
 def _upload_merged(people, primary_index, people_dir, storage):
-    """Upload merged files and delete removed ones."""
+    """Upload merged files and delete removed ones. ``people`` are the DOWNLOADED entries only, so
+    only a record this merge absorbed is ever deleted."""
     changed_keys = []
     for f in people_dir.glob("*.json"):
         key = f"output/people/{f.name}"
@@ -1436,6 +1605,10 @@ async function commitAll() {
     if (!resp.ok && resp.status !== 409) {
       if (resp.status >= 500) { retryAfter = Date.now() + 35000; localStorage.setItem('dedupRetryAfter', retryAfter); }  // a gateway timeout may still be running
       alert('Error on item '+(done+1)+' ('+resp.status+'): '+(result.error || result.message || 'request failed')+' - '+pendingActions.length+' action(s) still queued.');
+      break;
+    }
+    if (result.result === 'partial') {  // the Lambda ran out of time: the rest is still to merge
+      alert('Item '+(done+1)+' was only partly merged ('+(result.error || '')+'); it stays queued - click Commit All to finish it.');
       break;
     }
     if (result.snapshot_id) lastSnapshots.push(result.snapshot_id);
