@@ -17,6 +17,8 @@ import pytest
 from src.grok_client import GrokClient
 from src.utils.json_validator import _fix_invalid_ulids, _is_ulid_field
 
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
+
 
 class TestMarkdownStripping:
     """Test that markdown code block wrappers are stripped from LLM responses."""

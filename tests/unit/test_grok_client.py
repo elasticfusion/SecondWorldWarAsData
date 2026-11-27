@@ -8,6 +8,8 @@ import requests
 
 from src.grok_client import GrokClient
 
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
+
 
 class TestGrokClient:
     """Test GrokClient functionality."""

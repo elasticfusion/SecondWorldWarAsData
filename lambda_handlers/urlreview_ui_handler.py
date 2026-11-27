@@ -186,7 +186,11 @@ def _grok_client():
         ) or os.environ.get("GROK_API_KEY", "")
         return GrokClient(cache, api_key=api_key)
     except Exception as e:  # noqa: BLE001
-        logger.debug("urlreview grok client unavailable: %s", e)
+        logger.warning(
+            "OBSERV urlreview.grok_unavailable err=%s status=warn - the exclude decision falls "
+            "back to the URL-only scope; check CACHE_TABLE and the Grok secret on this Lambda",
+            type(e).__name__,
+        )
         return None
 
 

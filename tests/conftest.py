@@ -138,6 +138,15 @@ def mock_config():
     }
 
 
+@pytest.fixture
+def no_cache_table(monkeypatch):
+    """A local run: no CACHE_TABLE. Several Lambda-handler test modules set it in os.environ at
+    import, and src/utils/backends.create_cache_backend picks DynamoDB whenever it is set (as a
+    Lambda must). Tests of a local GrokClient(<path>) use this (pytestmark usefixtures).
+    """
+    monkeypatch.delenv("CACHE_TABLE", raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _no_leftover_grok_stop(monkeypatch):
     """A run-stopping Grok/service condition (src/utils/grok_models.stop_run) is process-global:

@@ -321,18 +321,12 @@ def client() -> Any:
 
 
 def _cache() -> Any:
-    table = os.getenv("CACHE_TABLE", "")
-    if table:
-        from src.utils.cache_backend import DynamoCacheBackend
-
-        region = (
-            os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
-        )
-        return DynamoCacheBackend(table_name=table, region=region)
-    from src.utils.cache_backend import DiskCacheBackend
+    """The Grok cache: DynamoDB in AWS (``CACHE_TABLE``), disk locally (backends, the one rule)."""
+    from src.utils.backends import create_cache_backend
     from src.utils.config import get_paths, load_config
 
-    return DiskCacheBackend(get_paths(load_config())["api_cache"])
+    config = load_config()
+    return create_cache_backend(config, get_paths(config)["api_cache"])
 
 
 def _secret_key() -> str:

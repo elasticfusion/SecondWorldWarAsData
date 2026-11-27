@@ -18,14 +18,19 @@ For each snapshot in the window:
 Anything else (no survivor, two survivors, a survivor with a different id now, a merged-away file
 that is back, an unreadable copy) goes to the report's ``review`` list and gets no pointer.
 
-The merged-away names are listed per survivor as ``alias_candidates`` only; they are not written
-(some of these merges may need a second look before their names count as exact aliases, D3 R2).
+The merged-away names are listed per survivor as ``alias_candidates``. ``--apply-aliases`` (owner
+2026-11-26) adds them to each survivor's ``aliases`` (merge.add_aliases: the one alias union; never
+the record's own names). These merges were approved by a person in the Review UI, so the names are
+exact aliases (D3 R2). A survivor that cannot be read or used, or whose write is refused, is listed
+in ``aliases_applied.failed`` and the run exits 1; a re-run adds nothing twice. The read-modify-write
+is not conditional: run it while nobody edits these records in the Review UI.
 
 Usage (read-only by default; writes the report):
     AWS_PROFILE=wwii S3_BUCKET=dev-wwii-data-pipeline \\
         python3 scripts/rebuild_merge_pointers.py [--apply] [--report tmp/merge_pointer_report.json]
 ``--apply`` stores the pointers (``merge.store_merge_pointer``, source ``rebuild-c3``): write-once,
 so a re-run is a no-op, and a pointer leading elsewhere or closing a cycle is refused and logged.
+``--apply-aliases`` writes the alias candidates (see above).
 """
 
 from __future__ import annotations
@@ -188,9 +193,55 @@ def apply(pointers: List[Dict[str, Any]]) -> Dict[str, int]:
     return {"stored": stored, "failed": failed}
 
 
+def apply_aliases(storage, candidates: Dict[str, List[str]]) -> Dict[str, Any]:
+    """Add each survivor's merged-away names to its ``aliases``; returns what was added / failed."""
+    added: Dict[str, List[str]] = {}
+    failed: List[Dict[str, str]] = []
+    for path, names in candidates.items():
+        got = _add_to_one(storage, f"output/{path}", names)
+        if isinstance(got, str):
+            failed.append({"record": path[:200], "why": got})
+        elif got:
+            added[path] = got
+    return {"added": added, "failed": failed}
+
+
+def _add_to_one(storage, key: str, names: List[str]) -> Any:
+    """The names newly added to the record at ``key`` ([] when it had them all), or why not."""
+    from src.dedup.merge import add_aliases
+    from src.schemas.schema_contract import bring_forward, say_unusable
+
+    parts = key.split("/")
+    if len(parts) != 3 or not parts[1] or not parts[2]:
+        return "not an output/<entity>/<file> path"
+    entity = parts[1]
+    record = _read(storage, key)
+    if record is None:
+        return "unreadable"
+    out = bring_forward(record, entity)
+    if not out.usable:
+        say_unusable(logger, entity, key, out)
+        return f"not usable ({out.status})"
+    before = list(out.record.get("aliases") or [])
+    add_aliases(out.record, names)
+    new = [a for a in out.record["aliases"] if a not in before]
+    if not new:
+        return []
+    storage.write_json(key, out.record)
+    back = _read(storage, key) or {}
+    if not all(a in (back.get("aliases") or []) for a in new):
+        return "the write guard refused the write (see its log line)"
+    return new
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--apply", action="store_true", help="store the pointers")
+    ap.add_argument(
+        "--apply-aliases",
+        action="store_true",
+        help="add the merged-away names to each survivor's aliases",
+    )
     ap.add_argument("--since", default=DEFAULT_SINCE)
     ap.add_argument("--until", default=DEFAULT_UNTIL)
     ap.add_argument("--report", default="tmp/merge_pointer_report.json")
@@ -202,14 +253,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     from src.utils.storage import S3Storage
 
-    report = build_report(S3Storage(bucket), args.since, args.until)
+    storage = S3Storage(bucket)
+    report = build_report(storage, args.since, args.until)
     if args.apply:
         report["applied"] = apply(report["pointers"])
+    if args.apply_aliases:
+        report["aliases_applied"] = apply_aliases(storage, report["alias_candidates"])
     Path(args.report).parent.mkdir(parents=True, exist_ok=True)
     Path(args.report).write_text(
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     applied = report.get("applied", {})
+    aliases = report.get("aliases_applied", {})
+    if aliases:
+        logger.info(
+            "OBSERV merge_pointers.aliases records=%d failed=%d",
+            len(aliases["added"]),
+            len(aliases["failed"]),
+        )
+    if aliases.get("failed"):
+        logger.error(
+            "OBSERV merge_pointers.aliases_failed status=error count=%d - these survivors did "
+            "not get their merged-away names: see 'aliases_applied.failed' in %s, fix the "
+            "record (the schema.not_usable / write guard line names the field), then re-run "
+            "--apply-aliases",
+            len(aliases["failed"]),
+            args.report,
+        )
     logger.info(
         "OBSERV merge_pointers.done pointers=%d review=%d stored=%s failed=%s report=%s",
         len(report["pointers"]),
@@ -226,7 +296,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             applied.get("failed", 0),
             args.report,
         )
-    return 1 if applied.get("failed") else 0
+    return 1 if applied.get("failed") or aliases.get("failed") else 0
 
 
 if __name__ == "__main__":

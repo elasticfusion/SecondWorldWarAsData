@@ -17,6 +17,8 @@ import pytest
 from src.grok_client import GrokClient
 from src.utils.batch_api import BatchSubmissionError
 
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
+
 
 def _client(tmp_path):
     c = GrokClient(cache_dir=tmp_path, batch_mode=True)

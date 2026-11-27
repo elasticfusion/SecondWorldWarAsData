@@ -439,36 +439,29 @@ class GrokClient:
             api_key: Grok API key (falls back to GROK_API_KEY env var).
             batch_mode: If True, collect requests for xAI Batch API.
         """
-        from src.utils.cache_backend import CacheBackend as _CB, DiskCacheBackend
+        from src.utils.cache_backend import CacheBackend as _CB
 
         self.cache_dir: Optional[Path] = None
         self._cache_backend: _CB
 
         if isinstance(cache_dir, Path):
-            # Check if AWS mode is enabled — use DynamoDB cache instead of disk
+            # One cache rule (src/utils/backends.create_cache_backend): DynamoDB in AWS (aws.enabled,
+            # or CACHE_TABLE in a Lambda), disk locally. cache_dir is kept for batch JSONL writes.
+            from src.utils.backends import create_cache_backend
             from src.utils.config import load_config
 
             cfg = load_config()
-            aws_cfg = cfg.get("aws", {})
-            if aws_cfg.get("enabled"):
-                from src.utils.cache_backend import DynamoCacheBackend
-
-                self.cache_dir = cache_dir  # keep for batch JSONL writes
-                self._cache_backend = DynamoCacheBackend(
-                    table_name=aws_cfg.get("cache_table", "wwii-api-cache"),
-                    region=aws_cfg.get("region", "us-east-1"),
-                    ttl_days=aws_cfg.get("cache_ttl_days", 90),
-                )
-                # Preload all cache entries into memory (one scan vs 1600+ gets)
+            self.cache_dir = cache_dir
+            self._cache_backend = create_cache_backend(cfg, cache_dir)
+            if cfg.get("aws", {}).get("enabled"):
+                # an ECS task: preload all cache entries (one scan vs 1600+ gets); a Lambda reads
+                # item by item (a whole-table scan would not fit its budget)
                 try:
-                    n = self._cache_backend.preload()
+                    n = self._cache_backend.preload()  # type: ignore[attr-defined]
                     if n:
                         logger.info("Preloaded %d cache entries", n)
                 except Exception:
                     pass
-            else:
-                self.cache_dir = cache_dir
-                self._cache_backend = DiskCacheBackend(cache_dir)
         else:
             self._cache_backend = cache_dir  # type: ignore[assignment]
         self.api_key: str = api_key or os.getenv("GROK_API_KEY") or ""
