@@ -150,7 +150,7 @@ def pipeline_tasks(
     return out
 
 
-def _refuse_if_busy(ecs, env: str) -> None:
+def refuse_if_busy(ecs, env: str) -> None:
     cluster = _names(env)[2]
     busy = pipeline_tasks(ecs, cluster, frozenset({f"service:{env}-wwii-openserp"}))
     if busy:
@@ -445,7 +445,7 @@ def _wait_backup(ddb, arn: str) -> None:
 
 def backup(s3, ddb, ecs, env: str, name: str, log=print) -> dict:
     bucket, table, _ = _names(env)
-    _refuse_if_busy(ecs, env)
+    refuse_if_busy(ecs, env)
     root = f"{BACKUP_ROOT}/{name}"
     if list_objects(s3, bucket, root) or backup_arn(ddb, table, name):
         raise ResetError(f"backup {name!r} already exists; pick another --name")
@@ -721,7 +721,7 @@ def run(mode: str, env: str, name: str, region: str, opts: dict) -> int:
     if mode == "backup":
         backup(s3, ddb, ecs, env, name)
         return 0
-    _refuse_if_busy(ecs, env)
+    refuse_if_busy(ecs, env)
     plan = make_plan(s3, ddb, env, name, opts["table_restore"])
     diffs, unclassified = report(plan)
     if mode == "verify":

@@ -480,6 +480,9 @@ if errors:
 print(f'  Search queries OK ({len(REQUIRED)} validated)')
 " || { echo "  ✗ Search query check failed — aborting deploy"; exit 1; }
 python3 -m pytest tests/ -m "not slow and not requires_api" -q --tb=short || { echo "  ✗ Tests failed — aborting deploy"; exit 1; }
+# Hard stop if the stored data has not had a breaking schema step of this code (owner 2026-11-25,
+# D2-4): the release script must upgrade it first. One S3 read; passes while no step is breaking.
+python3 scripts/schema_upgrade.py check --env "$ENV" --region "$REGION" || { echo "  ✗ Breaking schema step(s) not yet applied to the stored data — run scripts/schema_upgrade.py (dry run, then --apply), then deploy"; exit 1; }
 
 echo ""
 echo "=== 3b. Security checks ==="

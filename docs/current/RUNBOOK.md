@@ -39,6 +39,50 @@ aws ecs list-tasks --cluster dev-wwii-pipeline --desired-status RUNNING --region
 
 ---
 
+## Breaking schema upgrade (release)
+
+A schema change that is not forward-compatible (a new required field, a renamed or removed field, a
+tightened type) is declared as a BREAKING step in `src/schemas/version_steps.py` (`_BREAKING`) with its
+upgrade function (`UPGRADES`; a test fails without one). It is never applied on the fly
+(`schema_contract.bring_forward` holds such a record); `scripts/schema_upgrade.py` applies it:
+
+```bash
+# with the NEW code checked out, the pipeline stopped (the script refuses while a task runs)
+python3 scripts/schema_upgrade.py          # dry run: report in tmp/schema_upgrade_report.json
+python3 scripts/schema_upgrade.py --apply  # upgrade every record, then record it and resume books
+python3 scripts/schema_upgrade.py check    # exit 1 while a breaking step is pending (deploy check)
+# then deploy (deploy_all.sh runs the check and stops if a step is pending)
+```
+
+- `--apply` is refused unless `dev-wwii-data-pipeline` is versioned: each overwritten record stays
+  recoverable as its previous S3 version. Every upgraded record goes through the write guard and is
+  read back.
+- A record the upgrade cannot handle is reported (`blocked`) and left unchanged. The upgrade is then NOT
+  recorded and held books stay held (exit 1, `OBSERV schema_upgrade.incomplete`). Fix the record (or the
+  upgrade function) and re-run. A re-run skips records already upgraded.
+- When every record of the entity is done, `manifests/schema_upgrade/state.json` records it
+  (`src/schemas/upgrade_state.py`) and every Phase 3 book held with cause `schema_upgrade` is resumed.
+- Before `--apply`, also stop what can START a task with the old image: uploads and the hourly reconcile.
+  The script checks for running tasks before it reads anything and again before it records the
+  upgrade, and it re-scans after writing. A record an old task wrote meanwhile is reported
+  (`left_after_apply`), and the upgrade is then not recorded; re-run once nothing runs.
+- Scope: records under `output/` only (the entity records). Any other copy of a record is not upgraded.
+- Rollback: every overwritten record keeps its previous version (noncurrent versions of `output/` are
+  kept). Restore one with `aws s3api list-object-versions --prefix <key>`, then `aws s3api copy-object`
+  from that `VersionId`. Or restore a whole data set with `scripts/phase_snapshot.py`.
+- The upgrade record is checked when it is read: an entity this code does not know, or a `through`
+  version that entity never had, fails the check, the deploy and every preflight (fail closed). If it
+  was damaged, restore its previous S3 version. If an entity is ever removed from the code, remove its
+  entry from the record in the same release.
+- `--apply` with nothing due still releases books held with cause `schema_upgrade`. Use it after a
+  hold that happened while the record was unreadable.
+- Operator rights: S3 read/write on the bucket, `s3:GetBucketVersioning`, ECS `ListTasks` /
+  `DescribeTasks`, DynamoDB `Scan` / `UpdateItem` on the api-cache table. Envs `dev` and `test` only.
+- Backstop: a phase task started on code with a pending step stops before any work
+  (`OBSERV phase.schema_upgrade_pending`, both alert channels, naming the step and this command); a
+  Phase 3 book is held on its queue row (cause `schema_upgrade`). If the state record cannot be read the
+  task also stops (fail closed).
+
 ## Snapshot and restore a data set
 
 `scripts/phase_snapshot.py` saves the pipeline's data set and later returns the live data to it, for

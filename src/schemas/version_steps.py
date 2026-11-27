@@ -60,10 +60,21 @@ _BREAKING: frozenset = frozenset()
 # A transform takes a copy of the record and returns it; it never invents content.
 TRANSFORMS: Dict[Tuple[str, str, str], Callable[[Dict[str, Any]], Dict[str, Any]]] = {}
 
+# (entity, from, to) -> the upgrade of a BREAKING step, run ONLY by the upgrade release
+# (scripts/schema_upgrade.py, via schema_contract.release_upgrade). Every breaking step needs one
+# (tests/test_version_steps.py). Same contract as a transform: a copy in, the record out, no
+# invented content (a value it cannot derive from the record is a reason to fail, not to guess).
+UPGRADES: Dict[Tuple[str, str, str], Callable[[Dict[str, Any]], Dict[str, Any]]] = {}
+
 
 def history(entity: str) -> List[str]:
     """The versions ``entity`` has had, oldest first ([] for an unknown entity)."""
     return list(_HISTORY.get(entity, []))
+
+
+def breaking_steps() -> List[Tuple[str, str, str]]:
+    """Every ``(entity, from, to)`` breaking step, sorted."""
+    return sorted(_BREAKING)
 
 
 def steps(entity: str) -> List[Tuple[str, str, str]]:

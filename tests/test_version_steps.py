@@ -52,6 +52,12 @@ def test_breaking_steps_and_transforms_name_declared_steps():
     assert set(version_steps.TRANSFORMS) <= declared
 
 
+def test_every_breaking_step_has_its_release_upgrade_and_nothing_else_does():
+    """D2-4: the upgrade release can only apply a breaking step it has an upgrade for; an upgrade
+    for a forward step would never run (forward steps use TRANSFORMS)."""
+    assert set(version_steps.UPGRADES) == set(version_steps._BREAKING)
+
+
 # --- bring_forward ---------------------------------------------------------------------------
 
 
