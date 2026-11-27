@@ -52,7 +52,7 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "casualties": "2.27",
     "maps": "2.27",
     "map_features": "2.24",
-    "bibliography": "2.32",
+    "bibliography": "2.33",  # 2.33: record_group (D12)
     "images": "2.29",
     "source_section": "2.26",
 }

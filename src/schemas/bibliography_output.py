@@ -119,6 +119,14 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
         },
         "archive_reference_number": make_nullable("string"),
         "archive_physical_address": make_nullable("string"),
+        # the NARA record group number (D12, owner 2026-11-25); archive_reference_number keeps the
+        # full reference (the entry / box / file a pull needs)
+        "record_group": {"type": ["integer", "null"], "minimum": 1, "maximum": 999},
+        # how it was found: written in the citation's reference, or inferred by a pattern
+        "record_group_source": {
+            "type": ["string", "null"],
+            "enum": ["cited", "pattern", None],
+        },
         "license": make_nullable("string"),
         "license_notes": make_nullable("string"),
         "copyright_status": {

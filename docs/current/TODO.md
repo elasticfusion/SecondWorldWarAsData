@@ -2675,6 +2675,14 @@ Findings:
 
 ### Group 14 - step 8 to the end: NOAA, post-sync, failure path, cleanup
 
+**D25-N - observed weather from a pinned GHCN-Daily copy (owner 2026-11-27, PHASE3_DECISIONS.md).** TO DO:
+a script copies `s3://noaa-ghcn-pds` Parquet (by year, the years to cover; owner to confirm 1939-1945 or
+wider) plus `ghcnd-stations.txt` / `ghcnd-inventory.txt` to `reference/noaa-ghcnd/<version>/`, idempotent,
+version recorded; the lookup picks the CLOSEST station that recorded each element that year (no distance
+cap; name + distance + compass heading from the place to the station published, degrees and 16-point name), reads values with DuckDB, writes station / distance / flags / version /
+NOAA DOI on the weather record; the API is the fallback outside the copy; replaces `find_nearest_station`
+(it picked Beltsville over DC). QA: DC 1 Dec 1944, Brussels/Aachen 16 Dec 1944 match the API probe values.
+
 Owner: release the Phase 3 lock at once on failure (D10).
 **Test:** restore, run; kill the task once (SIGTERM) and fail a step once: both alert, the book is
 re-queued once, the partial output is audited.

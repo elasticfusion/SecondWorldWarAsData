@@ -13,6 +13,10 @@ from src.schemas import schema_contract as SC
 from src.schemas.entity_registry import ENTITY_REGISTRY
 
 BIB = "bibliography"
+# one minor version past the current bibliography version: "newer than this code"
+_NEWER = "{}.{}".format(
+    *(lambda v: (v[0], int(v[1]) + 1))(entity_version(BIB).split("."))
+)
 
 
 def _bib(version, **extra):
@@ -86,7 +90,7 @@ def test_an_old_record_of_the_wrong_shape_is_invalid():
     [
         ([1, 2], SC.INVALID, "not a JSON object"),
         (_bib("two.nine"), SC.INVALID, "malformed _schema_version"),
-        (_bib("2.33"), SC.FUTURE, "newer than"),
+        (_bib(_NEWER), SC.FUTURE, "newer than"),
         (_bib("2.23"), SC.NEEDS_RELEASE_UPGRADE, "predates 2.24"),
         (_bib("1.0"), SC.NEEDS_RELEASE_UPGRADE, "predates 2.24"),
     ],
@@ -156,7 +160,10 @@ def test_an_unknown_entity_is_a_programming_error(data):
         ("2.24.1", SC.INVALID),
         ("2.32.0", SC.INVALID),
         ("2.032", SC.INVALID),
-        (" 2.32 ", SC.CURRENT),  # whitespace stripped, like the write guard
+        (
+            f" {entity_version(BIB)} ",
+            SC.CURRENT,
+        ),  # whitespace stripped, like the write guard
         (2.32, SC.INVALID),  # not a string
         (["2.32"], SC.INVALID),
     ],

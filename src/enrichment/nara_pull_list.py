@@ -46,7 +46,6 @@ SCAN_DIR = "contentrepository/nara-scans"
 SCAN_SUFFIXES = (".pdf", ".tif", ".tiff", ".jpg", ".jpeg", ".png")
 MAX_SCAN_BYTES = 2 * 1024**3  # a box scanned to one PDF; larger: split with --part
 _HISTORY = 50  # status changes kept per item
-_RG = re.compile(r"\bRG\s*(\d{1,3})\b", re.IGNORECASE)
 _NARA_SOURCE = "nara_catalog"
 
 
@@ -74,9 +73,12 @@ class PullItem:
 
 
 def record_group(rec: Dict[str, Any]) -> Optional[int]:
-    """The NARA record group a citation names (``RG 407`` -> 407), or None."""
-    m = _RG.search(str(rec.get("archive_reference_number") or ""))
-    return int(m.group(1)) if m else None
+    """The NARA record group of a citation: its ``record_group`` field, else the one written in its
+    reference (``RG 407`` -> 407), else None (src/enrichment/nara_record_groups, the one rule).
+    """
+    from src.enrichment import nara_record_groups
+
+    return nara_record_groups.number_of(rec)
 
 
 def _verbatim(rec: Dict[str, Any]) -> str:
