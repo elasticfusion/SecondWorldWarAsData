@@ -238,7 +238,7 @@ def test_a_used_name_or_a_missing_backup_is_refused():
 def test_running_pipeline_tasks_block_every_mode(monkeypatch):
     monkeypatch.setattr(ps, "pipeline_tasks", lambda *a: ["arn:task/1"])
     with pytest.raises(ps.ResetError, match="pipeline task"):
-        ps._refuse_if_busy(object(), "dev")
+        ps.refuse_if_busy(object(), "dev")
 
 
 def test_only_the_openserp_search_server_is_exempt_from_the_busy_check():

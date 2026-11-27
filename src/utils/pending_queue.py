@@ -20,6 +20,9 @@ except on success. ``defer`` marks it with a cause:
     reconcile tries again. The attempt is given back (``give_back``).
   * ``failure`` (past the attempt cap) / ``config`` (bad API key, unavailable model) - held until
     an operator runs ``scripts/resume_book.py`` (``resume``).
+  * ``schema_upgrade`` (RELEASE_HOLD, owner 2026-11-25 D2-5) - the stored data still needs a
+    breaking schema step this code has (src/schemas/upgrade_state): held until the upgrade release
+    (scripts/schema_upgrade.py --apply) has run; that script resumes every such book itself.
 Before: the row was deleted when the NEXT book was triggered, so a failed book was never retried
 and a book launched by the reconcile could be picked as its own "next book" and run twice.
 """
@@ -39,7 +42,9 @@ DEFAULT_MAX_ATTEMPTS = 3
 
 AUTO_RESUME = ("funding", "connectivity")
 MANUAL_RESUME = ("failure", "config")
-CAUSES = AUTO_RESUME + MANUAL_RESUME
+RELEASE_HOLD = ("schema_upgrade",)  # resumed by scripts/schema_upgrade.py --apply
+HELD = MANUAL_RESUME + RELEASE_HOLD
+CAUSES = AUTO_RESUME + HELD
 # connectivity / funding stops since the last resume before a book is held for the operator
 DEFAULT_MAX_CONNECTIVITY_DEFERRALS = 24  # ~a day of hourly retries
 DEFAULT_MAX_FUNDING_DEFERRALS = 72  # ~3 days waiting for a top-up
@@ -102,7 +107,7 @@ def _split_rows(table: Any, kind: str) -> Tuple[List[str], List[str], int, str]:
         at = int(item.get("deferred_at") or 0)
         if not book:
             continue
-        if cause in MANUAL_RESUME:
+        if cause in HELD:
             held.append(book)
             continue
         if cause in AUTO_RESUME and at > newest_auto:
@@ -428,6 +433,20 @@ def resume(table: Any, book: str) -> bool:
         if _condition_failed(e):
             return False
         raise
+
+
+def resume_cause(table: Any, cause: str, kind: str = "enrich") -> List[str]:
+    """Resume every book held for ``cause`` (the upgrade release resumes its ``schema_upgrade``
+    holds). Returns the books resumed."""
+    if cause not in HELD:
+        raise ValueError(f"not a held cause: {cause!r}")
+    prefix = _prefix(kind)
+    books = [
+        str(item["cache_key"])[len(prefix) :]
+        for item in _rows(table, kind)
+        if item.get("defer_cause") == cause
+    ]
+    return [b for b in books if b and resume(table, b)]
 
 
 def max_connectivity_deferrals(config: Optional[dict] = None) -> int:

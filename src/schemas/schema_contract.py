@@ -133,7 +133,8 @@ BROUGHT_FORWARD = "brought_forward"
 NEEDS_RELEASE_UPGRADE = "needs_release_upgrade"
 INVALID = "invalid"
 FUTURE = "future"
-USABLE = frozenset({CURRENT, BROUGHT_FORWARD})
+UPGRADED = "upgraded"  # release_upgrade only: a breaking step was applied
+USABLE = frozenset({CURRENT, BROUGHT_FORWARD, UPGRADED})
 _VERSION_RE = _re.compile(r"(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})", _re.ASCII)
 _SAFE_NAME = _re.compile(r"[A-Za-z0-9_.#-]{1,40}", _re.ASCII)
 _MAX_DETAIL = 200
@@ -257,14 +258,31 @@ def _chain(entity: str, version: tuple) -> Any:
     return [s for s in version_steps.steps(entity) if _version_tuple(s[0]) >= version]
 
 
-def _apply_steps(entity: str, record: Dict[str, Any], chain: list) -> Any:
-    """``record`` after the chain's forward steps, or a Forward-ready (status, detail)."""
+def _step_function(entity: str, frm: str, to: str, kind: str, release: bool) -> Any:
+    """The function for one step (None: nothing to do), or a Forward-ready (status, detail) when
+    the step cannot run here: a breaking step outside the release, or one with no upgrade.
+    """
     from src.schemas import version_steps
 
+    if kind != version_steps.BREAKING:
+        return version_steps.TRANSFORMS.get((entity, frm, to))
+    if not release:
+        return (NEEDS_RELEASE_UPGRADE, f"breaking step {frm} -> {to}")
+    upgrade = version_steps.UPGRADES.get((entity, frm, to))
+    if upgrade is None:
+        return (INVALID, f"breaking step {frm} -> {to} has no upgrade")
+    return upgrade
+
+
+def _apply_steps(
+    entity: str, record: Dict[str, Any], chain: list, release: bool = False
+) -> Any:
+    """``record`` after the chain's steps, or a Forward-ready (status, detail). Breaking steps run
+    only for the release (``release_upgrade``)."""
     for frm, to, kind in chain:
-        if kind == version_steps.BREAKING:
-            return (NEEDS_RELEASE_UPGRADE, f"breaking step {frm} -> {to}")
-        transform = version_steps.TRANSFORMS.get((entity, frm, to))
+        transform = _step_function(entity, frm, to, kind, release)
+        if isinstance(transform, tuple):
+            return transform
         if transform is not None:
             try:
                 record = transform(record)
@@ -275,27 +293,37 @@ def _apply_steps(entity: str, record: Dict[str, Any], chain: list) -> Any:
     return record
 
 
-def _forward_from(entity: str, record: Dict[str, Any], version: Any) -> Forward:
-    """bring_forward's work on a copy whose version parsed (None = no version)."""
+def _forward_from(
+    entity: str, record: Dict[str, Any], version: Any, release: bool = False
+) -> Forward:
+    """bring_forward's (release_upgrade's) work on a copy whose version parsed (None = none)."""
     from src.schemas import entity_version
 
     target = entity_version(entity)
+    broke = False
     if version is not None:
         if version > _version_tuple(target):
             shown = ".".join(str(p) for p in version)
             return Forward(record, FUTURE, f"version {shown} is newer than {target}")
-        stepped = _chain(entity, version)
-        if not isinstance(stepped, tuple):
-            stepped = _apply_steps(entity, record, stepped)
+        chain = _chain(entity, version)
+        if isinstance(chain, tuple):
+            return Forward(record, *chain)
+        stepped = _apply_steps(entity, record, chain, release)
         if isinstance(stepped, tuple):
             return Forward(record, *stepped)
-        record = stepped
+        record, broke = stepped, _has_breaking(chain)
     error = _first_error(entity, record)
     if error:
         return Forward(record, INVALID, error)
     status = CURRENT if version == _version_tuple(target) else BROUGHT_FORWARD
     record["_schema_version"] = target
-    return Forward(record, status)
+    return Forward(record, UPGRADED if broke else status)
+
+
+def _has_breaking(chain: list) -> bool:
+    from src.schemas import version_steps
+
+    return any(kind == version_steps.BREAKING for _, _, kind in chain)
 
 
 def bring_forward(data: Any, entity: str) -> Forward:
@@ -309,6 +337,18 @@ def bring_forward(data: Any, entity: str) -> Forward:
       or it fails the current schema;
     * ``future`` - newer than this code (not understood: never merged into).
     The input is never changed. Raises ValueError only for an entity with no schema."""
+    return _bring(data, entity, release=False)
+
+
+def release_upgrade(data: Any, entity: str) -> Forward:
+    """``bring_forward`` for the upgrade release (scripts/schema_upgrade.py) ONLY: breaking steps
+    run too, by their ``version_steps.UPGRADES`` function (``upgraded`` when one ran; ``invalid``
+    when a breaking step has none). A version before per-entity versions still needs a release
+    upgrade nobody has written: it stays ``needs_release_upgrade``."""
+    return _bring(data, entity, release=True)
+
+
+def _bring(data: Any, entity: str, release: bool) -> Forward:
     import copy
 
     _validator(
@@ -321,7 +361,7 @@ def bring_forward(data: Any, entity: str) -> Forward:
         record = copy.deepcopy(data)
         if isinstance(version, str):
             return Forward(record, INVALID, version)
-        return _forward_from(entity, record, version)
+        return _forward_from(entity, record, version, release)
     except (RecursionError, MemoryError):
         return Forward(None, INVALID, "record too deeply nested or too large to check")
 

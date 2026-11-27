@@ -189,12 +189,18 @@ PLAN (D2):
    unchanged on S3 and alerted (one bad record never stops the corpus: D1-R1); structural repairs whose meaning
    is unambiguous (D1-R2: a single mention object -> a list, a numeric title -> text) are forward transforms;
    unparseable JSON is restored from its previous S3 version or quarantined, alerted, never skipped silently.
-4. **D2-4** release upgrade script for breaking steps: dry-run report first, S3 versioning as the backup,
+4. **D2-4** BUILT, NOT YET VALIDATED (2026-11-26, slice D: `scripts/schema_upgrade.py` plan / --apply / check,
+   `schema_contract.release_upgrade`, `version_steps.UPGRADES`, `src/schemas/upgrade_state.py`, deploy_all.sh runs
+   `check`; tested end to end on a faux test-only entity, `tests/test_schema_upgrade.py`; no real breaking step yet,
+   so QA = the first real one: dry run, --apply, check, deploy). Original: release upgrade script for breaking steps: dry-run report first, S3 versioning as the backup,
    idempotent; a deploy check refuses code whose data still needs a breaking upgrade.
-5. **D2-5** the held work: a pending breaking upgrade holds the affected books on the existing book queue
+5. **D2-5** BUILT, NOT YET VALIDATED (2026-11-26, slice D: `pending_queue` cause `schema_upgrade` (RELEASE_HOLD,
+   resumed by the release script via `resume_cause`), `ecs_entrypoint._preflight_schema_upgrade` stops every phase
+   before work and alerts `phase.schema_upgrade_pending` with the command; fails closed). Original: the held work: a pending breaking upgrade holds the affected books on the existing book queue
    (`src/utils/pending_queue`, a new cause `schema_upgrade` beside funding / connectivity / failure / config),
    resumed when the release script finishes; the hold alerts once (both channels) with the command to run.
-6. **D2-6** a test fails when an entity's schema version is bumped without its D2-1 entry (extends the
+6. **D2-6** FIXED IN CODE, NOT YET VALIDATED (slice A `tests/test_version_steps.py`; slice D adds: every breaking step
+   has its release upgrade). Original: a test fails when an entity's schema version is bumped without its D2-1 entry (extends the
    fingerprint test).
 7. Separately (to-do): the write guard should still check field TYPES on older-version records (D1-R3).
    Also: retire `schema_contract.register_upgrade` / `_UPGRADES` / `read_for_update`'s best-effort path once

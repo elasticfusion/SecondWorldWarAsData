@@ -1571,6 +1571,41 @@ def _preflight_credit_check() -> None:
         )
 
 
+def _preflight_schema_upgrade() -> None:
+    """Hold the phase while the stored data still needs a breaking schema step this code has
+    (owner 2026-11-25, D2-Q2: "nothing is run until that upgrade is accomplished"; D2-5). One S3
+    read, and none at all while the code has no breaking step. Fails closed: when the upgrade
+    record cannot be read, the phase does not run on data it may not be able to use. The deploy
+    check (scripts/schema_upgrade.py check) normally stops such code before it is deployed; this
+    is the backstop. Phase 3 books are held on their queue row (cause ``schema_upgrade``) and
+    resumed by the release script; other phases are re-triggered after it."""
+    from src.schemas import upgrade_state, version_steps
+
+    if not version_steps.breaking_steps():
+        return
+    try:
+        from src.utils.storage import S3Storage
+
+        due = upgrade_state.pending(upgrade_state.read_state(S3Storage(BUCKET)))
+        why = upgrade_state.describe(due)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - unknown state: fail closed (said in the alert)
+        due, why = [
+            ("?", "?", "?")
+        ], f"the upgrade record is unreadable ({type(e).__name__})"
+    if not due:
+        return
+    _alert_phase_stopped(
+        "schema_upgrade_pending",
+        f"The stored data still needs breaking schema step(s) of this code ({why}), so the phase "
+        f"stopped before any work. Run `{upgrade_state.UPGRADE_COMMAND}` (a dry run), then add "
+        "--apply (it also releases books held while the record was unreadable). "
+        + _queue_followup("schema_upgrade", f"breaking schema step(s) due: {why}"),
+    )
+    _exit_before_work()
+
+
 def _preflight_runtime_tables() -> None:
     """Omission check: the lookup-table loaders fall back to "empty" silently, so a table missing
     from the image is only visible here (2026-11-06: config/ and data/ were absent from the image
@@ -1713,6 +1748,8 @@ def run_phase(phase_script: str, extra_args: list) -> None:
 
     logger.info("[step] %s: loading secrets", phase_name)
     _load_secrets()
+    logger.info("[step] %s: preflight schema upgrade check", phase_name)
+    _preflight_schema_upgrade()
     logger.info("[step] %s: preflight credit check", phase_name)
     _preflight_balance_check(phase_script)
     _preflight_credit_check()
@@ -3597,6 +3634,8 @@ def _queue_followup(cause: str, reason: str) -> str:
             f"The book is deferred ({cause}); Phase 3 is held and the hourly reconcile "
             "retries on its own, nothing to re-trigger"
         )
+    if cause in pending_queue.RELEASE_HOLD:
+        return "The book is held; the upgrade release resumes it when it finishes"
     return (
         f"After the fix run `{pending_queue.RESUME_COMMAND} {book}` (deferred: {cause})"
     )
@@ -5564,6 +5603,8 @@ def run_submit_only(phase_script: str, extra_args: list) -> None:
     _clear_title_cache_if_reprocess(phase_script)
     logger.info("[step] %s: loading secrets", phase_name)
     _load_secrets()
+    logger.info("[step] %s: preflight schema upgrade check", phase_name)
+    _preflight_schema_upgrade()
     logger.info("[step] %s: preflight credit check", phase_name)
     _preflight_balance_check(phase_script)
     _preflight_credit_check()
@@ -6247,6 +6288,7 @@ def _begin_phase3_resume(phase_script: str) -> bool:
         )
         return False
     try:
+        _preflight_schema_upgrade()
         _preflight_balance_check(phase_script)
         _preflight_credit_check()
         _start_openserp_if_needed(phase_script)
