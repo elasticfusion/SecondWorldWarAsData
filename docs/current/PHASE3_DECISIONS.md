@@ -96,6 +96,18 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   the autoscaler).
 - **D25** - the NOAA key goes into the existing Secrets Manager secret (read from there on AWS, from `.env`
   locally).
+- **D25-N (owner 2026-11-27)** - observed weather comes from a pinned copy of NOAA's GHCN-Daily in our own
+  S3, not from the NOAA API per mention. Read NOAA Open Data (`s3://noaa-ghcn-pds`, Parquet by year and
+  element; 1944 for the whole world is 44 MB) and copy it with the station and inventory tables to
+  `s3://<bucket>/reference/noaa-ghcnd/<GHCND version>/`. The version is part of every value's provenance.
+  Look up with DuckDB/pyarrow against our copy. No maximum distance: use the closest station that recorded
+  the element in that year, and publish its name, distance and direction (compass heading from the place
+  to the station, degrees and a 16-point name, e.g. 52 deg NE; owner 2026-11-27); the reader judges validity (other
+  narrative data may support it). The NOAA API stays as a fallback outside the copy. Not DynamoDB (a
+  $20-60 load for no gain; lookups are batched at enrichment). Probe 2026-11-27: PHL works (about a
+  4-day lag), DC on 1 Dec 1944 has two stations, Europe 1943-45 has 1,589 stations (661 with temperature;
+  `tmp/noaa_europe_stations_1943_1945.csv`). Today's `find_nearest_station` picked Beltsville, MD over two
+  DC stations: replaced by the distance-ranked choice.
 - **D26** - "Mark complete" in the Dedup Review UI no longer starts a whole-corpus Phase 3 run:
   D26-1 a book the dedup block stops is put on the Phase 3 queue, held with a new reason `dedup_review` (today it
   is not queued at all); D26-2 "Mark complete" releases the held books, each runs as its own named Phase 3 run

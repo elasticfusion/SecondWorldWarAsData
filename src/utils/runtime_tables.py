@@ -25,6 +25,7 @@ REQUIRED_RUNTIME_TABLES: Dict[str, str | None] = {
     "config/award_sources.yaml": "sources",
     "data/surname_frequency.yaml": "surnames",
     "data/unit_nicknames.yaml": "nicknames",
+    "config/nara_record_groups.yaml": "record_groups",
 }
 
 # Read at runtime but legitimately absent until first written (learned at runtime).

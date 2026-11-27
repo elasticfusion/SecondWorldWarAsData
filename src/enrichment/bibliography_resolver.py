@@ -426,7 +426,12 @@ def _entry_query(entry: Dict) -> str:
     return _entry_verbatim(entry)[:300] or title
 
 
-_RECORD_FACTS = ("archive_reference_number", "archive_physical_address")
+_RECORD_FACTS = (
+    "archive_reference_number",
+    "archive_physical_address",
+    "record_group",
+    "record_group_source",
+)
 
 
 def _apply_record_facts(entry: Dict, extra: Optional[Dict]) -> Dict:
@@ -820,24 +825,50 @@ def _resolve_archive_record(
     return (None, "nara_grok", extra) if extra else None
 
 
+# what every record group got before NARA's own index was used (D15): not a fact about the group
+_BLANKET_NARA_ADDRESS = (
+    "National Archives and Records Administration (NARA), College Park, MD 20740, USA"
+)
+
+
 def _identify_record_group(entry: Dict, search_text: str, grok_client: Any) -> Dict:
-    """Ask Grok to identify NARA Record Group if not already known."""
-    extra = {}
+    """The record-group facts of a citation (owner 2026-11-25, D12 / D15): ``record_group`` (the
+    number), ``archive_reference_number`` (the full reference, kept: the entry/box/file a pull needs,
+    prefixed with "RG N" when it did not name one) and ``archive_physical_address`` (where NARA holds
+    the group, from its own index). A group already named in the reference is kept as it is; the
+    lookup is deterministic (config/nara_record_groups.yaml), never Grok."""
+    from src.enrichment import nara_record_groups
+
     current_ref = entry.get("archive_reference_number") or ""
     if current_ref == "None":
         current_ref = ""
-    has_rg = "RG" in current_ref.upper() if current_ref else False
-
-    if not has_rg and grok_client and search_text:
+    number = nara_record_groups.from_reference(current_ref)
+    extra: Dict[str, Any] = {"record_group_source": nara_record_groups.CITED}
+    if number is None and search_text:
         ref = _identify_nara_record(search_text, grok_client)
-        if ref:
-            full_ref = f"{ref}, {current_ref}" if current_ref else ref
-            extra["archive_reference_number"] = full_ref
-            extra["archive_physical_address"] = (
-                "National Archives and Records Administration (NARA), "
-                "College Park, MD 20740, USA"
+        number = nara_record_groups.from_reference(ref)
+        extra["record_group_source"] = nara_record_groups.PATTERN
+        if number is not None:
+            extra["archive_reference_number"] = (
+                f"{ref}, {current_ref}" if current_ref else ref
             )
+    if number is None:
+        return {}
+    extra["record_group"] = number
+    extra.update(_holding_address(entry, number))
     return extra
+
+
+def _holding_address(entry: Dict, number: int) -> Dict:
+    """``archive_physical_address`` from NARA's index, unless the record has a real one already (the
+    old blanket College Park line for every group is not one)."""
+    from src.enrichment import nara_record_groups
+
+    held = nara_record_groups.address(number)
+    current = entry.get("archive_physical_address")
+    if held and (not current or current == _BLANKET_NARA_ADDRESS):
+        return {"archive_physical_address": held}
+    return {}
 
 
 def _search_online_sources(
@@ -1425,278 +1456,14 @@ Return ONLY "YES" or "NO"."""
         return False
 
 
-# Authoritative Record Group lookup (NARA Record Group Explorer,
-# https://www.archives.gov/findingaid/record-group-explorer). DETERMINISTIC — Grok is NOT
-# used to determine record groups (its RG guesses are unreliable); Grok is limited to
-# semantic work (alt_title expansion + match verification). Each entry maps a word-boundary
-# citation signal to the authoritative (RG label, record-group number).
-#
-# Coverage spans all service branches (the project is not ground-army-only): Army ground,
-# Army Air Forces, Navy, Marine Corps, Coast Guard, plus theater/allied/occupation HQ,
-# strategic/intel, and seized foreign records. Order matters: SERVICE-SPECIFIC and
-# distinctive signals first, generic Army unit-record signals LAST (so a naval or air
-# "G-3"/journal is not mis-bucketed into RG 407). A miss returns None (unscoped, best-effort
-# search) — never blocks the pipeline.
-_RG_LOOKUP: List[Tuple["re.Pattern[str]", Tuple[str, int]]] = [
-    # --- Foreign / seized / theater-specific (most distinctive) ---
-    # German Report Series / Foreign Military Studies ("MS # B-810", "MS P-...").
-    (
-        re.compile(r"\bMS\s*#|\bMS\s+[A-Z]-\d|Foreign Military Studies", re.I),
-        ("RG 549", 549),
-    ),
-    # Seized German/foreign records / Kriegstagebuch (war diary), OB WEST, OKW/OKH.
-    (
-        re.compile(r"Kriegstagebuch|\bKTB\b|OB\s+WEST|\bOKW\b|\bOKH\b", re.I),
-        ("RG 242", 242),
-    ),
-    # --- Air (Army Air Forces / USAF) ---
-    # Numbered/strategic air forces, bomb/fighter groups & squadrons, mission/combat reports.
-    (
-        re.compile(
-            r"\bAAF\b|Army Air Force|\b(?:Eighth|Ninth|Twelfth|Fifteenth)\s+Air\s+Force"
-            r"|\bBomb(?:ardment)?\s+(?:Gp|Group|Sqdn|Squadron)\b|Fighter\s+(?:Gp|Group|Sqdn)"
-            r"|Mission Report|\bINTOPS\b",
-            re.I,
-        ),
-        ("RG 18", 18),
-    ),
-    # USAF commands/activities/organizations (post-1947 + historical studies).
-    (re.compile(r"\bUSAF\b|Air Force Historical|AFHRA", re.I), ("RG 342", 342)),
-    # HQ U.S. Air Force / Air Staff.
-    (
-        re.compile(r"Air Staff|Hq\s+USAF|Headquarters,?\s+U\.?S\.? Air Force", re.I),
-        ("RG 341", 341),
-    ),
-    # --- Navy (by subject matter) ---
-    # Operating forces: war diaries/action reports of ships & task forces, COMINCH, fleets.
-    (
-        re.compile(
-            r"\bCNO\b|Chief of Naval Operations|\bCOMINCH\b|War Diary,?\s+(?:USS|Task|Fleet)"
-            r"|Action Report,?\s+USS|\bUSS\b|Task\s+(?:Force|Group)\s+\d|\bCTF\b"
-            r"|Naval Operating Forces|\bComNav|Amphibious",
-            re.I,
-        ),
-        ("RG 38", 38),
-    ),
-    # Naval Operating Forces command records (RG 313) — shore/fleet command establishments.
-    (
-        re.compile(r"Naval Operating Forces|Naval District|Shore Establishment", re.I),
-        ("RG 313", 313),
-    ),
-    # Bureau of Naval Personnel (muster rolls, personnel, casualties).
-    (re.compile(r"Bureau of Naval Personnel|BuPers|muster roll", re.I), ("RG 24", 24)),
-    # Bureau of Ordnance (naval ordnance/weapons design).
-    (re.compile(r"Bureau of Ordnance|BuOrd", re.I), ("RG 74", 74)),
-    # Bureau of Yards and Docks (naval construction, Seabees facilities).
-    (re.compile(r"Yards and Docks|BuDocks|Seabee", re.I), ("RG 71", 71)),
-    # General records of the Department of the Navy / SecNav (1798-1947 = RG 80; 1947- = RG 428).
-    (
-        re.compile(
-            r"Department of the Navy, 194[7-9]|194[7-9].*Department of the Navy", re.I
-        ),
-        ("RG 428", 428),
-    ),
-    (
-        re.compile(r"Department of the Navy|SecNav|Secretary of the Navy", re.I),
-        ("RG 80", 80),
-    ),
-    # Office of Naval Records & Library / ONI.
-    (
-        re.compile(
-            r"Naval Records (?:and|&) Library|\bONI\b|Office of Naval Intelligence",
-            re.I,
-        ),
-        ("RG 45", 45),
-    ),
-    # --- Marine Corps ---
-    (
-        re.compile(
-            r"Marine\s+(?:Div|Division|Regt|Regiment|Bn|Battalion)|\bUSMC\b|Fleet Marine Force"
-            r"|\bFMF\b|Marine Corps",
-            re.I,
-        ),
-        ("RG 127", 127),
-    ),
-    # --- Coast Guard ---
-    (re.compile(r"Coast Guard|\bUSCG\b", re.I), ("RG 26", 26)),
-    # --- Theaters of war (by named theater in the subject matter) ---
-    # Mediterranean Theater (MTOUSA, NATOUSA, Italy/North Africa campaigns).
-    (
-        re.compile(
-            r"\bMTOUSA\b|\bNATOUSA\b|Mediterranean Theater|Fifth Army.*Italy|Italian Campaign",
-            re.I,
-        ),
-        ("RG 492", 492),
-    ),
-    # China-Burma-India (CBI).
-    (
-        re.compile(r"\bCBI\b|China-Burma-India|China Burma India|Burma|Stilwell", re.I),
-        ("RG 493", 493),
-    ),
-    # Middle Pacific / Pacific Ocean Areas (POA, CINCPAC/Nimitz area).
-    (
-        re.compile(
-            r"Middle Pacific|Pacific Ocean Areas?|\bPOA\b|\bCINCPAC\b|Central Pacific",
-            re.I,
-        ),
-        ("RG 494", 494),
-    ),
-    # Africa-Middle East Theater.
-    (
-        re.compile(
-            r"Africa-Middle East|Middle East Theater|Persian Gulf Command", re.I
-        ),
-        ("RG 497", 497),
-    ),
-    # U.S. Army Forces in Alaska (Aleutians).
-    (
-        re.compile(r"Alaska Defense|U\.?S\.? Army.*Alaska|Aleutian", re.I),
-        ("RG 547", 547),
-    ),
-    # Far East Command / SWPA / SCAP / GHQ (MacArthur Pacific HQ, occupation of Japan).
-    (
-        re.compile(
-            r"\bSWPA\b|\bSCAP\b|Far East Command|\bGHQ\b.*(?:Pacific|Far East)|MacArthur HQ|USAFFE",
-            re.I,
-        ),
-        ("RG 554", 554),
-    ),
-    # Generic "U.S. theaters of war, WWII" when a theater is implied but unspecified.
-    (re.compile(r"Theater of War|Theaters of War", re.I), ("RG 332", 332)),
-    # Army operational/tactical/support orgs (WWII & after) — armies/corps HQ as orgs.
-    (
-        re.compile(
-            r"Army Ground Forces|\bAGF\b|Replacement.*Training|Operational.*Tactical",
-            re.I,
-        ),
-        ("RG 338", 338),
-    ),
-    # --- Theater / Allied / occupation HQ (ETO) ---
-    (
-        re.compile(r"\bETOUSA\b|Hq\s+ETO|European Theater of Operations", re.I),
-        ("RG 498", 498),
-    ),
-    (
-        re.compile(r"\bSHAEF\b|Allied\s+Force|\bAFHQ\b|Allied Expeditionary", re.I),
-        ("RG 331", 331),
-    ),
-    (
-        re.compile(r"US Occupation|Military Government|\bUSFET\b|\bOMGUS\b", re.I),
-        ("RG 260", 260),
-    ),
-    # --- Strategic / intelligence ---
-    (re.compile(r"Strategic Bombing Survey|\bUSSBS\b", re.I), ("RG 243", 243)),
-    (re.compile(r"\bOSS\b|Office of Strategic Services", re.I), ("RG 226", 226)),
-    # --- High command / staff ---
-    # Joint Chiefs of Staff.
-    (
-        re.compile(r"\bJCS\b|Joint Chiefs of Staff|Combined Chiefs|\bCCS\b", re.I),
-        ("RG 218", 218),
-    ),
-    # Office of the Secretary of Defense (post-1947).
-    (re.compile(r"Secretary of Defense|\bOSD\b", re.I), ("RG 330", 330)),
-    # Office of the Secretary of War.
-    (re.compile(r"Secretary of War|\bOSW\b|Stimson", re.I), ("RG 107", 107)),
-    # Army Staff (post-1947 successor to WDGS).
-    (
-        re.compile(r"Army Staff|\bGSUSA\b|Chief of Staff.*Army, 194[7-9]", re.I),
-        ("RG 319", 319),
-    ),
-    # War Department General & Special Staffs (WWII G-2/OPD at War-Dept level).
-    (
-        re.compile(
-            r"\bWDGS\b|War Department General|\bOPD\b|Operations Division.*War Department",
-            re.I,
-        ),
-        ("RG 165", 165),
-    ),
-    # --- Army technical services / bureaus (by service in the subject matter) ---
-    # Chief Signal Officer (signals, communications, photography).
-    (re.compile(r"Chief Signal Officer|Signal Corps|\bSigC\b", re.I), ("RG 111", 111)),
-    # Chief of Ordnance (Army ordnance/materiel development).
-    (
-        re.compile(r"Chief of Ordnance|Ordnance Department|Ordnance Dept", re.I),
-        ("RG 156", 156),
-    ),
-    # Chemical Warfare Service.
-    (re.compile(r"Chemical Warfare|\bCWS\b", re.I), ("RG 175", 175)),
-    # Surgeon General (Army) — medical.
-    (
-        re.compile(r"Surgeon General|Medical Department.*Army|Army Medical", re.I),
-        ("RG 112", 112),
-    ),
-    # Judge Advocate General (Army) — courts-martial, war crimes trials.
-    (
-        re.compile(
-            r"Judge Advocate General|\bJAG\b|court-martial|courts-martial", re.I
-        ),
-        ("RG 153", 153),
-    ),
-    # Inspector General (Army).
-    (re.compile(r"Inspector General", re.I), ("RG 159", 159)),
-    # --- Army commands/units (continental & regular-army mobile) ---
-    (
-        re.compile(
-            r"Continental Command|Army Service Forces|\bASF\b|Service Command", re.I
-        ),
-        ("RG 393", 393),
-    ),
-    (
-        re.compile(
-            r"Regular Army.*(?:Regiment|Mobile)|coast artillery|\bRA\b regiment", re.I
-        ),
-        ("RG 391", 391),
-    ),
-    # --- State / diplomatic / other agencies (by subject) ---
-    (
-        re.compile(r"Department of State|State Department|\bFRUS\b|diplomatic", re.I),
-        ("RG 59", 59),
-    ),
-    (
-        re.compile(r"Foreign Service Post|Embassy|Consulate|Legation", re.I),
-        ("RG 84", 84),
-    ),
-    (
-        re.compile(
-            r"War Relocation Authority|\bWRA\b|Japanese.*internment|relocation center",
-            re.I,
-        ),
-        ("RG 210", 210),
-    ),
-    (re.compile(r"Panama Canal", re.I), ("RG 185", 185)),
-    (
-        re.compile(r"Defense Mapping|Army Map Service|\bAMS\b map|topographic", re.I),
-        ("RG 456", 456),
-    ),
-    (
-        re.compile(
-            r"Manhattan (?:Project|Engineer)|\bMED\b.*atomic|Department of Energy", re.I
-        ),
-        ("RG 434", 434),
-    ),
-    (re.compile(r"National War Labor Board|War Labor Board", re.I), ("RG 202", 202)),
-    # --- Army ground unit records (GENERIC — must stay LAST so everything above wins) ---
-    # AAR, G-1..G-4 journals, periodic reports, field orders, corps/division operational
-    # records -> Adjutant General's Office.
-    (
-        re.compile(
-            r"\bAAR\b|\bJnl\b|Per\s+Rpt|\bG-[1-4]\b|\bFO\b|\bOpns?\b|Corps|\bDiv\b"
-            r"|Field Order|After Action|Journal",
-            re.I,
-        ),
-        ("RG 407", 407),
-    ),
-]
-
-
 def _lookup_record_group(verbatim: str) -> Optional[Tuple[str, int]]:
-    """Deterministic (RG label, RG number) for a citation, via the authoritative Record
-    Group Explorer alias map; None if no confident match. NO LLM."""
-    text = verbatim or ""
-    for pattern, rg in _RG_LOOKUP:
-        if pattern.search(text):
-            return rg
-    return None
+    """Deterministic (RG label, RG number) for a citation; None if no pattern matches. NO LLM. The
+    patterns and NARA's record-group index live in config/nara_record_groups.yaml (owner
+    2026-11-25, D15; src/enrichment/nara_record_groups)."""
+    from src.enrichment import nara_record_groups
+
+    number = nara_record_groups.lookup(verbatim)
+    return (nara_record_groups.label(number), number) if number is not None else None
 
 
 def _identify_nara_record(verbatim: str, grok_client: Any = None) -> Optional[str]:
@@ -2388,6 +2155,8 @@ _REUSE_FIELDS = (
     "availability",
     "archive_reference_number",
     "archive_physical_address",
+    "record_group",
+    "record_group_source",
     "source_metadata",
 )
 
