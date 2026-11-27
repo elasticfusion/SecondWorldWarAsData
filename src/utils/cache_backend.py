@@ -28,7 +28,15 @@ class DiskCacheBackend:
     """diskcache-backed cache (current default). Wraps diskcache.Cache with the CacheBackend interface."""
 
     def __init__(self, cache_dir: Path):
-        from diskcache import Cache  # type: ignore[import-untyped]
+        try:
+            from diskcache import Cache  # type: ignore[import-untyped]
+        except (
+            ImportError
+        ) as e:  # the Lambda package has no diskcache (owner 2026-11-26)
+            raise RuntimeError(
+                "diskcache is not installed: in AWS the cache is DynamoDB - set CACHE_TABLE "
+                "(src/utils/backends.create_cache_backend)"
+            ) from e
 
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)

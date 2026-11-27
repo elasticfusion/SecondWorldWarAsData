@@ -139,3 +139,76 @@ def test_main_needs_a_bucket(monkeypatch, caplog):
     monkeypatch.delenv("S3_BUCKET", raising=False)
     assert R.main([]) == 2
     assert "merge_pointers.no_bucket" in caplog.text
+
+
+# --- --apply-aliases (owner 2026-11-26) ---------------------------------------------------------
+
+
+class WriteStore(Store):
+    def __init__(self, data, refuse=()):
+        super().__init__(data)
+        self.refuse = set(refuse)
+        self.writes = []
+
+    def write_json(self, k, d):
+        self.writes.append(k)
+        if (
+            k not in self.refuse
+        ):  # a refused write leaves the record as it was (the guard)
+            self.data[k] = json.loads(json.dumps(d))
+
+
+def _survivor(**extra):
+    return {
+        "PersonID": "01M7GFX2EAGG0DTG7DPCJA959F",
+        "name": "Bernard L. Montgomery",
+        "event_mentions": [],
+        **extra,
+    }
+
+
+KEY = "output/people/bernard l montgomery.json"
+CANDS = {"people/bernard l montgomery.json": ["Bernard Montgomery", "Montgomery"]}
+
+
+def test_the_merged_away_names_become_the_survivors_aliases():
+    st = WriteStore({KEY: _survivor(aliases=["Monty"])})
+    got = R.apply_aliases(st, CANDS)
+    assert got == {
+        "added": {
+            "people/bernard l montgomery.json": ["Bernard Montgomery", "Montgomery"]
+        },
+        "failed": [],
+    }
+    assert st.data[KEY]["aliases"] == ["Monty", "Bernard Montgomery", "Montgomery"]
+    # a re-run adds nothing and writes nothing
+    assert R.apply_aliases(st, CANDS) == {"added": {}, "failed": []}
+    assert st.writes == [KEY]
+
+
+def test_the_survivors_own_name_is_never_its_alias():
+    st = WriteStore({KEY: _survivor()})
+    R.apply_aliases(st, {"people/bernard l montgomery.json": ["bernard l. montgomery"]})
+    assert st.writes == []
+
+
+@pytest.mark.parametrize(
+    "data, refuse, why",
+    [
+        ({}, (), "unreadable"),
+        (
+            {KEY: _survivor(event_mentions="x", _schema_version="2.27")},
+            (),
+            "not usable",
+        ),
+        ({KEY: _survivor()}, (KEY,), "write guard refused"),
+    ],
+)
+def test_a_survivor_that_cannot_take_them_is_reported(data, refuse, why):
+    got = R.apply_aliases(WriteStore(data, refuse), CANDS)
+    assert got["added"] == {} and why in got["failed"][0]["why"]
+
+
+def test_a_malformed_candidate_path_is_reported_not_a_crash():
+    got = R.apply_aliases(WriteStore({}), {"people": ["A B"]})
+    assert "not an output/<entity>/<file>" in got["failed"][0]["why"]

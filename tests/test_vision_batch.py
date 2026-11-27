@@ -10,6 +10,8 @@ import pytest
 from src.grok_client import BatchModeCollecting, GrokAPIError, GrokClient
 from src.utils.batch_api import BatchCollector, BatchRequest
 
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
+
 PNG = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 32).decode()
 
 
