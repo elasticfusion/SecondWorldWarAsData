@@ -680,6 +680,10 @@ def _build_bib_entry(material: Dict[str, Any]) -> Dict[str, Any]:
         "archive_physical_address": material.get("archive_physical_address"),
         "license": material.get("license", "unknown"),
         "license_notes": material.get("license_notes"),
+        # the rule's mark only (copyright_calculator.apply_license); anything else is not ours
+        "license_origin": (
+            "rule" if material.get("license_origin") == "rule" else None
+        ),
         "copyright_status": material.get("copyright_status"),
         "mentions": [],
     }

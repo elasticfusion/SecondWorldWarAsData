@@ -79,6 +79,8 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                             "url": make_nullable("string"),
                             "source": make_nullable("string"),
                             "kind": enum_field(["bookseller"], nullable=True),
+                            # an Internet Archive copy: fully downloadable, or borrow-only
+                            "access": enum_field(["download", "borrow"], nullable=True),
                         },
                         # a bookseller finding is held to the same URL rule as bookseller[]
                         "if": {
@@ -174,6 +176,9 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
         },
         "license": make_nullable("string"),
         "license_notes": make_nullable("string"),
+        # "rule": copyright_calculator wrote the licence (a re-run may replace it); else decided
+        # elsewhere (a person, the title pages, extraction) and never replaced by the rule
+        "license_origin": enum_field(["rule"], nullable=True),
         "copyright_status": {
             "type": ["object", "null"],
             "properties": {

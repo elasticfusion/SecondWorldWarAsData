@@ -484,6 +484,27 @@ def _sanitize_material(
     _normalize_enums(material)
     _normalize_urls(material)
     _normalize_citation(material, sub_event_id)
+    _drop_unowned_keys(material)
+
+
+# facts later steps establish (a reviewed find, a record group, whose licence it is): an extracted
+# value is never trusted - it would decide the licence (copyright_calculator)
+_NOT_FROM_EXTRACTION = (
+    "license_origin",
+    "record_group",
+    "record_group_source",
+    "source_metadata",
+)
+
+
+def _drop_unowned_keys(material: Dict[str, Any]) -> None:
+    dropped = [k for k in _NOT_FROM_EXTRACTION if material.pop(k, None) is not None]
+    if dropped:
+        logger.warning(
+            "OBSERV supplemental.unowned_keys_dropped keys=%s status=warn - the extraction "
+            "answered fields it does not own; check the supplemental prompt",
+            ",".join(dropped),
+        )
 
 
 def _apply_defaults(
@@ -1098,17 +1119,14 @@ def _apply_license(material: Dict[str, Any]) -> None:
     "has resource_urls -> already resolved" short-circuit and block NARA resolution
     (see src/extraction/bibliography.py).
     """
-    from src.extraction.copyright_calculator import determine_license
+    from src.extraction.copyright_calculator import apply_license
 
     if (
         material.get("material_category", "referenced_material")
         != "referenced_material"
     ):
         return
-    license_status, license_notes = determine_license(material)
-    if not material.get("license") or material.get("license") == "unknown":
-        material["license"] = license_status
-        material["license_notes"] = license_notes
+    apply_license(material)
 
 
 def _resolve_entities_in_materials(

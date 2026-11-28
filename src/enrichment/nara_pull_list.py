@@ -699,4 +699,9 @@ def _hold(rec: Dict[str, Any], row: Dict[str, Any]) -> None:
             availability="local",
         )
     if row.get("license") and rec.get("license") in (None, "", "unknown"):
-        rec["license"] = row["license"]
+        # the scanner's statement: never the rule's to replace (and not beside a rule's note)
+        rec.update(
+            license=row["license"],
+            license_notes=row.get("license_basis") or "Stated by the scanner",
+            license_origin=None,
+        )

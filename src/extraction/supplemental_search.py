@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import requests
@@ -344,7 +344,7 @@ def fetch_archive_org_metadata(identifier: str) -> Optional[Dict]:
     from src.utils.search_cache import METADATA_TTL_DAYS
 
     return cached_answer(
-        "archive_org_metadata",
+        "archive_org_metadata_v2",  # v2: public files only + archive_org_access
         identifier,
         lambda: _fetch_archive_metadata(identifier),
         ttl_days=METADATA_TTL_DAYS,  # a fresh upload may still be gaining its files
@@ -373,9 +373,15 @@ def _fetch_archive_metadata(identifier: str) -> Optional[Dict]:
 
 
 def _archive_metadata(identifier: str, data: Dict) -> Dict:
-    """The fields kept from an archive.org metadata answer (None values dropped)."""
-    meta = data.get("metadata", {})
-    files = data.get("files", [])
+    """The fields kept from an archive.org metadata answer (None values dropped). Only files anyone
+    may download are offered (a lending-library item's PDF is private / encrypted), and
+    ``archive_org_access`` says whether the item is fully downloadable (``download``) or borrow-only
+    (``borrow``: the Internet Archive lending library) - the owner's licence presumption
+    (2026-11-27)."""
+    data = data if isinstance(data, dict) else {}
+    meta = data.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    files = [f for f in _sane_files(data.get("files")) if _public_file(f)]
 
     pdf_url = _select_archive_pdf(identifier, files)
     text_formats = _archive_text_formats(identifier, files)
@@ -388,12 +394,19 @@ def _archive_metadata(identifier: str, data: Dict) -> Dict:
         "archive_org_language": meta.get("language"),
         "archive_org_ocr": meta.get("ocr"),
         "archive_org_pages": meta.get("pages") or meta.get("imagecount"),
+        "archive_org_access": archive_access(meta, data.get("files")),
     }
     if pdf_url:
         result["pdf_url"] = pdf_url
-    # Record ALL available processing formats (nothing discarded — the human/
-    # retrieval can pick EPUB even if large). ``text_url``/``text_format`` is
-    # only the size-aware DEFAULT recommendation, not an exclusive choice.
+    _add_text_formats(result, text_formats)
+    # Remove None values
+    return {k: v for k, v in result.items() if v is not None}
+
+
+def _add_text_formats(result: Dict, text_formats: Dict) -> None:
+    """Record ALL available processing formats (nothing discarded - the human/retrieval can pick
+    EPUB even if large). ``text_url``/``text_format`` is only the size-aware DEFAULT
+    recommendation, not an exclusive choice."""
     if text_formats.get("epub_url"):
         result["epub_url"] = text_formats["epub_url"]
         result["epub_size"] = text_formats.get("epub_size")
@@ -403,8 +416,119 @@ def _archive_metadata(identifier: str, data: Dict) -> Dict:
         result["text_url"] = text_formats["text_url"]
         result["text_format"] = text_formats["text_format"]
 
-    # Remove None values
-    return {k: v for k, v in result.items() if v is not None}
+
+DOWNLOAD, BORROW = "download", "borrow"
+# what "fully downloadable" means (owner): a document, a film or a sound recording; an image only when
+# it is an original (every item has public derivative images: an item image, an animated GIF)
+_DOCUMENT_EXTENSIONS = frozenset(
+    "pdf epub djvu mp4 ogv mpeg mpg avi mov mkv webm mp3 ogg flac wav m4a".split()
+)
+_IMAGE_EXTENSIONS = frozenset("tif tiff jp2 jpg jpeg png gif".split())
+# the lending library's DRM copies (public files, but only a borrower can open them)
+_DRM_MARKS = ("_encrypted.", "_lcp.")
+_DRM_EXTENSIONS = frozenset({"lcpdf"})
+_LENDING_COLLECTIONS = frozenset({"inlibrary", "printdisabled", "lendinglibrary"})
+_MAX_FILES = 5000  # an item's file list; anything past it is not looked at
+_FILE_FIELDS = ("name", "source", "format", "private", "size")
+
+
+def _sane_files(raw: Any) -> List[Dict[str, str]]:
+    """The answer's file entries as plain strings (the answer is third-party data: a file that is
+    not an object, or has no string name, is dropped; any other odd value becomes "").
+    """
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for f in raw[:_MAX_FILES]:
+        if isinstance(f, dict) and isinstance(f.get("name"), str):
+            clean = {k: f[k] if isinstance(f.get(k), str) else "" for k in _FILE_FIELDS}
+            if f.get("private") is not None and not isinstance(f.get("private"), str):
+                clean["private"] = "true"  # an odd privacy value: private (fail closed)
+            out.append(clean)
+    return out
+
+
+def _public_file(f: Dict[str, str]) -> bool:
+    """A file anyone may download and open: not private (any privacy value but empty / false),
+    not one of the lending library's DRM copies."""
+    name = f["name"].strip().lower()
+    return (
+        f["private"].strip().lower() in ("", "false", "0")
+        and not any(mark in name for mark in _DRM_MARKS)
+        and _extension(f) not in _DRM_EXTENSIONS
+    )
+
+
+def archive_access(meta: Any, files: Any) -> Optional[str]:
+    """Whether an item is fully downloadable (owner 2026-11-27). ``download`` only when it is
+    positively shown: not a lending-library item, no private or encrypted content file, and a
+    public document (PDF / EPUB / DjVu), image, film or sound file - a scanned book's public PDF is
+    usually a derivative of its raw page images, so either counts. Any other answered item is
+    ``borrow`` (not downloadable -> presumed in copyright); None when there is no answer to judge
+    (``meta`` empty or not an object). ``files`` is the answer's own file list (third-party data).
+    """
+    if not isinstance(meta, dict) or not meta:
+        return None
+    if _too_many(files) or _lending_item(meta):
+        return BORROW
+    return DOWNLOAD if _fully_public(_sane_files(files)) else BORROW
+
+
+def _fully_public(files: List[Dict[str, str]]) -> bool:
+    """No file is private or a DRM copy (a public item has none: archive.org metadata checked
+    2026-11-28), and one is a document / film / sound file or an original image."""
+    return all(_public_file(f) for f in files) and any(_evidence(f) for f in files)
+
+
+def _evidence(f: Dict[str, str]) -> bool:
+    ext = _extension(f)
+    if ext in _IMAGE_EXTENSIONS:
+        return f["source"].strip().lower() == "original"
+    return ext in _DOCUMENT_EXTENSIONS
+
+
+def _too_many(raw: Any) -> bool:
+    """More files than ``_sane_files`` keeps: some were not checked, so the item is not shown
+    fully downloadable (counted on the answer's own list, before anything is dropped).
+    """
+    if not isinstance(raw, list) or len(raw) <= _MAX_FILES:
+        return False
+    logger.warning(
+        "OBSERV archive_org.too_many_files count=%d status=warn - presumed borrow-only (files "
+        "past %d were not checked); a reviewer can set the licence by hand",
+        len(raw),
+        _MAX_FILES,
+    )
+    return True
+
+
+def _lending_item(meta: Dict) -> bool:
+    """A lending-library item (borrow-only). An odd value counts as lending (fail closed)."""
+    restricted = meta.get("access-restricted-item")
+    if not (
+        restricted is None
+        or restricted is False
+        or str(restricted).strip().lower() in ("", "false")
+    ):
+        return True  # any restriction value but an explicit false
+    raw = meta.get("collection")
+    if raw is None:
+        return False
+    names = [raw] if isinstance(raw, str) else raw
+    if not isinstance(names, list):
+        return True
+    return any(not isinstance(c, str) or _lending_collection(c) for c in names)
+
+
+def _lending_collection(name: str) -> bool:
+    return name.strip().lower() in _LENDING_COLLECTIONS
+
+
+def _extension(f: Dict[str, str]) -> str:
+    name = f["name"].strip().lower()
+    if name == "__ia_thumb.jpg" or "." not in name:  # every item's public thumbnail
+        return ""
+    return name.rsplit(".", 1)[-1]
 
 
 def _dl_url(identifier: str, name: str) -> str:

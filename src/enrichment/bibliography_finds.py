@@ -336,7 +336,15 @@ def finds_index() -> Optional[Dict[str, List[Dict[str, Any]]]]:
     return out
 
 
-_APPROVED_DETAILS = ("pdf_url", "imagecount", "ocr", "mediatype", "title", "year")
+_APPROVED_DETAILS = (
+    "pdf_url",
+    "imagecount",
+    "ocr",
+    "mediatype",
+    "title",
+    "year",
+    "archive_org_access",
+)
 
 
 def finds_for(

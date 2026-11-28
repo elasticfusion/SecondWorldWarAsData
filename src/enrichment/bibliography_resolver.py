@@ -505,7 +505,12 @@ def _apply_record_facts(entry: Dict, extra: Optional[Dict]) -> Dict:
     is left of ``extra``. They are deterministic facts about the holding, not a find, so they do not
     wait for a review."""
     rest = dict(extra or {})
-    entry.update({k: rest.pop(k) for k in _RECORD_FACTS if k in rest})
+    facts = {k: rest.pop(k) for k in _RECORD_FACTS if k in rest}
+    entry.update(facts)
+    if facts.get("record_group"):
+        _refresh_license(
+            entry
+        )  # a record held at NARA is public domain (owner 2026-11-27)
     return rest
 
 
@@ -657,14 +662,13 @@ def _apply_resolved_url(
 def _refresh_license(entry: Dict) -> None:
     """Re-derive the license now that ``resource_urls`` is known. Phase 2 derives it with an empty
     resource_urls (it performs no searches), so URL-based rules (a Project Gutenberg copy => public
-    domain) only apply here. Only fills an empty/'unknown' license - never overrides a decided one.
-    Network-free (copyright_calculator)."""
-    if entry.get("license") and entry.get("license") != "unknown":
-        return
+    domain) only apply here. Writes only a licence that is the rule's (``rule_owned``: none,
+    'unknown', or one the rule wrote before new facts arrived: an approved copy, a record group) -
+    never one decided anywhere else. Network-free (copyright_calculator)."""
     try:
-        from src.extraction.copyright_calculator import determine_license
+        from src.extraction.copyright_calculator import apply_license
 
-        status, notes = determine_license(entry)
+        apply_license(entry, entry.get("BibliographyID") or "")
     except (
         Exception
     ) as e:  # noqa: BLE001 - a license refresh must never break resolution
@@ -673,10 +677,6 @@ def _refresh_license(entry: Dict) -> None:
             "re-run Phase 3 after checking copyright_calculator",
             type(e).__name__,
         )
-        return
-    if status and status != "unknown":
-        entry["license"] = status
-        entry["license_notes"] = notes
 
 
 def _resolve_archive(entry, citation, grok_client, config):
@@ -1132,7 +1132,9 @@ def _joined_author(author: Any) -> str:
 def _record_finding(entry: Dict, event: Dict) -> None:
     """Add one APPROVED find to ``source_metadata.findings`` (once per URL), with the id of the
     review event that approved it (the find's provenance) and, for a NARA record, how many page
-    scans it has (``digital_objects``: 0 = paper only, on the NARA pull list; None = unknown).
+    scans it has (``digital_objects``: 0 = paper only, on the NARA pull list; None = unknown). An
+    archive.org find carries its ``access`` (download / borrow: the licence presumption); one
+    recorded before that existed gets it now.
     """
     p = event.get("request_params") or {}
     url = event.get("endpoint", "")
@@ -1140,7 +1142,11 @@ def _record_finding(entry: Dict, event: Dict) -> None:
     if not isinstance(meta.get("findings"), list):
         meta["findings"] = []
     findings = meta["findings"]
-    if any(isinstance(f, dict) and f.get("url") == url for f in findings):
+    earlier = next(
+        (f for f in findings if isinstance(f, dict) and f.get("url") == url), None
+    )
+    if earlier is not None:
+        _set_access(earlier, event, url)
         return
     item = {
         "url": url,
@@ -1149,7 +1155,54 @@ def _record_finding(entry: Dict, event: Dict) -> None:
         "verified_by": "grok+human",
     }
     item.update(_nara_fields(p.get("download")))
+    _set_access(item, event, url)
     findings.append(item)
+
+
+_ACCESS = ("download", "borrow")
+
+
+def _set_access(item: Dict, event: Dict, url: str) -> None:
+    """Give an archive.org finding its ``access`` (owner 2026-11-27: the licence presumption) when
+    it has none: from its review event, else from the item's (cached) metadata."""
+    if item.get("source") != "archive_org" or item.get("access") in _ACCESS:
+        return
+    access = bibliography_finds.approved_details(event).get("archive_org_access")
+    if access not in _ACCESS:
+        access = _fetched_access(url)
+    if access in _ACCESS:
+        item["access"] = access
+
+
+def _fetched_access(url: str) -> Optional[str]:
+    """The access in an archive.org item's metadata, for a find queued before its review event
+    carried it. A failure leaves the finding without one (its licence falls to the term rule).
+    """
+    try:
+        access = (_archive_meta(url) or {}).get("archive_org_access")
+    except Exception as e:  # noqa: BLE001 - an approval must never break on this lookup
+        access, why = None, type(e).__name__
+    else:
+        why = "no answer" if access is None else "odd value"
+    if access in _ACCESS:
+        logger.info(
+            "OBSERV bib.find_access_backfilled url=%s access=%s",
+            scrub(url)[:120],
+            access,
+        )
+        return access
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(  # once per reason (+ every 25th): a dead item repeats every run
+        "bib",
+        "find_access_unknown",
+        key=(why,),
+        note="its licence was not presumed from the Internet Archive; re-run Phase 3 once "
+        "archive.org answers for this item, or set the licence by hand if the item is gone",
+        url=scrub(url)[:120],
+        why=why,
+    )
+    return None
 
 
 _VISION_VERDICTS = ("match", "unsure", "unchecked")  # what a queued NARA find can carry
