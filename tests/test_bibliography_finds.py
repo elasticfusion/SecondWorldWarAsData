@@ -123,10 +123,10 @@ def _run(tmp_path, config=None):
 def _search(urls):
     return patch.object(
         br,
-        "_search_online_sources",
-        # the real call: (entry, verbatim, search_text, title, grok_client, config)
+        "_search_in_order",
+        # the real call: (entry, kind, verbatim, search_text, title, grok_client, config)
         side_effect=lambda entry, *a: (
-            br._queue_found(entry, urls, "q", a[3], a[4]) or urls[0]
+            br._queue_found(entry, urls, "q", a[4], a[5]) or urls[0]
         ),
     )
 

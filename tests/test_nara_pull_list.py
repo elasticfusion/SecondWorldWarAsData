@@ -206,7 +206,7 @@ def test_the_resolver_binds_a_scan_and_does_not_search(tmp_path):
     f = tmp_path / "bib_1.json"
     f.write_text(json.dumps(_locate(A)))
     scans = {A: [_scan_row(A, "NARA-RG407-x")]}
-    with patch.object(br, "_search_online_sources") as search:
+    with patch.object(br, "_search_in_order") as search:
         stats = br.resolve_bibliography_dir(
             tmp_path,
             object(),
@@ -360,7 +360,7 @@ def test_a_bound_record_stays_held_and_unsearched_every_run(tmp_path):
         "bib_finds": {},
         "bib_scans": {A: [_scan_row(A, "NARA-RG407-x")]},
     }
-    with patch.object(br, "_search_online_sources") as search:
+    with patch.object(br, "_search_in_order") as search:
         for _ in range(3):
             stats = br.resolve_bibliography_dir(tmp_path, object(), dict(cfg))
             assert stats["held_unprocessed"] == 1

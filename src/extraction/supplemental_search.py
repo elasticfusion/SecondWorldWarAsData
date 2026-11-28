@@ -39,68 +39,6 @@ def _unreachable(service: str, op: str, e: Exception) -> None:
     service_outage.failed(service, op, type(e).__name__)
 
 
-def search_gutenberg_openserp(
-    title: str,
-    author: Optional[str] = None,
-    openserp_url: str = "http://localhost:7001",
-) -> Optional[str]:
-    """
-    Search Project Gutenberg using OpenSERP.
-
-    Returns:
-        URL if found, None otherwise (asked once per window, a miss included)
-    """
-    from src.utils.search_cache import scraped_ttl_days
-
-    return cached_answer(
-        "gutenberg_openserp",
-        f"{title}|{author or ''}",
-        lambda: _gutenberg_via_openserp(title, author, openserp_url),
-        ttl_days=scraped_ttl_days(),  # a scraped engine: empty may mean throttled, not "none"
-    )
-
-
-def _gutenberg_via_openserp(
-    title: str, author: Optional[str], openserp_url: str
-) -> Optional[str]:
-    try:
-        from src.utils.search_query_loader import render_search_queries
-
-        queries = render_search_queries(
-            "bibliography", "gutenberg", title=title, author=author or ""
-        )
-        query = (
-            queries[0]
-            if queries
-            else f"{title} {author or ''} site:gutenberg.org".strip()
-        )
-
-        from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
-
-        response = recorded_fetch(
-            "openserp",
-            f"{openserp_url}/search",
-            kind=TEXTUAL,
-            method="POST",
-            json={"query": query, "engines": ["google"]},
-            timeout=30.0,
-            result_summary_fn=lambda r: f"status={r.status_code}",
-        )
-
-        if _answered("openserp", "gutenberg_search", response):
-            results = response.json().get("results", [])
-            for result in results:
-                url = result.get("url", "")
-                if "gutenberg.org" in url:
-                    logger.info("Found on Gutenberg: %s", url)
-                    return url
-
-    except Exception as e:
-        _unreachable("openserp", "gutenberg_search", e)
-
-    return None
-
-
 def search_archive_org(
     title: str, author: Optional[str] = None, periodical: Optional[str] = None
 ) -> Optional[str]:
@@ -671,45 +609,6 @@ def _amazon_candidates(
     except Exception as e:
         _unreachable("openserp", "amazon_search", e)
     return out
-
-
-def search_openserp(
-    title: str,
-    author: Optional[str] = None,
-    openserp_url: str = "http://localhost:7001",
-) -> Optional[str]:
-    """
-    General search using OpenSERP.
-
-    Returns:
-        URL if found, None otherwise
-    """
-    try:
-        query = f'"{title}" {author or ""}'.strip()
-
-        from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
-
-        response = recorded_fetch(
-            "openserp",
-            f"{openserp_url}/search",
-            kind=TEXTUAL,
-            method="POST",
-            json={"query": query, "engines": ["google", "bing"]},
-            timeout=30.0,
-            result_summary_fn=lambda r: f"status={r.status_code}",
-        )
-
-        if _answered("openserp", "book_search", response):
-            results = response.json().get("results", [])
-            if results:
-                url = results[0].get("url")
-                logger.info("Found via OpenSERP: %s", url)
-                return url
-
-    except Exception as e:
-        _unreachable("openserp", "book_search", e)
-
-    return None
 
 
 def search_llm(

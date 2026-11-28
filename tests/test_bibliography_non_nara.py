@@ -80,7 +80,7 @@ def test_collect_verified_candidates_no_grok_accepts_all():
     assert out == ["https://archive.org/details/a", "https://archive.org/details/b"]
 
 
-def test_search_online_sources_aggregates_multiple_findings(queued_finds):
+def test_the_book_order_queues_every_verified_copy(queued_finds):
     """multiple findings per entry is OK: archive.org + gutenberg verified hits are BOTH queued for
     human review (not first-source short-circuit), and neither is written to the record.
 
@@ -108,9 +108,12 @@ def test_search_online_sources_aggregates_multiple_findings(queued_finds):
             return_value=[("https://gutenberg.org/ebooks/1", "Lorraine")],
         ),
         patch.object(br, "_verify_openserp_match", return_value=True),
+        patch.object(br, "_page_verdict", return_value=True),  # D14: the page matches
+        patch.object(br, "_archive_meta", return_value=None),
     ):
-        primary = br._search_online_sources(
+        primary = br._search_in_order(
             entry,
+            br.BOOK,
             "The Lorraine Campaign",
             "",
             "The Lorraine Campaign",
@@ -162,8 +165,8 @@ def test_unknown_title_feeds_verbatim_not_placeholder_to_sources():
             side_effect=fake_gutenberg,
         ),
     ):
-        br._search_online_sources(
-            entry, "Ltr, Cole to OCMH, 1954", "", "Unknown", None, config
+        br._search_in_order(
+            entry, br.BOOK, "Ltr, Cole to OCMH, 1954", "", "Unknown", None, config
         )
 
     # alt_title preferred over the 'Unknown' placeholder
