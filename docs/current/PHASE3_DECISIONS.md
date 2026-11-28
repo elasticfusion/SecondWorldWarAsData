@@ -70,7 +70,8 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   the term rule's), never one decided elsewhere (a person, the title pages, extraction, a scanner's statement in
   `nara_pull_list`); a change of a decided licence is logged (`OBSERV license.changed`). Facts that decide a licence
   (`license_origin`, `record_group`, `record_group_source`, `source_metadata`) are never taken from extraction
-  output. Only public files are offered for download. Snapshot 2026-11-28: no record changes yet (no approved find
+  output. No answer from archive.org (an outage, a deleted item) sets no `access` and no presumption: the term rule
+  stands until a download is actually identified (owner 2026-11-28). Only public files are offered for download. Snapshot 2026-11-28: no record changes yet (no approved find
   carries `access` until finds are approved again).
 - **D11** - a NARA entry with no scanned pages gets a status of its own (`reference_identified`), for human
   follow-up.
