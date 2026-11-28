@@ -69,7 +69,13 @@ def test_the_resolvers_pick_the_order_of_their_kind(monkeypatch):
 
 def test_gutenberg_is_skipped_for_a_work_in_copyright(monkeypatch):
     calls = _record_order(monkeypatch)
-    entry = {"citation": {"author_death_date": "2001-01-01", "title": "T"}}
+    entry = {
+        "citation": {
+            "author_death_date": "2001-01-01",
+            "publication_country": "GBR",
+            "title": "T",
+        }
+    }
     br._search_in_order(entry, br.BOOK, "v", "st", "T", object(), {})
     assert "gutenberg" not in calls
     calls.clear()

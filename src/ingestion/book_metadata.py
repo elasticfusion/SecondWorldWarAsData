@@ -36,7 +36,6 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from src.utils import grok_models
@@ -69,26 +68,17 @@ HINT_CHARS = 3000
 # A value may come from the validation page (untrusted web content) only for these; the year, the
 # publisher and the edition are the document's own (a site footer "(c) 1997" is not the book's).
 _HINTABLE = ("title", "author", "series")
-_US_TERM_YEARS = (
-    96  # published works: 95-year U.S. term, public domain from the year after
-)
 _IMPRINT_LINE_CHARS = 160  # an imprint line; a longer line is a paragraph of prose
 # A U.S. Government imprint (17 U.S.C. 105: a work of the U.S. Government is not copyrighted), as
 # the title page or its back prints it: the government's printer and its sales agent, which put
 # their name on every federal publication they print or sell, or a federal history office as
 # publisher. Matched only on the title pages, on a short imprint line - never on a sentence of the
 # text ("I thank the Center of Military History ...").
-_US_GOVERNMENT_IMPRINT = re.compile(
-    r"\bsuperintendent of documents\b"
-    r"|\b(?:u\.?\s?s\.?\s)?government (?:printing|publishing) office\b"
-    r"|\bu\.?\s?s\.?\s?g\.?\s?p\.?\s?o\.?\b"
-    r"|\b(?:center|office of the chief|office) of (?:military|air force|naval|army) history\b"
-    r"|\bnaval history (?:and heritage command|division)\b|\bnaval historical center\b"
-    r"|\bhistory and museums division, headquarters,? u\.?\s?s\.? marine corps\b"
-    r"|\bhistorical (?:branch|division)\b[^\n]{0,40}\b(?:marine corps|war department)\b"
-    r"|\bcmh pub\b",
-    re.IGNORECASE,
-)
+# the U.S. Government imprint: ONE pattern (copyright_calculator)
+from src.extraction.copyright_calculator import (
+    US_GOVERNMENT_IMPRINT as _US_GOVERNMENT_IMPRINT,
+)  # noqa: E402
+
 # A copyright / first-publication statement around a year ("First Printed 1951", "Copyright 1951",
 # "(c) 1951", "Published 1951"): a year anywhere else ("the 1900 census") is not the book's date.
 _YEAR_STATEMENT = r"(?:copyright|©|\(c\)|first (?:printed|published|printing|edition)|published|printed)\W{0,3}(?:[^\n]{0,40}?\W)?"
@@ -100,10 +90,10 @@ _COPYRIGHT_NOTICE = re.compile(
 _NOT_COPYRIGHTED = re.compile(
     r"\bnot (?:subject to|protected by) copyright\b|\bpublic domain\b"
 )
-_SHARED_IMPRINT = re.compile(
-    r"\bin (?:cooperation|association|collaboration|conjunction) with\b"
-    r"|\bco-?published\b|\breprint(?:ed)? (?:of|by|from|with)\b"
-)
+from src.extraction.copyright_calculator import (
+    SHARED_IMPRINT as _SHARED_IMPRINT,
+)  # noqa: E402
+
 _IMAGE_PARAGRAPH = re.compile(r"^\s*!\[[^\n]*$", re.MULTILINE)
 _PAGE_SEPARATOR = re.compile(r"^\d+-{48}$", re.MULTILINE)
 _PAGE_LABEL = re.compile(r"^\[page \d+\]$", re.MULTILINE)
@@ -394,10 +384,9 @@ def _words_of(name: str, value: str, quote: str) -> bool:
 
 
 def _year_rejection(value: str, quote: str) -> str:
-    if (
-        not re.fullmatch(r"\d{4}", value)
-        or not 1450 <= int(value) <= datetime.now().year
-    ):
+    from src.extraction.copyright_calculator import parse_year
+
+    if not re.fullmatch(r"[0-9]{4}", value, re.ASCII) or parse_year(value) is None:
         return "not a year"
     if not re.search(_YEAR_STATEMENT + re.escape(value) + r"\b", _normal(quote)):
         return "not a copyright or first-publication statement"
@@ -437,8 +426,14 @@ def license_for(titles: str, year: Optional[str]) -> Tuple[str, str]:
         if conflict:
             return "", f'the imprint names "{imprint}" but {conflict}: a person decides'
         return "public_domain", f'U.S. Government work: the imprint names "{imprint}"'
-    if year and year.isdigit():
-        if int(year) <= datetime.now().year - _US_TERM_YEARS:
+    from src.extraction.copyright_calculator import (
+        parse_year,
+        us_publication_term_ended,
+    )
+
+    pub = parse_year(year)
+    if pub:
+        if pub <= 1977 and us_publication_term_ended(pub):
             return (
                 "public_domain",
                 f"first published {year}: the U.S. 95-year term has ended",
