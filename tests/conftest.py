@@ -147,7 +147,8 @@ def untraced():
     line with sys.settrace (190x slower on html2text: 0.26 s -> 48 s), so tracing is paused while
     the test runs and restored after. Lines run here are not counted as covered; threads the test
     starts stay traced; a debugger's breakpoints in the test do not fire. With COVERAGE_CORE=sysmon
-    (sys.monitoring, not settrace) this is a no-op: keep the timing budget, do not raise it."""
+    (sys.monitoring, not settrace) this is a no-op: keep the timing budget, do not raise it.
+    """
     import sys
 
     before = sys.gettrace()  # this thread's tracer (the test runs on it)
