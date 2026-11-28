@@ -2121,7 +2121,7 @@ both: count the books and chapters affected (local, read-only).
   Grok error or without a client; every other verifier fails closed.
 
 #### Older backlog - MED list
-- **[MED · provenance/copyright] Copyright date rules have off-by-one and stale-cutoff errors (found 2026-11-06).**
+- **FIXED IN CODE, NOT YET VALIDATED (2026-11-27, D10: one term rule in `copyright_calculator.status_for`, used by `determine_license`, `supplemental_advanced` and `book_metadata.license_for`; a term ends at the END of its last year; US works published before 1978: 95 years from publication (the cutoff moves with the year), not life + 70; a publication year alone now decides a US work; `tests/test_copyright_term.py` pins the boundaries. QA: on the next Phase 3 run, count records whose `license` changed and spot-check a 1930 and a 1931 publication.) [MED · provenance/copyright] Copyright date rules have off-by-one and stale-cutoff errors (found 2026-11-06).**
   Not verified by a lawyer; these are code-vs-stated-rule mismatches against `docs/current/core/copyright/`.
     - `src/extraction/copyright_calculator.py`: for a US work with an unknown death date, only `pub_year < 1928` is
       treated as public domain. That hardcoded cutoff has gone stale: works from 1928–1930 have since entered the public

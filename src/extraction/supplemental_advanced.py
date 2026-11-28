@@ -136,57 +136,61 @@ def get_author_death_date(author: str, grok_client: Any) -> Optional[str]:
 
 
 def _extract_pub_year(pub_date: str) -> Optional[int]:
-    """Extract publication year from date string."""
-    if pub_date and pub_date != "UNKNOWN":
-        try:
-            return int(pub_date.split("-")[0])
-        except (ValueError, IndexError):
-            pass
-    return None
+    """Extract publication year from date string (the one strict parser: copyright_calculator)."""
+    from src.extraction.copyright_calculator import parse_year
+
+    return parse_year(pub_date)
 
 
 def _is_us_government_work(publisher: str) -> bool:
-    """Check if publisher is a US Government entity."""
-    publisher_lower = publisher.lower() if publisher else ""
-    return any(
-        term in publisher_lower
-        for term in ["u.s. government", "us government", "government printing"]
-    )
+    """Check if publisher is a US Government entity (the one pattern: copyright_calculator)."""
+    from src.extraction.copyright_calculator import us_government_publisher
+
+    return us_government_publisher(publisher)
 
 
 def _check_death_plus_70(
     author_death_date: Optional[str], current_year: int
 ) -> tuple[str, str]:
-    """Check copyright based on author death + 70 years. Returns (status, basis)."""
-    if author_death_date and author_death_date != "UNKNOWN":
-        death_year = int(author_death_date.split("-")[0])
-        expiration_year = death_year + 70
-        if current_year >= expiration_year:
-            return (
-                "public_domain",
-                f"Author death + 70 years expired ({expiration_year})",
-            )
-        return "copyright", f"Under copyright until {expiration_year}"
-    return "copyright", "Author death date unknown"
+    """Life + 70 (UK / EU): the one term rule (copyright_calculator.status_for). Returns (status,
+    basis); an unknown death date is presumed in copyright, as before."""
+    from src.extraction.copyright_calculator import (
+        UNKNOWN,
+        parse_death_year,
+        status_for,
+    )
+
+    status, basis, _ = status_for(
+        None, parse_death_year(author_death_date), "GBR", current_year
+    )
+    return (
+        ("copyright", "Author death date unknown")
+        if status == UNKNOWN
+        else (status, basis)
+    )
 
 
 def _determine_usa_copyright(
     pub_year: Optional[int], author_death_date: Optional[str], current_year: int
 ) -> tuple[str, str]:
-    """Determine USA copyright status. Returns (status, basis)."""
-    if pub_year and pub_year < 1928:
-        return "public_domain", "Published before 1928"
+    """United States: the one term rule (copyright_calculator.status_for). Returns (status, basis);
+    a post-1977 work with no death date is presumed in copyright, as before."""
+    from src.extraction.copyright_calculator import (
+        UNKNOWN,
+        parse_death_year,
+        status_for,
+    )
 
-    if pub_year and 1928 <= pub_year <= 1977:
-        expiration_year = pub_year + 95
-        if current_year >= expiration_year:
-            return "public_domain", f"95 years expired ({expiration_year})"
-        return "copyright", f"Under copyright until {expiration_year}"
-
-    if pub_year and pub_year > 1977:
-        return _check_death_plus_70(author_death_date, current_year)
-
-    return "unknown", ""
+    if not pub_year:
+        return "unknown", ""
+    status, basis, _ = status_for(
+        pub_year, parse_death_year(author_death_date), "USA", current_year
+    )
+    return (
+        ("copyright", "Author death date unknown")
+        if status == UNKNOWN
+        else (status, basis)
+    )
 
 
 def determine_copyright_status(

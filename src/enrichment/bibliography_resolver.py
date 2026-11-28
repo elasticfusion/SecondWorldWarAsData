@@ -137,8 +137,8 @@ ARCHIVE_TYPES = {
     "war diary",
 }
 
-BOOK_TYPES = {"book", "monograph", "unit history"}
-ARTICLE_TYPES = {"journal article", "periodical", "newspaper article"}
+# the published-work types: ONE list, shared with the copyright rule
+from src.extraction.copyright_calculator import ARTICLE_TYPES, BOOK_TYPES  # noqa: E402
 
 
 def _apply_local_holding(entry: Dict[str, Any], holdings: Any) -> bool:
@@ -968,11 +968,19 @@ _SEARCH_ORDER = {
 
 
 def _in_copyright(entry: Dict) -> bool:
-    """The copyright rule (copyright_calculator) says the work is still in copyright."""
+    """The work is CERTAINLY still in copyright (copyright_calculator.certainly_protected): a US
+    work of 1931-1963 may never have been renewed, so it is searched on Gutenberg."""
     try:
-        from src.extraction.copyright_calculator import determine_license
+        from src.extraction import copyright_calculator as cc
 
-        return determine_license(entry)[0] == "copyright"
+        citation = entry.get("citation") or {}
+        if cc.determine_license(entry)[0] != cc.COPYRIGHT:
+            return False
+        return cc.certainly_protected(
+            cc.parse_year(citation.get("publication_date")),
+            cc.parse_year(citation.get("author_death_date")),
+            citation.get("publication_country") or "USA",
+        )
     except Exception as e:  # noqa: BLE001 - unknown: searched, like an unknown status
         logger.warning(
             "OBSERV bib.copyright_check_failed err=%s status=warn - Gutenberg is searched as for "
