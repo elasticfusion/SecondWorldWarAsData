@@ -13,6 +13,9 @@ os.environ.setdefault("WIKIMEDIA_MIN_INTERVAL_SECONDS", "0")
 os.environ.setdefault("PHASE2_REFERENCE_LOOKUPS", "0")
 # Phase-0 translation is ON by default (production); tests that exercise it set it themselves
 os.environ.setdefault("PHASE0_TRANSLATE", "0")
+# Open Library book data (src/enrichment/book_editions) reaches the network: off unless a test turns
+# it on and mocks it
+os.environ.setdefault("OPEN_LIBRARY_LOOKUPS", "0")
 # small batches are answered live in production (batch.min_requests); tests batch everything
 os.environ.setdefault("BATCH_MIN_REQUESTS", "0")
 
