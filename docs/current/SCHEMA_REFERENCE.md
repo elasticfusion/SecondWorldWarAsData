@@ -1,7 +1,7 @@
 # JSON Schema Reference
 
 **Last Updated:** 2026-11-20
-**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-11-27: places 2.31, equipment 2.31, people_groups 2.30, bibliography 2.33, images 2.29, people 2.28, casualties 2.27, maps 2.27, source_section 2.26, events/dates/weather/logistics 2.25, map_features 2.24) — there is no single global number
+**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-11-27: places 2.31, equipment 2.31, people_groups 2.30, bibliography 2.34, images 2.29, people 2.28, casualties 2.27, maps 2.27, source_section 2.26, events/dates/weather/logistics 2.25, map_features 2.24) — there is no single global number
 
 > **Equipment 2.29+ (2026-11-07):** `identity_scope` (specific | generic | unresolved) decides enrichment: generic mentions are kept but never searched; named vessels are resolved to one ship by date (`identity_resolution`). Images are Phase 3 only, and an image counts as attached only when `images[].vision_check == "verified"` (`vision_verified: true`).
 
@@ -596,6 +596,7 @@ Note: Images use `Sub-eventID` (hyphen) and `Sub-event_Name` (hyphen). No `event
   "archive_physical_address": null,
   "record_group": null,
   "record_group_source": null,
+  "editions": null,
   "license": "public_domain|...",
   "license_notes": "...",
   "copyright_status": {
@@ -630,7 +631,7 @@ Note: Images use `Sub-eventID` (hyphen) and `Sub-event_Name` (hyphen). No `event
 }
 ```
 
-Note: `source_metadata` is open (provenance keys vary by source); `findings`, `bookseller` and `bookseller_searched_at` are modeled (2.30). `record_group` (2.33) is the NARA record group number and `record_group_source` how it was found (`cited` in the citation's reference, or `pattern`: inferred from its words, a signal rather than the source's statement); `archive_reference_number` keeps the full reference (entry, box, file) and `archive_physical_address` is where NARA's own index says the group is held (`config/nara_record_groups.yaml`). `held_in_corpus` (2.32) says the cited work is in the corpus: the defining copy we hold (a PDF first) and the notes whose links matched it (`src/extraction/bibliography_corpus`). `merged_from` (2.31) lists the BibliographyIDs of records combined into this one (same footnote text); a reference to one of them resolves here. A `bookseller` listing is a pointer to buy, never an online copy: it is not in `resource_urls`, and its URL must be the canonical `https://www.amazon.com/dp/<10-char ASIN>`. `BibliographyID` and `title` are required. Bibliography uses `Sub-eventID` (hyphen) in mentions. The output `availability` enum is `online|offline|archive|unknown`. The extraction-time schema (`src/json_schemas.py`) uses `MaterialID` per item, while the consolidated output uses `BibliographyID`.
+Note: `source_metadata` is open (provenance keys vary by source); `findings`, `bookseller` and `bookseller_searched_at` are modeled (2.30). `editions` (2.34) lists every edition of the cited work found and where (`found_in`: the copy we hold, an approved online copy, Open Library's book data, a bookseller listing); an ISBN is only on the edition it came from (most cited works predate ISBNs), and `cited` marks the edition of the citation's publication year. `record_group` (2.33) is the NARA record group number and `record_group_source` how it was found (`cited` in the citation's reference, or `pattern`: inferred from its words, a signal rather than the source's statement); `archive_reference_number` keeps the full reference (entry, box, file) and `archive_physical_address` is where NARA's own index says the group is held (`config/nara_record_groups.yaml`). `held_in_corpus` (2.32) says the cited work is in the corpus: the defining copy we hold (a PDF first) and the notes whose links matched it (`src/extraction/bibliography_corpus`). `merged_from` (2.31) lists the BibliographyIDs of records combined into this one (same footnote text); a reference to one of them resolves here. A `bookseller` listing is a pointer to buy, never an online copy: it is not in `resource_urls`, and its URL must be the canonical `https://www.amazon.com/dp/<10-char ASIN>`. `BibliographyID` and `title` are required. Bibliography uses `Sub-eventID` (hyphen) in mentions. The output `availability` enum is `online|offline|archive|unknown`. The extraction-time schema (`src/json_schemas.py`) uses `MaterialID` per item, while the consolidated output uses `BibliographyID`.
 
 ---
 

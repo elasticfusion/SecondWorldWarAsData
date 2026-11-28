@@ -14,6 +14,7 @@ import logging
 import os
 import html
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -186,13 +187,7 @@ def resolve_bibliography_entry(
     # therefore re-attempt those. A genuinely resolved entry carries resource_urls.
     if entry.get("resource_urls"):
         return _already_has_a_copy(entry, grok_client, config or {})
-
-    # Best resolution: we ALREADY HOLD the cited source (e.g. MS # B-405 ->
-    # B405.pdf). Short-circuit before any online search. Distinguish PROCESSED
-    # holdings (ingested content exists -> resolved) from raw UNPROCESSED staging
-    # files (we have the source but it still needs the pipeline -> held_unprocessed,
-    # NOT a clean resolution).
-    if _apply_local_holding(entry, (config or {}).get("holdings_index")):
+    if _held_here(entry, config or {}):
         return entry
 
     # Guard: narrative prose misclassified as a document reference should not be
@@ -232,15 +227,83 @@ def resolve_bibliography_entry(
 def _bookseller_if_nothing_found(
     entry, result, doc_type, nara_ok, grok_client, cfg
 ) -> None:
-    """A bookseller listing only when all else failed (owner 2026-11-25, D13-Q3)."""
-    if not (result and result[0]):
+    """A book's editions (D13-Q4 / D13-Q5), then a bookseller listing only when all else failed:
+    no copy and no edition data (owner 2026-11-25, D13-Q3: Amazon "if all else fails, to collect
+    ISBN")."""
+    _book_editions(entry, doc_type, nara_ok, cfg)
+    if not (result and result[0]) and not _has_edition_data(entry):
         _maybe_bookseller(entry, doc_type, nara_ok, grok_client, cfg)
 
 
+def _is_published_work(entry: Dict, doc_type: str, nara_ok: bool) -> bool:
+    return doc_type in BOOK_TYPES or _untyped_published_work(entry, doc_type, nara_ok)
+
+
+def _book_editions(entry: Dict, doc_type: str, nara_ok: bool, cfg: Dict) -> None:
+    """Log the book's editions: the held copy's, then Open Library's (once per search window,
+    ``source_metadata.open_library_searched_at``; not stamped when it was down), then mark the cited
+    one. Never stops the resolution."""
+    if not _is_published_work(entry, doc_type, nara_ok):
+        return
+    from src.enrichment import book_editions
+    from src.utils import service_outage
+
+    try:
+        book_editions.from_held(entry)
+        meta = entry.get("source_metadata")
+        if not isinstance(meta, dict):
+            meta = entry["source_metadata"] = {}
+        if cfg.get("search_open_library", True) and not _searched_recently(
+            meta.get("open_library_searched_at")
+        ):
+            with service_outage.watch() as outages:
+                book_editions.from_open_library(entry)
+            if not outages:
+                meta["open_library_searched_at"] = int(time.time())
+        book_editions.mark_cited(entry)
+    except BatchModeCollecting:
+        raise
+    except Exception as e:  # noqa: BLE001 - optional book data
+        observe_warn(
+            "bibliography",
+            "editions_failed",
+            note="the edition lookup failed for this record; its resolution is kept and the "
+            "lookup is repeated next run. Check Open Library's status",
+            error=type(e).__name__,
+        )
+
+
+def _has_edition_data(entry: Dict) -> bool:
+    """Any edition other than a bookseller listing is known."""
+    return any(
+        isinstance(e, dict) and e.get("found_in") != "amazon"
+        for e in entry.get("editions") or []
+    )
+
+
+def _held_here(entry: Dict, config: Dict) -> bool:
+    """We ALREADY HOLD the cited source (e.g. MS # B-405 -> B405.pdf): resolved before any online
+    search (PROCESSED holdings -> resolved; raw UNPROCESSED staging files -> held_unprocessed, NOT a
+    clean resolution); the copy we hold is an edition too (D13-Q5)."""
+    if not _apply_local_holding(entry, config.get("holdings_index")):
+        return False
+    _log_editions(entry, config)
+    return True
+
+
+def _log_editions(entry: Dict, config: Dict) -> None:
+    """``_book_editions`` for a record whose kind is read from the record itself."""
+    doc_type = ((entry.get("citation") or {}).get("document_type") or "").lower()
+    _book_editions(
+        entry, doc_type, _is_nara_searchable(entry, _entry_verbatim(entry)), config
+    )
+
+
 def _already_has_a_copy(entry: Dict, grok_client: Any, config: Dict) -> Dict:
-    """An entry with an online copy is resolved (no bookseller listing: that is for a book nothing
-    else found, D13-Q3)."""
+    """An entry with an online copy is resolved; a book still logs its editions (no bookseller
+    listing: that is for a book nothing else found, D13-Q3)."""
     entry["search_status"] = "resolved"
+    _log_editions(entry, config)
     return entry
 
 
@@ -276,7 +339,7 @@ def _wants_bookseller(entry: Dict, doc_type: str, nara_ok: bool, config: Dict) -
     meta = entry.get("source_metadata") or {}
     if meta.get("bookseller") or _searched_recently(meta.get("bookseller_searched_at")):
         return False
-    return doc_type in BOOK_TYPES or _untyped_published_work(entry, doc_type, nara_ok)
+    return _is_published_work(entry, doc_type, nara_ok)
 
 
 def _untyped_published_work(entry: Dict, doc_type: str, nara_ok: bool) -> bool:
@@ -332,6 +395,9 @@ def _find_bookseller(entry: Dict, grok_client: Any, config: Dict) -> None:
     if urls:
         listing = {"url": urls[0], "source": "amazon", "kind": "bookseller"}
         meta["bookseller"] = [listing]
+        from src.enrichment import book_editions
+
+        book_editions.from_listing(entry, urls[0])
         meta.setdefault("findings", []).append(dict(listing))
         logger.info("OBSERV bib.bookseller_found source=amazon url=%s", urls[0][:120])
     else:
@@ -521,15 +587,18 @@ def _apply_approved(entry: Dict, approved: list) -> None:
     """Write the approved finds onto the record: the first is the primary copy (``search_source``,
     ``availability``, the PDF link it brought), the rest are further ``resource_urls``.
     """
+    from src.enrichment import book_editions
+
     for n, event in enumerate(approved):
         p = event.get("request_params") or {}
         url = event.get("endpoint", "")
+        meta = bibliography_finds.approved_details(event)
         if n == 0:
-            meta = bibliography_finds.approved_details(event)
             _apply_resolved_url(entry, url, str(p.get("search_source") or ""), meta)
         elif url not in entry.setdefault("resource_urls", []):
             entry["resource_urls"].append(url)
         _record_finding(entry, event)
+        book_editions.from_online_copy(entry, url, meta)  # the copy's edition (D13-Q2)
     if _paper_only(entry):
         entry["availability"] = (
             "archive"  # described by NARA, held on paper: pull it there
@@ -2340,10 +2409,28 @@ _citation_key = citation_key
 
 
 def _reuse_cached_resolution(data: Dict[str, Any], cached: Dict[str, Any]) -> None:
-    """Copy resolution fields from a prior identical citation onto ``data``."""
+    """Copy resolution fields from a prior identical citation onto ``data`` (copies: the two
+    records are written separately). Its edition-lookup stamp is not copied: this record logs its
+    own editions (its own held copy; the Open Library answers are cached, so no new request).
+    """
+    import copy
+
     for fld in _REUSE_FIELDS:
         if fld in cached:
-            data[fld] = cached[fld]
+            data[fld] = copy.deepcopy(cached[fld])
+    meta = data.get("source_metadata")
+    if isinstance(meta, dict):
+        meta.pop("open_library_searched_at", None)
+    from src.enrichment import book_editions
+
+    for e in (
+        cached.get("editions") or []
+    ):  # the copies and listing it reuses are editions too
+        if isinstance(e, dict) and e.get("found_in") in (
+            book_editions.ONLINE,
+            book_editions.AMAZON,
+        ):
+            book_editions.add(data, copy.deepcopy(e))
 
 
 # runs with its search sources down (each within 30 days of the last) -> also human review (1.2f)
@@ -2392,9 +2479,27 @@ def _process_bib_file(
 
 
 def _fully_resolved(data: Dict[str, Any], config: Dict) -> bool:
-    """Resolved with an actual online copy (resource_urls): nothing left to search (a bookseller
-    listing is only for a book no source has, D13-Q3)."""
-    return bool(data.get("search_status") == "resolved" and data.get("resource_urls"))
+    """Resolved with an actual online copy (resource_urls), and a book's editions looked up within
+    the window: nothing left to do (a bookseller listing is only for a book no source has, D13-Q3).
+    """
+    return bool(
+        data.get("search_status") == "resolved"
+        and data.get("resource_urls")
+        and not _needs_editions(data, config)
+    )
+
+
+def _needs_editions(data: Dict[str, Any], config: Dict) -> bool:
+    """A published work whose editions were not looked up within the window (D13-Q4)."""
+    doc_type = ((data.get("citation") or {}).get("document_type") or "").lower()
+    nara_ok = _is_nara_searchable(data, _entry_verbatim(data))
+    return (
+        bool(config.get("search_open_library", True))
+        and _is_published_work(data, doc_type, nara_ok)
+        and not _searched_recently(
+            (data.get("source_metadata") or {}).get("open_library_searched_at")
+        )
+    )
 
 
 def _waiting_for_review(data: Dict[str, Any], index: Any) -> bool:
@@ -2547,6 +2652,7 @@ def _resolve_or_reuse(
         cached = None
     if cached is not None and not data.get("resource_urls"):
         _reuse_cached_resolution(data, cached)
+        _log_editions(data, config or {})
     elif cached is not None:
         # already has its own copy: another record's resolution never replaces it; it is
         # resolved on its own and is a fresh resolution, not a reuse

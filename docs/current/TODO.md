@@ -2023,7 +2023,12 @@ both: count the books and chapters affected (local, read-only).
   `findings[].kind` and `bookseller_searched_at` (additive; versions are soft-coded in
   `ENTITY_SCHEMA_VERSIONS`, the pin, history snapshot and docs are the other steps). Owner
   2026-11-20: the affiliate link, BookFinder link and Open Library ISBN/edition are future
-  features, not planned work. Was: LOW - a bookseller listing can be stored as an "online copy", and no book data is taken from it.
+  features, not planned work. UPDATE: Open Library ISBN/edition is now BUILT, NOT YET VALIDATED (owner 2026-11-25,
+  D13-Q4 / D13-Q5, 2026-11-27: `src/enrichment/book_editions.py`, bibliography 2.34 `editions`; every edition found -
+  held copy, approved online copy, Open Library, Amazon listing - with where it was found; an ISBN only on the edition it
+  came from; `cited` = the citation's year; Amazon now runs only when there is no copy AND no edition data. QA: on the
+  next Phase 3 run, check the editions of a few known books - e.g. Harrison, Cross-Channel Attack: the 1951 Army
+  edition cited, no ISBN on it, the Konecky reprint's ISBN on the reprint). Was: LOW - a bookseller listing can be stored as an "online copy", and no book data is taken from it.
   Nothing in the resolver reads Amazon (or any bookseller) pages for ISBN, publisher or edition, and an
   Amazon listing that passes the title-level Grok check is stored like a digitized copy. Owner
   (2026-11-17): Amazon is wanted (affiliate links, below), so `amazon.com` was REMOVED from

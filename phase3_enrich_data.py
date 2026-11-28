@@ -888,6 +888,7 @@ def _bibliography_resolve_config(config: dict) -> dict:
         "search_gutenberg": supplemental.get("search_gutenberg", True),
         "search_archive_org": supplemental.get("search_archive_org", True),
         "llm_search": supplemental.get("llm_search", True),
+        "search_open_library": supplemental.get("search_open_library", True),
         "use_openserp": supplemental.get("use_openserp", False),
         "openserp_url": config.get("external_maps", {}).get(
             "openserp_url", "http://localhost:7001"

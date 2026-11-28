@@ -212,6 +212,7 @@ def test_resolve_config_is_built_once_and_carries_every_search_flag():
         "search_gutenberg": False,
         "search_archive_org": True,
         "llm_search": False,
+        "search_open_library": True,  # default on (D13-Q4)
         "use_openserp": True,
         "openserp_url": "http://o:1",
     }

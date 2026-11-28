@@ -122,6 +122,51 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
         # the NARA record group number (D12, owner 2026-11-25); archive_reference_number keeps the
         # full reference (the entry / box / file a pull needs)
         "record_group": {"type": ["integer", "null"], "minimum": 1, "maximum": 999},
+        # every edition of the cited work found (D13-Q4 / D13-Q5, src/enrichment/book_editions): an
+        # ISBN belongs to the edition it was found on; cited = the edition of the citation's year
+        "editions": {
+            "type": ["array", "null"],
+            "maxItems": 60,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["found_in", "found_at"],
+                "properties": {
+                    "found_in": {
+                        "type": "string",
+                        "enum": ["held", "online", "open_library", "amazon"],
+                    },
+                    "source_url": {"type": ["string", "null"], "maxLength": 500},
+                    "title": {"type": ["string", "null"], "maxLength": 300},
+                    "publisher": {"type": ["string", "null"], "maxLength": 300},
+                    "year": {
+                        "type": ["integer", "null"],
+                        "minimum": 1500,
+                        "maximum": 2100,
+                    },
+                    "publish_date": {"type": ["string", "null"], "maxLength": 300},
+                    "isbn_10": {
+                        "type": ["array", "null"],
+                        "maxItems": 5,
+                        "items": {"type": "string", "pattern": "^[0-9]{9}[0-9X]$"},
+                    },
+                    "isbn_13": {
+                        "type": ["array", "null"],
+                        "maxItems": 5,
+                        "items": {"type": "string", "pattern": "^[0-9]{13}$"},
+                    },
+                    "edition_name": {"type": ["string", "null"], "maxLength": 300},
+                    "physical_format": {"type": ["string", "null"], "maxLength": 300},
+                    "pages": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": 100000,
+                    },
+                    "found_at": {"type": "integer"},
+                    "cited": {"type": ["boolean", "null"]},
+                },
+            },
+        },
         # how it was found: written in the citation's reference, or inferred by a pattern
         "record_group_source": {
             "type": ["string", "null"],
