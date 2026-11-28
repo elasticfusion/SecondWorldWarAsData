@@ -61,13 +61,6 @@ def test_an_empty_gutendex_answer_is_asked_once(http):
     assert http.calls == ["gutendex"]
 
 
-def test_an_empty_gutenberg_openserp_search_is_asked_once(http):
-    http.answers = [_resp(200, {"results": []})]
-    assert ss.search_gutenberg_openserp("Some Title Here") is None
-    assert ss.search_gutenberg_openserp("Some Title Here") is None
-    assert http.calls == ["openserp"]
-
-
 def test_an_empty_archive_metadata_answer_is_asked_once(http):
     http.answers = [_resp(404)]
     assert ss.fetch_archive_org_metadata("gone") is None
@@ -152,7 +145,7 @@ def test_a_scraped_engines_empty_answer_is_kept_for_the_shorter_window(
         lambda k, v, ttl_days=30: seen.append(ttl_days) or real(k, v, ttl_days),
     )
     http.answers = [_resp(200, {"results": []})]
-    assert ss.search_gutenberg_openserp("Some Title Here") is None
+    assert ss.search_amazon_candidates("Some Title Here", openserp_url="http://s") == []
     assert seen == [sc.scraped_ttl_days({})] and seen[0] < sc.answer_ttl_days({})
 
 

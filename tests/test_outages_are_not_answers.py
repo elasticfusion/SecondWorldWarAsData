@@ -67,9 +67,7 @@ def fetch(monkeypatch):
     "fn,args,service",
     [("search_gutenberg_candidates", ("A Long Enough Title",), "gutendex"),
      ("search_archive_org_candidates", ("A Long Enough Title",), "archive_org"),
-     ("fetch_archive_org_metadata", ("ident",), "archive_org"),
-     ("search_openserp", ("A Long Enough Title",), "openserp"),
-     ("search_gutenberg_openserp", ("A Long Enough Title",), "openserp")],
+     ("fetch_archive_org_metadata", ("ident",), "archive_org")],
 )  # fmt: skip
 @pytest.mark.parametrize(
     "outage", [_resp(503), _resp(429), _resp(403), ConnectionError("down")]

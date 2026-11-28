@@ -325,7 +325,6 @@ Other callers use different parameters:
 | Caller | Request | Timeout | Notes |
 |---|---|---|---|
 | `bibliography_resolver._run_openserp_queries` (`:977`) | `GET /mega/search` with `engines=google,bing,duckduckgo`, `limit=5`, `mode=any` | 15 s | fixed 5 s sleep, at most 5 verifications per citation |
-| `supplemental_search.search_openserp`, `search_gutenberg_openserp` | `POST /search` | 30 s | endpoint does not exist (gap 12) |
 | `openserp_maps.search_with_openserp` (`:276`) | `./tools/search_maps` subprocess; the `/mega/search` URL is only logged | 120 s | `tools/` is not copied into the image (gap 13) |
 | health probe | `GET /health` | 3 s, single try | before every driver |
 
@@ -549,26 +548,23 @@ is moved to `output/narrative_notes/` and its bibliography file and S3 object ar
 (`_relocate_narrative_note`). Phase 2 does not consult `narrative_notes`, so a Phase 2 re-run recreates
 it and the next Phase 3 moves it again.
 
-- Archive types first identify the NARA Record Group from the alias table (`_identify_record_group`,
-  `:586`; no Grok despite its docstring) and set `archive_reference_number` plus
-  `archive_physical_address` = NARA College Park for every group. When no online copy is then found,
-  `_apply_result` applies that with `entry.update`, replacing a holding the bibliographical note set.
-- Archive types and generic entries: `_search_online_sources` (`:606`) in this order: NARA catalog (needs
-  `nara_api_key`, scoped by the deterministic Record Group from `_lookup_record_group`, which is an alias
-  table, not Grok; a verified match is stored as its catalog page `/id/<naId>` and marks the record
-  `availability: online` / `resolved` even when NARA holds no scans, the scan count is only logged),
-  OpenSERP (`_find_in_openserp`, `use_openserp`; one verified URL per entry), Archive.org
-  (advancedsearch API), Gutenberg (Gutendex API), then, only if nothing was found, the Grok "LLM search"
-  (`search_llm`, skipped in a batch collect pass, content-verified before acceptance). NARA, OpenSERP,
-  Archive.org and Gutenberg all run for every entry (no short-circuit); every verified hit goes into
-  `resource_urls` and `source_metadata.findings` (`{url, source}`; NARA and OpenSERP keep their first
-  verified hit, Archive.org and Gutenberg up to 3), and the first is the primary URL.
-- Book types (`book`, `monograph`, `unit history`): `_resolve_book` searches Archive.org, then
-  `search_gutenberg_openserp`, then `search_openserp` (both `POST /search`, which the OpenSERP server
-  does not have, so both always miss), then the LLM search. Title first, then `alt_title`. NARA is not
-  searched.
-- Article types (`journal article`, `periodical`, `newspaper article`): Archive.org only
-  (`_resolve_article_search`).
+- One search order per kind of citation (owner 2026-11-25, D13; `bibliography_resolver._SEARCH_ORDER`,
+  `_search_in_order`). A copy we hold wins first (`_apply_local_holding`). Each source is asked once (the
+  best title: `alt_title`, else the title, else the verbatim) and every verified copy is kept for review:
+  - archival records (archive types, or untyped but NARA-searchable): the record group first
+    (`_identify_record_group`, deterministic, `config/nara_record_groups.yaml`: `record_group`, the
+    reference, and the address NARA's own index gives), then NARA catalog, Archive.org, OpenSERP;
+  - books (book types, and untyped citations that are not archival: mostly published works):
+    Archive.org, Gutenberg (skipped when the copyright rule says in copyright), OpenSERP;
+  - articles: Archive.org, OpenSERP;
+  - then, only if none found a copy, the Grok "LLM search" (content-verified).
+- Every Archive.org / Gutenberg / OpenSERP find is checked against its page (D14, `_content_checked` ->
+  `_page_verdict`: an SSRF-safe fetch; Grok reads the page's title and description first, then its
+  body text, fenced as untrusted data). A mismatch drops the find; a fetch or Grok failure drops it
+  and marks the record `backend_down` (searched again, never a not-found). NARA finds are their catalog
+  record (title + series check, scan vision check). An Archive.org find carries its item metadata
+  (PDF link, page count) onto the review item.
+- A bookseller (Amazon) listing is searched only when no source found a copy (D13-Q3).
 - No book data (ISBN, edition) is taken from bookseller pages, and a bookseller listing that passes
   verification is stored like any other finding. `amazon.com` was removed from
   `config/domain_blacklist.yaml` on 2026-11-17 (owner: Amazon wanted for affiliate links); the resolver

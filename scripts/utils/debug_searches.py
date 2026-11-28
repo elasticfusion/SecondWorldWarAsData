@@ -301,30 +301,17 @@ def section_archive_org(config, grok_client):
 
 
 # =============================================================================
-# Gutenberg — uses search_gutenberg_openserp from supplemental_search.py
+# Gutenberg — uses search_gutenberg_candidates (Gutendex) from supplemental_search.py
 # =============================================================================
 
 
 def section_gutenberg(config, grok_client):
-    """Test Gutenberg search using production code path (requires OpenSERP)."""
+    """Test Gutenberg search using the production code path (Gutendex API)."""
     print("\n" + "=" * 70)
-    print("Project Gutenberg (via OpenSERP)")
+    print("Project Gutenberg (Gutendex)")
     print("=" * 70)
 
-    from src.extraction.supplemental_search import search_gutenberg_openserp
-
-    openserp_url = config.get("supplemental_material", {}).get(
-        "openserp_url", config.get("openserp", {}).get("url", "http://localhost:7001")
-    )
-
-    # Health check
-    import requests
-
-    try:
-        requests.get(f"{openserp_url}/health", timeout=3)
-    except Exception:
-        print(f"  OpenSERP not available at {openserp_url} — SKIPPING")
-        return
+    from src.extraction.supplemental_search import search_gutenberg_candidates
 
     # Sample published books (same filter as Archive.org section)
     def _is_book(d):
@@ -379,7 +366,7 @@ def section_gutenberg(config, grok_client):
         ]
 
     print(
-        f"\n  Searching up to 50 entries via search_gutenberg_openserp() (until first success):\n"
+        f"\n  Searching up to 50 entries via search_gutenberg_candidates() (until first success):\n"
     )
     found = False
     for entry in entries:
@@ -388,7 +375,8 @@ def section_gutenberg(config, grok_client):
         author = citation.get("author", [])
         author_str = author[0] if isinstance(author, list) and author else ""
         print(f"  Title: {title[:60]}")
-        url = search_gutenberg_openserp(title, author_str, openserp_url)
+        cands = search_gutenberg_candidates(title, author_str or None)
+        url = cands[0][0] if cands else None
         if url:
             print(f"    ✅ {url}")
             _confirmed_urls.append(

@@ -24,9 +24,7 @@ FORBIDDEN = {
     "sequential_search",
     "search_archive_org",
     "search_archive_org_candidates",
-    "search_gutenberg_openserp",
     "search_gutenberg_candidates",
-    "search_openserp",
     "search_llm",
     "supplemental_search",
 }
@@ -84,8 +82,6 @@ def test_apply_license_makes_no_network_or_search_call(monkeypatch):
 
     for name in (
         "search_archive_org",
-        "search_gutenberg_openserp",
-        "search_openserp",
         "search_llm",
         "search_archive_org_candidates",
         "search_gutenberg_candidates",
@@ -105,7 +101,7 @@ def test_route_one_material_leaves_resource_urls_empty_for_phase3(
 ):
     """The citation lands in the bibliography with an EMPTY resource_urls so the Phase 3 resolver
     (NARA first) is not short-circuited."""
-    for name in ("search_archive_org", "search_llm", "search_openserp"):
+    for name in ("search_archive_org", "search_llm", "search_amazon_candidates"):
         monkeypatch.setattr(
             ss, name, lambda *a, **k: pytest.fail("Phase 2 must not search")
         )
@@ -154,11 +150,11 @@ def _resolver():
 def test_llm_search_is_a_phase3_source_and_must_verify(monkeypatch):
     br = _resolver()
     monkeypatch.setattr(ss, "search_llm", lambda t, a, g: "https://example.org/doc")
-    monkeypatch.setattr(br, "_verify_url_content", lambda url, q, g: False)
+    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g: False)
     assert (
         br._find_in_llm({}, "q", "Title", "Auth", object(), {"llm_search": True}) == []
     )
-    monkeypatch.setattr(br, "_verify_url_content", lambda url, q, g: True)
+    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g: True)
     assert br._find_in_llm(
         {}, "q", "Title", "Auth", object(), {"llm_search": True}
     ) == [("https://example.org/doc", "llm")]
@@ -186,11 +182,13 @@ def test_llm_search_runs_only_when_no_other_source_found_a_copy(monkeypatch):
     monkeypatch.setattr(
         br, "_find_in_archive_org", lambda *a, **k: [("https://a/x", "archive_org")]
     )
-    br._search_online_sources({}, "verbatim", "st", "T", object(), {})
+    monkeypatch.setattr(br, "_archive_meta", lambda url: None)
+    monkeypatch.setattr(br, "_page_verdict", lambda *a: True)
+    br._search_in_order({}, br.ARCHIVAL, "verbatim", "st", "T", object(), {})
     assert calls == []  # archive.org found one -> no LLM call
 
     monkeypatch.setattr(br, "_find_in_archive_org", lambda *a, **k: [])
-    br._search_online_sources({}, "verbatim", "st", "T", object(), {})
+    br._search_in_order({}, br.ARCHIVAL, "verbatim", "st", "T", object(), {})
     assert calls == ["llm"]
 
 
@@ -232,28 +230,27 @@ def test_untyped_citation_gets_the_full_verified_search_not_an_unverified_first_
     br = _resolver()
     seen = {}
 
-    def _search(entry, verbatim, search_text, title, grok_client, config):
-        seen["called"] = (verbatim, title)
+    def _search(entry, kind, verbatim, search_text, title, grok_client, config):
+        seen["called"] = (verbatim, title, kind)
         return ("https://www.gutenberg.org/ebooks/1", "gutenberg")
 
-    monkeypatch.setattr(br, "_search_online_sources", _search)
+    monkeypatch.setattr(br, "_search_in_order", _search)
     entry = {
         "verbatim_reference": "Harrison, Cross-Channel Attack, p. 12.",
         "citation": {"title": "Cross-Channel Attack", "author": ["Harrison"]},
     }
     out = br._resolve_generic_entry(entry, entry["citation"], object(), {})
     assert out == ("https://www.gutenberg.org/ebooks/1", "gutenberg", None)
-    assert seen["called"][0].startswith("Harrison")
+    assert seen["called"][0].startswith("Harrison") and seen["called"][2] == br.BOOK
     assert not hasattr(br, "_resolve_generic")  # the unverified path is gone
 
 
 def test_book_path_falls_back_to_verified_llm_search_once(monkeypatch):
-    """The LLM fallback runs ONCE per book entry, after the title + alt_title searches (not inside
-    each search, which would pay for it twice)."""
+    """The LLM fallback runs ONCE per book entry, after every other source missed."""
     br = _resolver()
-    monkeypatch.setattr(ss, "search_archive_org", lambda *a, **k: None)
-    monkeypatch.setattr(ss, "search_gutenberg_openserp", lambda *a, **k: None)
-    monkeypatch.setattr(ss, "search_openserp", lambda *a, **k: None)
+    for name in ("archive_org", "gutenberg", "openserp"):
+        monkeypatch.setattr(br, f"_find_in_{name}", lambda *a, **k: [])
+    monkeypatch.setattr(br, "_queue_found", lambda *a, **k: None)
     calls = []
     monkeypatch.setattr(
         br,

@@ -1968,7 +1968,7 @@ both: count the books and chapters affected (local, read-only).
   (`BR:311`), replacing it with the generic College Park text. Fix: a holding location per record
   group in the lookup table, never overwrite a holding taken from the note, and leave the address
   empty when unknown.
-- **LOW - owner - search order.** Archive path and generic path (`_search_online_sources`, `BR:606`) run
+- **FIXED IN CODE, NOT YET VALIDATED (2026-11-27, D13 slice a: `bibliography_resolver._search_in_order` / `_SEARCH_ORDER`: archival NARA -> archive.org -> OpenSERP; book and untyped published work archive.org -> Gutenberg (skipped when in copyright) -> OpenSERP; article archive.org -> OpenSERP; Grok last, only when nothing was found; every verified copy kept; each source asked once; Amazon only when no copy was found. QA: compare the sources of finds per kind on the next Phase 3 run.) LOW - owner - search order.** Archive path and generic path (`_search_online_sources`, `BR:606`) run
   NARA, OpenSERP (`BR:630`), Archive.org, Gutenberg, then the Grok LLM search only if nothing was found.
   Wanted (owner, 2026-11-17): record group, NARA, Archive.org, Gutenberg, OpenSERP, Grok. OpenSERP keeps
   running even when an earlier source found a copy: a second location is wanted (no short-circuit).
@@ -1981,7 +1981,7 @@ both: count the books and chapters affected (local, read-only).
   a URL is: a digitized copy, a catalog/finding-aid record (NARA without scans), or a bookseller listing.
   The resolver also keeps only the first verified hit of NARA and of OpenSERP (Archive.org, Gutenberg:
   up to 3). Fix: a schema-defined `findings[]` item `{url, source, kind, digital_objects, verified_by}`.
-- **MED - verification strength differs by source.** NARA hits are Grok-checked on the catalog title
+- **FIXED IN CODE, NOT YET VALIDATED (2026-11-27, D14: `_content_checked` fetches each archive.org / Gutenberg / OpenSERP find safely and has Grok check the page against the citation before it is queued; a failed check drops it. NARA finds are their catalog record (title + series check, scan vision check); Grok's own search was already content-checked. Cost: one page fetch + one Grok call per find. QA: count `bib.find_content_rejected` on the next run.) MED - verification strength differs by source.** NARA hits are Grok-checked on the catalog title
   and series context (`_verify_nara_match`); Archive.org, Gutenberg and OpenSERP hits on the archive
   and generic paths are Grok-checked on the result title and URL only (`_verify_openserp_match`,
   `BR:1077`, via `_collect_verified_candidates`, `BR:864`), and accepted UNVERIFIED when there is no
@@ -1993,14 +1993,14 @@ both: count the books and chapters affected (local, read-only).
   Grok call today (NARA, Archive.org, Gutenberg, OpenSERP, each up to 3-5). Batch all candidates of one
   citation into one verify prompt (one answer per candidate). `_verify_results_batch`
   (`src/enrichment/openserp_enrichment.py`) already does this for OpenSERP enrichment but has no caller.
-- **MED - book path: Gutenberg and OpenSERP never return anything.** `_resolve_book_search`
+- **FIXED IN CODE, NOT YET VALIDATED (2026-11-27, D13 slice a: the book path uses the shared finders; the two `/search` callers were deleted.) MED - book path: Gutenberg and OpenSERP never return anything.** `_resolve_book_search`
   (`BR:1833`) calls `search_gutenberg_openserp` and `search_openserp`, which POST to `/search`, a route
   the OpenSERP server does not have (`openserp/core/server.go:207-235`; was gap 12; errors are swallowed
   at debug level). Books are in practice searched on
   Archive.org, then the Grok LLM search. (Where they do return, each hit is content-verified by
   `_verify_match` -> `_verify_url_content`.) Fix with the batch-verify entry above: route books
   through the same multi-source search as the archive path.
-- **LOW - owner - article path: add OpenSERP.** `_resolve_article_search` (`BR:1872`) searches
+- **FIXED IN CODE, NOT YET VALIDATED (2026-11-27, D13 slice a: article order archive.org -> OpenSERP -> Grok.) LOW - owner - article path: add OpenSERP.** `_resolve_article_search` (`BR:1872`) searches
   Archive.org only; many papers are on `.mil` and `.gov` / education sites that OpenSERP would find.
 - **DONE (2026-11-20, owner: "Amazon is to be added to the pipeline like archive.org and
   gutenberg; no expectation of a download") Amazon as a bibliography source.** It was in this

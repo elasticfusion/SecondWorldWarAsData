@@ -130,11 +130,11 @@ For each *.json in output/bibliography/:
 
 | `citation.document_type` | Resolver | Search Order |
 |---|---|---|
-| primary source (also "primary source document"), after action report, field order, military message, letter, memo, cable, report, journal, war diary; or `availability == "archive"` | `_resolve_archive` | deterministic RG lookup → NARA API → OpenSERP → Archive.org → Gutenberg → Grok LLM search (last, only if nothing else hit) |
-| book, monograph, unit history; or `availability == "offline"` | `_resolve_book` | Archive.org / Gutenberg / OpenSERP (title, then `alt_title`), then the Grok LLM search once |
-| journal article, periodical, newspaper article | `_resolve_article` | Archive.org (title, then `alt_title`) |
+| primary source (also "primary source document"), after action report, field order, military message, letter, memo, cable, report, journal, war diary; or `availability == "archive"` | `_resolve_archive` | record group (deterministic) → NARA API → Archive.org → OpenSERP → Grok LLM search (last, only if nothing else hit) |
+| book, monograph, unit history; or `availability == "offline"` | `_resolve_book` | Archive.org → Gutenberg (not when in copyright) → OpenSERP, each once, then the Grok LLM search once |
+| journal article, periodical, newspaper article | `_resolve_article` | Archive.org → OpenSERP → Grok LLM search |
 | no `document_type` but NARA-searchable verbatim | `_resolve_archive` | as above |
-| anything else (untyped, the common green-book case) | `_resolve_generic_entry` | the same verified multi-source search as the archive path (`_search_online_sources`) |
+| anything else (untyped, the common green-book case) | `_resolve_generic_entry` (= `_resolve_book`) | the book order: mostly published works (owner 2026-11-25, D13) |
 
 ---
 
@@ -146,61 +146,42 @@ This is the most complex path. It handles primary source documents (AARs, field 
 - Uses the entry's `verbatim_reference`, else `mentions[0].verbatim_reference` (the original endnote text)
 - Falls back to `citation.title` if no verbatim
 
-**Step 2: Identify NARA Record Group** (`_identify_record_group` -> `_identify_nara_record` -> `_lookup_record_group`)
-- If the entry has no Record Group (RG) in `archive_reference_number`: a deterministic alias lookup (`_RG_LOOKUP`, from NARA's Record Group Explorer) returns a bare label such as `RG 407`. No Grok call is made (the `grok_client` argument is unused).
-- On a hit it writes `archive_reference_number` and sets `archive_physical_address` to NARA College Park; a miss returns None.
+**Step 2: Identify NARA Record Group** (`_identify_record_group`, deterministic, never Grok)
+- A group named in `archive_reference_number` is kept; else the citation patterns of
+  `config/nara_record_groups.yaml` (D15) name one. Only a group NARA's index lists is stored.
+- Writes `record_group` (D12), `record_group_source` (`cited` / `pattern`), the prefixed reference, and
+  `archive_physical_address` from where NARA's index says the group's textual records are.
 
-**Step 3: Search for online copy** (`_search_online_sources`)
+**Step 3: Search for online copies** (`_search_in_order`, ARCHIVAL order; owner 2026-11-25, D13)
 
-Searches in order and AGGREGATES every verified hit into `resource_urls` and `source_metadata.findings` (the first is the primary `search_source`). The Grok LLM search runs only when no other source found a copy:
-
-1. **NARA Catalog API** (if API key available AND entry has NARA indicators):
-   - Checks `_is_nara_searchable()` — scans verbatim/title for keywords like "RG", "after action", "SHAEF", "journal", unit abbreviations, etc.
-   - Requires `api.nara_api_key`; scoped by the deterministic record group (`_lookup_record_group`); retries with the Grok-expanded `alt_title`
-   - Searches the NARA catalog API (`_search_nara`, `_execute_nara_query`; paced to ~10/min)
-   - Candidates are verified (`_verify_nara_hits` / `_verify_nara_match`) — asks Grok if unit AND document type match
-   - Accepts the first verified hit and caches the URL; no verified hit → caches NOT_FOUND for this query
-
-2. **OpenSERP** (if enabled):
-   - Only when `use_openserp` is set in the resolve config; uses repository-targeted query templates (`_search_openserp_archive`), with the archive reference number or the search title
-   - **Verifies via `_verify_openserp_match()`** — asks Grok if result is relevant to specific event/unit
-   - An unreachable OpenSERP marks the entry `_backend_down`; a resulting `not_found` is counted as `backend_down` in the run stats and is not queued for human review
-   - Equipment exception: photographs allowed but must be accurate model/variant
-
-3. **Archive.org**:
-   - Gated on `search_archive_org` (default true); `search_archive_org_candidates` in `src/extraction/supplemental_search.py`
-   - Verifies each candidate via `_collect_verified_candidates` — asks Grok if it matches
-
-4. **Gutenberg** (gated on `search_gutenberg`, default true; Gutendex API) and, last, the **Grok LLM search** (`llm_search`, default true; the URL is fetched and content-verified by `_verify_url_content` before it is stored; skipped in batch-collect mode)
+NARA catalog → Archive.org → OpenSERP, each asked once; every verified copy is queued for human review
+(several copies are fine). Each Archive.org / OpenSERP find is then checked against its page content
+(D14, `_content_checked`). The Grok LLM search runs only when none found a copy.
 
 **Step 4: Apply result**
-- If URL found: `resource_urls.append(url)`, `search_status = "resolved"`, `search_source = "{source}"`, `availability = "online"`, license re-derived
-- If only RG identified (no online copy): `search_status = "reference_identified"` (physical location known; a later run retries the online sources)
-- If nothing: `search_status = "not_found"`
+- A find: queued for review, `search_status = "pending"`; an approved find becomes `resource_urls`.
+- Only the record group identified: `search_status = "reference_identified"`.
+- Nothing: `not_found` (or `backend_down` when a source or a check was unavailable).
 
 ---
 
 #### Book Resolution Path — `_resolve_book`
 
-Simpler flow (`_resolve_book_search`, title then `alt_title`):
-1. Search Archive.org by title + author → verify with Grok
-2. Search Gutenberg via OpenSERP (if enabled) → verify with Grok
-3. Search OpenSERP general (if enabled) → verify with Grok
-4. If nothing: the content-verified Grok LLM search, once
-5. Return first verified hit or None
+The BOOK order: Archive.org → Gutenberg (skipped when the copyright rule says in copyright) → OpenSERP,
+each once, every copy content-checked and kept; then the Grok LLM search once if nothing was found. A
+bookseller (Amazon) listing only when no copy was found (D13-Q3).
 
 ---
 
 #### Article Resolution Path — `_resolve_article`
 
-1. Search Archive.org by title + author (then `alt_title`) → verify with Grok
-2. Return first verified hit or None
+The ARTICLE order: Archive.org → OpenSERP, then the Grok LLM search if nothing was found.
 
 ---
 
 #### Generic Resolution Path — `_resolve_generic_entry`
 
-Takes the same verified multi-source search as the archive path (`_search_online_sources`: NARA, OpenSERP, Archive.org, Gutenberg, then the Grok LLM search). It no longer takes Archive.org's first hit unverified.
+An untyped citation that is not archival is the BOOK order (`_resolve_generic_entry = _resolve_book`).
 
 ---
 

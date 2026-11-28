@@ -161,46 +161,41 @@ def test_a_found_listing_is_not_searched_for_again():
     assert br._wants_bookseller(entry, "book", False, CFG) is False
 
 
-def test_a_book_that_already_has_a_copy_still_gets_a_listing(serp, monkeypatch):
-    serp.answers = [
-        _resp(
-            200,
-            [
-                {
-                    "url": "https://www.amazon.com/dp/B000ABC123",
-                    "title": "The Siegfried Line Campaign",
-                }
-            ],
-        )
-    ]
-    monkeypatch.setattr(br, "_verify_openserp_match", lambda *a, **k: True)
+def test_a_book_that_already_has_a_copy_gets_no_listing(serp, monkeypatch):
+    """Owner 2026-11-25, D13-Q3: Amazon only when all else fails (it used to run for every book)."""
+    monkeypatch.setattr(
+        br, "_find_bookseller", lambda *a, **k: pytest.fail("searched Amazon")
+    )
     entry = {
         **BOOK,
         "resource_urls": ["https://archive.org/details/x"],
         "search_status": "resolved",
     }
     out = br.resolve_bibliography_entry(entry, mock.Mock(), CFG)
-    assert out["resource_urls"] == [
-        "https://archive.org/details/x"
-    ]  # the copy is untouched
-    assert out["source_metadata"]["bookseller"][0]["source"] == "amazon"
+    assert out["resource_urls"] == ["https://archive.org/details/x"]
+    assert "bookseller" not in (out.get("source_metadata") or {})
+    assert br._fully_resolved(out, CFG)  # nothing left to search
 
 
-def test_a_resolved_book_without_a_listing_is_not_skipped_by_the_resolver():
-    """The resolver used to skip every resolved record; a book still wants its listing."""
-    data = {
-        **BOOK,
-        "resource_urls": ["https://archive.org/details/x"],
-        "search_status": "resolved",
-    }
-    assert br._needs_bookseller(data, CFG) is True
-    done = {
-        **data,
-        "source_metadata": {
-            "bookseller": [{"url": "https://www.amazon.com/dp/B000ABC123"}]
-        },
-    }
-    assert br._needs_bookseller(done, CFG) is False
+def test_a_book_with_a_find_waiting_for_review_gets_no_listing(monkeypatch):
+    monkeypatch.setattr(
+        br,
+        "_resolve_book",
+        lambda *a: ("https://archive.org/details/y", "archive_org", None),
+    )
+    monkeypatch.setattr(br, "_queue_found", lambda *a, **k: None)
+    monkeypatch.setattr(
+        br, "_find_bookseller", lambda *a, **k: pytest.fail("searched Amazon")
+    )
+    br.resolve_bibliography_entry(dict(BOOK), mock.Mock(), CFG)
+
+
+def test_a_book_nothing_else_found_gets_its_listing_search(monkeypatch):
+    monkeypatch.setattr(br, "_resolve_book", lambda *a: None)
+    seen = []
+    monkeypatch.setattr(br, "_find_bookseller", lambda e, g, c: seen.append(1))
+    out = br.resolve_bibliography_entry(dict(BOOK), mock.Mock(), CFG)
+    assert seen == [1] and out["search_status"] == "not_found"
 
 
 HOSTILE = [
@@ -314,10 +309,10 @@ def test_a_failure_in_the_listing_step_keeps_the_resolution(monkeypatch, caplog)
     def boom(*a, **k):
         raise RuntimeError("serp")
 
+    monkeypatch.setattr(br, "_resolve_book", lambda *a: None)
     monkeypatch.setattr(br, "_find_bookseller", boom)
-    entry = {**BOOK, "resource_urls": ["https://archive.org/details/x"]}
-    out = br.resolve_bibliography_entry(entry, mock.Mock(), CFG)
-    assert out["search_status"] == "resolved" and "bookseller_failed" in caplog.text
+    out = br.resolve_bibliography_entry(dict(BOOK), mock.Mock(), CFG)
+    assert out["search_status"] == "not_found" and "bookseller_failed" in caplog.text
 
 
 def test_no_grok_client_means_no_unverified_listing(serp):
