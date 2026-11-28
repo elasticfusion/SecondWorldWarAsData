@@ -46,6 +46,32 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   engineered to ask Grok for its sources). `people_groups` (units) first.
 - **D10** - fix the copyright rule (cutoff moves with the current year; the "death + 70" off-by-one); no
   further confirmation needed.
+- **D10-N (owner 2026-11-27)** - every record held at the National Archives is public domain: U.S. federal
+  records (17 U.S.C. 105), joint-command records with U.S. participation (RG 331, SHAEF / AFHQ), the interviews and
+  studies made by U.S. Army officers (RG 549, Foreign Military Studies), and captured records of a defeated enemy
+  (RG 242: outside U.S. copyright). Applied to an archival record (not a published work) whose record group is cited,
+  or inferred by the record-group patterns when extraction classified the citation as a record (a book title with
+  "Corps" in it is not a NARA record). The basis names the group and how it was found. Snapshot 2026-11-28: 544 of
+  2,054 bibliography records move from unknown to public domain this way.
+- **D10-IA (owner 2026-11-27)** - an approved Internet Archive copy anyone can download in full (a public PDF,
+  page images, film or sound file) is presumed public domain; one that is not downloadable is presumed in copyright.
+  `download` must be shown: no lending marker (`access-restricted-item` set to anything but false; a collection
+  `inlibrary`, `printdisabled` or `lendinglibrary`; an odd collection value), no private file of any kind and no
+  lending DRM copy (`_encrypted`, `_lcp`, `.lcpdf`) - a public item has none - and a public PDF / EPUB / DjVu, film
+  or sound file, or an original image (a scanned book's public PDF is usually a derivative of its raw page images,
+  so a derivative counts; OCR text or a derivative image alone does not). Any other answered item is `borrow`,
+  including one with more files than are checked (5,000). Real file shapes checked 2026-11-28: lending items
+  `crosschannelatta0000harr_n8z4`, `bwb_P8-AFH-258`; public `CMHPub761TheLorraineCampaign`, `DTIC_ADA211668`,
+  `51sthighlanddivi00farr`, `55230680R.nlm.nih.gov`, `williamenglishma00hamiiala`. Recorded per find as
+  `findings[].access` (bibliography 2.35); a find without it (queued or recorded earlier) gets it from the item's
+  cached metadata when it is approved. Order: the facts (U.S. Government publisher, Gutenberg, NARA record) and a
+  term that has ended win; the presumption comes before the term rule's "copyright". The rule may replace a licence
+  it wrote itself (`license_origin: rule`, or a record from before the marker whose licence and notes are exactly
+  the term rule's), never one decided elsewhere (a person, the title pages, extraction, a scanner's statement in
+  `nara_pull_list`); a change of a decided licence is logged (`OBSERV license.changed`). Facts that decide a licence
+  (`license_origin`, `record_group`, `record_group_source`, `source_metadata`) are never taken from extraction
+  output. Only public files are offered for download. Snapshot 2026-11-28: no record changes yet (no approved find
+  carries `access` until finds are approved again).
 - **D11** - a NARA entry with no scanned pages gets a status of its own (`reference_identified`), for human
   follow-up.
 - **D13** - one search order per kind of citation (cheap/free sources first; each searched once; Grok's own web

@@ -2131,6 +2131,10 @@ both: count the books and chapters affected (local, read-only).
       domain by one year, which is the harmful direction for a citation-ready dataset.
     - `supplemental_advanced._determine_usa_copyright` has the same off-by-one for the 95-year term (`pub_year + 95`).
     - Two implementations of one rule: consolidate into `copyright_calculator` and pin it with year-boundary tests.
+- **BUILT, NOT YET VALIDATED (2026-11-28, D10-N + D10-IA, bibliography 2.35; see `PHASE3_DECISIONS.md`) [MED · provenance/copyright] Owner licence rules: every record held at NARA is public domain (RG 242, 331, 549 included); an archive.org copy that is fully downloadable is presumed public domain, one that is not is presumed in copyright (owner 2026-11-27).**
+  - Built: `copyright_calculator._nara_record` / `_archive_org_presumption`; `supplemental_search.archive_access` (fail closed: any lending marker, private file or DRM copy -> `borrow`); `findings[].access` written / backfilled by `bibliography_resolver._record_finding`; `license_origin: rule` marks a licence the rule may replace (`apply_license` is the one writer); extraction can no longer supply `license_origin` / `record_group` / `record_group_source` / `source_metadata`.
+  - Snapshot 2026-11-28: 544 of 2,054 records move unknown -> public_domain (NARA); 0 via archive.org yet (no approved find carries `access` until finds are approved again).
+  - QA on the next Phase 3 run: count `OBSERV license.changed` lines and spot-check 5 of each kind (NARA RG, archive.org download, archive.org borrow); confirm no `bib.find_access_unknown` storm; confirm a scanner-stated licence (`nara_pull_list`) is unchanged.
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
 - **[HIGH] STOP using Grok to determine Record Groups — deterministic RG lookup + structured query.**

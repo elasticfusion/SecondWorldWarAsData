@@ -20,15 +20,41 @@ Not legal advice: a government work (17 U.S.C. 105), works made for hire, unpubl
 other national rules are decided elsewhere or by a person (docs/current/core/copyright/).
 """
 
+import logging
 import re
 from datetime import datetime
 from typing import Any, Optional, Tuple
 
+logger = logging.getLogger(__name__)
+
 PUBLIC_DOMAIN, COPYRIGHT, UNKNOWN = "public_domain", "copyright", "unknown"
+RULE_BASIS = (
+    "rule"  # license_origin: the licence is this rule's (a re-run may replace it)
+)
 # the citation document types that are published works (the bibliography resolver's own lists)
 BOOK_TYPES = frozenset({"book", "monograph", "unit history"})
 ARTICLE_TYPES = frozenset({"journal article", "periodical", "newspaper article"})
 PUBLISHED_TYPES = BOOK_TYPES | ARTICLE_TYPES
+# the citation document types that are records (an archive holds them; the bibliography resolver's
+# ARCHIVE_TYPES plus the extractor's "government_document" and "interview")
+RECORD_TYPES = frozenset(
+    {
+        "primary source",
+        "primary source document",
+        "after action report",
+        "field order",
+        "military message",
+        "letter",
+        "memo",
+        "cable",
+        "report",
+        "journal",
+        "war diary",
+        "government_document",
+        "government document",
+        "interview",
+    }
+)
 US_PUBLISHED_TERM = 95  # years from publication, US works published before 1978
 US_LAST_PUBLICATION_TERM_YEAR = 1977
 FIRST_YEAR = 1450  # printing: an earlier "year" is not a publication or death year here
@@ -134,6 +160,140 @@ def parse_year(text: Any) -> Optional[int]:
         return None
     year = int(m.group(1))
     return year if FIRST_YEAR <= year <= datetime.now().year else None
+
+
+def _nara_record(material: dict, citation: dict) -> str:
+    """The basis when the material is an archival record (not a published work) in a NARA record
+    group, else "". Owner 2026-11-27: every record held at NARA is public domain - a U.S. federal
+    record (17 U.S.C. 105), a record of a joint command with U.S. participation (RG 331), the
+    interviews and studies made by U.S. Army officers (RG 549), or a captured record of a defeated
+    enemy (RG 242: outside U.S. copyright). The group is the record's own (``record_group``, or the
+    "RG n" its reference names); one inferred from the citation's words by the record-group patterns
+    counts only when extraction classified the citation as a record (``RECORD_TYPES``): a book title
+    with "Corps" in it is not a NARA record. The basis says which (cited / pattern)."""
+    if _published_work(citation):
+        return ""
+    from src.enrichment import nara_record_groups
+
+    number = nara_record_groups.number_of(material)
+    how = material.get("record_group_source") or "cited"
+    how = (
+        how if how in ("cited", "pattern") else "pattern"
+    )  # an odd value: an inference
+    if how == "pattern" and not _record_type(citation):
+        number = None  # an inferred group counts only for a record (as below)
+    if number is None and _record_type(citation):
+        number = nara_record_groups.lookup(_citation_words(material, citation))
+        how = "pattern"
+    if number is None:
+        return ""
+    return (
+        f"Record held at the National Archives (RG {number}, group {how}): public domain "
+        "(owner rule 2026-11-27: U.S. federal, joint-command and captured records held by NARA)"
+    )
+
+
+def _record_type(citation: dict) -> bool:
+    return str(citation.get("document_type") or "").strip().lower() in RECORD_TYPES
+
+
+def _citation_words(material: dict, citation: dict) -> str:
+    """The citation's own words (its verbatim note, else its title)."""
+    try:
+        from src.extraction.bibliography import _citation_text
+
+        text = _citation_text(material)
+    except Exception as e:  # noqa: BLE001 - the title still says something
+        logger.warning(
+            "OBSERV license.citation_text_failed err=%s - the record-group lookup used the title "
+            "only; check src.extraction.bibliography._citation_text",
+            type(e).__name__,
+        )
+        text = ""
+    return str(text or citation.get("title") or "")
+
+
+def _public_domain_fact(material: dict, citation: dict) -> str:
+    """Why the material is public domain by a fact about it, or "": a U.S. Government publisher (a
+    government word alone is not one), a copy whose host is Project Gutenberg's, a record held at
+    the National Archives (owner 2026-11-27)."""
+    if us_government_publisher(citation.get("publisher")):
+        return "US Government publication"
+    urls = material.get("resource_urls") or []
+    if any(_on_gutenberg(url) for url in urls if isinstance(url, str)):
+        return "Project Gutenberg"
+    return _nara_record(material, citation)
+
+
+def rule_owned(material: dict) -> bool:
+    """The licence is this rule's to (re)write: none yet, ``unknown``, or written by this rule
+    (``license_origin`` "rule"). A record from before the marker counts only when its notes are
+    exactly what the term rule says for its citation today. A licence decided anywhere else (a
+    person, the title pages, extraction) is never replaced."""
+    current = material.get("license")
+    if (
+        not current
+        or current == UNKNOWN
+        or material.get("license_origin") == RULE_BASIS
+    ):
+        return True
+    citation = material.get("citation")
+    if "license_origin" in material or not isinstance(citation, dict):
+        return False
+    status, notes = _by_term(citation)
+    legacy = current == status and material.get("license_notes") == notes
+    if legacy:
+        logger.info("OBSERV license.legacy_rule_licence license=%s", status)
+    return legacy
+
+
+def apply_license(material: dict, record_id: str = "") -> bool:
+    """Write this rule's licence onto ``material`` when it is the rule's to write (``rule_owned``);
+    a change of a decided licence is logged (a legal status). True when written."""
+    if not rule_owned(material):
+        return False
+    before = material.get("license")
+    status, notes = determine_license(material)
+    if before and before not in (UNKNOWN, status):
+        from src.utils.url_hygiene import scrub
+
+        logger.info(
+            "OBSERV license.changed id=%s from=%s to=%s basis=%s",
+            scrub(str(record_id))[:40],
+            scrub(str(before))[:20],
+            status,
+            scrub(notes)[:80],
+        )
+    material.update(license=status, license_notes=notes, license_origin=RULE_BASIS)
+    return True
+
+
+def _archive_org_presumption(material: dict) -> Optional[Tuple[str, str]]:
+    """The owner's presumption from the record's APPROVED Internet Archive copies: any fully
+    downloadable one -> public domain; else any borrow-only one -> copyright; else None.
+    """
+    meta = material.get("source_metadata")
+    finds = meta.get("findings") if isinstance(meta, dict) else None
+    access = {
+        f.get("access")
+        for f in finds or []
+        if isinstance(f, dict)
+        and f.get("source") == "archive_org"
+        and f.get("verified_by") == "grok+human"
+    }
+    if "download" in access:
+        return (
+            PUBLIC_DOMAIN,
+            "Fully downloadable from the Internet Archive: presumed public domain "
+            "(owner rule 2026-11-27)",
+        )
+    if "borrow" in access:
+        return (
+            COPYRIGHT,
+            "Not downloadable from the Internet Archive (borrow-only or no public original): "
+            "presumed in copyright (owner rule 2026-11-27)",
+        )
+    return None
 
 
 def _by_term(citation: dict) -> Tuple[str, str]:
@@ -274,17 +434,19 @@ def determine_license(material: dict) -> Tuple[str, str]:
 
     Returns:
         tuple: (license, license_notes)
+
+    Facts first (a U.S. Government publisher, a Project Gutenberg copy, a record held at NARA, a
+    copyright term that has ended), then the owner's Internet Archive presumption (2026-11-27): an
+    approved archive.org copy anyone can download in full is presumed public domain, one that can
+    only be borrowed is presumed in copyright; then the term rule.
     """
     citation = material.get("citation") or {}
     if not isinstance(citation, dict):
         return ("unknown", "Insufficient information for copyright determination")
-
-    # a U.S. Government publisher (a government word alone is not one)
-    if us_government_publisher(citation.get("publisher")):
-        return ("public_domain", "US Government publication")
-
-    # Gutenberg.org materials: the copy's host is Project Gutenberg's
-    urls = material.get("resource_urls") or []
-    if any(_on_gutenberg(url) for url in urls if isinstance(url, str)):
-        return ("public_domain", "Project Gutenberg")
-    return _by_term(citation)
+    fact = _public_domain_fact(material, citation)
+    if fact:
+        return (PUBLIC_DOMAIN, fact)
+    by_term = _by_term(citation)
+    if by_term[0] == PUBLIC_DOMAIN:
+        return by_term
+    return _archive_org_presumption(material) or by_term
