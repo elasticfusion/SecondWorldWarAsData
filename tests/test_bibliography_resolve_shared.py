@@ -342,7 +342,7 @@ def test_an_archive_item_url_gets_its_metadata(monkeypatch):
         "title-attrs",
     ],
 )
-def test_a_hostile_page_is_read_in_bounded_time(hostile):
+def test_a_hostile_page_is_read_in_bounded_time(hostile, untraced):
     import time
 
     t = time.monotonic()

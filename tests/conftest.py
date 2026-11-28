@@ -142,6 +142,23 @@ def mock_config():
 
 
 @pytest.fixture
+def untraced():
+    """A timing test measures the code, not coverage's tracer: on Python 3.12 coverage traces every
+    line with sys.settrace (190x slower on html2text: 0.26 s -> 48 s), so tracing is paused while
+    the test runs and restored after. Lines run here are not counted as covered; threads the test
+    starts stay traced; a debugger's breakpoints in the test do not fire. With COVERAGE_CORE=sysmon
+    (sys.monitoring, not settrace) this is a no-op: keep the timing budget, do not raise it."""
+    import sys
+
+    before = sys.gettrace()  # this thread's tracer (the test runs on it)
+    sys.settrace(None)
+    try:
+        yield
+    finally:
+        sys.settrace(before)
+
+
+@pytest.fixture
 def no_cache_table(monkeypatch):
     """A local run: no CACHE_TABLE. Several Lambda-handler test modules set it in os.environ at
     import, and src/utils/backends.create_cache_backend picks DynamoDB whenever it is set (as a
