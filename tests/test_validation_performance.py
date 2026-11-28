@@ -346,7 +346,7 @@ class TestSchemaRegistryPerformance:
 class TestValidationPerformanceSummary:
     """Summary performance test."""
 
-    def test_performance_summary(self, tmp_path):
+    def test_performance_summary(self, tmp_path, untraced):
         """Generate performance summary report."""
         print("\n" + "=" * 60)
         print("VALIDATION PERFORMANCE SUMMARY")
