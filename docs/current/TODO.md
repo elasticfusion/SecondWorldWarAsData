@@ -2160,9 +2160,8 @@ both: count the books and chapters affected (local, read-only).
   inline `[[N]](url)` citations where it used them; https://docs.x.ai/developers/tools/citations), and works in
   the Batch API (`/v1/responses` lines with `tools`). Owner rule: the source URLs Grok returns go to the SAME
   review queue as OpenSERP finds and are treated the same way (same queue, same human review, same D20 link
-  following), WITHOUT a further Grok validation - they came from Grok's own search. (This differs from D17's
-  rule for Grok-search MAP finds - "re-checked by Grok as a separate job" - which was about URLs Grok produced;
-  confirm when built whether D17's map path should move to this rule too.)
+  following), WITHOUT a further Grok validation - they came from Grok's own search. Owner 2026-11-29: human
+  validation is the same as treating them like OpenSERP links - every find is human-validated in the end.
   To build: `GrokClient` support for `/v1/responses` with `tools` (live and batch); the finding prompts
   (citation copies, person sources, maps) asking with `web_search` (optionally `allowed_domains` /
   `excluded_domains`, max 5 each); every returned citation URL -> `find_queue.enqueue_find` (provider: a Grok
