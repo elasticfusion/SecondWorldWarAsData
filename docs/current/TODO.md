@@ -2135,6 +2135,9 @@ both: count the books and chapters affected (local, read-only).
   - Built: `copyright_calculator._nara_record` / `_archive_org_presumption`; `supplemental_search.archive_access` (fail closed: any lending marker, private file or DRM copy -> `borrow`); `findings[].access` written / backfilled by `bibliography_resolver._record_finding`; `license_origin: rule` marks a licence the rule may replace (`apply_license` is the one writer); extraction can no longer supply `license_origin` / `record_group` / `record_group_source` / `source_metadata`.
   - Snapshot 2026-11-28: 544 of 2,054 records move unknown -> public_domain (NARA); 0 via archive.org yet (no approved find carries `access` until finds are approved again).
   - QA on the next Phase 3 run: count `OBSERV license.changed` lines and spot-check 5 of each kind (NARA RG, archive.org download, archive.org borrow); confirm no `bib.find_access_unknown` storm; confirm a scanner-stated licence (`nara_pull_list`) is unchanged.
+- **BUILT, NOT YET VALIDATED (2026-11-28, D11 status; see `PHASE3_DECISIONS.md`) [MED · bibliography/NARA] A NARA catalog entry with no scanned pages is `reference_identified`, not `resolved` (owner: it may need human intervention).**
+  - Built: `bibliography_resolver._apply_approved` (paper-only -> `reference_identified`), `_fully_resolved` (not searched again), `_nothing_to_search` (review decisions before visit scans). The D11 UI use cases (D11-2 a human-found URL approved directly, D11-3 visit scans through intake) are separate.
+  - QA on the next Phase 3 run: approve one NARA find with no scans; confirm `reference_identified`, no search on the following run, the record on the NARA pull list; bind a test scan and confirm `held_unprocessed` holds across two runs.
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
 - **[HIGH] STOP using Grok to determine Record Groups — deterministic RG lookup + structured query.**

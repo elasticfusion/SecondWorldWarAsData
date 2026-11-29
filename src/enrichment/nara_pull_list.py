@@ -649,7 +649,7 @@ def _add_scan_finding(rec: Dict[str, Any], row: Dict[str, Any]) -> None:
             "scanned_on": row.get("scanned_on"),
             "scanned_by": scrub(row.get("by") or "")[:60],
             "sha256": row.get("sha256"),
-            "license_basis": row.get("license_basis") if row.get("license") else None,
+            "license_basis": _basis(row) if row.get("license") else None,
         }
     )
 
@@ -690,6 +690,12 @@ def apply_scan(
     return changed
 
 
+def _basis(row: Dict[str, Any]) -> str:
+    """The scanner's licence statement as stored (free text from the scan registry: scrubbed,
+    capped)."""
+    return scrub(str(row.get("license_basis") or ""))[:200]
+
+
 def _hold(rec: Dict[str, Any], row: Dict[str, Any]) -> None:
     """The record holds the scan (an approved online copy, ``resolved``, stays as it is)."""
     if rec.get("search_status") != "resolved":
@@ -698,10 +704,16 @@ def _hold(rec: Dict[str, Any], row: Dict[str, Any]) -> None:
             search_source="nara_research_visit",
             availability="local",
         )
-    if row.get("license") and rec.get("license") in (None, "", "unknown"):
+    from src.extraction.copyright_calculator import RULE_BASIS
+
+    if row.get("license") and (
+        rec.get("license") in (None, "", "unknown")
+        or rec.get("license_origin")
+        == RULE_BASIS  # the rule's: a person's statement wins
+    ):
         # the scanner's statement: never the rule's to replace (and not beside a rule's note)
         rec.update(
             license=row["license"],
-            license_notes=row.get("license_basis") or "Stated by the scanner",
+            license_notes=_basis(row) or "Stated by the scanner",
             license_origin=None,
         )

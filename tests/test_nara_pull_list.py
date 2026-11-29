@@ -746,3 +746,31 @@ def test_non_text_reply_values_are_empty_and_copies_of_one_reel_both_listed():
         ("", "Preservation"),
         ("", "Reference"),
     ]
+
+
+def test_a_scanners_licence_replaces_the_rules_but_not_a_persons():
+    stated = _scan_row(
+        A, "NARA-RG407-x", license="public_domain", license_basis="stated"
+    )
+    rule = {**_locate(A), "license": "unknown", "license_origin": "rule"}
+    rule["license"] = "copyright"
+    npl._hold(rule, stated)
+    assert rule["license"] == "public_domain" and rule["license_origin"] is None
+    person = {**_locate(A), "license": "copyright", "license_notes": "checked by hand"}
+    npl._hold(person, stated)
+    assert (
+        person["license"] == "copyright"
+        and person["license_notes"] == "checked by hand"
+    )
+
+
+def test_a_scanners_basis_is_scrubbed_and_capped():
+    row = _scan_row(
+        A,
+        "NARA-RG407-x",
+        license="public_domain",
+        license_basis="a\nOBSERV x" + "y" * 500,
+    )
+    rec = {**_locate(A), "license": "unknown"}
+    npl._hold(rec, row)
+    assert "\n" not in rec["license_notes"] and len(rec["license_notes"]) <= 200

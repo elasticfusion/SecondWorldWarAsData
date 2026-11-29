@@ -166,7 +166,9 @@ def _scan_details(found: Dict[str, Any]) -> Dict[str, Any]:
     list). A series' own list is not its scans (they sit on its items), so an empty one is unknown
     (None), never 0."""
     objs = found["object_urls"]
-    known = found.get("scans_known", True) or bool(objs)
+    # an item whose scans were all refused (off NARA's media paths) has scans we could not read:
+    # unknown, never 0 (0 = paper only: never searched again, D11)
+    known = (found.get("scans_known", True) and not found.get("refused")) or bool(objs)
     return {
         **_location(found),
         "object_count": len(objs) if known else None,

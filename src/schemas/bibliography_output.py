@@ -239,7 +239,7 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                 # Statuses the resolver legitimately produces (were missing -> blocked at write):
                 "held_unprocessed",  # raw source on hand, not yet ingested
                 "not_citation",  # the "citation" was prose, not a real source reference
-                "reference_identified",  # archival ref resolved (e.g. NARA RG) but no online URL yet
+                "reference_identified",  # archival ref known (a NARA RG, or a NARA entry with no scans), no copy online
             ],
             nullable=True,
         ),
