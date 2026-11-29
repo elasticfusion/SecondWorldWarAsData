@@ -184,6 +184,28 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   days, a missing or invalid index, and failed downloads are said. The Phishing.Database exact-URL list (66 MB)
   is not used. Open: `link-lists/` is writable by the pipeline roles (the index is verified against the
   manifest, but both are written by the same roles).
+- **D37 (owner 2026-11-29) - documents behind finds, exact matches, outages:**
+  - D37-1 (D21 section 5a, all find kinds): a found page that leads to a document is resolved to it, without
+    Grok: site-specific (archive.org item metadata, Gutenberg ebook files), then the page's metadata
+    (`citation_pdf_url`, `<link rel="alternate" type="application/pdf">`), then `.pdf`/`.epub` links on the
+    page, then the URL itself; the document is checked reachable (one SSRF-safe request, headers only) and
+    attached to the find (`document`: URL, format, size, how found, when checked) beside the page. A page with
+    no reachable document is still a find. D20 does not follow the link that is the page's document.
+  - D37-2 exact match: a NARA (with scans), archive.org or Gutenberg candidate whose title is the citation's
+    (case, punctuation and a leading article ignored; a citation giving only the main title matches the
+    source's title before the colon), with the cited author's surname in its creator when an author is cited,
+    the cited year when one is cited, and (NARA) the cited record group or series when one is cited, needs no
+    Grok check and no human review. A close match keeps the Grok checks and human review.
+  - D37-3 once we have the book (an exact match downloaded, an approved copy, a held copy) no other source is
+    searched for it. A close match waiting for review is not "having it". Edition lookups (D13-Q4/Q5) are
+    metadata, not a search for a copy.
+  - D37-4 an exact match is downloaded automatically and its original stored with provenance. It is ingested
+    automatically when it is 25 pages or fewer, or for a text format about the same amount of text (12,500
+    words / 75,000 characters); anything larger is held for the operator's approval. Most NARA items are not
+    digitized: those stay paper-only finds (D11, the pull list).
+  - D37-5 when NARA, archive.org or Gutenberg does not answer, the book is queued again for Phase 3 after
+    24 h, with no retry limit (Gutenberg has been down a week, 503 on 2026-11-29, and is expected back); a
+    service down for 3 days alerts (once a day). Only the citations still not found are searched again.
 - **D30-D36** - after the rest of the fixes.
 - **Waiting items** - keep waiting until Phase 3 is fully QA'd.
 
