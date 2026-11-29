@@ -1087,7 +1087,10 @@ rejected item stays rejected; an approved item starts Phase 0.
   listing that depends on other query parameters is missed there; links inside uploaded
   documents' own text (Phase 0 Markdown) are not cleaned (fetched pages are, before Phase 0 sees them); pages kept
   before a link was flagged keep it (re-checked only when fetched again).
-- **TODO (owner 2026-11-24) - tiered link check: open-source lists first, Google only for what they do not flag.**
+- **BUILT, NOT YET VALIDATED (2026-11-28, D29; see `PHASE3_DECISIONS.md`) - TODO (owner 2026-11-24) - tiered link check: open-source lists first, Google only for what they do not flag.**
+  QA after the deploy: the first Phase 3 run logs `open_blocklists.refreshed` (3 lists, about 1 M domains) and
+  `link-lists/` holds the lists, `index.txt` and `manifest.json`; a known-listed test host is refused by `safe_get`
+  with a `link_safety.flagged provider=openlist:...` alert; a run the next day downloads nothing new.
   Cuts Google requests (quota, and the per-lookup cost once on Web Risk) and keeps most URLs from leaving our
   systems. Design (to confirm when built):
   - **Tier 1 - open-source blocklists, checked locally.** A daily job downloads the lists to the data bucket

@@ -141,6 +141,16 @@ def mock_config():
     }
 
 
+@pytest.fixture(autouse=True)
+def _no_local_blocklists(monkeypatch):
+    """Tests never read a blocklist index a developer built locally (cache/link-lists): the link
+    check sees no list unless a test gives it one."""
+    from src.utils import open_blocklists
+
+    open_blocklists.reset()
+    monkeypatch.setattr(open_blocklists, "_read_index", lambda: None)
+
+
 @pytest.fixture
 def untraced():
     """A timing test measures the code, not coverage's tracer: on Python 3.12 coverage traces every

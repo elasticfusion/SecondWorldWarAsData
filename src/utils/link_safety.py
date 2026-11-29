@@ -1,4 +1,7 @@
-"""Known-malicious links: found with Google Safe Browsing and eliminated (owner 2026-11-24).
+"""Known-malicious links: found and eliminated (owner 2026-11-24). Two tiers (D29): the open-source
+blocklists first, checked locally (``open_blocklists``: no URL leaves our systems, no per-lookup
+cost; a list hit is flagged as ``openlist:<lists>``), then Google Safe Browsing for what they do not
+flag - only when its key exists. Without the key the lists are the whole check.
 
 Provider: the Safe Browsing Lookup API (v4), free and for NON-COMMERCIAL use only. Before the paid
 tiers launch, switch ``_lookup`` to Google Web Risk (the commercial API; same lists) - the owner
@@ -66,6 +69,10 @@ _CLEAN_SOURCE = "link_safety_clean_v1"
 _FLAGGED_SOURCE = "link_flagged_v1"
 _ALLOWED_SOURCE = "link_allowed_v1"
 _RECORD_DAYS = 3650
+_LIST_RECORD_DAYS = (
+    30  # an open-list flag: the live list decides; the record only dates it
+)
+_LIST_ALERTED_SOURCE = "link_flagged_domain_v1"  # a listed domain alerted (once a day)
 DEFAULT_CLEAN_DAYS = 30
 _CLEAN = "clean"
 _PAGE_MAX = 5000  # the most links of one kept page that are checked (batches of 500)
@@ -162,9 +169,13 @@ def _host(parts: Any) -> str:
     return f"{host}:{port}"
 
 
+def _enabled() -> bool:
+    return _config().get("enabled", True) is not False
+
+
 def _api_key() -> str:
     """The API key when the check is on, else "" (off: said once per process)."""
-    if _config().get("enabled", True) is False:
+    if not _enabled():
         return ""
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
@@ -175,9 +186,10 @@ def _api_key() -> str:
             "off_no_key",
             key=("off",),
             every=100000,
-            note="known-malicious links are NOT being checked: no Safe Browsing API key. Create "
-            "the secret <env>-wwii-pipeline/safe-browsing-api-key (a Google Cloud API key with "
-            "the Safe Browsing API enabled), or set link_safety.enabled: false to silence this",
+            note="Google Safe Browsing is not asked about links (no API key): only the open-source "
+            "blocklists check them (open_blocklists; said separately if their index is missing). "
+            "Create the secret <env>-wwii-pipeline/safe-browsing-api-key (a Google Cloud API key "
+            "with the Safe Browsing API enabled) to add Google, or set link_safety.enabled: false",
         )
     return key
 
@@ -229,6 +241,10 @@ def _record_for(clean: str) -> Optional[Dict[str, Any]]:
         return None
     if not (isinstance(record, dict) and record.get("threats")):
         return None
+    if str(record.get("provider") or "").startswith("openlist:"):
+        return (
+            None  # a list flag holds only while the list still names it (``_listed``)
+        )
     return None if _cache_get(_ALLOWED_SOURCE, clean) else record
 
 
@@ -320,11 +336,13 @@ def _flagged(urls: Iterable[str], seen_in: str = "") -> Dict[str, Dict[str, Any]
     Empty when the check is off. Never raises."""
     from src.utils.find_queue import clean_for_log
 
-    key = _api_key()
-    if not key:
+    if not _enabled():
         return {}
     seen_in = clean_for_log(seen_in, 200)
-    out, ask = _from_records(urls)
+    key = _api_key()  # tier 2: only what the lists did not flag (D29)
+    out, ask = _from_records(urls, seen_in, google=bool(key))
+    if not key:
+        return out
     todo = list(ask)
     for i in range(0, len(todo), _BATCH):
         _ask(todo[i : i + _BATCH], ask, key, seen_in, out)
@@ -332,22 +350,54 @@ def _flagged(urls: Iterable[str], seen_in: str = "") -> Dict[str, Dict[str, Any]
 
 
 def _from_records(
-    urls: Iterable[str],
+    urls: Iterable[str], seen_in: str = "", google: bool = True
 ) -> "tuple[Dict[str, Dict[str, Any]], Dict[str, List[str]]]":
-    """What the records already say: the flagged URLs (original -> record), and the URLs to ask
-    about (normalized -> the originals it stands for)."""
+    """What is known without asking Google: the flagged URLs (original -> record: an earlier flag,
+    or a host the open-source lists name - tier 1, checked locally, before Google's clean cache, so
+    a newly listed host is caught at once), and the URLs to ask Google about (normalized -> the
+    originals it stands for). Without Google (``google`` False) only the lists are checked: no
+    cache read is spent on a URL that would not be asked about."""
     out: Dict[str, Dict[str, Any]] = {}
     ask: Dict[str, List[str]] = {}
     for url in urls:
         clean = normalize(url)
-        if not clean or _cache_get(_CLEAN_SOURCE, clean):  # most URLs: one lookup
+        if not clean:
             continue
-        record = _record_for(clean)
+        record = _listed(clean, seen_in)
+        if record is None and google and not _cache_get(_CLEAN_SOURCE, clean):
+            record = _record_for(clean) or None
+            if record is None:
+                ask.setdefault(clean, []).append(url)
         if record:
             out[url] = record
-        else:
-            ask.setdefault(clean, []).append(url)
     return out, ask
+
+
+def _listed(clean: str, seen_in: str) -> Optional[Dict[str, Any]]:
+    """Tier 1 (D29): the record of a URL whose host an open-source list names TODAY ({} when an
+    operator allowed it; None when no list names it - an earlier list flag no longer counts).
+    """
+    from src.utils import open_blocklists
+
+    hit = open_blocklists.match(urlsplit(clean).hostname or "", _config())
+    if hit is None:
+        return None
+    if _cache_get(_ALLOWED_SOURCE, clean):
+        return {}
+    raw = _cache_get(_FLAGGED_SOURCE, clean)
+    try:
+        earlier = json.loads(raw) if raw else None
+    except ValueError:
+        earlier = None
+    if isinstance(earlier, dict) and earlier.get("threats"):
+        return earlier
+    return _flag(
+        clean,
+        ["LISTED"],
+        seen_in,
+        provider="openlist:" + "+".join(x["name"] for x in hit["lists"]),
+        match=hit,
+    )
 
 
 def _ask(
@@ -381,23 +431,46 @@ def is_flagged(url: str, seen_in: str = "") -> bool:
     return bool(flagged([url], seen_in))
 
 
-def _flag(clean: str, threats: List[str], seen_in: str) -> Dict[str, Any]:
+def _flag(
+    clean: str,
+    threats: List[str],
+    seen_in: str,
+    provider: str = PROVIDER,
+    match: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Record a newly flagged URL (the first time it is seen: alerted). {} when an operator
-    allowed it."""
+    allowed it. ``provider``: Google's, or the open-source lists that name it (``openlist:...``,
+    with the ``match``: the listed domain and the list date)."""
     if _cache_get(_ALLOWED_SOURCE, clean):
         return {}
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
     record = {
         "url": clean,
         "threats": sorted(set(threats)),
-        "provider": PROVIDER,
-        "advisory": ADVISORY,
+        "provider": provider,
+        "advisory": ADVISORY if provider == PROVIDER else None,
         "flagged_at": now,
         "seen_in": [seen_in] if seen_in else [],
+        **({"match": match} if match else {}),
     }
-    _cache_put(_FLAGGED_SOURCE, clean, json.dumps(record), _RECORD_DAYS)
-    _alert(record)
+    google = provider == PROVIDER
+    _cache_put(
+        _FLAGGED_SOURCE,
+        clean,
+        json.dumps(record),
+        _RECORD_DAYS if google else _LIST_RECORD_DAYS,
+    )
+    if google or _first_today(str((match or {}).get("domain") or clean)):
+        _alert(record)  # a listed domain is alerted once a day, not once per URL on it
     return record
+
+
+def _first_today(domain: str) -> bool:
+    """True the first time ``domain`` is flagged by a list today (then remembered for a day)."""
+    if _cache_get(_LIST_ALERTED_SOURCE, domain):
+        return False
+    _cache_put(_LIST_ALERTED_SOURCE, domain, "1", 1)
+    return True
 
 
 def _alert(record: Dict[str, Any]) -> None:
@@ -406,13 +479,26 @@ def _alert(record: Dict[str, Any]) -> None:
 
     # defanged: the alert's readers (email, Slack) would otherwise get a live link to it
     url = clean_for_log(defang(record["url"]), 200)
+    google = record.get("provider") == PROVIDER
+    domain = clean_for_log((record.get("match") or {}).get("domain", ""), 100)
+    who = (
+        "Google Safe Browsing lists this URL as possibly malicious"
+        if google
+        else f"the open-source blocklists {clean_for_log(str(record.get('provider', ''))[9:], 80)} "
+        f"list its domain {domain} (every URL on it is refused; alerted once a day). If the "
+        f"domain is safe, add it to link_safety.list_exclusions in config.yaml"
+    )
     line = (
         f"OBSERV link_safety.flagged url={url} threats={','.join(record['threats'])} "
+        f"provider={clean_for_log(str(record.get('provider')), 80)} "
         f"seen_in={clean_for_log(';'.join(record['seen_in']), 200) or '-'} status=warn - "
-        "Google Safe Browsing lists this URL as possibly malicious: it is not fetched, not "
-        "queued, and removed from kept pages. If it is a false positive, clear it with "
-        "`python scripts/allow_link.py --url <url> --reason <why>`. "
-        f"{ADVISORY} (https://developers.google.com/safe-browsing/v4/advisory)"
+        f"{who}: it is not fetched, not queued, and removed from kept pages. If it is a false "
+        "positive, clear it with `python scripts/allow_link.py --url <url> --reason <why>`"
+        + (
+            "."
+            if not google
+            else f". {ADVISORY} (https://developers.google.com/safe-browsing/v4/advisory)"
+        )
     )
     logger.warning(line)
     publish_alert("WWII Pipeline: possibly malicious link removed", line)

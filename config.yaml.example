@@ -336,3 +336,9 @@ find_recheck:
 link_safety:
   enabled: true                        # false: no checks (and no "no key" warning)
   clean_days: 30                       # how long a URL found clean is not asked about again
+  # D29: hosts the open-source blocklists never flag (Google still checks them) - added to the
+  # built-in list (open_blocklists.DEFAULT_EXCLUSIONS: archive.org, archives.gov, loc.gov,
+  # ibiblio.org, gutenberg.org, wikipedia.org, wikimedia.org, google.com, googleusercontent.com,
+  # github.com, githubusercontent.com, amazon.com, openlibrary.org, army.mil, navy.mil, af.mil,
+  # defense.gov, hathitrust.org, fold3.com)
+  # list_exclusions: []
