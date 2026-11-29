@@ -2152,6 +2152,24 @@ both: count the books and chapters affected (local, read-only).
 - **BUILT, NOT YET VALIDATED (2026-11-29, D20; see `PHASE3_DECISIONS.md`) [MED · finds] Follow the same-site links on a Grok-verified page (Grok checks each link, then the page; a person decides).**
   - Built: `src/enrichment/followed_links.py`; wired in `openserp_enrichment.find_page`, `enrich_biographies._queue_suggested_urls`, `bibliography_resolver._search_in_order` (`_with_followed`); config `links.follow.exclude_sites`.
   - QA on the next Phase 3 batch run: `OBSERV followed_links.page` lines with counts; review items with `followed_from`; no NARA catalog page followed; the round count stays under `batch.max_rounds` (8) - if not, raise it.
+- **TODO (owner 2026-11-29) [MED · finds/provenance] Grok's own web search: queue the source URLs it returns, like OpenSERP finds.**
+  Today every Grok call goes to `/v1/chat/completions` with no tools: Grok answers from memory and returns no
+  sources (`supplemental_search.search_llm` and the Grok-suggested person URLs are recalled URLs, hence the
+  page check before they are accepted). The xAI Responses API (`/v1/responses`) with the server-side
+  `web_search` tool (and `x_search`) returns the URLs Grok actually read (`citations`: every source encountered;
+  inline `[[N]](url)` citations where it used them; https://docs.x.ai/developers/tools/citations), and works in
+  the Batch API (`/v1/responses` lines with `tools`). Owner rule: the source URLs Grok returns go to the SAME
+  review queue as OpenSERP finds and are treated the same way (same queue, same human review, same D20 link
+  following), WITHOUT a further Grok validation - they came from Grok's own search. (This differs from D17's
+  rule for Grok-search MAP finds - "re-checked by Grok as a separate job" - which was about URLs Grok produced;
+  confirm when built whether D17's map path should move to this rule too.)
+  To build: `GrokClient` support for `/v1/responses` with `tools` (live and batch); the finding prompts
+  (citation copies, person sources, maps) asking with `web_search` (optionally `allowed_domains` /
+  `excluded_domains`, max 5 each); every returned citation URL -> `find_queue.enqueue_find` (provider: a Grok
+  web-search find, origin: the entity's ULID), with the question, Grok's answer text and the request id as
+  provenance; the existing safety gates still apply (`find_queue.is_queueable`, the link check, `already_queued`).
+  Cost: search calls are billed per call on top of tokens (about $5 per 1,000 web searches; X search $5 / 1k posts,
+  $10 / 1k profiles; check whether the batch discount covers tool calls) - cap calls per run and log them.
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
 - **[HIGH] STOP using Grok to determine Record Groups — deterministic RG lookup + structured query.**
