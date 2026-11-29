@@ -134,7 +134,8 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   the place unsearched (`FindNotStored`). The review page sends a CSP (images over https only, data from its own
   origin), `Referrer-Policy: no-referrer` and `nosniff`. Accepted for now: showing a map's image lets its host see
   the reviewer's IP, and the host could show the reviewer a different image than the pinned one (the import still
-  refuses a mismatch); the fix, if wanted, is to serve the pinned image through the review Lambda.
+  refuses a mismatch). Owner 2026-11-28: fine as is (a VPN if needed). Maps written before 2026-11-28 without
+  review are test data: left as they are (owner 2026-11-28).
 - **D20** - yes: follow the links on a Grok-verified page.
 - **D21** - the OpenSERP scope reduction is REJECTED: OpenSERP stays broad (images, unit histories, web pages,
   documents); Grok is added as a second finder of reference links; every find goes through Grok validation, then

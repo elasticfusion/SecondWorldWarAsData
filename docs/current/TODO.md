@@ -2144,7 +2144,7 @@ both: count the books and chapters affected (local, read-only).
   - QA: after the deploy, note one copy with `scripts/copy_issues.py add --dry-run` then for real; run Phase 3; confirm `copy_issues` on the record and `list` shows it; remove it and confirm it comes off. Confirm a held record that gets an approved online copy keeps `download_path` / `search_source`.
 - **BUILT, NOT YET VALIDATED (2026-11-28, D17 for maps; see `PHASE3_DECISIONS.md`) [MED · maps/provenance] Map URLs through human review: human-submitted and Wikipedia maps trusted; OpenSERP maps Grok-validated then human-validated; Grok maps re-checked by Grok vision then human-evaluated.**
   - Built: `src/extraction/map_finds.py` (trust, queue, `apply_approved`); `openserp_maps._process_search_result` / `grok_search_maps._process_search_result` queue instead of writing; `fetch_review.submit_affirmed_batch` skips `RECORD_FINDS`; Phase 3 step `approved_external_maps`; maps 2.28 `found_trust`.
-  - Open: maps written before 2026-11-28 by OpenSERP had no human review and carry no `found_trust` - decide whether to queue them for review or keep them.
+  - Decided (owner 2026-11-28): maps written before 2026-11-28 by OpenSERP are test data - left as they are; the review page showing a map's image from its host is fine (a VPN if needed).
   - QA on the next Phase 3 run (map search on, `balanced` profile): confirm OpenSERP maps appear in the review UI as `map-find` items and no new non-Wikipedia map record is written; approve one, re-run, confirm its record with `found_trust.basis: human_reviewed`; confirm a Wikipedia find is imported with `trusted_host`; confirm nothing map-find was submitted to Phase 0.
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
