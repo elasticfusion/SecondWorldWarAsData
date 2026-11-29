@@ -116,6 +116,8 @@ def _eligible(event: Dict[str, Any]) -> bool:
     return (
         event.get("review_status") in (fp.AFFIRMED, fp.SUBMITTED)
         and event.get("provider") in fp.FIND_PROVIDERS
+        and event.get("provider")
+        not in fp.RECORD_FINDS  # a map is a record, not a page
         and bool(event.get("endpoint"))
         and bool(event.get("fetch_event_id"))
     )

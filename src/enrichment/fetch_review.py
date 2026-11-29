@@ -655,7 +655,10 @@ def submit_affirmed_batch() -> Dict[str, Any]:
     Returns ``{"submitted": N, "source_ids": [...], "skipped": M}``.
     """
 
-    affirmed = list_affirmed()
+    from src.utils import fetch_provenance as fp
+
+    # a find that becomes a record (a map, D17) is not a document: map_finds imports it
+    affirmed = [f for f in list_affirmed() if f.get("provider") not in fp.RECORD_FINDS]
     result: Dict[str, Any] = {
         "submitted": 0,
         "source_ids": [],

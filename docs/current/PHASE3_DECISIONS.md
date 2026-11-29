@@ -116,6 +116,25 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   (`source-renamed`), and re-processes a re-upload under the same slug.
 - **D17** - human-submitted and Wikipedia finds are trusted; an OpenSERP find is Grok-validated, then
   human-validated; a Grok find is re-checked by Grok as a separate job, then human-evaluated.
+  Built for maps 2026-11-28 (`src/extraction/map_finds`): the curated `external_maps.yaml` (a person's) is
+  imported as it is; an OpenSERP find on a trusted host (`external_maps.trusted_hosts`, default Wikipedia and
+  Wikimedia, https and subdomains) is imported once Grok's vision relevance and licence checks pass; any other
+  OpenSERP find, and every Grok-search find (re-checked by a separate Grok vision request on the image), is
+  queued as a `map-find` review item carrying the record it becomes, and is never judged by Grok again. Phase 3
+  turns an approved item into its record (step `approved_external_maps`, before the search; one review-queue
+  scan per run when map search is on). Approved map finds are not submitted to Phase 0 as documents
+  (`fetch_provenance.RECORD_FINDS`). Every map record carries `found_trust` (maps 2.28). Wikipedia trust is
+  map-scoped: `trusted_sources` (documents ingested with no review) is unchanged. Until now OpenSERP maps were
+  written with Grok's check alone; existing ones carry no `found_trust`. A trusted page whose image is on another
+  host goes to a person. Before any Grok request the find must be queueable (the place has an id, the URL fits a
+  review item, not queued already). The image Grok looked at is pinned (`image_sha256`): on approval the download
+  must match or the map is not imported (said). A record's paths are its own, never the draft's. The review UI
+  shows a map item's image (https, no referrer), place, date and what Grok says it shows; approved maps are not
+  counted for the Phase 1 batch and are not re-checked as pages (`find_recheck`). A queue write that fails leaves
+  the place unsearched (`FindNotStored`). The review page sends a CSP (images over https only, data from its own
+  origin), `Referrer-Policy: no-referrer` and `nosniff`. Accepted for now: showing a map's image lets its host see
+  the reviewer's IP, and the host could show the reviewer a different image than the pinned one (the import still
+  refuses a mismatch); the fix, if wanted, is to serve the pinned image through the review Lambda.
 - **D20** - yes: follow the links on a Grok-verified page.
 - **D21** - the OpenSERP scope reduction is REJECTED: OpenSERP stays broad (images, unit histories, web pages,
   documents); Grok is added as a second finder of reference links; every find goes through Grok validation, then

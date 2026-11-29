@@ -10,7 +10,7 @@ import logging
 import subprocess
 from src.extraction.map_common import base_map_record, external_map_fields
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -449,7 +449,6 @@ def _create_map_record(
     place_data: dict,
     place_name: str,
     date: Optional[str],
-    image_downloaded: bool,
     image_path: Optional[str],
     event_id: Optional[str] = None,
     event_name: Optional[str] = None,
@@ -519,25 +518,117 @@ def _process_search_result(
     event_name: Optional[str] = None,
     sub_event_id: Optional[str] = None,
     sub_event_name: Optional[str] = None,
+    trusted_hosts: Optional[Sequence[str]] = None,
 ) -> tuple[bool, int]:
-    """Process a single search result. Returns (imported, skipped_count)."""
+    """Process a single search result. Returns (imported, skipped_count). D17: a find on a trusted
+    host (Wikipedia / Wikimedia) is imported once Grok approves it; any other goes to a person
+    (``map_finds.queue``) - and a find already queued is never judged by Grok again."""
+    from src.extraction import map_finds
+
     url = result["url"]
-    title = result["title"]
-    description = result.get("description", "")
-
-    # Skip if already downloaded
     if url in downloaded_urls:
-        logger.info(f"   ⏭️  Already downloaded: {title[:60]}...")
+        logger.info(f"   ⏭  Already downloaded: {result['title'][:60]}...")
         return False, 1
+    hosts = map_finds.DEFAULT_TRUSTED_HOSTS if trusted_hosts is None else trusted_hosts
+    trusted = map_finds.is_trusted_host(url, hosts)
+    if not trusted and not map_finds.can_queue(place_data, url):
+        logger.info(f"   ⏭  Already in the review queue: {result['title'][:60]}...")
+        return False, 1
+    judged = _judge(result, place_name, date, event_context, grok_client, page_timeout, image_timeout, output_dir)  # fmt: skip
+    if judged is None:
+        return False, 0
+    depicted, request_id, approved_image_url = judged
+    draft = _create_map_record(
+        str(ulid.new()), result, place_data, place_name, date, None,
+        event_id, event_name, sub_event_id, sub_event_name,
+    )  # fmt: skip
+    _apply_depicted(draft, depicted, grok_client, request_id, approved_image_url or url)
+    downloaded_urls.add(url)
+    if not (trusted and map_finds.is_trusted_host(approved_image_url or url, hosts)):
+        _queue_for_a_person(place_data, url, draft, approved_image_url, trusted)
+        return False, 0
+    timeouts = (page_timeout, image_timeout)
+    ok = _import_trusted(
+        draft, approved_image_url, image_storage_path, timeouts, output_dir
+    )
+    return ok, 0
 
-    logger.info(f"   🔍 Verifying: {title[:60]}...")
 
-    # Verify with Grok
+def _import_trusted(
+    draft: dict,
+    image_url: Optional[str],
+    image_storage_path: Optional[str],
+    timeouts: tuple,
+    output_dir: Path,
+) -> bool:
+    """A trusted-host find Grok approved becomes its record now (D17: no person needed)."""
+    from src.extraction import map_finds
+
+    record = map_finds.finished(
+        draft,
+        map_finds.trust(map_finds.TRUSTED_HOST, map_finds.OPENSERP),
+        image_url,
+        image_storage_path,
+        timeouts,
+    )
+    if record is None or not map_finds.write(output_dir, record):
+        return False
+    logger.info(f"   ✅ Imported (trusted host): {str(draft.get('map_title'))[:60]}")
+    return True
+
+
+def _queue_for_a_person(
+    place_data: dict,
+    url: str,
+    draft: dict,
+    image_url: Optional[str],
+    trusted_page: bool,
+) -> None:
+    """D17: a person decides (a trusted page whose image is elsewhere, too). Raises
+    ``find_queue.FindNotStored`` when it could not be stored (the place is searched again).
+    """
+    from src.extraction import map_finds
+
+    if trusted_page and not map_finds.can_queue(place_data, url):
+        return
+    try:
+        map_finds.queue(
+            place_data, url, draft, map_finds.OPENSERP, image_url,
+            map_finds.image_sha256(image_url),
+        )  # fmt: skip
+    except map_finds.Refused as e:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(  # not retried: a retry would spend Grok again on the same find
+            "map_finds",
+            "not_queued",
+            key=(str(e),),
+            note="a map Grok approved was not queued for review: its image could not be "
+            "fetched to pin it; check the image host (or the image fetch) if this repeats",
+            url=url[:120],
+        )
+
+
+def _judge(
+    result: dict,
+    place_name: str,
+    date: Optional[str],
+    event_context: str,
+    grok_client: GrokClient,
+    page_timeout: int,
+    image_timeout: int,
+    output_dir: Path,
+) -> Optional[tuple]:
+    """Grok's validation of a web find (vision relevance, then the licence unless a government
+    map) and the duplicate check: (depicted, request_id, approved_image_url), or None (refused).
+    """
+    url = result["url"]
+    logger.info(f"   🔍 Verifying: {result['title'][:60]}...")
     is_relevant, is_government_map, approved_image_url, depicted, request_id = (
         _verify_map_relevance(
             map_url=url,
-            map_title=title,
-            map_description=description,
+            map_title=result["title"],
+            map_description=result.get("description", ""),
             place_name=place_name,
             date=date,
             event_context=event_context,
@@ -546,93 +637,45 @@ def _process_search_result(
             image_timeout=image_timeout,
         )
     )
-
     if not is_relevant:
-        logger.info(f"   ⚠️  Rejected by verification")
-        return False, 0
-
-    # Check license (skip if government map)
+        logger.info("   ⚠  Rejected by verification")
+        return None
     if not is_government_map:
-        license_allowed, _ = _check_license_terms(
+        allowed, _ = _check_license_terms(
             url=url, grok_client=grok_client, page_timeout=page_timeout
         )
-        if not license_allowed:
-            logger.info(f"   ⚠️  Rejected by license check")
-            return False, 0
-    else:
-        logger.info(f"   ✓ Government map - skipping license check")
-
-    # Check for duplicates
+        if not allowed:
+            logger.info("   ⚠  Rejected by license check")
+            return None
     if _check_duplicate_map(url, output_dir):
-        logger.info(f"   ⚠️  Already imported")
-        return False, 0
+        logger.info("   ⚠  Already imported")
+        return None
+    return depicted, request_id, approved_image_url
 
-    # Generate MapID
-    map_id = str(ulid.new())
 
-    # Download image if configured
-    image_downloaded = False
-    image_path = None
-    if image_storage_path:
-        image_downloaded, image_path = _download_map_image(
-            url,
-            map_id,
-            image_storage_path,
-            page_timeout,
-            image_timeout,
-            approved_image_url=approved_image_url,
-        )
-
-    # Create and save map record
-    map_record = _create_map_record(
-        map_id,
-        result,
-        place_data,
-        place_name,
-        date,
-        image_downloaded,
-        image_path,
-        event_id,
-        event_name,
-        sub_event_id,
-        sub_event_name,
-    )
-
-    output_file = output_dir / f"{map_record['MapID']}.json"
+def _apply_depicted(
+    record: dict,
+    depicted: Any,
+    grok_client: GrokClient,
+    request_id: Any,
+    image_url: str,
+) -> None:
+    """What the map shows (the vision answer that approved it), kept on the record with provenance
+    (owner 2026-11-17: no longer recycled as a prose source)."""
     from src.extraction import map_depicted
-    from src.utils.file_lock import write_json_with_lock
 
-    # what the map shows (the vision answer that approved it), kept on the record with provenance
-    # (owner 2026-11-17: no longer recycled as a prose source)
     map_depicted.apply(
-        map_record,
+        record,
         depicted,
         map_depicted.provenance(
-            map_depicted.verdict_for(
-                {"is_relevant": is_relevant, "depicted": depicted}
-            ),
+            map_depicted.verdict_for({"is_relevant": True, "depicted": depicted}),
             kind=_MAP_VISION_KIND,
             model=map_depicted.model_for(grok_client, _MAP_VISION_KIND),
             request_id=request_id,  # the approving vision request's id (provenance)
-            image_url=approved_image_url or url,
+            image_url=image_url,
             found_in="openserp",
         ),
     )
-    # external_maps records ARE maps records (MapID + MAPS_OUTPUT_SCHEMA). The guard resolves the
-    # entity from the PATH and now ALIASES output/external_maps/ -> the 'maps' schema (see
-    # _resolve_entity_type), so this write is schema-validated + counted by validation_stats under
-    # 'maps'; entity="maps" additionally stamps the correct version. Honor the return: a blocked
-    # write must not silently persist-nothing-while-reporting-success.
-    if not write_json_with_lock(output_file, map_record, entity="maps"):
-        logger.warning(
-            "OBSERV external_maps.write_blocked map=%s — schema guard refused",
-            map_record.get("MapID"),
-        )
-        return False, 0
-
-    logger.info(f"   ✅ Imported: {title[:60]}")
-    downloaded_urls.add(url)
-    return True, 0
 
 
 def _is_map_derived_only(event_mentions: Any) -> bool:
@@ -679,6 +722,7 @@ def _process_place_file(
     image_storage_path: Optional[str],
     output_dir: Path,
     downloaded_urls: set,
+    trusted_hosts: Optional[Sequence[str]] = None,
 ) -> tuple:
     """Process a single place file for map search. Returns (imported, skipped_searched, skipped_downloaded)."""
     with open(place_file) as f:
@@ -725,26 +769,34 @@ def _process_place_file(
 
     logger.info(f"   ✓ Found {len(results)} potential map(s) from OpenSERP")
 
+    from src.utils.find_queue import FindNotStored
+
     imported = 0
     skipped_downloaded = 0
     for result in results:
-        was_imported, skipped = _process_search_result(
-            result,
-            place_name,
-            place_data,
-            date,
-            event_context,
-            grok_client,
-            page_timeout,
-            image_timeout,
-            image_storage_path,
-            output_dir,
-            downloaded_urls,
-            event_id,
-            event_name,
-            sub_event_id,
-            sub_event_name,
-        )
+        try:
+            was_imported, skipped = _process_search_result(
+                result,
+                place_name,
+                place_data,
+                date,
+                event_context,
+                grok_client,
+                page_timeout,
+                image_timeout,
+                image_storage_path,
+                output_dir,
+                downloaded_urls,
+                event_id,
+                event_name,
+                sub_event_id,
+                sub_event_name,
+                trusted_hosts,
+            )
+        except FindNotStored:
+            # a find a person must see could not be stored: the place is searched again next run
+            # (said by find_queue)
+            return imported, 0, skipped_downloaded
         if was_imported:
             imported += 1
         skipped_downloaded += skipped
@@ -765,8 +817,10 @@ def import_openserp_maps(
     image_timeout: int = 30,
     image_storage_path: Optional[str] = None,
     skip_searched: bool = True,
+    trusted_hosts: Optional[Sequence[str]] = None,
 ) -> int:
-    """Search for maps using OpenSERP and import verified results.
+    """Search for maps using OpenSERP: a find Grok approves on a trusted host (Wikipedia /
+    Wikimedia) is imported; any other goes to a person first (D17, ``map_finds``).
 
     Args:
         places_dir: Directory containing place JSON files
@@ -832,6 +886,7 @@ def import_openserp_maps(
                 image_storage_path,
                 output_dir,
                 downloaded_urls,
+                trusted_hosts,
             )
             imported += result_imported
             skipped_searched += result_skipped_s

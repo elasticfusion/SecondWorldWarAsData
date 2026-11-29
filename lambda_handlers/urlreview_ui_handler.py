@@ -21,6 +21,7 @@ import html
 import json
 import logging
 import os
+from typing import Any
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -29,17 +30,32 @@ logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 def _json(status: int, body: dict) -> dict:
     return {
         "statusCode": status,
-        "headers": {"Content-Type": "application/json"},
+        "headers": {
+            "Content-Type": "application/json",
+            "X-Content-Type-Options": "nosniff",
+        },
         "body": json.dumps(body),
     }
 
 
+# the page's own inline script/style only; data only from this origin; images over https only (a
+# map find's image, D17). The image host still sees the reviewer's IP when it is shown (accepted,
+# see PHASE3_DECISIONS D17); no Referer is sent.
+_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; img-src https:; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
+)
+_PAGE_HEADERS = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": _CSP,
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
 def _html(status: int, body: str) -> dict:
-    return {
-        "statusCode": status,
-        "headers": {"Content-Type": "text/html; charset=utf-8"},
-        "body": body,
-    }
+    return {"statusCode": status, "headers": dict(_PAGE_HEADERS), "body": body}
 
 
 def handler(event, _context):
@@ -76,6 +92,7 @@ def _get_pending() -> dict:
             "url": f.get("endpoint", ""),
             "summary": f.get("result_summary", ""),
             "queried_at": f.get("queried_at", ""),
+            **_map_view(f),
         }
         for f in finds
         if f.get("fetch_event_id")
@@ -83,11 +100,57 @@ def _get_pending() -> dict:
     return _json(200, {"count": len(items), "pending": items})
 
 
-def _get_affirmed() -> dict:
-    """Count of AFFIRMED-not-yet-submitted finds (drives the 'Submit N to Phase 1' batch bar)."""
-    from src.enrichment.fetch_review import list_affirmed
+def _map_view(find: dict) -> dict:
+    """What a reviewer needs to judge a map find (D17): the image Grok approved (https only), the
+    place, the date and what Grok says it shows. Text only: the page renders it via textContent.
+    """
+    from src.extraction.map_finds import PROVIDER
 
-    return _json(200, {"count": len(list_affirmed())})
+    if find.get("provider") != PROVIDER:
+        return {}
+    p = find.get("request_params") or {}
+    draft = p.get("map_draft") if isinstance(p.get("map_draft"), dict) else {}
+    return {
+        "map": {
+            "image_url": _https(p.get("image_url")),
+            "place": _cut(draft, "place_name", 120),
+            "date": _cut(draft, "date", 40),
+            "title": _cut(draft, "map_title", 200),
+            "shows": _shows(draft),
+            "finder": _cut(p, "finder", 30),
+        }
+    }
+
+
+def _cut(d: Any, key: str, n: int) -> str:
+    return str((d if isinstance(d, dict) else {}).get(key) or "")[:n]
+
+
+def _https(url: object) -> str:
+    """``url`` as ``clean_url`` gives it when https (the page shows it as an image), else ""."""
+    from src.utils.url_hygiene import clean_url
+
+    image = clean_url(str(url or ""))
+    return image if image and image.startswith("https://") else ""
+
+
+def _shows(draft: Any) -> str:
+    """What Grok says the map shows (its units and places), for the reviewer."""
+    shows = draft.get("depicted") if isinstance(draft.get("depicted"), dict) else {}
+    seen = [str(x) for k in ("units", "places") for x in (shows.get(k) or [])[:6]]
+    return ", ".join(seen)[:300]
+
+
+def _get_affirmed() -> dict:
+    """Count of AFFIRMED-not-yet-submitted finds that become documents (the 'Submit N to Phase 1'
+    batch bar), and of approved maps (D17: Phase 3 turns them into map records, never submitted).
+    """
+    from src.enrichment.fetch_review import list_affirmed
+    from src.utils import fetch_provenance as fp
+
+    affirmed = list_affirmed()
+    maps = sum(1 for f in affirmed if f.get("provider") in fp.RECORD_FINDS)
+    return _json(200, {"count": len(affirmed) - maps, "maps": maps})
 
 
 def _handle_submit() -> dict:
@@ -259,10 +322,24 @@ async function load() {{
     const a = document.createElement("button"); a.className="affirm"; a.textContent="Approve";
     const x = document.createElement("button"); x.className="reject"; x.textContent="Reject (won't do)";
     const e = document.createElement("button"); e.className="exclude"; e.textContent="Exclude (ask Grok: site?)";
+    const m = f.map ? document.createElement("div") : null;
+    if (m) {{
+      m.className = "map";
+      if ((f.map.image_url || "").startsWith("https://")) {{
+        const img = document.createElement("img");
+        img.referrerPolicy = "no-referrer"; img.loading = "lazy"; img.alt = "map image";
+        img.style.maxWidth = "480px"; img.src = f.map.image_url;
+        m.append(img);
+      }}
+      const t = document.createElement("div");
+      t.textContent = "Map of " + (f.map.place||"?") + "  •  " + (f.map.date||"no date") +
+        "  •  " + (f.map.title||"") + "  •  shows: " + (f.map.shows||"-") + "  •  found by " + (f.map.finder||"");
+      m.append(t);
+    }}
     a.onclick = () => act(f.fetch_event_id, "affirm");
     x.onclick = () => act(f.fetch_event_id, "reject");
     e.onclick = () => act(f.fetch_event_id, "exclude");
-    div.append(u, p, a, x, e); list.append(div);
+    div.append(u, p); if (m) div.append(m); div.append(a, x, e); list.append(div);
   }}
 }}
 async function loadAffirmedCount() {{
@@ -270,7 +347,8 @@ async function loadAffirmedCount() {{
     const r = await fetch(base + "/api/affirmed");
     const d = await r.json();
     const n = d.count || 0;
-    document.getElementById("acount").textContent = n;
+    document.getElementById("acount").textContent = n +
+      (d.maps ? " (+ " + d.maps + " approved map(s): Phase 3 imports them, not submitted)" : "");
     document.getElementById("submit").disabled = (n === 0);
   }} catch (err) {{ /* leave bar as-is on error */ }}
 }}

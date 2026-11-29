@@ -65,6 +65,21 @@ MAPS_OUTPUT_SCHEMA = {
                 "legibility_confidence": {"type": "number", "minimum": 0, "maximum": 1},
             },
         },
+        # D17: why this map may be used - a person's curated list, a trusted host (Wikipedia /
+        # Wikimedia) after Grok's check, or a person's review (review_event_id: the approving
+        # review item, the record's provenance). src/extraction/map_finds
+        "found_trust": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["basis"],
+            "properties": {
+                "basis": {
+                    "enum": ["human_submitted", "trusted_host", "human_reviewed"]
+                },
+                "finder": {"type": ["string", "null"]},
+                "review_event_id": {"type": ["string", "null"]},
+            },
+        },
         "depicted_provenance": {
             "type": ["object", "null"],
             "additionalProperties": False,

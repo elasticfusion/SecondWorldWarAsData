@@ -369,8 +369,14 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
     # external_maps.yaml corpus import stays in Phase 2.
     ext_config = config.get("external_maps", {})
     if ext_config.get("enabled", False):
+        from src.extraction import map_finds
         from src.extraction.openserp_maps import import_openserp_maps
 
+        # D17: the map finds a person approved become map records (before new ones are searched)
+        enriched += run_step(
+            "approved_external_maps",
+            lambda: map_finds.apply_approved(out / "external_maps", ext_config),
+        )
         enriched += run_step(
             "openserp_external_maps",
             lambda: import_openserp_maps(
@@ -383,6 +389,7 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
                 page_timeout=ext_config.get("page_download_timeout", 10),
                 image_timeout=ext_config.get("image_download_timeout", 30),
                 image_storage_path=ext_config.get("image_storage_path"),
+                trusted_hosts=map_finds.trusted_hosts(ext_config),
             ),
         )
     # Durable OpenSERP effectiveness/health metrics -> output/metrics/openserp_metrics.json
