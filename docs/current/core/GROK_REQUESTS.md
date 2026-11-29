@@ -173,8 +173,9 @@ requests and the `BOOK_BOUND` types carry identity.
 ## 5. Phase 3 (enrichment, `phase3_enrich_data.py`)
 
 Phase 3 is live (`batch.phase3: false`). With `--batch` the collect-and-re-run behaviour is in
-[PHASE3_MAP.md](PHASE3_MAP.md) section 5. Order follows the step order there. The same request types run in the
-SQS worker (`openserp_worker.py`) through `enrich_one_<type>`.
+[PHASE3_MAP.md](PHASE3_MAP.md) section 5. Order follows the step order there. The SQS worker
+(`openserp_worker.py`) makes no Grok request (D22, 2026-11-29): it only sends a Phase 3 run's OpenSERP searches
+ahead of it, and these requests are made by the run's OpenSERP steps on the cached answers.
 
 | Step | File:line (function) | Purpose | Type, cache type, prompt, temp | Gate | Failure mode |
 |---|---|---|---|---|---|
@@ -219,7 +220,6 @@ A rejected result costs 1. A cached verdict (`openserp_verify`, `openserp_url_ve
 | Where | File:line | Request | Status |
 |---|---|---|---|
 | `urlreview_ui_handler` Lambda (`compute.yaml:1226`) | `lambda_handlers/urlreview_ui_handler.py:176-200` -> `enrichment/fetch_review.py:253` `decide_exclude_scope` | chat, `exclude_scope`, temp 0.0: exclude one URL or the whole site when an operator excludes a find | wired; operator action, not a pipeline run. An error returns `SCOPE_URL` |
-| `openserp_worker.py` | `:298` (`GrokClient(...)`) | the Phase 3 OpenSERP requests through `enrich_one_<type>` (section 5) | dormant: nothing fills the queue |
 | `ecs_entrypoint.py` | `:4859` | builds a `GrokClient` only to write retrieved batch answers into the cache; makes no request | live |
 | `lambda_handlers/phase2_handler.py` (`phase3_handler.py` deleted 2026-11-20) | `:28` (`GrokClient(...)`) | per-entity enrichment from S3 events | dormant: not referenced by any template or script |
 
@@ -227,7 +227,6 @@ No other Lambda (including `batch_poller.py`) imports `GrokClient` or makes a ch
 
 ---|---|---|---|
 | `urlreview_ui_handler` Lambda (`compute.yaml:1226`) | `lambda_handlers/urlreview_ui_handler.py:176-200` -> `enrichment/fetch_review.py:253` `decide_exclude_scope` | chat, `exclude_scope`, temp 0.0: exclude one URL or the whole site when an operator excludes a find | wired; operator action, not a pipeline run. Error returns `SCOPE_URL` |
-| `openserp_worker.py:298` | the Phase 3 OpenSERP requests through `enrich_one_<type>` | as section 5 | dormant (nothing fills the queue) |
 | `ecs_entrypoint.py:4910` | builds a `GrokClient` only to populate the cache from retrieved batch answers; makes no request | n/a | live |
 | `lambda_handlers/phase2_handler.py` (`phase3_handler.py` deleted 2026-11-20) | `:28` (`GrokClient(...)`) | per-entity enrichment from S3 events | dormant: not referenced by any template or script |
 

@@ -276,30 +276,6 @@ def test_equipment_needs_no_ulid_to_be_searched(tmp_path):
     assert oe.lacks_identity("equipment", {"common_name": "M4"}) is False
 
 
-def test_the_worker_skips_a_record_without_a_ulid_and_marks_nothing(monkeypatch):
-    import openserp_worker as w
-
-    monkeypatch.setattr(w, "_safe_entity_path", lambda *a: True)
-
-    class Storage:
-        def read_json(self, path):
-            return {"name": "x"}
-
-        def write_json(self, *a):
-            raise AssertionError("an unsearched entity must not be written")
-
-    monkeypatch.setattr(
-        oe, "enrich_one_person", lambda *a: (_ for _ in ()).throw(AssertionError("no"))
-    )
-    out = w.process_message(
-        {"entity_type": "people", "entity_path": "people/x.json"},
-        Storage(),
-        "http://serp",
-        object(),
-    )
-    assert out == "skip"
-
-
 def test_every_searched_kind_needs_a_ulid():
     ok = "01HX7YZABCDEFGHJKMNPQRSTVW"
     cases = {

@@ -118,6 +118,7 @@ Resources:
         OpenSerpSGId: !GetAtt NetworkStack.Outputs.OpenSerpSGId
         LambdaExecutionRoleArn: !GetAtt IAMStack.Outputs.LambdaExecutionRoleArn
         ECSTaskRoleArn: !GetAtt IAMStack.Outputs.ECSTaskRoleArn
+        OpenSerpWorkerTaskRoleArn: !GetAtt IAMStack.Outputs.OpenSerpWorkerTaskRoleArn
         ECSTaskExecutionRoleArn: !GetAtt IAMStack.Outputs.ECSTaskExecutionRoleArn
         DataBucketName: !GetAtt StorageStack.Outputs.DataBucketName
         CacheTableName: !GetAtt StorageStack.Outputs.CacheTableName

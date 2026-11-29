@@ -386,7 +386,9 @@ openserp:
   request_timeout_seconds: 60      # per-query HTTP timeout
 ```
 
-Read in `src/enrichment/openserp_enrichment.py` (`load_config().get("openserp")`, lines 362, 1391, 1486). `openserp.worker_visibility_seconds` (default 900) is read by `openserp_worker.py:309`. The profiles change these values (see Deploy Profiles).
+Read in `src/enrichment/openserp_enrichment.py` (`load_config().get("openserp")`, lines 362, 1391, 1486). `openserp.worker_visibility_seconds` (default 900) is read by `openserp_worker.py` (`main`).
+`openserp.workers_enabled` (default false; `true` in `config.yaml.example`, D22) makes a batch Phase 3 run hand its
+OpenSERP searches to the SQS workers and wait for the queue to drain (`phase3_enqueue_openserp.decide`). The profiles change these values (see Deploy Profiles).
 
 ---
 

@@ -3547,8 +3547,8 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
 - **[MED · data-loss class] More readers still hard-code `output/source_section/` (found 2026-11-07 E2E; the main bug is FIXED).**
   The event pass writes `output/content/<book>/source_section/`. Phase 2 step 4b, Phase 3 OpenSERP source-section enrichment,
   image->place links, intra-corpus dedup and event provenance now share `src/utils/source_sections.py`. STILL on the old path:
-  `phase3_enqueue_openserp.py:42` (`list_files("source_section")` -> enqueues 0) and `openserp_worker._safe_entity_path`
-  (accepts only `source_section/...`); and the schema registry `output_glob` consumers `scripts/validate_phase2.py`,
+  (`phase3_enqueue_openserp.py` and `openserp_worker.py` FIXED by D22 2026-11-29: the fill reads
+  `source_sections.iter_section_files` and the worker reads no file); the schema registry `output_glob` consumers `scripts/validate_phase2.py`,
   `src/utils/provenance_integrity.py:236`, `src/utils/referential_integrity.py:130`. Route them through the helper (the
   worker needs a strict `content/<safe-book>/source_section/<ulid>.json` allowance) and add a test per reader.
 - **[MED · quality] Other `resp.text` reads may mojibake UTF-8 pages served without a charset (2026-11-07).**

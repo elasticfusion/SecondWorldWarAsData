@@ -1875,6 +1875,10 @@ def handler(event, _context):
         # True also when every queued book's lock is held (they run or wait their turn)
         return {"queued_work": _reconcile_phase3("enrich-next")}
 
+    # D22: the OpenSERP workers drained a book's fill (the worker autoscaler): launch that book
+    if event.get("source") == "openserp-drained":
+        return {"launched": _launch_drained_book(str(event.get("book") or ""))}
+
     # ECS Task State Change (the dev-wwii-spot-recovery rule): a task STOPPED — recover immediately.
     if (
         event.get("source") == "aws.ecs"
@@ -2787,7 +2791,9 @@ def _run_task(
 def _launch_held(task_def, source, book_name, extra_env, credit_checked) -> bool:
     """True when this launch must not happen now: a Phase 3 book whose batch is being answered
     (its retrieve task resumes it), or credit under the floor (the request is kept)."""
-    if task_def == PHASE3_TASK_DEF and _phase3_batch_live(book_name, source):
+    if task_def == PHASE3_TASK_DEF and (
+        _phase3_batch_live(book_name, source) or _phase3_waits_for_workers(book_name)
+    ):
         return True
     return not credit_checked and _held_for_credit(
         task_def, source, book_name, extra_env
@@ -2823,6 +2829,49 @@ def _phase3_batch_live(book_name: str, source: str = "") -> bool:
             batch,
         )
     return bool(batch)
+
+
+def _phase3_waits_for_workers(book_name: str) -> bool:
+    """D22: True while the OpenSERP workers search ``book_name``'s fill (src/utils/openserp_drain):
+    the book's own run handed off and the workers' autoscaler launches it again when the queue is
+    empty (a launch now would only hand off again). A manual launch waits too: the run itself
+    would wait. A lookup error launches (False): the run decides for itself."""
+    from src.utils import openserp_drain
+
+    try:
+        row = openserp_drain.read(dynamo, book_name or "all")
+    except Exception as e:  # noqa: BLE001 - launching is the safe side
+        logger.warning(
+            "OBSERV trigger.drain_check_failed book=%s err=%s status=warn - launching anyway",
+            book_name,
+            type(e).__name__,
+        )
+        return False
+    if not openserp_drain.waiting(row):
+        return False
+    logger.info(
+        "OBSERV trigger.phase3_waits_for_workers book=%s - not launching: the OpenSERP "
+        "workers' autoscaler launches it when the queue is empty",
+        book_name or "(all)",
+    )
+    return True
+
+
+def _launch_drained_book(book: str) -> bool:
+    """D22: launch the Phase 3 run of ``book`` ("all": an unscoped run) whose OpenSERP searches the
+    workers finished. ``_run_task`` refuses an unsafe name and applies the locks and the credit
+    gate; when it does not launch, the next queued book is tried (``enrich-next``) and the book's
+    own queue row stays for the reconcile. True when this call launched a task."""
+    name = "" if book == "all" else book
+    if _run_task(PHASE3_TASK_DEF, "openserp-drained", book_name=name):
+        return True
+    logger.info(
+        "OBSERV trigger.drained_book_not_launched book=%s status=ok - its lock or the credit "
+        "gate holds it; it stays queued, trying the next queued book",
+        book[:80],
+    )
+    _reconcile_phase3("openserp-drained")
+    return False
 
 
 def _spends_grok(task_def: str) -> bool:

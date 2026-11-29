@@ -51,3 +51,55 @@ def test_recorded_fetch_rejects_unsafe_host(monkeypatch):
         fp.recorded_fetch(
             "test", "http://169.254.169.254/latest/meta-data/", kind="test"
         )
+
+
+def test_our_own_service_on_a_private_address_passes_only_when_internal(monkeypatch):
+    """D22: OpenSERP is a sidecar at localhost:7001 (the SQS worker) or the OpenSERP task's
+    private IP (Phase 3): the ordinary SSRF gate refused both, so every search failed.
+    """
+    from unittest import mock
+
+    from src.utils import fetch_provenance as fp
+
+    session = mock.Mock()
+    session.request.return_value = mock.Mock(status_code=200)
+    for url in (
+        "http://localhost:7001/mega/search",
+        "http://10.0.1.5:7001/mega/search",
+    ):
+        with pytest.raises(ValueError, match="unsafe endpoint host"):
+            fp.recorded_fetch("openserp", url, kind=fp.TEXTUAL, session=session)
+        assert fp.recorded_fetch(
+            "openserp", url, kind=fp.TEXTUAL, session=session, internal=True
+        )
+    for url in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fe80::1]/x",
+        "file:///etc/passwd",
+        "http://0x7f000001/x",
+        "http://[fd00:ec2::254]/latest",  # the IPv6 metadata address
+        "http://[::ffff:169.254.169.254]/latest",  # IPv4-mapped metadata
+        "http://0.0.0.0:7001/x",
+        "http://[::]:7001/x",
+    ):
+        with pytest.raises(ValueError, match="unsafe endpoint host"):
+            fp.recorded_fetch(
+                "openserp", url, kind=fp.TEXTUAL, session=session, internal=True
+            )
+
+
+def test_an_internal_fetch_never_follows_a_redirect():
+    from unittest import mock
+
+    from src.utils import fetch_provenance as fp
+
+    session = mock.Mock()
+    session.request.return_value = mock.Mock(status_code=200)
+    fp.recorded_fetch(
+        "openserp",
+        "http://localhost:7001/mega/search",
+        kind=fp.TEXTUAL,
+        session=session,
+        internal=True,
+    )
+    assert session.request.call_args.kwargs["allow_redirects"] is False

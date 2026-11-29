@@ -196,24 +196,6 @@ def test_a_corrupt_cursor_starts_at_the_first_page(world):
     assert set(state["starts"]) == {0}
 
 
-def test_the_sqs_worker_moves_the_cursor_too(monkeypatch):
-    import openserp_worker as w
-    from tests.test_openserp_sqs_worker import FakeStorage, _patch_enrich
-
-    _patch_enrich(monkeypatch, changed=True)
-    seen = []
-    monkeypatch.setattr(oe, "commit_paging", lambda trace: seen.append(trace))
-    st = FakeStorage(
-        {"people/x.json": {"name": "X", "PersonID": "01HX7YZABCDEFGHJKMNPQRSTVW"}}
-    )
-    body = {"entity_type": "people", "entity_path": "people/x.json"}
-    assert (
-        w.process_message(body, st, "http://localhost:7001", grok_client=object())
-        == "done"
-    )
-    assert len(seen) == 1
-
-
 def test_every_metric_is_reset_between_runs():
     oe._metric("entities_unavailable")
     oe._metric("a_metric_nobody_listed")

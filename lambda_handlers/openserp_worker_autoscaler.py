@@ -13,6 +13,13 @@ NAT stays up while draining — see nat_manager._nat_demand_present). The worker
 after an empty-poll streak, so this controller mostly ADDS capacity under load and lets workers
 drain + self-exit; it only forces desired=0 when the queue is confirmed empty, to release the
 service cleanly.
+
+D22: the same tick watches each book's fill (``src/utils/openserp_drain``). When the queue
+(visible + in flight + delayed) has been empty for ``CONFIRM_SECONDS`` the fill is claimed drained
+(a conditional update: once) and the trigger is asked to launch the next queued Phase 3 book
+(``enrich-next``); that run reads the workers' answers from the search cache and Grok judges them
+in batched rounds. A fill whose queue made no progress for ``openserp_drain.STALE_SECONDS`` alerts
+once a day (phase2-complete topic).
 """
 
 import logging
@@ -31,17 +38,22 @@ def _queue_url(sqs) -> str:
     return sqs.get_queue_url(QueueName=f"{ENV_NAME}-wwii-openserp-work")["QueueUrl"]
 
 
-def _backlog(sqs, queue_url: str) -> int:
+def _queue_depth(sqs, queue_url: str) -> "tuple[int, int]":
+    """(backlog, drain backlog). backlog = visible + in flight: what the workers can take now
+    (scaling). The drain backlog adds the delayed messages (a deferred search waits up to 15 min
+    to reappear): a book's fill is drained only when all three are 0."""
     attrs = sqs.get_queue_attributes(
         QueueUrl=queue_url,
         AttributeNames=[
             "ApproximateNumberOfMessages",
             "ApproximateNumberOfMessagesNotVisible",
+            "ApproximateNumberOfMessagesDelayed",
         ],
     )["Attributes"]
-    return int(attrs.get("ApproximateNumberOfMessages", 0)) + int(
+    backlog = int(attrs.get("ApproximateNumberOfMessages", 0)) + int(
         attrs.get("ApproximateNumberOfMessagesNotVisible", 0)
     )
+    return backlog, backlog + int(attrs.get("ApproximateNumberOfMessagesDelayed", 0))
 
 
 def _desired_for(backlog: int) -> int:
@@ -99,6 +111,118 @@ def _ensure_nat_ready(timeout_s: int = 45) -> bool:
     return False
 
 
+def _launch_phase3(book: str) -> None:
+    """Ask the trigger to launch the drained book (``openserp-drained``: its locks, credit gate
+    and queue decide; a book it cannot launch now stays queued for the reconcile)."""
+    import json
+
+    import boto3
+
+    boto3.client("lambda", region_name=os.getenv("AWS_REGION", "us-east-1")).invoke(
+        FunctionName=f"{ENV_NAME}-wwii-trigger",
+        InvocationType="Event",
+        Payload=json.dumps({"source": "openserp-drained", "book": book}).encode(),
+    )
+    logger.info(
+        "OBSERV openserp_drain.drained book=%s status=ok - the trigger was asked to launch it",
+        book,
+    )
+
+
+def _alert_stale(
+    table, row: dict, drain_backlog: int, workers: int, now: float
+) -> bool:
+    """Once a day per book: the workers made no progress on its fill. True when sent."""
+    from src.utils import alert_window, openserp_drain
+    from src.utils.observe import publish_alert
+
+    book = openserp_drain.book_of(row)
+    if not alert_window.claim(table, f"openserp_drain_alerted#{book}", 86400, now):
+        return False
+    last = max(float(row.get(k) or 0) for k in ("updated_at", "progress_at"))
+    hours = int((now - (last or now)) // 3600)
+    return publish_alert(
+        f"WWII Pipeline: OpenSERP workers stuck on {book}"[:100],
+        f"The OpenSERP workers made no progress on the searches for Phase 3 of '{book}' for "
+        f"{hours} h ({row.get('msg_count', '?')} entities sent; {drain_backlog} messages still "
+        f"queued, {workers} workers wanted). Phase 3 of this book is no longer held: its next "
+        "launch sends the searches itself (slower). Check the worker service "
+        f"{ENV_NAME}-wwii-openserp-worker (running tasks, log group "
+        f"/ecs/{ENV_NAME}-wwii-openserp-worker) and the DLQ {ENV_NAME}-wwii-openserp-work-dlq.",
+    )
+
+
+MAX_ALERTS_PER_TICK = 3
+
+
+def _watch_one(table, row: dict, backlog: int, workers: int, may_alert: bool) -> str:
+    """'launched' | 'alerted' | '' for one draining row."""
+    import time
+
+    from src.ingestion.book_slug import is_safe_slug
+    from src.utils import openserp_drain
+
+    now = time.time()
+    book = openserp_drain.book_of(row)
+    if not is_safe_slug(book):  # not a name Phase 3 writes: never launched or alerted
+        openserp_drain.forget(table, book)
+        return ""
+    if openserp_drain.note_backlog(table, row, backlog, now):
+        _launch_phase3(book)
+        return "launched"
+    if (
+        may_alert
+        and openserp_drain.stale_drain(row, now)
+        and _alert_stale(table, row, backlog, workers, now)
+    ):
+        return "alerted"
+    return ""
+
+
+def _watch_fills(drain_backlog: int, workers: int) -> None:
+    """D22: for each book whose fill is draining, record what the queue looks like; once it has
+    been empty for openserp_drain.CONFIRM_SECONDS, claim it drained (once) and launch Phase 3.
+    A fill without progress for openserp_drain.STALE_SECONDS alerts once a day (at most
+    MAX_ALERTS_PER_TICK books a tick). Never raises: scaling goes on."""
+    from src.utils import openserp_drain
+    from src.utils.aws_clients import get_dynamo_table
+    from src.utils.observe import observe_error
+
+    alerts = 0
+    try:
+        table = get_dynamo_table()
+        rows = list(openserp_drain.draining_rows(table))
+    except Exception as e:  # noqa: BLE001 - the next tick looks again
+        observe_error(
+            "openserp_drain",
+            "watch_failed",
+            err=type(e).__name__,
+            note="a drained book is not launched by the autoscaler until this works (the hourly "
+            "reconcile still launches it); check the autoscaler role's DynamoDB access to the "
+            "api-cache table",
+        )
+        return
+    for row in rows:
+        try:
+            outcome = _watch_one(
+                table, row, drain_backlog, workers, alerts < MAX_ALERTS_PER_TICK
+            )
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - one book's failure does not stop the rest
+            observe_error(
+                "openserp_drain",
+                "watch_book_failed",
+                book=openserp_drain.book_of(row)[:80],
+                err=type(e).__name__,
+                note="this book's fill is looked at again next tick (if it was already claimed "
+                "drained, the hourly reconcile launches it); if it repeats, check the autoscaler "
+                "role's DynamoDB access and lambda:InvokeFunction on the trigger",
+            )
+            continue
+        alerts += outcome == "alerted"
+
+
 def handler(event, _context):
     """Scale the worker service to match the current queue backlog."""
     import boto3
@@ -116,7 +240,7 @@ def handler(event, _context):
         return {"action": "none", "reason": "no queue"}
 
     try:
-        backlog = _backlog(sqs, queue_url)
+        backlog, drain_backlog = _queue_depth(sqs, queue_url)
         svc = ecs.describe_services(cluster=cluster, services=[service]).get(
             "services", []
         )
@@ -125,6 +249,7 @@ def handler(event, _context):
         logger.error("autoscaler read failed: %s", e)
         return {"action": "error", "reason": str(e)}
 
+    _watch_fills(drain_backlog, current)
     desired = _desired_for(backlog)
 
     if desired == current:

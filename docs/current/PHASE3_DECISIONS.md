@@ -208,7 +208,37 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   reading in `link_asset_review` + `intra_corpus_links`; same behaviour). Deferred with D18 (owner 2026-11-29):
   neither step has work on the current data (the one book has no links).
 - **D22** - multiple OpenSERP workers: wire up the SQS path (`phase3_enqueue_openserp.py`, `openserp_worker.py`,
-  the autoscaler).
+  the autoscaler). BUILT 2026-11-29 (owner: OpenSERP finds are validated by Grok as a batch job, Grok-sourced links
+  need no Grok check, both go to the one review queue a person validates; the queue is picked up when it is empty,
+  by the autoscaler on its cron, option 1):
+  1. A batch Phase 3 run (`openserp.workers_enabled`, default false, true in `config.yaml.example`) sends one SQS
+     message per entity carrying the searches that entity's OpenSERP steps will send
+     (`src/enrichment/openserp_plan.py`, built from the same query builders and gates; a test pins the plan to what
+     each `enrich_one_*` sends); an entity whose every answer is already cached is not sent. It records the fill in
+     `openserp_drain#<book>` (filling -> draining; the book on the `openserp_drain_active` list), skips its five
+     OpenSERP entity steps and hands off (exit 75, `pending_drain`: attempt given back, lock and NAT lease freed).
+  2. The workers only search: each answer lands in the search cache (`openserp_search_v1`/`openserp_image_v1`, 14 days).
+     No Grok key, no S3, no record written, no paging cursor moved; their own task role (`OpenSerpWorkerTaskRole`:
+     the queue, the search-answer and fetch-provenance keys, the alert topic). The worker switches its config to the
+     shared table itself (`config.enable_aws_mode`), and the searches and limits it accepts are the deployment's own.
+     All searches failing with OpenSERP down defers the message; with OpenSERP up Phase 3 sends them itself.
+  3. The autoscaler (EventBridge, every few minutes) reads the active list (no table scan), claims a fill drained
+     once the queue (visible + in flight + delayed) has been empty for 10 minutes (a conditional update: once), then
+     invokes the trigger (`openserp-drained`) to launch that book. Until then the trigger does not relaunch the book
+     (`_phase3_waits_for_workers`).
+  4. The relaunched run's OpenSERP steps read every planned search from the cache; Grok judges the results in the
+     batched rounds; finds go to the review queue (and D20 follows). The run's clean end closes the fill (done); a
+     drained fill serves the resumed run and its batch rounds for up to 3 days.
+  5. A fill whose queue got no shorter for 6 h alerts once a day (phase2-complete topic: email + Slack, at most 3
+     books a tick) and stops holding the book: its next launch sends the searches itself. A long fill that keeps
+     draining is never stale. A fill whose send failed is closed at once (alert).
+  Found while building it: since #708 (2026-11-03) `recorded_fetch` refused every OpenSERP search on AWS (the
+  OpenSERP task's private IP, and the worker's `localhost` sidecar, failed the SSRF host gate). Fixed: an
+  `internal=True` fetch (only the three OpenSERP callers, URL from config/env) accepts loopback/private hosts; the
+  cloud metadata and other link-local addresses stay refused.
+  The plan lists every query, where the enrichment stops at an entity's caps: a worker may send a few searches
+  Phase 3 would not have needed (self-hosted OpenSERP, no paid request). The record lock (D16) is not needed: the
+  workers write no record.
 - **D25** - the NOAA key goes into the existing Secrets Manager secret (read from there on AWS, from `.env`
   locally).
 - **D25-N (owner 2026-11-27)** - observed weather comes from a pinned copy of NOAA's GHCN-Daily in our own
@@ -326,7 +356,7 @@ Yes.
 See comments in the doc. 
 
 ### Wire up or retire
-- **D22** - The SQS OpenSERP path (nothing calls it).
+- **D22** - The SQS OpenSERP path (nothing calls it). BUILT 2026-11-29: see Decided.
 
 > OpenSerp finds a Document, webpage image, it submits it to a queue for grok validation (then human validation)
 

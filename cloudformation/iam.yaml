@@ -248,6 +248,65 @@ Resources:
                 Resource:
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${EnvironmentName}-wwii-pipeline/*
 
+  # D22: the SQS OpenSERP worker's own role. Its container sits beside a headless browser that
+  # renders arbitrary web pages, and it only sends searches: no S3, no secrets, no Lambda, and
+  # DynamoDB only for the search answers and their fetch-provenance records.
+  OpenSerpWorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-openserp-worker-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: OpenSerpWorkerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${EnvironmentName}-wwii-openserp-worker*
+              - Sid: WorkQueue
+                Effect: Allow
+                # SendMessage: an outage re-queues a message as a new, delayed one
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:ChangeMessageVisibility
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                Resource:
+                  - !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-openserp-work
+              - Sid: SearchAnswers
+                Effect: Allow
+                # src/utils/search_cache (search#answer#openserp_{search,image}_v1#<hash>) and
+                # src/utils/fetch_provenance (fetchevent#<id>)
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - search#answer#openserp_search_v1#*
+                      - search#answer#openserp_image_v1#*
+                      - fetchevent#*
+              - Sid: Alerts
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource:
+                  - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
   ECSTaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -273,16 +332,11 @@ Resources:
                   - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${EnvironmentName}-wwii-*
               - Sid: OpenSerpWorkQueue
                 Effect: Allow
-                # Shared ECSTaskRole runs BOTH the producer (SendMessage) and the worker
-                # (Receive/Delete/ChangeMessageVisibility). DLQ is intentionally omitted — SQS
-                # redrive to the DLQ is service-side and needs no task-role grant.
+                # Phase 3 fills the queue (phase3_enqueue_openserp, D22); the worker has its own
+                # role (OpenSerpWorkerTaskRole). The DLQ needs no grant: SQS redrive is
+                # service-side.
                 Action:
-                  - sqs:ReceiveMessage
-                  - sqs:DeleteMessage
-                  - sqs:ChangeMessageVisibility
                   - sqs:SendMessage
-                  - sqs:GetQueueAttributes
-                  - sqs:GetQueueUrl
                 Resource:
                   - !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-openserp-work
               - Sid: S3Access
@@ -653,6 +707,8 @@ Outputs:
     Value: !GetAtt LambdaExecutionRole.Arn
   ECSTaskRoleArn:
     Value: !GetAtt ECSTaskRole.Arn
+  OpenSerpWorkerTaskRoleArn:
+    Value: !GetAtt OpenSerpWorkerTaskRole.Arn
   ECSTaskExecutionRoleArn:
     Value: !GetAtt ECSTaskExecutionRole.Arn
   SchedulerRoleArn:

@@ -63,6 +63,9 @@ Parameters:
     Type: String
   ECSTaskRoleArn:
     Type: String
+  OpenSerpWorkerTaskRoleArn:
+    Type: String
+    Description: D22 - the OpenSERP worker's own least-privilege task role (iam.yaml)
   ECSTaskExecutionRoleArn:
     Type: String
   DataBucketName:
@@ -601,6 +604,9 @@ Resources:
               Value: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
             - Name: GROK_CACHE_DISABLED
               Value: !Ref GrokCacheDisabled
+            # D22: the queue a batch run hands its OpenSERP searches to (openserp.workers_enabled)
+            - Name: OPENSERP_WORK_QUEUE_URL
+              Value: !Ref OpenSerpWorkQueue
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -973,6 +979,9 @@ Resources:
           ENV_NAME: !Ref EnvironmentName
           WORKER_MAX_POOL: !Ref WorkerMaxPool
           MESSAGES_PER_WORKER: !Ref MessagesPerWorker
+          # D22: each book's fill row (openserp_drain#) and the stale-fill alert
+          CACHE_TABLE: !Ref CacheTableName
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   OpenSerpWorkerAutoscalerSchedule:
     Type: AWS::Events::Rule
@@ -1730,7 +1739,7 @@ Resources:
       Memory: '2048'
       NetworkMode: awsvpc
       RequiresCompatibilities: [FARGATE]
-      TaskRoleArn: !Ref ECSTaskRoleArn
+      TaskRoleArn: !Ref OpenSerpWorkerTaskRoleArn
       ExecutionRoleArn: !Ref ECSTaskExecutionRoleArn
       ContainerDefinitions:
         # Sidecar browser — identical to the standalone OpenSERP container, reached at localhost.
@@ -1755,7 +1764,8 @@ Resources:
               awslogs-group: !Ref OpenSerpWorkerLogGroup
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: openserp
-        # Worker — drains the SQS queue; verifies against the sidecar at localhost:7001.
+        # Worker — drains the SQS queue: searches only (D22), through the sidecar at
+        # localhost:7001, into the api-cache table; no Grok key, no S3.
         - Name: worker
           Image: !Ref PipelineImageUri
           Essential: true
@@ -1767,16 +1777,12 @@ Resources:
           Environment:
             - Name: AWS_DEFAULT_REGION
               Value: !Ref AWS::Region
-            - Name: S3_BUCKET
-              Value: !Ref DataBucketName
             - Name: CACHE_TABLE
               Value: !Ref CacheTableName
             - Name: OPENSERP_WORK_QUEUE_URL
               Value: !Ref OpenSerpWorkQueue
             - Name: OPENSERP_URL
               Value: http://localhost:7001
-            - Name: SECRETS_ID
-              Value: !Sub ${EnvironmentName}-wwii-pipeline/grok-api-key
             - Name: NOTIFICATION_TOPIC_ARN
               Value: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
           LogConfiguration:

@@ -20,7 +20,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import requests
 import ulid
@@ -260,6 +260,61 @@ def record_fetch_event(
     return fetch_event_id if written or not once_key else ""
 
 
+_INTERNAL_NETS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "::1/128",
+    "fc00::/7",
+)
+_NEVER_NETS = (
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::/32",
+)  # link-local, cloud metadata
+
+
+def _endpoint_host(endpoint: str) -> str:
+    """The http(s) endpoint's host, or "" (another scheme, or not a URL)."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(endpoint)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return ""
+    return host if parts.scheme in ("http", "https") else ""
+
+
+def _in(ip: Any, nets: Tuple[str, ...]) -> bool:
+    import ipaddress
+
+    return any(
+        ip in ipaddress.ip_network(n) for n in nets if (":" in n) == (ip.version == 6)
+    )
+
+
+def internal_endpoint_ok(endpoint: str) -> bool:
+    """An http(s) endpoint of our own service: ``localhost`` or a loopback / RFC 1918 / ULA IP
+    literal (never link-local or the cloud metadata addresses, IPv4-mapped forms included), or a
+    public host that passes ``clean_url``."""
+    import ipaddress
+
+    from src.utils.url_hygiene import clean_url
+
+    host = _endpoint_host(endpoint)
+    if host in ("", "localhost"):
+        return bool(host)
+    try:
+        ip: Any = ipaddress.ip_address(host)
+    except ValueError:
+        return clean_url(endpoint) is not None  # a DNS name: the ordinary gate
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not _in(ip, _NEVER_NETS) and _in(ip, _INTERNAL_NETS)
+
+
 def recorded_fetch(
     provider: str,
     endpoint: str,
@@ -269,6 +324,7 @@ def recorded_fetch(
     params: Optional[Dict[str, Any]] = None,
     session: Optional[requests.Session] = None,
     result_summary_fn=None,
+    internal: bool = False,
     **kwargs: Any,
 ) -> requests.Response:
     """Perform an external fetch through the single choke point, recording a fetch-provenance
@@ -284,6 +340,11 @@ def recorded_fetch(
     endpoint host raises ``ValueError``; a transport error is recorded then re-raised. Callers can
     therefore use the result without a None-check (the annotation was formerly ``Optional`` which
     produced spurious mypy union-attr noise across enrichers).
+
+    ``internal``: the endpoint is our own service on a private or loopback address (OpenSERP: a
+    sidecar at localhost:7001, or the OpenSERP task's private IP), taken from the task's config or
+    environment, never from fetched content. Such a host passes the gate; the cloud metadata and
+    every other link-local address never do (``internal_endpoint_ok``).
     """
     if session is None:
         from src.utils.http_pool import get_session
@@ -296,7 +357,7 @@ def recorded_fetch(
     # as a GATE (its normalized form is discarded — the real request keeps its query params).
     from src.utils.url_hygiene import clean_url
 
-    if clean_url(endpoint) is None:
+    if not internal_endpoint_ok(endpoint) if internal else clean_url(endpoint) is None:
         record_fetch_event(
             provider=provider,
             endpoint=endpoint,
@@ -310,6 +371,10 @@ def recorded_fetch(
         )
         raise ValueError(f"recorded_fetch refused unsafe endpoint host: {endpoint}")
 
+    if (
+        internal
+    ):  # our own service never redirects: a redirect must not leave the gate behind
+        kwargs["allow_redirects"] = False
     start = time.monotonic()
     resp: Optional[requests.Response] = None
     try:

@@ -1708,6 +1708,7 @@ def _run_openserp_queries(session, openserp_url, queries, ref, grok_client, entr
             "openserp",
             f"{openserp_url}/mega/search",
             kind=TEXTUAL,
+            internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
             method="GET",
             session=session,
             params={

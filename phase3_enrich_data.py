@@ -302,39 +302,85 @@ def _run_document_media_steps(args, config, grok_client, run_step) -> int:
     return produced
 
 
-def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
-    """Run the OpenSERP enrichment step-group (people/equipment/groups/places/
-    source-sections + optional external maps + metrics): web search only. Returns total
-    enriched."""
-    logger.info("[phase3 step 5/6] OpenSERP enrichment (people + equipment)")
-    _update_lock_status("step 5/6: enriching openserp")
-    try:
-        from src.enrichment.openserp_enrichment import (
-            enrich_equipment_with_openserp,
-            enrich_groups_with_openserp,
-            enrich_people_with_openserp,
-            enrich_places_with_openserp,
-            enrich_source_sections_with_openserp,
-            reset_metrics as _reset_openserp_metrics,
-            write_metrics as _write_openserp_metrics,
-        )
+# D22: this process's OpenSERP fill decision (phase3_enqueue_openserp.decide). Made once per run:
+# the batch rounds of one run repeat the pass and must not fill the queue again.
+_OPENSERP_FILL: dict = {}
 
-        _reset_openserp_metrics()
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - a scaffolding failure must not abort the phase
-        logger.warning(
-            "OBSERV phase3.openserp_skipped reason=%s status=warn "
-            "(import/reset failed — OpenSERP enrichment group skipped)",
-            type(e).__name__,
-        )
-        return 0
-    openserp_url = config.get("external_maps", {}).get(
-        "openserp_url", "http://localhost:7001"
+
+def _fill_book() -> str:
+    """The book this run fills for ("all" for an unscoped run, as the batch rounds name it)."""
+    return os.environ.get("BOOK_NAME") or "all"
+
+
+def _openserp_fill_decision(args, config) -> str:
+    """WAIT while the SQS workers search this book (the OpenSERP entity steps are skipped and
+    the run hands off), else RUN. Only a batch run hands its searches to the workers."""
+    from phase3_enqueue_openserp import RUN, decide
+
+    if "decision" not in _OPENSERP_FILL:
+        decision = RUN
+        if getattr(args, "batch", False):
+            book = _fill_book()
+            run = os.environ.get("ECS_TASK_ID") or f"local-{os.getpid()}"
+            try:
+                decision = decide(args.output_dir, book, run, config, args.max_items)
+            except Exception as e:  # noqa: BLE001 - the steps search by themselves
+                logger.warning(
+                    "OBSERV phase3.openserp_fill_unavailable err=%s status=warn - Phase 3 sends "
+                    "its OpenSERP searches itself (slower). Check the task's DynamoDB/SQS access",
+                    type(e).__name__,
+                )
+        _OPENSERP_FILL["decision"] = decision
+    return _OPENSERP_FILL["decision"]
+
+
+def _openserp_waits_for_workers() -> bool:
+    from phase3_enqueue_openserp import WAIT
+
+    return _OPENSERP_FILL.get("decision") == WAIT
+
+
+def _close_openserp_fill(config) -> None:
+    """The run finished on a drained (or taken-over stale) fill: it is used up (the next run fills
+    again). Any other run leaves the fill alone."""
+    from phase3_enqueue_openserp import USED, close
+
+    if _OPENSERP_FILL.get("decision") == USED:
+        close(_fill_book(), config)
+
+
+def _hand_off_to_workers(args, config, enriched: int, source_stats: dict):
+    """At the end of a run's rounds: ``HANDED_OFF_EXIT`` with ``pending_drain`` in the results
+    while the SQS workers search this book (the autoscaler launches it again when the queue is
+    empty, and that run's OpenSERP steps read the answers from the cache); else None, and the
+    book's used fill is closed."""
+    if not _openserp_waits_for_workers():
+        _close_openserp_fill(config)
+        return None
+    from src.utils.batch_rounds import HANDED_OFF_EXIT
+
+    logger.info(
+        "OBSERV phase3.handed_to_openserp_workers book=%s errored=%s pending=%s status=ok - "
+        "the run resumes when the workers have searched; these steps run again then",
+        _fill_book(),
+        ",".join(_sources_with(source_stats, "error")) or "-",
+        ",".join(_sources_with(source_stats, "pending")) or "-",
     )
+    _results_note(args, enriched, source_stats, pending_drain=_fill_book())
+    return HANDED_OFF_EXIT
+
+
+def _run_openserp_entity_steps(args, grok_client, run_step, openserp_url) -> int:
+    from src.enrichment.openserp_enrichment import (
+        enrich_equipment_with_openserp,
+        enrich_groups_with_openserp,
+        enrich_people_with_openserp,
+        enrich_places_with_openserp,
+        enrich_source_sections_with_openserp,
+    )
+
     out = args.output_dir
-    enriched = 0
-    enriched += run_step(
+    enriched = run_step(
         "openserp_people",
         lambda: enrich_people_with_openserp(
             out / "people", openserp_url, grok_client, args.max_items
@@ -364,37 +410,82 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
             out, openserp_url, grok_client, args.max_items
         ),
     )
-    # External maps via live web search — MOVED FROM PHASE 2 so OpenSERP/NAT come up
-    # exactly once (here). Imports map images for places via OpenSERP; the LOCAL
-    # external_maps.yaml corpus import stays in Phase 2.
-    ext_config = config.get("external_maps", {})
-    if ext_config.get("enabled", False):
-        from src.extraction import map_finds
-        from src.extraction.openserp_maps import import_openserp_maps
+    return enriched
 
-        # D17: the map finds a person approved become map records (before new ones are searched)
-        enriched += run_step(
-            "approved_external_maps",
-            lambda: map_finds.apply_approved(out / "external_maps", ext_config),
+
+def _run_openserp_map_steps(args, config, grok_client, run_step, openserp_url) -> int:
+    """External maps via live web search - MOVED FROM PHASE 2 so OpenSERP/NAT come up exactly
+    once (here). Imports map images for places via OpenSERP; the LOCAL external_maps.yaml corpus
+    import stays in Phase 2."""
+    ext_config = config.get("external_maps", {})
+    if not ext_config.get("enabled", False):
+        return 0
+    from src.extraction import map_finds
+    from src.extraction.openserp_maps import import_openserp_maps
+
+    out = args.output_dir
+    # D17: the map finds a person approved become map records (before new ones are searched)
+    enriched = run_step(
+        "approved_external_maps",
+        lambda: map_finds.apply_approved(out / "external_maps", ext_config),
+    )
+    enriched += run_step(
+        "openserp_external_maps",
+        lambda: import_openserp_maps(
+            places_dir=out / "places",
+            output_dir=out / "external_maps",
+            grok_client=grok_client,
+            max_places=ext_config.get("max_places") or args.max_items,
+            search_limit=ext_config.get("search_limit", 50),
+            openserp_url=openserp_url,
+            page_timeout=ext_config.get("page_download_timeout", 10),
+            image_timeout=ext_config.get("image_download_timeout", 30),
+            image_storage_path=ext_config.get("image_storage_path"),
+            trusted_hosts=map_finds.trusted_hosts(ext_config),
+        ),
+    )
+    return enriched
+
+
+def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
+    """Run the OpenSERP enrichment step-group (people/equipment/groups/places/
+    source-sections + optional external maps + metrics): web search only. Returns total
+    enriched. While the SQS workers search this book (D22) the entity steps wait for them.
+    """
+    logger.info("[phase3 step 5/6] OpenSERP enrichment (people + equipment)")
+    _update_lock_status("step 5/6: enriching openserp")
+    try:
+        from src.enrichment.openserp_enrichment import (
+            reset_metrics as _reset_openserp_metrics,
+            write_metrics as _write_openserp_metrics,
         )
-        enriched += run_step(
-            "openserp_external_maps",
-            lambda: import_openserp_maps(
-                places_dir=out / "places",
-                output_dir=out / "external_maps",
-                grok_client=grok_client,
-                max_places=ext_config.get("max_places") or args.max_items,
-                search_limit=ext_config.get("search_limit", 50),
-                openserp_url=openserp_url,
-                page_timeout=ext_config.get("page_download_timeout", 10),
-                image_timeout=ext_config.get("image_download_timeout", 30),
-                image_storage_path=ext_config.get("image_storage_path"),
-                trusted_hosts=map_finds.trusted_hosts(ext_config),
-            ),
+
+        _reset_openserp_metrics()
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - a scaffolding failure must not abort the phase
+        logger.warning(
+            "OBSERV phase3.openserp_skipped reason=%s status=warn "
+            "(import/reset failed — OpenSERP enrichment group skipped)",
+            type(e).__name__,
         )
+        return 0
+    openserp_url = config.get("external_maps", {}).get(
+        "openserp_url", "http://localhost:7001"
+    )
+    _openserp_fill_decision(args, config)
+    if _openserp_waits_for_workers():
+        # the whole group runs in the resumed run (the map steps too: one OpenSERP pass); the
+        # metrics are written by the run that searches
+        logger.info("[phase3] OpenSERP steps wait for the SQS workers")
+        return 0
+    enriched = _run_openserp_entity_steps(args, grok_client, run_step, openserp_url)
+    enriched += _run_openserp_map_steps(
+        args, config, grok_client, run_step, openserp_url
+    )
     # Durable OpenSERP effectiveness/health metrics -> output/metrics/openserp_metrics.json
     try:
-        _write_openserp_metrics(out)
+        _write_openserp_metrics(args.output_dir)
     except Exception as e:  # noqa: BLE001 - metrics write must not abort the phase
         logger.warning(
             "OBSERV phase3.openserp_metrics_write_failed reason=%s status=warn",
@@ -1252,6 +1343,9 @@ def main():
         )
         if stop_code is not None:  # handed to the poller, or over the round cap
             return stop_code
+    handed_off = _hand_off_to_workers(args, config, total_enriched, source_stats)
+    if handed_off is not None:
+        return handed_off
 
     from src.utils.http_pool import close_session
 

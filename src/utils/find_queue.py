@@ -84,6 +84,11 @@ _ENTITY_NAME_FIELDS = {
 }
 
 
+def has_entity_id(entity_type: str, data: Dict[str, Any]) -> bool:
+    """Whether the record carries its ULID (``entity_origin`` without the error it logs)."""
+    return any(data.get(f) for f in _ENTITY_ID_FIELDS.get(entity_type, ()))
+
+
 def entity_origin(
     entity_type: str, data: Dict[str, Any], query: str = ""
 ) -> Optional[Origin]:

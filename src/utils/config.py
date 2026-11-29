@@ -49,10 +49,13 @@ ENTITY_DIRS = frozenset(
 )
 
 
+_CONFIG_PATH = Path(__file__).parent.parent.parent / "config.yaml"
+
+
 def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     """Load configuration from YAML file with validation."""
     if config_path is None:
-        config_path = Path(__file__).parent.parent.parent / "config.yaml"
+        config_path = _CONFIG_PATH
 
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
@@ -60,6 +63,35 @@ def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     _apply_env_overrides(config)
     _validate_config(config, config_path)
     return config
+
+
+def enable_aws_mode(
+    region: str,
+    bucket: str = "",
+    cache_table: str = "",
+    config_path: Optional[Path] = None,
+) -> None:
+    """Switch the container's config.yaml to AWS mode: the search cache, fetch provenance and
+    the other shared caches use the DynamoDB api-cache table (``cache_table``) instead of local
+    files that die with the container. Entity JSON stays on the filesystem backend (synced to
+    S3). Used by the phase entrypoint and by the SQS OpenSERP worker, which has no entrypoint.
+    """
+    path = config_path or _CONFIG_PATH
+    with open(path, "r", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    aws = config.setdefault("aws", {})
+    aws["enabled"] = True
+    aws["region"] = region
+    if bucket:
+        aws["s3_bucket"] = bucket
+    if cache_table:
+        aws["cache_table"] = cache_table
+    config.setdefault("storage", {})["entity_backend"] = "filesystem"
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.dump(config, f, default_flow_style=False)
+    os.chmod(tmp, os.stat(path).st_mode)
+    os.replace(tmp, path)  # never a half-written config
 
 
 def _apply_env_overrides(config: Dict[str, Any]) -> None:
