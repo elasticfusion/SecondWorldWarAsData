@@ -713,6 +713,7 @@ def _amazon_candidates(
             "openserp",
             f"{openserp_url}/mega/search",
             kind=TEXTUAL,
+            internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
             method="GET",
             params={
                 "text": queries[0] if queries else f"{title} site:amazon.com",

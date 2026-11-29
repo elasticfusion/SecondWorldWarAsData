@@ -548,6 +548,19 @@ def _search_openserp_images(
     return _search_openserp(query, openserp_url, limit, images=True)
 
 
+def _search_key(query: str, limit: int, start: int, images: bool) -> "tuple[str, str]":
+    """The search cache's (source, key) for one search: what a worker fills, Phase 3 reads."""
+    source = _IMAGE_CACHE_SOURCE if images else _SEARCH_CACHE_SOURCE
+    return source, json.dumps([query, limit, start], ensure_ascii=False)
+
+
+def search_is_cached(query: str, images: bool, start: int, limit: int) -> bool:
+    """Whether this search's answer is in the search cache now (no search is sent)."""
+    from src.utils.search_cache import has_answer
+
+    return has_answer(*_search_key(query, limit, start, images))
+
+
 def _search_openserp(
     query: str,
     openserp_url: str,
@@ -562,6 +575,23 @@ def _search_openserp(
     per (query, limit, start): a batch round, a retry, a redelivery or another record asking the
     same thing sends no query and waits out no rate limit. A failed search is never kept.
     Excluded domains are dropped after the cache, so a new exclusion applies at once."""
+    mapped = prefetch_search(query, openserp_url, limit, start, images)
+    if not mapped:
+        return []
+    return _drop_excluded_domains(mapped)
+
+
+def prefetch_search(
+    query: str,
+    openserp_url: str,
+    limit: Optional[int] = None,
+    start: int = 0,
+    images: bool = False,
+) -> List[Dict[str, str]]:
+    """The cached (or now sent and cached) answer of one search, unfiltered: what an SQS worker
+    sends ahead of Phase 3 (D22), and the first half of ``_search_openserp``. [] for a failed or
+    empty search (traced as error / empty). The breaker stops the run when OpenSERP is down.
+    """
     if _breaker_is_open():
         # OpenSERP was found down: nothing may be searched (and stamped) until it is back
         _trace_query(query, "error")
@@ -581,8 +611,7 @@ def _search_openserp(
         asked.append(True)
         return _live_search(query, openserp_url, limit, start, cfg, images)
 
-    key = json.dumps([query, limit, start], ensure_ascii=False)
-    source = _IMAGE_CACHE_SOURCE if images else _SEARCH_CACHE_SOURCE
+    source, key = _search_key(query, limit, start, images)
     try:
         mapped = cached_answer(source, key, live, ttl_days=scraped_ttl_days())
         if not _is_search_answer(mapped):  # a corrupt or foreign entry: ask OpenSERP
@@ -597,10 +626,12 @@ def _search_openserp(
         _metric("zero_result_queries")
         _trace_query(query, "empty")
         return []
-    logger.info("OpenSERP [%s]: %d results", query[:60], len(mapped))
+    logger.info(
+        "OpenSERP [%s]: %d results", find_queue.clean_for_log(query, 60), len(mapped)
+    )
     _trace_query(query, "results", len(mapped))
     _metric("results_returned", len(mapped))
-    return _drop_excluded_domains(mapped)
+    return mapped
 
 
 def _live_search(
@@ -627,6 +658,7 @@ def _live_search(
             "openserp",
             f"{openserp_url}/mega/{'image' if images else 'search'}",
             kind=TEXTUAL,
+            internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
             method="GET",
             params=_query_params(query, limit, start),
             timeout=cfg.get("request_timeout_seconds", 60),
@@ -1938,7 +1970,7 @@ def search_equipment_images(
         identifier=identifier or equipment_name,
         year=year,
         facts=facts,
-    )
+    )  # = equipment_image_queries for a record (enrich_one_equipment passes its fields)
     return find_entity_photos(
         subject, queries, openserp_url, grok_client, existing or [], wanted
     )
@@ -2183,6 +2215,20 @@ def search_military_awards(
     return awards
 
 
+def event_queries(event_name: str, aliases: Optional[List[str]] = None) -> List[str]:
+    """An event's primary-source queries (events.yaml), plus a French and a German eyewitness
+    query for each of its first two aliases."""
+    from src.utils.search_query_loader import render_search_queries
+
+    queries = list(
+        render_search_queries("events", "primary_sources", event_name=event_name)
+    )
+    for alias in (aliases or [])[:2]:
+        queries.append(f'"{alias}" témoignage')  # French: testimony
+        queries.append(f'"{alias}" Zeitzeuge')  # German: eyewitness
+    return queries
+
+
 def search_event_content(
     event_name: str,
     aliases: Optional[List[str]] = None,
@@ -2195,16 +2241,7 @@ def search_event_content(
     """Search for primary sources related to an event, including non-English, and queue each
     confirmed page for human review (``origin``: the source section that asked). Returns the pages
     newly queued."""
-    from src.utils.search_query_loader import render_search_queries as _rsq2
-
-    queries = _rsq2("events", "primary_sources", event_name=event_name)
-
-    # Add non-English queries for major events
-    if aliases:
-        for alias in aliases[:2]:
-            queries.append(f'"{alias}" témoignage')  # French: testimony
-            queries.append(f'"{alias}" Zeitzeuge')  # German: eyewitness
-
+    queries = event_queries(event_name, aliases)
     sources = []
     seen_urls = set()
     context = f"Content about {event_name}"
@@ -2278,7 +2315,7 @@ def _apply_person_photos(
         what_counts=f"a photograph of {name} himself or herself (a portrait, or a photo in "
         "which this person is identifiable) - not someone else of the same name or unit",
     )
-    queries = _render_queries("people", "portrait_images", name=name, facts=facts)
+    queries = person_queries(name, data, "portrait_images")
     photos = find_entity_photos(
         subject,
         queries,
@@ -2375,6 +2412,26 @@ def _person_query_terms(data: Dict) -> str:
     return " ".join(terms)
 
 
+def person_queries(name: str, data: Dict, category: str) -> List[str]:
+    """A person's people.yaml queries of ``category`` (web_results | portrait_images), sharpened
+    with the record's facts (``_person_query_terms``)."""
+    return _render_queries(
+        "people", category, name=name, facts=_person_query_terms(data)
+    )
+
+
+def equipment_image_queries(name: str, data: Dict) -> List[str]:
+    """An equipment record's equipment.yaml image queries, sharpened with its facts."""
+    return _render_queries(
+        "equipment",
+        "images",
+        name=name,
+        identifier=data.get("technical_identifier") or name,
+        year="",
+        facts=_equipment_query_terms(data),
+    )
+
+
 def _equipment_query_terms(data: Dict) -> str:
     """Build extra query terms from Equipment-JSON facts to sharpen the OpenSERP search:
     category + country_of_origin (the technical_identifier is already a template variable).
@@ -2401,7 +2458,6 @@ def _collect_person_candidates(f, name: str, data: Dict, openserp_url: str) -> D
         "data": data,
         "openserp_url": openserp_url,
     }
-    facts = _person_query_terms(data)
 
     # Web query from people.yaml web_results (facts-sharpened); skip award-domain + ibiblio
     # hits (award sites are sourced authoritatively elsewhere). Repeats are bounded by the
@@ -2410,7 +2466,7 @@ def _collect_person_candidates(f, name: str, data: Dict, openserp_url: str) -> D
     # award extraction fills and which says nothing about the pages found.
     web_hits: List[Dict[str, str]] = []
     start = _page_start(find_queue.entity_origin("person", data, query=name))
-    for q in _render_queries("people", "web_results", name=name, facts=facts):
+    for q in person_queries(name, data, "web_results"):
         web_hits.extend(_search_openserp(q, openserp_url, start=start))
     person_candidates["web_results"] = [
         h for h in web_hits if not _skip_result(h.get("url", ""))
@@ -2452,8 +2508,8 @@ def enrich_one_person(
 ) -> bool:
     """Enrich ONE already-loaded person record in place (search + verify + apply).
 
-    Returns True if the record was changed. This is the per-entity unit of work shared by the
-    batch directory driver (below) and the SQS worker (one message = one entity); it does NOT
+    Returns True if the record was changed. This is the per-entity unit of work of the batch
+    directory driver (below); the SQS workers send its searches first (openserp_plan). It does NOT
     read/write files or set the openserp_searched marker — the caller owns persistence.
     """
     max_images, max_web = _entity_caps(max_images, max_web)
@@ -2719,8 +2775,8 @@ def enrich_one_equipment(
     """Enrich ONE already-loaded equipment record in place (search + verify + apply).
 
     Returns True if the record was changed. Mirrors enrich_one_person: this is the per-entity
-    unit of work shared by the batch directory driver (above) and the SQS worker (one message =
-    one entity); it does NOT read/write files or set the openserp_searched marker — the caller
+    unit of work of the batch directory driver (above); the SQS workers send its searches first
+    (openserp_plan); it does NOT read/write files or set the openserp_searched marker — the caller
     owns persistence. Metric increments other than items_added (which is intrinsic to the apply)
     stay in the driver's persistence section."""
     name = data.get("common_name", data.get("name", ""))
@@ -2845,8 +2901,9 @@ def enrich_one_source_section(
 
     Returns True if a find was queued. The record is NOT changed (``primary_sources[]`` is no
     longer written: a find is held in the queue until a human approves it). Shared per-entity unit
-    for the batch driver (above) and the SQS worker; it does NOT read/write files or set
-    openserp_searched. entities_enriched/entities_searched + persistence stay in the driver.
+    for the batch driver (above); the SQS workers send its searches first (openserp_plan). It
+    does NOT read/write files or set openserp_searched. entities_enriched/entities_searched +
+    persistence stay in the driver.
     """
     operation = data.get("operation")
     if not operation or not operation.get("name"):
@@ -2911,11 +2968,7 @@ def _group_openserp_category(
     """Run one people_groups.yaml page category (web_results|veterans_association): each page is
     queued for human review under ``origin`` and the pages newly queued are returned. The
     category is paged (``openserp_page``). Photos are ``_apply_group_photos``."""
-    from src.utils.search_query_loader import render_search_queries
-
-    queries = render_search_queries(
-        "people_groups", category, name=group_name, nationality=nationality
-    )
+    queries = group_queries(category, group_name, nationality)
     out: List[Dict[str, str]] = []
     seen: set = set()
     context = f"{group_name} ({nationality}) in WWII"
@@ -3019,7 +3072,8 @@ def enrich_one_group(
 
     Returns True if images / web_results / veterans_associations / a unit_patch were
     added. Mirrors enrich_one_person: shared per-entity unit for the batch driver (above)
-    and the SQS worker; it does NOT read/write files or set openserp_searched.
+    (the SQS workers send its searches first: openserp_plan); it does NOT read/write files or set
+    openserp_searched.
     entities_enriched/entities_searched + persistence stay in the driver."""
     name = data.get("group_name", "")
     if not name or len(name) < 3:
@@ -3050,7 +3104,6 @@ def _apply_group_photos(
     confirmed by Grok vision, until the record holds ``openserp.max_images_per_entity``.
     """
     from src.enrichment import web_photos
-    from src.utils.search_query_loader import render_search_queries
 
     room = _room_for(data, _entity_caps()[0])
     if room == 0 or origin is None:
@@ -3063,9 +3116,7 @@ def _apply_group_photos(
         what_counts=f"a photograph of {name}: its soldiers, insignia, equipment or actions, "
         "identifiable as this unit - not another unit or a modern reenactment",
     )
-    queries = render_search_queries(
-        "people_groups", "images", name=name, nationality=nationality
-    )
+    queries = group_queries("images", name, nationality)
     photos = find_entity_photos(
         subject, queries, openserp_url, grok_client, data.get("images") or [], room
     )
@@ -3102,6 +3153,28 @@ def _apply_group_categories(
         if results:  # queued pages: held in the queue, not written here
             changed = True
     return changed
+
+
+def group_queries(category: str, name: str, nationality: str) -> List[str]:
+    """A unit's people_groups.yaml queries of ``category`` (images | web_results |
+    veterans_association), nationality-disambiguated."""
+    from src.utils.search_query_loader import render_search_queries
+
+    return list(
+        render_search_queries(
+            "people_groups", category, name=name, nationality=nationality
+        )
+    )
+
+
+def unit_patch_queries(name: str, nationality: str) -> List[str]:
+    """The patch-ONLY image queries (insignia + unit patch, not generic photographs) for a unit's
+    shoulder-sleeve insignia, sent as WEB searches."""
+    return [
+        q
+        for q in group_queries("images", name, nationality)
+        if "insignia" in q.lower() or "patch" in q.lower()
+    ]
 
 
 def _apply_group_unit_patch(
@@ -3150,16 +3223,10 @@ def _acquire_group_unit_patch(
     if not group_id or not grok_client:
         return None
     from src.enrichment import unit_patch
-    from src.utils.search_query_loader import render_search_queries
 
-    # Patch-ONLY queries (not generic photographs): insignia + unit patch.
     candidates: List[Dict[str, str]] = []
     seen: set = set()
-    for query in render_search_queries(
-        "people_groups", "images", name=name, nationality=nationality
-    ):
-        if "insignia" not in query.lower() and "patch" not in query.lower():
-            continue  # patch-only per decision (drop the generic photograph query)
+    for query in unit_patch_queries(name, nationality):
         for r in _search_openserp(query, openserp_url):
             url = r.get("url", "")
             if url and url not in seen:
@@ -3272,8 +3339,9 @@ def enrich_one_place(
     the remaining variants and queries are not sent): images are verify-only; textual sources
     are fetched + summarized via process_positive_url. Returns True if images were added or
     pages queued. Mirrors enrich_one_person: shared per-entity unit
-    for the batch driver (above) and the SQS worker; it does NOT read/write files or set
-    openserp_searched. entities_enriched/entities_searched + persistence stay in the driver.
+    for the batch driver (above); the SQS workers send its searches first (openserp_plan). It
+    does NOT read/write files or set openserp_searched. entities_enriched/entities_searched +
+    persistence stay in the driver.
     """
 
     variants = place_name_variants(data)
@@ -3297,11 +3365,20 @@ def _place_results(variants: list, category: str, openserp_url: str, start: int 
     """Each OpenSERP result list for a place's queries of ``category``, name variant by name
     variant (lazy: a query is sent only when the caller asks for more), from result ``start``.
     """
+    for q in place_queries(variants, category):
+        yield _search_openserp(q, openserp_url, start=start)
+
+
+def place_queries(variants: list, category: str) -> Iterator[str]:
+    """A place's places.yaml queries of ``category``, name variant by name variant; the image
+    queries use only the first ``_PLACE_PHOTO_VARIANTS`` names (the budget bounds the cost, these
+    the queries)."""
     from src.utils.search_query_loader import render_search_queries
 
+    if category == "images":
+        variants = variants[:_PLACE_PHOTO_VARIANTS]
     for variant in variants:
-        for q in render_search_queries("places", category, name=variant):
-            yield _search_openserp(q, openserp_url, start=start)
+        yield from render_search_queries("places", category, name=variant)
 
 
 def _enrich_place_images(
@@ -3316,7 +3393,6 @@ def _enrich_place_images(
     search, each confirmed by Grok vision, until the record holds ``max_images`` (a place that has
     them is not image-searched; the remaining variants' queries are not sent)."""
     from src.enrichment import web_photos
-    from src.utils.search_query_loader import render_search_queries
 
     room = _room_for(data, max_images)
     origin = find_queue.entity_origin("place", data, query=primary)
@@ -3329,11 +3405,7 @@ def _enrich_place_images(
         what_counts=f"a photograph of {primary} itself (its streets, buildings, landscape or "
         "the fighting there) - not another place of the same name",
     )
-    queries = (  # the first few names: the budget bounds the cost, these the queries
-        q
-        for v in variants[:_PLACE_PHOTO_VARIANTS]
-        for q in render_search_queries("places", "images", name=v)
-    )
+    queries = place_queries(variants, "images")
     photos = find_entity_photos(
         subject, queries, openserp_url, grok_client, data.get("images") or [], room
     )

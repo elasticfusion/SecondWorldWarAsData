@@ -275,6 +275,11 @@ openserp:
   rate_limit_seconds: 5                # Polite spacing between OpenSERP queries (serial)
   request_timeout_seconds: 60          # Per-query HTTP timeout; raised for headless-browser latency
                                        #   (Chromium across multiple engines can exceed 30s under load)
+  # D22: a batch Phase 3 run hands its OpenSERP searches to the SQS workers (search only, no Grok;
+  # the answers land in the search cache), waits while the queue drains, and is launched again by
+  # the worker autoscaler; Grok then judges the results in batched rounds. false: Phase 3 sends
+  # every search itself, one at a time.
+  workers_enabled: true
 
 maps:
   enabled: true

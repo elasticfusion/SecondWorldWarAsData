@@ -222,31 +222,6 @@ def test_openserp_absent_from_config_is_off(monkeypatch):
     assert ee._openserp_switched_off() is True  # same default as phase3_enrich_data
 
 
-def test_the_worker_looks_again_after_a_service_stop(monkeypatch):
-    import openserp_worker as w
-    import src.enrichment.openserp_enrichment as oe
-
-    resets = []
-    monkeypatch.setattr(w.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(w, "_safe_entity_path", lambda *a: True)
-    monkeypatch.setattr(oe, "reset_circuit", lambda: resets.append(1))
-    monkeypatch.setattr(
-        oe,
-        "enrich_one_place",
-        mock.Mock(side_effect=grok_models.ServiceUnreachable("down")),
-    )
-    storage = mock.Mock(
-        read_json=lambda p: {"name": "x", "PlaceID": "01HX7YZABCDEFGHJKMNPQRSTVW"}
-    )
-    out = w.process_message(
-        {"entity_type": "places", "entity_path": "places/x.json"},
-        storage,
-        "http://serp",
-        object(),
-    )
-    assert out == "defer" and resets == [1]
-
-
 # --- watch() follows work into thread pools (owner 2026-11-20) -----------------------------
 
 

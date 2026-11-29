@@ -338,7 +338,7 @@ Other callers use different parameters:
   `OpenSERP circuit breaker SKIP` and no request, and it increments `breaker_opened` on opening.
   Five legitimately empty queries in a row open it.
 - `reset_circuit()` runs at the start of every inline driver (`_reset_and_check_reachable`, `OE:1428`),
-  so the breaker lasts at most one entity type. The SQS worker never resets it (section 3.12).
+  so the breaker lasts at most one entity type. The SQS worker resets it after its outage pause (section 3.12).
 - `_reset_and_check_reachable` also probes `/health`. If it fails, the driver logs
   `OpenSERP not reachable at ... - skipping` and returns 0. This sets no metric and raises no alert.
 
@@ -476,31 +476,39 @@ nothing do not count against it.
 | places | `enrich_places_with_openserp` (2004) | at least one name variant |
 | source_section | `enrich_source_sections_with_openserp` (1641), takes the output root and reads `content/*/source_section/*.json` and legacy `source_section/*.json` (`source_sections.SECTION_GLOBS`) | `operation.name` present |
 
-### 3.12 SQS path (deployed, dormant)
+### 3.12 SQS path (D22, 2026-11-29: search-only workers)
 
 Components: queue `{env}-wwii-openserp-work` (visibility 900 s, 14-day retention, long poll 20 s, DLQ after 5
-receives, alarm on the DLQ in `events.yaml:635`), `phase3_enqueue_openserp.py` (producer),
-`openserp_worker.py` (consumer), ECS service `{env}-wwii-openserp-worker` (`OpenSerpWorkerPoolSize`, default 0;
-1024 CPU, 2048 MiB; the worker plus its own OpenSERP sidecar at `localhost:7001`), and the
-`openserp-worker-autoscaler` Lambda. Copied into the image at `Dockerfile:49-50`.
+receives, alarm on the DLQ in `events.yaml`), `phase3_enqueue_openserp.py` (the fill), `openserp_worker.py`
+(consumer), ECS service `{env}-wwii-openserp-worker` (`OpenSerpWorkerPoolSize`, default 0; 1024 CPU, 2048 MiB; the
+worker plus its own OpenSERP sidecar at `localhost:7001`), the `openserp-worker-autoscaler` Lambda and one row per
+book in the api-cache table (`src/utils/openserp_drain.py`: filling -> draining -> drained -> done).
 
-- Producer: scans `people`, `equipment`, `people_groups`, `places`, `source_section` through the storage
-  backend and sends `{entity_path, entity_type, book, enqueued_at, schema: 1}` per entity not searched in
-  90 days. **Nothing invokes it** (no script, entrypoint, workflow or template references it). `source_section`
-  is listed at the legacy path, which finds nothing in production (`TODO.md:163`).
-- Autoscaler (every `WorkerAutoscalerIntervalMinutes`, 3): `backlog = visible + in-flight`; `desired = 0` if
-  empty, else `clamp(ceil(backlog / MessagesPerWorker (25)), 1, WorkerMaxPool (4))`. Scaling up from zero
-  first confirms NAT through the nat-manager (up to 45 s) and defers to the next tick if it is not ready.
-  Any message starts workers even though the pool-size parameter is 0.
-- Worker: long-polls one message at a time, extends visibility every VT/3 with a heartbeat (stops after 45 min
-  per entity), validates `entity_path` against traversal, skips entities searched in the last 90 days, calls
-  `enrich_one_<type>`, sets the marker, schema-validates, writes, and only then deletes the message. Errors
-  and failed validation leave the message for redelivery and the DLQ. It exits after 5 empty polls.
-- Defects: the worker never calls `reset_circuit`, `_reset_and_check_reachable` or the health probe
-  (`openserp_worker.py:123-195`), so once the breaker opens every later entity is marked searched without a
-  search (gap 2). `enrich_one_equipment` has no `record_scope` gate, so generic equipment is searched. Its
-  `output/metrics/openserp_metrics.json` is written to the container's disk and lost at exit.
-  `lambda_handlers/phase2_handler.py` (S3-event per-entity enrichment) is not referenced by any
+- Fill (`_run_openserp_enrichment` -> `phase3_enqueue_openserp.decide`, once per run, batch runs with
+  `openserp.workers_enabled` and `OPENSERP_WORK_QUEUE_URL`): for every record of `people`, `equipment`,
+  `people_groups`, `places` and the source sections (`iter_section_files`), `openserp_plan.plan` lists the
+  searches its OpenSERP step will send (same query builders and gates: recently searched, ULID, usable name,
+  photo room, equipment scope, unit patch, paging cursor). One message per entity (`schema: 2`, at most 100
+  searches). The run skips its five OpenSERP entity steps (the map steps still run) and exits 75 with
+  `pending_drain`; `ecs_entrypoint._leave_phase3_for_workers` syncs, gives the attempt back, frees the lock and
+  the NAT lease. While it waits the whole group is skipped (the map steps run with the entity steps in the
+  resumed run). Nothing to search, workers off or a failed send: the steps run now.
+- Worker (own task role `OpenSerpWorkerTaskRole`; switches its config to the api-cache table at start):
+  long-polls one message at a time (heartbeat every VT/3, 45 min cap), validates every search (types, lengths,
+  the configured results per query and page offsets), sends each through `prefetch_search` (the cached answer,
+  unfiltered; Phase 3 applies link safety and the site exclusions), and deletes the message. No Grok request, no
+  record write, no paging commit. All searches failed with OpenSERP down, or the breaker opened: the message is
+  re-queued delayed (`_requeue`, capped at 24 h of deferrals); failed searches with OpenSERP up are left to Phase 3. Exits after 5 empty polls.
+- Autoscaler (every `WorkerAutoscalerIntervalMinutes`): scales on `visible + in-flight` as before; for each book
+  on the `openserp_drain_active` list with a draining fill it records the queue length (`visible + in-flight +
+  delayed`; shorter = progress), claims the fill drained after 10 minutes empty and invokes the trigger
+  (`openserp-drained`, the book) to launch it. The trigger holds a book while its fill is filling (15 min) or
+  draining with progress in the last 6 h (`_phase3_waits_for_workers`). Without progress for 6 h: one alert a day
+  (at most 3 books a tick), and the book's next run sends the searches itself.
+- Resumed run: the OpenSERP steps find the planned searches in the cache, Grok judges the results in the batched
+  rounds, and the run's clean end closes the fill (`phase3_enqueue_openserp.close`). A drained fill serves the
+  resumed run and its batch rounds for up to 3 days; a later run fills again with only what the cache lacks.
+- `lambda_handlers/phase2_handler.py` (S3-event per-entity enrichment) is not referenced by any
   template or script; `phase3_handler.py` was deleted (task 1.2f, 2026-11-20).
 
 ---

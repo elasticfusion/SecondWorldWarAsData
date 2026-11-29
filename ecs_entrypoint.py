@@ -950,25 +950,17 @@ def _setup_symlinks():
 
 
 def _patch_config():
-    """Enable AWS mode in config.yaml so scripts use DynamoDB cache."""
-    import yaml  # pylint: disable=import-outside-toplevel
+    """Enable AWS mode in config.yaml so scripts use DynamoDB cache. Entity JSON is
+    S3-authoritative (DynamoDB deprecated for JSON storage; Dynamo kept only for
+    queue/coordination): filesystem backend -> output/*.json synced to S3."""
+    from src.utils.config import enable_aws_mode
 
-    config_path = Path("/app/config.yaml")
-    with open(config_path, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f)
-
-    config["aws"]["enabled"] = True
-    config["aws"]["s3_bucket"] = BUCKET
-    config["aws"]["region"] = REGION
-    cache_table = os.environ.get("CACHE_TABLE", "")
-    if cache_table:
-        config["aws"]["cache_table"] = cache_table
-    # Entity JSON is S3-authoritative (DynamoDB deprecated for JSON storage; Dynamo kept
-    # only for queue/coordination). Filesystem backend -> output/*.json synced to S3.
-    config.setdefault("storage", {})["entity_backend"] = "filesystem"
-
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.dump(config, f, default_flow_style=False)
+    enable_aws_mode(
+        REGION,
+        bucket=BUCKET,
+        cache_table=os.environ.get("CACHE_TABLE", ""),
+        config_path=Path("/app/config.yaml"),
+    )
     logger.info("Patched config.yaml: aws.enabled=true, s3_bucket=%s", BUCKET)
 
 
@@ -5944,6 +5936,9 @@ def _settle_phase2_task(
     if returncode == HANDED_OFF_EXIT:
         results = _phase_results()
         pending = str(results.get("pending_batch") or "")
+        if not pending and results.get("pending_drain") and "phase3" in phase_script:
+            _leave_phase3_for_workers(phase_script, str(results["pending_drain"]))
+            return
         enqueued = bool(pending) and _enqueue_from_metrics(
             phase_script, batch_id=pending, notify=False
         )
@@ -5995,6 +5990,22 @@ def _settle_phase2_task(
 
 def _phase_label(phase_script: str) -> str:
     return "Phase 3" if "phase3" in phase_script else "Phase 2"
+
+
+def _leave_phase3_for_workers(phase_script: str, book: str) -> None:
+    """D22: this Phase 3 run handed its OpenSERP searches to the SQS workers (exit 75 with
+    ``pending_drain``, no batch pending). Like a batch hand-off: sync what it did, give back its
+    attempt, free the lock and the NAT demand; the book's queue row stays. The workers'
+    autoscaler launches the book again once the queue is empty (``src/utils/openserp_drain``).
+    """
+    _final_sync(phase_script)
+    _stop_openserp_if_running(phase_script)
+    _leave_phase3_for_poller(handed_off=True)
+    logger.info(
+        "OBSERV phase3.handed_to_openserp_workers book=%s status=ok - resumes when the "
+        "openserp-work queue is empty",
+        book,
+    )
 
 
 def _leave_phase3_for_poller(handed_off: bool = True) -> None:

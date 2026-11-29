@@ -194,6 +194,14 @@ def cached_answer(
     return answer
 
 
+def has_answer(source: str, query: str) -> bool:
+    """Whether ``cached_answer`` holds an answer to ``query`` at ``source`` now (nothing is asked)."""
+    try:
+        return _get_backend().get(_make_key(f"answer#{source}", query)) is not None
+    except Exception:  # noqa: BLE001 - unknown: treated as not held
+        return False
+
+
 class _DynamoBackend:
     def __init__(self, table_name: str, region: str):
         import boto3
