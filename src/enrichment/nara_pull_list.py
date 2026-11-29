@@ -472,15 +472,18 @@ def check_scan_file(path: Path) -> Dict[str, Any]:
     return {"suffix": suffix, "size": size, "sha256": _sha256(path)}
 
 
-def _checked_person(bibliography_id: str, scanned_on: str, by: str) -> str:
-    """The validated name of who scanned it. Raises ValueError on a bad id, date or name."""
+def _checked_person(
+    bibliography_id: str, scanned_on: str, by: str, date_flag: str = "--scanned-on"
+) -> str:
+    """The validated name of who did it (scanned a box, noted a copy). Raises ValueError on a bad
+    id, date or name."""
     if not ULID_REGEX.fullmatch(bibliography_id or ""):
         raise ValueError("--bib must be a BibliographyID (ULID)")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", scanned_on or ""):
-        raise ValueError("--scanned-on must be YYYY-MM-DD")
+        raise ValueError(f"{date_flag} must be YYYY-MM-DD")
     who = scrub(by).strip()[:60]
     if not who:
-        raise ValueError("--by (who scanned it) is required")
+        raise ValueError("--by (who did it) is required")
     return who
 
 
@@ -531,28 +534,9 @@ def binding(
 
 def _scan_rows(table: Any) -> Iterable[Dict[str, Any]]:
     """Every ``pullscan#`` row's parsed body (paginated scan of the cache table)."""
-    from boto3.dynamodb.conditions import Attr
+    from src.utils import operator_rows
 
-    kwargs: Dict[str, Any] = {
-        "FilterExpression": Attr("cache_key").begins_with(SCAN_PREFIX)
-    }
-    while True:
-        resp = table.scan(**kwargs)
-        for it in resp.get("Items", []):
-            row = _read_row(it.get("response"))
-            if row is not None:
-                yield row
-        if not resp.get("LastEvaluatedKey"):
-            return
-        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
-
-
-def _read_row(text: Any) -> Optional[Dict[str, Any]]:
-    try:
-        row = json.loads(text or "{}")
-    except (TypeError, ValueError):
-        return None
-    return row if isinstance(row, dict) else None
+    return operator_rows.rows(table, SCAN_PREFIX)
 
 
 def _valid_key(row: Dict[str, Any]) -> bool:
@@ -585,12 +569,15 @@ def _valid_scan(row: Dict[str, Any]) -> bool:
     return _valid_key(row) and _valid_fields(row)
 
 
-def scan_bindings(table: Any) -> Optional[Dict[str, List[Dict[str, Any]]]]:
+def scan_bindings(
+    table: Any, rows: Optional[List[Dict[str, Any]]] = None
+) -> Optional[Dict[str, List[Dict[str, Any]]]]:
     """Every added scan by BibliographyID (all parts, by slug), or None when the rows could not be
-    read. A row that fails the checks is said, never used."""
+    read. A row that fails the checks is said, never used. ``rows``: already read (one scan for
+    several row kinds, ``operator_rows.load``)."""
     out: Dict[str, List[Dict[str, Any]]] = {}
     try:
-        for row in _scan_rows(table):
+        for row in rows if rows is not None else _scan_rows(table):
             if _valid_scan(row):
                 out.setdefault(str(row["BibliographyID"]), []).append(row)
             else:
@@ -625,10 +612,8 @@ def _scans_for(
 
 
 def bound_to_scan(rec: Dict[str, Any]) -> bool:
-    """The record's held copy is a scan a person added (and nothing better came since)."""
-    return str(rec.get("download_path") or "").startswith(SCAN_DIR + "/") and (
-        rec.get("search_status") != "resolved"
-    )
+    """The record's held copy is a scan a person added (it is the record's copy, D7)."""
+    return str(rec.get("download_path") or "").startswith(SCAN_DIR + "/")
 
 
 def _add_scan_finding(rec: Dict[str, Any], row: Dict[str, Any]) -> None:
@@ -697,13 +682,14 @@ def _basis(row: Dict[str, Any]) -> str:
 
 
 def _hold(rec: Dict[str, Any], row: Dict[str, Any]) -> None:
-    """The record holds the scan (an approved online copy, ``resolved``, stays as it is)."""
-    if rec.get("search_status") != "resolved":
-        rec.update(
-            search_status="held_unprocessed",
-            search_source="nara_research_visit",
-            availability="local",
-        )
+    """The record holds the scan: it is the record's copy, whatever was found online (D7: a held
+    copy beats every other source; an online copy stays in ``resource_urls``, to compare).
+    """
+    rec.update(
+        search_status="held_unprocessed",
+        search_source="nara_research_visit",
+        availability="local",
+    )
     from src.extraction.copyright_calculator import RULE_BASIS
 
     if row.get("license") and (

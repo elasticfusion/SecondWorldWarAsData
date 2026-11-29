@@ -92,6 +92,8 @@ Resources:
                       # NARA pull-list statuses and added-scan provenance: a person's rows
                       - pull#*
                       - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
               - Effect: Allow
                 # task 1.1e: enumerate_pending asks the credit-check Lambda before dispatching
                 # Phase 2/3 work
@@ -250,6 +252,8 @@ Resources:
                       # NARA pull-list statuses and added-scan provenance: a person's rows
                       - pull#*
                       - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
 
   # ---------------------------------------------------------------------------
   # The state machine (Standard). One execution = one looping drain pass (§17.5).

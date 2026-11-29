@@ -13,6 +13,17 @@ from src.schemas import (
 # the ASIN alone). (?![\s\S]) rather than $: Python's $ also matches before a trailing newline.
 _BOOKSELLER_URL = r"^https://www\.amazon\.com/dp/[A-Z0-9]{10}(?![\s\S])"
 
+# what can be wrong with a copy (D7: copy_issues; src/enrichment/copy_issues)
+COPY_ISSUES = (
+    "missing_pages",
+    "illegible",
+    "incomplete",
+    "damaged",
+    "wrong_edition",
+    "wrong_document",
+    "other",
+)
+
 BIBLIOGRAPHY_OUTPUT_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "version": entity_version("bibliography"),
@@ -124,6 +135,31 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
         # the NARA record group number (D12, owner 2026-11-25); archive_reference_number keeps the
         # full reference (the entry / box / file a pull needs)
         "record_group": {"type": ["integer", "null"], "minimum": 1, "maximum": 999},
+        # a person's notes on a copy's problems (D7, src/enrichment/copy_issues): which copy (an
+        # online URL or the held copy's key), what is wrong, who noted it and when (the note_id is
+        # its copynote# row: the note's provenance)
+        "copy_issues": {
+            "type": ["array", "null"],
+            "maxItems": 100,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["note_id", "copy", "issues", "noted_by", "noted_on"],
+                "properties": {
+                    "note_id": {"type": "string"},
+                    "copy": {"type": "string", "maxLength": 2000},
+                    "issues": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "enum": list(COPY_ISSUES)},
+                    },
+                    "pages": {"type": ["string", "null"], "maxLength": 40},
+                    "note": {"type": ["string", "null"], "maxLength": 500},
+                    "noted_by": {"type": "string", "maxLength": 60},
+                    "noted_on": {"type": "string"},
+                },
+            },
+        },
         # every edition of the cited work found (D13-Q4 / D13-Q5, src/enrichment/book_editions): an
         # ISBN belongs to the edition it was found on; cited = the edition of the citation's year
         "editions": {

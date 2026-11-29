@@ -185,10 +185,12 @@ def resolve_bibliography_entry(
     # ZERO resource_urls) — that is a record-group LABEL, not a digitized copy, and must NOT
     # block the online-copy search (OpenSERP/archive.org/Gutenberg). Re-running Phase 3 should
     # therefore re-attempt those. A genuinely resolved entry carries resource_urls.
+    if _held_here(
+        entry, config or {}
+    ):  # first: a held copy beats every other source (D7)
+        return entry
     if entry.get("resource_urls"):
         return _already_has_a_copy(entry, grok_client, config or {})
-    if _held_here(entry, config or {}):
-        return entry
 
     # Guard: narrative prose misclassified as a document reference should not be
     # sent to NARA/online resolvers. Mark it distinctly (not "not_found", which
@@ -284,8 +286,11 @@ def _has_edition_data(entry: Dict) -> bool:
 def _held_here(entry: Dict, config: Dict) -> bool:
     """We ALREADY HOLD the cited source (e.g. MS # B-405 -> B405.pdf): resolved before any online
     search (PROCESSED holdings -> resolved; raw UNPROCESSED staging files -> held_unprocessed, NOT a
-    clean resolution); the copy we hold is an edition too (D13-Q5)."""
-    if not _apply_local_holding(entry, config.get("holdings_index")):
+    clean resolution); the copy we hold is an edition too (D13-Q5). A copy held already (a visit
+    scan, an earlier holding) stays (D7); a raw file held unprocessed is looked up again, so the
+    record moves to the processed copy once it is ingested."""
+    adopted = _may_adopt(entry) and _adopt_holding(entry, config)
+    if not (adopted or _holds_copy(entry)):
         return False
     _log_editions(entry, config)
     return True
@@ -297,6 +302,32 @@ def _log_editions(entry: Dict, config: Dict) -> None:
     _book_editions(
         entry, doc_type, _is_nara_searchable(entry, _entry_verbatim(entry)), config
     )
+
+
+def _may_adopt(entry: Dict) -> bool:
+    """A holding may (re)become the record's copy: it holds none yet, or only a raw file waiting to
+    be processed (an ingested copy then replaces it)."""
+    return (
+        not _holds_copy(entry)
+        or entry.get("search_source") == "local_holding_unprocessed"
+    )
+
+
+_HOLDING_FIELDS = ("download_path", "search_status", "search_source", "availability")
+
+
+def _adopt_if_changed(entry: Dict, config: Dict) -> bool:
+    """``_adopt_holding`` where it may, True only when the record changed (a raw holding looked up
+    again each run is not a change to write)."""
+    before = [entry.get(k) for k in _HOLDING_FIELDS]
+    if not (_may_adopt(entry) and _adopt_holding(entry, config)):
+        return False
+    return [entry.get(k) for k in _HOLDING_FIELDS] != before
+
+
+def _adopt_holding(entry: Dict, config: Dict) -> bool:
+    """Make a copy we now hold the record's copy (True when one was found)."""
+    return bool(_apply_local_holding(entry, config.get("holdings_index")))
 
 
 def _already_has_a_copy(entry: Dict, grok_client: Any, config: Dict) -> Dict:
@@ -594,10 +625,8 @@ def _apply_approved(entry: Dict, approved: list) -> None:
     """
     from src.enrichment import book_editions
 
-    held = nara_pull_list.bound_to_scan(
-        entry
-    )  # a visit scan: kept as the record's copy (D11)
-    hold = {k: entry.get(k) for k in ("search_status", "search_source", "availability")}
+    held = _holds_copy(entry)  # a held copy stays the record's copy (D7)
+    status_before = entry.get("search_status")
     for n, event in enumerate(approved):
         p = event.get("request_params") or {}
         url = event.get("endpoint", "")
@@ -608,20 +637,16 @@ def _apply_approved(entry: Dict, approved: list) -> None:
             entry["resource_urls"].append(url)
         _record_finding(entry, event)
         book_editions.from_online_copy(entry, url, meta)  # the copy's edition (D13-Q2)
-    if _paper_only(entry):
-        _identified_on_paper(entry, hold, held)
+    if _paper_only(entry) and not held:
+        _identified_on_paper(entry, status_before)
     _refresh_license(entry)
 
 
-def _identified_on_paper(entry: Dict, before: Dict, held: bool) -> None:
+def _identified_on_paper(entry: Dict, status_before: Optional[str]) -> None:
     """D11 (owner): every approved copy is a NARA entry with no scans - identified, not resolved;
-    a person follows up (the NARA pull list for a research visit, or a copy found online). A record
-    held on a visit scan (``held``) stays held as it was (``before``: its fields before the finds
-    were applied)."""
-    if held:
-        entry.update({k: v for k, v in before.items() if v is not None})
-        return
-    if before.get("search_status") != "reference_identified":
+    a person follows up (the NARA pull list for a research visit, or a copy found online).
+    """
+    if status_before != "reference_identified":
         logger.info(
             "OBSERV bib.paper_only_identified bib=%s - a NARA entry with no scans: on the NARA "
             "pull list, not searched again until a person finds a copy or scans it",
@@ -629,6 +654,21 @@ def _identified_on_paper(entry: Dict, before: Dict, held: bool) -> None:
         )
     entry["availability"] = "archive"
     entry["search_status"] = "reference_identified"
+
+
+def _apply_copy_notes(data: Dict, config: Dict) -> bool:
+    """A person's notes on the record's copies (D7: compare the copies from different sites)."""
+    from src.enrichment import copy_issues
+
+    return copy_issues.apply(data, config.get("copy_notes"))
+
+
+def _holds_copy(entry: Dict) -> bool:
+    """D7 (owner): we hold the document - a local holding or a NARA visit scan (the only writers
+    of ``download_path``). The held copy beats every other source."""
+    from src.enrichment.local_holdings import is_held_path
+
+    return is_held_path(entry.get("download_path"))
 
 
 def _reconcile_finds(entry: Dict, finds: Optional[list]) -> bool:
@@ -662,17 +702,29 @@ def _apply_resolved_url(
     entry: Dict, url: str, source: str, extra: Optional[Dict]
 ) -> None:
     """Record a resolved online URL (+ optional PDF url from metadata) onto the entry and merge
-    any additional source metadata. Sets availability/status to online/resolved."""
-    if url not in entry.setdefault("resource_urls", []):
+    any additional source metadata. Sets availability/status to online/resolved - unless we hold
+    the document (D7: a held copy beats every other source; the online copy is kept beside it, to
+    compare)."""
+    new = url not in entry.setdefault("resource_urls", [])
+    if new:
         entry["resource_urls"].append(url)
     # Add PDF URL from metadata if available
     if extra and extra.get("pdf_url"):
         pdf_url = extra.pop("pdf_url")
         if pdf_url not in entry.get("resource_urls", []):
             entry["resource_urls"].append(pdf_url)
-    entry["search_source"] = source
-    entry["availability"] = "online"
-    entry["search_status"] = "resolved"
+    if _holds_copy(entry):
+        if new:
+            logger.info(
+                "OBSERV bib.held_copy_kept bib=%s source=%s - an approved online copy is kept "
+                "beside the held one; the held copy stays the record's copy (D7)",
+                str(entry.get("BibliographyID") or "")[:26],
+                scrub(source)[:40],
+            )
+    else:
+        entry["search_source"] = source
+        entry["availability"] = "online"
+        entry["search_status"] = "resolved"
     # Merge additional metadata
     if extra:
         entry.setdefault("source_metadata", {}).update(extra)
@@ -2601,13 +2653,17 @@ def _nothing_to_search(f: Path, data: Dict[str, Any], config: Dict) -> Optional[
     """Apply the scans a person added and the review decisions on the record's finds, then say why
     it needs no search this run: ``"held_unprocessed"`` (held on an added scan), ``"waiting"`` (its
     finds wait for a human), ``"skipped"`` (resolved), or None (search it). Whatever changed is
-    written even when nothing is searched. An approved online copy is applied to a held record too
-    (it becomes ``resolved``, the scan stays a finding)."""
+    written even when nothing is searched. A held copy stays the record's copy (D7): an approved
+    online copy is kept beside it, a copy we came to hold replaces an online resolution.
+    """
     index = config.get("bib_finds")
     # the review decisions first, then the scans: a visit scan of a paper-only record must not be
     # undone by its approved catalog entry re-applied after it (D11)
     changed = _reconcile_finds(data, bibliography_finds.finds_for(index, data))
     changed = nara_pull_list.apply_scan(data, config.get("bib_scans")) or changed
+    # a copy we came to hold since the record was resolved online is its copy now (D7)
+    changed = _adopt_if_changed(data, config) or changed
+    changed = _apply_copy_notes(data, config) or changed
     if nara_pull_list.bound_to_scan(data):
         idle = "held_unprocessed"  # held: no search (every run)
     elif _waiting_for_review(data, index):
@@ -2728,8 +2784,10 @@ def _resolve_or_reuse(
     resolved_by_key: Dict[str, Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     """Reuse a prior identical citation's resolution if cached, else resolve in place and cache
-    it. Returns the cached record used (or None if this was a fresh resolution)."""
-    key = _citation_key(data)
+    it. Returns the cached record used (or None if this was a fresh resolution). A held copy is the
+    record's own (D7): a held record never takes another's resolution and is never reused.
+    """
+    key = "" if _holds_copy(data) else _citation_key(data)
     cached = resolved_by_key.get(key) if key else None
     if cached is not None and cached.get("search_status") == "pending":
         # the identical citation's finds wait for review under ITS BibliographyID: this record
@@ -2738,17 +2796,12 @@ def _resolve_or_reuse(
     if cached is not None and not data.get("resource_urls"):
         _reuse_cached_resolution(data, cached)
         _log_editions(data, config or {})
-    elif cached is not None:
-        # already has its own copy: another record's resolution never replaces it; it is
-        # resolved on its own and is a fresh resolution, not a reuse
-        resolve_bibliography_entry(data, grok_client, config)
+        return cached
+    # no reuse, or it has its own copy (another record's resolution never replaces it)
+    resolve_bibliography_entry(data, grok_client, config)
+    if key and not _holds_copy(data):  # a copy it came to hold here is its own (D7)
         resolved_by_key[key] = data
-        return None
-    else:
-        resolve_bibliography_entry(data, grok_client, config)
-        if key:
-            resolved_by_key[key] = data
-    return cached
+    return None
 
 
 def _observe_resolved(f: Path, data: Dict[str, Any]) -> None:
@@ -2955,6 +3008,36 @@ def _resolve_one_bib_file(
         stats["queued"] += 1
 
 
+def _operator_rows_config(config: Dict) -> None:
+    """The rows people wrote (operator only): the scans added from a NARA visit and the notes on a
+    copy's problems (D7), read in ONE scan of the cache table. None: unreadable (no scan bound,
+    the notes on the records kept); no table (a local run): no scans, notes kept."""
+    if "bib_scans" in config and "copy_notes" in config:
+        return
+    from src.enrichment import copy_issues
+    from src.utils import fetch_provenance as fp
+    from src.utils import operator_rows
+
+    table = fp._table()  # noqa: SLF001 - the cache table handle (None locally)
+    if table is None:
+        config.setdefault("bib_scans", {})
+        config.setdefault("copy_notes", None)
+        return
+    prefixes = (nara_pull_list.SCAN_PREFIX, copy_issues.PREFIX)
+    try:
+        rows: Optional[Dict] = operator_rows.load(table, prefixes)
+    except Exception:  # noqa: BLE001 - each reader below says it, reading on its own
+        rows = None
+    if "bib_scans" not in config:
+        config["bib_scans"] = nara_pull_list.scan_bindings(
+            table, rows[prefixes[0]] if rows else None
+        )
+    if "copy_notes" not in config:
+        config["copy_notes"] = copy_issues.notes_by_record(
+            table, rows[prefixes[1]] if rows else None
+        )
+
+
 def _run_config(config: Optional[Dict]) -> Dict:
     """The resolver's per-run config: the review decisions on earlier finds (read once; None when
     unreadable, then nothing is reconciled) and the local-holdings index (built once).
@@ -2962,14 +3045,7 @@ def _run_config(config: Optional[Dict]) -> Dict:
     config = dict(config or {})
     if "bib_finds" not in config:
         config["bib_finds"] = bibliography_finds.finds_index()
-    if "bib_scans" not in config:
-        # the scans people added from a NARA visit (operator rows; None: unreadable, none bound)
-        from src.utils import fetch_provenance as fp
-
-        table = fp._table()  # noqa: SLF001 - the cache table handle (None locally)
-        config["bib_scans"] = (
-            nara_pull_list.scan_bindings(table) if table is not None else {}
-        )
+    _operator_rows_config(config)
     if "holdings_index" not in config:
         config["holdings_index"] = build_holdings_index()
     logger.info("Local holdings index: %d source docs", len(config["holdings_index"]))

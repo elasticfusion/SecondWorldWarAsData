@@ -31,6 +31,18 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   is optional, kept only where it is easy.
 - **D7** - a held document beats every other source. Add a way to note a copy's problems (missing pages,
   illegible, ...) so copies from other sites can be compared.
+  Built 2026-11-28. Held = `download_path` (a local holding or a NARA visit scan, its only writers): it is the
+  record's copy whatever else is found or approved - an approved online copy is kept beside it in
+  `resource_urls` and `findings` (`OBSERV bib.held_copy_kept`), a visit scan holds a record resolved online, and
+  a copy we came to hold replaces an online resolution on the next run. Copy notes: `scripts/copy_issues.py`
+  (add / list / remove; the copy must be one the record knows) writes a `copynote#<note_id>` row (operator
+  only: every pipeline role is denied `copynote#*`, like `pullscan#*`); Phase 3 puts the record's notes (and
+  those of ids it absorbed) on `copy_issues` (bibliography 2.36). Unreadable rows leave the records as they are.
+  Held = a real held path (`local_holdings.is_held_path`: under `contentrepository/`, `output/content/` or
+  `unprocesseddocs/`, no `..` / `//` / `/./`). Dedup reuse never copies another record's resolution onto a held
+  record, nor a held record's onto another. Only notes on a copy the record knows are applied (URLs compared as
+  `clean_url` gives them), at most 100 per record (the schema's cap; the rest are said). The scan rows and the
+  notes are read in one scan of the cache table.
 - **D8 / D9** - every fact carries a **sourcing classification** (the schema label; it says where a fact came
   from, not whether it is accurate: a primary document can be wrong). Needs a schema revision.
 

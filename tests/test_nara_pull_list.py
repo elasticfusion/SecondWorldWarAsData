@@ -477,7 +477,8 @@ def test_markdown_cells_cannot_carry_markup(tmp_path):
     assert "<script>" not in md and "](http" not in md and "\\|" in md
 
 
-def test_an_approved_online_copy_resolves_a_held_record(tmp_path):
+def test_an_approved_online_copy_is_kept_beside_a_held_record(tmp_path):
+    """D7 (owner): a held document beats every other source; the online copy is kept, to compare."""
     import src.enrichment.bibliography_resolver as br
 
     rec = {**_locate(A), "search_status": "held_unprocessed",
@@ -496,9 +497,12 @@ def test_an_approved_online_copy_resolves_a_held_record(tmp_path):
     }
     br.resolve_bibliography_dir(tmp_path, object(), cfg)
     out = json.loads(f.read_text())
-    assert out["search_status"] == "resolved" and out["resource_urls"] == [
-        "https://archive.org/details/x"
-    ]
+    assert out["search_status"] == "held_unprocessed"
+    assert (
+        out["availability"] == "local" and out["search_source"] == "nara_research_visit"
+    )
+    assert out["download_path"].endswith("NARA-RG407-x.pdf")
+    assert out["resource_urls"] == ["https://archive.org/details/x"]
 
 
 def test_a_null_source_metadata_does_not_crash_the_binding():
