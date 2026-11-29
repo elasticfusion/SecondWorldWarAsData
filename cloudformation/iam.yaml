@@ -86,6 +86,8 @@ Resources:
                       # person's (scripts/nara_pull_list.py), never a task's
                       - pull#*
                       - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
               - Sid: SecretsManager
                 Effect: Allow
                 Action:
@@ -364,6 +366,8 @@ Resources:
                       # person's (scripts/nara_pull_list.py), never a task's
                       - pull#*
                       - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
               - Sid: NoLaunchStateWrites
                 # task 1.1b follow-up: the trigger trusts the Fargate price rows (Spot ladder
                 # limit) and its stop reports (re-sent by the hourly sweep); a task never

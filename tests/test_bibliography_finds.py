@@ -560,3 +560,73 @@ def test_a_run_with_errors_says_how_many_even_when_nothing_resolved(tmp_path, ca
         _run(tmp_path)
     assert f.exists() and "resolve_anomaly 0-of-1" in caplog.text
     assert "resolve_anomaly errors=1" in caplog.text
+
+
+# --- D7: a held document beats every other source (owner) -----------------------------------
+
+_HOLDINGS = {"B405": ("contentrepository/x/B405.pdf", "processed")}
+
+
+def test_a_held_copy_wins_over_an_online_copy_the_record_already_has():
+    entry = {"citation": {"title": "MS # B-405"}, "resource_urls": [ITEM]}
+    entry["search_status"], entry["search_source"] = "resolved", "archive_org"
+    br.resolve_bibliography_entry(entry, None, {"holdings_index": _HOLDINGS})
+    assert (
+        entry["search_source"] == "local_holding" and entry["availability"] == "local"
+    )
+    assert entry["download_path"].endswith("B405.pdf")
+    assert entry["resource_urls"] == [ITEM]  # kept, to compare
+
+
+def test_a_copy_we_came_to_hold_replaces_a_skipped_online_resolution(tmp_path):
+    """A record resolved online earlier is skipped (nothing to search) - a copy we hold now still
+    becomes its copy."""
+    f = _record(
+        tmp_path,
+        title="MS # B-405",
+        citation={"title": "MS # B-405"},
+        resource_urls=[ITEM],
+        search_status="resolved",
+        search_source="archive_org",
+        availability="online",
+    )
+    with patch.object(br, "_search_in_order") as search:
+        _run(tmp_path, {"holdings_index": _HOLDINGS})
+    rec = json.loads(f.read_text())
+    assert search.call_count == 0
+    assert rec["search_source"] == "local_holding" and rec["availability"] == "local"
+    assert rec["resource_urls"] == [ITEM]
+
+
+def test_an_approved_online_copy_never_replaces_a_held_one(caplog):
+    entry = {
+        "BibliographyID": BIB,
+        "download_path": "contentrepository/x/B405.pdf",
+        "search_status": "resolved",
+        "search_source": "local_holding",
+        "availability": "local",
+    }
+    event = {
+        "endpoint": ITEM,
+        "fetch_event_id": "e1",
+        "request_params": {"search_source": "archive_org", "source_metadata": {}},
+    }
+    with caplog.at_level("INFO"), patch.object(br, "_archive_meta", lambda url: None):
+        br._apply_approved(entry, [event])
+        br._apply_approved(entry, [event])  # the next run applies it again
+    assert (
+        entry["search_source"] == "local_holding" and entry["availability"] == "local"
+    )
+    assert entry["resource_urls"] == [ITEM]
+    assert entry["source_metadata"]["findings"][0]["url"] == ITEM  # kept, to compare
+    assert caplog.text.count("bib.held_copy_kept") == 1
+
+
+def test_a_visit_scan_holds_a_record_resolved_online():
+    from src.enrichment import nara_pull_list as npl
+
+    rec = {"BibliographyID": BIB, "search_status": "resolved", "resource_urls": [ITEM]}
+    rec.update(availability="online", search_source="archive_org")
+    assert npl.apply_scan(rec, {BIB: [_visit_scan()]}) is True
+    assert rec["search_status"] == "held_unprocessed" and rec["availability"] == "local"
+    assert rec["resource_urls"] == [ITEM]
