@@ -179,8 +179,14 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   (https://www.archives.gov/findingaid/record-group-explorer), with each group's holding location (this replaces
   the per-group address table question).
 - **D18** - store the links between chapters of the same HyperWar volume (e.g. "see page 329").
+  DROPPED FOR NOW (owner 2026-11-29). Measured on S3 2026-11-29 (one book, USA-E-XChannel, 21 chapters, from a
+  PDF): no hyperlinks at all; the stale local HTML copies' same-volume links were all footnote jumps within a
+  page. The real case is plain-text pointers ("See below, pp. 112-14", "see Chapter IV": 11 + 40 in that book),
+  for any source type; if revived, store them as JSON links between ULIDs (citing Sub-eventID -> target
+  EventID / Sub-eventID, found through the paragraphs' page numbers), the page text kept as evidence.
 - **D19** - one link step: read each chapter's links once and route each to its handler (removes the duplicated
-  reading in `link_asset_review` + `intra_corpus_links`; same behaviour). Done with D18.
+  reading in `link_asset_review` + `intra_corpus_links`; same behaviour). Deferred with D18 (owner 2026-11-29):
+  neither step has work on the current data (the one book has no links).
 - **D22** - multiple OpenSERP workers: wire up the SQS path (`phase3_enqueue_openserp.py`, `openserp_worker.py`,
   the autoscaler).
 - **D25** - the NOAA key goes into the existing Secrets Manager secret (read from there on AWS, from `.env`
