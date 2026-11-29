@@ -271,6 +271,87 @@ def test_an_approved_nara_record_without_scans_is_held_on_paper(tmp_path, queued
     assert rec["source_metadata"]["findings"][0]["digital_objects"] == 0
 
 
+# --- D11: a NARA entry with no scans is identified, not resolved (owner) ----------------------
+
+
+def test_an_approved_nara_record_without_scans_is_identified_not_resolved(
+    tmp_path, queued_finds
+):
+    rec = _approve_nara(tmp_path, queued_finds, [])
+    assert rec["search_status"] == "reference_identified"  # a person follows it up
+
+
+def test_a_paper_only_record_is_not_searched_again(tmp_path, queued_finds):
+    """The follow-up is a person's (a research visit, a copy found online): no spend every run."""
+    _approve_nara(tmp_path, queued_finds, [])
+    with patch.object(br, "_search_in_order") as search:
+        stats = _run(tmp_path, {"nara_api_key": "k"})
+    rec = json.loads((tmp_path / "bib_x.json").read_text())
+    assert search.call_count == 0 and stats["skipped"] == 1
+    assert rec["search_status"] == "reference_identified"
+
+
+def _visit_scan():
+    return {
+        "BibliographyID": BIB,
+        "slug": "NARA-RG407-x",
+        "key": "contentrepository/nara-scans/NARA-RG407-x.pdf",
+        "scanned_on": "2026-12-03",
+        "sha256": "a" * 64,
+        "by": "D. C.",
+        "license": None,
+        "naId": "305271",
+    }
+
+
+def test_a_visit_scan_of_a_paper_only_record_holds_it_on_every_run(
+    tmp_path, queued_finds, caplog
+):
+    """Its approved catalog entry is re-applied each run before the scan, never after it (a
+    'resolved' paper-only record used to ignore the scan altogether); a run that changes nothing
+    writes nothing and logs no change."""
+    _approve_nara(tmp_path, queued_finds, [])
+    f = tmp_path / "bib_x.json"
+    scan = {
+        **_visit_scan(),
+        "license": "public_domain",
+        "license_basis": "U.S. Government record (17 U.S.C. 105), stated by the scanner",
+    }
+    for run in range(2):
+        caplog.clear()
+        before = f.stat().st_mtime_ns
+        with caplog.at_level("INFO"), patch.object(br, "_search_in_order") as search:
+            stats = _run(tmp_path, {"nara_api_key": "k", "bib_scans": {BIB: [scan]}})
+        rec = json.loads(f.read_text())
+        assert search.call_count == 0 and stats["held_unprocessed"] == 1
+        assert rec["search_status"] == "held_unprocessed"
+        assert rec["availability"] == "local"
+        assert rec["download_path"].endswith("NARA-RG407-x.pdf")
+        # the scanner's statement, not the rule's licence written by the review step before it
+        assert rec["license"] == "public_domain" and rec.get("license_origin") is None
+        assert "stated by the scanner" in rec["license_notes"]
+        if run == 1:
+            assert f.stat().st_mtime_ns == before
+            assert "finds_reconciled" not in caplog.text
+            assert "scan_bound" not in caplog.text
+
+
+def test_a_paper_only_record_is_logged_once_when_identified(
+    tmp_path, queued_finds, caplog
+):
+    with caplog.at_level("INFO"):
+        _approve_nara(tmp_path, queued_finds, [])
+        _run(tmp_path, {"nara_api_key": "k"})
+    assert caplog.text.count("bib.paper_only_identified") == 1
+
+
+def test_a_record_whose_scans_were_all_refused_is_unknown_not_paper_only():
+    """Scans off NARA's media paths could not be read: not 'no scans' (never searched again)."""
+    d = bf._scan_details({"title": "t", "object_urls": [], "refused": 3})
+    assert d["object_count"] is None and d["refused_urls"] == 3
+    assert bf._scan_details({"title": "t", "object_urls": []})["object_count"] == 0
+
+
 def test_an_unknown_scan_count_is_not_called_paper_only(tmp_path, queued_finds):
     rec = _approve_nara(tmp_path, queued_finds, None)
     assert rec["availability"] == "online"
@@ -327,11 +408,12 @@ def test_a_paper_only_nara_record_with_another_copy_is_online():
     assert br._paper_only(entry) is True
 
 
-def test_a_paper_only_record_is_never_planned_for_download():
+@pytest.mark.parametrize("status", ["resolved", "reference_identified"])
+def test_a_paper_only_record_is_never_planned_for_download(status):
     from src.enrichment.source_acquisition import plan_acquisition
 
     entry = {
-        "search_status": "resolved",
+        "search_status": status,
         "availability": "archive",
         "search_source": "nara_catalog",
         "resource_urls": [NARA],
@@ -451,3 +533,30 @@ def test_the_cleaned_url_is_what_goes_on_the_record():
     e = {"endpoint": "HTTPS://Archive.org/details/x#frag", "review_status": "affirmed"}
     (got,) = bf.approved_finds([e])
     assert got["endpoint"] == "https://archive.org/details/x"
+
+
+def test_a_run_with_nothing_left_to_do_is_not_an_anomaly(
+    tmp_path, queued_finds, caplog
+):
+    """Every record skipped (identified on paper, or resolved) is not '0 of N resolved'."""
+    _approve_nara(tmp_path, queued_finds, [])
+    with caplog.at_level("WARNING"):
+        stats = _run(tmp_path, {"nara_api_key": "k"})
+    assert stats["skipped"] == 1 and "resolve_anomaly" not in caplog.text
+
+
+def test_a_run_with_errors_says_how_many_even_when_nothing_resolved(tmp_path, caplog):
+    f = _record(tmp_path)
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            br,
+            "_resolve_one_bib_file",
+            side_effect=lambda f, g, c, r, stats, *a: stats.update(
+                errors=stats["errors"] + 1
+            ),
+        ),
+    ):
+        _run(tmp_path)
+    assert f.exists() and "resolve_anomaly 0-of-1" in caplog.text
+    assert "resolve_anomaly errors=1" in caplog.text

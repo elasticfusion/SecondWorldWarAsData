@@ -74,7 +74,16 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   stands until a download is actually identified (owner 2026-11-28). Only public files are offered for download. Snapshot 2026-11-28: no record changes yet (no approved find
   carries `access` until finds are approved again).
 - **D11** - a NARA entry with no scanned pages gets a status of its own (`reference_identified`), for human
-  follow-up.
+  follow-up. Built 2026-11-28: an approved NARA find with no scans (and no other approved copy) sets
+  `reference_identified` + `availability: archive` (was `resolved`); it is not searched again (no OpenSERP / Grok
+  spend each run), stays on the NARA pull list, and is never planned for download. Each run applies the review
+  decisions before the visit scans, so a College Park scan makes it `held_unprocessed` and keeps it so (a
+  `resolved` paper-only record used to ignore its scan); the scanner's stated licence replaces the rule's, and a
+  stable held record is not rewritten each run. A NARA item whose scans were all refused (off NARA's media paths)
+  is an unknown scan count, never 0. `OBSERV bib.paper_only_identified` says when a record becomes one; a run whose
+  records all have nothing left to do (skipped) is no longer a `resolve_anomaly`. Known limit: an approval a person
+  reverses later keeps the record skipped (its finding stays); the reviewer sets it back by hand. Snapshot
+  2026-11-28: no record is paper-only yet.
 - **D13** - one search order per kind of citation (cheap/free sources first; each searched once; Grok's own web
   search last and only when nothing was found):
   archival record: record-group lookup -> NARA -> archive.org -> OpenSERP -> Grok;

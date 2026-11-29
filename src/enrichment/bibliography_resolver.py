@@ -594,6 +594,10 @@ def _apply_approved(entry: Dict, approved: list) -> None:
     """
     from src.enrichment import book_editions
 
+    held = nara_pull_list.bound_to_scan(
+        entry
+    )  # a visit scan: kept as the record's copy (D11)
+    hold = {k: entry.get(k) for k in ("search_status", "search_source", "availability")}
     for n, event in enumerate(approved):
         p = event.get("request_params") or {}
         url = event.get("endpoint", "")
@@ -605,10 +609,26 @@ def _apply_approved(entry: Dict, approved: list) -> None:
         _record_finding(entry, event)
         book_editions.from_online_copy(entry, url, meta)  # the copy's edition (D13-Q2)
     if _paper_only(entry):
-        entry["availability"] = (
-            "archive"  # described by NARA, held on paper: pull it there
-        )
+        _identified_on_paper(entry, hold, held)
     _refresh_license(entry)
+
+
+def _identified_on_paper(entry: Dict, before: Dict, held: bool) -> None:
+    """D11 (owner): every approved copy is a NARA entry with no scans - identified, not resolved;
+    a person follows up (the NARA pull list for a research visit, or a copy found online). A record
+    held on a visit scan (``held``) stays held as it was (``before``: its fields before the finds
+    were applied)."""
+    if held:
+        entry.update({k: v for k, v in before.items() if v is not None})
+        return
+    if before.get("search_status") != "reference_identified":
+        logger.info(
+            "OBSERV bib.paper_only_identified bib=%s - a NARA entry with no scans: on the NARA "
+            "pull list, not searched again until a person finds a copy or scans it",
+            str(entry.get("BibliographyID") or "")[:26],
+        )
+    entry["availability"] = "archive"
+    entry["search_status"] = "reference_identified"
 
 
 def _reconcile_finds(entry: Dict, finds: Optional[list]) -> bool:
@@ -2542,7 +2562,11 @@ def _process_bib_file(
 def _fully_resolved(data: Dict[str, Any], config: Dict) -> bool:
     """Resolved with an actual online copy (resource_urls), and a book's editions looked up within
     the window: nothing left to do (a bookseller listing is only for a book no source has, D13-Q3).
+    A NARA catalog entry a person approved that holds no scans (``reference_identified``, D11) is
+    not searched again either: a person follows it up (no OpenSERP / Grok spend every run).
     """
+    if data.get("search_status") == "reference_identified" and _paper_only(data):
+        return True
     return bool(
         data.get("search_status") == "resolved"
         and data.get("resource_urls")
@@ -2579,11 +2603,11 @@ def _nothing_to_search(f: Path, data: Dict[str, Any], config: Dict) -> Optional[
     finds wait for a human), ``"skipped"`` (resolved), or None (search it). Whatever changed is
     written even when nothing is searched. An approved online copy is applied to a held record too
     (it becomes ``resolved``, the scan stays a finding)."""
-    changed = nara_pull_list.apply_scan(data, config.get("bib_scans"))
     index = config.get("bib_finds")
-    changed = (
-        _reconcile_finds(data, bibliography_finds.finds_for(index, data)) or changed
-    )
+    # the review decisions first, then the scans: a visit scan of a paper-only record must not be
+    # undone by its approved catalog entry re-applied after it (D11)
+    changed = _reconcile_finds(data, bibliography_finds.finds_for(index, data))
+    changed = nara_pull_list.apply_scan(data, config.get("bib_scans")) or changed
     if nara_pull_list.bound_to_scan(data):
         idle = "held_unprocessed"  # held: no search (every run)
     elif _waiting_for_review(data, index):
@@ -3105,9 +3129,10 @@ def _log_bib_resolution_summary(
                 "(OpenSERP outage — these are NOT authoritative not_found, retry next run)",
                 stats["backend_down"],
             )
-        # A real citation is one we could plausibly resolve: exclude not_citation (prose) from the
+        # A real citation is one we could plausibly resolve: exclude not_citation (prose) and the
+        # records with nothing left to do (skipped: resolved, or identified on paper, D11) from the
         # denominator. 0 of those resolved/identified, or any errors, is the anomaly.
-        resolvable = processed - stats["not_citation"]
+        resolvable = processed - stats["not_citation"] - stats["skipped"]
         got = (
             stats["resolved"]
             + stats["reference_identified"]
@@ -3121,7 +3146,7 @@ def _log_bib_resolution_summary(
                 "(resolver services down / all queued-for-review?)",
                 resolvable,
             )
-        elif stats["errors"] > 0:
+        if stats["errors"] > 0:  # said on its own: the count matters too
             logger.warning(
                 "OBSERV bibliography.resolve_anomaly errors=%d of in=%d",
                 stats["errors"],
