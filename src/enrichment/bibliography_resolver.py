@@ -9,6 +9,7 @@ Routes bibliography entries by document type to appropriate search APIs:
 Each search result is verified by Grok before acceptance.
 """
 
+import functools
 import json
 import logging
 import os
@@ -1107,7 +1108,7 @@ def _search_in_order(
     )
     if not findings:
         return None
-    _queue_with_details(entry, findings, query, grok_client, config, followed)
+    _queue_with_details(entry, findings, query, grok_client, config, followed, pages)
     return findings[0]
 
 
@@ -1164,7 +1165,7 @@ def _with_followed(
     round (one raise after all pages): nothing is queued this pass and the next pass (answers cached)
     carries on. A followed link whose check could not run is skipped (said): the record's own finds
     stand, so it is not searched again for it."""
-    from src.enrichment import followed_links
+    from src.enrichment import document_link, followed_links
     from src.grok_client import BatchModeCollecting
     from src.utils.batch_pending import Pending
 
@@ -1177,6 +1178,8 @@ def _with_followed(
         if url not in pages:
             continue
         handle = _followed_handle(url, source, query, grok_client, known, out, followed)
+        # the page's own document (D37-1) goes with the page, not as a find of its own
+        doc = document_link.urls_of(_document(url, source, pages))
         try:
             followed_links.follow(
                 url,
@@ -1184,12 +1187,17 @@ def _with_followed(
                 context=query,
                 grok_client=grok_client,
                 handle=handle,
-                skip=lambda u: u in known,
+                skip=functools.partial(_known_or, known, doc),
             )
         except BatchModeCollecting as e:
             pending.note(e)
     pending.raise_if_queued()
     return out, followed
+
+
+def _known_or(known: set, document: frozenset, url: str) -> bool:
+    """D20's skip: a find already, or the page's own document (D37-1)."""
+    return url in known or url in document
 
 
 def _followed_handle(url, source, query, grok_client, known, out, followed):
@@ -1214,27 +1222,52 @@ def _followed_handle(url, source, query, grok_client, known, out, followed):
 
 
 def _queue_with_details(
-    entry, findings, query, grok_client, config, followed=None
+    entry, findings, query, grok_client, config, followed=None, pages=None
 ) -> None:
     """Queue the finds IN SEARCH ORDER (the first approved one becomes the primary copy); an
     archive.org find carries its own item metadata (PDF link, page count, OCR), which the reviewer
-    and the approved find keep; a find linked from a verified page carries ``followed_from`` (D20).
-    Consecutive finds without metadata go in one call."""
+    and the approved find keep; a find linked from a verified page carries ``followed_from`` (D20);
+    a find whose page leads to a document carries it (``document``, D37-1). Consecutive finds
+    without details go in one call."""
     followed = followed or {}
     run: "list[Tuple[str, str]]" = []
     for url, source in findings:
-        if source != "archive_org" and url not in followed:
+        details = _find_details(url, source, followed, pages or {})
+        if not details:
             run.append((url, source))
             continue
         if run:
             _queue_found(entry, run, query, grok_client, config)
             run = []
-        details = _archive_meta(url) if source == "archive_org" else None
-        if url in followed:
-            details = {**(details or {}), "followed_from": followed[url]}
         _queue_found(entry, [(url, source)], query, grok_client, config, details)
     if run:
         _queue_found(entry, run, query, grok_client, config)
+
+
+def _find_details(url: str, source: str, followed: Dict, pages: Dict) -> Optional[Dict]:
+    """What goes on one find beside its URL: archive.org item metadata, ``followed_from``, the
+    ``document`` its page leads to."""
+    details: Dict[str, Any] = dict(
+        (_archive_meta(url) if source == "archive_org" else None) or {}
+    )
+    if url in followed:
+        details["followed_from"] = followed[url]
+    doc = _document(url, source, pages)
+    if doc:
+        details["document"] = doc
+    return details or None
+
+
+def _document(url: str, source: str, pages: Dict) -> Optional[Dict]:
+    """The document a find's page leads to (D37-1). Not for a NARA find: its scans are its
+    document (``bibliography_finds.nara_download_details``)."""
+    from src.enrichment import document_link, followed_links
+
+    if source == bibliography_finds.NARA_SOURCE:
+        return None
+    return document_link.find(
+        url, lambda: pages.get(url) or followed_links.kept_html(url)
+    )
 
 
 def _archive_meta(url: str) -> Optional[Dict]:

@@ -191,6 +191,8 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
     page, then the URL itself; the document is checked reachable (one SSRF-safe request, headers only) and
     attached to the find (`document`: URL, format, size, how found, when checked) beside the page. A page with
     no reachable document is still a find. D20 does not follow the link that is the page's document.
+    BUILT 2026-11-29: `src/enrichment/document_link.py` (OpenSERP finds via `process_positive_url`, bibliography
+    finds via `_queue_with_details`; NARA finds excluded: their scans are the document); the review page shows it.
   - D37-2 exact match: a NARA (with scans), archive.org or Gutenberg candidate whose title is the citation's
     (case, punctuation and a leading article ignored; a citation giving only the main title matches the
     source's title before the colon), with the cited author's surname in its creator when an author is cited,

@@ -75,11 +75,12 @@ def _session():
     return s
 
 
-def _one_hop(session, url: str, timeout: int):
+def _one_hop(session, url: str, timeout: int, read_body: bool = True):
     """Fetch ONE hop WITHOUT auto-following redirects, AFTER a DNS-rebinding check:
     resolve the host and require every resolved IP to be public (clean_url only checks
-    the host STRING). Streams the body with a byte cap. Returns the Response (body in
-    ._wwii_text up to the cap) or None on a transport/SSRF-resolve error."""
+    the host STRING). Streams the body with a byte cap (``read_body=False``: headers only, the
+    body is never read). Returns the Response (body in ._wwii_text up to the cap) or None on a
+    transport/SSRF-resolve error."""
     host = (urlparse(url).hostname or "").lower()
     vetted = resolved_host_is_safe(host)
     if vetted is None:
@@ -103,7 +104,9 @@ def _one_hop(session, url: str, timeout: int):
     except Exception as e:  # noqa: BLE001 - transport error = transient/unreachable
         logger.debug("live hop error for %s: %s", url, e)
         return None
-    if not (resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308)):
+    if read_body and not (
+        resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308)
+    ):
         resp._wwii_text = _read_hop_text(resp, url)
     try:
         resp.close()
@@ -133,17 +136,19 @@ def _hop_text(resp) -> str:
     return getattr(resp, "_wwii_text", "") or ""
 
 
-def _follow_live(session, clean: str, timeout: int):
+def _follow_live(session, clean: str, timeout: int, read_body: bool = True):
     """MANUAL per-hop redirect follow with SSRF re-check (host string + RESOLVED IP) on
-    every hop. Returns (response | None, final_clean_url | None, outcome) where outcome:
-      'ok'           terminal response reached safely
+    every hop. Returns (response | None, final_clean_url | None, outcome, http status | None) where
+    outcome:
+      'ok'           terminal response reached safely (any status other than those below:
+                     not necessarily a 2xx; the caller reads the status)
       'gone'         404/410 (authoritatively gone — counts toward dead)
       'rate_limited' 429/503 (honor Retry-After — NEVER counts toward dead)
       'transient'    transport error / loop / excess hops / unsafe hop (NEVER -> dead)
     """
     current = clean
     for _hop in range(_MAX_REDIRECT_HOPS + 1):
-        resp = _one_hop(session, current, timeout)
+        resp = _one_hop(session, current, timeout, read_body)
         if resp is None:
             return None, None, "transient", None
         if resp.status_code in (404, 410):

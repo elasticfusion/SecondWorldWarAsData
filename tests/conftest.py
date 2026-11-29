@@ -151,6 +151,18 @@ def _no_local_blocklists(monkeypatch):
     monkeypatch.setattr(open_blocklists, "_read_index", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_document_lookups(request, monkeypatch):
+    """A find's document lookup (D37-1) makes real requests and keeps its answer in the search
+    cache: tests see no document unless they test the lookup (tests/test_document_link.py) or
+    give one."""
+    if request.module.__name__.endswith("test_document_link"):
+        return
+    from src.enrichment import document_link
+
+    monkeypatch.setattr(document_link, "find", lambda *a, **k: None)
+
+
 @pytest.fixture
 def untraced():
     """A timing test measures the code, not coverage's tracer: on Python 3.12 coverage traces every
