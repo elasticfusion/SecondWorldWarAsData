@@ -2152,6 +2152,14 @@ both: count the books and chapters affected (local, read-only).
 - **BUILT, NOT YET VALIDATED (2026-11-29, D20; see `PHASE3_DECISIONS.md`) [MED · finds] Follow the same-site links on a Grok-verified page (Grok checks each link, then the page; a person decides).**
   - Built: `src/enrichment/followed_links.py`; wired in `openserp_enrichment.find_page`, `enrich_biographies._queue_suggested_urls`, `bibliography_resolver._search_in_order` (`_with_followed`); config `links.follow.exclude_sites`.
   - QA on the next Phase 3 batch run: `OBSERV followed_links.page` lines with counts; review items with `followed_from`; no NARA catalog page followed; the round count stays under `batch.max_rounds` (8) - if not, raise it.
+- **TODO (owner 2026-11-29) [LOW · data governance] Redact at the book level.**
+  Withdraw one book (a rights holder's request, a source found to be unreliable) from everything derived from
+  it, by its slug / BookID: its events and Sub-events, the mentions it contributed to shared records (people,
+  places, groups, equipment, maps, images, bibliography), its finds in the review queue, its search answers and
+  embeddings, and its pages on the site and in the API. Shared records keep what other books say. The slug stays
+  reserved (never reassigned, architecture rule) and the redaction is recorded with who, when and why
+  (provenance). To decide when built: hide (reversible) or delete, and whether redaction can also cover part of
+  a book (a chapter, a page range).
 - **TODO (owner 2026-11-29) [MED · finds/provenance] Grok's own web search: queue the source URLs it returns, like OpenSERP finds.**
   Today every Grok call goes to `/v1/chat/completions` with no tools: Grok answers from memory and returns no
   sources (`supplemental_search.search_llm` and the Grok-suggested person URLs are recalled URLs, hence the
