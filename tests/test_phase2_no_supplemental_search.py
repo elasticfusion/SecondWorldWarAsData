@@ -150,11 +150,11 @@ def _resolver():
 def test_llm_search_is_a_phase3_source_and_must_verify(monkeypatch):
     br = _resolver()
     monkeypatch.setattr(ss, "search_llm", lambda t, a, g: "https://example.org/doc")
-    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g: False)
+    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g, *a: False)
     assert (
         br._find_in_llm({}, "q", "Title", "Auth", object(), {"llm_search": True}) == []
     )
-    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g: True)
+    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g, *a: True)
     assert br._find_in_llm(
         {}, "q", "Title", "Auth", object(), {"llm_search": True}
     ) == [("https://example.org/doc", "llm")]

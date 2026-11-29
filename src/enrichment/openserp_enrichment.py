@@ -1808,6 +1808,10 @@ def find_page(
     )
     if not processed:
         return None
+    if not (extra or {}).get(
+        "followed_from"
+    ):  # one hop: a followed page is not followed
+        _follow_links(url, title, context, grok_client, origin, extra)
     status = find_queue.enqueue_find(
         provider=FIND_PROVIDER,
         url=url,
@@ -1826,6 +1830,36 @@ def find_page(
     if status == find_queue.REFUSED:
         _metric("finds_refused")
     return None
+
+
+def _follow_links(
+    url: str,
+    title: str,
+    context: str,
+    grok_client: Any,
+    origin: Any,
+    extra: Optional[Dict[str, Any]],
+) -> None:
+    """D20: the same-site links on a page Grok just verified, each checked by Grok (is it about the
+    entity?) and, for a yes, found like a search result (``find_page``: Grok's page check, then a
+    person) with ``followed_from`` as its provenance. Runs BEFORE the page is queued: under batch
+    rounds a check still waiting raises, the page is not queued this pass, and the next pass
+    (answers cached) carries on where it stopped."""
+    from src.enrichment import followed_links
+
+    followed_links.follow(url, followed_links.kept_html(
+        url
+    ), context=context, grok_client=grok_client, handle=lambda u, text: find_page(
+        u,
+        text or title,
+        "",
+        context,
+        grok_client,
+        origin,
+        {**(extra or {}), "followed_from": url},
+        ),  # fmt: skip
+        skip=lambda u: find_queue.already_queued(FIND_PROVIDER, u, origin),
+    )
 
 
 # --- Image Search ---

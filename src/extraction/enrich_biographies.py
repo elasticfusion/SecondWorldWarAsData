@@ -961,6 +961,8 @@ def _validate_url_relevance(
                 result.get("reason", "")[:80],
             )
             return relevant
+    except BatchModeCollecting:
+        raise  # queued for the batch: not an answer (the next round asks again)
     except Exception as exc:
         logger.debug("  URL relevance check failed: %s", exc)
     return False
@@ -978,7 +980,10 @@ def validate_source_urls(
     carries the fetched ``page`` and its ``provenance`` (live, or the Internet Archive copy), so the
     find keeps the page it was judged on.
     """
+    from src.utils.batch_pending import Pending
+
     validated = []
+    pending = Pending()  # batch rounds: every URL's check is queued in the same round
     for url in urls[:max_urls]:
         if not url or not url.startswith("http"):
             continue
@@ -992,14 +997,18 @@ def validate_source_urls(
             validated.append({"url": url, "status": "broken", "relevant": False})
             continue
 
-        relevant = _validate_url_relevance(url, page_text, person_name, grok_client)
+        try:
+            relevant = _validate_url_relevance(url, page_text, person_name, grok_client)
+        except BatchModeCollecting as e:
+            pending.note(e)
+            continue
         status = "validated" if relevant else "irrelevant"
         logger.info("    %s %s", "✅" if relevant else "❌", status)
         found = {"url": url, "status": status, "relevant": relevant}
         if relevant:
             found.update(page=page_text, provenance=prov)
         validated.append(found)
-
+    pending.raise_if_queued()
     return validated
 
 
@@ -1099,10 +1108,11 @@ def _queue_suggested_urls(
     """Validate the source URLs Grok suggested and queue each relevant page for human review
     (provider ``llm-find``, origin: the person record's ULID). Nothing is written to
     ``biography_sources[]``: a find is held in the queue until a human approves it, so the record is
-    not changed by it. Returns the number of finds queued. Raises ``find_queue.FindNotStored`` when the
-    queue refused a write: the caller leaves the person unstamped, so the next run asks again (Grok's
-    answer is cached, so nothing is paid twice)."""
-    from src.utils import find_pages, find_queue
+    not changed by it. The same-site links on each relevant page are followed first (D20). Returns
+    the number of finds queued. Raises ``find_queue.FindNotStored`` when the queue refused a write:
+    the caller leaves the person unstamped, so the next run asks again (Grok's answer is cached, so
+    nothing is paid twice)."""
+    from src.utils import find_queue
 
     origin = find_queue.entity_origin("person", person_data, query=person_name)
     if origin is None:
@@ -1112,24 +1122,74 @@ def _queue_suggested_urls(
     if not fresh:
         return 0
     logger.info("  Validating %d source URL(s)...", len(fresh))
+    from src.utils.batch_pending import Pending
+
     queued = 0
+    pending = Pending()  # batch rounds: every page's link checks go in the same round
     for r in validate_source_urls(fresh, person_name, grok_client):
-        if not r["relevant"]:
-            continue
-        page = find_pages.keep(r["url"], r.get("page") or "", r.get("provenance"))
-        status = find_queue.enqueue_find(
-            provider=_FIND_PROVIDER,
-            url=r["url"],
-            verdict=find_queue.RELEVANT,  # fetched, and Grok called the page relevant
-            origin=origin,
-            summary=f"Grok-suggested source for {person_name}",
-            params={"suggested_by": "grok", "validation": r["status"], **page},
-        )
-        if status == find_queue.ENQUEUED:
-            queued += 1
-        elif status == find_queue.FAILED:
-            raise find_queue.FindNotStored(find_queue.clean_for_log(r["url"]))
+        if r["relevant"]:
+            try:
+                queued += _follow_and_queue(
+                    r, origin, person_name, grok_client, skip=set(fresh)
+                )
+            except BatchModeCollecting as e:
+                pending.note(e)
+    pending.raise_if_queued()
     return queued
+
+
+def _follow_and_queue(
+    r: Dict[str, Any],
+    origin: Any,
+    person_name: str,
+    grok_client: GrokClient,
+    followed_from: Optional[str] = None,
+    skip: Optional[set] = None,
+) -> int:
+    """Queue one relevant page (1 when newly queued). D20: a suggested page's same-site links are
+    followed BEFORE it is queued (Grok checks each; a yes is validated like a suggested URL and
+    queued with ``followed_from``); a followed page is not followed again (one hop)."""
+    from src.enrichment import followed_links
+    from src.utils import find_pages, find_queue
+
+    if followed_from is None:
+        followed_links.follow(
+            r["url"],
+            followed_links.cleaned_html(r["url"], r.get("page") or ""),
+            context=person_name,
+            grok_client=grok_client,
+            handle=lambda u, _text: _followed_page(
+                u, r["url"], origin, person_name, grok_client
+            ),
+            skip=lambda u: u in (skip or set())
+            or find_queue.already_queued(_FIND_PROVIDER, u, origin),
+        )
+    page = find_pages.keep(r["url"], r.get("page") or "", r.get("provenance"))
+    params = {"suggested_by": "grok", "validation": r["status"], **page}
+    if followed_from:
+        params["followed_from"] = followed_from
+    status = find_queue.enqueue_find(
+        provider=_FIND_PROVIDER,
+        url=r["url"],
+        verdict=find_queue.RELEVANT,  # fetched, and Grok called the page relevant
+        origin=origin,
+        summary=f"Grok-suggested source for {person_name}"
+        + (" (linked from a verified page)" if followed_from else ""),
+        params=params,
+    )
+    if status == find_queue.FAILED:
+        raise find_queue.FindNotStored(find_queue.clean_for_log(r["url"]))
+    return 1 if status == find_queue.ENQUEUED else 0
+
+
+def _followed_page(
+    url: str, parent: str, origin: Any, person_name: str, grok_client: GrokClient
+) -> int:
+    """Grok's page check of a followed link (the suggested-URL check) and, when relevant, its queue."""
+    for r in validate_source_urls([url], person_name, grok_client, max_urls=1):
+        if r["relevant"]:
+            return _follow_and_queue(r, origin, person_name, grok_client, parent)
+    return 0
 
 
 def _should_re_search(data: dict) -> bool:

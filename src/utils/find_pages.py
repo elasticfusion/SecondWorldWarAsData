@@ -142,6 +142,12 @@ def _page_fields(body: bytes, prov: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def clean(url: str, html: str) -> Optional[str]:
+    """A fetched page cleaned as a kept page is (active content removed, in a child process within
+    its budget), or None (empty, or too complex: said)."""
+    return _stripped(url, html)
+
+
 def _stripped(url: str, html: str) -> Optional[str]:
     """The page without its active content, or None (empty, or too complex: said)."""
     from src.utils.html_safety import PageTooComplex, strip_active_content
