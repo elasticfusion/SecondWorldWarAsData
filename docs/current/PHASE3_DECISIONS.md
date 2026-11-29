@@ -143,6 +143,27 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   is kept because it widens what OpenSERP finds; the review UI is deferred.
 - **D28** - keep the 300 s wait.
 - **D29** - yes: confirm each open blocklist's licence first.
+  Built 2026-11-28 (`src/utils/open_blocklists.py`, tier 1 inside `link_safety.flagged`). Licences checked
+  2026-11-28: Phishing.Database (MIT), PhishIndex (MIT, commercial use stated; it repackages PhishTank,
+  Destroylist and URLAbuse CC BY 4.0, whose terms apply if flagged domains are ever published) and HaGeZi TIF
+  medium (GPL-3.0: obligations only on redistribution; checked internally, copies private) are used, with the
+  Public Suffix List (MPL-2.0); PhishTank directly is dropped (terms not confirmed) and abuse.ch URLhaus is
+  dropped (free only for not-for-profit use). Phase 3 step `link_lists` downloads each at most once a day into
+  `link-lists/` (the bytes as served, with URL, licence, fetch time, sha256, entry count; 30 days kept); a
+  download that fails, is truncated, or changes size by more than half keeps the last copy (said). The index
+  (1.03 M domains; 19.7 MB file; 9.8 MB in memory, 2 s to load once per process, 14 us a lookup) is rebuilt only
+  when a list's content changed, written under its own sha256-named file that the manifest (written last) names,
+  and verified on load (sha256, order); threads wait for the first load rather than go unchecked. A listed domain covers its
+  subdomains; a listed entry that is a public suffix (`netlify.app`, `co.uk`, one EC2 host) matches only that
+  host; above a URL shortener's or shared platform's root nothing matches; the sites the project relies on are
+  never flagged by a list (`link_safety.list_exclusions` adds more). A hit is flagged like a Google hit, naming
+  the lists and the list copies (provenance), but holds only while a list still names it (the record is kept
+  30 days, Google's 10 years) and is alerted once per listed domain a day; the alert says how to clear a whole
+  domain (`list_exclusions`). Google is asked only about the rest, and not at all until its key exists (no cache
+  reads either). An operator-allowed URL on a listed domain is not sent to Google. A list not refreshed for 3
+  days, a missing or invalid index, and failed downloads are said. The Phishing.Database exact-URL list (66 MB)
+  is not used. Open: `link-lists/` is writable by the pipeline roles (the index is verified against the
+  manifest, but both are written by the same roles).
 - **D30-D36** - after the rest of the fixes.
 - **Waiting items** - keep waiting until Phase 3 is fully QA'd.
 

@@ -915,6 +915,14 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
     def _run_step(name: str, fn) -> int:
         return run_enrichment_step(source_stats, name, fn)
 
+    # D29: the open-source blocklists the link check reads first (downloaded at most once a day,
+    # before any step fetches a URL; a failure keeps the last index and is said)
+    from src.utils import open_blocklists
+
+    _run_step(
+        "link_lists", open_blocklists.refresh
+    )  # lists fetched: not records enriched
+
     # Enrich people — MOVED TO PHASE 2. All Grokipedia/Wikipedia people enrichment
     # (bio text + Wikipedia portrait images + award citations) is now committed
     # natively by the Phase-2 people extractor (src/extraction/people.py ->
