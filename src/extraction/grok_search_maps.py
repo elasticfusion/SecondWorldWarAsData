@@ -218,36 +218,6 @@ def verify_map_with_vision(
     return False, "Verification failed"
 
 
-def save_map_image(
-    image_data: bytes,
-    map_id: str,
-    image_storage_path: Path,
-) -> str:
-    """Save image to filesystem.
-
-    Returns: Local file path
-    """
-    image_storage_path.mkdir(parents=True, exist_ok=True)
-
-    # Detect format from image data
-    if image_data[:4] == b"\x89PNG":
-        ext = "png"
-    elif image_data[:2] == b"\xff\xd8":
-        ext = "jpg"
-    elif image_data[:3] == b"GIF":
-        ext = "gif"
-    else:
-        ext = "jpg"  # default
-
-    filename = f"{map_id}.{ext}"
-    filepath = image_storage_path / filename
-
-    with open(filepath, "wb") as f:
-        f.write(image_data)
-
-    return str(filepath)
-
-
 def create_map_json(
     map_data: Dict[str, Any],
     map_id: str,
@@ -257,7 +227,7 @@ def create_map_json(
     event_name: Optional[str],
     sub_event_id: Optional[str],
     sub_event_name: Optional[str],
-    local_image_path: str,
+    local_image_path: Optional[str],
 ) -> Dict[str, Any]:
     """Create map JSON record."""
     # Detect file format from image path
@@ -350,62 +320,60 @@ def _process_search_result(
     output_dir: Path,
     image_storage_path: Path,
     grok_client: GrokClient,
+    place_data: Optional[dict] = None,
 ) -> bool:
-    """Process a single search result. Returns True if imported."""
+    """Process a single search result. D17 (owner): a map Grok found is re-checked by Grok as a
+    separate job (a vision request on the image itself), then a person decides - it is queued for
+    review (``map_finds``), never imported here. Returns True when it was queued."""
+    from src.extraction import map_finds
+    from src.utils import find_queue
+
     title = result.get("title", "")
     image_url = result.get("image_url", "")
     page_url = result.get("url", "")
-
     if not image_url:
         return False
-
-    if check_duplicate_by_url(output_dir, page_url):
-        logger.info(f"   ⚠️  Duplicate: {title[:60]}...")
+    if place_data is None:
+        logger.warning(
+            "OBSERV grok_search_maps.no_place status=warn - a find has no place record, so it "
+            "cannot be queued for review; pass place_data from import_grok_search_maps"
+        )
         return False
-
+    if check_duplicate_by_url(output_dir, page_url) or not map_finds.can_queue(
+        place_data, page_url
+    ):
+        logger.info(f"   ⚠  Already imported or queued: {title[:60]}...")
+        return False
     logger.info(f"   🔍 {title[:60]}...")
-
     image_data = download_image(image_url)
     if not image_data:
-        logger.info(f"   ⚠️  Failed to download image")
+        logger.info("   ⚠  Failed to download image")
         return False
-
     is_relevant, reason = verify_map_with_vision(
         image_data, place_name, date, event_context, title, grok_client
     )
-
     if not is_relevant:
-        logger.info(f"   ⚠️  Rejected: {reason}")
+        logger.info(f"   ⚠  Rejected: {reason}")
         return False
-
-    logger.info(f"   ✅ Verified: {reason}")
-
-    map_id = str(ulid.new())
-    local_image_path = save_map_image(image_data, map_id, image_storage_path)
-
-    map_json = create_map_json(
-        result,
-        map_id,
-        place_name,
-        date,
-        event_id,
-        event_name,
-        sub_event_id,
-        sub_event_name,
-        local_image_path,
-    )
-
-    json_path = output_dir / f"{map_id}.json"
-    from src.utils.file_lock import write_json_with_lock
-
-    if not write_json_with_lock(json_path, map_json, entity="maps"):
-        logger.warning(
-            "OBSERV external_maps.write_blocked map=%s — schema guard refused", map_id
+    draft = create_map_json(
+        result, str(ulid.new()), place_name, date, event_id, event_name,
+        sub_event_id, sub_event_name, None,
+    )  # fmt: skip
+    try:
+        status = map_finds.queue(
+            place_data,
+            page_url,
+            draft,
+            map_finds.GROK,
+            image_url,
+            map_finds.image_sha256(image_url, image_data),  # the bytes Grok vision saw
+            str(reason)[:200],
         )
+    except map_finds.Refused as e:
+        logger.info(f"   ⚠  Not queued: {e}")
         return False
-
-    logger.info(f"   ✅ Imported: {map_id}")
-    return True
+    logger.info(f"   ✅ Verified by Grok vision, queued for a person: {status}")
+    return status == find_queue.ENQUEUED
 
 
 def import_grok_search_maps(
@@ -416,9 +384,10 @@ def import_grok_search_maps(
     max_places: Optional[int] = None,
     blacklist_file: Path = Path("config/domain_blacklist.yaml"),
 ) -> int:
-    """Search and import maps using Grok search + vision verification.
+    """Search maps with Grok, re-check each with Grok vision, and queue those it approves for a
+    person (D17).
 
-    Returns: Number of maps imported
+    Returns: Number of maps queued for review
     """
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -473,6 +442,7 @@ def import_grok_search_maps(
                     output_dir,
                     image_storage_path,
                     grok_client,
+                    place_data,
                 ):
                     imported += 1
 

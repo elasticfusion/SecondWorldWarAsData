@@ -93,8 +93,9 @@ def test_openserp_maps_keep_what_they_show_and_no_longer_recycle():
 
     import src.extraction.openserp_maps as om
 
-    src = inspect.getsource(om._process_search_result)
-    assert "map_depicted.apply" in src and "recycle_map_as_source" not in src
+    src = inspect.getsource(om._apply_depicted)
+    assert "map_depicted.apply" in src
+    assert "recycle_map_as_source" not in inspect.getsource(om._process_search_result)
 
 
 def test_a_confidence_that_is_not_a_finite_number_is_not_kept():

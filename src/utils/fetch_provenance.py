@@ -62,6 +62,9 @@ FIND_PROVIDERS = frozenset(
         "map-find",  # a map URL
     }
 )
+# an approved find of these providers becomes a RECORD (a map record, D17: map_finds), not a document:
+# it is never submitted to Phase 0 as content (fetch_review.submit_affirmed_batch)
+RECORD_FINDS = frozenset({"map-find"})
 # "wayback" is NOT here: the availability lookup is a fetch fallback for a URL some step already
 # found (that find is what a human reviews); the snapshot it returns is recorded as provenance only.
 _ENQUEUE_PROVIDERS = FIND_PROVIDERS

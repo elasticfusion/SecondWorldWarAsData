@@ -300,6 +300,9 @@ external_maps:
   # search). One vision call per map, never repeated. Map ENTITIES are persisted regardless.
   recycle_in_doc_maps: true
   max_recycled_per_doc: 50             # cost cap per document (alerts when hit)
+  # D17: map hosts that are trusted - a find there is imported once Grok approves it; any other web
+  # find goes to a person first (default: Wikipedia and Wikimedia, subdomains included)
+  # trusted_hosts: [wikipedia.org, wikimedia.org]
   # allowed_hosts: []                  # extra hosts whose map links may be fetched (ibiblio.org is built in);
   #                                    # the uploaded document's own host is NOT trusted
 

@@ -224,7 +224,12 @@ def create_map_record(
             found_date=map_data.get("found_date"),
         ),
     }
+    from src.extraction import map_finds
 
+    # D17: the curated list is a person's: trusted as it is
+    record["found_trust"] = map_finds.trust(
+        map_finds.HUMAN_SUBMITTED, map_finds.CURATED
+    )
     return record
 
 
