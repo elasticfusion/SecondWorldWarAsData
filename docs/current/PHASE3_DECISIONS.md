@@ -137,6 +137,26 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   refuses a mismatch). Owner 2026-11-28: fine as is (a VPN if needed). Maps written before 2026-11-28 without
   review are test data: left as they are (owner 2026-11-28).
 - **D20** - yes: follow the links on a Grok-verified page.
+  Built 2026-11-29 (`src/enrichment/followed_links.py`; owner 2026-11-29: right after Grok verifies the page,
+  same-site links only, every kind of find including bibliography copies, sites excluded by config, Grok in
+  batches). On a page Grok just verified - an OpenSERP entity page (`openserp_enrichment.find_page`), a page Grok
+  suggested for a person (`enrich_biographies`), an online copy of a cited work (`bibliography_resolver`) - the
+  links to the same site (`link_policy.link_scope`; not `links.follow.exclude_sites`, default `archives.gov`; at
+  most `links.follow.same_domain.max_per_page`, 20) are each put to Grok (check 1, `link_relevancy`: is it about
+  the entity / the work?); a yes gets the caller's own page check (check 2) and is queued for a person with
+  `followed_from` (the parent page) as provenance. One hop. The links are followed BEFORE the parent is queued,
+  so a check still waiting in a batch round leaves the parent unqueued and the next pass (answers cached)
+  carries on; an unanswered round goes to the batch poller, which brings the NAT up and relaunches the task. The
+  page is read from its kept copy (or the fetched copy cleaned the same way) with the standard library's linear
+  HTML parser. On a shared platform or archive.org only the page's own host is followed (their subdomains are
+  other sites; `web.archive.org` is excluded by default); followed links are checked against the link check
+  first; at most `links.follow.max_per_run` (2000) links a run (said when spent); an error on one link is said and
+  never stops the page itself being queued; a followed link whose check cannot run is skipped (the record's own
+  finds stand). Every page's checks of one record go in the same batch round. Bibliography: the finds whose page
+  is content-checked (archive.org, Gutenberg, OpenSERP copies, Grok's search) are followed; NARA finds are not
+  (catalog records, checked on their metadata). Found with it: a person page's relevance check took a queued
+  batch request as "not relevant" (now raised: the next round asks again); and (D29 gap) a kept page's links
+  were checked against the open blocklists only when the Google key existed - now always.
 - **D21** - the OpenSERP scope reduction is REJECTED: OpenSERP stays broad (images, unit histories, web pages,
   documents); Grok is added as a second finder of reference links; every find goes through Grok validation, then
   human review, nothing is added automatically; the landing-page -> document resolution (design doc section 5a)

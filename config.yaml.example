@@ -93,6 +93,10 @@ links:
   follow:
     same_domain: {max_hops: 1, max_per_page: 20}
     external: {max_hops: 1, max_per_page: 20}
+    # D20: the same-site links on a page Grok verified are followed (Grok checks each link, then the
+    # page; a person decides); never those on these sites (their pages link to their own navigation)
+    exclude_sites: [archives.gov, web.archive.org]
+    max_per_run: 2000                  # links followed per run, across every page (said when spent)
 
 supplemental_material:
   enabled: true

@@ -589,8 +589,10 @@ def strip_flagged_links(page: str, page_url: str = "") -> Tuple[str, int]:
     the number of attributes removed."""
     from src.utils.find_queue import clean_for_log
 
-    if not _api_key():  # the check is off: the page is kept as it is
-        return page, 0
+    if (
+        not _enabled()
+    ):  # the check is off: the page is kept as it is (the open-source lists
+        return page, 0  # check its links even without a Google key, D29)
     targets: Dict[str, None] = {}  # insertion-ordered set
     for m in _LINK_ATTR_RE.finditer(page or ""):
         target = _target(m.group(2), page_url)

@@ -2149,6 +2149,9 @@ both: count the books and chapters affected (local, read-only).
   - Built: `src/extraction/map_finds.py` (trust, queue, `apply_approved`); `openserp_maps._process_search_result` / `grok_search_maps._process_search_result` queue instead of writing; `fetch_review.submit_affirmed_batch` skips `RECORD_FINDS`; Phase 3 step `approved_external_maps`; maps 2.28 `found_trust`.
   - Decided (owner 2026-11-28): maps written before 2026-11-28 by OpenSERP are test data - left as they are; the review page showing a map's image from its host is fine (a VPN if needed).
   - QA on the next Phase 3 run (map search on, `balanced` profile): confirm OpenSERP maps appear in the review UI as `map-find` items and no new non-Wikipedia map record is written; approve one, re-run, confirm its record with `found_trust.basis: human_reviewed`; confirm a Wikipedia find is imported with `trusted_host`; confirm nothing map-find was submitted to Phase 0.
+- **BUILT, NOT YET VALIDATED (2026-11-29, D20; see `PHASE3_DECISIONS.md`) [MED · finds] Follow the same-site links on a Grok-verified page (Grok checks each link, then the page; a person decides).**
+  - Built: `src/enrichment/followed_links.py`; wired in `openserp_enrichment.find_page`, `enrich_biographies._queue_suggested_urls`, `bibliography_resolver._search_in_order` (`_with_followed`); config `links.follow.exclude_sites`.
+  - QA on the next Phase 3 batch run: `OBSERV followed_links.page` lines with counts; review items with `followed_from`; no NARA catalog page followed; the round count stays under `batch.max_rounds` (8) - if not, raise it.
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
 - **[HIGH] STOP using Grok to determine Record Groups — deterministic RG lookup + structured query.**

@@ -22,7 +22,7 @@ def _record_order(monkeypatch, found=None):
         monkeypatch.setattr(br, f"_find_in_{name}", finder(name))
     monkeypatch.setattr(br, "_queue_found", lambda *a, **k: None)
     monkeypatch.setattr(br, "_archive_meta", lambda url: None)
-    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g: True)
+    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g, *a: True)
     return calls
 
 
@@ -164,7 +164,7 @@ def test_every_find_is_checked_against_its_page_and_a_mismatch_dropped(monkeypat
     monkeypatch.setattr(
         br,
         "_page_verdict",
-        lambda url, q, g: checked.append(url) or url != "https://gutenberg/x",
+        lambda url, q, g, *a: checked.append(url) or url != "https://gutenberg/x",
     )
     queued = []
     monkeypatch.setattr(br, "_queue_found", lambda e, f, *a, **k: queued.extend(f))

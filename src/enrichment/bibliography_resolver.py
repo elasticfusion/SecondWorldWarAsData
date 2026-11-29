@@ -1089,14 +1089,16 @@ def _search_in_order(
     findings: "list[Tuple[str, str]]" = []
     for finder in _SEARCH_ORDER[kind]:
         findings += finder(s)
-    findings = _content_checked(entry, findings, query, grok_client)
+    pages: Dict[str, str] = {}
+    findings = _content_checked(entry, findings, query, grok_client, pages)
     if not findings and not entry.get("_backend_down"):
         # Grok "LLM search" last and only when nothing else found a copy: a Grok call plus a
         # content-verify call per citation, and the most hallucination-prone source. Not during an
         # outage (a source or a check was unavailable): the record is searched again anyway.
         findings += _find_in_llm(
-            entry, query, search_title, author, grok_client, config
+            entry, query, search_title, author, grok_client, config, pages
         )
+    findings, followed = _with_followed(entry, findings, pages, query, grok_client)
     logger.info(
         "OBSERV bib.search kind=%s finds=%d sources=%s",
         kind,
@@ -1105,7 +1107,7 @@ def _search_in_order(
     )
     if not findings:
         return None
-    _queue_with_details(entry, findings, query, grok_client, config)
+    _queue_with_details(entry, findings, query, grok_client, config, followed)
     return findings[0]
 
 
@@ -1116,10 +1118,13 @@ def _search_in_order(
 _CONTENT_CHECKED = frozenset({"archive_org", "gutenberg", "openserp_archive"})
 
 
-def _content_checked(entry: Dict, findings, query: str, grok_client: Any):
+def _content_checked(
+    entry: Dict, findings, query: str, grok_client: Any, pages: Optional[Dict] = None
+):
     """The finds whose page content matches the citation (one safe page fetch + one Grok call
     each). A mismatch drops the find; a check that could not run drops it too and marks the record
-    backend_down, so it is searched again (an outage is never a "not found")."""
+    backend_down, so it is searched again (an outage is never a "not found"). ``pages``: receives
+    each passing find's fetched page (its links are followed, D20)."""
     if grok_client is None and any(src in _CONTENT_CHECKED for _, src in findings):
         logger.warning(
             "OBSERV bib.verify_unavailable reason=no_grok_client status=warn - finds were not "
@@ -1127,15 +1132,17 @@ def _content_checked(entry: Dict, findings, query: str, grok_client: Any):
         )
         _mark_backend_down(entry)
         return [f for f in findings if f[1] not in _CONTENT_CHECKED]
-    return [f for f in findings if _find_passes(entry, f, query, grok_client)]
+    return [f for f in findings if _find_passes(entry, f, query, grok_client, pages)]
 
 
-def _find_passes(entry: Dict, find, query: str, grok_client: Any) -> bool:
+def _find_passes(
+    entry: Dict, find, query: str, grok_client: Any, pages: Optional[Dict] = None
+) -> bool:
     """One find's content check: True to keep it (said when dropped)."""
     url, source = find
     if source not in _CONTENT_CHECKED:
         return True
-    verdict = _page_verdict(url, query, grok_client)
+    verdict = _page_verdict(url, query, grok_client, pages)
     if verdict is None:
         _mark_backend_down(entry)
     elif not verdict:
@@ -1148,21 +1155,84 @@ def _find_passes(entry: Dict, find, query: str, grok_client: Any) -> bool:
     return bool(verdict)
 
 
-def _queue_with_details(entry, findings, query, grok_client, config) -> None:
+def _with_followed(
+    entry: Dict, findings, pages: Dict, query: str, grok_client: Any
+) -> "Tuple[list, Dict[str, str]]":
+    """D20: the verified finds, each followed by the finds linked from its page (same site, Grok's
+    yes on the link, then the same content check), and ``{followed url: the page it was on}``
+    (provenance). One hop: a followed page is not followed. Every page's checks go in the same batch
+    round (one raise after all pages): nothing is queued this pass and the next pass (answers cached)
+    carries on. A followed link whose check could not run is skipped (said): the record's own finds
+    stand, so it is not searched again for it."""
+    from src.enrichment import followed_links
+    from src.grok_client import BatchModeCollecting
+    from src.utils.batch_pending import Pending
+
+    out: list = []
+    followed: Dict[str, str] = {}
+    known = {u for u, _ in findings}
+    pending = Pending()
+    for url, source in findings:
+        out.append((url, source))
+        if url not in pages:
+            continue
+        handle = _followed_handle(url, source, query, grok_client, known, out, followed)
+        try:
+            followed_links.follow(
+                url,
+                followed_links.cleaned_html(url, pages[url]),
+                context=query,
+                grok_client=grok_client,
+                handle=handle,
+                skip=lambda u: u in known,
+            )
+        except BatchModeCollecting as e:
+            pending.note(e)
+    pending.raise_if_queued()
+    return out, followed
+
+
+def _followed_handle(url, source, query, grok_client, known, out, followed):
+    """Check 2 of a link followed from ``url``'s page: its content check; a match joins the finds."""
+
+    def handle(u: str, _text: str) -> bool:
+        verdict = _page_verdict(u, query, grok_client)
+        if verdict is None:
+            logger.info(
+                "OBSERV bib.followed_unchecked url=%s - a followed link's page could not be checked "
+                "now; it is skipped (the record's own finds stand)",
+                scrub(u)[:120],
+            )
+        if not verdict or u in known:
+            return False
+        known.add(u)
+        out.append((u, source))
+        followed[u] = url
+        return True
+
+    return handle
+
+
+def _queue_with_details(
+    entry, findings, query, grok_client, config, followed=None
+) -> None:
     """Queue the finds IN SEARCH ORDER (the first approved one becomes the primary copy); an
     archive.org find carries its own item metadata (PDF link, page count, OCR), which the reviewer
-    and the approved find keep. Consecutive finds without metadata go in one call."""
+    and the approved find keep; a find linked from a verified page carries ``followed_from`` (D20).
+    Consecutive finds without metadata go in one call."""
+    followed = followed or {}
     run: "list[Tuple[str, str]]" = []
     for url, source in findings:
-        if source != "archive_org":
+        if source != "archive_org" and url not in followed:
             run.append((url, source))
             continue
         if run:
             _queue_found(entry, run, query, grok_client, config)
             run = []
-        _queue_found(
-            entry, [(url, source)], query, grok_client, config, _archive_meta(url)
-        )
+        details = _archive_meta(url) if source == "archive_org" else None
+        if url in followed:
+            details = {**(details or {}), "followed_from": followed[url]}
+        _queue_found(entry, [(url, source)], query, grok_client, config, details)
     if run:
         _queue_found(entry, run, query, grok_client, config)
 
@@ -1452,6 +1522,7 @@ def _find_in_llm(
     author: str,
     grok_client: Any,
     config: Dict,
+    pages: Optional[Dict] = None,
 ) -> "list[Tuple[str, str]]":
     """Grok "LLM search": ask the model for a URL for the cited work, then CONTENT-VERIFY it
     (fetch the page SSRF-safely and have Grok confirm it matches the citation) before accepting it.
@@ -1464,7 +1535,7 @@ def _find_in_llm(
     url = search_llm(search_title, author or None, grok_client)
     if not url:
         return []
-    verdict = _page_verdict(url, query, grok_client)
+    verdict = _page_verdict(url, query, grok_client, pages)
     if verdict:
         return [(url, "llm")]
     if verdict is None:
@@ -2350,9 +2421,12 @@ _MAX_META = 200  # <meta> tags looked at
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def _page_verdict(url: str, citation: str, grok_client: Any) -> Optional[bool]:
+def _page_verdict(
+    url: str, citation: str, grok_client: Any, pages: Optional[Dict] = None
+) -> Optional[bool]:
     """Does the page at ``url`` match the citation: True / False, or None when the check could not
-    run (the site or Grok unavailable: said, never called a mismatch).
+    run (the site or Grok unavailable: said, never called a mismatch). ``pages``: receives the
+    fetched page of a match (D20: its links are followed).
 
     The URL is UNTRUSTED (a search / LLM result): a host that is malformed or resolves to a
     non-public address is a hard False, never fetched; the fetch is SSRF-safe (fetch_text_safe: no
@@ -2380,7 +2454,10 @@ def _page_verdict(url: str, citation: str, grok_client: Any) -> Optional[bool]:
         return None
     if status != 200 or text is None:
         return False  # gone (404, ...): not this document's copy
-    return _ask_page_matches(url, citation, _page_text(text), grok_client)
+    verdict = _ask_page_matches(url, citation, _page_text(text), grok_client)
+    if verdict and pages is not None:
+        pages[url] = text
+    return verdict
 
 
 def _head_names(page: str, lower: str, limit: int) -> List[str]:
