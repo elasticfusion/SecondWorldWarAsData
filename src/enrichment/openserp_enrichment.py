@@ -186,6 +186,8 @@ _METRIC_KEYS = (
     # records_unreadable counts input records that could not be parsed/loaded (a distinct loss
     # from a persist failure — kept separate so the telemetry doesn't conflate read vs write).
     "records_unreadable",
+    # D37-1: finds whose page leads to a reachable document (PDF / EPUB)
+    "documents_found",
 )
 _metrics: Dict[str, int] = {k: 0 for k in _METRIC_KEYS}
 
@@ -1619,19 +1621,36 @@ def _wayback_ts_to_iso(ts: str) -> str:
 def _from_cached_summary(url: str, title: str, summary: str) -> Dict[str, Any]:
     """A page summarized by an earlier entity's search: no fetch, no Grok request; the page kept
     then goes with the find."""
+    from src.enrichment import followed_links
+
     _metric("pages_reused")
     page = find_pages.kept(url)
     if not page["page_kept"]:
         _metric("pages_not_kept")  # find_pages logged it
-    return {
-        "url": url,
-        "title": title,
-        "summary": summary,
-        # when the page was really fetched (not now); unknown for an older summary
-        "fetched_at": page.get("page_fetched_at"),
-        "source": "openserp",
-        **page,
-    }
+    return _with_document(
+        {
+            "url": url,
+            "title": title,
+            "summary": summary,
+            # when the page was really fetched (not now); unknown for an older summary
+            "fetched_at": page.get("page_fetched_at"),
+            "source": "openserp",
+            **page,
+        },
+        lambda: followed_links.kept_html(url),
+    )
+
+
+def _with_document(result: Dict[str, Any], html: Any) -> Dict[str, Any]:
+    """``result`` with the document its page leads to (D37-1, ``document_link``), when there is
+    one."""
+    from src.enrichment import document_link
+
+    doc = document_link.find(result["url"], html)
+    if doc:
+        result["document"] = doc
+        _metric("documents_found")
+    return result
 
 
 def process_positive_url(
@@ -1685,7 +1704,8 @@ def process_positive_url(
         _cache_url_verdict(url, "REJECT")
         return None
     _metric("urls_fetched")  # a real page fetch+summarize (cache hits return earlier)
-    page = find_pages.keep(url, prov.pop("page_html", ""), prov)
+    raw_html = prov.pop("page_html", "")
+    page = find_pages.keep(url, raw_html, prov)
     if not page["page_kept"]:
         _metric("pages_not_kept")  # find_pages logged the error
     _cache_url_verdict(url, summary)
@@ -1708,7 +1728,7 @@ def process_positive_url(
             prov.get("wayback_capture_timestamp", "")
         )
         result["retrieved_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    return result
+    return _with_document(result, raw_html)  # the raw page: its metadata is not kept
 
 
 # --- The review queue (Group 3, owner 2026-11-17) ---
@@ -1731,6 +1751,7 @@ def _find_params(processed: Dict[str, Any], extra: Optional[Dict[str, Any]]) -> 
         "archive_capture_date",
         "retrieved_at",
         "page_kept",
+        "document",  # D37-1: the document the page leads to
         *find_pages.PAGE_FIELDS,
         *find_pages.OPTIONAL_PAGE_FIELDS,
     )
@@ -1843,7 +1864,9 @@ def find_page(
     if not (extra or {}).get(
         "followed_from"
     ):  # one hop: a followed page is not followed
-        _follow_links(url, title, context, grok_client, origin, extra)
+        _follow_links(
+            url, title, context, grok_client, origin, extra, processed.get("document")
+        )
     status = find_queue.enqueue_find(
         provider=FIND_PROVIDER,
         url=url,
@@ -1871,13 +1894,16 @@ def _follow_links(
     grok_client: Any,
     origin: Any,
     extra: Optional[Dict[str, Any]],
+    document: Optional[Dict[str, Any]] = None,
 ) -> None:
     """D20: the same-site links on a page Grok just verified, each checked by Grok (is it about the
     entity?) and, for a yes, found like a search result (``find_page``: Grok's page check, then a
     person) with ``followed_from`` as its provenance. Runs BEFORE the page is queued: under batch
     rounds a check still waiting raises, the page is not queued this pass, and the next pass
     (answers cached) carries on where it stopped."""
-    from src.enrichment import followed_links
+    from src.enrichment import document_link, followed_links
+
+    own = document_link.urls_of(document)
 
     followed_links.follow(url, followed_links.kept_html(
         url
@@ -1890,7 +1916,8 @@ def _follow_links(
         origin,
         {**(extra or {}), "followed_from": url},
         ),  # fmt: skip
-        skip=lambda u: find_queue.already_queued(FIND_PROVIDER, u, origin),
+        # the page's own document (D37-1) goes with the page, not as a find of its own
+        skip=lambda u: u in own or find_queue.already_queued(FIND_PROVIDER, u, origin),
     )
 
 

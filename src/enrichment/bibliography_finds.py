@@ -276,11 +276,17 @@ def _queue_one(
     if earlier is not None:
         setattr(out, earlier, getattr(out, earlier) + 1)
         return
+    meta = dict(details or {})
+    document = meta.pop(
+        "document", None
+    )  # D37-1: beside the find, as on every find kind
     params: Dict[str, Any] = {
         "search_source": source,
         "BibliographyID": origin.entity_id,
-        "source_metadata": details or None,
+        "source_metadata": meta or None,
     }
+    if document:
+        params["document"] = document
     if source == NARA_SOURCE:
         params["download"] = nara_download_details(
             url, config.get("nara_api_key"), origin.query, grok_client

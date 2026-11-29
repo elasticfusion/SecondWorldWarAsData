@@ -282,14 +282,28 @@ def test_finds_are_queued_in_search_order(monkeypatch):
     monkeypatch.setattr(
         br, "_queue_found", lambda e, f, *a, **k: queued.append([u for u, _ in f])
     )
-    monkeypatch.setattr(br, "_archive_meta", lambda url: {})
+    monkeypatch.setattr(
+        br, "_archive_meta", lambda url: {"t": url} if "/a/" in url else {}
+    )
+    monkeypatch.setattr(
+        "src.enrichment.document_link.find",
+        lambda url, html: {"url": url + ".pdf"} if url.endswith("/4") else None,
+    )
     finds = [
         ("https://n/1", "nara_catalog"),
+        ("https://o/5", "openserp_archive"),
         ("https://a/2", "archive_org"),
         ("https://o/3", "openserp_archive"),
+        ("https://o/4", "openserp_archive"),
     ]
     br._queue_with_details({}, finds, "q", object(), {})
-    assert queued == [["https://n/1"], ["https://a/2"], ["https://o/3"]]
+    # in search order; a find with details (archive metadata, a document) goes on its own
+    assert queued == [
+        ["https://n/1", "https://o/5"],
+        ["https://a/2"],
+        ["https://o/3"],
+        ["https://o/4"],
+    ]
 
 
 @pytest.mark.parametrize(

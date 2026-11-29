@@ -93,6 +93,7 @@ def _get_pending() -> dict:
             "summary": f.get("result_summary", ""),
             "queried_at": f.get("queried_at", ""),
             **_map_view(f),
+            **_document_view(f),
         }
         for f in finds
         if f.get("fetch_event_id")
@@ -120,6 +121,41 @@ def _map_view(find: dict) -> dict:
             "finder": _cut(p, "finder", 30),
         }
     }
+
+
+def _document_view(find: dict) -> dict:
+    """The document the found page leads to (D37-1): its link (a clean http(s) URL only), format,
+    size and how it was found, for the reviewer. Text only (rendered via textContent).
+    """
+    from src.utils.url_hygiene import clean_url
+
+    doc = (find.get("request_params") or {}).get("document")
+    if not isinstance(doc, dict):
+        return {}
+    url = clean_url(str(doc.get("url") or ""))
+    if not url:
+        return {}
+    from urllib.parse import urlsplit
+
+    size, pages = doc.get("bytes"), doc.get("pages")
+    resolved = clean_url(str(doc.get("resolved_url") or "")) or url
+    return {
+        "document": {
+            "url": url,
+            "host": (urlsplit(resolved).hostname or "")[
+                :100
+            ],  # where the file really is
+            "same_site": doc.get("same_site") is True,
+            "format": _cut(doc, "format", 10),
+            "bytes": size if _count(size, 10**11) else None,
+            "pages": pages if _count(pages, 10**6) else None,
+            "found_by": _cut(doc, "found_by", 30),
+        }
+    }
+
+
+def _count(value: Any, limit: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < limit
 
 
 def _cut(d: Any, key: str, n: int) -> str:
@@ -336,10 +372,27 @@ async function load() {{
         "  •  " + (f.map.title||"") + "  •  shows: " + (f.map.shows||"-") + "  •  found by " + (f.map.finder||"");
       m.append(t);
     }}
+    const dv = f.document ? document.createElement("div") : null;
+    if (dv) {{
+      dv.className = "prov";
+      const kb = f.document.bytes ? " " + Math.round(f.document.bytes / 1024) + " KB" : "";
+      const pg = f.document.pages ? " " + f.document.pages + " pages" : "";
+      dv.append("Document (as the server describes it; not opened): " +
+        (f.document.format || "?").toUpperCase() + kb + pg + " on " + (f.document.host || "?") +
+        (f.document.same_site ? "" : " - ANOTHER SITE than the page") +
+        " (found by " + (f.document.found_by || "?") + ") ");
+      const du = f.document.url || "";
+      if (du.startsWith("https://") || du.startsWith("http://")) {{
+        const l = document.createElement("a");
+        l.href = f.document.url; l.textContent = f.document.url;
+        l.rel = "noopener noreferrer"; l.target = "_blank"; l.referrerPolicy = "no-referrer";
+        dv.append(l);
+      }}
+    }}
     a.onclick = () => act(f.fetch_event_id, "affirm");
     x.onclick = () => act(f.fetch_event_id, "reject");
     e.onclick = () => act(f.fetch_event_id, "exclude");
-    div.append(u, p); if (m) div.append(m); div.append(a, x, e); list.append(div);
+    div.append(u, p); if (dv) div.append(dv); if (m) div.append(m); div.append(a, x, e); list.append(div);
   }}
 }}
 async function loadAffirmedCount() {{
