@@ -227,6 +227,29 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
     did not load). A book's attempts start again on each such deferral; a book held for review is not re-run
     for its sources. The task role writes the `source_outage#` rows (residual: a compromised task could forge
     or silence them, as it can other api-cache rows).
+  - D37-4 BUILT 2026-11-29: `src/enrichment/exact_download.py`, Phase 3 step `exact_downloads` after
+    `bibliography_resolve`. The original is kept at `source/exact/<source>/<BibliographyID>/<sha256>.<ext>` with
+    `provenance.json` (URL, redirect, time, sha256, bytes, the exact match); archive.org: the item's public EPUB
+    else PDF; Gutenberg: its EPUB; NARA: the page scans built into one PDF (more than 25 scans: held without
+    downloading). Every hop https, on the source's own hosts, SSRF-checked, at most 500 MB; the bytes must be a
+    PDF / an EPUB; the size is measured in a child process (PDF pages, EPUB characters). 25 pages / 75,000
+    characters or fewer: copied to `contentrepository/org-exact-downloads/<slug>.<ext>` (a source segment: each file is its own book by its
+    stem; normal intake and malware scan) and the record holds it (`download_path`, D7: no other source is searched). Larger: `download_status:
+    gated` and a `download-approval` item on the URL review page; approving copies the kept original to the same
+    intake key. Names (owner 2026-11-29: an upload's file name often says nothing): the slug is
+    `<Title>_<Surname>_<Year>_<source id>` from the citation, e.g. `The_Battle_of_the_Bulge_Cole_1965_ia-x2`,
+    and the approval item names it. An outage leaves the record to the next run (D37-5); a refused file is
+    `download_status: error` with the reason, is not downloaded again, and alerts once a run. Limits from review:
+    hosts are the source's own (not web.archive.org; NARA's S3 bucket path only; port 443), 10 minutes and 500 MB
+    a file (a NARA scan 50 MB, JPEG/PNG/TIFF/PDF by its bytes), 20 downloads a run, the measuring child has no
+    credentials and limited memory/CPU, an EPUB's mimetype is never inflated beyond 64 bytes.
+    Also: a record with no file to take (most NARA records are not digitized; a borrow-only item) is
+    `download_status: skipped`, looked at again after 90 days, with no alert; a source that did not answer is
+    asked again after 12 h; a copy the record already holds (D7) is never replaced; a replaced exact match starts
+    again; an S3 or other error in one record is said (`exact_download.failed`) and does not stop the others; the
+    intake name ends in 6 hex of the source URL's hash (long ids are cut, so names cannot collide). Open: what
+    Phase 0 does with the intake file after conversion (the record keeps `download_path` to it; the kept
+    original under `source/exact/` stays either way) - check on the first real run.
 - **D30-D36** - after the rest of the fixes.
 - **Waiting items** - keep waiting until Phase 3 is fully QA'd.
 

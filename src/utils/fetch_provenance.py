@@ -60,11 +60,16 @@ FIND_PROVIDERS = frozenset(
         "nara-find",  # a National Archives record for a bibliography record
         "llm-find",  # a URL Grok suggested, content-verified
         "map-find",  # a map URL
+        # D37-4: an exact match's download too large to ingest unasked: approving submits the kept
+        # original (src/enrichment/exact_download), never a page
+        "download-approval",
     }
 )
 # an approved find of these providers becomes a RECORD (a map record, D17: map_finds), not a document:
 # it is never submitted to Phase 0 as content (fetch_review.submit_affirmed_batch)
 RECORD_FINDS = frozenset({"map-find"})
+# finds that are not a page to re-check (find_recheck): a kept download to approve (D37-4)
+NOT_PAGES = RECORD_FINDS | frozenset({"download-approval"})
 # "wayback" is NOT here: the availability lookup is a fetch fallback for a URL some step already
 # found (that find is what a human reviews); the snapshot it returns is recorded as provenance only.
 _ENQUEUE_PROVIDERS = FIND_PROVIDERS

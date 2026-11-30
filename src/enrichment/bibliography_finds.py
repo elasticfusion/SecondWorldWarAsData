@@ -339,6 +339,10 @@ def finds_index() -> Optional[Dict[str, List[Dict[str, Any]]]]:
     out: Dict[str, List[Dict[str, Any]]] = {}
     for e in events:
         p = e.get("request_params") or {}
+        if (
+            e.get("provider") in fp.NOT_PAGES
+        ):  # a map, a download to approve: not a copy found
+            continue
         if p.get("origin_entity_type") == "bibliography" and p.get("origin_entity_id"):
             out.setdefault(str(p["origin_entity_id"]), []).append(e)
     return out
