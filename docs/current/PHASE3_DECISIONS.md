@@ -210,9 +210,8 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
     author makes it close too. Two guards from review (2026-11-29): a title alone is never exact (an author, year
     or record group must be cited and match; the title needs 4+ letters), and a NARA record needs its record
     group known (the record's, or the deterministic lookup's). An exact NARA match is not checked by Grok
-    vision either (its finding has no `vision_check` verdict). Open question for the owner: archive.org items are
-    uploaded by anyone, so an exact archive.org match rests on catalogue fields its uploader wrote; restrict
-    exact archive.org matches to trusted collections (e.g. the Library of Congress, US government)?
+    vision either (its finding has no `vision_check` verdict). Owner 2026-11-29: archive.org exact matches are NOT limited to trusted collections
+    (any uploader's item qualifies; the corroborating author/year rule and `verified_by: exact_match` stand).
   - D37-4 an exact match is downloaded automatically and its original stored with provenance. It is ingested
     automatically when it is 25 pages or fewer, or for a text format about the same amount of text (12,500
     words / 75,000 characters); anything larger is held for the operator's approval. Most NARA items are not
