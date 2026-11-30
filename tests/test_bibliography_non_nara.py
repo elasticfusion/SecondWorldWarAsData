@@ -100,12 +100,26 @@ def test_the_book_order_queues_every_verified_copy(queued_finds):
         patch.object(br, "_is_nara_searchable", return_value=False),
         patch.object(br, "_search_openserp_archive", return_value=None),
         patch(
-            "src.extraction.supplemental_search.search_archive_org_candidates",
-            return_value=[("https://archive.org/details/a", "The Lorraine Campaign")],
+            "src.extraction.supplemental_search.search_archive_org_records",
+            return_value=[
+                {
+                    "url": "https://archive.org/details/a",
+                    "title": "The Lorraine Campaign",
+                    "creator": "",
+                    "year": "",
+                }
+            ],
         ),
         patch(
-            "src.extraction.supplemental_search.search_gutenberg_candidates",
-            return_value=[("https://gutenberg.org/ebooks/1", "Lorraine")],
+            "src.extraction.supplemental_search.search_gutenberg_records",
+            return_value=[
+                {
+                    "url": "https://gutenberg.org/ebooks/1",
+                    "title": "Lorraine",
+                    "creator": "",
+                    "year": "",
+                }
+            ],
         ),
         patch.object(br, "_verify_openserp_match", return_value=True),
         patch.object(br, "_page_verdict", return_value=True),  # D14: the page matches
@@ -157,11 +171,11 @@ def test_unknown_title_feeds_verbatim_not_placeholder_to_sources():
     with (
         patch.object(br, "_is_nara_searchable", return_value=False),
         patch(
-            "src.extraction.supplemental_search.search_archive_org_candidates",
+            "src.extraction.supplemental_search.search_archive_org_records",
             side_effect=fake_archive,
         ),
         patch(
-            "src.extraction.supplemental_search.search_gutenberg_candidates",
+            "src.extraction.supplemental_search.search_gutenberg_records",
             side_effect=fake_gutenberg,
         ),
     ):

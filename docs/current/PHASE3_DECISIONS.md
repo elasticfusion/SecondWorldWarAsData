@@ -201,6 +201,18 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   - D37-3 once we have the book (an exact match downloaded, an approved copy, a held copy) no other source is
     searched for it. A close match waiting for review is not "having it". Edition lookups (D13-Q4/Q5) are
     metadata, not a search for a copy.
+    D37-2/3 BUILT 2026-11-29: `src/enrichment/exact_match.py` (the rule; one scope per citation, the first exact
+    candidate wins); archive.org (downloadable items only) and Gutenberg candidates now carry creator and year
+    (`search_*_records`, caches v2); a NARA hit with scans and the cited record group; `_search_in_order` stops at
+    the first exact match and resolves the record (`source_metadata.findings`: `verified_by: exact_match`, the
+    matched fields, when; a NARA one its scans). Gutendex gives no publication year, so a Gutenberg copy of a
+    citation that gives a year is a close match (Grok and a person); a NARA record has no author, so a cited
+    author makes it close too. Two guards from review (2026-11-29): a title alone is never exact (an author, year
+    or record group must be cited and match; the title needs 4+ letters), and a NARA record needs its record
+    group known (the record's, or the deterministic lookup's). An exact NARA match is not checked by Grok
+    vision either (its finding has no `vision_check` verdict). Open question for the owner: archive.org items are
+    uploaded by anyone, so an exact archive.org match rests on catalogue fields its uploader wrote; restrict
+    exact archive.org matches to trusted collections (e.g. the Library of Congress, US government)?
   - D37-4 an exact match is downloaded automatically and its original stored with provenance. It is ingested
     automatically when it is 25 pages or fewer, or for a text format about the same amount of text (12,500
     words / 75,000 characters); anything larger is held for the operator's approval. Most NARA items are not

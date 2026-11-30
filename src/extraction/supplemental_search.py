@@ -160,16 +160,56 @@ def _archive_title_rejected(title: str) -> bool:
     return any(kw in title.lower() for kw in _ARCHIVE_TITLE_REJECT_KW)
 
 
-def _append_archive_candidate(doc: dict, out: "list[Tuple[str, str]]") -> None:
-    """Append one archive.org result as a (url, title) pair, normalizing a list-valued title.
-    Skips docs with no identifier. Mutates ``out`` in place."""
+def _first(value: Any) -> str:
+    """A field archive.org may give as a list: its first value, as text."""
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    return str(value or "")
+
+
+def _append_archive_candidate(doc: dict, out: "list[Dict[str, str]]") -> None:
+    """Append one archive.org result as a candidate record (url, title, creator, year), a
+    list-valued field read as its values. Skips docs with no identifier. Mutates ``out``.
+    """
     identifier = doc.get("identifier")
     if not identifier or not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", str(identifier)):
         return  # not an archive.org identifier: never built into a URL
-    cand_title = doc.get("title") or ""
-    if isinstance(cand_title, list):  # archive.org may return a list
-        cand_title = cand_title[0] if cand_title else ""
-    out.append((f"https://archive.org/details/{identifier}", str(cand_title)))
+    creator = doc.get("creator") or ""
+    out.append(
+        {
+            "url": f"https://archive.org/details/{identifier}",
+            "title": _first(doc.get("title"))[:500],
+            "creator": "; ".join(creator if isinstance(creator, list) else [creator])[
+                :300
+            ],
+            "year": _first(doc.get("year") or doc.get("date"))[:40],
+        }
+    )
+
+
+def search_archive_org_records(
+    title: str,
+    author: Optional[str] = None,
+    periodical: Optional[str] = None,
+    rows: int = 5,
+) -> "list[Dict[str, str]]":
+    """UP TO ``rows`` archive.org candidates as records (``url``, ``title``, ``creator``,
+    ``year``) for the caller to iterate + verify (the NARA-style multi-finding pattern), or to
+    match exactly (D37-2). Applies the same citation-shape guards as ``search_archive_org``.
+    Never raises."""
+    if not title or len(title) < 10 or title.strip().isdigit():
+        return []
+    if _archive_title_rejected(title):
+        return []
+    query = _build_archive_query(title, author, periodical)
+    # asked once per window, empty answers included (owner 2026-11-20)
+    return _as_records(
+        cached_answer(
+            "archive_org_candidates_v2",  # v2: creator + year (D37-2)
+            f"{query}|rows={rows}",
+            lambda: _archive_candidates(query, rows),
+        )
+    )
 
 
 def search_archive_org_candidates(
@@ -178,27 +218,12 @@ def search_archive_org_candidates(
     periodical: Optional[str] = None,
     rows: int = 5,
 ) -> "list[Tuple[str, str]]":
-    """Return UP TO ``rows`` archive.org candidates as ``(url, title)`` pairs for the caller
-    to iterate + verify (the NARA-style multi-finding pattern), instead of blindly taking the
-    first hit. Applies the same citation-shape guards as ``search_archive_org``. Never raises.
-    """
-    if not title or len(title) < 10 or title.strip().isdigit():
-        return []
-    if _archive_title_rejected(title):
-        return []
-    query = _build_archive_query(title, author, periodical)
-    # asked once per window, empty answers included (owner 2026-11-20)
-    return _as_pairs(
-        cached_answer(
-            "archive_org_candidates",
-            f"{query}|rows={rows}",
-            lambda: _archive_candidates(query, rows),
-        )
-    )
+    """``search_archive_org_records`` as ``(url, title)`` pairs."""
+    return _pairs(search_archive_org_records(title, author, periodical, rows))
 
 
 def _as_pairs(answer: Any) -> "list[Tuple[str, str]]":
-    """A stored candidate list back as (url, title) pairs (JSON keeps them as lists)."""
+    """A stored (url, title) pair list back as pairs (JSON keeps them as lists)."""
     try:
         return [(str(u), str(t)[:500]) for u, t in (answer or [])]
     except (TypeError, ValueError):
@@ -207,13 +232,35 @@ def _as_pairs(answer: Any) -> "list[Tuple[str, str]]":
         )  # not a candidate list (a stale or foreign entry): treated as no answer
 
 
-def _archive_candidates(query: str, rows: int) -> "list[Tuple[str, str]]":
+def _pairs(records: "list[Dict[str, str]]") -> "list[Tuple[str, str]]":
+    return [(r["url"], r["title"]) for r in records]
+
+
+def _as_records(answer: Any) -> "list[Dict[str, str]]":
+    """A stored candidate list back as records; anything else (a stale or foreign entry) is
+    treated as no answer."""
+    if not isinstance(answer, list):
+        return []
+    out: "list[Dict[str, str]]" = []
+    for r in answer:
+        if isinstance(r, dict) and r.get("url"):
+            out.append(
+                {
+                    k: str(r.get(k) or "")[:500]
+                    for k in ("url", "title", "creator", "year")
+                }
+            )
+    return out
+
+
+def _archive_candidates(query: str, rows: int) -> "list[Dict[str, str]]":
     """One archive.org advancedsearch call (an outage is reported, and gives [])."""
-    out: "list[Tuple[str, str]]" = []
+    out: "list[Dict[str, str]]" = []
     try:
         url = (
             f"https://archive.org/advancedsearch.php?q={quote(query)}"
-            f"&fl[]=identifier&fl[]=title&output=json&rows={rows}"
+            f"&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=year&fl[]=date"
+            f"&output=json&rows={rows}"
         )
         from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
 
@@ -235,22 +282,45 @@ def _archive_candidates(query: str, rows: int) -> "list[Tuple[str, str]]":
     return out
 
 
-def _append_gutenberg_candidate(book: dict, out: "list[Tuple[str, str]]") -> None:
-    """Append one Gutendex result as a (url, title) pair: prefer the canonical ebook page, else
-    fall back to any text/html format URL (then any format). Skips entries with no URL. Mutates
-    ``out`` in place."""
+def _gutendex_authors(authors: Any) -> "list[str]":
+    if not isinstance(authors, list):
+        return []
+    return [str(a.get("name") or "") for a in authors if isinstance(a, dict)]
+
+
+def _append_gutenberg_candidate(book: dict, out: "list[Dict[str, str]]") -> None:
+    """Append one Gutendex result as a candidate record: its canonical ebook page (built only
+    from a numeric Gutenberg id - a Gutendex answer never chooses the host or path), title,
+    creator (its authors) and no year (Gutendex gives none). Skips a book with no valid id.
+    Mutates ``out`` in place."""
     gid = book.get("id")
-    btitle = book.get("title") or ""
-    # Prefer the canonical ebook page; fall back to any text/html format URL.
-    url = f"https://www.gutenberg.org/ebooks/{gid}" if gid else ""
-    if not url:
-        fmts = book.get("formats") or {}
-        url = next(
-            (u for k, u in fmts.items() if "text/html" in k),
-            next(iter(fmts.values()), ""),
+    if isinstance(gid, bool) or not re.fullmatch(r"[0-9]{1,8}", str(gid or "")):
+        return
+    out.append(
+        {
+            "url": f"https://www.gutenberg.org/ebooks/{gid}",
+            "title": str(book.get("title") or "")[:500],
+            "creator": "; ".join(_gutendex_authors(book.get("authors")))[:300],
+            "year": "",
+        }
+    )
+
+
+def search_gutenberg_records(
+    title: str, author: Optional[str] = None
+) -> "list[Dict[str, str]]":
+    """Gutendex candidates as records (``search_gutenberg_candidates``). Never raises."""
+    if not title or len(title) < 4:
+        return []
+    search_term = title if not author else f"{title} {author}"
+    # asked once per window, empty answers included (owner 2026-11-20)
+    return _as_records(
+        cached_answer(
+            "gutendex_candidates_v2",  # v2: authors (D37-2)
+            search_term,
+            lambda: _gutendex_candidates(search_term),
         )
-    if url:
-        out.append((url, btitle))
+    )
 
 
 def search_gutenberg_candidates(
@@ -264,22 +334,12 @@ def search_gutenberg_candidates(
     ``search_archive_org_candidates`` so the resolver treats every source uniformly. Low hit
     expectation (out-of-copyright literary texts, not WWII operational records) but cheap and
     self-contained. Never raises."""
-    if not title or len(title) < 4:
-        return []
-    search_term = title if not author else f"{title} {author}"
-    # asked once per window, empty answers included (owner 2026-11-20)
-    return _as_pairs(
-        cached_answer(
-            "gutendex_candidates",
-            search_term,
-            lambda: _gutendex_candidates(search_term),
-        )
-    )
+    return _pairs(search_gutenberg_records(title, author))
 
 
-def _gutendex_candidates(search_term: str) -> "list[Tuple[str, str]]":
+def _gutendex_candidates(search_term: str) -> "list[Dict[str, str]]":
     """One Gutendex search (an outage is reported, and gives [])."""
-    out: "list[Tuple[str, str]]" = []
+    out: "list[Dict[str, str]]" = []
     try:
         from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
 

@@ -129,7 +129,7 @@ def test_find_in_native_source_gate_and_label(monkeypatch):
         None,
         {"myflag": True},
         flag="myflag",
-        search_candidates=lambda t, a: [("c", "x")],
+        search_candidates=lambda t, a: [{"url": "c", "title": "x"}],
         label="src",
     )
     assert out == [("http://u1", "src")]

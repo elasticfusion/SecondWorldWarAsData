@@ -179,7 +179,9 @@ def test_an_archive_identifier_with_odd_characters_is_never_built_into_a_url():
     out: list = []
     ss._append_archive_candidate({"identifier": "x/../../etc?y=1", "title": "T"}, out)
     ss._append_archive_candidate({"identifier": "good-id_1.0", "title": "T"}, out)
-    assert out == [("https://archive.org/details/good-id_1.0", "T")]
+    assert [(r["url"], r["title"]) for r in out] == [
+        ("https://archive.org/details/good-id_1.0", "T")
+    ]
 
 
 def test_a_counter_counts_once_a_day_when_asked_to():
