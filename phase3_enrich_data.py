@@ -1121,6 +1121,12 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
 
     # NOAA weather enrichment (observed data to supplement Open-Meteo)
     noaa_token = config.get("api", {}).get("noaa_api_token", "")
+    if not args.people_only and not noaa_token:
+        logger.info(
+            "OBSERV phase3.noaa_skipped reason=no_key status=ok - no NOAA key (NOAA_API_KEY from "
+            ".env locally, the <env>-wwii-pipeline/noaa-api-key secret on AWS): observed weather "
+            "is not added this run"
+        )
     if not args.people_only and noaa_token:
         logger.info("[phase3 step 6/6] NOAA weather enrichment")
         _update_lock_status("step 6/6: enriching weather (NOAA)")

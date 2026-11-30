@@ -833,7 +833,8 @@ class BackgroundSync:
 
 
 def _load_secrets():
-    """Fetch GROK_API_KEY (+ NARA_API_KEY) from Secrets Manager if not already set."""
+    """Fetch GROK_API_KEY and the optional NARA / Safe Browsing / NOAA keys from Secrets Manager
+    if not already set."""
     sm = None
     if not os.environ.get("GROK_API_KEY"):
         secret_id = os.environ.get("SECRETS_ID", "")
@@ -845,37 +846,25 @@ def _load_secrets():
                 logger.info("Loaded API key from Secrets Manager")
             except Exception as e:
                 logger.error("Failed to load secret %s: %s", secret_id, e)
-    # NARA catalog API key (plain-string secret) -> NARA_API_KEY, which config.py maps to
-    # api.nara_api_key for the Phase-3 bibliography resolver. Independent + fail-safe: a
-    # missing NARA key must not block Grok/the run (resolver just skips NARA).
-    if not os.environ.get("NARA_API_KEY"):
-        env = os.environ.get("ENV_NAME", "dev")
-        nara_secret = os.environ.get(
-            "NARA_SECRET_ID", f"{env}-wwii-pipeline/nara-api-key"
-        )
-        try:
-            sm = sm or boto3.client("secretsmanager", region_name=REGION)
-            resp = sm.get_secret_value(SecretId=nara_secret)
-            os.environ["NARA_API_KEY"] = resp["SecretString"].strip()
-            logger.info("Loaded NARA API key from Secrets Manager")
-        except Exception as e:  # noqa: BLE001 - NARA key optional; never block the run
-            _alert_nara_key_missing(nara_secret, e)
-    # Google Safe Browsing key (link_safety: known-malicious links). Optional: without it the
-    # check is off and link_safety says so once per process
-    if not os.environ.get("SAFE_BROWSING_API_KEY"):
-        env = os.environ.get("ENV_NAME", "dev")
-        sb_secret = os.environ.get(
-            "SAFE_BROWSING_SECRET_ID", f"{env}-wwii-pipeline/safe-browsing-api-key"
-        )
-        try:
-            sm = sm or boto3.client("secretsmanager", region_name=REGION)
-            resp = sm.get_secret_value(SecretId=sb_secret)
-            os.environ["SAFE_BROWSING_API_KEY"] = resp["SecretString"].strip()
-            logger.info("Loaded Safe Browsing API key from Secrets Manager")
-        except Exception as e:  # noqa: BLE001 - optional; link_safety reports it is off
-            logger.info(
-                "Safe Browsing API key not loaded (%s): %s", sb_secret, type(e).__name__
-            )
+    # Optional API keys, each a plain-string secret ``<env>-wwii-pipeline/<name>`` -> an env var.
+    # NARA_API_KEY: config.py maps it to api.nara_api_key (Phase-3 bibliography resolver; a miss
+    # must not block Grok or the run). SAFE_BROWSING_API_KEY: link_safety (off without it).
+    # NOAA_API_KEY: config.py maps it to api.noaa_api_token (observed weather, D25).
+    sm = _load_optional_secret(
+        sm, "NARA_API_KEY", "NARA_SECRET_ID", "nara-api-key", _alert_nara_key_missing
+    )
+    sm = _load_optional_secret(
+        sm,
+        "SAFE_BROWSING_API_KEY",
+        "SAFE_BROWSING_SECRET_ID",
+        "safe-browsing-api-key",
+        lambda secret, e: logger.info(
+            "Safe Browsing API key not loaded (%s): %s", secret, type(e).__name__
+        ),
+    )
+    sm = _load_optional_secret(
+        sm, "NOAA_API_KEY", "NOAA_SECRET_ID", "noaa-api-key", _warn_noaa_key_missing
+    )
     # xAI Management API key: reads the live credit balance (task 1.1c), Grok phases only. It
     # can buy credit and manage keys, so it is held in grok_balance, NOT os.environ: no phase
     # subprocess inherits it. Its absence is alerted by _preflight_balance_check (which stops
@@ -900,6 +889,44 @@ def _load_secrets():
             logger.warning(
                 "xAI management key not loaded (%s): %s", mgmt_secret, type(e).__name__
             )
+
+
+def _load_optional_secret(sm, env_var: str, id_env: str, name: str, on_missing):
+    """Load ``env_var`` from the secret ``<env>-wwii-pipeline/<name>`` (override the id with
+    ``id_env``) unless it is already set; ``on_missing(secret_id, error)`` says what a miss means.
+    Returns the Secrets Manager client once one was made (so the next key reuses it). Never
+    raises: an optional key must not block the run."""
+    if os.environ.get(env_var):
+        return sm
+    env = os.environ.get("ENV_NAME", "dev")
+    secret_id = os.environ.get(id_env, f"{env}-wwii-pipeline/{name}")
+    try:
+        sm = sm or boto3.client("secretsmanager", region_name=REGION)
+        resp = sm.get_secret_value(SecretId=secret_id)
+        os.environ[env_var] = resp["SecretString"].strip()
+        logger.info("Loaded %s from Secrets Manager", env_var)
+    except Exception as e:  # noqa: BLE001 - optional; on_missing says what that means
+        on_missing(secret_id, e)
+    return sm
+
+
+def _warn_noaa_key_missing(secret_id: str, error: Exception) -> None:
+    """D25: without the NOAA key the observed-weather step does not run (Phase 3 only; the other
+    phases do not use it)."""
+    if "phase3" not in _current_phase_script:
+        return
+    observe_warn(
+        "noaa",
+        "key_unavailable",
+        note=(
+            f"The NOAA API key ({secret_id}) did not load, so this Phase 3 run skips observed "
+            "weather (NOAA; a --people-only run does not use it). Create the secret (a plain string: "
+            "the key) or fix the task role's "
+            "secretsmanager:GetSecretValue, then re-run Phase 3"
+        ),
+        secret=secret_id,
+        error=type(error).__name__,
+    )
 
 
 def _alert_nara_key_missing(secret_id: str, error: Exception) -> None:
