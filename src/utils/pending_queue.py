@@ -20,6 +20,10 @@ except on success. ``defer`` marks it with a cause:
     reconcile tries again. The attempt is given back (``give_back``).
   * ``failure`` (past the attempt cap) / ``config`` (bad API key, unavailable model) - held until
     an operator runs ``scripts/resume_book.py`` (``resume``).
+  * ``source_outage`` (WAIT_ONE_BOOK, owner 2026-11-29 D37-5) - the book finished, but NARA,
+    archive.org or Gutenberg did not answer for some of its citations: only THIS book waits
+    ``queue.source_outage_retry_hours`` (24) and runs again, with no limit (a source can be down
+    for a week); the attempt is given back. Its run searches only what is still not found.
   * ``schema_upgrade`` (RELEASE_HOLD, owner 2026-11-25 D2-5) - the stored data still needs a
     breaking schema step this code has (src/schemas/upgrade_state): held until the upgrade release
     (scripts/schema_upgrade.py --apply) has run; that script resumes every such book itself.
@@ -43,8 +47,10 @@ DEFAULT_MAX_ATTEMPTS = 3
 AUTO_RESUME = ("funding", "connectivity")
 MANUAL_RESUME = ("failure", "config")
 RELEASE_HOLD = ("schema_upgrade",)  # resumed by scripts/schema_upgrade.py --apply
+WAIT_ONE_BOOK = ("source_outage",)  # this book only, retried after a wait, never held
 HELD = MANUAL_RESUME + RELEASE_HOLD
-CAUSES = AUTO_RESUME + HELD
+CAUSES = AUTO_RESUME + HELD + WAIT_ONE_BOOK
+DEFAULT_SOURCE_OUTAGE_RETRY_HOURS = 24
 # connectivity / funding stops since the last resume before a book is held for the operator
 DEFAULT_MAX_CONNECTIVITY_DEFERRALS = 24  # ~a day of hourly retries
 DEFAULT_MAX_FUNDING_DEFERRALS = 72  # ~3 days waiting for a top-up
@@ -95,8 +101,15 @@ def _rows(table: Any, kind: str) -> List[dict]:
     )
 
 
-def _split_rows(table: Any, kind: str) -> Tuple[List[str], List[str], int, str]:
-    """(runnable, held, newest auto-deferral time, its cause) over every row of ``kind``."""
+def _waiting_alone(cause: Any, at: int, now: float, wait_s: float) -> bool:
+    return cause in WAIT_ONE_BOOK and now - at < wait_s
+
+
+def _split_rows(
+    table: Any, kind: str, now: float = 0.0, wait_s: float = 0.0
+) -> Tuple[List[str], List[str], int, str]:
+    """(runnable, held, newest auto-deferral time, its cause) over every row of ``kind``. A book
+    waiting out its own ``source_outage`` (younger than ``wait_s``) is neither."""
     prefix = _prefix(kind)
     runnable: List[Tuple[int, str]] = []
     held: List[str] = []
@@ -105,8 +118,8 @@ def _split_rows(table: Any, kind: str) -> Tuple[List[str], List[str], int, str]:
         book = str(item["cache_key"])[len(prefix) :]
         cause = item.get("defer_cause")
         at = int(item.get("deferred_at") or 0)
-        if not book:
-            continue
+        if not book or _waiting_alone(cause, at, now, wait_s):
+            continue  # a book waiting out its own source outage is runnable later
         if cause in HELD:
             held.append(book)
             continue
@@ -127,7 +140,10 @@ def runnable_books(
     """Queued books that may be launched now, sorted. A ``failure``/``config`` deferral is held for
     the operator. A ``funding``/``connectivity`` deferral is cluster-wide: while the newest one is
     younger than ``retry_minutes`` nothing is runnable; after that every book is."""
-    runnable, held, newest_auto, auto_cause = _split_rows(table, kind)
+    now = time.time() if now is None else now
+    runnable, held, newest_auto, auto_cause = _split_rows(
+        table, kind, now, source_outage_retry_hours() * 3600
+    )
     if held:
         logger.info(
             "OBSERV queue.deferred_held kind=%s books=%s status=ok - resume each with `%s <book>`",
@@ -136,7 +152,6 @@ def runnable_books(
             RESUME_COMMAND,
         )
         remind_held(table, kind, held, now)
-    now = time.time() if now is None else now
     wait = int(retry_minutes * 60 - (now - newest_auto)) if newest_auto else 0
     if wait > 0 and runnable:
         logger.info(
@@ -339,17 +354,17 @@ def defer(
     reason = " ".join(str(reason).split())[:500]
     field = f"{cause}_stops"
     counted = cause in AUTO_RESUME
+    expr, values = _defer_update(cause, field, counted)
     try:
         resp = table.update_item(
             Key={"cache_key": row_key("enrich", book)},
-            UpdateExpression="SET defer_cause = :c, deferred_at = :t, defer_reason = :r"
-            + (f", {field} = if_not_exists({field}, :z) + :one" if counted else ""),
+            UpdateExpression=expr,
             ConditionExpression="attribute_exists(cache_key)",
             ExpressionAttributeValues={
                 ":t": int(time.time()),
                 ":c": cause,
                 ":r": reason,
-                **({":z": 0, ":one": 1} if counted else {}),
+                **values,
             },
             ReturnValues="UPDATED_NEW",
         )
@@ -362,6 +377,21 @@ def defer(
     if counted and stops > max(1, int(cap)):
         return _hold(table, book, cause, stops, reason)
     return cause
+
+
+def _defer_update(cause: str, field: str, counted: bool) -> Tuple[str, dict]:
+    """The deferral's update expression and its extra values. An automatic stop is counted; a
+    source outage is never the book's fault and has no limit, so its attempts start again (a lost
+    give-back must not turn daily retries into a hold after phase3_max_attempts)."""
+    expr = "SET defer_cause = :c, deferred_at = :t, defer_reason = :r"
+    values: dict = {}
+    if counted:
+        expr += f", {field} = if_not_exists({field}, :z) + :one"
+        values.update({":z": 0, ":one": 1})
+    if cause in WAIT_ONE_BOOK:
+        expr += ", attempts = :zero REMOVE claimed_by"
+        values[":zero"] = 0
+    return expr, values
 
 
 def _hold(table: Any, book: str, cause: str, stops: int, reason: str) -> str:
@@ -476,6 +506,25 @@ def defer_retry_minutes(config: Optional[dict] = None) -> int:
     except (TypeError, ValueError):
         value = 0
     return value if value > 0 else DEFAULT_DEFER_RETRY_MINUTES
+
+
+def source_outage_retry_hours(config: Optional[dict] = None) -> float:
+    """``queue.source_outage_retry_hours`` (default 24): how long a book waits after its sources
+    (NARA, archive.org, Gutenberg) did not answer."""
+    if config is None:
+        try:
+            from src.utils.config import load_config
+
+            config = load_config()
+        except Exception:  # noqa: BLE001 - the default
+            config = {}
+    try:
+        hours = float(
+            ((config or {}).get("queue") or {}).get("source_outage_retry_hours", 24)
+        )
+    except (TypeError, ValueError):
+        hours = DEFAULT_SOURCE_OUTAGE_RETRY_HOURS
+    return hours if hours > 0 else DEFAULT_SOURCE_OUTAGE_RETRY_HOURS
 
 
 def max_attempts(config: Optional[dict] = None) -> int:

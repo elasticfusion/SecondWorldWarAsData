@@ -1132,6 +1132,12 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
     return total_enriched
 
 
+def _service_outages() -> dict:
+    from src.utils import service_outage
+
+    return service_outage.this_run()
+
+
 def _write_phase_results(output_dir: Path, payload: dict) -> None:
     """The one writer of ``.phase_results.json`` (the entrypoint reads it: notification, and for a
     run that stops early ``pending_batch`` / ``incomplete``)."""
@@ -1298,6 +1304,9 @@ def main():
     from src.utils.validation_stats import reset_stats as _reset_val_stats
 
     _reset_val_stats()
+    from src.utils import service_outage
+
+    service_outage.reset()  # this run's outages only (D37-5)
     from src.utils.entity_records import reset_corrupt_records
 
     reset_corrupt_records()  # task 1.2f PART 2: corrupt records found this run hold the book
@@ -1392,6 +1401,9 @@ def main():
             # stored records found corrupt this run (entity_records.load_record): the
             # book is held for the operator (EXIT_DATA_CORRUPT)
             "corrupt_records": _corrupt_record_names(),
+            # D37-5: the services that failed / answered this run (the wrapper re-queues a book
+            # whose sources were down: src/utils/source_outages)
+            "service_outages": _service_outages(),
         },
     )
 

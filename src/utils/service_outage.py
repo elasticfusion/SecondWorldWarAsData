@@ -27,6 +27,13 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 logger = logging.getLogger(__name__)
 
 _streaks: Dict[str, int] = {}
+_run_failed: set = set()  # services that failed at least once in this run (a process)
+_run_ok: set = set()  # services that answered at least once in this run
+_run_ops: Dict[str, set] = {}  # each failed service's failed operations this run
+UNCONFIGURED_OPS = frozenset(
+    {"no_api_key"}
+)  # a missing key: configuration, not an outage
+DOWN_STREAK = 2  # failures in a row at the end of a run: down (one late failure is not)
 _lock = threading.Lock()
 _scope: contextvars.ContextVar[Optional[List[str]]] = contextvars.ContextVar(
     "service_outage_scope", default=None
@@ -96,6 +103,8 @@ def failed(service: str, op: str, reason: str, stop_after: Optional[int] = None)
     with _lock:
         streak = _streaks.get(service, 0) + 1
         _streaks[service] = streak
+        _run_failed.add(service)
+        _run_ops.setdefault(service, set()).add(op)
     seen = _scope.get()
     if seen is not None:
         with _lock:  # a watch scope may be shared by pool threads (carry)
@@ -138,9 +147,40 @@ def ok(service: str) -> None:
     """The service answered: its failure streak starts again."""
     with _lock:
         _streaks.pop(service, None)
+        _run_ok.add(service)
+
+
+def this_run() -> Dict[str, List[str]]:
+    """``{"failed", "answered", "down", "unconfigured"}``: the services that failed at least once in
+    this run, those that answered at least once, those DOWN when it ended (``DOWN_STREAK`` failures
+    in a row at the end, or it never answered: D37-5 retries the book later; one bad query among
+    answers is not an outage), and those that only failed for want of configuration (a missing API
+    key: not an outage, never retried for)."""
+    with _lock:
+        unconfigured = {s for s, ops in _run_ops.items() if ops <= UNCONFIGURED_OPS}
+        down = {
+            s
+            for s in _run_failed
+            if _streaks.get(s, 0) >= DOWN_STREAK
+            or (s not in _run_ok and _streaks.get(s))
+        }
+        return {
+            "failed": sorted(_run_failed),
+            "answered": sorted(_run_ok),
+            "down": sorted(down - unconfigured),
+            "unconfigured": sorted(unconfigured),
+        }
+
+
+def what_to_check(service: str) -> str:
+    """What to look at when ``service`` does not answer (the counted warning's wording)."""
+    return _CHECK.get(service, service)
 
 
 def reset() -> None:
     """Forget every streak (tests; a new run in the same process)."""
     with _lock:
         _streaks.clear()
+        _run_failed.clear()
+        _run_ok.clear()
+        _run_ops.clear()
