@@ -208,6 +208,14 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   - D37-5 when NARA, archive.org or Gutenberg does not answer, the book is queued again for Phase 3 after
     24 h, with no retry limit (Gutenberg has been down a week, 503 on 2026-11-29, and is expected back); a
     service down for 3 days alerts (once a day). Only the citations still not found are searched again.
+    BUILT 2026-11-29: `service_outage.this_run`, cause `source_outage` in `pending_queue` (this book only,
+    never held), `src/utils/source_outages.py` (`source_outage#<service>` rows, the 3-day alert), the wrapper
+    defers the finished book's row (`ecs_entrypoint._wait_for_sources`). A source is down for a run when it
+    failed twice in a row at the run's end or never answered (one bad query among answers is not an outage);
+    NARA without its API key is configuration, not an outage (not retried for; the wrapper alerts that the key
+    did not load). A book's attempts start again on each such deferral; a book held for review is not re-run
+    for its sources. The task role writes the `source_outage#` rows (residual: a compromised task could forge
+    or silence them, as it can other api-cache rows).
 - **D30-D36** - after the rest of the fixes.
 - **Waiting items** - keep waiting until Phase 3 is fully QA'd.
 

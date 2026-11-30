@@ -3348,12 +3348,16 @@ def _post_process(phase_script: str, env: dict) -> None:
             # After every merge (dedup auto-merge, bibliography reconcile, review-UI merges): the book
             # is "done" only if its provenance holds - in gate mode block, held for review instead.
             # the corpus the fix refreshed is reused; if its refresh failed, the gate refreshes itself
-            if _phase_end_held(_provenance_gate("3", refresh=not refreshed), "Phase 3"):
+            held = _phase_end_held(
+                _provenance_gate("3", refresh=not refreshed), "Phase 3"
+            )
+            if held:
                 _offramp_doc_needs_review("provenance validation failed after Phase 3")
             else:
                 _advance_doc_lifecycle("3")  # doc# -> done (multi-doc; terminal)
-            # done either way: a provenance off-ramp goes to human review, not to an automatic rerun
-            _finish_own_enrich_row()
+            # done either way: a provenance off-ramp goes to human review, not to an automatic
+            # rerun (nor to a rerun for its sources, D37-5)
+            _finish_own_enrich_row(wait_for_sources=not held)
         finally:
             # released even if the repair or the gate raises (D10; the enrich row then stays
             # queued for the reconcile), and before the next book is triggered: it needs the lock
@@ -3425,15 +3429,19 @@ def _get_next_pending_enrich() -> str:
     return ""
 
 
-def _finish_own_enrich_row() -> None:
+def _finish_own_enrich_row(wait_for_sources: bool = True) -> None:
     """Phase 3 succeeded for this book: remove ITS OWN queue row (task 1.2). Before, the row of
-    the NEXT book was deleted when it was triggered, so a failed book was never retried.
+    the NEXT book was deleted when it was triggered, so a failed book was never retried. A book
+    whose sources (NARA, archive.org, Gutenberg) were down keeps its row, deferred to run again
+    (D37-5, ``_wait_for_sources``).
     """
     book = os.environ.get("BOOK_NAME", "")
     if not book:
         return
     from src.utils import pending_queue
 
+    if wait_for_sources and _wait_for_sources(book):
+        return
     try:
         pending_queue.finish(_cache_table(), "enrich", book)
         logger.info("OBSERV queue.enrich_done book=%s status=ok", book)
@@ -3448,6 +3456,52 @@ def _finish_own_enrich_row() -> None:
             book=book,
             error=type(e).__name__,
         )
+
+
+def _wait_for_sources(book: str) -> bool:
+    """D37-5: note each source's outage (``source_outages``, alerting one down for 3 days); when
+    one was down this run, defer the book's row ``source_outage`` (run again after
+    ``queue.source_outage_retry_hours``, no limit) and give the attempt back. True when deferred.
+    Never raises: on an error the row is finished as before (the next run of the book retries).
+    """
+    from src.utils import pending_queue, source_outages
+
+    run = _phase_results().get("service_outages") or {}
+    down = source_outages.down_sources(run)
+    try:
+        table = _cache_table()
+        now = time.time()
+        since = source_outages.record(table, run, now)
+        source_outages.alert_long_outages(table, since, book, now)
+        if not down:
+            return False
+        names = ", ".join(source_outages.SOURCES[s] for s in down)
+        cause = pending_queue.defer(
+            table, book, "source_outage", f"{names} did not answer for some citations"
+        )
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - finishing the row is the old, safe behaviour
+        observe_warn(
+            "queue",
+            "source_wait_failed",
+            book=book,
+            error=type(e).__name__,
+            note="the book's sources were not all reached, but it could not be queued to run "
+            "again; its citations are searched on its next run. Check the task role's "
+            "DynamoDB access to the api-cache table",
+        )
+        return False
+    if cause != "source_outage":
+        return False
+    _mark_task(given_back=True)  # its attempts start again (pending_queue.defer)
+    logger.info(
+        "OBSERV queue.waits_for_sources book=%s sources=%s retry_h=%s status=ok",
+        book,
+        ",".join(down),
+        pending_queue.source_outage_retry_hours(),
+    )
+    return True
 
 
 def _mark_watchdog_stop() -> None:

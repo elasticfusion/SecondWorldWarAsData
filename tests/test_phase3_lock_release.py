@@ -73,7 +73,9 @@ def _stub_phase3_post_process(monkeypatch, order, fix=None):
     )
     monkeypatch.setattr(ee, "_phase_end_held", lambda r, p: False)
     monkeypatch.setattr(ee, "_advance_doc_lifecycle", lambda p: order.append("done"))
-    monkeypatch.setattr(ee, "_finish_own_enrich_row", lambda: order.append("finish"))
+    monkeypatch.setattr(
+        ee, "_finish_own_enrich_row", lambda **k: order.append("finish")
+    )
     monkeypatch.setattr(ee, "_remove_lock", lambda s: order.append("lock"))
     monkeypatch.setattr(
         ee, "_get_next_pending_enrich", lambda: order.append("next") or ""
