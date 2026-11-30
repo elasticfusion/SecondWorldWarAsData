@@ -48,7 +48,7 @@ def test_weather_summary_and_anomaly(tmp_path, monkeypatch, caplog):
     import src.enrichment.noaa_weather as N
 
     _mk(tmp_path, "w1.json", {"WeatherID": "a", "date": "1944-12-16"})
-    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t: False)
+    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t, *a: False)
     monkeypatch.setattr(N, "_request_count", 5, raising=False)
     with caplog.at_level(logging.INFO):
         N.enrich_weather_with_noaa(tmp_path, "token")
@@ -62,7 +62,7 @@ def test_weather_no_anomaly_when_no_api_calls(tmp_path, monkeypatch, caplog):
     import src.enrichment.noaa_weather as N
 
     _mk(tmp_path, "w1.json", {"WeatherID": "a"})
-    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t: False)
+    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t, *a: False)
     monkeypatch.setattr(N, "_request_count", 0, raising=False)
     with caplog.at_level(logging.INFO):
         N.enrich_weather_with_noaa(tmp_path, "token")

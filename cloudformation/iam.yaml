@@ -54,6 +54,21 @@ Resources:
                 Resource:
                   - !Ref DataBucketArn
                   - !Sub ${DataBucketArn}/*
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a task that processes untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub ${DataBucketArn}/reference/noaa-ghcnd/*
               - Sid: DynamoDBAccess
                 Effect: Allow
                 Action:
@@ -349,6 +364,21 @@ Resources:
                 Resource:
                   - !Ref DataBucketArn
                   - !Sub ${DataBucketArn}/*
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a task that processes untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub ${DataBucketArn}/reference/noaa-ghcnd/*
               - Sid: S3SourceArchiveTagging
                 Effect: Allow
                 # Phase 0 (convert/video) tags a consumed SOURCE archive=cold so the storage

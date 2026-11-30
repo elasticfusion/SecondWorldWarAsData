@@ -322,7 +322,17 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   the element in that year, and publish its name, distance and direction (compass heading from the place
   to the station, degrees and a 16-point name, e.g. 52 deg NE; owner 2026-11-27); the reader judges validity (other
   narrative data may support it). The NOAA API stays as a fallback outside the copy. Not DynamoDB (a
-  $20-60 load for no gain; lookups are batched at enrichment). Probe 2026-11-27: PHL works (about a
+  $20-60 load for no gain; lookups are batched at enrichment). **BUILT 2026-11-30**
+  (`src/enrichment/ghcnd.py`, `scripts/pin_ghcnd.py`; weather schema 2.26). The copy is the by-year `csv.gz`
+  files (1940-1945 by default), parsed with the standard library: Parquet needs DuckDB/pyarrow, which the
+  project does not install. Phase 3 streams each pinned year once, keeps the rows for the dates the weather
+  files need, and takes each element from the closest station that recorded it. `noaa_observed` carries
+  `ghcnd_version`, `pinned_key`, the nearest station's name, distance and direction, and `element_stations`
+  (station, distance and direction for every element). Records an earlier API run (or an older GHCND version) stamped are redone for pinned
+  years; years not pinned still use the API when a key exists. A day with no station data is not stamped.
+  The pipeline roles cannot write `reference/noaa-ghcnd/*` (IAM deny). **To do (owner, AWS write):**
+  `AWS_PROFILE=wwii S3_BUCKET=<bucket> python3 scripts/pin_ghcnd.py --apply` (dry run without `--apply`;
+  about 0.5 GB of server-side copy, no download). Probe 2026-11-27: PHL works (about a
   4-day lag), DC on 1 Dec 1944 has two stations, Europe 1943-45 has 1,589 stations (661 with temperature;
   `tmp/noaa_europe_stations_1943_1945.csv`). Today's `find_nearest_station` picked Beltsville, MD over two
   DC stations: replaced by the distance-ranked choice.
