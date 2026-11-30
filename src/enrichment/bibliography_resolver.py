@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 from src.utils.observe import observe_warn  # noqa: E402
 from src.grok_client import BatchModeCollecting
-from src.enrichment import bibliography_finds, nara_pull_list
+from src.enrichment import bibliography_finds, exact_match, nara_pull_list
 from src.extraction.bibliography import citation_key
 from src.utils.batch_pending import Pending
 from src.utils.url_hygiene import scrub
@@ -672,6 +672,20 @@ def _holds_copy(entry: Dict) -> bool:
     return is_held_path(entry.get("download_path"))
 
 
+def _waits_for_review(entry: Dict, finds: list) -> bool:
+    """A find still waits for a person, and the record was not resolved by an exact match."""
+    return bibliography_finds.still_waiting(finds) and not _has_exact(entry)
+
+
+def _has_exact(entry: Dict) -> bool:
+    """D37-3: the record was resolved by an exact match: we have the book, finds queued before it
+    no longer make it wait."""
+    findings = (entry.get("source_metadata") or {}).get("findings") or []
+    return any(
+        isinstance(f, dict) and f.get("verified_by") == "exact_match" for f in findings
+    )
+
+
 def _reconcile_finds(entry: Dict, finds: Optional[list]) -> bool:
     """Apply the human review decisions on this record's queued finds to the record. Returns True
     when the record changed. An approved find becomes a ``resource_urls`` entry; a record with no
@@ -684,7 +698,7 @@ def _reconcile_finds(entry: Dict, finds: Optional[list]) -> bool:
     approved = bibliography_finds.approved_finds(finds)
     if approved:
         _apply_approved(entry, approved)
-    elif bibliography_finds.still_waiting(finds):
+    elif _waits_for_review(entry, finds):
         entry["search_status"] = "pending"
     changed = json.dumps(entry, sort_keys=True, default=str) != before
     if changed:
@@ -1088,8 +1102,11 @@ def _search_in_order(
         config,
     )
     findings: "list[Tuple[str, str]]" = []
-    for finder in _SEARCH_ORDER[kind]:
-        findings += finder(s)
+    with exact_match.watching(_cited(entry, verbatim or search_text or title)) as slot:
+        for finder in _SEARCH_ORDER[kind]:
+            findings += finder(s)
+            if slot["found"]:  # D37-3: we have the book; no other source is searched
+                return _apply_exact(entry, slot["found"], config)
     pages: Dict[str, str] = {}
     findings = _content_checked(entry, findings, query, grok_client, pages)
     if not findings and not entry.get("_backend_down"):
@@ -1110,6 +1127,87 @@ def _search_in_order(
         return None
     _queue_with_details(entry, findings, query, grok_client, config, followed, pages)
     return findings[0]
+
+
+# the only URL shapes an exact match may resolve to (built from a validated id; re-checked here,
+# so a cached or altered answer cannot point a record elsewhere)
+_EXACT_URL = {
+    "archive_org": re.compile(r"https://archive\.org/details/[A-Za-z0-9._-]{1,100}"),
+    "gutenberg": re.compile(r"https://www\.gutenberg\.org/ebooks/[0-9]{1,8}"),
+    bibliography_finds.NARA_SOURCE: re.compile(
+        r"https://catalog\.archives\.gov/id/[0-9]{1,12}"
+    ),
+}
+
+
+def _offer_exact(record: Dict, source: str) -> bool:
+    """D37-2: ``record`` is the citation's exact match and a copy we may have: kept, True."""
+    url = str(record.get("url") or "")
+    shape = _EXACT_URL.get(source)
+    if shape is None or not shape.fullmatch(url) or not exact_match.matches(record):
+        return False
+    return _downloadable_copy(url, source) and exact_match.offer(url, source, record)
+
+
+def _downloadable_copy(url: str, source: str) -> bool:
+    """A copy an exact match may resolve to: an archive.org item anyone may download (not a
+    lending-library one, whose copy is borrowed, not had); any Gutenberg ebook."""
+    if source != "archive_org":
+        return True
+    return (_archive_meta(url) or {}).get("archive_org_access") == "download"
+
+
+def _cited(entry: Dict, text: str) -> Dict[str, Any]:
+    """What an exact match must match (``exact_match.cited_fields``), the record group from the
+    deterministic lookup when the record has none yet."""
+    cited = exact_match.cited_fields(entry)
+    if not cited["record_group"]:
+        rg = _lookup_record_group(text)
+        cited["record_group"] = rg[1] if rg else None
+    return cited
+
+
+def _apply_exact(entry: Dict, found: Dict, config: Dict) -> Tuple[str, str]:
+    """D37-2: an exact match resolves the record at once, with no Grok check and no human review:
+    its URL is the record's copy, and ``source_metadata.findings`` says how (``exact_match`` and
+    the fields that matched: the provenance of a resolution no person made). Returns the
+    single-result contract of ``_search_in_order`` with no URL, so nothing is queued."""
+    import datetime as _dt
+
+    from src.enrichment import book_editions
+
+    url, source = found["url"], found["source"]
+    meta = dict(_archive_meta(url) or {}) if source == "archive_org" else {}
+    entry.pop("_finds_pending", None)  # we have the book: nothing waits for a person
+    _apply_resolved_url(entry, url, source, dict(meta))
+    item: Dict[str, Any] = {
+        "url": url,
+        "source": source,
+        "verified_by": "exact_match",
+        "matched": found["matched"],
+        "matched_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+    }
+    if source == "archive_org":
+        item["access"] = meta.get("archive_org_access") or "download"
+    if (
+        source == bibliography_finds.NARA_SOURCE
+    ):  # its scans: what a download fetches (D37-4)
+        download = bibliography_finds.nara_download_details(
+            url, config.get("nara_api_key"), _entry_query(entry), None
+        )
+        item.update(_nara_fields(download))
+    sm = entry.setdefault("source_metadata", {})
+    if not isinstance(sm.get("findings"), list):
+        sm["findings"] = []
+    sm["findings"].append(item)
+    book_editions.from_online_copy(entry, url, meta)  # the copy's edition (D13-Q2)
+    _log_editions(entry, config)
+    logger.info(
+        "OBSERV bib.exact_match source=%s bib=%s status=ok - resolved without Grok or review",
+        source,
+        str(entry.get("BibliographyID") or "")[:26],
+    )
+    return "", source
 
 
 # finds checked against their page content (owner 2026-11-25, D14): a title-only match can accept a
@@ -1511,13 +1609,20 @@ def _find_in_native_source(
     search_candidates,
     label: str,
 ) -> "list[Tuple[str, str]]":
-    """Shared native-source finder: gated on its own ``flag``, search candidates via
-    ``search_candidates(title, author|None)``, verify them via the shared
+    """Shared native-source finder: gated on its own ``flag``, search candidate records via
+    ``search_candidates(title, author|None)``; an exact match of the citation (D37-2,
+    ``exact_match``) is the only find, with no Grok check; else verify them via the shared
     _collect_verified_candidates, and tag each hit with ``label``. Archive.org and Gutenberg are
     independent sources that share this identical candidate-iterate-verify pattern."""
+    from src.enrichment import exact_match
+
     if not config.get(flag, True):
         return []
-    cands = search_candidates(search_title, author or None)
+    records = search_candidates(search_title, author or None)
+    exact = next((r for r in records if _offer_exact(r, label)), None)
+    if exact is not None:
+        return [(exact["url"], label)]
+    cands = [(r["url"], r["title"]) for r in records]
     return [
         (url, label)
         for url in _collect_verified_candidates(query, cands, grok_client, entry)
@@ -1533,7 +1638,7 @@ def _find_in_archive_org(
     config: Dict,
 ) -> "list[Tuple[str, str]]":
     """Archive.org — independent source (its own advancedsearch API), gated ONLY on its own flag."""
-    from src.extraction.supplemental_search import search_archive_org_candidates
+    from src.extraction.supplemental_search import search_archive_org_records
 
     return _find_in_native_source(
         entry,
@@ -1543,7 +1648,7 @@ def _find_in_archive_org(
         grok_client,
         config,
         flag="search_archive_org",
-        search_candidates=search_archive_org_candidates,
+        search_candidates=search_archive_org_records,
         label="archive_org",
     )
 
@@ -1591,7 +1696,7 @@ def _find_in_gutenberg(
 ) -> "list[Tuple[str, str]]":
     """Gutenberg — independent native source (Gutendex API), gated ONLY on its own flag. Low hit
     expectation (literary texts, not WWII records)."""
-    from src.extraction.supplemental_search import search_gutenberg_candidates
+    from src.extraction.supplemental_search import search_gutenberg_records
 
     return _find_in_native_source(
         entry,
@@ -1601,7 +1706,7 @@ def _find_in_gutenberg(
         grok_client,
         config,
         flag="search_gutenberg",
-        search_candidates=search_gutenberg_candidates,
+        search_candidates=search_gutenberg_records,
         label="gutenberg",
     )
 
@@ -2287,6 +2392,8 @@ def _verify_nara_hits(
         if not nara_id:
             continue
         url = f"https://catalog.archives.gov/id/{nara_id}"
+        if _nara_exact(url, title, record):
+            return url, False  # D37-2: an exact match with scans needs no Grok check
         # Give the verifier the record's CONTEXT (series/ancestors path + scope note + level) —
         # a green-book citation matches at the series/unit level, and the cryptic file-unit title
         # alone (e.g. "XIV Corps: 4-004") is not enough for the LLM to judge.
@@ -2322,6 +2429,35 @@ def _verify_nara_hits(
         )
         return url, False
     return None, False
+
+
+def _nara_exact(url: str, title: str, record: Dict[str, Any]) -> bool:
+    """D37-2: an exact match of the citation that holds page scans (most NARA records are not
+    digitized: those stay finds for a person, D11)."""
+    from src.enrichment import exact_match
+
+    if not _nara_digital_object_count(record):
+        return False
+    group = _nara_record_group(record)
+    candidate = {
+        "url": url,
+        "title": title,
+        "creator": "",
+        "year": "",
+        "record_group": group,
+    }
+    return _offer_exact(candidate, bibliography_finds.NARA_SOURCE)
+
+
+def _nara_record_group(record: Dict[str, Any]) -> Optional[int]:
+    """The catalog record's record group number, from its ancestors, or None."""
+    from src.enrichment import acquisition_fetchers as af
+
+    group = af._ancestor(
+        record, "recordGroup"
+    )  # noqa: SLF001 - the one reader of ancestors
+    value = group.get("recordGroupNumber")
+    return af.small_int(str(value)) if isinstance(value, (int, str)) else None
 
 
 def _verify_nara_match(
