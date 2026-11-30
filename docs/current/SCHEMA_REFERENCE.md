@@ -1,7 +1,7 @@
 # JSON Schema Reference
 
 **Last Updated:** 2026-11-28
-**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-11-28: places 2.31, equipment 2.31, people_groups 2.30, bibliography 2.36, images 2.29, people 2.28, casualties 2.27, maps 2.28, source_section 2.26, events/dates/weather/logistics 2.25, map_features 2.24) — there is no single global number
+**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-11-28: places 2.31, equipment 2.31, people_groups 2.30, bibliography 2.36, images 2.29, people 2.28, casualties 2.27, maps 2.28, source_section 2.26, events/dates/logistics 2.25, weather 2.26, map_features 2.24) — there is no single global number
 
 > **Equipment 2.29+ (2026-11-07):** `identity_scope` (specific | generic | unresolved) decides enrichment: generic mentions are kept but never searched; named vessels are resolved to one ship by date (`identity_resolution`). Images are Phase 3 only, and an image counts as attached only when `images[].vision_check == "verified"` (`vision_verified: true`).
 
@@ -316,10 +316,17 @@ Deduplicated by date+location. One file per unique weather observation.
     "wind_speed_ms": 3.1,
     "wind_gust_fastest2min_ms": 7.2, "wind_gust_fastest5sec_ms": 9.4,
     "wind_dir_fastest2min_deg": 230, "wind_dir_fastest5sec_deg": 240,
-    "raw_elements": { "WT01": 1, "WESD": 5.0 },
+    "raw_elements": { "WT01": 1, "WESD": 5.0 },  // pinned copy: GHCN-Daily values as stated (tenths for TMAX/TMIN/TAVG/PRCP/AWND/WSF2/WSF5)
     "station_id": "GHCND:BE000006447", "station_name": "ANTWERPEN/DEURNE, BE",
     "station_latitude": 51.19, "station_longitude": 4.46, "station_distance_km": 142.3,
-    "source": "noaa_cdo", "source_url": "https://www.ncei.noaa.gov/...",
+    "station_bearing_deg": 12.5, "station_direction": "NNE",
+    "ghcnd_version": "3.35-upd-2026112718",
+    "element_stations": { "TMAX": { "station_id": "BE000006447", "station_name": "ANTWERPEN/DEURNE",
+      "station_latitude": 51.19, "station_longitude": 4.46, "distance_km": 142.3,
+      "bearing_deg": 12.5, "direction": "NNE" } },
+    "source": "noaa_ghcnd_pinned (the pinned GHCN-Daily copy; older records: noaa_cdo)",
+    "source_url": "https://noaa-ghcn-pds.s3.amazonaws.com/csv.gz/by_year/1944.csv.gz",
+    "pinned_key": "reference/noaa-ghcnd/<version>/csv.gz/by_year/1944.csv.gz",
     "data_type": "observed"
   },
   "event_mentions": [

@@ -132,8 +132,19 @@ WEATHER_OUTPUT_SCHEMA = {
                 "station_latitude": make_nullable("number"),
                 "station_longitude": make_nullable("number"),
                 "station_distance_km": make_nullable("number"),
-                "source": enum_field(["noaa_cdo"]),
+                # 2.26 (D25-N): from the pinned GHCN-Daily copy, each element comes from the
+                # CLOSEST station that recorded it that day. The station fields above are the
+                # nearest of those; ``element_stations`` names the station of every element
+                # (id, name, coordinates, distance, bearing and 16-point direction FROM the
+                # place TO the station: the reader judges validity); ``ghcnd_version`` is the
+                # data's version (part of every value's provenance).
+                "station_bearing_deg": make_nullable("number"),
+                "station_direction": make_nullable("string"),
+                "ghcnd_version": make_nullable("string"),
+                "element_stations": {"type": ["object", "null"]},
+                "source": enum_field(["noaa_cdo", "noaa_ghcnd_pinned"]),
                 "source_url": {"type": "string"},
+                "pinned_key": make_nullable("string"),
                 "data_type": enum_field(["observed"]),
             },
         },

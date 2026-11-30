@@ -257,8 +257,14 @@ def _parse_noaa_observations(results) -> Dict[str, Any]:
     return obs
 
 
-def enrich_weather_with_noaa(weather_dir: Path, token: str, max_items: int = 0) -> int:
-    """Enrich weather files with NOAA observed data. Returns count enriched."""
+def enrich_weather_with_noaa(
+    weather_dir: Path,
+    token: str,
+    max_items: int = 0,
+    skip_years: frozenset = frozenset(),
+) -> int:
+    """Enrich weather files with NOAA observed data. Returns count enriched. Years in
+    ``skip_years`` (answered by the pinned GHCN-Daily copy) are left alone."""
     if not token:
         return 0
 
@@ -270,7 +276,7 @@ def enrich_weather_with_noaa(weather_dir: Path, token: str, max_items: int = 0) 
         if max_items and enriched >= max_items:
             break
         scanned += 1
-        if _enrich_weather_file(f, token):
+        if _enrich_weather_file(f, token, skip_years):
             enriched += 1
 
     logger.info(
@@ -298,20 +304,8 @@ def enrich_weather_with_noaa(weather_dir: Path, token: str, max_items: int = 0) 
     return enriched
 
 
-def _load_enrichable_weather(f):
-    """Load + gate a weather file. Returns (data, lat, lon, date) or None when it must be skipped.
-
-    Mirrors the original skip conditions exactly: parse-fail, already-noaa, zero-coords,
-    pre-1940/missing date -> skip (None)."""
-    from src.utils.entity_records import load_record
-
-    data = load_record(
-        f, "noaa_weather"
-    )  # corrupt: alerted, the book is held at the end
-    if data is None:
-        return None
-    if data.get("noaa_observed"):  # already has NOAA data
-        return None
+def _place_and_date(data):
+    """(lat, lon, date) when the record has a real location and a usable date, else None."""
     loc = data.get("location", {})
     lat = loc.get("latitude", 0.0)
     lon = loc.get("longitude", 0.0)
@@ -325,10 +319,33 @@ def _load_enrichable_weather(f):
     date = data.get("date") or data.get("date_start") or ""
     if not date or date < "1940-01-01":
         return None
+    return lat, lon, date
+
+
+def _load_enrichable_weather(f, redo=None):
+    """Load + gate a weather file. Returns (data, lat, lon, date) or None when it must be skipped.
+
+    Mirrors the original skip conditions exactly: parse-fail, already-noaa, zero-coords,
+    pre-1940/missing date -> skip (None)."""
+    from src.utils.entity_records import load_record
+
+    data = load_record(
+        f, "noaa_weather"
+    )  # corrupt: alerted, the book is held at the end
+    if data is None:
+        return None
+    have = data.get("noaa_observed")
+    # Already has NOAA data. ``redo(have)`` lets the pinned copy (D25-N) replace an earlier one.
+    if have and not (redo and redo(have)):
+        return None
+    placed = _place_and_date(data)
+    if placed is None:
+        return None
+    lat, lon, date = placed
     return data, lat, lon, date
 
 
-def _enrich_weather_file(f, token) -> bool:
+def _enrich_weather_file(f, token, skip_years: frozenset = frozenset()) -> bool:
     """Enrich one weather file with NOAA observed data. Returns True iff it was enriched; all skip
     conditions (parse-fail, already-noaa, zero-coords, pre-1940/missing date, no station, no obs)
     return False."""
@@ -336,6 +353,8 @@ def _enrich_weather_file(f, token) -> bool:
     if loaded is None:
         return False
     data, lat, lon, date = loaded
+    if date[:4] in skip_years:
+        return False  # the pinned copy owns this year
     station = find_nearest_station(lat, lon, date, token)
     if not station:
         return False

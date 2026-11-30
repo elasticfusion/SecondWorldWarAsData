@@ -47,7 +47,7 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "people": "2.28",
     "people_groups": "2.30",
     "equipment": "2.31",
-    "weather": "2.25",
+    "weather": "2.26",
     "logistics": "2.25",
     "casualties": "2.27",
     "maps": "2.28",  # 2.28 found_trust (D17)

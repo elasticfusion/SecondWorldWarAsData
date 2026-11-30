@@ -32,3 +32,25 @@ def haversine_km_opt(
         return haversine_km(float(lat1), float(lon1), float(lat2), float(lon2))
     except (ValueError, TypeError):
         return None
+
+
+COMPASS_16 = (
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+)  # fmt: skip
+
+
+def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Initial compass bearing from point 1 to point 2, in degrees clockwise from north [0, 360)."""
+    from math import atan2, degrees
+
+    p1, p2 = radians(lat1), radians(lat2)
+    dlon = radians(lon2 - lon1)
+    x = sin(dlon) * cos(p2)
+    y = cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dlon)
+    return degrees(atan2(x, y)) % 360.0
+
+
+def compass16(bearing: float) -> str:
+    """The 16-point compass name (N, NNE, NE, ...) of a bearing in degrees."""
+    return COMPASS_16[int(((bearing % 360.0) + 11.25) // 22.5) % 16]

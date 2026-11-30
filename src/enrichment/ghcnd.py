@@ -1,0 +1,447 @@
+"""Observed weather from OUR pinned copy of NOAA GHCN-Daily (D25-N).
+
+``scripts/pin_ghcnd.py`` copies NOAA Open Data (``s3://noaa-ghcn-pds``) into
+``s3://<bucket>/reference/noaa-ghcnd/<version>/`` (the by-year csv.gz files, the station and
+inventory tables, and the version string). This module reads that copy instead of calling the NOAA
+API once per weather file:
+
+* each year file is streamed ONCE, keeping only the rows for the dates the weather files need;
+* every element comes from the CLOSEST station that recorded it that day (no maximum distance);
+* the station's name, distance and compass heading from the place are published, and the GHCND
+  version is part of the record, so the reader can judge validity.
+
+Years that are not pinned fall back to the NOAA API (``noaa_weather``) when a key exists.
+"""
+
+import csv
+import gzip
+import io
+import json
+import logging
+import os
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from src.enrichment.noaa_weather import DATATYPE_MAP
+from src.utils.geo import bearing_deg, compass16, haversine_km
+from src.utils.observe import observe, observe_warn
+
+logger = logging.getLogger(__name__)
+
+PIN_PREFIX = "reference/noaa-ghcnd"
+SOURCE = "noaa_ghcnd_pinned"
+PUBLIC_URL = "https://noaa-ghcn-pds.s3.amazonaws.com/csv.gz/by_year"
+# GHCN-Daily stores these in tenths of a unit (deg C, mm of rain, m/s). The rest are used as is
+# (SNOW/SNWD in mm, WDF2/WDF5 in degrees).
+_TENTHS = frozenset({"TMAX", "TMIN", "TAVG", "PRCP", "AWND", "WSF2", "WSF5"})
+_BLANK_QUALITY = ""
+_MISSING = -9999.0  # GHCN-Daily "no value"
+
+_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def valid_version(version: str) -> bool:
+    """A GHCND version string is part of an S3 key and of every value's provenance."""
+    return bool(_VERSION_RE.match(version)) and ".." not in version
+
+
+Station = Tuple[float, float, str]  # lat, lon, name
+# date (YYYYMMDD) -> element -> [(station id, tenths-or-raw value)]
+YearRows = Dict[str, Dict[str, List[Tuple[str, float]]]]
+
+
+def year_key(version: str, year: int) -> str:
+    return f"{PIN_PREFIX}/{version}/csv.gz/by_year/{year}.csv.gz"
+
+
+def parse_stations(text: str) -> Dict[str, Station]:
+    """``ghcnd-stations.txt`` (fixed width: ID 1-11, LAT 13-20, LON 22-30, NAME 42-71)."""
+    out: Dict[str, Station] = {}
+    for line in text.splitlines():
+        if len(line) < 31:
+            continue
+        try:
+            out[line[0:11].strip()] = (
+                float(line[12:20]),
+                float(line[21:30]),
+                line[41:71].strip(),
+            )
+        except ValueError:
+            continue  # a malformed line is one station lost, not the table
+    return out
+
+
+def read_year_rows(
+    fileobj: Any, dates: Set[str], stats: Optional[Dict[str, int]] = None
+) -> YearRows:
+    """Stream one year's csv.gz keeping only the wanted dates, mapped elements and rows with no
+    quality flag (a flagged value failed a NOAA quality check). ``stats`` counts kept / flagged /
+    bad rows."""
+    st = stats if stats is not None else {}
+    rows: YearRows = defaultdict(lambda: defaultdict(list))
+    with gzip.open(fileobj, "rt", encoding="utf-8", newline="") as fh:
+        for rec in csv.reader(fh):
+            if len(rec) < 6 or rec[1] not in dates or rec[2] not in DATATYPE_MAP:
+                continue
+            if rec[5] != _BLANK_QUALITY:
+                st["flagged"] = st.get("flagged", 0) + 1
+                continue
+            try:
+                value = float(rec[3])
+            except ValueError:
+                value = _MISSING
+            if value == _MISSING:
+                st["bad"] = st.get("bad", 0) + 1
+                continue
+            st["kept"] = st.get("kept", 0) + 1
+            rows[rec[1]][rec[2]].append((rec[0], value))
+    return rows
+
+
+def _station_info(
+    sid: str, st: Station, lat: float, lon: float
+) -> Tuple[Dict[str, Any], float]:
+    dist = haversine_km(lat, lon, st[0], st[1])
+    bearing = bearing_deg(lat, lon, st[0], st[1])
+    return (
+        {
+            "station_id": sid,
+            "station_name": st[2] or None,
+            "station_latitude": st[0],
+            "station_longitude": st[1],
+            "station_distance_km": round(dist, 1),
+            "station_bearing_deg": round(bearing, 1),
+            "station_direction": compass16(bearing),
+        },
+        dist,
+    )
+
+
+def _closest(
+    candidates: Iterable[Tuple[str, float]],
+    stations: Dict[str, Station],
+    lat: float,
+    lon: float,
+) -> Optional[Tuple[float, Dict[str, Any], float]]:
+    best: Optional[Tuple[float, Dict[str, Any], float]] = None
+    for sid, value in candidates:
+        st = stations.get(sid)
+        if st is None:
+            continue  # no coordinates: cannot place it
+        info, dist = _station_info(sid, st, lat, lon)
+        if best is None or dist < best[0]:
+            best = (dist, info, value)
+    return best
+
+
+def build_observed(
+    day: Dict[str, List[Tuple[str, float]]],
+    stations: Dict[str, Station],
+    lat: float,
+    lon: float,
+    date: str,
+    version: str,
+) -> Optional[Dict[str, Any]]:
+    """The ``noaa_observed`` block for one place and day, or None when no usable station recorded
+    anything (never a stamp with no data)."""
+    obs: Dict[str, Any] = {}
+    per_element: Dict[str, Dict[str, Any]] = {}
+    raw: Dict[str, float] = {}
+    for element, candidates in day.items():
+        best = _closest(candidates, stations, lat, lon)
+        if best is None:
+            continue
+        _dist, info, value = best
+        raw[element] = (
+            value  # as GHCN-Daily states it (tenths for the _TENTHS elements)
+        )
+        obs[DATATYPE_MAP[element]] = (
+            round(value / 10.0, 1) if element in _TENTHS else value
+        )
+        per_element[element] = {
+            "station_id": info["station_id"],
+            "station_name": info["station_name"],
+            "station_latitude": info["station_latitude"],
+            "station_longitude": info["station_longitude"],
+            "distance_km": info["station_distance_km"],
+            "bearing_deg": info["station_bearing_deg"],
+            "direction": info["station_direction"],
+        }
+    if not per_element:
+        return None
+    nearest = min(per_element.values(), key=lambda e: e["distance_km"])
+    year = date[:4]
+    obs.update(
+        {
+            "raw_elements": raw,
+            "station_id": nearest["station_id"],
+            "station_name": nearest["station_name"],
+            "station_latitude": nearest["station_latitude"],
+            "station_longitude": nearest["station_longitude"],
+            "station_distance_km": nearest["distance_km"],
+            "station_bearing_deg": nearest["bearing_deg"],
+            "station_direction": nearest["direction"],
+            "ghcnd_version": version,
+            "element_stations": per_element,
+            "source": SOURCE,
+            "source_url": f"{PUBLIC_URL}/{year}.csv.gz",
+            "pinned_key": year_key(version, int(year)),
+            "data_type": "observed",
+        }
+    )
+    return obs
+
+
+class PinnedCopy:
+    """The pinned copy in our bucket: version, pinned years, the station table."""
+
+    def __init__(self, s3: Any, bucket: str, version: str, years: Set[int]):
+        self.s3, self.bucket, self.version, self.years = s3, bucket, version, years
+        self._stations: Optional[Dict[str, Station]] = None
+
+    @classmethod
+    def load(cls, s3: Any, bucket: str) -> Optional["PinnedCopy"]:
+        """None when no copy is pinned (or CURRENT.json is unreadable: that alerts)."""
+        try:
+            body = s3.get_object(Bucket=bucket, Key=f"{PIN_PREFIX}/CURRENT.json")[
+                "Body"
+            ].read()
+        except Exception as exc:  # noqa: BLE001 - NoSuchKey is the normal "not pinned"
+            if getattr(exc, "response", {}).get("Error", {}).get("Code") not in (
+                "NoSuchKey",
+                "404",
+            ):
+                observe_warn(
+                    "ghcnd",
+                    "pin_unreadable",
+                    note="CURRENT.json could not be read; check the bucket permissions "
+                    "and rerun",
+                    error=type(exc).__name__,
+                )
+            return None
+        try:
+            cur = json.loads(body)
+            version = str(cur["version"])
+            years = {int(y) for y in cur["years"]}
+            if not valid_version(version) or not all(1750 <= y <= 2100 for y in years):
+                raise ValueError("unusable version or years")
+            return cls(s3, bucket, version, years)
+        except (ValueError, KeyError, TypeError):
+            observe_warn(
+                "ghcnd",
+                "pin_corrupt",
+                note="CURRENT.json is not {version, years}; rerun scripts/pin_ghcnd.py --apply",
+            )
+            return None
+
+    def redoes(self, have: Dict[str, Any]) -> bool:
+        """An earlier observation this pin should replace: a per-file API answer, or a pinned one
+        from another GHCND version."""
+        src = have.get("source")
+        return src == "noaa_cdo" or (
+            src == SOURCE and have.get("ghcnd_version") != self.version
+        )
+
+    @property
+    def stations(self) -> Dict[str, Station]:
+        if self._stations is None:
+            raw = self.s3.get_object(
+                Bucket=self.bucket,
+                Key=f"{PIN_PREFIX}/{self.version}/ghcnd-stations.txt",
+            )["Body"].read()
+            self._stations = parse_stations(raw.decode("utf-8", "replace"))
+        return self._stations
+
+    def year_rows(
+        self, year: int, dates: Set[str], stats: Optional[Dict[str, int]] = None
+    ) -> YearRows:
+        body = self.s3.get_object(Bucket=self.bucket, Key=year_key(self.version, year))[
+            "Body"
+        ]
+        try:
+            return read_year_rows(io.BufferedReader(_Raw(body)), dates, stats)
+        finally:
+            body.close()
+
+
+class _Raw(io.RawIOBase):
+    """Adapt a boto3 StreamingBody to a file object gzip can read."""
+
+    def __init__(self, body: Any):
+        self._body = body
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        chunk = self._body.read(len(b))
+        b[: len(chunk)] = chunk
+        return len(chunk)
+
+
+def _bucket_client() -> Tuple[Any, str]:
+    bucket = os.environ.get("S3_BUCKET", "").strip()
+    if not bucket:
+        return None, ""
+    import boto3
+
+    return (
+        boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1")),
+        bucket,
+    )
+
+
+def _wanted(weather_dir: Path, pin: PinnedCopy, max_items: int) -> Dict[int, list]:
+    """year -> [(file, data, lat, lon, date)] for the weather files this copy can answer."""
+    from src.enrichment.noaa_weather import _load_enrichable_weather
+
+    by_year: Dict[int, list] = defaultdict(list)
+    count = 0
+    for f in sorted(weather_dir.glob("*.json")):
+        if f.name == "index.json":
+            continue
+        if max_items and count >= max_items:
+            break
+        loaded = _load_enrichable_weather(f, redo=pin.redoes)
+        if loaded is None:
+            continue
+        data, lat, lon, date = loaded
+        if len(date) != 10 or not date[:4].isdigit() or int(date[:4]) not in pin.years:
+            continue
+        by_year[int(date[:4])].append((f, data, lat, lon, date))
+        count += 1
+    return by_year
+
+
+def _stamp(f: Path, data: dict, obs: dict) -> bool:
+    from src.utils.file_lock import write_json_with_lock
+
+    data["noaa_observed"] = obs
+    if not write_json_with_lock(f, data, entity="weather"):
+        observe_warn(
+            "ghcnd",
+            "write_blocked",
+            note="the schema guard blocked the weather write; see validation_stats",
+            file=f.name,
+        )
+        return False
+    return True
+
+
+def enrich_weather_pinned(
+    weather_dir: Path, pin: PinnedCopy, max_items: int = 0
+) -> Tuple[int, int]:
+    """Stamp weather files from the pinned copy. Returns (enriched, files_without_station_data)."""
+    enriched = no_data = 0
+    wanted = _wanted(weather_dir, pin, max_items)
+    if not wanted:
+        return 0, 0
+    try:
+        stations = pin.stations
+    except Exception as exc:  # noqa: BLE001 - without the table nothing can be placed
+        observe_warn(
+            "ghcnd",
+            "stations_unreadable",
+            note="the pinned ghcnd-stations.txt could not be read; rerun "
+            "scripts/pin_ghcnd.py --apply, then Phase 3",
+            error=type(exc).__name__,
+        )
+        return 0, 0
+    for year, items in sorted(wanted.items()):
+        dates = {it[4].replace("-", "") for it in items}
+        stats: Dict[str, int] = {}
+        try:
+            rows = pin.year_rows(year, dates, stats)
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - one year unreadable must not stop the others
+            observe_warn(
+                "ghcnd",
+                "year_unreadable",
+                note=f"the pinned {year} file could not be read; rerun "
+                "scripts/pin_ghcnd.py --apply, then Phase 3",
+                year=year,
+                error=type(exc).__name__,
+            )
+            continue
+        for f, data, lat, lon, date in items:
+            obs = build_observed(
+                rows.get(date.replace("-", ""), {}),
+                stations,
+                lat,
+                lon,
+                date,
+                pin.version,
+            )
+            if obs is None:
+                no_data += 1
+            elif _stamp(f, data, obs):
+                enriched += 1
+        observe(
+            "ghcnd",
+            "year_done",
+            year=year,
+            files=len(items),
+            dates=len(dates),
+            rows_kept=stats.get("kept", 0),
+            rows_flagged=stats.get("flagged", 0),
+            rows_bad=stats.get("bad", 0),
+            version=pin.version,
+        )
+    observe(
+        "ghcnd",
+        "summary",
+        enriched=enriched,
+        no_station_data=no_data,
+        version=pin.version,
+    )
+    return enriched, no_data
+
+
+def _note_no_pin(has_bucket: bool, token: str) -> None:
+    """Say why the pinned copy was not used (one line, with what to do)."""
+    if not has_bucket:
+        note = "S3_BUCKET is not set, so the pinned GHCN-Daily copy cannot be read" + (
+            "" if token else " and there is no NOAA key"
+        )
+        observe("phase3", "noaa_skipped", reason="no_bucket", note=note)
+    elif not token:
+        observe(
+            "phase3",
+            "noaa_skipped",
+            reason="no_pin_no_key",
+            note="no pinned GHCN-Daily copy and no NOAA key: observed weather is not added "
+            "this run (run scripts/pin_ghcnd.py --apply, or set the key)",
+        )
+    else:
+        observe_warn(
+            "ghcnd",
+            "not_pinned",
+            note="no pinned GHCN-Daily copy; using the per-file NOAA API. Run "
+            "scripts/pin_ghcnd.py --apply once",
+        )
+
+
+def enrich_weather_observed(weather_dir: Path, token: str, max_items: int = 0) -> int:
+    """The Phase 3 weather step: the pinned copy first, then the NOAA API for the years that are
+    not pinned (only with a key)."""
+    from src.enrichment.noaa_weather import enrich_weather_with_noaa
+
+    s3, bucket = _bucket_client()
+    pin = PinnedCopy.load(s3, bucket) if s3 else None
+    enriched = 0
+    if pin:
+        enriched, _ = enrich_weather_pinned(weather_dir, pin, max_items)
+    else:
+        _note_no_pin(bool(s3), token)
+    left = max(0, max_items - enriched) if max_items else 0
+    if token and (not max_items or left):
+        enriched += enrich_weather_with_noaa(
+            weather_dir,
+            token,
+            left,
+            skip_years=frozenset(str(y) for y in (pin.years if pin else ())),
+        )
+    return enriched

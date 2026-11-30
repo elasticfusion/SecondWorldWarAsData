@@ -27,7 +27,7 @@ CURRENT = entity_version("places")  # places' current version (not a pinned numb
 def test_entity_version_distinguishes_entities():
     # sanity: these differ, so a None-fallback (min) is demonstrably wrong for places
     assert entity_version("places") != entity_version(None)
-    assert entity_version("weather") == "2.25"
+    assert entity_version("weather") == "2.26"
     assert entity_version(None) == "2.24"  # the MIN — the old buggy fallback
 
 
