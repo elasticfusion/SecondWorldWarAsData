@@ -1068,6 +1068,12 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
                 bib_dir, grok_client, resolve_config, max_items=args.max_items
             ).get("resolved", 0),
         )
+        # D37-4: exact matches are downloaded and kept; a small one is ingested at once
+        from src.enrichment import exact_download
+
+        total_enriched += _run_step(
+            "exact_downloads", lambda: exact_download.run(bib_dir, resolve_config)
+        )
 
     # Equipment Wikipedia enrichment (text + images) now runs in PHASE 2, committed
     # natively by the extractor (src/extraction/equipment.py). It is intentionally NOT a

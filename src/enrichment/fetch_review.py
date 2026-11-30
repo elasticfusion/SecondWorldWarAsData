@@ -590,6 +590,9 @@ def _submit_one_find(
 
     fid = find.get("fetch_event_id", "")
     source_id = find_source_id(fid)
+    if find.get("provider") == "download-approval":
+        _submit_download(find, client, bucket, result)
+        return
     try:
         body = _find_content_bytes(find)
         digest = _content_sha256(body)
@@ -640,6 +643,41 @@ def _submit_one_find(
         result["skipped"] += 1
     except Exception as e:  # noqa: BLE001 - one bad find must not sink the batch
         logger.warning("submit_affirmed_batch: failed to submit %s: %s", fid, e)
+        result["skipped"] += 1
+
+
+def _submit_download(
+    find: Dict[str, Any], client: Any, bucket: str, result: Dict[str, Any]
+) -> None:
+    """D37-4: an approved large download: its kept original goes to the intake (both keys checked
+    against their only shapes: the item is data read back from the store)."""
+    from src.enrichment import exact_download
+    from src.utils import fetch_provenance as fp
+
+    fid = find.get("fetch_event_id", "")
+    p = find.get("request_params") or {}
+    try:
+        exact_download.submit(
+            client,
+            bucket,
+            str(p.get("kept_path") or ""),
+            str(p.get("intake_path") or ""),
+            str(p.get("origin_entity_id") or "-"),  # "-": never matches a kept path
+        )
+    except Exception as e:  # noqa: BLE001 - one bad item must not sink the batch
+        logger.error(
+            "OBSERV fetch_review.download_submit_failed fetch_event_id=%s err=%s status=error - "
+            "the approved download was not submitted (it stays approved and is tried again next "
+            "batch); check its kept_path under source/exact/ in the data bucket",
+            str(fid)[:40],
+            type(e).__name__,
+        )
+        result["skipped"] += 1
+        return
+    if set_review_status(fid, fp.SUBMITTED):
+        result["submitted"] += 1
+        result["source_ids"].append(str(p.get("intake_path")))
+    else:
         result["skipped"] += 1
 
 

@@ -216,7 +216,9 @@ def test_the_cap_checks_the_oldest_first(monkeypatch, web):
     answers, calls = web
     events = []
     for n, days in enumerate((300, 900, 500)):
-        e = _approved(provider=sorted(fp.FIND_PROVIDERS)[n], fetched_days_ago=days)
+        e = _approved(
+            provider=sorted(fp.FIND_PROVIDERS - fp.NOT_PAGES)[n], fetched_days_ago=days
+        )
         events.append(e)
     answers.extend([_live(PAGE)] * 2)
     checked = _run_on(monkeypatch, events, {"find_recheck": {"max_per_run": 2}})
