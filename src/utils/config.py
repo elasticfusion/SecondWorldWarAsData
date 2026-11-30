@@ -99,11 +99,17 @@ def _apply_env_overrides(config: Dict[str, Any]) -> None:
 
     Secrets must not live in the committed config file. When the matching env
     var is set it takes precedence, so ``config.yaml`` can hold an empty
-    placeholder. Currently: ``NARA_API_KEY`` -> ``api.nara_api_key``.
+    placeholder. Currently: ``NARA_API_KEY`` -> ``api.nara_api_key``, ``NOAA_API_KEY`` ->
+    ``api.noaa_api_token``. On AWS the task entrypoint loads both from Secrets Manager into the
+    environment; locally they come from ``.env`` (exported into the shell).
     """
-    nara_key = os.environ.get("NARA_API_KEY")
-    if nara_key:
-        config.setdefault("api", {})["nara_api_key"] = nara_key
+    for env_var, field in (
+        ("NARA_API_KEY", "nara_api_key"),
+        ("NOAA_API_KEY", "noaa_api_token"),
+    ):
+        value = os.environ.get(env_var)
+        if value:
+            config.setdefault("api", {})[field] = value
 
 
 def _validate_config(config: Dict[str, Any], path: Path) -> None:

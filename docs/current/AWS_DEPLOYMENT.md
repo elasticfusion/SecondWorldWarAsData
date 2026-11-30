@@ -106,6 +106,13 @@ aws secretsmanager create-secret \
   --secret-string "your-grok-api-key" \
   --region us-east-1
 
+# Optional keys, each a plain string (a missing one is said in the Phase 3 run, never stops it):
+#   NARA catalog (bibliography), NOAA climate data (observed weather, D25), Google Safe Browsing
+for name in nara-api-key noaa-api-key safe-browsing-api-key; do
+  aws secretsmanager create-secret --name "dev-wwii-pipeline/$name" \
+    --secret-string "the-key" --region us-east-1
+done
+
 # Dedup review UI password (username:password format)
 aws secretsmanager create-secret \
   --name dev-wwii-pipeline/dedup-auth \

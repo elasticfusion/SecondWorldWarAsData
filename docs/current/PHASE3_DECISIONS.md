@@ -306,7 +306,14 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   Phase 3 would not have needed (self-hosted OpenSERP, no paid request). The record lock (D16) is not needed: the
   workers write no record.
 - **D25** - the NOAA key goes into the existing Secrets Manager secret (read from there on AWS, from `.env`
-  locally).
+  locally). BUILT 2026-11-30: like the NARA and Safe Browsing keys, a plain-string secret
+  `<env>-wwii-pipeline/noaa-api-key` (`NOAA_SECRET_ID` overrides) is loaded by `ecs_entrypoint._load_secrets`
+  (one helper, `_load_optional_secret`, for all three) into `NOAA_API_KEY`, which `config.py` maps to
+  `api.noaa_api_token` (locally `NOAA_API_KEY` from `.env`, exported into the shell). A miss is a Phase 3
+  warning (`noaa.key_unavailable`, naming the secret and the permission), never a stop; without a key the step
+  logs `phase3.noaa_skipped`. The key stays needed after D25-N as the fallback outside the pinned GHCN copy.
+  **To do (owner, AWS write): create the secret** (AWS_DEPLOYMENT.md, step 1). The
+  task role already reads `<env>-wwii-*` secrets.
 - **D25-N (owner 2026-11-27)** - observed weather comes from a pinned copy of NOAA's GHCN-Daily in our own
   S3, not from the NOAA API per mention. Read NOAA Open Data (`s3://noaa-ghcn-pds`, Parquet by year and
   element; 1944 for the whole world is 44 MB) and copy it with the station and inventory tables to
