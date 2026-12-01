@@ -421,7 +421,7 @@ def test_document_media_steps_run_without_openserp(monkeypatch, tmp_path):
     p3._run_document_media_steps(
         args, config, None, lambda name, fn: ran.append(name) or 0
     )
-    assert ran == ["in_doc_map_links", "image_map_vision"]
+    assert ran == ["in_doc_map_links", "image_map_vision", "map_features"]
 
 
 def test_in_doc_maps_persist_always_but_are_read_only_when_enabled(

@@ -175,8 +175,8 @@ def find_or_create_group(
 ) -> Optional[Path]:
     """The people-group record for ``group`` (``group_name`` plus any fields the groups extractor
     writes), merged into the existing group of that name or created. ``book``/``author``/``series``
-    are stamped on its event mentions, as Phase 2 does (on a copy: the caller's are untouched).
-    Returns the group file, or None when the schema guard refused the write. Raises ValueError for
+    are stamped on its event mentions, as Phase 2 does (on a copy: the caller's are untouched). A
+    NEW group is looked up on Wikipedia first, as Phase 2 does. Returns the group file, or None when the schema guard refused the write. Raises ValueError for
     an unusable group or past the creation cap."""
     from src.extraction.people_groups import _normalize_name, _save_group
     from src.utils.entity_records import load_json_index_keys
@@ -196,6 +196,28 @@ def find_or_create_group(
         groups_dir / "index.json"
     )
     _count_creation("people_groups", not known)
+    if not known:
+        _enrich_new_group(record)
     return _save_group(
         groups_dir, groups_dir / "index.json", record, book, author, series
     )
+
+
+def _enrich_new_group(record: Dict[str, Any]) -> None:
+    """A new group gets the same Wikipedia lookup (text and images) Phase 2 gives every group it
+    saves (as ``find_or_create_place`` does for a new place). Best effort, never blocks the save.
+    """
+    try:
+        from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
+
+        enrich_group_from_wikipedia(record)
+    except Exception as e:  # noqa: BLE001 - enrichment is best-effort
+        from src.utils.observe import observe_warn
+
+        observe_warn(
+            "entity_writers",
+            "group_lookup_failed",
+            note="the new group was saved without its Wikipedia lookup; Phase 3's group "
+            "enrichment fills it in on a later run",
+            error=type(e).__name__,
+        )

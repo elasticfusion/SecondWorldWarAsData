@@ -255,7 +255,7 @@ Callers found by grep and `trace_path`; none outside tests.
 ## 8. Scripts that also call Grok (not part of a pipeline run)
 
 `scripts/complete_metadata_with_grok.py`, `scripts/resolve_surname_people.py`, `scripts/resolve_title_people.py`,
-`scripts/suggest_group_aliases.py`, `scripts/proto_map_vision.py`, `scripts/utils/debug_nara_search.py`,
+`scripts/suggest_group_aliases.py`, `scripts/read_map_features.py`, `scripts/utils/debug_nara_search.py`,
 `scripts/archive/*`. Not traced for call type.
 
 ---

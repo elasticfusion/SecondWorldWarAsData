@@ -80,6 +80,23 @@ MAPS_OUTPUT_SCHEMA = {
                 "review_event_id": {"type": ["string", "null"]},
             },
         },
+        # D23 (2.29): the map's interior as GeoJSON (output/map_features/<MapID>.json) was read with
+        # Grok vision and linked to places, units and dates. Absent until read; a read map is never
+        # sent to vision again.
+        "features_provenance": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["read_at", "features"],
+            "properties": {
+                "read_at": {"type": "string"},
+                "features": {"type": "integer"},
+                "tiles": {"type": ["integer", "null"]},
+                "model": make_nullable("string"),
+                "request_ids": {"type": ["array", "null"], "items": {"type": "string"}},
+                "image_url": make_nullable("string"),
+                "found_in": make_nullable("string"),
+            },
+        },
         "depicted_provenance": {
             "type": ["object", "null"],
             "additionalProperties": False,

@@ -33,6 +33,7 @@ def _fc(**over):
                 "type": "Feature",
                 "geometry": None,
                 "properties": {
+                    "FeatureID": UL,
                     "feature_kind": "unit_position",
                     "source": "map",
                     "original_label": "18 VG",
@@ -50,6 +51,7 @@ def _fc(**over):
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [6.33, 50.25]},
                 "properties": {
+                    "FeatureID": UL,
                     "feature_kind": "place",
                     "source": "map",
                     "original_label": "Roth",
@@ -74,7 +76,11 @@ def test_place_point_geometry_valid():
                 {
                     "type": "Feature",
                     "geometry": {"type": "Point", "coordinates": [6.3, 50.2]},
-                    "properties": {"feature_kind": "place", "source": "map"},
+                    "properties": {
+                        "FeatureID": UL,
+                        "feature_kind": "place",
+                        "source": "map",
+                    },
                 }
             ]
         ),
@@ -116,3 +122,35 @@ def test_real_prototype_output_validates_if_present():
     if not p.exists():
         pytest.skip("prototype output not present")
     jsonschema.validate(json.loads(p.read_text()), S)
+
+
+def test_a_line_carries_ordered_anchors_and_a_movement_kind():
+    fc = _fc(
+        features=[
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[5.9, 50.4], [5.87, 50.38]],
+                },
+                "properties": {
+                    "FeatureID": UL,
+                    "feature_kind": "movement",
+                    "source": "map",
+                    "anchors": [
+                        {"label": "Stavelot", "PlaceID": UL},
+                        {"label": "Trois-Ponts", "PlaceID": None},
+                    ],
+                },
+            }
+        ],
+        provenance={"model": "m", "request_ids": ["r1"], "tiles": 4},
+    )
+    jsonschema.validate(fc, S)
+
+
+def test_a_feature_without_an_id_is_rejected():
+    bad = _fc()
+    del bad["features"][0]["properties"]["FeatureID"]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad, S)

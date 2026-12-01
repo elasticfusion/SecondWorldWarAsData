@@ -10,7 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.utils.entity_records import merge_mentions
+from src.utils.entity_records import merge_map_mentions, merge_mentions
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -382,6 +382,9 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
         "people_groups",
         "dates",
         "maps",
+        # D23: a map's features and the places' map_mentions name units, places and dates
+        "places",
+        "map_features",
     ):
         entity_dir = output_root / subdir
         if not entity_dir.exists():
@@ -635,9 +638,13 @@ def _merge_one_secondary(
     # in place by callers, so snapshot/restore CONTENTS (not rebind).
     _mentions_snapshot = list(primary_mentions)
     _aliases_snapshot = list(aliases)
+    _map_mentions_snapshot = copy.deepcopy(primary_data.get("map_mentions"))
     _absorb_secondary_fields(
         secondary, primary_mentions, aliases, name_fields, own_names(primary_data)
     )
+    merge_map_mentions(
+        primary_data, secondary
+    )  # maps that show the secondary show the primary
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it lands do we repoint
     # refs / delete the secondary — a blocked or crashed write must never lose the secondary.
@@ -655,6 +662,10 @@ def _merge_one_secondary(
         aliases[:] = _aliases_snapshot
         primary_data["event_mentions"] = primary_mentions
         primary_data["aliases"] = aliases
+        if _map_mentions_snapshot is None:
+            primary_data.pop("map_mentions", None)
+        else:
+            primary_data["map_mentions"] = _map_mentions_snapshot
         return False
 
     # Update event files: replace old ID with primary ID. Derive both ids from the record's

@@ -71,7 +71,7 @@ REQUEST_BOUND = frozenset(
         "photo_relevance_vision",  # a web photo against its entity (src/enrichment/web_photos)
     }
 )
-DOC_BOUND = frozenset({"in_doc_map_vision"})
+DOC_BOUND = frozenset({"in_doc_map_vision", "map_features_legend", "map_features_tile"})
 _MARK = "\n\nANSWER IDENTITY (required):"
 _RID = re.compile(r'"RequestID": "([0-9a-f]{16})"')
 

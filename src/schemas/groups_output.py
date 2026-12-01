@@ -1,6 +1,7 @@
 """Strict output schema for groups files (output/people_groups/*.json)."""
 
 from src.schemas import (
+    MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
     entity_version,
     enum_field,
@@ -18,6 +19,8 @@ GROUPS_OUTPUT_SCHEMA = {
     "additionalProperties": False,
     "properties": {
         **METADATA_PROPERTIES,
+        # Maps whose vision-read features show this record (D23; unioned by MapID + MapFeatureID).
+        "map_mentions": MAP_MENTIONS_FIELD,
         "GroupID": ulid_field(),
         "group_name": make_nullable("string"),
         "common_name": make_nullable("string"),

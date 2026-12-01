@@ -196,3 +196,23 @@ def fetch_event_id(*parts: object) -> str:
 
     # JSON, not "|".join: a part containing "|" cannot make two identities collide
     return _ulid_from_key(json.dumps(["fetchevent", _SCHEMA, *(str(p) for p in parts)]))
+
+
+def map_feature_id(map_id: str, kind: str, label: object, tile: object = "") -> str:
+    """Deterministic ``MapFeatureID`` / ``FeatureID`` (ULID) of one feature of one map: the same
+    map read again names the same feature the same way (D23)."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(
+            [
+                "mapfeature",
+                _SCHEMA,
+                str(map_id),
+                str(kind),
+                # case-folded as given, not _normalize: it drops non-ASCII letters, so
+                # "Lüttich" and "Luttich" (or any Cyrillic name and "") would be one feature
+                str(label or "").casefold(),
+            ]
+        )
+    )

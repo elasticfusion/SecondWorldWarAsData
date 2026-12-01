@@ -317,6 +317,12 @@ external_maps:
   # allowed_hosts: []                  # extra hosts whose map links may be fetched (ibiblio.org is built in);
   #                                    # the uploaded document's own host is NOT trusted
 
+# D23: read the interior of each relevant, legible map (places, units, lines, areas) as GeoJSON and
+# link it to places / people_groups / dates. 2-5 Grok vision calls per map, once.
+map_features:
+  enabled: false                       # paid: turn on with the owner's go (dev re-read approved 2026-12-01)
+  max_maps_per_run: 100                # cost cap per run (alerts when hit; the rest is read next run)
+
 storage:
   entity_backend: "filesystem"
 

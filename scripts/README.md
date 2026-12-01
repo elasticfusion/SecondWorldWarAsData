@@ -129,7 +129,7 @@ kept in `scripts/`.
 | `consolidate_people_groups.py` | Apply group aliases / consolidate |
 | `fix_orphaned_person_refs.py` | Find/fix orphaned PersonID refs (maintenance) |
 | `cleanup_book_cache.py` | Clear low-value cache for a completed book (maintenance) |
-| `proto_map_vision.py` | Map-interior vision extraction prototype (maps feature docs) |
+| `read_map_features.py` | Read one map image into GeoJSON with the production reader (asks before spending; links nothing) |
 | `stop_all_tasks.sh` | Emergency-stop all ECS tasks (RUNBOOK/MONITORING) |
 | `run_tests.sh` | Run the test suite (LOCAL_DEPLOYMENT) |
 | `ai_review.sh` | AI code-review companion to `gate.sh` (dev workflow) |

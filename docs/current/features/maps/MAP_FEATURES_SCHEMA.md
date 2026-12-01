@@ -1,14 +1,47 @@
 # Map Features Schema (design — for review)
 
-**Status:** ENFORCED — `src/schemas/map_features_output.py` (strict, `additionalProperties:
-False`), validated by `tests/test_map_features_schema.py` and self-checked by
-`scripts/proto_map_vision.py` before write. This doc is the rationale; the module is the
-source of truth.
-**Pipeline status:** prototype only. No pipeline step writes `map_features` records: Phase 3 does not
-produce them, and `src/extraction/source_section_media.py` writes only `images` records (maps tagged
-`image_type: "map"`). `scripts/proto_map_vision.py` (usage: `proto_map_vision.py [map_image [out_json]] [--translate]`)
-writes `<map image>.features.json` beside the image by default, not `output/map_features/`.
-`map_registration.register_dir` and `load_map_extents` have no caller outside tests.
+**Status:** ENFORCED and WIRED (D23, 2026-12-01) — `src/schemas/map_features_output.py` (strict,
+`additionalProperties: False`, 2.25), validated by `tests/test_map_features_schema.py`.
+**Pipeline:** Phase 3 step `map_features` (`src/extraction/map_features`) reads every map that
+`map_link_source` judged relevant and legible and has no `features_provenance`: a legend call
+(`prompts/map_features_legend.yaml`), then one call for a small image or a 2x2 tile grid
+(`prompts/map_features_tile.yaml`), through the batch queue. `src/extraction/map_feature_links`
+finds or creates the places, units (people_groups) and dates the labels name through the shared
+writers (`entity_writers`; a new place or unit gets the same Grokipedia / Wikipedia lookup as any
+other, a new place is geocoded by the Phase 3 cascade), adds a `map_mentions` entry to each, writes
+`output/map_features/<MapID>.json`, and marks the Map record (`features_provenance`). Step
+`map_feature_coordinates` (after the late geocode pass) builds the geometry from the places'
+coordinates. `scripts/read_map_features.py` reads one local image (asks before spending; links
+nothing). `src/extraction/map_unit_match` is the symbology-narrowed unit matcher.
+
+**What a map links.** Each feature's `map_mentions` entry ties its unit, places and days together on
+every record it names. Example: "502 PIR" drawn at Bastogne, "19-23 Dec", with an arrow Bastogne ->
+Longchamps -> Champs on 24-25 Dec:
+- the 502 PIR group gets a `unit_position` mention (`PlaceIDs`: [Bastogne], `DateIDs`: the five days)
+  and a `movement` mention (`PlaceIDs`: the path in order, `DateIDs`: 24 and 25 Dec);
+- Bastogne gets the position (`GroupID`, `DateIDs`) and the movement (`GroupID`, `sequence` 0);
+  Longchamps and Champs get the movement (`sequence` 1 and 2);
+- each day 19-25 Dec gets the mention (`GroupID`, `PlaceIDs`): a day record that existed is
+  updated, a missing one created (date records are one per day; a span longer than 31 days keeps
+  only its ends).
+A unit, line or area is dated by its own printed date, else its legend symbol's, else the map's own
+date; a place, river or road only by its own printed date. A unit's side ("friend" / "hostile") is
+kept on the feature only: it is relative to the map's maker. A label names a unit when it has a
+number ("18 VG") or a word of three or more letters that is not a Roman numeral ("VII Corps"); a
+bare tick or numeral ("XX", "VII") does not.
+
+**Once, and complete.** A map is marked read (`features_provenance`) only when its features file was
+stored and every record it names was made and names the map; otherwise the next run redoes it from
+the cached vision answers (no new spend; the same FeatureIDs, a mention never written twice) and
+`map_features.incomplete` alerts. One map may create at most 60 new places, units and dates each
+(`map_features.too_many_new_records` alerts past it). A book-scoped Phase 3 run downloads all places,
+units and dates while a map is due (`ecs_entrypoint._download_map_link_targets`), so an existing record
+of another book is updated, not made again; a record a map makes is registered in the map's book
+manifest. The step is off until `map_features.enabled` is set (paid vision). A dedup merge repoints `map_features` files
+and `map_mentions` like any other reference (`dedup.merge.update_event_refs`); the Review UI's merge
+leaves them to the merge pointers (`id_aliases`), as for other entities. Legend text read from the
+map is sent to the tile calls fenced as data. Images over 40 M pixels are not decoded.
+
 **Purpose:** Hold the *interior* of a historical map (units, places, boundaries, routes,
 fortifications) extracted by Grok vision, as a **unified, deduplicated** feature set that
 (a) links to our entity graph (PlaceID / GroupID / DateID), (b) carries provenance +

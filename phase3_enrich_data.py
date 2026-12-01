@@ -299,6 +299,11 @@ def _run_document_media_steps(args, config, grok_client, run_step) -> int:
         "image_map_vision",
         lambda: _resolve_pending_image_map_vision(out, grok_client, config),
     )
+    # D23: what is DRAWN on each relevant, legible map (places, units, lines, areas) as GeoJSON,
+    # linked to places / people_groups / dates. One read per map, never repeated.
+    produced += run_step(
+        "map_features", lambda: _read_map_features(out, grok_client, config)
+    )
     return produced
 
 
@@ -966,6 +971,21 @@ def _resolve_equipment_images(out, grok_client, config) -> int:
     return int(counts.get("verified", 0))
 
 
+def _read_map_features(out, grok_client, config) -> int:
+    """Read the interior of the maps that need it (src/extraction/map_features). Returns the maps
+    read."""
+    from src.extraction.map_features import read_pending_maps
+
+    return int(read_pending_maps(out, grok_client, config).get("read", 0))
+
+
+def _fill_map_feature_coordinates(out) -> int:
+    """Rebuild each map's geometry from the places' coordinates (after the geocoder has run)."""
+    from src.extraction.map_feature_links import fill_coordinates
+
+    return fill_coordinates(out)
+
+
 def _resolve_pending_image_map_vision(out, grok_client, config) -> int:
     """Run the deferred Grok map-vision check on pending images. Returns maps created."""
     from src.extraction.image_map_vision import resolve_pending
@@ -1101,6 +1121,11 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
     if not args.people_only:
         total_enriched += _run_document_link_steps(args, config, grok_client, _run_step)
         total_enriched += _geocode_late_places(args, grok_client, source_stats)
+        # the places a map shows are geocoded by now: their features get their geometry (D23)
+        total_enriched += _run_step(
+            "map_feature_coordinates",
+            lambda: _fill_map_feature_coordinates(args.output_dir),
+        )
 
     # Photos whose file ClamAV deleted leave their records (every run, every record: not gated)
     _run_step("infected_photos", lambda: _drop_infected_photos(args.output_dir))
