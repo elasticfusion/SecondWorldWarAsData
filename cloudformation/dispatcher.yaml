@@ -89,6 +89,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # D27: record locks belong to the phase tasks (ECS task role)
+                      - reclock#*
                       # NARA pull-list statuses and added-scan provenance: a person's rows
                       - pull#*
                       - pullscan#*
@@ -249,6 +251,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # D27: record locks belong to the phase tasks (ECS task role)
+                      - reclock#*
                       # NARA pull-list statuses and added-scan provenance: a person's rows
                       - pull#*
                       - pullscan#*

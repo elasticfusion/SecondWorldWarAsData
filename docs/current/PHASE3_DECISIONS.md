@@ -364,6 +364,26 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   UI. R2 an exact match against another record's aliases is exact; aliases grow only through an allowed merge.
 - **D27 + concurrency (owner 2026-11-25):** after D26, build the per-record write lock, then switch on per-book
   concurrency (built, off) and test it with two books that share people.
+  **Record lock BUILT 2026-12-01** (`src/utils/shared_record_upload`, `record_lock`, `record_merge`; wired in
+  `ecs_entrypoint._upload_file`, used by the final sync and the background sync). A shared record (`output/` people,
+  people_groups, places, equipment, bibliography records and each directory's `index.json`) is uploaded under a
+  `reclock#<key>` row in the api-cache table (conditional put, expires by itself after 60 s, 30 s wait, 2 s in the
+  SIGTERM sync; a row claiming to expire more than 120 s ahead is taken over). The upload is conditional on the ETag
+  it read (`If-Match`; `If-None-Match` for a new record), so a lock that expired mid-write or a writer that takes no
+  lock is caught and the merge redone (3 tries). If the stored copy still has the ETag this task downloaded or
+  uploaded it is a plain upload; otherwise a THREE-WAY merge of the stored copy, the base (this task's copy as of its
+  last download or upload, kept in `WORKDIR/.bases`) and this task's file: a field only one side changed takes that
+  side's value (a stale copy never reverts the other task), objects and lists merge inside (mentions by the one mention
+  identity, objects by their own id else content, strings as sets), a field both changed differently is ours and
+  reported (`record_lock.conflict`), a removal holds unless the other task changed the item. Two records with
+  different primary ids on one file name are not merged (error alert, the local one replaces the stored one; S3
+  versioning restores it). A lock timeout alerts, does not stop the other records or directories, and the final sync
+  stops the phase after its other steps; the background sync retries at the next pass. The pipeline's Lambda role
+  cannot write `reclock#*` rows (IAM deny). Not covered: the Dedup Review UI Lambda's merges (`storage.write_json`),
+  the merged-away deletes, `maps` / `supplemental`.
+  **Still to do, needs the owner:** switch on `concurrency.multi_doc` / `EnableConcurrency` (a deploy and config
+  change), then run two books that share people on dev and check every shared record holds both books' mentions.
+  `tests/test_shared_record_upload.py` runs that case against moto (six simultaneous writers lose nothing).
 
 Nothing else is open for Phase 3: D1 is parked until D2 is built; D30-D36 wait until the rest of the fixes are done.
 

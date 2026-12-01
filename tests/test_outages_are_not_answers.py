@@ -10,6 +10,9 @@ from unittest import mock
 
 import pytest
 
+# these test the sync passes with a mock S3: plain uploads, no record lock (no CACHE_TABLE)
+pytestmark = pytest.mark.usefixtures("no_cache_table")
+
 os.environ.setdefault("S3_BUCKET", "test-bucket")
 
 from src.utils import grok_models, service_outage  # noqa: E402

@@ -97,6 +97,9 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # D27: the record locks are taken by the phase tasks only (ECS task role);
+                      # this role cannot forge, hold or delete one
+                      - reclock#*
                       # the NARA pull list's status rows and added-scan provenance rows are a
                       # person's (scripts/nara_pull_list.py), never a task's
                       - pull#*

@@ -15,6 +15,8 @@ from typing import Any, Dict, NoReturn, Optional, Union
 
 import boto3
 
+from src.utils.record_lock import WAIT_ENV as RECORD_LOCK_WAIT_ENV
+from src.utils.record_lock import RecordLockTimeout
 from src.utils.observe import (
     observe,
     observe_alert,
@@ -317,6 +319,8 @@ def _emergency_sync() -> bool:
     happen inside ECS's 30 s window. Returns whether the work reached S3. Never raises.
     """
     start = time.monotonic()
+    # a record another task holds is waited for a few seconds only: the window is 30 s
+    os.environ[RECORD_LOCK_WAIT_ENV] = "2"
     if _sync_attempt(1):
         return True
     took = time.monotonic() - start
@@ -502,6 +506,11 @@ _synced_etag: dict = (
 )  # key → the S3 ETag this task downloaded (when the listing gave it)
 
 
+def _base_root() -> Path:
+    """Where the base copies of the shared records this task downloaded are kept (D27)."""
+    return WORKDIR / ".bases"
+
+
 def _note_download(key: str, local: Path, etag: str = "") -> None:
     """Record a downloaded key: its local mtime (unchanged-file skip) and when it was downloaded
     (a later S3 delete of a record the phase removed must not undo another task's newer write).
@@ -510,6 +519,12 @@ def _note_download(key: str, local: Path, etag: str = "") -> None:
     _synced_at[key] = time.time()
     if etag:
         _synced_etag[key] = etag
+    from src.utils import shared_record_upload as sru
+
+    if sru.is_shared_record(
+        key
+    ):  # the base copy of the three-way merge at upload (D27)
+        sru.snapshot_base(_base_root(), key, local.read_bytes())
 
 
 _deleted_keys: set = (
@@ -570,20 +585,24 @@ def _download_target(local_dir: Path, key: str) -> Optional[Path]:
     return local
 
 
+def _is_unchanged_download(key: str, local: Path) -> bool:
+    """True when ``local`` is still the copy this task downloaded for ``key`` (same mtime)."""
+    mtime = _downloaded_keys.get(key)
+    try:
+        return mtime is not None and local.stat().st_mtime == mtime
+    except OSError:
+        return False  # removed since: not skipped
+
+
 def _unchanged_downloads(local_dir: Optional[Path] = None) -> set:
     """The downloaded keys whose local copy is unchanged since the download (same mtime): the
     ones a final upload may skip. A downloaded file the task then modified - or removed - is not
     in it."""
     out = set()
-    for key, mtime in list(
-        _downloaded_keys.items()
-    ):  # a SIGTERM sync may run mid-download
+    for key in list(_downloaded_keys):  # a SIGTERM sync may run mid-download
         local = _safe_local_path(local_dir or WORKDIR, key)
-        try:
-            if local is not None and local.stat().st_mtime == mtime:
-                out.add(key)
-        except OSError:
-            continue  # removed since: not skipped
+        if local is not None and _is_unchanged_download(key, local):
+            out.add(key)
     return out
 
 
@@ -606,6 +625,48 @@ def s3_sync_down(prefix: str, local_dir: Path) -> int:
     return count
 
 
+BACKGROUND_LOCK_WAIT_S = (
+    5.0  # the background sync retries every pass: it does not wait long
+)
+_unlocked_alerted: list = []  # once per process
+
+
+def _upload_file(
+    s3, f: Path, key: str, dest: str, wait_s: Optional[float] = None
+) -> bool:
+    """Upload one file; False when it was not (a shared record unchanged since this task
+    downloaded it). A shared entity record (a person, unit, place, equipment or bibliography
+    record, or a directory's index) goes through ``shared_record_upload``: one writer at a time,
+    and another task's change to it is merged, never overwritten (D27). Everything else is a plain
+    upload. Raises ``RecordLockTimeout`` (alerted) when another writer held the record's lock for
+    ``wait_s`` (default ``record_lock.WAIT_SECONDS``)."""
+    from src.utils import shared_record_upload as sru
+
+    if dest != key or not sru.is_shared_record(key):
+        s3.upload_file(str(f), BUCKET, dest)
+        _synced_etag.pop(key, None)
+        return True
+    if not os.environ.get("CACHE_TABLE"):
+        if not _unlocked_alerted:
+            _unlocked_alerted.append(1)
+            observe_error(
+                "record_lock",
+                "no_table",
+                note="CACHE_TABLE is not set, so shared records are uploaded without the record "
+                "lock and another task's change to one can be overwritten. Set CACHE_TABLE (the "
+                "task definition does)",
+            )
+        s3.upload_file(str(f), BUCKET, dest)
+        _synced_etag.pop(key, None)
+        return True
+    if _is_unchanged_download(key, f):
+        return False
+    sru.upload_record(
+        s3, BUCKET, _cache_table(), f, key, _synced_etag, _base_root(), wait_s
+    )
+    return True
+
+
 def s3_sync_up(
     local_dir: Path,
     prefix: str,
@@ -622,6 +683,7 @@ def s3_sync_up(
     skip = skip_keys or set()
     count = staged = 0
     uploaded = []
+    lock_failed: list = []
     for f in local_dir.rglob("*"):
         if f.is_file():
             rel = str(f.relative_to(local_dir))
@@ -635,7 +697,14 @@ def s3_sync_up(
             if key in skip:
                 continue
             dest = staged_key(key)
-            s3.upload_file(str(f), BUCKET, dest)
+            try:
+                if not _upload_file(s3, f, key, dest):
+                    continue
+            except RecordLockTimeout:
+                lock_failed.append(
+                    key
+                )  # alerted by the lock; the other records still go
+                continue
             count += 1
             if dest == key:
                 uploaded.append(key)
@@ -646,6 +715,10 @@ def s3_sync_up(
             "OBSERV av.staged_for_scan prefix=%s count=%d dest=unscanned/ status=ok",
             prefix,
             staged,
+        )
+    if lock_failed:
+        raise RecordLockTimeout(
+            f"{len(lock_failed)} shared record(s) not uploaded: {', '.join(lock_failed[:3])}"
         )
     return count, uploaded
 
@@ -813,9 +886,14 @@ class BackgroundSync:
                 continue
             try:
                 # a binary goes to the AV staging area, never straight to its key
-                s3.upload_file(str(f), BUCKET, staged_key(key))
+                if not _upload_file(
+                    s3, f, key, staged_key(key), BACKGROUND_LOCK_WAIT_S
+                ):
+                    continue
             except FileNotFoundError:
                 continue  # removed between the scan and the upload (merged away): not S3
+            except RecordLockTimeout:
+                continue  # another task holds the record: alerted by the lock, retried next pass
             except Exception as e:  # noqa: BLE001 - retried next pass; counted
                 from src.utils import service_outage
 
@@ -825,9 +903,6 @@ class BackgroundSync:
             self._uploaded_mtimes[key] = mtime
             # a record removed later is deleted from S3 too
             _synced_at[key] = time.time()
-            # our own upload replaced the downloaded version: its ETag no longer identifies
-            # the S3 object, so the change check falls back to the upload time
-            _synced_etag.pop(key, None)
             count += 1
         return count, failed
 
@@ -4190,6 +4265,7 @@ def _reconcile_bibliography_full_corpus() -> None:
             )
         # Upload the collapsed canonical files; shards were unlinked locally by reconcile, but
         # their S3 copies still exist — remove them so the prefix reflects the canonical set.
+        # (a record whose lock timed out raises here: the shards stay, they still hold its data)
         up, _ = s3_sync_up(bib_dir, "output/bibliography")
         _delete_orphaned_bibliography_shards(s3, bib_dir)
         # a record folded into another (same footnote text, near-identical title) is merged away
@@ -5041,14 +5117,20 @@ def _final_sync(phase_script: str = ""):
         # removed records, seen BEFORE the uploads: a record the phase removes after this (a
         # SIGTERM sync while it still runs) keeps its S3 copy until a later sync (task 1.5)
         removed = _removed_downloads()
+        lock_failed: list = []
         for subdir in entity_dirs:
             d = WORKDIR / "output" / subdir
             if not d.exists():
                 continue
-            if subdir == "maps":
-                n, keys = _sync_maps_with_av_staging(d, skip)
-            else:
-                n, keys = s3_sync_up(d, f"output/{subdir}", skip_keys=skip)
+            try:
+                if subdir == "maps":
+                    n, keys = _sync_maps_with_av_staging(d, skip)
+                else:
+                    n, keys = s3_sync_up(d, f"output/{subdir}", skip_keys=skip)
+            except RecordLockTimeout as e:
+                # the other directories, the deletes and the manifest still run; then it stops
+                lock_failed.append(str(e))
+                continue
             total += n
             all_uploaded.extend(keys)
         logger.info("Final sync: uploaded %d entity files", total)
@@ -5107,6 +5189,10 @@ def _final_sync(phase_script: str = ""):
         # Write manifest to DynamoDB so next phase only downloads changed files
         if all_uploaded and "phase2" in phase_script:
             _write_manifest(all_uploaded)
+        if (
+            lock_failed
+        ):  # alerted by the lock (record_lock.timeout): the retry uploads them
+            raise RecordLockTimeout("; ".join(lock_failed)[:500])
 
 
 PHASE_NAMES = {
