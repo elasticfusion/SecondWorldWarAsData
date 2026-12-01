@@ -365,3 +365,13 @@ def _fresh_nara_lookups():
     yield
     bibliography_finds._LOOKED_UP.clear()
     bibliography_finds._VISION.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_noted_manifest_moves():
+    """Merges note (old file, survivor) for the book manifests (D26-3); no test inherits another's."""
+    from src.utils import book_manifest
+
+    book_manifest.discard_moves()
+    yield
+    book_manifest.discard_moves()

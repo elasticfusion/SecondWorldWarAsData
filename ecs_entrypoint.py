@@ -3303,6 +3303,10 @@ def _post_process(phase_script: str, env: dict) -> None:
         # observable, not silent).
         gate_action, gate_reason, held_by = _phase3_gate_decision(dedup_ok, provenance)
         logger.info("Dedup gate: %s — %s", gate_action, gate_reason)
+        if held_by == ["dedup"] and not _multi_doc_enabled():
+            # queued held BEFORE the alert that sends the reviewer to the UI (D26-1). A book that
+            # also failed provenance is not queued: "Mark complete" must not release it
+            _hold_book_for_dedup_review(gate_reason)
         _notify_dedup_gate(gate_action, gate_reason, held_by)
 
         if _multi_doc_enabled():
@@ -3638,6 +3642,48 @@ def _failed_steps_of(book: str) -> str:
         return ""
 
 
+def _hold_book_for_dedup_review(reason: str) -> None:
+    """The dedup gate stopped this book (D26-1): queue it for Phase 3, held until "Mark complete"
+    in the Dedup Review UI. That release resumes each held book as its own named Phase 3 run. Never
+    raises (the run is on its way to exit)."""
+    book = os.environ.get("BOOK_NAME", "")
+    if not book:
+        observe_warn(
+            "queue",
+            "dedup_hold_no_book",
+            note="the dedup gate stopped a run with no BOOK_NAME, so nothing was queued for the "
+            "review release; re-trigger Phase 3 for each book after the review",
+        )
+        return
+    from src.utils import pending_queue
+
+    try:
+        held = pending_queue.hold_for_review(_cache_table(), book, reason)
+    except Exception as e:  # noqa: BLE001 - alerted with the way out
+        observe_error(
+            "queue",
+            "dedup_hold_failed",
+            note=f"the book could not be queued for the review release ({type(e).__name__}); "
+            f"after the review, trigger Phase 3 for {book} by hand",
+            book=book,
+            error=type(e).__name__,
+        )
+        return
+    if not held:
+        logger.info(
+            "OBSERV queue.dedup_hold_kept book=%s status=ok - the book's queue row is already "
+            "held for another cause; Mark complete does not release it (see "
+            "scripts/resume_book.py list)",
+            book,
+        )
+        return
+    logger.info(
+        "OBSERV queue.dedup_hold book=%s status=ok - queued for Phase 3, held until the Dedup "
+        "Review is marked complete",
+        book,
+    )
+
+
 def _queue_followup(cause: str, reason: str) -> str:
     """A Phase 3 run stopped for ``cause`` (src/utils/pending_queue.CAUSES), not counted as a
     failure (owner 2026-11-18, decision 4(b)): defer the book's queue row, give this attempt back,
@@ -3708,7 +3754,10 @@ def _queue_followup(cause: str, reason: str) -> str:
             "retries on its own, nothing to re-trigger"
         )
     if cause in pending_queue.RELEASE_HOLD:
-        return "The book is held; the upgrade release resumes it when it finishes"
+        return (
+            "The book is held; it resumes when the upgrade release finishes, or when the "
+            "Dedup Review is marked complete (a dedup hold)"
+        )
     return (
         f"After the fix run `{pending_queue.RESUME_COMMAND} {book}` (deferred: {cause})"
     )
@@ -3991,7 +4040,15 @@ def _run_dedup_detection(env: dict) -> None:
     _migrate_exclusions_to_dynamo()
     _download_dedup_data()
     _reconcile_bibliography_full_corpus()
-    _execute_dedup_scripts()
+    try:
+        _execute_dedup_scripts()
+    finally:
+        # D26-3: each book's manifest names the survivor of every record this step merged away.
+        # Bibliography is shared: Phase 3 downloads it in full, so its manifest is not read.
+        from src.utils.aws_clients import get_dynamo_table
+        from src.utils.book_manifest import BookManifest, flush_moves
+
+        flush_moves(BookManifest(dynamo_table=get_dynamo_table()))
     _maybe_generate_surname_report()
 
 

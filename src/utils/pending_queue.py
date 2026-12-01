@@ -27,6 +27,10 @@ except on success. ``defer`` marks it with a cause:
   * ``schema_upgrade`` (RELEASE_HOLD, owner 2026-11-25 D2-5) - the stored data still needs a
     breaking schema step this code has (src/schemas/upgrade_state): held until the upgrade release
     (scripts/schema_upgrade.py --apply) has run; that script resumes every such book itself.
+  * ``dedup_review`` (RELEASE_HOLD, owner 2026-11-25 D26) - the dedup gate stopped the book after
+    Phase 2, so a person reviews the duplicate groups first. ``hold_for_review`` queues the row
+    held; "Mark complete" in the Dedup Review UI resumes every such book, and each runs as its own
+    named Phase 3 run through this queue.
 Before: the row was deleted when the NEXT book was triggered, so a failed book was never retried
 and a book launched by the reconcile could be picked as its own "next book" and run twice.
 """
@@ -46,7 +50,10 @@ DEFAULT_MAX_ATTEMPTS = 3
 
 AUTO_RESUME = ("funding", "connectivity")
 MANUAL_RESUME = ("failure", "config")
-RELEASE_HOLD = ("schema_upgrade",)  # resumed by scripts/schema_upgrade.py --apply
+# held until a release: the upgrade script resumes schema_upgrade; "Mark complete" in the Dedup
+# Review UI (the trigger, on the dedup-complete message) resumes dedup_review
+REVIEW_HOLD = "dedup_review"
+RELEASE_HOLD = ("schema_upgrade", REVIEW_HOLD)
 WAIT_ONE_BOOK = ("source_outage",)  # this book only, retried after a wait, never held
 HELD = MANUAL_RESUME + RELEASE_HOLD
 CAUSES = AUTO_RESUME + HELD + WAIT_ONE_BOOK
@@ -105,6 +112,17 @@ def _waiting_alone(cause: Any, at: int, now: float, wait_s: float) -> bool:
     return cause in WAIT_ONE_BOOK and now - at < wait_s
 
 
+def _operator_held(book: str, cause: Any) -> List[str]:
+    """[book] when only the operator can release it. A review hold has its own alert and the Dedup
+    Review UI releases it, so it is not listed or reminded."""
+    return [] if cause == REVIEW_HOLD else [book]
+
+
+def _run_order(cause: Any, at: int) -> int:
+    """Never-deferred books sort first (0), then by the time of their automatic deferral."""
+    return at if cause in AUTO_RESUME else 0
+
+
 def _split_rows(
     table: Any, kind: str, now: float = 0.0, wait_s: float = 0.0
 ) -> Tuple[List[str], List[str], int, str]:
@@ -121,13 +139,13 @@ def _split_rows(
         if not book or _waiting_alone(cause, at, now, wait_s):
             continue  # a book waiting out its own source outage is runnable later
         if cause in HELD:
-            held.append(book)
+            held.extend(_operator_held(book, cause))
             continue
         if cause in AUTO_RESUME and at > newest_auto:
             newest_auto, auto_cause = at, cause
         # never-deferred books first, then the OLDEST deferral: a book that keeps renewing the
         # cluster-wide hold goes last instead of starving the others (it was alphabetical)
-        runnable.append((at if cause in AUTO_RESUME else 0, book))
+        runnable.append((_run_order(cause, at), book))
     return [b for _, b in sorted(runnable)], sorted(held), newest_auto, auto_cause
 
 
@@ -266,6 +284,33 @@ def queue_enrich(table: Any, book: str) -> None:
         UpdateExpression="SET book = :b, queued_at = if_not_exists(queued_at, :t)",
         ExpressionAttributeValues={":b": book, ":t": int(time.time())},
     )
+
+
+def hold_for_review(table: Any, book: str, reason: str = "") -> bool:
+    """Queue ``book`` for Phase 3, held (cause ``dedup_review``) until the Dedup Review is marked
+    complete. Idempotent. A row already deferred for another cause (an operator hold, a funding or
+    connectivity wait) is left as it is: False. A running book's claim is kept."""
+    reason = " ".join(str(reason).split())[:500]
+    try:
+        table.update_item(
+            Key={"cache_key": row_key("enrich", book)},
+            UpdateExpression=(
+                "SET book = :b, queued_at = if_not_exists(queued_at, :t), defer_cause = :c, "
+                "deferred_at = :t, defer_reason = :r"
+            ),
+            ConditionExpression="attribute_not_exists(defer_cause) OR defer_cause = :c",
+            ExpressionAttributeValues={
+                ":b": book,
+                ":t": int(time.time()),
+                ":c": REVIEW_HOLD,
+                ":r": reason,
+            },
+        )
+    except Exception as e:  # noqa: BLE001 - re-raised unless it is the guard
+        if _condition_failed(e):
+            return False
+        raise
+    return True
 
 
 def finish(table: Any, kind: str, book: str) -> None:
@@ -445,9 +490,15 @@ def give_back(table: Any, book: str, task_id: str = "") -> bool:
         raise
 
 
-def resume(table: Any, book: str) -> bool:
+def resume(table: Any, book: str, cause: str = "") -> bool:
     """Operator resume: clear the deferral and the attempt count on an existing row, so the next
-    reconcile runs the book. Returns False if the book has no row."""
+    reconcile runs the book. Returns False if the book has no row, or (with ``cause``) the row is
+    no longer deferred for that cause (it changed since it was read)."""
+    values: dict = {":zero": 0}
+    cond = "attribute_exists(cache_key)"
+    if cause:
+        cond += " AND defer_cause = :cause"
+        values[":cause"] = cause
     try:
         table.update_item(
             Key={"cache_key": row_key("enrich", book)},
@@ -455,8 +506,8 @@ def resume(table: Any, book: str) -> bool:
                 "SET attempts = :zero REMOVE defer_cause, deferred_at, defer_reason, "
                 "connectivity_stops, funding_stops"
             ),
-            ConditionExpression="attribute_exists(cache_key)",
-            ExpressionAttributeValues={":zero": 0},
+            ConditionExpression=cond,
+            ExpressionAttributeValues=values,
         )
         return True
     except Exception as e:  # noqa: BLE001 - re-raised unless it is the guard
@@ -467,7 +518,8 @@ def resume(table: Any, book: str) -> bool:
 
 def resume_cause(table: Any, cause: str, kind: str = "enrich") -> List[str]:
     """Resume every book held for ``cause`` (the upgrade release resumes its ``schema_upgrade``
-    holds). Returns the books resumed."""
+    holds; "Mark complete" in the Dedup Review its ``dedup_review`` holds). Returns the books resumed.
+    """
     if cause not in HELD:
         raise ValueError(f"not a held cause: {cause!r}")
     prefix = _prefix(kind)
@@ -476,7 +528,7 @@ def resume_cause(table: Any, cause: str, kind: str = "enrich") -> List[str]:
         for item in _rows(table, kind)
         if item.get("defer_cause") == cause
     ]
-    return [b for b in books if b and resume(table, b)]
+    return [b for b in books if b and resume(table, b, cause)]
 
 
 def max_connectivity_deferrals(config: Optional[dict] = None) -> int:

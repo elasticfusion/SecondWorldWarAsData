@@ -210,6 +210,15 @@ def _backup_before_delete(filepath: Path) -> bool:
         return False
 
 
+def _note_manifest_move(entity: str, old_name: str, new_name: str) -> None:
+    """Tell the book manifests the merged-away file is now the survivor (applied at the end of the
+    phase: ``book_manifest.flush_moves``), so a book's scoped Phase 3 gets the survivor.
+    """
+    from src.utils.book_manifest import note_move
+
+    note_move(entity, old_name, new_name)
+
+
 def _notify_deletion(path: Path) -> None:
     """Notify that a file was deleted (for S3 cleanup)."""
     if _deletion_callback:
@@ -509,6 +518,7 @@ def _merge_one_person_secondary(
         )  # merge data is in the primary; the secondary waits for its pointer
     secondary_file.unlink()
     _notify_deletion(secondary_file)
+    _note_manifest_move("people", secondary_file.name, primary_person["filename"])
 
     if secondary_id and primary_id:
         update_event_refs(output_root, secondary_id, primary_id, "people")
@@ -672,6 +682,7 @@ def _merge_one_secondary(
         )
     f.unlink()
     _notify_deletion(f)
+    _note_manifest_move(entity_dir.name, f.name, primary_file.name)
     return True
 
 

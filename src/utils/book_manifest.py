@@ -8,8 +8,9 @@ Used by Phase 3 scoped downloads to avoid fetching the entire entity corpus.
 
 import json
 import logging
+import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,61 @@ class BookManifest:
                 result[et] = files
         return result
 
+    def repoint(self, entity_type: str, moves: Dict[str, str]) -> int:
+        """Replace each merged-away file name (a key of ``moves``) by its survivor in EVERY book's
+        manifest of ``entity_type`` (D26-3). Returns how many manifests changed. The survivor is
+        added first, so a failure part-way never leaves a book with neither. Raises on a store
+        error (the caller reports it)."""
+        moves = {o: n for o, n in moves.items() if o and n and o != n}
+        if not moves:
+            return 0
+        if self._table:
+            return self._repoint_dynamo(entity_type, moves)
+        if self._local_dir:
+            return self._repoint_local(entity_type, moves)
+        return 0
+
+    def _repoint_dynamo(self, entity_type: str, moves: Dict[str, str]) -> int:
+        from src.utils.ddb_scan import scan_prefix
+
+        table = self._table
+        assert table is not None
+        changed = 0
+        suffix = f"#{entity_type}"
+        for item in scan_prefix(table, "book_manifest#"):
+            key = str(item["cache_key"])
+            if not key.endswith(suffix):
+                continue
+            names = {str(n) for n in item.get("filenames") or ()}
+            hit = {o: moves[o] for o in names if o in moves}
+            if not hit:
+                continue
+            table.update_item(  # survivor first: never a moment with neither
+                Key={"cache_key": key},
+                UpdateExpression="ADD filenames :n",
+                ExpressionAttributeValues={":n": set(hit.values())},
+            )
+            table.update_item(
+                Key={"cache_key": key},
+                UpdateExpression="DELETE filenames :o",
+                ExpressionAttributeValues={":o": set(hit)},
+            )
+            changed += 1
+        return changed
+
+    def _repoint_local(self, entity_type: str, moves: Dict[str, str]) -> int:
+        assert self._local_dir is not None
+        changed = 0
+        for path in sorted(
+            (self._local_dir / ".manifests").glob(f"*/{entity_type}.json")
+        ):
+            names = set(json.loads(path.read_text(encoding="utf-8")))
+            hit = {o: moves[o] for o in names if o in moves}
+            if hit:
+                self._write_local(path, (names - set(hit)) | set(hit.values()))
+                changed += 1
+        return changed
+
     # --- DynamoDB ---
 
     def _make_key(self, book: str, entity_type: str) -> str:
@@ -105,7 +161,11 @@ class BookManifest:
             except Exception:
                 pass
         existing.add(filename)
-        path.write_text(json.dumps(sorted(existing)), encoding="utf-8")
+        self._write_local(path, existing)
+
+    @staticmethod
+    def _write_local(path: Path, names: set) -> None:
+        path.write_text(json.dumps(sorted(names)), encoding="utf-8")
 
     def _get_local(self, book: str, entity_type: str) -> List[str]:
         path = self._local_path(book, entity_type)
@@ -133,3 +193,84 @@ def get_book_manifest(output_dir: Optional[Path] = None) -> BookManifest:
         return BookManifest(dynamo_table=table)
 
     return BookManifest(local_dir=output_dir or Path("output"))
+
+
+# --- merges noted while a phase runs, applied once (D26-3) ---------------------------------------
+# A merge deletes the merged-away entity file; a book's manifest still lists it, so that book's
+# scoped Phase 3 download would ask for a deleted file and never get the survivor. The merge sites
+# note (entity, old file, surviving file); one flush applies them all with one scan of the table.
+_moves: Dict[str, Dict[str, str]] = {}
+_moves_lock = threading.Lock()
+
+
+def note_move(entity_type: str, old_name: str, new_name: str) -> None:
+    """Note that ``old_name`` was merged into ``new_name``. A chain (A into B, then B into C) ends
+    at C."""
+    if not old_name or not new_name or old_name == new_name:
+        return
+    with _moves_lock:
+        moves = _moves.setdefault(entity_type, {})
+        new_name = moves.get(
+            new_name, new_name
+        )  # the survivor was itself merged away already
+        for o, n in moves.items():
+            if n == old_name:
+                moves[o] = new_name
+        moves[old_name] = new_name
+
+
+def discard_moves() -> None:
+    """Forget the noted moves (the merge that noted them was not completed)."""
+    with _moves_lock:
+        _moves.clear()
+
+
+def _sample(pending: Dict[str, Dict[str, str]], limit: int = 5) -> str:
+    """The first noted pairs, 'entity:old>new', for the failure alert."""
+    pairs = [f"{e}:{o}>{n}" for e, m in sorted(pending.items()) for o, n in m.items()]
+    return ";".join(pairs[:limit])[:600]
+
+
+def _apply_moves(
+    manifest: Optional[BookManifest], pending: Dict[str, Dict[str, str]]
+) -> int:
+    manifest = manifest or get_book_manifest()
+    return sum(manifest.repoint(e, m) for e, m in pending.items())
+
+
+def _drop_applied(pending: Dict[str, Dict[str, str]]) -> None:
+    with _moves_lock:
+        for entity, moves in pending.items():
+            for old in moves:
+                _moves.get(entity, {}).pop(old, None)
+
+
+def flush_moves(manifest: Optional[BookManifest] = None) -> int:
+    """Apply the noted moves to every book's manifest. Returns the manifests changed. A failure is
+    an error alert and the moves stay noted (a later flush in this process retries them).
+    """
+    from src.utils.observe import observe, observe_error
+
+    with _moves_lock:
+        pending = {e: dict(m) for e, m in _moves.items() if m}
+    if not pending:
+        return 0
+    count = sum(len(m) for m in pending.values())
+    try:
+        changed = _apply_moves(manifest, pending)
+    except Exception as e:  # noqa: BLE001 - alerted with the way out
+        observe_error(
+            "book_manifest",
+            "repoint_failed",
+            note=f"a merge could not be applied to the book manifests ({type(e).__name__}); a "
+            "book that listed a merged-away record will fail its Phase 3 download of it. Check "
+            "DynamoDB access, then repoint each pair with `python3 scripts/repoint_manifest.py "
+            "<entity> <merged-away file> <surviving file>` (the pairs are in moves_sample)",
+            moves=count,
+            moves_sample=_sample(pending),
+            error=type(e).__name__,
+        )
+        return 0
+    _drop_applied(pending)
+    observe("book_manifest", "repointed", moves=count, manifests_changed=changed)
+    return changed
