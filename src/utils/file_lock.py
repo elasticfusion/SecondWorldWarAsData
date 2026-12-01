@@ -8,6 +8,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+# ULID pattern: single source of truth (src.schemas.ULID_REGEX).
+from src.schemas import ULID_REGEX as _ULID_RE
+
 logger = logging.getLogger(__name__)
 
 # Per-file threading locks (prevents in-process races; flock handles cross-process)
@@ -24,6 +27,24 @@ def _get_file_lock(filepath: Path) -> threading.Lock:
         return _file_locks[key]
 
 
+def _advisory_failed(what: str, entity: str, error: BaseException) -> None:
+    """An ADVISORY part of the guard failed (flags, result dedup, validation stats): the write
+    decision is unaffected, but the failure is counted and said once per (what, entity).
+    """
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "file_lock",
+        "advisory_failed",
+        key=(what, entity),
+        what=what,
+        entity=entity,
+        error=type(error).__name__,
+        note=f"The write went ahead without its {what}. Fix the error (run the step locally "
+        "with DEBUG logging for the traceback); the next write of the record redoes it",
+    )
+
+
 def _annotate_semantic_flags(filepath: Path, data: Any) -> None:
     """Attach advisory semantic quality flags to an entity record (fail-safe, additive, content
     never altered). Shared by the write guard and the locked_json read-modify-write path so both
@@ -35,8 +56,8 @@ def _annotate_semantic_flags(filepath: Path, data: Any) -> None:
         from src.utils.semantic_flags import annotate as _annotate_flags
 
         _annotate_flags(_resolve_entity_type(filepath), data)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001 - advisory: never changes the write decision
+        _advisory_failed("semantic_flags", filepath.parent.name, e)
 
 
 def _atomic_write_json(filepath: Path, data: Any) -> None:
@@ -59,7 +80,14 @@ def _atomic_write_json(filepath: Path, data: Any) -> None:
             _os.unlink(tname)
         from src.utils.observe import observe_warn
 
-        observe_warn("locked_json", "save_failed", file=str(filepath), err=str(_se))
+        observe_warn(
+            "locked_json",
+            "save_failed",
+            file=filepath.name,
+            error=type(_se).__name__,
+            note="The write did not happen (the previous file is intact). Check disk space and "
+            "permissions in the output directory, then re-run the step",
+        )
         raise
 
 
@@ -71,9 +99,18 @@ def _guarded_save(filepath: Path, new_data: Any) -> bool:
     batch_parallel) previously called only _annotate_semantic_flags here, bypassing validation so a
     merge that dropped a required field was persisted unguarded."""
     if not _validate_entity(filepath, new_data):
-        logger.warning(
-            "OBSERV locked_json.blocked_schema_invalid file=%s — merge NOT persisted",
-            filepath,
+        from src.utils.observe import observe_error
+
+        # loud HERE, whatever the caller does with False (most read-modify-write callers ignore
+        # it): the record keeps its previous content and this update is lost
+        observe_error(
+            "locked_json",
+            "update_refused",
+            entity=filepath.parent.name,
+            file=filepath.name,
+            note="An update to a stored record was refused by the write guard, so the record "
+            "keeps its previous content and this update is lost. The BLOCKED line just before "
+            "names the field; fix the writer, then re-run the step",
         )
         return False
     # Stamp metadata ONLY for a KNOWN entity record (a non-entity bookkeeping/index file must
@@ -88,9 +125,175 @@ def _guarded_save(filepath: Path, new_data: Any) -> bool:
         if entity:
             inject_metadata(new_data, entity=entity)
     except Exception as e:  # noqa: BLE001 - stamping must never block a validated write
-        logger.debug("locked_json metadata stamp skipped for %s: %s", filepath, e)
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "locked_json",
+            "stamp_failed",
+            key=(filepath.parent.name,),
+            file=filepath.name,
+            error=type(e).__name__,
+            note="A validated record was written WITHOUT its _schema_version/_last_updated "
+            "stamp. Fix the error, then re-run the step (the next write stamps it)",
+        )
     _atomic_write_json(filepath, new_data)
     return True
+
+
+def _read_for_update(filepath: Path) -> Any:
+    """The current JSON of a file about to be read-modify-written (the caller holds its lock).
+
+    * missing, or only whitespace: ``{}`` (a new file);
+    * a corrupt RECORD (not text / not JSON): ``RecordCorrupt``, reported once
+      (``entity_records.report_corrupt``: the book is held at the end of the run). The file is
+      left as it is: reading it as ``{}`` made the caller's ``save()`` replace the record;
+    * a corrupt non-record file (an index, a review queue: rebuilt by its writers): moved aside to
+      ``.<name>.corrupt-<UTC>`` next to it, alerted, then ``{}`` - nothing is overwritten;
+    * any other OSError (disk): raised - an unreadable file is never read as empty.
+    """
+    from src.utils.entity_records import is_record_file, read_record, report_corrupt
+    from src.utils.stop_cause import RecordCorrupt
+
+    if not filepath.exists():
+        return {}
+    try:
+        return read_record(filepath)
+    except RecordCorrupt as e:
+        if not filepath.read_bytes().strip():
+            if is_record_file(filepath):
+                _say_empty_record(filepath)
+            return {}
+        if is_record_file(filepath):
+            report_corrupt(
+                filepath,
+                "locked_json",
+                e,
+                note=(
+                    "A stored record cannot be read, so the update to it was refused and the "
+                    "file left as it is; the book is held at the end of the run. Repair or "
+                    "delete the file (and its S3 copy), then resume the book"
+                ),
+            )
+            raise
+        return _set_aside(filepath, e)
+
+
+def _say_empty_record(filepath: Path) -> None:
+    """An EMPTY record file is read as a new record (the writers never leave one: their writes are
+    atomic), so its earlier content, if any, is gone: said, counted per entity."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "locked_json",
+        "empty_record",
+        key=(filepath.parent.name,),
+        file=filepath.name,
+        note="A record file was empty and is rebuilt from this update only. If it held data, "
+        "restore it from its S3 copy (versioned bucket) before the next sync overwrites it",
+    )
+
+
+def _set_aside(filepath: Path, error: BaseException) -> Dict[str, Any]:
+    """Move a corrupt non-record file aside (kept for repair) and start it afresh."""
+    import datetime as _dt
+    import os as _os
+
+    from src.utils.observe import observe_error
+
+    stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    kept = filepath.with_name(f".{filepath.name}.corrupt-{stamp}")
+    _os.replace(filepath, kept)
+    observe_error(
+        "locked_json",
+        "corrupt_file_set_aside",
+        file=f"{filepath.parent.name}/{filepath.name}",
+        kept=kept.name,
+        reason=type(error.__cause__ or error).__name__,
+        note=(
+            "The file was not valid JSON, so it was moved aside and started afresh. Copy any "
+            "entries it held from the set-aside file back into it (or re-run the step that "
+            "builds it), then delete the set-aside file"
+        ),
+    )
+    return {}
+
+
+def is_local_artifact(path: Path) -> bool:
+    """A file the writers leave beside the data that must never be synced or read as data: a
+    temp file mid-write (``*.tmp``) or a lock sidecar (``<file>.lock``, ``_exclusive``).
+    """
+    name = Path(path).name
+    return name.endswith(".tmp") or name.endswith(".lock")
+
+
+# The paths each thread holds the exclusive lock of: a writer called while its own thread already
+# holds the path (write_json_with_lock inside locked_json) must not wait on itself - the thread lock
+# is not re-entrant and a second flock on a new descriptor blocks even in the same process.
+_held = threading.local()
+
+
+@contextmanager
+def _exclusive(filepath: Path, reentrant: bool = True):
+    """Hold ``filepath``'s exclusive lock: a per-path threading lock (in-process) + flock on a
+    sidecar ``<path>.lock`` (cross-process; Linux/macOS, threading lock only elsewhere). The ONE
+    lock for every writer (``locked_json``, ``write_json_with_lock``). Re-entrant per thread.
+
+    Cross-process mutual exclusion is held on a STABLE sidecar lockfile that is NEVER renamed or
+    unlinked - NOT on the data file's fd. The data write goes through _atomic_write_json (temp +
+    os.replace), which swaps in a NEW inode; a flock held on the data fd would protect only the old,
+    now-unlinked inode, so a second process could acquire an UNCONTENDED lock on the replaced file
+    and the read-modify-write lost-update race would reappear (§1.0d). The data file is never opened
+    with a truncating mode.
+
+    ``reentrant=False`` (``locked_json``): a nested read-modify-write of a path this thread is
+    already updating is a bug (the outer save would overwrite the inner one), so it raises.
+    """
+    key = str(filepath.resolve())
+    held = getattr(_held, "paths", None)
+    if held is None:
+        held = _held.paths = set()
+    if key in held:
+        if not reentrant:
+            raise RuntimeError(
+                f"nested locked_json of {filepath.name}: the outer save would overwrite the "
+                "inner update"
+            )
+        yield
+        return
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    with _get_file_lock(filepath):
+        held.add(key)
+        try:
+            if platform.system() in ("Linux", "Darwin"):
+                import fcntl
+
+                lock_path = filepath.with_name(filepath.name + ".lock")
+                with open(
+                    lock_path, "a+", encoding="utf-8"
+                ) as lf:  # O_CREAT, no truncate
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            else:
+                _say_thread_lock_only()
+                yield
+        finally:
+            held.discard(key)
+
+
+def _say_thread_lock_only() -> None:
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "file_lock",
+        "no_cross_process_lock",
+        key=(platform.system(),),
+        every=10_000,
+        note="This platform has no flock: writers are locked within this process only, so two "
+        "processes writing the same record can lose an update. Run one writer process here",
+    )
 
 
 @contextmanager
@@ -102,101 +305,98 @@ def locked_json(filepath: Path):
             data["events"].append(new_event)
             save(data)
 
-    If the file doesn't exist, data is an empty dict.
-    Uses threading lock (in-process) + flock (cross-process) for full safety.
+    If the file doesn't exist, data is an empty dict. A corrupt file is never read as empty
+    (``_read_for_update``): a record raises ``RecordCorrupt``, another file is set aside first.
+    The data is read only after the lock is held (``_exclusive``).
     """
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    thread_lock = _get_file_lock(filepath)
-    system = platform.system()
+    with _exclusive(filepath, reentrant=False):
+        data = _read_for_update(filepath)
 
-    thread_lock.acquire()
-    try:
-        if system in ("Linux", "Darwin"):
-            import fcntl
+        def save(new_data):
+            return _guarded_save(filepath, new_data)
 
-            # Cross-process mutual exclusion is held on a STABLE sidecar lockfile (<path>.lock)
-            # that is NEVER renamed or unlinked — NOT on the data file's fd. The data write goes
-            # through _atomic_write_json (temp + os.replace), which swaps in a NEW inode; a flock
-            # held on the data fd would protect only the old, now-unlinked inode, so a second
-            # process could acquire an UNCONTENDED lock on the freshly-replaced file and the
-            # read-modify-write lost-update race would reappear (§1.0d regression from the
-            # atomic-write change). Locking the sidecar keeps the lock identity stable across the
-            # replace. We also NEVER open the data file with a truncating mode (the old "w+"
-            # create path zeroed a concurrently-created file BEFORE the lock was held).
-            lock_path = filepath.with_name(filepath.name + ".lock")
-            lf = open(lock_path, "a+", encoding="utf-8")  # O_CREAT, no truncate
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-                # Read the current data ONLY after the exclusive lock is held (no truncation).
-                data: Dict[str, Any] = {}
-                if filepath.exists():
-                    try:
-                        with open(filepath, encoding="utf-8") as df:
-                            content = df.read()
-                        data = json.loads(content) if content.strip() else {}
-                    except (OSError, json.JSONDecodeError):
-                        data = {}
-
-                def save(new_data):
-                    return _guarded_save(filepath, new_data)
-
-                yield data, save
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-                lf.close()
-        else:
-            # Fallback: threading lock only (no cross-process safety)
-            data = {}
-            if filepath.exists():
-                with open(filepath, encoding="utf-8") as f:
-                    data = json.load(f)
-
-            def save(new_data):
-                return _guarded_save(filepath, new_data)
-
-            yield data, save
-    finally:
-        thread_lock.release()
+        yield data, save
 
 
-# Required fields per entity type (directory name → field list)
-_REQUIRED_FIELDS: Dict[str, list] = {
-    "people": ["PersonID", "name"],
-    "people_groups": ["GroupID", "group_name"],
-    "places": ["PlaceID"],
-    "dates": ["DateID", "date_start"],
-    "equipment": ["EquipmentID", "common_name"],
-    "weather": ["WeatherID"],
-    "casualties": ["CasualtyID"],
-    "logistics": ["LogisticsID"],
-}
+def _repair_empty_ulids(data: Any, left: Optional[list] = None) -> list:
+    """Mint a fresh ULID for an EMPTY-STRING mention id (a key ending ``MentionID``), in place.
 
-
-def _repair_empty_ulids(data: Any) -> None:
-    """Recursively replace EMPTY-STRING values on ``*ID``/``*_id`` keys with a fresh ULID,
-    in place. Only empty strings are touched — never a non-empty value (so real/merged IDs are
-    preserved) and never ``None`` (nullable fields keep their null). This repairs exactly the
-    empty-ULID write bug without the merge-breaking side effect of regenerating malformed IDs.
+    A mention id is the mention's OWN identity (minted per statement, deduplicated by
+    ``entity_records.mention_identity``, never referenced from elsewhere), so filling an empty one
+    loses nothing. Every OTHER empty ``*ID`` / ``*_id`` value is a reference (``EventID``,
+    ``Sub-eventID``, ``PlaceID`` in a mention, ...) or a record's primary key
+    (``_repair_primary_key`` handles that, for schema-enforced entities): a random id there is a
+    valid-looking pointer to nothing, so it is LEFT as it is and its key returned (the schema then
+    decides, and the caller reports it). Never touches a non-empty value or ``None``.
     """
+    left = [] if left is None else left
+    if isinstance(data, list):
+        for item in data:
+            _repair_empty_ulids(item, left)
+    elif isinstance(data, dict):
+        for key, value in data.items():
+            if _is_empty_id(key, value):
+                _fill_or_leave(data, key, left)
+            elif isinstance(value, (dict, list)):
+                _repair_empty_ulids(value, left)
+    return left
+
+
+def _is_empty_id(key: str, value: Any) -> bool:
+    return value == "" and (key.endswith("ID") or key.endswith("_id"))
+
+
+def _fill_or_leave(data: Dict[str, Any], key: str, left: list) -> None:
+    """Fill an empty mention id (its own identity); note any other empty id (a reference)."""
     import ulid
 
-    if isinstance(data, dict):
-        for key, value in data.items():
-            if (
-                (key.endswith("ID") or key.endswith("_id"))
-                and isinstance(value, str)
-                and value == ""
-            ):
-                data[key] = str(ulid.new())
-            elif isinstance(value, (dict, list)):
-                _repair_empty_ulids(value)
-    elif isinstance(data, list):
-        for item in data:
-            _repair_empty_ulids(item)
+    if key.endswith("MentionID"):
+        data[key] = str(ulid.new())
+    else:
+        left.append(key)
 
 
-# ULID pattern: single source of truth (src.schemas.ULID_REGEX).
-from src.schemas import ULID_REGEX as _ULID_RE
+def _repair_failed(
+    repair: str, entity_type: str, filepath: Path, error: BaseException
+) -> None:
+    """A write-time self-heal crashed: the record goes on to the schema check unrepaired."""
+    from src.utils.observe import observe_warn
+
+    logger.warning(
+        "write guard repair %s failed for %s", repair, filepath, exc_info=error
+    )
+    observe_warn(
+        "file_lock",
+        "repair_failed",
+        repair=repair,
+        entity=entity_type,
+        file=filepath.name,
+        error=type(error).__name__,
+        note=(
+            "A write-time repair crashed (traceback logged just before this line); the schema "
+            "check still ran on the unrepaired record. Fix the error, then re-run the step"
+        ),
+    )
+
+
+def _report_empty_ids(entity_type: str, filepath: Path, keys: list) -> None:
+    """One counted warning per (entity, field) whose empty id was left as it is (not invented)."""
+    from src.utils.observe import observe_warn_counted
+
+    for key in sorted(set(keys)):
+        observe_warn_counted(
+            "file_lock",
+            "empty_reference_id",
+            key=(entity_type, key),
+            entity=entity_type,
+            field=key,
+            file=filepath.name,
+            note=(
+                "A record was written with an empty id reference (no id is invented for it). "
+                "Find the writer of this field (the step that last wrote the file) and make it "
+                "set the real id or omit the field, then re-run that step"
+            ),
+        )
 
 
 def _repair_primary_key(entity_type: str, data: Dict[str, Any], filepath: Path) -> None:
@@ -217,15 +417,51 @@ def _repair_primary_key(entity_type: str, data: Dict[str, Any], filepath: Path) 
         val = data.get(pk)
         if not isinstance(val, str) or not _ULID_RE.match(val):
             data[pk] = str(ulid.new())
-            logger.warning(
-                "Auto-repaired %s %s (%s): minted a fresh ULID for a missing/invalid "
-                "primary key (self-identity — no reanalysis needed)",
-                entity_type,
-                pk,
-                filepath.name,
-            )
-    except Exception:  # noqa: BLE001 - best-effort; never block on the repair itself
-        pass
+            _report_rekey(entity_type, pk, filepath, val, data[pk])
+    except Exception as e:  # noqa: BLE001 - best-effort; the schema check still runs
+        _repair_failed("primary_key", entity_type, filepath, e)
+
+
+def _report_rekey(
+    entity_type: str, pk: str, filepath: Path, old: Any, new: str
+) -> None:
+    """A record got a fresh primary key. A missing/empty one loses nothing; a MALFORMED one may be
+    referenced elsewhere under its old value, so the old and new values are both said.
+    """
+    from src.utils.observe import observe_warn, observe_warn_counted
+
+    if old in (None, ""):
+        observe_warn_counted(
+            "file_lock",
+            "primary_key_minted",
+            key=(entity_type,),
+            entity=entity_type,
+            field=pk,
+            file=filepath.name,
+            note="A record without its primary key got a fresh ULID (its own identity; nothing "
+            "referenced it). Find why its writer left it out if this repeats",
+        )
+        return
+    from src.utils.observe import observe_error
+
+    # the file name carries the old id too: the name->id indexes now disagree with the record
+    in_name = isinstance(old, str) and bool(old) and old in filepath.stem
+    (observe_error if in_name else observe_warn)(
+        "file_lock",
+        "primary_key_rekeyed",
+        entity=entity_type,
+        field=pk,
+        file=filepath.name,
+        old=str(old)[:60],
+        new=new,
+        note="A malformed primary key was replaced. Anything that still holds the OLD value "
+        "points at nothing: search output/ for it and repoint it to the new id"
+        + (
+            "; RENAME this file to carry the new id (its name has the old one)"
+            if in_name
+            else ""
+        ),
+    )
 
 
 def _repair_schema_version(
@@ -260,8 +496,37 @@ def _repair_schema_version(
                 declared,
                 target,
             )
-    except Exception:  # noqa: BLE001 - best-effort; never block on the repair itself
-        pass
+    except Exception as e:  # noqa: BLE001 - best-effort; the schema check still runs
+        _repair_failed("schema_version", entity_type, filepath, e)
+
+
+def _prepare_record(entity_type: str, filepath: Path, data: Dict[str, Any]) -> None:
+    """The guard's in-place preparation before the schema check: fill empty mention ids (and
+    report empty references), attach the advisory semantic flags, and de-duplicate result lists.
+    None of it changes the allow/block decision; each failure is said."""
+    try:
+        empty = _repair_empty_ulids(data)
+        if empty:
+            _report_empty_ids(entity_type, filepath, empty)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - repair is best-effort; the schema still checks
+        _repair_failed("empty_mention_ids", entity_type, filepath, e)
+
+    # Advisory semantic quality flags (ocean coords, out-of-window dates, unresolvable citations):
+    # observability only - they never alter content fields.
+    _annotate_semantic_flags(filepath, data)
+
+    # Centralized result de-duplication (RESULT_DEDUP_DESIGN.md): collapse duplicate result-list
+    # entries by SOURCE-URL identity (upsert: refresh checked_at + safe-merge, never downgrade;
+    # different URLs preserved = corroboration) uniformly for every entity.
+    try:
+        from src.utils.result_dedup import dedup_entity as _dedup_entity
+
+        if entity_type:
+            _dedup_entity(data, entity_type)
+    except Exception as e:  # noqa: BLE001 - dedup must never block a write
+        _advisory_failed("result_dedup", entity_type, e)
 
 
 def _validate_entity(
@@ -272,8 +537,9 @@ def _validate_entity(
     Resolves the entity from the output path, repairs empty/None/invalid ULID fields, then
     jsonschema-validates against the enforced schema (version-aware). On a genuine schema
     violation it LOGS (path + validator keyword only, never record values) and returns False
-    (BLOCK the write). Fail-safe: returns True when the entity/schema/validator is unavailable
-    or the file is a non-entity file. Validation is UNCONDITIONAL — there is no opt-out env.
+    (BLOCK the write). Returns True for a non-entity file or an entity with no enforced schema;
+    False (refused, alerted) when the schema or validator itself fails. Validation is
+    UNCONDITIONAL — there is no opt-out env.
 
     ``record_stats``: when False, outcomes are NOT fed to the validation-stats catcher — used by
     pre-write checks so the subsequent real write is the single recording point (no double-count).
@@ -281,35 +547,14 @@ def _validate_entity(
     if _is_non_entity_file(filepath):
         return True
     entity_type = _resolve_entity_type(filepath)
-
-    try:
-        _repair_empty_ulids(data)
-    except Exception:  # noqa: BLE001 - repair is best-effort
-        pass
-
-    # Attach advisory semantic quality flags (ocean coords, out-of-window dates, unresolvable
-    # citations, ...). Additive + fail-safe: flags are observability only — they never alter
-    # content fields and never change this guard's allow/block decision.
-    _annotate_semantic_flags(filepath, data)
-
-    # Centralized, schema-consistent result de-duplication (RESULT_DEDUP_DESIGN.md):
-    # collapse duplicate result-list entries by SOURCE-URL identity (upsert: refresh
-    # checked_at + safe-merge, never downgrade; different URLs preserved = corroboration)
-    # uniformly for every entity. Additive + fail-safe (never raises, leaves data intact
-    # on error) — so "don't repeat JSON results" behaves identically across all schemas.
-    try:
-        from src.utils.result_dedup import dedup_entity as _dedup_entity
-
-        if entity_type:
-            _dedup_entity(data, entity_type)
-    except Exception:  # noqa: BLE001 - dedup must never block a write
-        pass
-
-    schema = _schema_for_entity(entity_type, filepath, data)
+    _prepare_record(entity_type, filepath, data)
+    schema = _schema_for_entity(entity_type, filepath)
+    if schema is _GUARD_BROKEN:
+        if record_stats:
+            _record_stat(entity_type, "block", "guard_failed", "unknown")
+        return False
     if schema is None:
-        return (
-            True  # not a schema-enforced entity (fail-safe) — legacy warn already done
-        )
+        return True  # not a schema-enforced entity
 
     # Auto-repair a missing/empty/malformed PRIMARY-KEY ULID. The PK (PersonID/PlaceID/…) is the
     # record's OWN identity, minted locally (str(ulid.new())) — it is NOT a reference to another
@@ -327,7 +572,11 @@ def _validate_entity(
     # legitimately-OLD version (<= target) is left intact so the real upgrade/old-record path runs.
     _repair_schema_version(entity_type, data, filepath)
 
-    status, target = _version_status(data, entity_type)
+    status, target = _version_status(data, entity_type, filepath)
+    if status == "guard_failed":
+        if record_stats:
+            _record_stat(entity_type, "block", "guard_failed", "unknown")
+        return False
     if status == "future":
         logger.warning(
             "Allowing %s write (%s) AS-IS: record schema %s is NEWER than target %s",
@@ -354,8 +603,8 @@ def _record_stat(
         from src.utils.validation_stats import record_validation
 
         record_validation(entity, outcome, keyword, version_state)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001 - telemetry must never break the guard
+        _advisory_failed("validation_stats", entity, e)
 
 
 def _record_record_quality(
@@ -367,8 +616,8 @@ def _record_record_quality(
         from src.utils.validation_stats import record_record_quality
 
         record_record_quality(entity, data, version_state)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001 - telemetry must never break the guard
+        _advisory_failed("record_quality_stats", entity, e)
 
 
 def _is_non_entity_file(filepath: Path) -> bool:
@@ -419,36 +668,70 @@ def _resolve_entity_type(filepath: Path) -> str:
     return parent
 
 
-def _schema_for_entity(entity_type: str, filepath: Path, data: Dict[str, Any]):
+_guard_failures: set = set()  # (check, entity) whose traceback was logged
+# _schema_for_entity's answer when the guard itself failed (registry/schema could not load): the
+# write is BLOCKED, never let through unchecked.
+_GUARD_BROKEN: Dict[str, Any] = {}
+
+
+def _guard_failed(
+    check: str, entity_type: str, filepath: Path, error: BaseException
+) -> None:
+    """The write guard could not run one of its checks: the write is refused (loud, actionable).
+    Logged with the traceback so the cause is in the log the note points to."""
+    from src.utils.observe import observe_error
+
+    with _file_locks_guard:
+        first = (check, entity_type) not in _guard_failures
+        _guard_failures.add((check, entity_type))
+    # the traceback once per (check, entity): a broken schema fails every write of the entity
+    logger.error(
+        "write guard %s failed for %s",
+        check,
+        filepath.name,
+        exc_info=error if first else None,
+    )
+    observe_error(
+        "file_lock",
+        "guard_failed",
+        check=check,
+        entity=entity_type,
+        file=filepath.name,
+        error=type(error).__name__,
+        note=(
+            "The write guard could not check this record, so the write was REFUSED (nothing "
+            "was written). Fix the error in the traceback logged with the first "
+            "'write guard <check> failed' line (a schema or registry bug), then re-run the step"
+        ),
+    )
+
+
+def _schema_for_entity(entity_type: str, filepath: Path):
     """Return the enforced schema dict for an entity, or None if it is not a schema-enforced
-    entity (in which case a legacy required-field warning is emitted). Fail-safe: None on error.
+    entity. ``_GUARD_BROKEN`` when the
+    registry or the schema cannot be loaded: the caller refuses the write.
     """
     try:
         from src.schemas.entity_registry import ENTITY_REGISTRY, load_schema
 
         spec = next((s for s in ENTITY_REGISTRY if s.name == entity_type), None)
         if spec is None:
-            required = _REQUIRED_FIELDS.get(entity_type)
-            if required:
-                missing = [f for f in required if not data.get(f)]
-                if missing:
-                    logger.warning(
-                        "Entity validation: %s missing required fields %s",
-                        filepath.name,
-                        missing,
-                    )
-            return None
+            return None  # not a schema-enforced entity
         return load_schema(spec)
-    except Exception:  # noqa: BLE001 - registry/schema unavailable -> allow write
-        return None
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - registry/schema unavailable -> refuse the write
+        _guard_failed("schema_load", entity_type, filepath, e)
+        return _GUARD_BROKEN
 
 
-def _version_status(data: Dict[str, Any], entity_type: str):
+def _version_status(data: Dict[str, Any], entity_type: str, filepath: Path):
     """Resolve the version-aware status via schema_contract, applying the version-less rule.
 
     Returns (status, target). On 'upgraded', `data` is updated in place with the upgraded
     record so the upgraded form is what gets persisted. A record with NO declared
     _schema_version is treated as 'ok' (strict) — it is malformed, not legitimately old.
+    ``("guard_failed", "")`` when the contract itself fails (the caller refuses the write).
     """
     try:
         from src.schemas import entity_version
@@ -456,8 +739,9 @@ def _version_status(data: Dict[str, Any], entity_type: str):
 
         target = entity_version(entity_type)
         record, status = read_record(data, target, strict=False)
-    except Exception:  # noqa: BLE001 - contract unavailable -> treat as current ("ok")
-        return "ok", ""
+    except Exception as e:  # noqa: BLE001 - the contract is part of the guard: refuse
+        _guard_failed("version_contract", entity_type, filepath, e)
+        return "guard_failed", ""
 
     declared_version = str(data.get("_schema_version", "")).strip()
     if status == "needs_upgrade" and not declared_version:
@@ -468,11 +752,12 @@ def _version_status(data: Dict[str, Any], entity_type: str):
     return status, target
 
 
-def _has_identity_floor(entity_type: str, data: Dict[str, Any]) -> bool:
+def _has_identity_floor(entity_type: str, data: Dict[str, Any], filepath: Path) -> bool:
     """The non-negotiable identity invariant that applies to EVERY schema version: the entity's
     primary-key ID must be present + non-empty. A record missing its PK is corrupt regardless of
     version (the PK was never a newly-added field), so the lenient 'needs_upgrade' path must NOT
-    excuse it. Returns True if the identity floor holds (or the entity has no required_id).
+    excuse it. Returns True if the identity floor holds (or the entity has no required_id);
+    False (refuse, alerted) when the check itself fails.
     """
     try:
         from src.schemas.entity_registry import ENTITY_REGISTRY
@@ -481,10 +766,9 @@ def _has_identity_floor(entity_type: str, data: Dict[str, Any]) -> bool:
         if spec is None or not spec.required_id:
             return True
         return bool(data.get(spec.required_id))
-    except (
-        Exception
-    ):  # noqa: BLE001 - fail-safe: don't let the floor-check itself block
-        return True
+    except Exception as e:  # noqa: BLE001 - the floor cannot be shown to hold: refuse
+        _guard_failed("identity_floor", entity_type, filepath, e)
+        return False
 
 
 def _run_schema_validation(
@@ -517,8 +801,13 @@ def _run_schema_validation(
         return _handle_schema_validation_error(
             e, data, entity_type, filepath, status, target, record_stats
         )
-    except Exception:  # noqa: BLE001 - validator error -> fail-safe allow
-        return True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - the validator itself failed: refuse, never allow unchecked
+        _guard_failed("validate", entity_type, filepath, e)
+        if record_stats:
+            _record_stat(entity_type, "block", "guard_failed", status)
+        return False
 
 
 def _bibliography_alt_title_ok(
@@ -568,7 +857,7 @@ def _handle_schema_validation_error(
         extras = _re.findall(r"'([^']+)'", str(getattr(e, "message", "")))
         if extras:
             reason = f"additionalProperties at {loc}: unexpected {extras}"
-    if status == "needs_upgrade" and _has_identity_floor(entity_type, data):
+    if status == "needs_upgrade" and _has_identity_floor(entity_type, data, filepath):
         logger.warning(
             "Allowing pre-%s %s write (%s) despite current-schema violation (%s): "
             "no registered upgrader — needs targeted reprocess/upgrade",
@@ -581,39 +870,18 @@ def _handle_schema_validation_error(
             _record_stat(entity_type, "allow_warn", str(e.validator), "needs_upgrade")
             _record_record_quality(entity_type, data, "needs_upgrade")
         return True
+    from src.utils.observe import _safe
+
+    # reason carries model-supplied key names: one sanitized token, so it cannot forge a line
     logger.error(
         "BLOCKED schema-invalid %s write (%s): %s",
         entity_type,
         filepath.name,
-        reason,
+        _safe(reason, 300),
     )
     if record_stats:
         _record_stat(entity_type, "block", str(e.validator), status)
     return False
-
-
-def _legacy_required_check(filepath: Path, data: Dict[str, Any]) -> None:
-    """Deprecated: superseded by the schema-aware _validate_entity guard."""
-    # Skip non-entity files (metadata, indexes, reports, tracking)
-    if filepath.name in (
-        "index.json",
-        "duplicate_report.json",
-        "not_duplicates.json",
-        "not_people.json",
-        "not_related.json",
-    ) or filepath.name.startswith("."):
-        return
-    entity_type = filepath.parent.name
-    required = _REQUIRED_FIELDS.get(entity_type)
-    if not required:
-        return
-    missing = [f for f in required if not data.get(f)]
-    if missing:
-        logger.warning(
-            "Entity validation: %s missing required fields %s",
-            filepath.name,
-            missing,
-        )
 
 
 def write_json_with_lock(
@@ -644,25 +912,29 @@ def write_json_with_lock(
     elif not _is_non_entity_file(filepath):
         inject_metadata(data)  # unknown location: prior fallback (minimum version)
     filepath.parent.mkdir(parents=True, exist_ok=True)
-
-    # Disk space check (local mode only — skip in /tmp/pipeline ECS workdir)
-    if not str(filepath).startswith(
-        "/tmp/"
-    ):  # nosec B108 -- path prefix check, not temp-file use
-        import shutil
-
-        free = shutil.disk_usage(filepath.parent).free
-        if free < 50 * 1024 * 1024:  # 50MB threshold
-            raise OSError(
-                f"Low disk space ({free // 1024 // 1024}MB free) — aborting write to {filepath.name}"
-            )
-
-    # Crash-atomic + durable write (temp + fsync + os.replace). Shared with locked_json via
-    # _atomic_write_json — the previous inline block omitted fsync, so a host crash between replace
-    # and the OS data flush could leave a zero-length/partial renamed file.
-    _atomic_write_json(filepath, data)
-
+    _check_disk_space(filepath)
+    # Under the SAME exclusive lock as locked_json (it took none before, so a write could land in
+    # the middle of another writer's read-modify-write and be overwritten by it), then the
+    # crash-atomic + durable write (temp + fsync + os.replace) shared with locked_json.
+    with _exclusive(filepath):
+        _atomic_write_json(filepath, data)
     return True
+
+
+_MIN_FREE_BYTES = 50 * 1024 * 1024
+
+
+def _check_disk_space(filepath: Path) -> None:
+    """Refuse a write with under 50 MB free (a full disk truncates the temp file). Checked on
+    every path: it used to skip anything under /tmp, which is where the ECS task writes.
+    """
+    import shutil
+
+    free = shutil.disk_usage(filepath.parent).free
+    if free < _MIN_FREE_BYTES:
+        raise OSError(
+            f"Low disk space ({free // 1024 // 1024}MB free) — aborting write to {filepath.name}"
+        )
 
 
 # Phase-1 parse: a chapter is useless with no readable paragraphs. Below this -> allow_empty flag
@@ -685,38 +957,31 @@ def guard_parsed_content(name: str, data: Dict[str, Any]) -> bool:
     """Validate + flag Phase-1 parsed content (shared by the local AND S3/Lambda writers so there
     is ONE validation definition). Returns False if schema-INVALID (caller must NOT persist it),
     True otherwise. Records block/allow/allow_empty to the catcher under entity ``parsed``. ``name``
-    is a basename for the log (never content). Fail-safe: a validator/import error returns True
-    (never lose a parse to a telemetry bug)."""
-    try:
-        import jsonschema
+    is a basename for the log (never content). A validator/import error REFUSES the parse
+    (alerted, ``_guard_failed``) like the entity guard: a re-parse is local and idempotent, an
+    unchecked parse is not recoverable downstream."""
+    import jsonschema
 
+    try:
         from src.schemas.parsed_output import PARSED_OUTPUT_SCHEMA
 
-        try:
-            jsonschema.validate(data, PARSED_OUTPUT_SCHEMA)
-        except jsonschema.ValidationError as e:
-            loc = "/".join(str(p) for p in e.absolute_path) or "<root>"
-            logger.error(
-                "BLOCKED invalid parsed output (%s): %s at %s", name, e.validator, loc
-            )
-            _record_stat("parsed", "block", str(e.validator), "ok")
-            return False
-        if _usable_paragraph_count(data) < _PARSED_MIN_PARAGRAPHS:
-            _record_stat("parsed", "allow_empty", "below_floor", "ok")
-        else:
-            _record_stat("parsed", "allow", None, "ok")
-    except (
-        Exception
-    ) as _e:  # noqa: BLE001 - validation/telemetry must never lose a parse
-        # Behavior unchanged (still allow the parse through), but make the
-        # swallow VISIBLE so a systematic validator/import failure that lets
-        # garbage past the guard isn't silent.
-        logger.warning(
-            "guard_parsed_content swallowed validation error for %s: %s "
-            "(allowing parse through fail-safe)",
-            name,
-            _e,
+        jsonschema.validate(data, PARSED_OUTPUT_SCHEMA)
+    except jsonschema.ValidationError as e:
+        loc = "/".join(str(p) for p in e.absolute_path) or "<root>"
+        logger.error(
+            "BLOCKED invalid parsed output (%s): %s at %s", name, e.validator, loc
         )
+        _record_stat("parsed", "block", str(e.validator), "ok")
+        return False
+    except Exception as e:  # noqa: BLE001 - the guard could not check: refuse
+        _guard_failed("parsed_validate", "parsed", Path(name), e)
+        _record_stat("parsed", "block", "guard_failed", "ok")
+        return False
+    # the stats are advisory: _record_stat absorbs (and says) its own failures
+    if _usable_paragraph_count(data) < _PARSED_MIN_PARAGRAPHS:
+        _record_stat("parsed", "allow_empty", "below_floor", "ok")
+    else:
+        _record_stat("parsed", "allow", None, "ok")
     return True
 
 
@@ -725,56 +990,11 @@ def write_parsed_with_guard(filepath: Path, data: Dict[str, Any]) -> bool:
     atomic write. Returns True if written, False if BLOCKED (garbage not persisted). The S3/Lambda
     path calls guard_parsed_content() directly before its own storage.write_json — same validation.
     Deliberately omits the low-disk pre-check + flock of write_json_with_lock (single producer per
-    parsed path, re-parse idempotent → entity-grade locking unnecessary)."""
+    parsed path, re-parse idempotent → entity-grade locking unnecessary); the write itself is the
+    shared crash-atomic one."""
     if not guard_parsed_content(filepath.name, data):
         return False
 
     filepath.parent.mkdir(parents=True, exist_ok=True)
-    import os as _os
-    import tempfile
-
-    tmp_fd, tmp_path = tempfile.mkstemp(
-        dir=filepath.parent, suffix=".tmp", prefix=filepath.stem
-    )
-    try:
-        with _os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        _os.replace(tmp_path, filepath)
-    except Exception:
-        try:
-            Path(tmp_path).unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001
-            pass
-        raise
+    _atomic_write_json(filepath, data)
     return True
-
-
-def read_json_with_lock(filepath: Path) -> Dict[str, Any]:
-    """Read JSON file with file locking for concurrent access."""
-    if not filepath.exists():
-        return {}
-
-    system = platform.system()
-
-    if system in ("Linux", "Darwin"):  # Unix-like
-        import fcntl
-
-        with open(filepath, encoding="utf-8") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
-            try:
-                return json.load(f)
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-    elif system == "Windows":
-        import msvcrt  # type: ignore[import]
-
-        with open(filepath, encoding="utf-8") as f:
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
-            try:
-                return json.load(f)
-            finally:
-                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-    else:
-        # Fallback: no locking
-        with open(filepath, encoding="utf-8") as f:
-            return json.load(f)

@@ -57,7 +57,9 @@ def test_a_miss_in_batch_mode_is_queued_with_the_image_and_never_called_live(
 
 def test_the_url_variant_fetches_safely_then_queues(client, monkeypatch):
     monkeypatch.setattr(
-        client, "_fetch_image_as_data_url", lambda url: "data:image/png;base64,AAAA"
+        client,
+        "_fetch_image_as_data_url",
+        lambda url, *_timeout: "data:image/png;base64,AAAA",
     )
     with pytest.raises(BatchModeCollecting):
         client.extract_json_with_image("p", "https://example.org/m.png")
@@ -65,7 +67,7 @@ def test_the_url_variant_fetches_safely_then_queues(client, monkeypatch):
 
 
 def test_a_blocked_image_is_an_error_not_a_queued_request(client, monkeypatch):
-    def blocked(url):
+    def blocked(url, *_timeout):
         raise GrokAPIError("Image fetch blocked (reason=ssrf_blocked)")
 
     monkeypatch.setattr(client, "_fetch_image_as_data_url", blocked)
@@ -248,7 +250,9 @@ def test_the_live_vision_call_uses_the_model_that_is_in_the_cache_key(
     monkeypatch.setattr(client, "_call_api", call)
     client.extract_json_with_image_base64("p", PNG, cache_type="vision_verification")
     monkeypatch.setattr(
-        client, "_fetch_image_as_data_url", lambda u: "data:image/png;base64,AA"
+        client,
+        "_fetch_image_as_data_url",
+        lambda u, *_timeout: "data:image/png;base64,AA",
     )
     client.extract_json_with_image(
         "p", "https://example.org/a.png", cache_type="unit_patch_vision"

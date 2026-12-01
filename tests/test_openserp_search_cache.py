@@ -92,7 +92,7 @@ def test_answers_keep_for_the_scraped_engine_window(serp, monkeypatch):
     from src.utils import search_cache
 
     kept = {}
-    real = search_cache._cache_backend
+    real = search_cache._get_backend()
 
     class _Spy:
         def get(self, k):
@@ -102,7 +102,7 @@ def test_answers_keep_for_the_scraped_engine_window(serp, monkeypatch):
             kept[k] = ttl_days
             real.put(k, v, ttl_days=ttl_days)
 
-    monkeypatch.setattr(search_cache, "_cache_backend", _Spy())
+    monkeypatch.setitem(search_cache._backend, "b", _Spy())
     oe._search_openserp("q", "http://serp")
     assert list(kept.values()) == [search_cache.scraped_ttl_days()]
 

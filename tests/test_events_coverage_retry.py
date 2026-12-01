@@ -112,8 +112,9 @@ def test_a_low_coverage_answer_is_rejected_evicted_kept_and_asked_again(
     assert kept["share"] == 0.15 and kept["uncovered"] == ["4-20"]
     # the complete answer is cached under the ORIGINAL request (with ITS identity), so a re-run is
     # served it
+    grok.answer_was_proven.assert_called_once()  # the re-ask's own proof decides the stamp
     grok.store_json_answer.assert_called_once_with(
-        first_prompt, "SYS", "events", FULL, temperature=0.1, book="B"
+        first_prompt, "SYS", "events", FULL, temperature=0.1, book="B", proven=True
     )
     saved, _ = _light["out"]
     assert len(saved["Event"]["Sub-events"]) == 2

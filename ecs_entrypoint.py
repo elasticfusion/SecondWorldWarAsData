@@ -15,6 +15,7 @@ from typing import Any, Dict, NoReturn, Optional, Union
 
 import boto3
 
+from src.utils.file_lock import is_local_artifact
 from src.utils.record_lock import WAIT_ENV as RECORD_LOCK_WAIT_ENV
 from src.utils.record_lock import RecordLockTimeout
 from src.utils.observe import (
@@ -692,8 +693,8 @@ def s3_sync_up(
             # not just files whose NAME contains "files").
             if any(pat in f.name or pat in rel.split("/") for pat in exclude):
                 continue
-            if f.suffix == ".tmp":
-                continue  # mid-write (write_json_with_lock), as the background sync skips it
+            if is_local_artifact(f):
+                continue  # mid-write temp file or lock sidecar, as the background sync skips them
             key = f"{prefix}/{rel}"
             if key in skip:
                 continue
@@ -872,8 +873,8 @@ class BackgroundSync:
                 continue
             if any(pat in f.name for pat in exclude):
                 continue
-            # Skip temp files (mid-write by write_json_with_lock)
-            if f.suffix == ".tmp":
+            # Skip temp files (mid-write) and lock sidecars: never data
+            if is_local_artifact(f):
                 continue
             key = f"{prefix}/{f.relative_to(local_dir)}"
             mtime = f.stat().st_mtime
@@ -2393,15 +2394,23 @@ def _alert_barrier_timeout(keys: list, waited: int, unproven: bool) -> str:
 
 
 def _pending_batches_for_book() -> int:
-    """Count pending batch jobs queued for the CURRENT book (BOOK_NAME). Fail-safe -> 0 (never
-    blocks the barrier decision on a lookup error)."""
+    """Count pending batch jobs queued for the CURRENT book (BOOK_NAME). A lookup error counts 0
+    (the barrier's own timeout alert still goes out) and is said, since it may hide that the data
+    is known-incomplete."""
     try:
         from src.utils.job_queue import get_active_jobs
 
         book = os.environ.get("BOOK_NAME", "")
         return sum(1 for j in get_active_jobs() if not book or j.book == book)
-    except Exception as e:  # noqa: BLE001
-        logger.debug("pending-batch check skipped: %s", e)
+    except Exception as e:  # noqa: BLE001 - the timeout alert follows either way
+        observe_warn(
+            "reconcile",
+            "pending_check_failed",
+            error=type(e).__name__,
+            note="Could not count this book's queued batches, so the barrier timeout alert "
+            "cannot say whether bibliography data is known-incomplete. Check DynamoDB access; "
+            "treat the run as possibly incomplete",
+        )
         return 0
 
 
@@ -5628,7 +5637,7 @@ def _build_phase_section(phase_script: str) -> str:
             )
     elif "phase3" in phase_script:
         book = os.environ.get("BOOK_NAME", "")
-        parts.append(f"\n\nPipeline run complete. All entities enriched.")
+        parts.append("\n\nPipeline run complete. All entities enriched.")
         if book:
             parts.append(f"\nBook: {book}")
         parts.append(
@@ -6062,59 +6071,14 @@ def _enqueue_from_metrics(
     book = os.environ.get("BOOK_NAME", "unknown")
     request_count = metrics.get("total_requests", 0)
 
-    # Dedup guard: skip if identical batch already pending or recently completed
-    try:
-        import time as _time
-
-        from src.utils.job_queue import get_active_jobs, _get_table
-
-        # Check pending jobs
-        for existing in get_active_jobs():
-            if (
-                existing.phase == phase
-                and existing.book == book
-                and existing.request_count == request_count
-            ):
-                logger.warning(
-                    "Skipping batch submission — identical job already pending "
-                    "(batch_id=%s, book=%s, requests=%d)",
-                    existing.batch_id,
-                    book,
-                    request_count,
-                )
-                return False
-
-        # Check recently completed jobs (within last hour)
-        one_hour_ago = int(_time.time()) - 3600
-        table = _get_table()
-        resp = table.scan(
-            FilterExpression=(
-                "begins_with(cache_key, :prefix) AND #s = :status "
-                "AND completed_at > :since"
-            ),
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={
-                ":prefix": "batch_job#",
-                ":status": "complete",
-                ":since": one_hour_ago,
-            },
+    if _already_enqueued(batch_id):
+        logger.info(
+            "OBSERV batch.enqueue_skipped batch=%s book=%s status=ok - its job row already "
+            "exists (these metrics were enqueued before)",
+            batch_id,
+            book,
         )
-        for item in resp.get("Items", []):
-            if (
-                item.get("phase") == phase
-                and item.get("book") == book
-                and int(item.get("request_count", 0)) == request_count
-            ):
-                logger.warning(
-                    "Skipping batch submission — identical job completed recently "
-                    "(batch_id=%s, book=%s, requests=%d)",
-                    item.get("batch_id"),
-                    book,
-                    request_count,
-                )
-                return False
-    except Exception as e:
-        logger.debug("Dedup guard check failed (proceeding): %s", e)
+        return False
 
     logger.info(
         "Enqueueing batch job to DynamoDB: batch_id=%s, phase=%s, book=%s, requests=%d",
@@ -6135,7 +6099,7 @@ def _enqueue_from_metrics(
             request_count,
             _answered(metrics),
         )
-    _enqueue_or_alert(
+    written = _enqueue_or_alert(
         batch_id,
         phase,
         book,
@@ -6143,9 +6107,43 @@ def _enqueue_from_metrics(
         request_count,
         status=status,
     )
-    if status == "pending" and notify:
+    if status == "pending" and notify and written:
         _notify_batch_submitted(phase, book, batch_id, request_count)
     return True
+
+
+def _already_enqueued(batch_id: str) -> bool:
+    """Whether ``batch_id`` already has its job row, other than its own ``in_task`` placeholder
+    (one keyed read, no scan). The ONLY duplicate
+    an enqueue must skip: the same batch's metrics seen twice. The old guard skipped any job of
+    the same phase, book and request count - two different paid batches of one request each -
+    and so orphaned the second (never polled, never retrieved). Unknown (the read failed) is
+    "not enqueued": a second row for one batch is harmless, a missing row loses a paid batch.
+    """
+    from src.utils.job_queue import IN_TASK, _get_table
+
+    try:
+        item = (
+            _get_table()
+            .get_item(Key={"cache_key": f"batch_job#{batch_id}"})
+            .get("Item")
+        )
+    except Exception as e:  # noqa: BLE001 - enqueue anyway (see above)
+        observe_warn(
+            "batch",
+            "enqueue_check_failed",
+            batch=batch_id,
+            error=type(e).__name__,
+            note="Could not check whether the batch was already enqueued, so it is enqueued "
+            "(at worst its row is written twice). Check DynamoDB access if this repeats",
+        )
+        return False
+    # an in_task row is this batch's own placeholder (job_queue.record_in_task): it is replaced
+    return (
+        isinstance(item, dict)
+        and item.get("batch_id") == batch_id
+        and item.get("status") != IN_TASK
+    )
 
 
 def _answered(metrics: dict) -> int:
@@ -6287,7 +6285,7 @@ def _enqueue_or_alert(
     batch_name: str,
     request_count: int,
     status: str = "pending",
-) -> None:
+) -> bool:
     """Register the submitted batch for the poller (batch_job#) AND verify it
     landed — a batch submitted to Grok but NOT enqueued is an orphan that stalls
     the pipeline with no downstream signal (root cause of the Patton epub stall,
@@ -6299,7 +6297,7 @@ def _enqueue_or_alert(
     from src.utils.job_queue import BatchJob, enqueue_job
 
     try:
-        enqueue_job(
+        written = enqueue_job(
             BatchJob(
                 batch_id=batch_id,
                 phase=phase,
@@ -6320,6 +6318,14 @@ def _enqueue_or_alert(
             f"up.",
         )
         raise
+    if not written:
+        logger.info(
+            "OBSERV batch.enqueue_skipped batch=%s book=%s status=ok - another task enqueued "
+            "it first (its row was kept)",
+            batch_id,
+            book,
+        )
+        return False
     # Verify the transition actually completed — do not trust the write blindly.
     try:
         from src.utils.job_queue import get_job as _get_job
@@ -6333,6 +6339,7 @@ def _enqueue_or_alert(
             )
     except Exception as e:  # verification is best-effort; never mask the enqueue
         logger.warning("Post-enqueue verification skipped for %s: %s", batch_id, e)
+    return True
 
 
 def _alert_anomaly(kind: str, message: str) -> None:
@@ -6650,7 +6657,6 @@ def _cache_batch_answers(batch_id: str) -> int:
 
 def run_retrieve_only(phase_script: str, extra_args: list, batch_id: str) -> None:
     """Retrieve completed batch results and re-run phase with cached data."""
-    import re as _re
 
     from src.utils.job_queue import get_job, update_job_status
 

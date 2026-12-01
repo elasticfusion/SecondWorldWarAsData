@@ -25,12 +25,13 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.ingestion.book_slug import is_safe_slug
 from src.utils import request_identity
 from src.utils.batch_api import (
     align_by_request_id,
+    fix_json_escapes,
     retrieve_results_ordered,
     strip_control_chars,
 )
@@ -119,9 +120,6 @@ def check_echo(table: Any, report: Optional[Report] = None) -> Report:
     return report
 
 
-_BACKSLASH = re.compile(r'\\(?!["\\/bfnrtu]|u[0-9a-fA-F]{4})')
-
-
 def _parsed(text: str) -> Any:
     """The JSON object in an answer as the readers see it: as stored, the JSON inside a markdown
     fence or prose (``json_payload``), each also with the invalid escapes repaired as
@@ -130,7 +128,7 @@ def _parsed(text: str) -> Any:
 
     cleaned = strip_control_chars(text)
     for base in (cleaned, json_payload(cleaned)):
-        for candidate in (base, _BACKSLASH.sub(r"\\\\", base)):
+        for candidate in (base, fix_json_escapes(base)):
             try:
                 body = json.loads(candidate)
             except (TypeError, ValueError):
@@ -150,7 +148,9 @@ def _normal(value: Any) -> Any:
         else _parsed(str(value)) if value is not None else None
     )
     if body is not None:
-        return {k: v for k, v in body.items() if k not in ("BookID", "RequestID")}
+        return {
+            k: v for k, v in body.items() if k not in request_identity.IDENTITY_FIELDS
+        }
     return str(value).strip() if value is not None else None
 
 

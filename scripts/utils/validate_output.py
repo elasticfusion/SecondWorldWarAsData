@@ -6,11 +6,15 @@ valid ULIDs, required fields, and type consistency.
 """
 
 import json
-import re
 import sys
 from pathlib import Path
 
-_ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# after the sys.path insert, so the script runs standalone
+from src.schemas import is_ulid  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Per-file schemas: {required_fields: {field: type_check_fn}, id_field: str}
@@ -27,7 +31,7 @@ def _is_list(v):
 
 
 def _is_ulid(v):
-    return isinstance(v, str) and bool(_ULID.match(v))
+    return is_ulid(v)
 
 
 SCHEMAS = {
@@ -136,12 +140,12 @@ def _check_ulids(data):
     for mention in data.get("event_mentions", []):
         if isinstance(mention, dict):
             mid = mention.get("MentionID", "")
-            if mid and not _ULID.match(mid):
+            if mid and not is_ulid(mid):
                 errors.append(f"Invalid MentionID ULID: {mid}")
     for se in data.get("Sub-events", []):
         if isinstance(se, dict):
             seid = se.get("Sub-eventID", "")
-            if seid and not _ULID.match(seid):
+            if seid and not is_ulid(seid):
                 errors.append(f"Invalid Sub-eventID ULID: {seid}")
     return errors
 

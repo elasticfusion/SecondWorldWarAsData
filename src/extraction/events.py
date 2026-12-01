@@ -570,7 +570,7 @@ def create_event_prompt(parsed_data: Dict[str, Any]) -> Optional[str]:
 
     maps_text = "\n".join(maps) if maps else "None"
 
-    from src.utils.prompt_loader import get_system_prompt, render_prompt
+    from src.utils.prompt_loader import render_prompt
 
     prompt = render_prompt(
         "events",
@@ -1167,7 +1167,7 @@ def extract_events(
                 output_dir,
                 attempt,
                 grok_client,
-                (original_prompt, system_prompt, raw, book),
+                (original_prompt, system_prompt, raw, book, prompt),
             )
 
         except ValidationError as e:
@@ -1207,7 +1207,8 @@ def _split_on_truncation(e, parsed_data, parsed_file, output_dir, grok_client) -
 
 def _save_accepted(response, parsed_file, output_dir, attempt, grok_client, asked):
     """Save the accepted answer. After a retry, also store it under the ORIGINAL request's key
-    (``asked`` = original prompt, system prompt, answer as received, book), so a re-run of the chapter
+    (``asked`` = original prompt, system prompt, answer as received, book, the prompt it was
+    asked as), so a re-run of the chapter
     is served it instead of re-asking - and re-rejecting - the first answer."""
     output_file = _save_event_output(response, parsed_file, output_dir)
     if attempt > 0:
@@ -1302,12 +1303,25 @@ def _cache_answer(
     system_prompt: Optional[str],
     raw: str,
     book: Optional[str] = None,
+    asked_as: Optional[str] = None,
 ) -> None:
-    """Store ``raw`` as the answer to ``prompt``, stamped with THAT request's identity (the answer
-    came from a re-ask, which carried its own RequestID; unstamped, a re-run would reject it).
+    """Store ``raw`` as the answer to ``prompt`` with THAT request's identity (the answer came from
+    a re-ask, ``asked_as``, which carried its own RequestID): stamped only if the re-ask's answer
+    echoed its identity, else marked unproven - a re-run reads it either way, without re-asking.
     """
+    proven = bool(asked_as) and bool(
+        grok_client.answer_was_proven(
+            asked_as, system_prompt, "events", temperature=0.1, book=book
+        )
+    )
     grok_client.store_json_answer(
-        prompt, system_prompt, "events", json.loads(raw), temperature=0.1, book=book
+        prompt,
+        system_prompt,
+        "events",
+        json.loads(raw),
+        temperature=0.1,
+        book=book,
+        proven=proven,
     )
 
 

@@ -40,21 +40,24 @@ from typing import Any, Dict, Optional
 #   • Either way, declare the step in src/schemas/version_steps.py (forward / breaking): merges and
 #     updates bring older records forward through it (schema_contract.bring_forward).
 # ---------------------------------------------------------------------------
+# 2026-12-01 every entity +1 (review fix 4): the shared ULID_PATTERN is tightened (first character
+# 0-7, no trailing newline). Every id ulid-py or deterministic_ids makes already matches it, so the
+# step is FORWARD; a stored record with a malformed id now reads "invalid" (it was always wrong).
 ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
-    "events": "2.25",
-    "dates": "2.26",
-    "places": "2.33",
-    "people": "2.28",
-    "people_groups": "2.31",
-    "equipment": "2.31",
-    "weather": "2.26",
-    "logistics": "2.25",
-    "casualties": "2.27",
-    "maps": "2.29",  # 2.28 found_trust (D17); 2.29 features_provenance (D23)
-    "map_features": "2.25",
-    "bibliography": "2.36",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7)
-    "images": "2.29",
-    "source_section": "2.26",
+    "events": "2.26",
+    "dates": "2.27",
+    "places": "2.34",
+    "people": "2.29",
+    "people_groups": "2.32",
+    "equipment": "2.32",
+    "weather": "2.27",
+    "logistics": "2.26",
+    "casualties": "2.28",
+    "maps": "2.30",  # 2.28 found_trust (D17); 2.29 features_provenance (D23)
+    "map_features": "2.26",
+    "bibliography": "2.37",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7)
+    "images": "2.30",
+    "source_section": "2.27",
 }
 
 
@@ -80,10 +83,24 @@ def entity_version(entity: Optional[str]) -> str:
 SCHEMA_VERSION = max(ENTITY_SCHEMA_VERSIONS.values(), key=_version_tuple)
 
 # Shared patterns
-ULID_PATTERN = "^[0-9A-HJKMNP-TV-Z]{26}$"
+# A ULID: 26 Crockford base32 characters encoding 128 bits, so the FIRST character is 0-7 (a
+# higher one overflows 128 bits and ``ulid.from_str`` rejects it). ``ULID_CHARS`` / ``ULID_BODY``
+# are for composite patterns (an S3 key, a "rg<n>-<ULID>" id) - never re-type the class.
+ULID_CHARS = "[0-9A-HJKMNP-TV-Z]"
+ULID_BODY = f"[0-7]{ULID_CHARS}{{25}}"
+# Anchored with ``(?![\s\S])`` (nothing follows), not ``$``: Python's ``$`` also matches before a
+# trailing newline, and jsonschema applies ``pattern`` with ``re.search``, so "<ULID>\n" passed
+# every check and could reach a file name. The lookahead means "end of string" in Python and in
+# ECMA-262 (the JSON Schema regex dialect) alike.
+ULID_PATTERN = rf"^{ULID_BODY}(?![\s\S])"
 # The single compiled form of ULID_PATTERN — import this instead of re-compiling the literal
 # (one source of truth for every runtime ULID check across the project).
 ULID_REGEX = re.compile(ULID_PATTERN)
+
+
+def is_ulid(value: Any) -> bool:
+    """True for a well-formed ULID string (the ONE runtime ULID check)."""
+    return isinstance(value, str) and ULID_REGEX.match(value) is not None
 
 
 def strip_unmodeled_keys(

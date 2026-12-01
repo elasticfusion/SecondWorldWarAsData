@@ -904,6 +904,32 @@ def strip_control_chars(text: str) -> str:
     return _CONTROL_CHARS_RE.sub("", text or "")
 
 
+# One escape at a time, left to right: a valid escape (``\\`` included) is consumed WHOLE, so the
+# backslash after an escaped backslash is never mistaken for the start of an escape. A per-backslash
+# lookahead could not see that: it turned the valid ``"C:\\dir"`` into the invalid ``"C:\\\dir"``.
+_JSON_ESCAPE_RE = _re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def clean_model_text(text: str) -> str:
+    """A model answer as it is cached: control characters stripped, invalid escapes repaired. The
+    ONE cleaning for live and batch answers (``GrokClient._sanitize_content`` and
+    ``_sanitize_completion_content`` both use it)."""
+    return fix_json_escapes(strip_control_chars(text))
+
+
+def fix_json_escapes(text: str, drop: bool = False) -> str:
+    """Repair the invalid backslash escapes in model JSON: each invalid one is doubled (kept as a
+    literal backslash) or, with ``drop``, removed. Valid JSON comes back unchanged. The ONE escape
+    repair for every reader of model answers (live, batch, cache audit)."""
+
+    def _one(m: "_re.Match[str]") -> str:
+        if m.group(1):
+            return m.group(0)
+        return "" if drop else "\\\\"
+
+    return _JSON_ESCAPE_RE.sub(_one, text or "")
+
+
 @dataclass
 class MappedResults:
     """Outcome of positionally mapping batch results to our cache keys.

@@ -64,8 +64,6 @@ def sample_person_data() -> Dict[str, Any]:
 @pytest.fixture
 def sample_parsed_chapter(tmp_path) -> Path:
     """Sample parsed chapter data as a file."""
-    from pathlib import Path
-    import json
 
     data = {
         "book": "Breakout and Pursuit",
@@ -259,9 +257,9 @@ def _private_search_cache(monkeypatch, tmp_path_factory):
     """
     from src.utils import search_cache
 
-    monkeypatch.setattr(
-        search_cache,
-        "_cache_backend",
+    monkeypatch.setitem(
+        search_cache._backend,
+        "b",
         search_cache._LocalBackend(tmp_path_factory.mktemp("search_cache")),
     )
 
@@ -315,7 +313,6 @@ def _no_link_safety(monkeypatch):
 @pytest.fixture
 def queued_finds():
     """A reader of the review-queue events this test queued (fetch_provenance local store)."""
-    import json
 
     from src.utils import fetch_provenance as fp
 

@@ -16,7 +16,9 @@ live answer and on a cached one alike) and removes them, so callers see the answ
 * ``ok`` - both match;
 * ``mismatch`` - an id differs: the answer belongs to another request - never accepted;
 * ``missing`` - not echoed: cannot be proven wrong, but not proven right either;
-* ``unverifiable`` - the answer is not a JSON object (an array cannot carry the fields).
+* ``unverifiable`` - the answer is not a JSON object (an array cannot carry the fields);
+* ``unproven`` - a CACHED answer that was accepted earlier without its echo (``mark_unproven``):
+  still not proven, read as such, never re-stamped as if it had echoed.
 
 Deterministic, so the cache key of a request is the same run to run.
 """
@@ -24,6 +26,7 @@ Deterministic, so the cache key of a request is the same run to run.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from typing import Any, Optional, Tuple
 
@@ -140,18 +143,60 @@ def stamp(
     return prompt + _block(bid, rid), bid, rid
 
 
+# The field an accepted-but-unechoed answer is cached with: the RequestID it was ASKED with (so a
+# cached answer stored under another request's key is still a mismatch), never the echo fields.
+UNPROVEN_KEY = "_IdentityUnproven"
+# Every identity field an answer can carry (readers strip all of them).
+IDENTITY_FIELDS = ("BookID", "RequestID", UNPROVEN_KEY)
+
+
+def mark_unproven(result: dict, rid: str) -> dict:
+    """The answer as it is cached when it was accepted WITHOUT echoing its identity: it records
+    which request it answered (``<RequestID>:<seal>``), and that this was not proven. Writing
+    ``BookID``/``RequestID`` into it instead would turn the next read into a false ``ok``.
+
+    The seal is a hash of the answer and the RequestID, so a MODEL answer carrying the marker
+    (the RequestID is in the prompt; scraped text could ask for it) does not pass for one we
+    stored: its seal does not match and it reads ``missing`` (re-asked and said), not ``unproven``.
+    """
+    body = {k: v for k, v in result.items() if k not in IDENTITY_FIELDS}
+    return {**body, UNPROVEN_KEY: f"{rid}:{_seal(body, rid)}"}
+
+
+def _seal(body: dict, rid: str) -> str:
+    text = json.dumps(body, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(f"{rid}\0{text}".encode("utf-8")).hexdigest()[:16]
+
+
 def verify(result: Any, bid: str, rid: str) -> Tuple[Any, str]:
     """(the answer without its identity fields, status) - see the module docstring. A field that
     is present and wrong is a ``mismatch``; one that is absent (none, or only one echoed) is
-    ``missing``."""
+    ``missing``; an answer cached by ``mark_unproven`` for this request is ``unproven``.
+    """
     if not isinstance(result, dict):
         return result, "unverifiable"
-    got_book = result.pop("BookID", None)
-    got_request = result.pop("RequestID", None)
-    if (bid and got_book is not None and str(got_book) != bid) or (
-        got_request is not None and str(got_request) != rid
-    ):
+    got = {k: result.pop(k, None) for k in IDENTITY_FIELDS}
+    if _differs(got["BookID"], bid) or _differs(got["RequestID"], rid):
         return result, "mismatch"
-    if (bid and got_book is None) or got_request is None:
-        return result, "missing"
+    marker = _marker(got[UNPROVEN_KEY], result, rid)
+    if marker == "mismatch":
+        return result, "mismatch"
+    if (bid and got["BookID"] is None) or got["RequestID"] is None:
+        return result, ("unproven" if marker == "ours" else "missing")
     return result, "ok"
+
+
+def _marker(value: Any, body: dict, rid: str) -> str:
+    """The unproven marker: ``absent``; ``mismatch`` (stored for another request); ``ours``
+    (``mark_unproven`` sealed this answer for this request); ``forged`` (a bad seal)."""
+    if value is None:
+        return "absent"
+    marked_for, _, seal = str(value).partition(":")
+    if marked_for != rid:
+        return "mismatch"
+    return "ours" if seal == _seal(body, rid) else "forged"
+
+
+def _differs(echoed: Any, expected: str) -> bool:
+    """An identity field that is present (and expected) and not the expected value."""
+    return bool(expected) and echoed is not None and str(echoed) != expected

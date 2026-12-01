@@ -9,7 +9,6 @@ import pytest
 
 from src.extraction import supplemental_search as ss
 from src.utils import search_cache as sc
-from src.utils import service_outage
 
 
 def _resp(status=200, body=None):
@@ -112,7 +111,7 @@ def test_a_cache_failure_just_asks_the_source(monkeypatch):
     broken = mock.Mock()
     broken.get.side_effect = RuntimeError("ddb")
     broken.put.side_effect = RuntimeError("ddb")
-    monkeypatch.setattr(sc, "_cache_backend", broken)
+    monkeypatch.setitem(sc._backend, "b", broken)
     assert sc.cached_answer("x", "q", lambda: ["a"]) == ["a"]
 
 

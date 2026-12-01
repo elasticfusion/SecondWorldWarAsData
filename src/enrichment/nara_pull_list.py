@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from src.ingestion.book_slug import book_slug, is_safe_slug
-from src.schemas import ULID_REGEX
+from src.schemas import ULID_BODY, ULID_REGEX
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -294,9 +294,7 @@ def apply_statuses(items: List[PullItem], table: Any) -> List[PullItem]:
 
 
 def _valid_item_id(item_id: str) -> bool:
-    return bool(
-        re.fullmatch(r"(nara-\d{1,15}|rg\d{1,3}-[0-9A-HJKMNP-TV-Z]{26})", item_id)
-    )
+    return bool(re.fullmatch(r"(nara-\d{1,15}|rg\d{1,3}-" + ULID_BODY + ")", item_id))
 
 
 def set_status(

@@ -16,7 +16,6 @@ older best-effort), applies the caller's mutate(record), stamps, and lock-writes
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -40,7 +39,8 @@ def update_enriched(
     mutate: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
 ) -> bool:
     """Read an existing entity record under the schema contract, apply `mutate`, stamp, and
-    lock-write. Returns True if written, False if skipped (future-schema record) or missing.
+    lock-write. Returns True if written, False if skipped (future-schema record), missing, or
+    refused by the write guard.
 
     `mutate(record)` edits the record in place (or returns a new one); the schema version is
     stamped automatically after — callers must NOT hand-roll inject_metadata.
@@ -61,5 +61,5 @@ def update_enriched(
         from src.schemas import inject_metadata
 
         inject_metadata(out, entity=entity)
-        save(out)
-    return True
+        # False = the write guard refused it (said by the guard): not written
+        return bool(save(out))

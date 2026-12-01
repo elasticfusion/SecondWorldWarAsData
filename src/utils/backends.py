@@ -35,13 +35,15 @@ def create_cache_backend(config: dict, cache_dir: Path) -> CacheBackend:
     aws = config.get("aws", {})
     table = os.environ.get("CACHE_TABLE", "").strip()
     if aws.get("enabled") or table:
+        from src.utils.aws_clients import cache_table_name
         from src.utils.cache_backend import DynamoCacheBackend
 
         return DynamoCacheBackend(
-            table_name=table or aws.get("cache_table", "wwii-api-cache"),
+            # the ONE default name (it was "wwii-api-cache", a table that does not exist)
+            table_name=table or aws.get("cache_table") or cache_table_name(),
             region=os.environ.get("AWS_REGION")
             or os.environ.get("AWS_DEFAULT_REGION")
-            or aws.get("region", "us-east-1"),
+            or aws.get("region"),
             ttl_days=aws.get("cache_ttl_days", 90),
         )
     return DiskCacheBackend(cache_dir)

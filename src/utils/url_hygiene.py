@@ -19,7 +19,7 @@ import ipaddress
 import logging
 import re
 import unicodedata
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 logger = logging.getLogger(__name__)
@@ -558,42 +558,75 @@ def safe_get(url, *, timeout=None, headers=None, max_bytes=_SAFE_FETCH_MAX_BYTES
             timeout=eff_timeout,
             headers=req_headers,
         )
-        resp._content = _read_capped_body(
-            resp, max_bytes, cleaned
-        )  # noqa: SLF001 - cap the body
+        body = _read_capped_body(resp, max_bytes, cleaned)
+        if body is None:
+            resp.close()
+            return None  # a failed fetch, like any other (the warning above says why)
+        resp._content = body  # noqa: SLF001 - cap the body
         return resp
     except Exception as exc:  # noqa: BLE001 - any network failure -> None (fail-closed)
         logger.debug("safe_get failed for %s: %s", cleaned, exc)
         return None
 
 
-def _read_capped_body(resp, max_bytes, cleaned) -> bytes:
-    """Stream resp with BOTH a decompressed cap (bounds memory) and a COMPRESSED-read cap (bounds the
-    wire read + CPU, so a small highly-compressing gzip body can't force max_bytes of decompression —
-    the gzip-bomb guard). resp.raw.tell() is bytes read off the socket (pre-decode)."""
-    body = b""
+# The longest a body may take to arrive, whatever the per-read timeout: a host that drips one
+# byte per read never trips a socket timeout, so only a wall-clock deadline bounds it. A large cap
+# gets longer (``body_deadline_s``: at least 100 KB/s), so a 25 MB NARA scan is not cut short.
+BODY_DEADLINE_S = 120.0
+_MIN_RATE_BYTES_S = 100_000
+
+
+def body_deadline_s(max_bytes: int) -> float:
+    return max(BODY_DEADLINE_S, max_bytes / _MIN_RATE_BYTES_S)
+
+
+def stream_capped(
+    resp, max_bytes: int, deadline_s: Optional[float] = None
+) -> Tuple[bytes, str]:
+    """(body, why) - the ONE capped body reader. Streams ``resp`` with a decompressed cap (memory),
+    a COMPRESSED-read cap (wire read + CPU: the gzip-bomb guard; ``resp.raw.tell()`` is bytes read
+    off the socket, pre-decode) and a wall-clock deadline. ``why`` is ``ok``, ``too_large``,
+    ``compressed_too_large`` or ``too_slow``; the body read so far is returned in every case.
+    """
+    import time
+
+    chunks: list = []
+    size = 0
     raw = getattr(resp, "raw", None)
+    ends = time.monotonic() + (deadline_s or body_deadline_s(max_bytes))
     for chunk in resp.iter_content(8192):
-        body += chunk
+        chunks.append(chunk)
+        size += len(chunk)
         try:
             compressed = int(raw.tell()) if raw is not None else 0
         except (
             Exception
-        ):  # noqa: BLE001 - raw not tell-able/int-able -> rely on the decompressed cap
+        ):  # noqa: BLE001 - raw not tell-able: the decompressed cap still holds
             compressed = 0
         if compressed > max_bytes:
-            logger.warning(
-                "safe_get compressed body exceeded %d bytes (gzip-bomb guard): %s",
-                max_bytes,
-                cleaned,
-            )
-            break
-        if len(body) > max_bytes:
-            logger.warning(
-                "safe_get body exceeded %d bytes, truncating: %s", max_bytes, cleaned
-            )
-            break
-    return body
+            return b"".join(chunks), "compressed_too_large"
+        if size > max_bytes:
+            return b"".join(chunks), "too_large"
+        if time.monotonic() > ends:
+            return b"".join(chunks), "too_slow"
+    return b"".join(chunks), "ok"
+
+
+def _read_capped_body(resp, max_bytes, cleaned) -> Optional[bytes]:
+    """``stream_capped`` for safe_get. An over-long body is TRUNCATED to the cap (callers compare
+    its size with their cap, as before); a gzip bomb or a body that did not arrive in time is NO
+    body (None): half a page must never be read as the page."""
+    body, why = stream_capped(resp, max_bytes)
+    if why == "ok":
+        return body
+    logger.warning(
+        "safe_get body %s (cap %d bytes, deadline %.0f s): %s",
+        why,
+        max_bytes,
+        body_deadline_s(max_bytes),
+        cleaned,
+    )
+    return body if why == "too_large" else None
 
 
 def fetch_text_safe(
