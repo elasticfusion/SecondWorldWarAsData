@@ -362,3 +362,22 @@ prompt, Grok returns them verbatim:
 - **Revisit the tandem only for degraded/hand-drawn maps** where Grok's label OCR
   measurably fails (the prototype's "106 XX 28" noise is the signal). On clean Green Book
   maps that bottleneck did not appear. Tandem value scales with source degradation.
+
+
+## Live check — The la Fière Bridgehead, 9 June 1944 (2026-12-02)
+
+One Green Book figure (1055x1330, one tile; 2 vision calls a read, grok-4.20-0309-reasoning from a
+local `.env` override, not the config's model), read three times while the tile prompt was fixed:
+
+| | read 1 (first prompt) | read 3 (current prompt) |
+|---|---|---|
+| legend | 3 items, "Positions, evening 9 June" | same |
+| places | 16 (Merderet also as a place) | 15; "Haute-Gueutteville" misread "Haute-Gueuville" (fuzzy match 0.91 to the chapter's place) |
+| units | 12, incl. "Col Millett" as a unit and 505/507 as positions | 9; commanders Millett, Timmes, Shanley attached to their units |
+| boundaries | none | 505\|507 and 325\|508 |
+| movements | none | 4, each with its unit and places in order |
+| still wrong | | 1/508 placed at la Fière (it holds near Haute-Gueutteville); the 3/325 arrow reversed (it attacks west, la Fière -> Cauquigny); these vary between reads |
+
+The prompt now explains how these maps draw boundaries ("505 / III / 507"), arrows, commanders
+and "TO <place>" road labels; a unit whose label is one side of a boundary and that sits on it or
+nowhere is that boundary's label (dropped, logged as `map_features.boundary_labels`).

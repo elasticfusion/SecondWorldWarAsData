@@ -337,7 +337,14 @@ class _Collected:
     def _add(table: Dict[Any, Dict[str, Any]], key: Any, rec: Dict[str, Any], tid: str):
         if not key:
             return
-        table.setdefault(key, {**rec, "tiles": set()})["tiles"].add(tid)
+        kept = table.setdefault(key, {**rec, "tiles": set()})
+        for (
+            k,
+            v,
+        ) in rec.items():  # what another tile read that the first did not (a commander)
+            if v and not kept.get(k):
+                kept[k] = v
+        kept["tiles"].add(tid)
 
     def take(self, tid: str, answer: Dict[str, Any]) -> None:
         for p in _items(answer, "places"):
@@ -382,6 +389,7 @@ class _Collected:
                 "branch": _text(u.get("branch"), 40),
                 "anchor": anchor,
                 "date_text": date_text,
+                "commander": _text(u.get("commander"), 80),
             },
             tid,
         )
@@ -453,37 +461,105 @@ def _fold_partial_units(units: Dict[Any, Dict[str, Any]]) -> List[Dict[str, Any]
     for (label, anchor, date), rec in units.items():
         if not (anchor or date) and label in full:
             full[label]["tiles"] |= rec["tiles"]
+            if rec.get("commander") and not full[label].get("commander"):
+                full[label]["commander"] = rec["commander"]
             continue
         out.append(rec)
     return out
 
 
-def _features(map_id: str, c: _Collected) -> List[Dict[str, Any]]:
-    feats: List[Dict[str, Any]] = []
-    for rec in c.places.values():
+def _boundaries(c: _Collected) -> Dict[str, set]:
+    """Each unit label written on this map's boundary lines ("505|507" -> 505 and 507), with the
+    places that boundary runs past."""
+    out: Dict[str, set] = {}
+    for rec in c.lines.values():
+        if rec["kind"] != "unit_boundary" or not rec.get("label"):
+            continue
+        for side in str(rec["label"]).split("|"):
+            if _norm(side):
+                out.setdefault(_norm(side), set()).update(
+                    _norm(a) for a in rec["anchors"]
+                )
+    return out
+
+
+def _is_boundary_label(rec: Dict[str, Any], boundaries: Dict[str, set]) -> bool:
+    """A "unit" that is only the number written beside a boundary line: its label is a side of a
+    boundary, and it is placed nowhere or on that boundary (a regiment drawn elsewhere is kept).
+    """
+    along = boundaries.get(_norm(rec["label"]))
+    return along is not None and (
+        not rec.get("anchor") or _norm(rec["anchor"]) in along
+    )
+
+
+def _place_features(map_id: str, c: _Collected) -> List[Dict[str, Any]]:
+    out = []
+    for (
+        rec
+    ) in c.places.values():  # a town named like its river is kept (Vire, Orne, Douve)
         p = _props(map_id, "place", rec["label"], rec)
-        p["additionalInformation"] = rec.get("name_en")
-        feats.append(_feature(p))
+        p["additionalInformation"] = rec.get(
+            "name_en"
+        )  # place features: the English name
+        out.append(_feature(p))
+    return out
+
+
+def _unit_features(map_id: str, c: _Collected) -> List[Dict[str, Any]]:
+    boundaries = _boundaries(c)
+    out, dropped = [], []
     for rec in _fold_partial_units(c.units):
+        if _is_boundary_label(rec, boundaries):
+            dropped.append(
+                rec["label"]
+            )  # the number beside a boundary line, not a unit
+            continue
         key = f"{rec['label']}@{rec['anchor'] or ''}@{rec['date_text'] or ''}"
         p = _props(map_id, "unit_position", key, rec)
+        commander = rec.get("commander")
         p.update(
             affiliation=rec["affiliation"],
             echelon=rec["echelon"],
             branch=rec["branch"],
             anchors=_anchors([rec["anchor"]] if rec["anchor"] else []),
+            # unit features: the commander printed with it (map text, a person, not a unit)
+            additionalInformation=f"commander: {commander}" if commander else None,
         )
-        feats.append(_feature(p))
+        out.append(_feature(p))
+    if dropped:
+        logger.info(
+            "OBSERV map_features.boundary_labels map=%s dropped=%d labels=%s status=ok - "
+            "numbers written beside a boundary line, read as units",
+            map_id,
+            len(dropped),
+            ",".join(sorted(set(dropped)))[:200],
+        )
+    return out
+
+
+def _line_features(map_id: str, c: _Collected) -> List[Dict[str, Any]]:
+    out = []
     for rec in [*c.lines.values(), *c.areas.values()]:
         parts = [rec["label"], rec["unit"], rec["date_text"], *rec["anchors"]]
         key = "|".join(str(x or "") for x in parts)
         p = _props(map_id, rec["kind"], key, rec)
         # the unit making a movement (or holding a line) is linked like a unit position
         p.update(anchors=_anchors(rec["anchors"]), uniqueDesignation=rec["unit"])
-        feats.append(_feature(p))
-    for (kind, _k), rec in c.others.items():
-        feats.append(_feature(_props(map_id, kind, rec["label"], rec)))
-    return feats
+        out.append(_feature(p))
+    return out
+
+
+def _features(map_id: str, c: _Collected) -> List[Dict[str, Any]]:
+    others = [
+        _feature(_props(map_id, k, r["label"], r)) for (k, _n), r in c.others.items()
+    ]
+    return [
+        *_place_features(map_id, c),
+        *_unit_features(map_id, c),
+        *_line_features(map_id, c),
+        *others,
+    ]
 
 
 def to_feature_collection(
