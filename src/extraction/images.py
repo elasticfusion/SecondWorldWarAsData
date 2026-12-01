@@ -39,7 +39,6 @@ def fetch_image_bytes(url: str) -> Tuple[Optional[bytes], Optional[str]]:
     (169.254.169.254), so redirects are refused rather than blindly followed; (4) the body is
     byte-capped and must be image/* content.
     """
-    from src.utils.url_hygiene import clean_url
 
     body, ext, _reason = fetch_image_bytes_with_reason(url)
     return body, ext
@@ -65,7 +64,7 @@ def _vetted(url: str) -> "tuple[str, str]":
     return cleaned, ""
 
 
-def fetch_image_bytes_with_reason(url: str):
+def fetch_image_bytes_with_reason(url: str, timeout: Optional[float] = None):
     """Like ``fetch_image_bytes`` but ALSO returns a specific ``reason`` string on failure so the
     caller's OBSERV line can distinguish a real SSRF block from a benign not-an-image rejection
     (the single ``ssrf_or_invalid`` reason previously conflated: ssrf_blocked / not_an_image /
@@ -77,19 +76,25 @@ def fetch_image_bytes_with_reason(url: str):
     cleaned, blocked = _vetted(url)
     if blocked:
         return None, None, blocked
-    resp, resp_reason = _safe_image_response_with_reason(cleaned)
+    resp, resp_reason = _safe_image_response_with_reason(cleaned, timeout)
     if resp is None:
         return None, None, resp_reason
     try:
+        from src.utils.url_hygiene import stream_capped
+
         content_type = resp.headers.get("content-type", "").lower()
-        body = b""
-        for chunk in resp.iter_content(8192):
-            body += chunk
-            if len(body) > _MAX_IMAGE_BYTES:
-                logger.warning(
-                    "image exceeded %d bytes, skipping: %s", _MAX_IMAGE_BYTES, cleaned
-                )
-                return None, None, "too_large"
+        body, why = stream_capped(resp, _MAX_IMAGE_BYTES)
+        if why == "too_slow":
+            logger.warning("image download too slow, skipping: %s", cleaned)
+            return None, None, "fetch_timeout"  # the host is not answering usefully now
+        if why != "ok":
+            logger.warning(
+                "image exceeded %d bytes (%s), skipping: %s",
+                _MAX_IMAGE_BYTES,
+                why,
+                cleaned,
+            )
+            return None, None, "too_large"
         if "image" not in content_type and len(body) < 1000:
             return None, None, "not_an_image"
         if not _is_valid_image_body(body, content_type):
@@ -125,7 +130,7 @@ def _safe_image_response(cleaned: str):
     return resp
 
 
-def _safe_image_response_with_reason(cleaned: str):
+def _safe_image_response_with_reason(cleaned: str, timeout: Optional[float] = None):
     """Reason-aware variant of ``_safe_image_response``. Returns (response, "ok") or
     (None, <ssrf_blocked|fetch_error|bad_status>)."""
     from urllib.parse import urlparse
@@ -142,7 +147,7 @@ def _safe_image_response_with_reason(cleaned: str):
             cleaned,
             host,
             vetted,
-            timeout=_DOWNLOAD_TIMEOUT,
+            timeout=timeout or _DOWNLOAD_TIMEOUT,
             headers={"User-Agent": _USER_AGENT},
         )
     except Exception as exc:  # noqa: BLE001 - fetch failure must be non-fatal

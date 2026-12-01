@@ -402,7 +402,7 @@ def variant(monkeypatch):
     from src.enrichment._wikipedia_common import cached_variant_search
 
     mem = _MemCache()
-    monkeypatch.setattr(SC, "_cache_backend", mem)
+    monkeypatch.setitem(SC._backend, "b", mem)
     monkeypatch.delenv("NOTIFICATION_TOPIC_ARN", raising=False)
     WC.reset_state()
     images: dict = {}
@@ -591,7 +591,7 @@ def real_cache(monkeypatch):
     import src.utils.search_cache as SC
 
     mem = _MemCache()
-    monkeypatch.setattr(SC, "_cache_backend", mem)
+    monkeypatch.setitem(SC._backend, "b", mem)
     # undo the wire fixture's no-op stubs so the real cache logic runs
     monkeypatch.setattr(SC, "get_cached", _REAL_GET)
     monkeypatch.setattr(SC, "cache_result", _REAL_PUT)

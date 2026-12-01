@@ -121,7 +121,7 @@ class TestSchemaValidity:
 class TestSchemaULIDPatterns:  # pylint: disable=too-few-public-methods
     """Test ULID patterns in schemas."""
 
-    ULID_PATTERN = "^[0-9A-HJKMNP-TV-Z]{26}$"
+    from src.schemas import ULID_PATTERN  # the one pattern every schema must use
 
     def test_ulid_pattern_consistency(self):
         """Test that all ULID patterns are consistent."""

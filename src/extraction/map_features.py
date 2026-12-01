@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image
 
 from src.grok_client import BatchModeCollecting, book_scope
+from src.schemas import is_ulid
 from src.utils.batch_pending import Pending
 from src.utils.observe import observe, observe_warn
 
@@ -51,7 +52,6 @@ SEND_EDGE_PX = 1600  # the long edge of each image sent (small labels must stay 
 SINGLE_CALL_MAX_EDGE = 1600  # at most this long an edge: one call, else a 2x2 tile grid
 TILE_OVERLAP = 0.12
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-_ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 _LINE_KINDS = ("front_line", "unit_boundary", "route", "movement")
 _AFFILIATIONS = ("friend", "hostile", "unknown")
 
@@ -63,7 +63,7 @@ def needs_features(record: Any) -> bool:
     """A Map record vision judged a legible, relevant map and whose interior has not been read."""
     from src.extraction import map_depicted
 
-    if not isinstance(record, dict) or not _ULID.match(str(record.get("MapID") or "")):
+    if not isinstance(record, dict) or not is_ulid(record.get("MapID")):
         return False  # the MapID names the features file
     if record.get("features_provenance"):
         return False  # read once, never again

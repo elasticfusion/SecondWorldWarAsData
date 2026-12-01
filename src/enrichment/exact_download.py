@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
+from src.schemas import ULID_BODY, is_ulid
+
 logger = logging.getLogger(__name__)
 
 MAX_PAGES = 25
@@ -84,9 +86,8 @@ _S3_NARA_PATH = re.compile(r"/NARAprodstorage/")
 _ARCHIVE_FILE = re.compile(
     r"https://archive\.org/download/([A-Za-z0-9._-]{1,100})/[^?#]+"
 )
-_ULID = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
 _STORED_KEY = re.compile(
-    r"source/exact/(archive_org|gutenberg|nara_catalog)/[0-9A-HJKMNP-TV-Z]{26}/"
+    r"source/exact/(archive_org|gutenberg|nara_catalog)/" + ULID_BODY + "/"
     r"[0-9a-f]{64}\.(pdf|epub)"
 )
 _SLUG_KEY = re.compile(
@@ -403,7 +404,7 @@ def store_original(
 ) -> str:  # fmt: skip
     """Keep the original and its provenance; returns its key."""
     bib = str(entry.get("BibliographyID") or "")
-    if not _ULID.fullmatch(bib):
+    if not is_ulid(bib):
         raise Refused("the record has no BibliographyID")
     base = f"{STORE_PREFIX}{finding['source']}/{bib}/"
     key = f"{base}{got['sha256']}.{fmt}"

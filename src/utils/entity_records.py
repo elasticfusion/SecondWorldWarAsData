@@ -84,6 +84,35 @@ _corrupt: Dict[str, None] = (
 _corrupt_lock = threading.Lock()
 
 
+_CORRUPT_NOTE = (
+    "A stored record cannot be read, so it was skipped and the book is held at the end of the "
+    "run. Repair or delete the file (and its S3 copy), then resume the book"
+)
+
+
+def report_corrupt(f: Path, scope: str, error: BaseException, note: str = "") -> bool:
+    """Remember a corrupt stored record (``corrupt_records()``: Phase 3 holds the book at the end
+    of the run) and raise ONE ``record.corrupt`` alert per file per run, however many steps or
+    writers met it. The one reporter for every reader of stored records (``load_record``,
+    ``file_lock.locked_json``). Returns True when this was the first report of ``f``."""
+    from src.utils.observe import observe_error
+
+    with _corrupt_lock:
+        first = str(f) not in _corrupt
+        _corrupt[str(f)] = None
+    if first:
+        observe_error(
+            "record",
+            "corrupt",
+            note=note or _CORRUPT_NOTE,
+            file=Path(f).name,
+            entity=Path(f).parent.name,
+            step=scope,
+            reason=str(error).rsplit(": ", 1)[-1][:60],
+        )
+    return first
+
+
 def load_record(f: Path, scope: str, expect: type = dict) -> Any:
     """A stored record for a step to work on, or None to skip it. The ONE loader for records a
     step reads (DRY):
@@ -97,7 +126,6 @@ def load_record(f: Path, scope: str, expect: type = dict) -> Any:
     * gone (merged away mid-run): None, debug only; unreadable from disk (another OSError): an
       OBSERV warning, None. Neither is corruption.
     """
-    from src.utils.observe import observe_error
     from src.utils.stop_cause import RecordCorrupt
 
     if not is_record_file(Path(f)):
@@ -107,24 +135,7 @@ def load_record(f: Path, scope: str, expect: type = dict) -> Any:
         if not isinstance(data, expect):
             raise RecordCorrupt(f, f"not a {expect.__name__}")
     except RecordCorrupt as e:
-        with _corrupt_lock:
-            first = str(f) not in _corrupt
-            _corrupt[str(f)] = None
-        if not first:
-            return None
-        observe_error(
-            "record",
-            "corrupt",
-            note=(
-                "A stored record cannot be read, so it was skipped and the book is held at the "
-                "end of the run. Repair or delete the file (and its S3 copy), then resume the "
-                "book"
-            ),
-            file=Path(f).name,
-            entity=Path(f).parent.name,
-            step=scope,
-            reason=str(e).rsplit(": ", 1)[-1][:60],
-        )
+        report_corrupt(f, scope, e)
         return None
     except FileNotFoundError:
         # merged away or relocated mid-run (dedup): expected, the next run sees the corpus as is

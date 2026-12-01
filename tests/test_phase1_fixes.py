@@ -4,10 +4,9 @@ Each fix below gets a caplog/behavior test (hard requirement). P1-A (ReDoS) is
 covered separately by tests/test_parser_redos.py and is NOT re-tested here.
 """
 
-import json
 import logging
 import os
-from pathlib import Path
+from unittest import mock
 from unittest.mock import Mock
 
 os.environ.setdefault("S3_BUCKET", "test-bucket")
@@ -271,24 +270,24 @@ def test_phase1_chapter_empty_observed(tmp_path, caplog):
 # ---------------------------------------------------------------------------
 # OBSERV (3): guard_parsed_content swallow made loud (still returns True).
 # ---------------------------------------------------------------------------
-def test_guard_parsed_content_swallow_is_loud(caplog, monkeypatch):
+def test_a_stats_failure_never_loses_a_valid_parse_and_is_said(monkeypatch):
+    """The validation stats are advisory: their failure lets the parse through and is counted."""
     import src.utils.file_lock as fl
+    from src.utils import validation_stats
 
     def _boom(*a, **k):
-        raise RuntimeError("validator exploded")
+        raise RuntimeError("stats exploded")
 
-    # Force the outer swallow by exploding inside the try.
-    monkeypatch.setattr(fl, "_record_stat", _boom)
+    monkeypatch.setattr(validation_stats, "record_validation", _boom)
 
     valid = {
         "book": "X",
         "chapter_title": "C",
         "paragraphs": [{"absolute_number": 1, "text": "ok"}],
     }
-    with caplog.at_level(logging.WARNING, logger="src.utils.file_lock"):
-        out = fl.guard_parsed_content("x-parsed.json", valid)
-    assert out is True  # behavior unchanged — still lets the parse through
-    assert "guard_parsed_content swallowed validation error" in caplog.text
+    with mock.patch("src.utils.observe.observe_warn_counted") as warn:
+        assert fl.guard_parsed_content("x-parsed.json", valid) is True
+    assert warn.call_args.args[:2] == ("file_lock", "advisory_failed")
 
 
 # ---------------------------------------------------------------------------

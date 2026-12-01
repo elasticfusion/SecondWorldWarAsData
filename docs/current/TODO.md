@@ -4,6 +4,14 @@
 
 ---
 
+## Owner reminders
+
+- **Turn on map interiors on dev (owner 2026-12-02: "remind me later"):** set `map_features.enabled: true`
+  in dev's config (the step is off by default: it is paid Grok vision, 2-5 calls per map, once). Then deploy
+  `refactor/phase3` to dev and run Phase 3 on `USA-E-XChannel` (about 30 maps, 90-180 vision calls).
+
+---
+
 ## Phase 3 work order (dependency-grouped, 2026-11-17)
 
 The open Phase 3 items, ordered so related fixes can be tested together on the Phase 2 data. Rules:

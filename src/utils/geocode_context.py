@@ -21,6 +21,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from src.schemas import is_ulid
 from src.utils.geo import haversine_km
 
 MIN_RADIUS_KM = 30.0
@@ -31,7 +32,6 @@ SLACK_KM = (
 )
 MAX_TEXT = 300
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-_ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
 
 @dataclass
@@ -178,7 +178,7 @@ def usable(value: Any) -> Optional[Dict[str, Any]]:
         "radius_km": bounds[2],
         "country": country[:60] if country else None,
         "text": clean_text(value.get("text")),
-        "MapID": map_id if isinstance(map_id, str) and _ULID.match(map_id) else None,
+        "MapID": map_id if is_ulid(map_id) else None,
         "source": "map_context",
     }
 

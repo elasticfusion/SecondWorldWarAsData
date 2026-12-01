@@ -14,7 +14,7 @@ import json
 import jsonschema
 import pytest
 
-from src.schemas import entity_version
+from src.schemas import ULID_PATTERN, entity_version
 from src.schemas.entity_registry import ENTITY_REGISTRY, load_schema
 from src.utils.file_lock import write_json_with_lock
 
@@ -40,7 +40,7 @@ def _minimal_valid_record(spec):
     for field in schema.get("required", []):
         spec_f = props.get(field, {})
         pattern = str(spec_f.get("pattern", ""))
-        if pattern.endswith("{26}$"):
+        if pattern == ULID_PATTERN:
             rec[field] = _ULID
         elif spec_f.get("enum"):
             # pick the first allowed enum value (e.g. weather source_type)

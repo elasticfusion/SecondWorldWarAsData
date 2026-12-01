@@ -2,8 +2,8 @@
 
 Correctness focus: an overspend means work is silently NOT processed, so the gate
 must HOLD (return False) rather than let a batch submit beyond budget. When gating
-is off or no budget is set, the gate is a no-op (True) so serial behavior is
-unchanged.
+is off, the gate is a no-op (True); gating ON with no (or an unreadable) budget HOLDS
+and alerts (review fix 3, 2026-12-01: it used to let everything through).
 """
 
 from unittest.mock import MagicMock, patch
@@ -75,9 +75,20 @@ def test_reserve_noop_when_gating_disabled():
     assert credit_gate.reserve(999.0, config=cfg) is True
 
 
-def test_reserve_noop_when_no_budget():
+def test_reserve_holds_and_alerts_when_gating_has_no_budget(monkeypatch):
+    monkeypatch.delenv("GROK_BUDGET_USD", raising=False)
     cfg = {"cost": {"credit_gating": True}}  # no budget_usd
-    assert credit_gate.reserve(5.0, config=cfg) is True
+    with patch("src.utils.observe.observe_error") as alert:
+        assert credit_gate.reserve(5.0, config=cfg) is False
+    assert alert.call_args.args[:2] == ("credit_gate", "no_budget")
+
+
+def test_an_infinite_budget_is_not_a_cap(monkeypatch):
+    monkeypatch.setenv("GROK_BUDGET_USD", "inf")
+    cfg = {"cost": {"credit_gating": True}}
+    with patch("src.utils.observe.observe_error") as alert:
+        assert credit_gate.reserve(5.0, config=cfg) is False
+    assert alert.call_args.args[:2] == ("credit_gate", "bad_budget")
 
 
 def test_reserve_true_when_within_budget():
@@ -88,17 +99,17 @@ def test_reserve_true_when_within_budget():
     table.update_item.assert_called_once()
 
 
-def test_reserve_false_when_would_exceed_budget():
+def test_reserve_false_when_would_exceed_budget(caplog):
+    from botocore.exceptions import ClientError
+
     cfg = {"cost": {"credit_gating": True, "budget_usd": 10}}
     table = MagicMock()
-
-    class _CondFail(Exception):
-        pass
-
-    _CondFail.__name__ = "ConditionalCheckFailedException"
-    table.update_item.side_effect = _CondFail()
+    table.update_item.side_effect = ClientError(
+        {"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem"
+    )
     with patch.object(credit_gate, "_table", return_value=table):
         assert credit_gate.reserve(50.0, config=cfg) is False
+    assert "HOLDING work" in caplog.text  # the CloudWatch HOLDING-work alarm's text
 
 
 def test_reserve_holds_on_unexpected_error():

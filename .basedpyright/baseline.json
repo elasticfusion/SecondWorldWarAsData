@@ -874,16 +874,6 @@
                 }
             }
         ],
-        "./src/grok_client.py": [
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 67,
-                    "endColumn": 72,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./src/ingestion/disposition_classifier.py": [
             {
                 "code": "reportAttributeAccessIssue",
@@ -1072,34 +1062,6 @@
                     "endColumn": 31,
                     "lineCount": 1
                 }
-            },
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 35,
-                    "endColumn": 40,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./src/utils/http_pool.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 34,
-                    "endColumn": 38,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./src/utils/job_queue.py": [
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 68,
-                    "endColumn": 73,
-                    "lineCount": 1
-                }
             }
         ],
         "./src/utils/json_logging.py": [
@@ -1128,16 +1090,6 @@
                 "range": {
                     "startColumn": 23,
                     "endColumn": 34,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./src/utils/search_cache.py": [
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 69,
-                    "endColumn": 74,
                     "lineCount": 1
                 }
             }

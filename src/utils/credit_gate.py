@@ -21,7 +21,9 @@ by model; batch discount is 20% for the grok-4.20/4.3 family (NOT ~50%).
 from __future__ import annotations
 
 import logging
+import math
 import os
+import threading
 from decimal import Decimal
 from typing import Any, Dict, Optional
 
@@ -84,19 +86,38 @@ def estimate_cost_usd(
     return round(cost, 6)
 
 
+class BadAmount(ValueError):
+    """A configured dollar amount (env or config) that is not a number."""
+
+
+def _usd_setting(
+    env_name: str, config_key: str, config: Optional[Dict[str, Any]]
+) -> Optional[float]:
+    """A dollar amount: the ``env_name`` env var, else ``cost.<config_key>``; None when neither is
+    set. A value that is set but not a non-negative number raises ``BadAmount`` - a typo must
+    never read as "not set" (that silently removed the budget cap)."""
+    raw: Any = os.getenv(env_name)
+    source = env_name
+    if not raw and config:
+        raw = (config.get("cost") or {}).get(config_key)
+        source = f"cost.{config_key}"
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as e:
+        raise BadAmount(f"{source}={str(raw)[:40]!r} is not a number") from e
+    if not math.isfinite(value) or value < 0:  # NaN, inf (= no cap) or negative
+        raise BadAmount(
+            f"{source}={str(raw)[:40]!r} is not a finite non-negative number"
+        )
+    return value
+
+
 def _budget_usd(config: Optional[Dict[str, Any]]) -> Optional[float]:
-    """Operator budget ceiling. None => gating disabled (no budget configured)."""
-    env = os.getenv("GROK_BUDGET_USD")
-    if env:
-        try:
-            return float(env)
-        except ValueError:
-            return None
-    if config:
-        b = config.get("cost", {}).get("budget_usd")
-        if b is not None:
-            return float(b)
-    return None
+    """Operator budget ceiling. None => no budget configured. ``BadAmount`` when it is set but
+    unreadable (the caller HOLDS the work)."""
+    return _usd_setting("GROK_BUDGET_USD", "budget_usd", config)
 
 
 def _gating_enabled(config: Optional[Dict[str, Any]]) -> bool:
@@ -105,19 +126,28 @@ def _gating_enabled(config: Optional[Dict[str, Any]]) -> bool:
     return bool(config.get("cost", {}).get("credit_gating", False))
 
 
+def gating_configured(config: Optional[Dict[str, Any]]) -> bool:
+    """True when ``reserve`` would actually gate (``cost.credit_gating`` on), so a caller on a hot
+    path (every live Grok call) skips the estimate when it is off."""
+    return _gating_enabled(config)
+
+
 def _spend_alert_usd(config: Optional[Dict[str, Any]]) -> Optional[float]:
-    """Soft spend-alert threshold (§9). None => no soft alert."""
-    env = os.getenv("GROK_SPEND_ALERT_USD")
-    if env:
-        try:
-            return float(env)
-        except ValueError:
-            return None
-    if config:
-        v = config.get("cost", {}).get("spend_alert_usd")
-        if v is not None:
-            return float(v)
-    return None
+    """Soft spend-alert threshold (§9). None => no soft alert (an unreadable value is said)."""
+    try:
+        return _usd_setting("GROK_SPEND_ALERT_USD", "spend_alert_usd", config)
+    except BadAmount as e:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "credit_gate",
+            "bad_spend_alert",
+            key=("spend_alert_usd",),
+            error=str(e),
+            note="The soft spend alert is OFF until this is a number: fix GROK_SPEND_ALERT_USD "
+            "or cost.spend_alert_usd",
+        )
+        return None
 
 
 def _maybe_spend_alert(
@@ -147,14 +177,40 @@ def _maybe_spend_alert(
                 (int(new_total // threshold)) * threshold,
                 budget,
             )
-    except Exception:  # pragma: no cover - monitoring must never break reserve
-        pass
+    except Exception as e:  # noqa: BLE001 - monitoring must never break reserve
+        _say(
+            "spend_alert_failed",
+            e,
+            "The soft spend alert could not be computed for this "
+            "reservation (the reservation stands). Check the credit#spend item",
+        )
+
+
+def _say(event: str, error: BaseException, note: str) -> None:
+    """A credit-gate side path failed (the reservation decision is unaffected): said once per
+    event and every 25th after."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "credit_gate", event, key=(event,), error=type(error).__name__, note=note
+    )
+
+
+_tables: Dict[str, Any] = {}
+_tables_lock = threading.Lock()
 
 
 def _table():
-    from src.utils.aws_clients import get_dynamo_table
+    """The cache table handle, built once per table name (``reserve`` runs on every live Grok
+    call when gating is on: a boto3 resource per call is slow and not thread-safe to build).
+    """
+    from src.utils.aws_clients import cache_table_name, get_dynamo_table
 
-    return get_dynamo_table()
+    name = cache_table_name()
+    with _tables_lock:
+        if name not in _tables:
+            _tables[name] = get_dynamo_table(name)
+        return _tables[name]
 
 
 def current_spend_usd() -> float:
@@ -164,8 +220,13 @@ def current_spend_usd() -> float:
         item = resp.get("Item")
         if item and "spend_usd" in item:
             return float(item["spend_usd"])
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("Spend read failed: %s", e)
+    except Exception as e:  # noqa: BLE001 - a report value only
+        _say(
+            "spend_read_failed",
+            e,
+            "The accrued spend could not be read (shown as 0). "
+            "Check DynamoDB access to the cache table",
+        )
     return 0.0
 
 
@@ -177,12 +238,31 @@ def reserve(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) 
     gating is disabled or no budget is set, always returns True (no-op gate) — so
     existing serial behavior is unchanged until an operator opts in.
     """
+    from src.utils.observe import observe_error
+
     if not _gating_enabled(config):
         return True
-    budget = _budget_usd(config)
+    try:
+        budget = _budget_usd(config)
+    except BadAmount as e:
+        observe_error(
+            "credit_gate",
+            "bad_budget",
+            error=str(e),
+            note="HOLDING work: credit gating is on but the budget is not a number, so nothing "
+            "is submitted. Fix GROK_BUDGET_USD or cost.budget_usd, then resume the work",
+        )
+        return False
     if budget is None:
-        logger.warning("Credit gating enabled but no budget set — not gating")
-        return True
+        # gating on with no budget is a misconfiguration: it used to let EVERYTHING through
+        observe_error(
+            "credit_gate",
+            "no_budget",
+            note="HOLDING work: credit gating is on (cost.credit_gating) but no budget is set, "
+            "so nothing is submitted. Set cost.budget_usd (or GROK_BUDGET_USD), or turn "
+            "credit_gating off, then resume the work",
+        )
+        return False
     try:
         table = _table()
         # Atomic add with a condition that the new total stays within budget.
@@ -202,22 +282,33 @@ def reserve(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) 
     except Exception as e:
         # ConditionalCheckFailed => would exceed budget => hold. Any other error
         # is treated conservatively as "cannot confirm budget" => hold + alert.
-        name = type(e).__name__
-        if "ConditionalCheckFailed" in name:
+        from src.utils.record_lock import condition_failed
+
+        if condition_failed(e):
+            # the "HOLDING work" text is what the CloudWatch HOLDING-work alarm matches
             logger.error(
                 "Credit gate: reservation of $%.4f would exceed budget $%.2f — HOLDING work",
                 estimated_cost_usd,
                 budget,
             )
-        else:  # pragma: no cover - defensive
-            logger.error("Credit gate reservation error (%s) — HOLDING work", name)
+        else:
+            observe_error(
+                "credit_gate",
+                "reserve_failed",
+                error=type(e).__name__,
+                note="HOLDING work: the spend counter could not be read or updated, so nothing "
+                "is submitted. Check DynamoDB access to the cache table, then resume the work",
+            )
         return False
 
 
 def release(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) -> None:
     """Roll back a reservation (e.g. submission aborted after reserving)."""
-    if not _gating_enabled(config) or _budget_usd(config) is None:
-        return
+    try:
+        if not _gating_enabled(config) or _budget_usd(config) is None:
+            return
+    except BadAmount:
+        return  # reserve() held (never reserved) with this budget: nothing to roll back
     try:
         _table().update_item(
             Key={"cache_key": SPEND_KEY},
@@ -227,5 +318,13 @@ def release(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) 
                 ":z": Decimal("0"),
             },
         )
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("Credit gate release failed: %s", e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - the reservation stays counted (over, never under)
+        _say(
+            "release_failed",
+            e,
+            "A reservation was not returned to the budget, so the "
+            "spend counter is high by its estimate (work may be held early). Check DynamoDB "
+            "access; lower credit#spend in the cache table by the estimate if it matters",
+        )

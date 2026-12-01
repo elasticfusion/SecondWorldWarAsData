@@ -204,7 +204,9 @@ def test_a_flagged_image_is_not_downloaded(sb, monkeypatch):
     from src.extraction import images
 
     sb[2][BAD + ".png"] = "MALWARE"
-    monkeypatch.setattr(images, "_safe_image_response_with_reason", lambda c: 1 / 0)
+    monkeypatch.setattr(
+        images, "_safe_image_response_with_reason", lambda c, *_t: 1 / 0
+    )
     assert images.fetch_image_bytes_with_reason(BAD + ".png") == (None, None, "flagged")
 
 
