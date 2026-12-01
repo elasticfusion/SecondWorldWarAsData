@@ -1550,3 +1550,129 @@ def test_the_viewbox_is_rounded_so_a_maps_places_share_cached_answers():
 
     a, b = viewbox(Area(50.01, 5.71, 40)), viewbox(Area(50.02, 5.72, 40))
     assert a == b and all(len(c.split(".")[1]) == 1 for c in a.split(","))
+
+
+# --- what the la Fière test read showed (2026-12-02) ---------------------------------------
+
+
+def test_boundary_numbers_are_not_units_and_commanders_are_not_units():
+    tile = {
+        "units": [
+            {"label": "505", "anchor": "la Fière"},
+            {"label": "507", "anchor": None},  # placed nowhere: the boundary's label
+            {"label": "2/507", "anchor": "Grey Castle", "commander": "Lt Col Timmes"},
+        ],
+        "lines": [
+            {
+                "kind": "unit_boundary",
+                "label": "505|507",
+                "anchors": ["Neuville-au-Plain", "la Fière"],
+            }
+        ],
+    }
+    fc = mf.to_feature_collection(
+        MAP_ID, mf.Read(LEGEND, [("full", tile)]), image_url=None, found_in=None
+    )
+    units = [
+        f["properties"]
+        for f in fc["features"]
+        if f["properties"]["feature_kind"] == "unit_position"
+    ]
+    assert [u["original_label"] for u in units] == ["2/507"]
+    assert units[0]["additionalInformation"] == "commander: Lt Col Timmes"
+    assert any(
+        f["properties"]["feature_kind"] == "unit_boundary" for f in fc["features"]
+    )
+
+
+def test_the_tile_prompt_says_how_boundaries_arrows_and_commanders_are_drawn():
+    prompt = mf.tile_prompt({"legend": []}, "full")
+    assert (
+        "unit_boundary" in prompt
+        and "COMMANDER" in prompt
+        and "axis of movement" in prompt
+    )
+    assert '"commander"' in prompt
+
+
+def test_a_town_named_like_its_river_is_kept():
+    tile = {"places": [{"label": "Vire"}], "rivers": ["Vire"]}
+    fc = mf.to_feature_collection(
+        MAP_ID, mf.Read(LEGEND, [("full", tile)]), image_url=None, found_in=None
+    )
+    assert sorted(f["properties"]["feature_kind"] for f in fc["features"]) == [
+        "place",
+        "river",
+    ]
+
+
+def test_a_regiment_drawn_away_from_its_boundary_is_kept_and_sub_units_are_not_split():
+    tile = {
+        "units": [
+            {
+                "label": "505",
+                "anchor": "Ste.-Mère-Église",
+            },  # drawn there: a real position
+            {"label": "507", "anchor": "la Fière"},  # on the boundary: its label
+            {"label": "2/507", "anchor": "Grey Castle"},
+        ],
+        "lines": [
+            {
+                "kind": "unit_boundary",
+                "label": "505|507",
+                "anchors": ["Neuville", "la Fière"],
+            },
+            {
+                "kind": "unit_boundary",
+                "label": "2/507|3/505",
+                "anchors": ["Amfreville", "Cauquigny"],
+            },
+        ],
+    }
+    fc = mf.to_feature_collection(
+        MAP_ID, mf.Read(LEGEND, [("full", tile)]), image_url=None, found_in=None
+    )
+    units = sorted(
+        f["properties"]["original_label"]
+        for f in fc["features"]
+        if f["properties"]["feature_kind"] == "unit_position"
+    )
+    assert units == ["2/507", "505"]
+
+
+def test_a_commander_read_in_another_tile_is_kept():
+    tiles = [
+        ("r0c0", {"units": [{"label": "2/508", "anchor": "Chef-du-Pont"}]}),
+        (
+            "r0c1",
+            {
+                "units": [
+                    {
+                        "label": "2/508",
+                        "anchor": "Chef-du-Pont",
+                        "commander": "Lt Col Shanley",
+                    }
+                ]
+            },
+        ),
+        (
+            "r1c0",
+            {
+                "units": [
+                    {"label": "1/325", "anchor": None, "commander": "Lt Col Sitler"}
+                ]
+            },
+        ),
+        ("r1c1", {"units": [{"label": "1/325", "anchor": "la Fière"}]}),
+    ]
+    fc = mf.to_feature_collection(
+        MAP_ID, mf.Read(LEGEND, tiles), image_url=None, found_in=None
+    )
+    info = {
+        f["properties"]["original_label"]: f["properties"]["additionalInformation"]
+        for f in fc["features"]
+    }
+    assert info == {
+        "2/508": "commander: Lt Col Shanley",
+        "1/325": "commander: Lt Col Sitler",
+    }
