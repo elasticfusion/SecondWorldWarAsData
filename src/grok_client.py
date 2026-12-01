@@ -68,11 +68,11 @@ class _Ask(NamedTuple):
         )
 
 
-_WORKING_FOLDERS = frozenset({"_supplemental_tmp", "_system"})
+_WORKING_FOLDERS = frozenset({"_system"})
 
 
 def _in_working_folder(chapter_file: Any) -> bool:
-    """A file in an internal working folder (``_supplemental_tmp``, ``_system``) - never a book's
+    """A file in an internal working folder (``_system``) - never a book's
     own folder. Named explicitly: a slug may itself start with ``_``."""
     try:
         return Path(chapter_file).parent.name in _WORKING_FOLDERS
@@ -93,7 +93,7 @@ def for_chapter_book(fn):
 
         chapter_file = kwargs.get("event_file", args[0] if args else None)
         if _in_working_folder(chapter_file):
-            # a caller's scratch copy (e.g. <root>/_supplemental_tmp/): the CALLER's book
+            # a caller's scratch copy (e.g. <root>/_system/): the CALLER's book
             return fn(*args, **kwargs)
         # set even when None: a file in no book's folder must not inherit another book
         token = current_book.set(chapter_file_book(chapter_file))

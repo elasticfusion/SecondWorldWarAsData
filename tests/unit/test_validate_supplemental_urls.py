@@ -1,62 +1,13 @@
-"""Tests for supplemental_info_pipeline.py and validate_supplemental_urls.py."""
+"""Tests for validate_supplemental_urls.py."""
 
 # pylint: disable=missing-function-docstring
 
-import json
 from unittest.mock import Mock, patch
 
-
-from src.extraction.supplemental_info_pipeline import (
-    _create_pseudo_event,
-    _extract_entity_type,
-)
 from src.extraction.validate_supplemental_urls import (
     validate_material_urls,
     validate_url,
 )
-
-
-class TestCreatePseudoEvent:
-    def test_creates_valid_structure(self):
-        material = {
-            "MaterialID": "01ABCDEFGHIJKLMNOPQRSTUVWX",
-            "verbatim_reference": "The 35th Division suffered 500 casualties.",
-            "reference_type": "endnote",
-            "reference_number": "14",
-        }
-        result = _create_pseudo_event(material, "EV_001", "SE_001")
-
-        assert result["Event"]["EventID"] == "EV_001"
-        assert result["Event"]["Sub-events"][0]["Sub-eventID"] == "SE_001"
-        assert (
-            "35th Division"
-            in result["Event"]["Sub-events"][0]["Sub-event_fulltext"]["1"]
-        )
-
-    def test_handles_empty_material(self):
-        result = _create_pseudo_event({}, "EV_001", "SE_001")
-        assert result["Event"]["EventID"] == "EV_001"
-        assert result["Event"]["Sub-events"][0]["Sub-event_fulltext"]["1"] == ""
-
-
-class TestExtractEntityType:
-    def test_disabled_type_returns_none(self, tmp_path):
-        config = {"dates": {"enabled": False}}
-        result = _extract_entity_type("dates", {}, Mock(), tmp_path, config)
-        assert result is None
-
-    def test_unknown_type_returns_none(self, tmp_path):
-        config = {}
-        result = _extract_entity_type("unknown_type", {}, Mock(), tmp_path, config)
-        assert result is None
-
-    def test_exception_returns_none(self, tmp_path):
-        config = {"dates": {"enabled": True}}
-        with patch("src.extraction.dates.extract_dates", side_effect=Exception("fail")):
-            result = _extract_entity_type(
-                "dates", {"Event": {"Sub-events": []}}, Mock(), tmp_path, config
-            )
-        assert result is None
 
 
 class TestValidateUrl:

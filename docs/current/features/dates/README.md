@@ -41,8 +41,7 @@ Update Index
 
 Dates are **not** read from the events' summaries or sub-event text. `src/extraction/dates.py` keeps the record helpers
 (`_find_or_create_date`, `_add_event_mention`, `_normalize_date_key`, `_stamp_resolved_interval`); the live Phase-2 path is
-`batch_parallel.extract_dates_batch_async`. `dates.extract_dates` (per sub-event) is only still called by
-`supplemental_info_pipeline.py`.
+`batch_parallel.extract_dates_batch_async`. `dates.extract_dates` (per sub-event) has no production caller since `supplemental_info_pipeline` was deleted (D24, 2026-12-01); only `tests/integration/test_local_e2e.py` calls it, so the usage notes below describe a legacy API.
 
 ### Central Repository Structure
 
