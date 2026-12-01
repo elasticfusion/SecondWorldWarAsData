@@ -486,6 +486,8 @@ See comments in the doc.
 
 > Not sure what this is, 
 
+  **DECIDED 2026-12-01 (owner): delete it.** Done: `supplemental_info_pipeline`, its tests (the URL-validator tests moved to `tests/unit/test_validate_supplemental_urls.py`) and the archived script are removed (Phase 2's `supplemental` extraction does the job).
+
 - **D25** - NOAA weather: supply a token, or retire the step?
 
 > .env now has NOAA_API_KEY

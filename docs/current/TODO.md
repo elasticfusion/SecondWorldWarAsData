@@ -2847,7 +2847,7 @@ Two non-blocking gaps noted during PR #696 review, out of its scope (swallow sit
 - U3: _alert send failure logs a plain warning, not a canonical OBSERV — a failed operator alert on
   a dangling corpus is a silent escalation gap. Emit OBSERV referential.alert_send_failed status=warn.
 
-#### LOW: supplemental_info_pipeline chain is dead/unwired (PR #704 finding) (from the end of this file)
+#### DONE 2026-12-01 (D24, deleted): supplemental_info_pipeline chain was dead/unwired (PR #704 finding). Follow-up: `dates.extract_dates` now has only an integration-test caller (retire it or keep it as the per-event API)
 
 extract_from_supplemental_info / process_supplemental_information / _route_entity_extraction /
 _create_pseudo_event have ZERO production callers (only each other + 2 tests). The temp *-event.json
@@ -3419,7 +3419,7 @@ Larger refactor with semantic-diff risk; own PR, not bundled with the PR6 correc
   lines) plus a reverse registration of entities onto a map by place and date (`src/extraction/map_registration`);
   no step runs it. The 2026-11-17 decision D1 says maps keep appearance links only, with no placement model.
   Suggested: retire.
-- **`supplemental_info_pipeline` (was D24):** retire it? It turns supplemental (non-cited) material into
+- **`supplemental_info_pipeline` (was D24): DELETED 2026-12-01 (owner).** Was: retire it? It turns supplemental (non-cited) material into
   pseudo-events and runs the entity extractors on them; only `scripts/archive/process_supplemental_info.py` calls
   it, and Phase 2's `supplemental` extraction does that job now. Suggested: retire.
 
@@ -3992,7 +3992,7 @@ security reviews (both PASS)→CI→merge→sync→move to §7. bandit still 0H/
   silent row loss; campaigns table rowspan misread → campaign dropped; detect_scanned front-matter sampling bias;
   zip/rar member extracted with NO decompression cap (zip-bomb OOM) + extracted members BYPASS the AV gate +
   basename-collision silent overwrite.
-- **[WARNING] supplemental_info_pipeline.process_supplemental_information iterates a dict as a list** (crashes on
+- **[WARNING, gone: module deleted 2026-12-01, D24] supplemental_info_pipeline.process_supplemental_information iterates a dict as a list** (crashes on
   the phase1 endnotes/footnotes shape). + equipment merge hard-indexes event_mentions/variant_name on legacy data
   (silent mention drop). + equipment/grok_search_maps mutate the PROCESS-GLOBAL Image.MAX_IMAGE_PIXELS under
   ThreadPool(3) → bomb cap weakened mid-decode (concurrency).
