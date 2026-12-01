@@ -89,7 +89,19 @@ def _record_has_populated_provenance(rec: Dict[str, Any]) -> bool:
         items = rec.get(arr)
         if isinstance(items, list) and any(_mention_traces(m) for m in items):
             return True
-    return False
+    return _traces_to_a_map(rec)
+
+
+def _traces_to_a_map(rec: Dict[str, Any]) -> bool:
+    """A record a map's features created or show traces to that map (``map_mentions``: the MapID
+    leads to the map's own source_url / source_book, D23)."""
+    items = rec.get("map_mentions")
+    return isinstance(items, list) and any(
+        isinstance(m, dict)
+        and _nonempty_str(m.get("MapID"))
+        and _nonempty_str(m.get("MapFeatureID"))
+        for m in items
+    )
 
 
 def _has_direct_event_ref(obj: Dict[str, Any]) -> bool:

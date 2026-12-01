@@ -222,8 +222,8 @@ Phase 3 downloads, classifies and links them (`map_link_source.py`). The Phase-2
 
 ---
 
-### Map-Interior Extraction (`scripts/proto_map_vision.py` — prototype)
-**Status:** Prototype (not yet wired into the pipeline)
+### Map-Interior Extraction (Phase 3 step `map_features`, D23)
+**Status:** Wired: Phase 3 steps `map_features` and `map_feature_coordinates` (off until `map_features.enabled`)
 **Documentation:** [maps/MAP_FEATURES_SCHEMA.md](maps/MAP_FEATURES_SCHEMA.md)
 
 Extracts the *interior* of an operational map (places, units+affiliation/echelon,

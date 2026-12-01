@@ -482,6 +482,23 @@ See comments in the doc.
 
 > I'm assuming this is the submot to grok vision step.
 
+
+  **DECIDED 2026-12-01 (owner): links plus geometry; implement it.** Grok vision output on a map is linked to
+  people_groups, places and dates, and the map's interior is kept as geometry (GeoJSON, `map_features` schema:
+  points, lines, areas anchored on named places). This overrides the 2026-11-17 decision D1 (appearance links only,
+  no placement model). Build plan (owner agreed 2026-12-01, with: re-read every existing map on dev):
+  (1) schemas, `map_mentions` on places / people_groups / dates, `features_provenance` on maps, map_features 2.25;
+  (2) `src/extraction/map_features`: for each relevant, legible map without `features_provenance`, Grok
+  vision (a legend call, then 1 call for a small image or a 2x2 tile grid for a large one, through the batch
+  queue), merge to GeoJSON, find-or-create places / units / dates through `entity_writers`, add `map_mentions`,
+  write `output/map_features/<MapID>.json`; (3) a coordinate pass after `_geocode_late_places` that builds points
+  and lines from the geocoded places. Places a map shows are geocoded by the normal cascade; a feature whose place
+  has no coordinates keeps a null geometry (D33 covers the misses). **BUILT 2026-12-01** (all three; see
+  `docs/current/features/maps/MAP_FEATURES_SCHEMA.md` for what a map links, with the 502 PIR at Bastogne example).
+  Owner 2026-12-01: every entity a map names is found or created and updated (a new unit or date is created, an
+  existing one gets the mention); a unit's movement is recorded on each place along it, in order. **Not run:** the
+  dev re-read of every map (vision spend) waits for the owner's go.
+
 - **D24** - `supplemental_info_pipeline` (nothing calls it).
 
 > Not sure what this is, 

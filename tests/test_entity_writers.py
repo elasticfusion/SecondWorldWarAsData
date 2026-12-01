@@ -13,6 +13,43 @@ os.environ.setdefault("S3_BUCKET", "test-bucket")
 from src.extraction import entity_writers as ew  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _lookups(monkeypatch):
+    """New records are looked up on the web by the writers; tests answer offline."""
+    import src.enrichment.groups_wikipedia as gw
+    import src.extraction.enrich_places as ep
+
+    seen = []
+    monkeypatch.setattr(ep, "enrich_place_from_grokipedia", lambda p: None)
+    monkeypatch.setattr(ep, "enrich_place_from_wikipedia", lambda p: None)
+    monkeypatch.setattr(
+        gw, "enrich_group_from_wikipedia", lambda g: seen.append(g["group_name"])
+    )
+    return seen
+
+
+def test_a_new_group_is_looked_up_once_and_an_existing_one_not_again(
+    tmp_path, _lookups
+):
+    groups = tmp_path / "people_groups"
+    ew.find_or_create_group({"group_name": "502nd Parachute Infantry Regiment"}, groups)
+    ew.find_or_create_group({"group_name": "502nd Parachute Infantry Regiment"}, groups)
+    assert _lookups == ["502nd Parachute Infantry Regiment"]
+
+
+def test_a_failed_group_lookup_still_saves_the_group(tmp_path, monkeypatch, caplog):
+    import src.enrichment.groups_wikipedia as gw
+
+    def boom(g):
+        raise RuntimeError("wiki down")
+
+    monkeypatch.setattr(gw, "enrich_group_from_wikipedia", boom)
+    f = ew.find_or_create_group(
+        {"group_name": "101st Airborne Division"}, tmp_path / "g"
+    )
+    assert f and f.exists() and "entity_writers.group_lookup_failed" in caplog.text
+
+
 def _index(d):
     return json.loads((d / "index.json").read_text())
 

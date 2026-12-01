@@ -1977,12 +1977,9 @@ class GrokClient:
         Returns:
             Parsed JSON response
         """
-        import hashlib
-
-        image_hash = hashlib.sha256(image_base64.encode()).hexdigest()[:16]
         return self._vision_json(
             prompt,
-            f"{prompt}:img_{image_hash}",
+            self._base64_key_basis(prompt, image_base64),
             lambda: f"data:{self._detect_image_type(image_base64)};base64,{image_base64}",
             system_prompt,
             temperature,
@@ -2095,6 +2092,28 @@ class GrokClient:
             # shared entry would be read by another document and refused as another's answer
             return f"{key_basis}|book:{book}"
         return key_basis
+
+    @staticmethod
+    def _base64_key_basis(prompt: str, image_base64: str) -> str:
+        """What a base64 vision request is keyed on: the prompt and a short hash of the image."""
+        import hashlib
+
+        return f"{prompt}:img_{hashlib.sha256(image_base64.encode()).hexdigest()[:16]}"
+
+    def vision_base64_request_id(
+        self,
+        prompt: str,
+        image_base64: str,
+        cache_type: str,
+        system_prompt: Optional[str] = None,
+    ) -> Optional[str]:
+        """The RequestID ``extract_json_with_image_base64(prompt, image_base64, cache_type=...)``
+        asks with (see ``vision_request_id`` for the URL variant): for provenance."""
+        basis = self._vision_key_basis(
+            self._base64_key_basis(prompt, image_base64), cache_type
+        )
+        _, _, rid = self._identity(prompt, system_prompt, cache_type, None, basis)
+        return rid or None
 
     def vision_request_id(
         self,

@@ -42,16 +42,16 @@ from typing import Any, Dict, Optional
 # ---------------------------------------------------------------------------
 ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "events": "2.25",
-    "dates": "2.25",
-    "places": "2.31",
+    "dates": "2.26",
+    "places": "2.32",
     "people": "2.28",
-    "people_groups": "2.30",
+    "people_groups": "2.31",
     "equipment": "2.31",
     "weather": "2.26",
     "logistics": "2.25",
     "casualties": "2.27",
-    "maps": "2.28",  # 2.28 found_trust (D17)
-    "map_features": "2.24",
+    "maps": "2.29",  # 2.28 found_trust (D17); 2.29 features_provenance (D23)
+    "map_features": "2.25",
     "bibliography": "2.36",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7)
     "images": "2.29",
     "source_section": "2.26",
@@ -213,3 +213,53 @@ EVENT_MENTIONS_SCHEMA = {
         },
     },
 }
+
+
+# What a map shows (Grok vision), linked to the entity records it names (D23, owner 2026-12-01).
+MAP_FEATURE_KINDS = [
+    "place",
+    "unit_position",
+    "unit_boundary",
+    "route",
+    "movement",
+    "fortification",
+    "river",
+    "road",
+    "railroad",
+    "elevation",
+    "front_line",
+    "area",
+]
+
+# A place, unit (people_group) or date record's link BACK to a map feature that shows it. Added to
+# places 2.32, people_groups 2.31 and dates 2.26. Unioned by (MapID, MapFeatureID) on a merge.
+MAP_MENTION_ITEM = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["MapID", "MapFeatureID"],
+    "properties": {
+        "MapID": {"type": "string", "pattern": ULID_PATTERN},
+        "MapFeatureID": {"type": "string", "pattern": ULID_PATTERN},
+        "feature_kind": {
+            "type": ["string", "null"],
+            "enum": MAP_FEATURE_KINDS + [None],
+        },
+        "original_label": {"type": ["string", "null"]},
+        "confidence": {"type": ["number", "null"]},
+        "date_text": {"type": ["string", "null"]},
+        # what the feature ties together, so each record says it in full: on a place, the unit
+        # shown there and when; on a unit, the places (a movement's in order) and when; on a date,
+        # the unit and the places. ``sequence`` is the place's position along a movement or line.
+        "GroupID": {"type": ["string", "null"], "pattern": ULID_PATTERN},
+        "PlaceIDs": {
+            "type": ["array", "null"],
+            "items": {"type": "string", "pattern": ULID_PATTERN},
+        },
+        "DateIDs": {
+            "type": ["array", "null"],
+            "items": {"type": "string", "pattern": ULID_PATTERN},
+        },
+        "sequence": {"type": ["integer", "null"]},
+    },
+}
+MAP_MENTIONS_FIELD = {"type": ["array", "null"], "items": MAP_MENTION_ITEM}

@@ -21,7 +21,7 @@ import boto3
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-from src.utils.entity_records import merge_mentions  # noqa: E402
+from src.utils.entity_records import merge_map_mentions, merge_mentions  # noqa: E402
 from src.utils.aws_clients import get_dynamo_table  # noqa: E402
 from src.utils.book_manifest import (  # noqa: E402
     BookManifest,
@@ -606,6 +606,10 @@ def _merge_generic_files(entity_type, people, primary_index, storage):
     absorbed = _absorb_secondaries(
         records, people, primary_index, primary_mentions, aliases
     )
+    for _entry, secondary in absorbed:
+        merge_map_mentions(
+            primary_data, secondary
+        )  # the maps that show it show the survivor
     # Write the merged primary FIRST: only once it holds the secondaries' mentions are their refs
     # repointed and their files deleted (a failed write leaves every secondary intact).
     primary_data["event_mentions"] = primary_mentions

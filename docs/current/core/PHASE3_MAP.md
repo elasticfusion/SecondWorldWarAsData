@@ -41,7 +41,7 @@ flowchart TD
   PL --> GEO["geocode: Nominatim -> hill -> Grok; not a _run_step<br/>(see §4.2)"]
   GEO --> BIB["3 bibliography: alt titles, ISBN/copyright if on<br/>(see §4.3)"]
   BIB --> BRES["4 bibliography_resolve: NARA, OpenSERP, Archive.org, Gutenberg, Grok LLM<br/>(see §4.3)"]
-  BRES --> MEDIA["5 in_doc_map_links, image_map_vision: always run, not gated by OpenSERP<br/>(see §4.4)"]
+  BRES --> MEDIA["5 in_doc_map_links, image_map_vision, map_features: always run, not gated by OpenSERP<br/>(see §4.4)"]
   MEDIA --> OS{"supplemental_material.use_openserp?<br/>(see §3)"}
   OS -- yes --> OSG["6 OpenSERP group: people, equipment, groups, places, source_sections, external_maps if enabled<br/>(see §3.2-§3.11)"]
   OSG --> NS["same function, not searches: image_person_link, link_asset_review, image_place_link, intra_corpus_links, event_provenance_stamp<br/>(see §1 step table; TODO.md, was gap 3)"]
@@ -70,7 +70,7 @@ group; equipment_images; noaa_weather.
 | 2 | `places`, `link_parent_places`, then `geocode` | Grok hierarchy and names, parent linking, geocoding cascade. `geocode` is recorded in `source_stats` directly (`P3:223`, `:236`), not through `_run_step` | not `--people-only` |
 | 3 | `bibliography` | `enrich_bibliography`: alt-title expansion; ISBN, copyright and archive-URL checks are off in `config.yaml` | not `--people-only` |
 | 4 | `bibliography_resolve` | `resolve_bibliography_dir` | not `--people-only` |
-| 5 | `in_doc_map_links`, `image_map_vision` | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
+| 5 | `in_doc_map_links`, `image_map_vision`, `map_features` (D23) | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
 | 6 | `openserp_people`, `openserp_equipment`, `openserp_groups`, `openserp_places`, `openserp_source_sections`, `openserp_external_maps`, `image_person_link`, `link_asset_review`, `image_place_link`, `intra_corpus_links`, `event_provenance_stamp` | `_run_openserp_enrichment` (`P3:269`) | not `--people-only` and `supplemental_material.use_openserp` (true in `config.yaml`). The last five are not searches (section 6, gap 3) |
 | 7 | `equipment_images` | `_resolve_equipment_images`: candidates confirmed by Grok vision | not `--people-only`; not gated by `use_openserp` |
 | 8 | `noaa_weather` | NOAA GHCND observations | `api.noaa_api_token` non-empty and `output/weather` exists (`P3:945`) |
@@ -233,14 +233,14 @@ scaled to 0 only if no other book is pending in either queue (`EP:2537`) and `_o
 | people_groups | `enrich_all_groups` (facts); `openserp_groups` (images, web, veterans associations, unit patch) | Grok; OpenSERP | facts: skip when `enrichment_data` exists; `not_found` is retried after `enrichment.re_search_after_days` (180 in `config.yaml`, code default 90); `ambiguous` has no skip rule and is retried every run. OpenSERP: 90-day marker; name length at least 3 | `enrichment_data` with `_source:{type:"grok",query,retrieved_at}`, `enrichment_status` (`enriched`/`not_found`/`ambiguous`), `enrichment_ambiguity_reason`, `last_enrichment_search`; `images[]`, `web_results[]`, `veterans_associations[]` (max 3 per category per run), `unit_patch`; marker |
 | places | `enrich_all_places`; `link_parent_place_ids`; geocode cascade; `openserp_places`; `image_place_link` | Grok; Nominatim; elevation (DEM); OpenSERP | hierarchy: only if `hierarchy.continent` or `hierarchy.country` is missing (`enrich_places.py:447`); `not_found` retried after 180 days. Geocode: skipped if it has coordinates, was already attempted, or has a non-geocodable name. OpenSERP: 90-day marker | `hierarchy`, `historical_names`, `enrichment_status`, `last_enrichment_search` (no `_source` stamp); coordinates with geocode provenance, `geocode_low_confidence`, optional `elevation_m`; `images[]`, `web_results[]`; marker |
 | bibliography | `enrich_bibliography`; `resolve_bibliography_dir` | NARA, OpenSERP, Archive.org, Gutenberg, Grok | entry with `resource_urls` is `resolved` and short-circuited (`bibliography_resolver.py:180`) | `citation.alt_title`, `search_status`, `resource_urls`, `source_metadata.findings`, `archive_reference_number`; review queue `bibliography/review_queue.json` |
-| maps | `in_doc_map_links`; `image_map_vision`; `openserp_external_maps` (off) | Grok vision; OpenSERP | Map entities URL-keyed; `map_vision_checked_at` stamped once decided; external maps only if `external_maps.enabled` (false) | Map entities (`is_map`, footprints, links); `output/external_maps/` |
+| maps | `in_doc_map_links`; `image_map_vision`; `map_features` + `map_feature_coordinates` (D23); `openserp_external_maps` (off) | Grok vision; OpenSERP | Map entities URL-keyed; `map_vision_checked_at` stamped once decided; `features_provenance` once the interior is read; external maps only if `external_maps.enabled` (false) | Map entities (`is_map`, footprints, links); `output/map_features/<MapID>.json` (GeoJSON) + `map_mentions` on places, people_groups, dates; `output/external_maps/` |
 | images | `image_map_vision`; `image_person_link`; `image_place_link` | Grok vision; captions | `map_check=pending_vision` images; undecided images stay pending | `map_check`, `is_map`, links to people and places |
 | equipment | `openserp_equipment`; `equipment_images` | OpenSERP; Grok vision | OpenSERP: `record_scope == SPECIFIC` only, no existing `images`, 90-day marker (generic records are never searched and never stamped). `equipment_images`: stamped records skipped | `images[]` (up to 3 candidates per search call); after vision, verified images with `vision_check`, `needs_review` |
 | source_section | `openserp_source_sections` | OpenSERP | needs `operation.name`; 90-day marker | `primary_sources[]` (max 5 per run) with `type`; marker |
 | events, sub-events | `event_provenance_stamp` | none | already stamped | `SourceSectionID` |
 | weather | `noaa_weather` | NOAA CDO | `noaa_observed` present, zero coordinates or pre-1940 date are skipped | `noaa_observed` |
 | dates, logistics, casualties, supplemental | none (counted and integrity-checked only) | none | n/a | none |
-| map_features | not written by Phase 3 (`src/extraction/map_registration.py` is not wired in) | n/a | n/a | none |
+| map_features | `map_features` (Grok vision: legend + 1 or 4 tile calls per map, once) then `map_feature_coordinates` (after the late geocode) | Grok vision; the places' coordinates | maps with a `depicted` verdict, legible, no `features_provenance` | `output/map_features/<MapID>.json`; `map_mentions` on the places, units and dates it names |
 
 Moved to Phase 2 and not Phase 3 steps: people Grokipedia/Wikipedia biography, portrait and award
 citations; equipment Wikipedia extract and images; people_groups Wikipedia text and images; places

@@ -67,6 +67,7 @@ _PHASE23_ENTITY_DIRS = (
     "logistics",
     "casualties",
     "maps",
+    "map_features",
     "images",
     "supplemental",
     "bibliography",
@@ -78,7 +79,7 @@ _PHASE23_ENTITY_DIRS = (
 # (relocated out of the shared bibliography). Every other Phase 3 dir is in the book manifest
 # (book_manifest.MANIFESTED_ENTITY_TYPES); tests pin that each dir is one or the other.
 _PHASE3_CROSS_BOOK_DIRS = frozenset(
-    {"bibliography", "supplemental", "maps", "narrative_notes"}
+    {"bibliography", "supplemental", "maps", "map_features", "narrative_notes"}
 )
 # Not downloaded in bulk for Phase 3: promoted map image binaries. Phase 3 reads an existing one only
 # to retry a map's undecided vision check (map_common.needs_vision_image); those few are fetched by
@@ -2480,6 +2481,7 @@ def _download_phase3_from_s3() -> None:
             " ".join(f"{d}={n}" for d, n in per_dir.items()),
         )
         _download_pending_map_images(s3)
+        _download_map_link_targets(s3)
         _download_phase3_provenance_inputs(s3, book_name)
         _observe_bibliography_download_coverage(s3, barrier_status)
     else:
@@ -2494,12 +2496,45 @@ def _download_phase3_from_s3() -> None:
         _observe_bibliography_download_coverage(s3, barrier_status)
 
 
+# What a map's interior links to (D23): the WHOLE corpus of these, not this book's share, so a
+# place, unit or day another book already has is found and updated, never made again.
+_MAP_LINK_DIRS = ("places", "people_groups", "dates")
+
+
+def _download_map_link_targets(s3) -> int:
+    """A book-scoped Phase 3 holds only its own places, units and dates; when a local map still
+    needs its interior read (``map_features.needs_features``), download the rest of those three
+    directories too (once per map: a read map is not read again). Returns the files downloaded.
+    """
+    from src.extraction.map_features import needs_features
+
+    due = 0
+    for f in sorted((WORKDIR / "output" / "maps").glob("*.json")):
+        try:
+            due += bool(needs_features(json.loads(f.read_text(encoding="utf-8"))))
+        except (OSError, ValueError):
+            continue
+    if not due:
+        return 0
+    got = 0
+    for subdir in _MAP_LINK_DIRS:
+        n, _ = _download_s3_prefix_skip_existing(
+            s3, f"output/{subdir}/", _PHASE3_DOWNLOAD_EXCLUDE
+        )
+        got += n
+    logger.info(
+        "OBSERV phase3.map_link_targets maps_due=%d downloaded=%d status=ok", due, got
+    )
+    return got
+
+
 def _download_pending_map_images(s3) -> int:
     """Download the image binary of each local Map record that still needs its tier-3 vision check
-    (``map_common.needs_vision_image``): the only existing map binaries Phase 3 reads. Returns the
-    number downloaded. A binary missing from S3 is logged (optional) and the vision check then logs
+    (``map_common.needs_vision_image``) or its interior read (``map_features.needs_features``): the
+    only existing map binaries Phase 3 reads. Returns the number downloaded. A binary missing from S3 is logged (optional) and the vision check then logs
     ``maps.vision_skipped``, as before."""
     from src.extraction.map_common import needs_vision_image
+    from src.extraction.map_features import needs_features
 
     pending = downloaded = 0
     for f in sorted((WORKDIR / "output" / "maps").glob("*.json")):
@@ -2508,7 +2543,7 @@ def _download_pending_map_images(s3) -> int:
         except (OSError, ValueError):
             continue  # the index or an unreadable record: nothing to fetch
         lip = rec.get("local_image_path") if isinstance(rec, dict) else None
-        if not lip or not needs_vision_image(rec):
+        if not lip or not (needs_vision_image(rec) or needs_features(rec)):
             continue
         pending += 1
         key = f"output/maps/files/{Path(str(lip)).name}"

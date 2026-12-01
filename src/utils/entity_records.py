@@ -263,6 +263,26 @@ def merge_mentions(
     return added
 
 
+def map_mention_identity(m: Dict[str, Any]) -> tuple:
+    """One map-mention is one feature of one map (``map_mentions`` on places, people_groups and
+    dates; D23)."""
+    return (str(m.get("MapID") or ""), str(m.get("MapFeatureID") or ""))
+
+
+def merge_map_mentions(primary: Dict[str, Any], secondary: Dict[str, Any]) -> int:
+    """Union the secondary record's ``map_mentions`` into the primary's (in place; the same one
+    mention union as ``event_mentions``, keyed by map and feature). Returns how many were added.
+    """
+    more = secondary.get("map_mentions")
+    if not more:
+        return 0
+    into = primary.get("map_mentions")
+    into = list(into) if isinstance(into, list) else []
+    added = merge_mentions(into, more, map_mention_identity)
+    primary["map_mentions"] = into
+    return added
+
+
 def _said_skipped_mentions(kind: str) -> None:
     """A mention list (or entry) that is not one is never merged silently (owner 2026-11-25,
     D2-7): counted, warned on the first and every 25th."""
