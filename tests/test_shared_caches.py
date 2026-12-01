@@ -12,7 +12,7 @@ from src.enrichment.places_grok_geocode import GeocodeResult
 def _geocoder(tmp_path, monkeypatch, answers):
     calls = []
 
-    def query(q, session, cc):
+    def query(q, session, cc, viewbox=None):
         calls.append(q)
         out = answers.pop(0)
         if isinstance(out, Exception):

@@ -73,6 +73,12 @@ def is_figure_key(url: Any) -> bool:
     return _figure_ext(url) is not None
 
 
+def figure_book(url: Any) -> Optional[str]:
+    """The book whose figure ``url`` is, or None when it is not a figure key."""
+    m = _FIGURE_KEY.fullmatch(str(url or ""))
+    return m["book"] if m and _figure_ext(url) else None
+
+
 # --- extraction (the pure core; scripts/extract_pdf_figures adds a HyperWar copy) -----------------
 def sha256(path: Path) -> str:
     """The file's SHA-256, read in 1 MB blocks (a book PDF is tens of MB)."""

@@ -106,6 +106,22 @@ PLACES_OUTPUT_SCHEMA = {
             },
         },
         "hierarchy": {"type": ["array", "object", "null"]},
+        # 2.33 (D23): where a place read off a map is expected to be (src/utils/geocode_context):
+        # the map's area, from the places its citing passages and its own geocoded places name.
+        # A hint for matching and geocoding, never a coordinate of this place.
+        "geocode_context": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "latitude": {"type": "number"},
+                "longitude": {"type": "number"},
+                "radius_km": {"type": "number"},
+                "country": make_nullable("string"),
+                "text": make_nullable("string"),
+                "MapID": ulid_field(nullable=True),
+                "source": enum_field(["map_context"]),
+            },
+        },
         # --- schema.org-aligned additive fields (adopted 2026-10-27; see
         # docs/current/design/SCHEMA_ORG_REVIEW.md). All nullable + closed; our own strict idiom,
         # not schema.org's loose shapes. ---

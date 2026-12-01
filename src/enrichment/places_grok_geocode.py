@@ -519,6 +519,11 @@ def _prompt_for(name: str, place: dict) -> str:
     aliases = place.get("aliases") or place.get("historical_names")
     if aliases:
         context_bits.append(f"Also known as: {', '.join(map(str, aliases))}")
+    from src.utils import geocode_context
+
+    area = geocode_context.from_record(place)
+    if area:
+        context_bits.append(f"Expected area: {geocode_context.describe(area)}")
     context = ("\n" + "\n".join(context_bits)) if context_bits else ""
     return (
         f"Place name from WWII US Army records: {name!r}.{context}\n"
@@ -900,6 +905,33 @@ def _log_geocode_summary(report: "GeocodeRunReport") -> None:
         pass
 
 
+def _checked_against_area(result: "GeocodeResult", place: dict) -> "GeocodeResult":
+    """A hit far outside the place's expected area (``geocode_context``: the map it was read from)
+    is another place of the same name: it is demoted below the confidence threshold, so the next
+    geocoder is tried and, if none does better, the place is flagged low confidence for review
+    instead of being given the wrong coordinates."""
+    from src.utils.geocode_context import outside
+
+    if not getattr(result, "found", False):
+        return result
+    away = outside(place, result.latitude, result.longitude)
+    if away is None:
+        return result
+    logger.info(
+        "OBSERV geocode.outside_map_area place=%s km=%.0f source=%s",
+        str(place.get("PlaceID") or "?")[:40],
+        away,
+        result.source,
+    )
+    note = f"{away:.0f} km from the area of the map it was read from"
+    return result.model_copy(
+        update={
+            "confidence": min(result.confidence, MIN_GEOCODE_CONFIDENCE),
+            "note": f"{result.note}; {note}" if result.note else note,
+        }
+    )
+
+
 def cascade_geocoder(*geocoders: Any) -> Any:
     """Compose geocoders into one that tries each until a confident hit.
 
@@ -914,7 +946,7 @@ def cascade_geocoder(*geocoders: Any) -> Any:
         best: Optional[GeocodeResult] = None
         transient_seen: Optional[GeocodeResult] = None
         for n, geocoder in enumerate(geocoders):
-            result = geocoder(name, place, client)
+            result = _checked_against_area(geocoder(name, place, client), place)
             if n == 0 and getattr(result, "transient", False):
                 # the authoritative geocoder (Nominatim) is down: never fall through to an
                 # LLM guess - leave the place retriable (owner decision D8d, task 1.2f)

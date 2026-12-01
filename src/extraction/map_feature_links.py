@@ -47,15 +47,6 @@ _MONTHS = {
 }
 _MONTH_RE = "|".join(sorted(_MONTHS, key=len, reverse=True))
 _MONTH_ABBR = {m[:3]: i for m, i in _MONTHS.items()}
-_DAY_FIRST = re.compile(
-    rf"\b(\d{{1,2}})(?:\s*(?:-|\u2013|to)\s*(\d{{1,2}}))?\s+({_MONTH_RE}|[a-z]{{3}})\b\.?"
-    rf"(?:\s*,?\s*(\d{{4}}|\d{{2}})\b)?"
-)
-# a day after the month is 1-2 digits NOT followed by another digit (so "Nov 1944" is no day 19)
-_MONTH_FIRST = re.compile(
-    rf"\b({_MONTH_RE}|[a-z]{{3}})\b\.?\s+(\d{{1,2}})(?!\d)"
-    rf"(?:\s*(?:-|\u2013|to)\s*(\d{{1,2}})(?!\d))?(?:\s*,?\s*(\d{{4}}|\d{{2}})\b)?"
-)
 _YEAR = re.compile(r"\b(19[3-4]\d)\b")
 _LINE_KINDS = ("front_line", "unit_boundary", "route", "movement")
 _DATED_KINDS = (
@@ -63,9 +54,10 @@ _DATED_KINDS = (
     *_LINE_KINDS,
     "area",
 )  # a place or a river is not dated by the map
-MAX_NEW_PER_MAP = (
-    60  # new records of one kind one map may create (more is a runaway answer)
-)
+MAX_NEW_PER_MAP = 60  # new places / units one map may create (more is a runaway answer)
+# new day records one map may create: a campaign map's legend may span months, more is a runaway
+# (alerted as too_many_new_records; the days past it are not linked, never silently)
+MAX_NEW_DATES_PER_MAP = 400
 
 
 # --- dates -----------------------------------------------------------------------------------
@@ -77,54 +69,142 @@ def _month(word: str) -> Optional[int]:
 
 
 def _year(token: Optional[str], hint: Optional[int]) -> Optional[int]:
-    """A 4-digit year as written, a 2-digit year as 19xx, else the hint."""
+    """A written year (1930-1949, or '39-'45), else the hint."""
     if token and len(token) == 4:
-        return int(token) if 1930 <= int(token) <= 1949 else None
-    if token and len(token) == 2 and 39 <= int(token) <= 45:
+        return int(token)
+    if token and len(token) == 2:
         return 1900 + int(token)
     return hint
 
 
-def parse_dates(text: Optional[str], hint_year: Optional[int] = None) -> List[str]:
-    """The ISO dates a legend or caption text names ("16-19 DEC" -> the 16th and the 19th), with
-    the year written in it or ``hint_year``; none when there is no year (null over a guess).
-    """
-    low = (text or "").lower()
-    found: List[str] = []
-    year_in_text = _YEAR.search(low)
-    hint = int(year_in_text.group(1)) if year_in_text else hint_year
-    for m in _DAY_FIRST.finditer(low):
-        found += _iso(m.group(3), (m.group(1), m.group(2)), _year(m.group(4), hint))
-    for m in _MONTH_FIRST.finditer(low):
-        found += _iso(m.group(1), (m.group(2), m.group(3)), _year(m.group(4), hint))
-    return sorted(set(found))
-
-
+_MON_ABBR = "jan|feb|mar|apr|may|jun|jul|aug|sept|sep|oct|nov|dec"
+_MON = rf"(?:{_MONTH_RE}|{_MON_ABBR})(?![a-z])\.?"
+# a written year: 1930-1949, or '39-'45 as two digits; a time like "1200 hrs" is no year
+_YR = r"(?:,?\s*'?(19[34]\d|39|4[0-5])(?![\d:]))?"
+_SEP = r"\s*(?:-|\u2013|\u2014|to|through|thru|until)\s*"
+_D = r"(\d{1,2})(?!\d)"
+# most specific first; each match is blanked out so a later, shorter pattern cannot re-read it
+_LIST = re.compile(
+    rf"\b((?:\d{{1,2}}\s*(?:,|and|&)\s*)+\d{{1,2}})(?!\d)\s+({_MON}){_YR}"
+)  # 5 and 6 Dec / 3, 4 and 5 Dec 44
+_SPANS = [
+    # 30 Nov - 2 Dec [44] / 28 Dec 44 - 2 Jan 45
+    ("dmy-dmy", re.compile(rf"\b{_D}\s+({_MON}){_YR}{_SEP}{_D}\s+({_MON}){_YR}")),
+    # Nov 30 - Dec 2[, 1944]
+    ("mdy-mdy", re.compile(rf"\b({_MON})\s+{_D}{_YR}{_SEP}({_MON})\s+{_D}{_YR}")),
+    # 16-19 Dec [1944]
+    ("dd-m", re.compile(rf"\b{_D}{_SEP}{_D}\s+({_MON}){_YR}")),
+    # Dec 16-19[, 1944]
+    ("m-dd", re.compile(rf"\b({_MON})\s+{_D}{_SEP}{_D}{_YR}")),
+    # 17 Dec [44]
+    ("dm", re.compile(rf"\b{_D}\s+({_MON}){_YR}")),
+    # Dec 17[, 1944]
+    ("md", re.compile(rf"\b({_MON})\s+{_D}{_YR}")),
+]
 MAX_SPAN_DAYS = (
-    31  # a longer printed span is not expanded day by day (its ends are kept)
+    366  # a printed span longer than a year is not expanded (alerted, never cut short)
 )
 
 
-def _iso(
-    month_word: str, days: Tuple[Optional[str], Optional[str]], year: Optional[int]
-):
-    """Every day of a printed day or span ("19-23" -> the 19th to the 23rd): date records are one
-    per day, so a unit shown somewhere "19-23 Dec" is found on the 21st too."""
-    month = _month(month_word)
-    first, last = days
-    if not (month and year and first):
-        return []
+def _ends(kind: str, g: Tuple[Optional[str], ...]):
+    """((day, month word, year token), (day, month word, year token)) of one match."""
+    if kind == "dmy-dmy":
+        return (g[0], g[1], g[2]), (g[3], g[4], g[5])
+    if kind == "mdy-mdy":
+        return (g[1], g[0], g[2]), (g[4], g[3], g[5])
+    if kind == "dd-m":
+        return (g[0], g[2], g[3]), (g[1], g[2], g[3])
+    if kind == "m-dd":
+        return (g[1], g[0], g[3]), (g[2], g[0], g[3])
+    if kind == "dm":
+        return (g[0], g[1], g[2]), (g[0], g[1], g[2])
+    return (g[1], g[0], g[2]), (g[1], g[0], g[2])  # md
+
+
+def _date(day: Optional[str], month_word: Optional[str], year: Optional[int]):
+    month = _month((month_word or "").rstrip("."))
+    if not (day and month and year):
+        return None
     try:
-        start = _dt.date(year, month, int(first))
-        end = _dt.date(year, month, int(last)) if last else start
+        return _dt.date(year, month, int(day))
     except ValueError:
-        return []  # a day the month does not have
-    if end < start:
-        return [start.isoformat()]
-    span = (end - start).days
-    if span > MAX_SPAN_DAYS:
-        return [start.isoformat(), end.isoformat()]
-    return [(start + _dt.timedelta(days=i)).isoformat() for i in range(span + 1)]
+        return None  # a day the month does not have
+
+
+def _start_year(
+    y1, m1, end_month: int, end_year: Optional[int], from_hint: bool
+) -> Optional[int]:
+    """The start's year: as written; else the end's (one less when the start's month is later,
+    "28 Dec - 2 Jan 45")."""
+    year = _year(y1, None)
+    if year is not None or end_year is None:
+        return year
+    rolls = (_month((m1 or "").rstrip(".")) or 0) > end_month
+    return end_year if from_hint else end_year - int(rolls)
+
+
+def _days(start: _dt.date, end: _dt.date) -> List[str]:
+    days = (end - start).days
+    if days > MAX_SPAN_DAYS:
+        observe_warn(
+            "map_features",
+            "span_too_long",
+            note="a printed date span is longer than a year, so its days are not linked; "
+            "check the map's reading",
+            start=start.isoformat(),
+            end=end.isoformat(),
+        )
+        return []
+    return [(start + _dt.timedelta(days=i)).isoformat() for i in range(days + 1)]
+
+
+def _end_year(y1, y2, rolls: bool, hint: Optional[int]) -> Optional[int]:
+    """The end's year: as written; else the start's written year (+1 when the span rolls into
+    January); else the hint, taken as the START's year."""
+    written_end, written_start = _year(y2, None), _year(y1, None)
+    if written_end is not None:
+        return written_end
+    base = written_start if written_start is not None else hint
+    return None if base is None else base + int(rolls)
+
+
+def _span(
+    kind: str, groups: Tuple[Optional[str], ...], hint: Optional[int]
+) -> List[str]:
+    """Every day of one printed date or span: "30 Nov-2 Dec" is 30 Nov, 1 Dec and 2 Dec. A span
+    that crosses a year takes the year it states on either end; a year known only from elsewhere
+    (``hint``) is the START's ("28 Dec - 2 Jan" on a map of 1944 runs into 1945)."""
+    (d1, m1, y1), (d2, m2, y2) = _ends(kind, groups)
+    end_month = _month((m2 or "").rstrip("."))
+    start_month = _month((m1 or "").rstrip("."))
+    if not end_month or not start_month:
+        return []
+    end_year = _end_year(y1, y2, start_month > end_month, hint)
+    start_year = _start_year(y1, m1, end_month, end_year, from_hint=False)
+    end, start = _date(d2, m2, end_year), _date(d1, m1, start_year)
+    if end is None or start is None or start > end:
+        return []  # an impossible or backwards span: no days, never just one end
+    return _days(start, end)
+
+
+def parse_dates(text: Optional[str], hint_year: Optional[int] = None) -> List[str]:
+    """Every day a legend, caption or label text names: a day, a span within a month ("16-19
+    DEC"), a span across months ("30 Nov-2 Dec") or years ("28 Dec 44 - 2 Jan 45"). The year is
+    the one written, else one written elsewhere in the text, else ``hint_year``; with none there
+    are no dates (null over a guess)."""
+    low = (text or "").lower()
+    year_in_text = _YEAR.search(low)
+    hint = int(year_in_text.group(1)) if year_in_text else hint_year
+    found: List[str] = []
+    for m in _LIST.finditer(low):
+        for day in re.findall(r"\d{1,2}", m.group(1)):
+            found += _span("dm", (day, m.group(2), m.group(3)), hint)
+    low = _LIST.sub(lambda m: " " * len(m.group(0)), low)
+    for kind, pattern in _SPANS:
+        for m in pattern.finditer(low):
+            found += _span(kind, m.groups(), hint)
+        low = pattern.sub(lambda m: " " * len(m.group(0)), low)
+    return sorted(set(found))
 
 
 # --- geometry --------------------------------------------------------------------------------
@@ -233,11 +313,27 @@ class Linker:
         self._cache: Dict[Tuple[Any, ...], Optional[str]] = {}
         self._by_id: Dict[str, Dict[str, Path]] = {}
         self._date_keys: Optional[set] = None
+        self._records: Dict[str, Dict[str, Any]] = {}
+        self.area: Any = None  # geocode_context.Area of the map being linked
+        self.map_rec: Optional[Dict[str, Any]] = None  # the Map record being linked
+        self.area_from: Tuple[int, int] = (
+            0,
+            0,
+        )  # (context, matched) places of the area
+        self._by_sub_event: Optional[Dict[str, List[str]]] = None
+        self.creating = (
+            True  # False on the matching pass: a place not found is not made yet
+        )
+        self.far_matches = 0  # same-name places rejected as too far from the map's area
 
     def start_map(self, book: str) -> None:
         self.book = book
         self.created = {"places": 0, "people_groups": 0, "dates": 0}
-        self.refused = self.limited = 0
+        self.refused = self.limited = self.far_matches = 0
+        self.area, self.creating = None, True
+        # a place's answer depends on the map's area ("Champs" on an Ardennes map is not the one
+        # on a map of Paris): place answers are per map; units and dates are not
+        self._cache = {k: v for k, v in self._cache.items() if k[0] != "place"}
 
     def _cached(self, key: Tuple[Any, ...], resolve) -> Optional[str]:
         """A label's id, resolved once per run. A label that could not be linked because a
@@ -277,9 +373,9 @@ class Linker:
                 error=type(e).__name__,
             )
 
-    def _room(self, entity: str) -> bool:
+    def _room(self, entity: str, cap: int = 0) -> bool:
         """Whether this map may still create a record of ``entity`` (else counted and False)."""
-        if self.created[entity] < MAX_NEW_PER_MAP:
+        if self.created[entity] < (cap or MAX_NEW_PER_MAP):
             return True
         self.limited += 1
         return False
@@ -307,31 +403,99 @@ class Linker:
     def place(
         self, label: Optional[str], name_en: Optional[str] = None
     ) -> Optional[str]:
-        """The PlaceID of a printed name: an existing place (exact, whole-word or near match on
-        the name or its English form), else a new place under the English form when given.
+        """The PlaceID of a printed name: a place the map's context names, else an existing place
+        inside the map's area, else (on the linking pass) a new place carrying the area.
         """
         if not label:
             return None
+        if not self.creating:
+            return self._match_place(
+                label, name_en
+            )  # the matching pass is not remembered
         return self._cached(
             ("place", label.casefold()), lambda: self._resolve_place(label, name_en)
         )
 
-    def _resolve_place(self, label: str, name_en: Optional[str]) -> Optional[str]:
+    def _record_of(self, pid: str) -> Dict[str, Any]:
+        """A place record, read once per run (a map adds only mentions to it, not context)."""
+        if pid not in self._records:
+            f = self._files_by_id("place").get(pid) or self.files.get(("place", pid))
+            try:
+                rec = json.loads(f.read_text(encoding="utf-8")) if f else {}
+            except (OSError, ValueError):
+                rec = {}
+            self._records[pid] = rec if isinstance(rec, dict) else {}
+        return self._records[pid]
+
+    def places_by_sub_event(self) -> Dict[str, List[str]]:
+        """Sub-eventID -> the places whose event mentions are in it (built once per run)."""
+        if self._by_sub_event is None:
+            index: Dict[str, List[str]] = {}
+            for pid in self._files_by_id("place"):
+                for m in self._record_of(pid).get("event_mentions") or []:
+                    sub = (
+                        m.get("Sub-eventID") or m.get("Sub_eventID")
+                        if isinstance(m, dict)
+                        else None
+                    )
+                    if isinstance(sub, str) and sub:
+                        index.setdefault(sub, []).append(pid)
+            self._by_sub_event = index
+        return self._by_sub_event
+
+    def _in_area(self, pid: str) -> bool:
+        """Whether an existing place can be the one this map shows (no area, or no coordinates
+        yet: it can; coordinates far outside the map's area: it cannot)."""
+        if self.area is None:
+            return True
+        c = _coords_of(self._record_of(pid))
+        return c is None or self.area.holds(*c)
+
+    def _match_place(self, label: str, name_en: Optional[str]) -> Optional[str]:
+        """A place the map's context names, else an existing place inside the map's area."""
         from src.extraction.weather_central import _match_place_id
 
-        names = self._names()
-        pid = _match_place_id(label, names) or (
-            _match_place_id(name_en, names) if name_en else None
-        )
+        names = [n for n in (label, name_en) if n]
+        area_names = self.area.names if self.area is not None else {}
+        for name in names if area_names else []:
+            pid = _match_place_id(name, area_names)
+            if pid:
+                return pid  # a place the passages citing this map name
+        for name in names:
+            pid = _match_place_id(name, self._names())
+            if pid and self._in_area(pid):
+                return pid
+            self.far_matches += bool(
+                pid
+            )  # the same name, another place: not linked to it
+        return None
+
+    def _resolve_place(self, label: str, name_en: Optional[str]) -> Optional[str]:
+        pid = self._match_place(label, name_en)
         if pid or not self._room("places"):
             return pid
-        return self._create_place(name_en or label, names)
+        name = name_en or label
+        if name.casefold() in self._names() and self.area is not None:
+            # the name is another place's (far away): this one is named with its country
+            if not self.area.country:
+                observe_warn(
+                    "map_features",
+                    "place_name_taken",
+                    note="a place on a map has the name of a place far from the map's area and "
+                    "the map's country is not known, so it is left unlinked; give the existing "
+                    "place a country, or add this one by hand",
+                    label=label,
+                )
+                return None
+            name = f"{name}, {self.area.country}"
+        return self._create_place(name, self._names())
 
     def _create_place(self, name: str, names: Dict[str, str]) -> Optional[str]:
         from src.extraction.entity_writers import find_or_create_place
 
+        mention = {"geocode_context": self.area.to_record()} if self.area else {}
         try:
-            f = find_or_create_place(name, self.places_dir, {})
+            f = find_or_create_place(name, self.places_dir, mention)
         except (ValueError, RuntimeError) as e:
             self._refused("place_not_created", e)
             return None
@@ -404,9 +568,9 @@ class Linker:
     def _resolve_date(self, iso: str) -> Optional[str]:
         from src.extraction.entity_writers import find_or_create_date
 
-        known = self._date_known(iso)
-        if not known and not self._room("dates"):
-            return None
+        known = self._date_known(
+            iso
+        )  # dates are bounded by the calendar: no per-map cap
         try:
             f = find_or_create_date({"date_start": iso}, self.dates_dir)
         except (ValueError, RuntimeError) as e:
@@ -549,6 +713,85 @@ def _link_feature(
     props["DateID"] = ids[0] if ids else None
 
 
+def _citing_sub_events(map_rec: Dict[str, Any]) -> set:
+    refs = [r for r in map_rec.get("references") or [] if isinstance(r, dict)]
+    subs = {str(r.get("Sub_eventID") or r.get("sub_event_id") or "") for r in refs}
+    subs.add(str(map_rec.get("Sub_eventID") or ""))
+    subs.discard("")
+    return subs
+
+
+def _context_places(linker: "Linker", map_rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The place records the map's context names: the places mentioned in the sub-events that
+    cite it (a Green Book chapter's text about the map), and the place a web map was found for.
+    """
+    index = linker.places_by_sub_event()
+    pids = {pid for sub in _citing_sub_events(map_rec) for pid in index.get(sub, ())}
+    out = [linker._record_of(pid) for pid in sorted(pids)]
+    searched = map_rec.get("place_name")
+    if isinstance(searched, str) and searched:
+        from src.extraction.weather_central import _match_place_id
+
+        pid = _match_place_id(searched, linker._names())
+        if pid:
+            out.append(linker._record_of(pid))
+    return out
+
+
+def _area_text(map_rec: Dict[str, Any], fc: Dict[str, Any]) -> str:
+    raw = map_rec.get("depicted")
+    depicted: Dict[str, Any] = raw if isinstance(raw, dict) else {}
+    parts = [
+        fc.get("map_title") or map_rec.get("map_title"),
+        depicted.get("front_line_or_sector"),
+        depicted.get("operation"),
+        map_rec.get("Event_Name"),
+    ]
+    return "; ".join(str(p) for p in parts if isinstance(p, str) and p)
+
+
+def _set_area(fc: Dict[str, Any], linker: "Linker") -> None:
+    """Match the map's places without creating any, then set the map's area (``linker.area``) so
+    the linking pass can tell a same-name place elsewhere from this one and give a new place its
+    expected area. The area is seeded by the map's context (the citing passages' places, the
+    place a web map was found for); a matched place joins it only when it is inside that context
+    area (a same-name place elsewhere must not pull the area towards itself). With no context, the
+    matched places make the area and the strays outside it are dropped."""
+    from src.utils.geocode_context import area_of
+
+    map_rec = linker.map_rec or {}
+    context = _context_places(linker, map_rec)
+    linker.creating = False
+    linker.area = area_of(context)
+    matched = [linker._record_of(pid) for pid in _matched_places(fc, linker)]
+    if linker.area is not None:
+        matched = [r for r in matched if _inside(linker.area, r)]
+    else:
+        rough = area_of(matched)
+        matched = [r for r in matched if rough is None or _inside(rough, r)]
+    linker.area = area_of(
+        [*context, *matched], text=_area_text(map_rec, fc), map_id=fc.get("MapID")
+    )
+    linker.area_from = len(context), len(matched)
+    linker.creating = True
+
+
+def _matched_places(fc: Dict[str, Any], linker: "Linker") -> List[str]:
+    out = []
+    for f in fc["features"]:
+        p = f["properties"]
+        own = [(p.get("original_label"), p.get("additionalInformation"))]
+        labels = own if p["feature_kind"] == "place" else []
+        labels += [(a.get("label"), None) for a in p.get("anchors") or []]
+        out += [pid for pid in (linker.place(lb, en) for lb, en in labels) if pid]
+    return out
+
+
+def _inside(area: Any, rec: Dict[str, Any]) -> bool:
+    c = _coords_of(rec)
+    return c is None or area.holds(*c)
+
+
 def resolve(
     fc: Dict[str, Any],
     linker: Linker,
@@ -557,6 +800,7 @@ def resolve(
 ) -> Dict[str, int]:
     """Set every id on ``fc`` (features, anchors, legend) through ``linker``. Returns the count of
     features whose own place or unit stayed unlinked (``unresolved``)."""
+    _set_area(fc, linker)
     dates = _link_legend(fc, linker, hint_year)
     legend_days = sorted({d for v in dates.values() for d in v})
     map_dates = parse_dates(map_date_text, hint_year) or (
@@ -762,6 +1006,7 @@ def persist(
 
     depicted = map_rec.get("depicted")
     window = depicted.get("date_or_window") if isinstance(depicted, dict) else None
+    linker.map_rec = map_rec
     stats = resolve(fc, linker, _year_hint(map_rec), window)
     build_geometry(fc, linker.coordinates())
     mentions = collect_mentions(fc, linker)
@@ -796,6 +1041,16 @@ def _report(
         created_groups=linker.created["people_groups"],
         created_dates=linker.created["dates"],
         refused=linker.refused,
+        far_matches=linker.far_matches,
+        area_country=getattr(linker.area, "country", None),
+        area_center=(
+            f"{linker.area.latitude:.3f},{linker.area.longitude:.3f}"
+            if linker.area
+            else "none"
+        ),
+        area_radius_km=round(linker.area.radius_km) if linker.area else None,
+        area_context_places=linker.area_from[0],
+        area_matched_places=linker.area_from[1],
         geometry=sum(1 for f in fc["features"] if f["geometry"]),
     )
     if linker.limited:

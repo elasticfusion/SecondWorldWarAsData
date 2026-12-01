@@ -86,10 +86,10 @@ def image_path(maps_dir: Path, record: Dict[str, Any]) -> Optional[Path]:
 # --- images ----------------------------------------------------------------------------------
 
 
-def open_image(path: Path) -> Optional[Image.Image]:
-    """The image, or None (said) when it is unreadable or too large to decode safely."""
+def image_from_bytes(body: bytes, name: str = "") -> Optional[Image.Image]:
+    """``open_image`` for bytes already read (a book figure): the same limits."""
     try:
-        with Image.open(path) as im:
+        with Image.open(io.BytesIO(body)) as im:
             w, h = im.size
             if w * h > MAX_IMAGE_PIXELS:
                 observe_warn(
@@ -97,7 +97,7 @@ def open_image(path: Path) -> Optional[Image.Image]:
                     "image_too_large",
                     note="the map image is larger than the decode limit, so it is not read; "
                     "downscale or replace the image",
-                    map_file=path.name,
+                    map_file=name[-120:],
                     pixels=w * h,
                 )
                 return None
@@ -107,11 +107,27 @@ def open_image(path: Path) -> Optional[Image.Image]:
         observe_warn(
             "map_features",
             "image_unreadable",
-            note="the map image could not be opened, so its interior is not read",
+            note="the map image could not be opened, so it is not read",
+            map_file=name[-120:],
+            error=type(e).__name__,
+        )
+        return None
+
+
+def open_image(path: Path) -> Optional[Image.Image]:
+    """The image file, or None (said) when it is unreadable or too large to decode safely."""
+    try:
+        body = path.read_bytes()
+    except OSError as e:
+        observe_warn(
+            "map_features",
+            "image_unreadable",
+            note="the map image could not be read, so its interior is not read",
             map_file=path.name,
             error=type(e).__name__,
         )
         return None
+    return image_from_bytes(body, path.name)
 
 
 def to_base64(img: Image.Image) -> str:
@@ -550,37 +566,14 @@ def _read_one(
     summary["unresolved"] += stats["unresolved"]
 
 
-def read_pending_maps(
-    out: Path, grok_client: Any, config: Dict[str, Any]
-) -> Dict[str, int]:
-    """Phase 3 step: read the interior of every map that needs it (up to the per-run cap). Returns
-    the summary. Raises ``BatchModeCollecting`` at the end while requests are queued."""
-    cfg = config.get("map_features", {}) if isinstance(config, dict) else {}
-    summary = {
-        "maps": 0,
-        "read": 0,
-        "incomplete": 0,
-        "features": 0,
-        "unresolved": 0,
-        "skipped": 0,
-    }
-    if not cfg.get("enabled", False):  # paid vision: on only by config (owner's go)
-        logger.info(
-            "OBSERV map_features.skipped reason=disabled status=ok - set map_features.enabled "
-            "to read the interior of maps (2-5 Grok vision calls each, once)"
-        )
-        return summary
-    from src.extraction.map_feature_links import Linker
-
-    cap = int(cfg.get("max_maps_per_run", DEFAULT_MAX_MAPS_PER_RUN))
-    pending = Pending()
-    maps_dir = out / "maps"
-    linker = Linker(out)  # one per run: the record indexes are read once
-    for map_file in sorted(maps_dir.glob("*.json")):
+def _due_maps(out: Path, cap: int) -> List[Tuple[Path, Dict[str, Any]]]:
+    """The maps whose interior is still to be read, at most ``cap`` (the rest wait, said)."""
+    due: List[Tuple[Path, Dict[str, Any]]] = []
+    for map_file in sorted((out / "maps").glob("*.json")):
         rec = _load(map_file) if map_file.name != "index.json" else None
-        if not needs_features(rec):
+        if not isinstance(rec, dict) or not needs_features(rec):
             continue
-        if summary["maps"] >= cap:
+        if len(due) >= cap:
             observe_warn(
                 "map_features",
                 "cap_hit",
@@ -589,9 +582,44 @@ def read_pending_maps(
                 cap=cap,
             )
             break
+        due.append((map_file, rec))
+    return due
+
+
+def read_pending_maps(
+    out: Path, grok_client: Any, config: Dict[str, Any]
+) -> Dict[str, int]:
+    """Phase 3 step: read the interior of every map that needs it (up to the per-run cap). Returns
+    the summary. Raises ``BatchModeCollecting`` at the end while requests are queued."""
+    from src.extraction.map_feature_links import Linker
+
+    cfg = config.get("map_features", {}) if isinstance(config, dict) else {}
+    keys = ("maps", "read", "incomplete", "features", "unresolved", "skipped")
+    summary: Dict[str, int] = {k: 0 for k in keys}
+    if not cfg.get("enabled", False):  # paid vision: on only by config (owner's go)
+        logger.info(
+            "OBSERV map_features.skipped reason=disabled status=ok - set map_features.enabled "
+            "to read the interior of maps (2-5 Grok vision calls each, once)"
+        )
+        return summary
+    due = _due_maps(out, int(cfg.get("max_maps_per_run", DEFAULT_MAX_MAPS_PER_RUN)))
+    pending, linker = Pending(), Linker(
+        out
+    )  # one linker per run: indexes are read once
+    for map_file, rec in due:
         summary["maps"] += 1
         pending.call(_read_one, linker, map_file, rec, grok_client, summary)
-    if summary["maps"] and not summary["read"] and not pending:
+    _summarise(summary, bool(pending))
+    pending.raise_if_queued()
+    return summary
+
+
+def _summarise(summary: Dict[str, int], queued: bool) -> None:
+    if (
+        summary["maps"]
+        and not (summary["read"] or summary["incomplete"])
+        and not queued
+    ):
         observe_warn(
             "map_features",
             "none_read",
@@ -609,5 +637,3 @@ def read_pending_maps(
         unresolved=summary["unresolved"],
         skipped=summary["skipped"],
     )
-    pending.raise_if_queued()
-    return summary

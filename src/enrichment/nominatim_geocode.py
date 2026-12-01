@@ -28,7 +28,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from src.enrichment.places_grok_geocode import GeocodeResult
 
@@ -148,17 +148,12 @@ def _cache_path(cache_dir: Path, name: str) -> Path:
     return cache_dir / f"{digest}.json"
 
 
-def _query_nominatim(
-    name: str, session: Any, country_code: Optional[str] = None
-) -> Optional[dict]:
-    """Call Nominatim for ``name``; return the top raw result dict or None.
-
-    When ``country_code`` is given (from the place record's country/hierarchy
-    context), the search is scoped to that country via ``countrycodes`` — this
-    disambiguates names that collide across ETO countries without a second call.
-    """
-    _throttle()
-    params = {
+def _nominatim_params(
+    name: str, country_code: Optional[str] = None, viewbox: Optional[str] = None
+) -> Dict[str, Any]:
+    """The search parameters: scoped to a country when one is known, biased to an expected area
+    (a map's, ``geocode_context``) when one is given."""
+    params: Dict[str, Any] = {
         "q": name,
         "format": "jsonv2",
         "limit": 1,
@@ -172,6 +167,27 @@ def _query_nominatim(
     }
     if country_code:
         params["countrycodes"] = country_code
+    if viewbox:
+        # prefer results inside the expected area (bounded=0: a bias, never a restriction)
+        params["viewbox"] = viewbox
+        params["bounded"] = 0
+    return params
+
+
+def _query_nominatim(
+    name: str,
+    session: Any,
+    country_code: Optional[str] = None,
+    viewbox: Optional[str] = None,
+) -> Optional[dict]:
+    """Call Nominatim for ``name``; return the top raw result dict or None.
+
+    When ``country_code`` is given (from the place record's country/hierarchy
+    context), the search is scoped to that country via ``countrycodes`` — this
+    disambiguates names that collide across ETO countries without a second call.
+    """
+    _throttle()
+    params = _nominatim_params(name, country_code, viewbox)
 
     def _summ(r):
         try:
@@ -354,9 +370,11 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
 
         session = get_session()
 
-    def _lookup(query: str, country_code: Optional[str]) -> GeocodeResult:
+    def _lookup(
+        query: str, country_code: Optional[str], viewbox: Optional[str] = None
+    ) -> GeocodeResult:
         """One cached Nominatim lookup for a single query string + optional scope."""
-        ident = f"{query}|{country_code or ''}"
+        ident = f"{query}|{country_code or ''}" + (f"|vb={viewbox}" if viewbox else "")
         cache_file = _cache_path(cache_dir, ident)
         if cache_file.exists():
             try:
@@ -370,7 +388,7 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
         if shared is not None:
             return shared
         try:
-            raw = _query_nominatim(query, session, country_code)
+            raw = _query_nominatim(query, session, country_code, viewbox)
         except (
             Exception
         ) as exc:  # noqa: BLE001 - TRANSIENT (outage/timeout), not a genuine miss
@@ -399,14 +417,18 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
         place = _place if isinstance(_place, dict) else {}
         hint = _country_hint(place)
         country_code = _COUNTRY_TO_ISO.get(hint) if hint else None
+        from src.utils import geocode_context
+
+        area = geocode_context.from_record(place)
+        box = geocode_context.viewbox(area) if area else None
 
         # Try the primary name first; on a miss, try translated/historical/alias
         # variants (source docs may use a translated or period place name).
-        result = _lookup(name, country_code)
+        result = _lookup(name, country_code, box)
         if result.found:
             return result
         for alias in _alias_names(place, name):
-            alt = _lookup(alias, country_code)
+            alt = _lookup(alias, country_code, box)
             if alt.found:
                 if alt.note:
                     alt.note = f"matched via variant '{alias}'; {alt.note}"
