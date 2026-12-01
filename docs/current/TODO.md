@@ -2799,7 +2799,7 @@ Findings:
   nothing supplies it, yet `validate_phase3` warns on every run. Weather records created before their
   place was geocoded may never get coordinates, so they would get neither Open-Meteo nor NOAA data
   (UNVERIFIED: no Phase 3 step backfills weather coordinates, but the creation order was not traced).
-- **MED (was gap 28) - Concurrent Phase 3 tasks can overwrite each other's change to a shared record.**
+- **MED (was gap 28) - Concurrent Phase 3 tasks can overwrite each other's change to a shared record.** FIXED 2026-12-01 for people, people_groups, places, equipment and bibliography records (D27, `shared_record_upload`); maps and supplemental are still exposed.
   Each task edits its local copy of a shared map, bibliography or supplemental record and uploads the
   whole file, so when two book tasks change the same record, the later upload wins and the earlier
   task's change (for example a map reference it appended) is lost. Uploading only changed files (was

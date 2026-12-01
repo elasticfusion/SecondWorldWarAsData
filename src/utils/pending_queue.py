@@ -42,6 +42,7 @@ import time
 from typing import Any, List, Optional, Tuple
 
 from src.utils.ddb_scan import scan_prefix
+from src.utils.record_lock import condition_failed as _condition_failed
 
 logger = logging.getLogger(__name__)
 
@@ -457,11 +458,6 @@ def _hold(table: Any, book: str, cause: str, stops: int, reason: str) -> str:
             return ""
         raise
     return "failure"
-
-
-def _condition_failed(e: Exception) -> bool:
-    code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
-    return code == "ConditionalCheckFailedException"
 
 
 def give_back(table: Any, book: str, task_id: str = "") -> bool:
