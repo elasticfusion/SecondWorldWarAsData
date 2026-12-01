@@ -228,7 +228,7 @@ longer fails the merge, so what is left is an outage (S3 error, task killed).
    Already listed elsewhere: the manual merge scripts write raw JSON (Group 4 "Merge scripts"), the concurrent
    last-writer-wins writes (gap 28, the dates index), equipment find-or-create not locked across tasks.
 
-#### Dedup review releases books one by one, not a whole-corpus run (owner 2026-11-25, D26)
+#### Dedup review releases books one by one, not a whole-corpus run (owner 2026-11-25, D26) - BUILT 2026-11-30 (see PHASE3_DECISIONS.md)
 
 Today, in serial mode: when duplicate detection (whole corpus, after each book's Phase 2) finds groups, the dedup
 gate blocks and the book is NOT queued for Phase 3 (`ecs_entrypoint`, after `_phase3_gate_decision`); "Mark

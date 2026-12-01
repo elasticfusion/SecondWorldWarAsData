@@ -343,6 +343,21 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   by whichever book runs first); D26-3 a merge repoints the per-book manifests (the merged-away file replaced by the
   survivor in every manifest that listed it): today a book's Phase 3 downloads only the files its manifest lists,
   so after a cross-book merge the other book would miss the surviving record.
+  **BUILT 2026-11-30.** D26-1 `ecs_entrypoint._hold_book_for_dedup_review` (serial mode, dedup holds the book)
+  writes the queue row held with cause `dedup_review` (`pending_queue.hold_for_review`; it is not reminded daily,
+  the dedup alert and the UI carry it). D26-2 `trigger_handler._release_dedup_review_books` resumes every
+  `dedup_review` row on the dedup-complete message and launches what can run; the others start as each finishes
+  (`enrich-next`). The unscoped Phase 3 launch, the "stop running Phase 2 tasks" step and the dedup-gate Lambda's
+  corpus fan-out are removed. D26-3 the merge sites (`src/dedup/merge`, the Review UI's generic merge) note
+  (old file, survivor) and `book_manifest.flush_moves` applies them with one scan of the table at the end of the
+  dedup step / each Review merge. Bibliography is not repointed: Phase 3 downloads it in full, so its manifest is not
+  read. Multi-doc mode (built, off) is not changed here: its held documents are released by its own human gate.
+  Release needs `dedup/review_status.json` `complete` (a message alone releases nothing). A book that also failed the
+  provenance gate is not held (Mark complete must not release it). **Not covered (follow-ups):** the manual
+  `scripts/merge_dates.py` / `merge_equipment.py` and `reclassify_military_units` (a place becomes a people group)
+  do not repoint manifests; the Review UI's undo restores files but not manifest entries; a released book's Phase 3
+  can now overlap another book's Phase 2/dedup (D27's per-record lock is the answer). A failed repoint names the pairs
+  and `scripts/repoint_manifest.py` applies one.
 
 - **D3 rules (owner 2026-11-25):** R1 a transliteration match merges automatically (and the variant becomes an
   alias) only with the full name matching and no conflicting fact; a surname-only match or a conflict goes to the

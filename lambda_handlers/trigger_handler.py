@@ -1986,7 +1986,7 @@ def _alert_record_failed(record: dict, e: Exception) -> None:
 
 def _route_topics(topics, s3_keys) -> None:
     """Route each SNS/SQS topic to its handler: content uploads -> media routing; parsed chapters
-    -> Phase 2; dedup-complete -> Phase 3. (ENTITY_TOPIC is a dead path; unknown topics warn.)
+    -> Phase 2; dedup-complete -> releases the books held for the review (Phase 3 per book). (ENTITY_TOPIC is a dead path; unknown topics warn.)
     """
     for topic_name in topics:
         if topic_name == CONTENT_TOPIC:
@@ -2001,17 +2001,61 @@ def _route_topics(topics, s3_keys) -> None:
         elif topic_name == ENTITY_TOPIC:
             pass  # Dead path — Phase 3 triggered via dedup-complete or auto-trigger
         elif topic_name == DEDUP_COMPLETE_TOPIC:
-            logger.info("Dedup complete, launching phase3")
-            _stop_phase2_tasks()
-            # NOTE (fail-closed strand, dev-acceptable): this launches enrichment for
-            # ALL dedup-passed books (no single book_name), so there is no per-book
-            # pending#enrich# queue to seed for a retry. If _run_task fails closed here
-            # (NAT not routable at dedup-approval time — rare, NAT is usually warm by
-            # now), the lock is released but reconcile's per-book phase3 branch won't
-            # auto-retry; the operator simply re-triggers "dedup complete" in the UI.
-            _run_task(PHASE3_TASK_DEF, topic_name)
+            _release_dedup_review_books()
         else:
             logger.warning("Unknown topic: %s", topic_name)
+
+
+def _dedup_review_marked_complete() -> bool:
+    """True when ``dedup/review_status.json`` says the review is complete (the UI writes it before
+    it publishes). A message alone never releases held books; a stale or forged one finds the flag
+    unset (Phase 1 resets it). An unreadable file raises, so the message is redelivered.
+    """
+    try:
+        body = boto3.client("s3").get_object(
+            Bucket=BUCKET, Key="dedup/review_status.json"
+        )
+    except Exception as e:
+        if getattr(e, "response", {}).get("Error", {}).get("Code") in (
+            "NoSuchKey",
+            "404",
+        ):
+            return False
+        raise
+    return bool(json.loads(body["Body"].read()).get("complete"))
+
+
+def _release_dedup_review_books() -> None:
+    """ "Mark complete" in the Dedup Review UI (D26-2): release every book the dedup gate held
+    (queue cause ``dedup_review``) and launch what can run. Each book is its own named Phase 3 run
+    through the normal queue; the others start as each run finishes (``enrich-next``). Nothing
+    runs over the whole corpus. A failure raises, so the message is redelivered."""
+    from src.utils import pending_queue
+
+    if not _dedup_review_marked_complete():
+        observe(
+            "dedup",
+            "release_ignored",
+            status="warn",
+            note="a dedup-complete message arrived but the review is not marked complete "
+            "(dedup/review_status.json), so no held book was released; press Mark complete in "
+            "the Dedup Review",
+        )
+        return
+    try:
+        books = pending_queue.resume_cause(dynamo, pending_queue.REVIEW_HOLD)
+    except Exception as e:
+        observe_error(
+            "dedup",
+            "release_failed",
+            note=f"the held books could not be released ({type(e).__name__}); press Mark "
+            "complete again in the Dedup Review",
+            error=type(e).__name__,
+        )
+        raise
+    observe("dedup", "released", books=len(books), names=",".join(books[:20]))
+    if books:
+        _reconcile_phase3("dedup-complete")
 
 
 def _handle_content_topic(s3_keys: list) -> None:
@@ -2432,18 +2476,6 @@ def _observe_manifest_drop(s3_keys, reason: str) -> None:
         count=len(s3_keys),
         reason=reason,
     )
-
-
-def _stop_phase2_tasks():
-    """Stop running Phase 2 tasks before launching Phase 3."""
-    try:
-        family = f"{ENV_NAME}-wwii-phase2-extract"
-        tasks = ecs.list_tasks(cluster=CLUSTER, family=family, desiredStatus="RUNNING")
-        for arn in tasks.get("taskArns", []):
-            ecs.stop_task(cluster=CLUSTER, task=arn, reason="Phase 3 starting")
-            logger.info("Stopped phase2 task: %s", arn.split("/")[-1])
-    except Exception as e:
-        logger.warning("Failed to stop phase2 tasks: %s", e)
 
 
 def _cancel_delayed_teardown():

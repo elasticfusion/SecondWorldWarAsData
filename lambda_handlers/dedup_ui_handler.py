@@ -22,6 +22,12 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 from src.utils.entity_records import merge_mentions  # noqa: E402
+from src.utils.aws_clients import get_dynamo_table  # noqa: E402
+from src.utils.book_manifest import (  # noqa: E402
+    BookManifest,
+    discard_moves,
+    flush_moves,
+)
 from src.utils.observe import observe_error  # noqa: E402
 
 STATUS_KEY = "dedup/review_status.json"
@@ -440,7 +446,9 @@ def _do_merge(
         )
 
     snapshot_id = _save_merge_snapshot(entity_type, people, storage)
+    discard_moves()  # a warm container may hold moves of an earlier, unfinished merge
     result = _run_merge(entity_type, people, primary_index, storage)
+    _repoint_manifests(entity_type, result)
     if result is not None:
         if _keeps_group(result):
             return (
@@ -463,6 +471,19 @@ def _do_merge(
             "snapshot_id": snapshot_id,
         },
     )
+
+
+def _repoint_manifests(entity_type, result):
+    """D26-3: the files this merge removed are replaced by the survivor in every book's manifest.
+    A people merge that failed removed nothing (S3 unchanged): its noted moves are dropped; a
+    partial generic merge keeps the moves of the records it did retire."""
+    if entity_type == "people" and result is not None:
+        discard_moves()
+        return
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    table_name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
+    table = get_dynamo_table(table_name, region=region)
+    flush_moves(BookManifest(dynamo_table=table))
 
 
 def _run_merge(entity_type, people, primary_index, storage):
@@ -591,7 +612,9 @@ def _merge_generic_files(entity_type, people, primary_index, storage):
     primary_data["aliases"] = aliases
     storage.write_json(f"{prefix}/{primary['filename']}", primary_data)
     _append_to_manifest([f"{prefix}/{primary['filename']}"])
-    retired = _retire_absorbed(storage, prefix, absorbed, pk_field, ref_key, primary_id)
+    retired = _retire_absorbed(
+        storage, prefix, absorbed, pk_field, ref_key, primary_id, primary["filename"]
+    )
     return _partial_response(len(people) - 1, len(absorbed), retired)
 
 
@@ -610,10 +633,13 @@ def _partial_response(secondaries, absorbed, retired):
     return _json_response(202, {"result": "partial", "error": why})
 
 
-def _retire_absorbed(storage, prefix, absorbed, pk_field, ref_key, primary_id):
+def _retire_absorbed(
+    storage, prefix, absorbed, pk_field, ref_key, primary_id, primary_filename
+):
     """Repoint each absorbed secondary's refs, store its merge pointer, then delete it. Returns how
     many were retired (deleted); one kept is said and makes the merge partial."""
     from src.dedup.merge import store_merge_pointer
+    from src.utils.book_manifest import note_move
 
     retired = 0
     for p, secondary in absorbed:
@@ -625,6 +651,7 @@ def _retire_absorbed(storage, prefix, absorbed, pk_field, ref_key, primary_id):
         try:
             storage.delete(f"{prefix}/{p['filename']}")
             retired += 1
+            note_move(prefix.split("/")[-1], p["filename"], primary_filename)
         except Exception as e:  # noqa: BLE001 - kept; the merge is reported partial
             logger.warning(
                 "OBSERV dedup_ui.retire_failed file=%r error=%s status=warn - the merged record "
@@ -1007,7 +1034,7 @@ def _do_exclude(entity_type, group_index, storage):
 
     table_name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
     region = os.environ.get("AWS_REGION", "us-east-1")
-    table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+    table = get_dynamo_table(table_name, region=region)
     store = ExclusionStore(entity_type, dynamo_table=table)
     filenames = [p.get("filename", p.get("name", "")) for p in people]
     store.add_group(filenames)
