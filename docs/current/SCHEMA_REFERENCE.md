@@ -1,7 +1,7 @@
 # JSON Schema Reference
 
 **Last Updated:** 2026-11-28
-**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-12-01: places 2.32, equipment 2.31, people_groups 2.31, bibliography 2.36, images 2.29, people 2.28, casualties 2.27, maps 2.29, source_section 2.26, events/logistics 2.25, dates 2.26, weather 2.26, map_features 2.25) — there is no single global number
+**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-12-02: places 2.33, equipment 2.31, people_groups 2.31, bibliography 2.36, images 2.29, people 2.28, casualties 2.27, maps 2.29, source_section 2.26, events/logistics 2.25, dates 2.26, weather 2.26, map_features 2.25) — there is no single global number
 
 > **Equipment 2.29+ (2026-11-07):** `identity_scope` (specific | generic | unresolved) decides enrichment: generic mentions are kept but never searched; named vessels are resolved to one ship by date (`identity_resolution`). Images are Phase 3 only, and an image counts as attached only when `images[].vision_check == "verified"` (`vision_verified: true`).
 

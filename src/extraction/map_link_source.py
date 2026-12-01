@@ -233,47 +233,128 @@ def _read_one_link(
 ) -> None:
     """Read one in-document map with vision and store the answer on its Map record (mutates
     ``summary``). Fail-safe."""
-    from src.extraction import map_depicted
-
     url = str(m.get("url", ""))
     map_title = str(m.get("description", "") or f"Map {m.get('map_id') or ''}".strip())
+    figure = _is_figure(
+        url, book
+    )  # the book's own figure: read from our copy, never fetched
     try:
-        cleaned = _ssrf_safe_image_url(url)
-        if not cleaned or not _host_allowed(cleaned, how.allowed_hosts):
-            logger.info("OBSERV map_link.skipped url=%s reason=ssrf_or_host", url[:120])
-            summary["skipped"] += 1
+        cleaned = _readable(url, figure, how, summary)
+        if not cleaned or not _unread(map_file, cleaned, summary) or map_file is None:
             return
-        if map_file is None:
-            observe_warn(
-                "map_link",
-                "no_map_record",
-                url=cleaned[:120],
-                note="the map has no Map record (persist_map_entities did not make one), so "
-                "it is not read; see the maps.persist_summary line",
-            )
-            summary["skipped"] += 1
-            return
-        if map_depicted.was_read(_read_record(map_file)):
-            summary["already"] += 1  # never sent to vision twice
-            return
-        answer = _vision_depicted(
-            how.grok_client, cleaned, map_title, how.context, how.image_timeout
-        )
-        if answer is None:
-            summary["skipped"] += 1
-            return
-        rid = map_depicted.request_id_for(
-            how.grok_client,
-            _vision_prompt(map_title, how.context),
-            cleaned,
-            VISION_KIND,
-        )
-        _store_answer(map_file, answer, cleaned, book, how.grok_client, summary, rid)
+        read = _read_figure_vision if figure else _read_url_vision
+        read(cleaned, map_title, how, map_file, book, summary)
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - one bad link must not crash the ingest
         observe_warn("map_link", "error", url=url[:120], reason=str(e)[:120])
         summary["skipped"] += 1
+
+
+def _readable(url: str, figure: bool, how: "_MapRead", summary: Dict[str, int]) -> str:
+    """The address to read the map from: a figure's own key, or a web URL that passed the SSRF
+    gate and the host allowlist; '' (counted, said) when it may not be read."""
+    cleaned = url if figure else (_ssrf_safe_image_url(url) or "")
+    if cleaned and (figure or _host_allowed(cleaned, how.allowed_hosts)):
+        return cleaned
+    logger.info("OBSERV map_link.skipped url=%s reason=ssrf_or_host", url[:120])
+    summary["skipped"] += 1
+    return ""
+
+
+def _read_url_vision(
+    url: str,
+    map_title: str,
+    how: "_MapRead",
+    map_file: Path,
+    book: str,
+    summary: Dict[str, int],
+) -> None:
+    """The web map: Grok fetches it by URL (after the SSRF gate)."""
+    from src.extraction import map_depicted
+
+    answer = _vision_depicted(
+        how.grok_client, url, map_title, how.context, how.image_timeout
+    )
+    if answer is None:
+        summary["skipped"] += 1
+        return
+    rid = map_depicted.request_id_for(
+        how.grok_client, _vision_prompt(map_title, how.context), url, VISION_KIND
+    )
+    _store_answer(map_file, answer, url, book, how.grok_client, summary, rid)
+
+
+def _unread(map_file: Optional[Path], url: str, summary: Dict[str, int]) -> bool:
+    """Whether the map has a record that vision has not answered for yet (else counted, said)."""
+    from src.extraction import map_depicted
+
+    if map_file is None:
+        observe_warn(
+            "map_link",
+            "no_map_record",
+            url=url[:120],
+            note="the map has no Map record (persist_map_entities did not make one), so it is "
+            "not read; see the maps.persist_summary line",
+        )
+        summary["skipped"] += 1
+        return False
+    if map_depicted.was_read(_read_record(map_file)):
+        summary["already"] += 1  # never sent to vision twice
+        return False
+    return True
+
+
+def _is_figure(url: str, book: str) -> bool:
+    """A figure of THIS book (another book's figure key is not read for it)."""
+    from src.ingestion import book_figures
+
+    return bool(book) and book_figures.figure_book(url) == book
+
+
+def _read_figure_vision(
+    key: str,
+    map_title: str,
+    how: "_MapRead",
+    map_file: Path,
+    book: str,
+    summary: Dict[str, int],
+) -> None:
+    """The book's own figure (a scanned or EPUB map): its bytes, sent base64, same prompt."""
+    from src.extraction import map_features
+    from src.ingestion import book_figures
+
+    body, _ext = book_figures.read_figure(key)
+    img = map_features.image_from_bytes(body, key) if body else None
+    if img is None:
+        summary["skipped"] += 1  # said by read_figure / image_from_bytes
+        return
+    prompt = _vision_prompt(map_title, how.context)
+    data = map_features.to_base64(img)
+    try:
+        answer = how.grok_client.extract_json_with_image_base64(
+            prompt=prompt, image_base64=data, cache_type=VISION_KIND
+        )
+    except BatchModeCollecting:
+        raise
+    except Exception as e:  # noqa: BLE001 - one figure must not stop the others
+        observe_warn(
+            "map_link",
+            "vision_error",
+            url=key[:120],
+            err=type(e).__name__,
+            note="no answer: nothing is recorded, so the map is asked about again next run",
+        )
+        summary["skipped"] += 1
+        return
+    if not isinstance(answer, dict):
+        summary["skipped"] += 1
+        return
+    try:
+        rid = how.grok_client.vision_base64_request_id(prompt, data, VISION_KIND)
+    except Exception:  # noqa: BLE001 - provenance field: unknown is recorded as null
+        rid = None
+    _store_answer(map_file, answer, key, book, how.grok_client, summary, rid)
 
 
 def _read_record(map_file: Path) -> Any:

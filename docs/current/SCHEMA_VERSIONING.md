@@ -139,6 +139,7 @@ companion to the per-entity fingerprint pins in `tests/test_schema_fingerprint.p
 | 2026-12-01 | dates | 2.25 → 2.26 | nullable `map_mentions[]` (as places): the map features that show this date | ADDITIVE - nullable; no reprocess |
 | 2026-12-01 | maps | 2.28 → 2.29 | nullable `features_provenance` ({read_at, features, tiles, model, request_ids, image_url, found_in}): the map's interior was read into `output/map_features/<MapID>.json` | ADDITIVE - nullable; no reprocess |
 | 2026-12-01 | map_features | 2.24 → 2.25 | each feature gets a required `FeatureID`; `anchors[]` ({label, PlaceID}) for lines, arrows and areas; new kinds `movement` and `area`; top-level `provenance` and `coordinates_filled_at` | ADDITIVE for the schema; no production record existed (prototype only) |
+| 2026-12-02 | places | 2.32 → 2.33 | nullable `geocode_context` ({latitude, longitude, radius_km, country, text, MapID, source}): where a place read off a map is expected to be (the map's area, from its citing passages and its own geocoded places); a hint for matching and geocoding, never the place's coordinates | ADDITIVE - nullable; no reprocess |
 
 
 Earlier changes and changes recorded as bullets (dates where known; all ADDITIVE unless stated):

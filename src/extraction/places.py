@@ -516,6 +516,10 @@ def _build_new_place_record(place_name: str, mention: Dict[str, Any]) -> Dict[st
         "geography_type": mention.get("geography_type", "other"),
         "event_mentions": [],
     }
+    if isinstance(mention.get("geocode_context"), dict):
+        place_data["geocode_context"] = mention[
+            "geocode_context"
+        ]  # checked by the caller
 
     if mention.get("latitude") and mention.get("longitude"):
         lat = mention["latitude"]

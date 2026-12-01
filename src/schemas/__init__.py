@@ -43,7 +43,7 @@ from typing import Any, Dict, Optional
 ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "events": "2.25",
     "dates": "2.26",
-    "places": "2.32",
+    "places": "2.33",
     "people": "2.28",
     "people_groups": "2.31",
     "equipment": "2.31",

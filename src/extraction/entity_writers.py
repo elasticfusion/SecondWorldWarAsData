@@ -86,7 +86,7 @@ def find_or_create_place(
     """The place record whose lower-cased name is a key of ``places/index.json``, created if
     absent. ``mention`` describes a new place: only ``geography_type``, ``source_language`` and
     in-range numeric ``latitude``/``longitude`` are used (untrusted input), and nothing of it is
-    applied to an existing place. Provenance is the caller's: it attaches the event mention or
+    applied to an existing place; ``geocode_context`` (src/utils/geocode_context) too. Provenance is the caller's: it attaches the event mention or
     image (with its SourceSectionID) that names the place. Raises ValueError for an unusable name
     or past the creation cap; RuntimeError when the schema guard refuses the new record.
     """
@@ -120,6 +120,13 @@ def _usable_place_mention(mention: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
         if _number_in(lat, -90, 90) and _number_in(lon, -180, 180):
             out["latitude"], out["longitude"] = float(lat), float(lon)
+    from src.utils.geocode_context import usable
+
+    ctx = usable(m.get("geocode_context"))
+    if ctx:
+        out["geocode_context"] = (
+            ctx  # where the place is expected (a hint, not its location)
+        )
     return out
 
 
