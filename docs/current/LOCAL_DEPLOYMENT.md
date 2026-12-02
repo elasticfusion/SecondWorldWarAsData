@@ -119,7 +119,7 @@ python3 phase2_retry.py
 python3 phase2_extract.py --batch
 
 # 4. Enrich people/places/groups (optional)
-python3 phase3_retry.py
+python3 phase3_enrich_data.py   # Phase 3 retries are the pending queue's job (src/utils/pending_queue.py); to re-run a held book use scripts/resume_book.py
 
 ```
 

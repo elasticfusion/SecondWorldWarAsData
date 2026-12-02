@@ -141,6 +141,15 @@ def enumerate_pending(_event, _context):
     # conditional and is skipped (no double-dispatch); the dispatched set is a
     # SUBSET of the approved snapshot, never a superset.
     items = _claim_from_snapshot(table, candidates)
+    if any(i["phase"] == "phase1" for i in items):
+        # Phase 1 starts a new dedup review (src/dedup: the task may not reset it itself)
+        from src.dedup import reset_review_status
+
+        reset_review_status(
+            boto3.client("s3", region_name=REGION),
+            os.environ.get("S3_BUCKET", ""),
+            "dispatcher",
+        )
     # FIFO by doc_id (arrival/enumeration order); stable + predictable (§8).
     items.sort(key=lambda x: x["doc_id"])
     logger.info("enumerate_pending: %d dispatchable docs", len(items))

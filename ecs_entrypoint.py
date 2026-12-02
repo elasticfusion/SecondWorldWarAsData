@@ -2160,17 +2160,9 @@ def _fail_run(
 
 
 def _prepare_phase1() -> None:
-    """Phase 1 pre-processing: clear own lock and reset dedup status."""
+    """Phase 1 pre-processing: clear own lock. (The dedup review status is reset by the trigger
+    when it launches Phase 1: this task's role may not write it.)"""
     _remove_lock(_current_phase_script)
-    try:
-        _s3_client().put_object(
-            Bucket=BUCKET,
-            Key="dedup/review_status.json",
-            Body=json.dumps({"complete": False, "reviewed": {}}).encode(),
-        )
-        logger.info("Reset dedup review status")
-    except Exception as e:
-        logger.warning("Failed to reset dedup status: %s", e)
 
 
 def _env_batch_override(phase_key: str) -> "Optional[bool]":

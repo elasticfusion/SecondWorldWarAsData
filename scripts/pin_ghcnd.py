@@ -18,7 +18,12 @@ import os
 import sys
 from typing import Any, List, Tuple
 
-from src.enrichment.ghcnd import PIN_PREFIX, valid_version, year_key
+from pathlib import Path
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.enrichment.ghcnd import PIN_PREFIX, valid_version, year_key  # noqa: E402
 
 SOURCE_BUCKET = "noaa-ghcn-pds"
 TABLES = ("ghcnd-stations.txt", "ghcnd-inventory.txt", "ghcnd-version.txt")
@@ -61,9 +66,24 @@ def main(argv=None) -> int:
     ap.add_argument("--apply", action="store_true", help="copy (default is a dry run)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    try:
+        return _run(args)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - operator tool: actionable message, non-zero exit
+        logger.error(
+            "GHCND pin FAILED (%s: %s). CURRENT.json is written last, so nothing was activated; "
+            "check AWS credentials, S3_BUCKET and --years, then rerun.",
+            type(e).__name__,
+            e,
+        )
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     bucket = os.environ.get("S3_BUCKET", "").strip()
     if not bucket:
-        logger.error("S3_BUCKET is not set")
+        logger.error("S3_BUCKET is not set: export S3_BUCKET=<env bucket> and re-run")
         return 2
     import boto3
     from botocore import UNSIGNED

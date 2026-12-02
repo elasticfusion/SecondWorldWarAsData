@@ -13,7 +13,12 @@ import getpass
 import logging
 import sys
 
-from src.utils import round_approval
+from pathlib import Path
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils import round_approval  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -23,9 +28,26 @@ def main(argv=None) -> int:
     ap.add_argument("--extra", required=True, type=int, help="rounds to add (1-100)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    extra = round_approval.approve(
-        args.phase, args.scope, args.extra, who=getpass.getuser()
-    )
+    try:
+        extra = round_approval.approve(
+            args.phase, args.scope, args.extra, who=getpass.getuser()
+        )
+    except (ValueError, RuntimeError) as e:
+        print(
+            f"ERROR: approval NOT recorded: {e}. Nothing changed. Fix the argument, or "
+            "export CACHE_TABLE=<env>-wwii-api-cache (and AWS credentials), and re-run.",
+            file=sys.stderr,
+        )
+        return 2
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - operator tool: report, never a bare traceback
+        print(
+            f"ERROR: approval NOT recorded: {type(e).__name__}: {e}. Check AWS credentials and "
+            "dynamodb:PutItem on the cache table, then re-run.",
+            file=sys.stderr,
+        )
+        return 1
     print(
         f"Approved {extra} extra round(s) for {args.phase} / {args.scope} "
         f"(valid {round_approval.APPROVAL_TTL_S // 86400} days). Re-run the phase."

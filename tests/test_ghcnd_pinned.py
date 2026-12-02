@@ -392,10 +392,16 @@ def test_pin_script_aborts_when_version_changes_mid_copy(monkeypatch):
     assert puts == []  # CURRENT.json not written
 
 
-def test_iam_denies_pinned_prefix_writes_on_both_pipeline_roles():
-    text = (Path(__file__).resolve().parents[1] / "cloudformation/iam.yaml").read_text()
-    assert text.count("Sid: NoPinnedWeatherWrites") == 2
-    assert text.count("reference/noaa-ghcnd/*") == 2
+def test_iam_denies_pinned_prefix_writes_on_every_role_that_can_write_the_bucket():
+    root = Path(__file__).resolve().parents[1] / "cloudformation"
+    iam = (root / "iam.yaml").read_text()
+    # the ECS task role + the unused LambdaExecutionRole (kept one release, then removed)
+    assert iam.count("Sid: NoPinnedWeatherWrites") == 2
+    assert iam.count("reference/noaa-ghcnd/*") == 2
+    # the Lambda roles that write the data bucket (trigger, ocr-merge, dedup/mdreview/urlreview UI)
+    compute = (root / "compute.yaml").read_text()
+    assert compute.count("Sid: NoPinnedWeatherWrites") == 5
+    assert compute.count("reference/noaa-ghcnd/*") == 5
 
 
 def test_streaming_reader_handles_small_chunks():

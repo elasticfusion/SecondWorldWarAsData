@@ -18,52 +18,37 @@ fields (URL/title/summary from scraped web content) are HTML-escaped before rend
 from __future__ import annotations
 
 import html
-import json
 import logging
 import os
+import time
 from typing import Any
+
+from lambda_handlers import _ui_common as ui_common
+from lambda_handlers._ui_common import UiError
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 
-def _json(status: int, body: dict) -> dict:
-    return {
-        "statusCode": status,
-        "headers": {
-            "Content-Type": "application/json",
-            "X-Content-Type-Options": "nosniff",
-        },
-        "body": json.dumps(body),
-    }
-
-
-# the page's own inline script/style only; data only from this origin; images over https only (a
-# map find's image, D17). The image host still sees the reviewer's IP when it is shown (accepted,
-# see PHASE3_DECISIONS D17); no Referer is sent.
-_CSP = (
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "connect-src 'self'; img-src https:; base-uri 'none'; form-action 'none'; "
-    "frame-ancestors 'none'"
-)
-_PAGE_HEADERS = {
-    "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": _CSP,
-    "Referrer-Policy": "no-referrer",
-    "X-Content-Type-Options": "nosniff",
-}
+_json = ui_common.json_response
 
 
 def _html(status: int, body: str) -> dict:
-    return {"statusCode": status, "headers": dict(_PAGE_HEADERS), "body": body}
+    # img-src https: is for a map find's image (D17): the image host still sees the reviewer's IP
+    # when it is shown (accepted, see PHASE3_DECISIONS D17); no Referer is sent.
+    return ui_common.html_response(status, body, allow_https_images=True)
 
 
 def handler(event, _context):
-    """API-Gateway proxy entrypoint. Fail-safe routing."""
+    """API-Gateway proxy entrypoint. Fail-safe routing: every failure is a generic JSON response
+    (the detail goes to the log and an observe_error, never to the client)."""
     try:
         method = event.get("httpMethod", "GET")
         path = event.get("path", "/urlreview")
         route = f"{method} {path.rstrip('/') or '/urlreview'}"
+        if method == "POST":
+            ui_common.check_post(event)  # CSRF: same-origin JSON only, before any work
         if route == "GET /urlreview":
             return _serve_ui()
         if route == "GET /urlreview/api/pending":
@@ -73,11 +58,12 @@ def handler(event, _context):
         if route == "POST /urlreview/api/action":
             return _handle_action(event)
         if route == "POST /urlreview/api/submit":
-            return _handle_submit()
-        return _json(404, {"error": "not found", "route": route})
+            return _handle_submit(event)
+        return _json(404, {"error": "not found"})
     except Exception as e:  # noqa: BLE001 - a review UI must never 500 unhandled
-        logger.exception("urlreview handler error")
-        return _json(500, {"error": str(e)[:200]})
+        if not isinstance(e, UiError):
+            logger.exception("urlreview handler error")
+        return ui_common.error_response("urlreview_ui", e, where="handler")
 
 
 def _get_pending() -> dict:
@@ -189,8 +175,9 @@ def _get_affirmed() -> dict:
     return _json(200, {"count": len(affirmed) - maps, "maps": maps})
 
 
-def _handle_submit() -> dict:
+def _handle_submit(event) -> dict:
     """Submit ALL affirmed finds to Phase 1 as ONE batch (single infra spin-up)."""
+    ui_common.parse_json_body(event)  # an action needs a JSON body ({} is enough)
     from src.enrichment.fetch_review import submit_affirmed_batch
 
     result = submit_affirmed_batch()
@@ -227,17 +214,31 @@ def _handle_action(event) -> dict:
 def _parse_action(event):
     """Validate the action body. Returns (fetch_event_id, decision) or an error dict response."""
     try:
-        body = json.loads(event.get("body") or "{}")
-    except Exception:  # noqa: BLE001
-        return _json(400, {"error": "invalid JSON body"})
-    fid = str(body.get("fetch_event_id", "")).strip()
-    decision = str(body.get("decision", "")).strip().lower()
-    if not fid or decision not in ("affirm", "reject", "exclude"):
+        body = ui_common.parse_json_body(event)
+    except UiError as e:
+        observe_warn_counted(
+            "urlreview_ui",
+            "bad_action_body",
+            key=("bad_body", e.message),
+            note="a malformed action request was refused (400): a script or a stale page is "
+            "calling this API; no action needed unless it repeats",
+            reason=e.message,
+        )
+        return _json(e.status, {"error": e.message})
+    fid = body.get("fetch_event_id")
+    decision = body.get("decision")
+    if (
+        not isinstance(fid, str)
+        or not fid.strip()
+        or len(fid) > 200
+        or not isinstance(decision, str)
+        or decision.strip().lower() not in ("affirm", "reject", "exclude")
+    ):
         return _json(
             400,
             {"error": "require fetch_event_id + decision in {affirm,reject,exclude}"},
         )
-    return fid, decision
+    return fid.strip(), decision.strip().lower()
 
 
 def _apply_decision(find: dict, fid: str, decision: str) -> dict:
@@ -269,43 +270,118 @@ def _apply_decision(find: dict, fid: str, decision: str) -> dict:
     )
 
 
-def _grok_client():
-    """Best-effort GrokClient for the exclude-scope decision. None on any error (→ fail-closed to
-    URL-only scope in exclude_fetch_find)."""
+def _grok_api_key() -> str:
+    """The Grok key this Lambda was given, or "". By design (least privilege) the review Lambda
+    normally has NO Grok secret: then Exclude is a URL-only exclusion and Grok is never tried.
+    """
+    key = os.environ.get("GROK_API_KEY", "")
+    if key:
+        return key
     try:
+        from src.utils.config import load_config
+
+        return str((load_config().get("secrets", {}) or {}).get("grok_api_key") or "")
+    except Exception:  # noqa: BLE001 - no readable config means no key
+        return ""
+
+
+def _grok_client():
+    """GrokClient for the exclude-scope decision, or None when no Grok key is configured (the
+    designed state: Exclude is then URL-only, one info line, no warning). A key that is present
+    but unusable is a real fault and alerts."""
+    if not _grok_api_key():
+        logger.info(
+            "OBSERV urlreview.exclude_url_only reason=no_grok_key - Exclude marks just this URL "
+            "(the designed state of this Lambda)"
+        )
+        return None
+    try:
+        from pathlib import Path
+
         from src.grok_client import GrokClient
         from src.utils.backends import create_cache_backend
         from src.utils.config import load_config
-        from pathlib import Path
 
-        config = load_config()
-        cache = create_cache_backend(config, Path("cache/api"))
-        api_key = (config.get("secrets", {}) or {}).get(
-            "grok_api_key"
-        ) or os.environ.get("GROK_API_KEY", "")
-        return GrokClient(cache, api_key=api_key)
+        cache = create_cache_backend(load_config(), Path("cache/api"))
+        return GrokClient(cache, api_key=_grok_api_key())
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV urlreview.grok_unavailable err=%s status=warn - the exclude decision falls "
-            "back to the URL-only scope; check CACHE_TABLE and the Grok secret on this Lambda",
-            type(e).__name__,
+        observe_warn_counted(
+            "urlreview_ui",
+            "grok_unavailable",
+            key=("grok_unavailable", type(e).__name__),
+            note="a Grok key is configured but the client could not start, so Exclude fell "
+            "back to the URL-only scope: check CACHE_TABLE and the key on this Lambda",
+            error_type=type(e).__name__,
         )
         return None
 
 
+# An Exclude asks Grok (money) per click. Guard, per warm Lambda container: the same item is not
+# excluded twice within _EXCLUDE_WINDOW_S, and at most _EXCLUDE_MAX Grok calls are made in that
+# window (a click storm or a forged-request loop stops at a bounded cost; the reviewer waits).
+_EXCLUDE_WINDOW_S = 600
+_EXCLUDE_MAX = 20
+_exclude_log: dict[str, float] = {}
+
+
+def _exclude_allowed(fid: str, now: float) -> bool:
+    """True (and the attempt recorded) unless this item or the window's total is over the limit."""
+    for key in [k for k, t in _exclude_log.items() if now - t > _EXCLUDE_WINDOW_S]:
+        del _exclude_log[key]
+    if fid in _exclude_log or len(_exclude_log) >= _EXCLUDE_MAX:
+        return False
+    _exclude_log[fid] = now
+    return True
+
+
+def _exclude_release(fid: str) -> None:
+    """Forget the attempt for ``fid`` (it failed on our side, so a retry must not be throttled)."""
+    _exclude_log.pop(fid, None)
+
+
 def _do_exclude(find: dict, fid: str) -> dict:
-    """Exclude action: Grok decides SITE vs URL scope; persist at that scope."""
+    """Exclude action: Grok decides SITE vs URL scope when a key is configured, else the
+    exclusion is URL-only (no Grok call, so no cost and no throttle). Persist at that scope.
+    """
     from src.enrichment.fetch_review import exclude_fetch_find
 
-    result = exclude_fetch_find(find, _grok_client())
+    grok = None
+    if _grok_api_key():
+        if not _exclude_allowed(fid, time.monotonic()):
+            observe_warn_counted(
+                "urlreview_ui",
+                "exclude_throttled",
+                key=("exclude_throttled",),
+                note="an Exclude was refused to cap Grok spend (same item twice, or over "
+                f"{_EXCLUDE_MAX} in {_EXCLUDE_WINDOW_S // 60} min): wait, then retry; if you "
+                "did not click repeatedly, look for a script calling this API",
+            )
+            return _json(
+                429,
+                {
+                    "error": "Exclude was just used; wait a few minutes before excluding again"
+                },
+            )
+        grok = _grok_client()
+    else:
+        logger.info(
+            "OBSERV urlreview.exclude_url_only reason=no_grok_key fetch_event_id=%s",
+            fid,
+        )
+    result = exclude_fetch_find(find, grok)
+    ok = bool(result.get("ok"))
+    if not ok:
+        _exclude_release(
+            fid
+        )  # a server-side failure must not block the reviewer's retry
     return _json(
-        200 if result.get("ok") else 500,
+        200 if ok else 500,
         {
             "fetch_event_id": fid,
             "decision": "excluded",
             "scope": result.get("scope"),
             "host": result.get("host"),
-            "ok": bool(result.get("ok")),
+            "ok": ok,
         },
     )
 
@@ -410,7 +486,7 @@ async function submit() {{
   const btn = document.getElementById("submit"); btn.disabled = true;
   document.getElementById("msg").textContent = "submitting batch to Phase 1…";
   try {{
-    const r = await fetch(base + "/api/submit", {{method:"POST"}});
+    const r = await fetch(base + "/api/submit", {{method:"POST", headers:{{"Content-Type":"application/json"}}, body:"{{}}"}});
     const d = await r.json();
     document.getElementById("msg").textContent =
       "submitted " + (d.submitted||0) + " to Phase 1"

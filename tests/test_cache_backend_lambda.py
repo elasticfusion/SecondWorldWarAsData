@@ -69,9 +69,14 @@ def test_the_url_review_lambda_says_when_it_has_no_grok_client(monkeypatch, capl
     def boom(*a, **k):
         raise RuntimeError("x")
 
+    seen = []
+    monkeypatch.setenv(
+        "GROK_API_KEY", "k"
+    )  # a key is configured but the client cannot start
     monkeypatch.setattr(backends, "create_cache_backend", boom)
+    monkeypatch.setattr(ui, "observe_warn_counted", lambda *a, **k: seen.append(a))
     assert ui._grok_client() is None
-    assert "urlreview.grok_unavailable" in caplog.text
+    assert seen and seen[0][1] == "grok_unavailable"
 
 
 def test_a_grok_client_built_from_a_path_in_a_lambda_uses_dynamodb(monkeypatch):

@@ -21,17 +21,17 @@ Parameters:
     Type: String
     Default: ''
     Description: ARN of the OCR->parse merge Lambda (Batch SUCCEEDED handoff)
-  LambdaExecutionRoleArn:
+  SlackFormatterRoleArn:
     Type: String
     Default: ''
     Description: >
-      Shared Lambda execution role ARN (the slack-formatter runs under it). Used
-      to scope SlackTopic publish to the formatter's role instead of account :root.
+      The slack-formatter Lambda's own execution role ARN (compute.yaml SlackFormatterRole).
+      Used to scope SlackTopic publish to the formatter's role instead of account :root.
 
 Conditions:
   HasOcrMerge: !Not [!Equals [!Ref OcrMergeFunctionArn, '']]
   HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
-  HasLambdaRole: !Not [!Equals [!Ref LambdaExecutionRoleArn, '']]
+  HasFormatterRole: !Not [!Equals [!Ref SlackFormatterRoleArn, '']]
 
 Resources:
   # --- SNS Topics ---
@@ -118,8 +118,8 @@ Resources:
             Effect: Allow
             Principal:
               AWS: !If
-                - HasLambdaRole
-                - !Ref LambdaExecutionRoleArn
+                - HasFormatterRole
+                - !Ref SlackFormatterRoleArn
                 - !Sub arn:aws:iam::${AWS::AccountId}:root
             Action: sns:Publish
             Resource: !Ref SlackTopic

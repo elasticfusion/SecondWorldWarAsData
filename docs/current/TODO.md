@@ -6,6 +6,13 @@
 
 ## Owner reminders
 
+- **Remove `LambdaExecutionRole` after the per-Lambda roles are deployed (two-release change, owner rule:
+  never delete before the replacement is live).** Release 1 (this branch) moves every function to its own
+  role and keeps `LambdaExecutionRole` + the `LambdaExecutionRoleArn` output in `cloudformation/iam.yaml`,
+  unused (`tests/unit/test_lambda_roles.py` asserts no function uses it). Release 2: once release 1 is
+  deployed and every function shows its new role, delete the role and the output, and change that test to
+  assert they are gone.
+
 - **Turn on map interiors on dev (owner 2026-12-02: "remind me later"):** set `map_features.enabled: true`
   in dev's config (the step is off by default: it is paid Grok vision, 2-5 calls per map, once). Then deploy
   `refactor/phase3` to dev and run Phase 3 on `USA-E-XChannel` (about 30 maps, 90-180 vision calls).
@@ -2823,8 +2830,7 @@ Findings:
   `search_academic_sources`, `_verify_results_batch`, `_prefilter_verify_cache`,
   `_parse_batch_verdicts`, ~~`search_person_images`~~ (deleted 2026-11-24) and `search_military_awards` (used only by
   `scripts/utils/debug_searches.py`), `equipment._extract_media_with_openserp` chain,
-  `situational_geocode`, `url_content_verdict.evaluate`, `phase3_retry.py` (copied by `Dockerfile:49`,
-  no caller), ~~`lambda_handlers/phase3_handler.py`~~ (deleted 2026-11-20), `--no-references`,
+  `situational_geocode`, `url_content_verdict.evaluate`, ~~`phase3_retry.py`~~ (deleted; retry is the pending queue), ~~`lambda_handlers/phase3_handler.py`~~ (deleted 2026-11-20), `--no-references`,
   `enrich_all_people`.
 - **LOW (was gap 24)** - `compute.yaml` labels `OpenSerpService` "Internal ALB for OpenSERP" and
   `openserp_manager`'s docstring mentions an ALB, but no load balancer exists. `_get_openserp_alb_dns`
@@ -4365,8 +4371,13 @@ what is left here is not part of a Phase 3 test group.
   successful `run_task`, or drop the long synchronous `_wait_for_nat()`.
 
 - **[HIGH · security] CloudFormation review follow-ups** (`docs/archive/2026-11-16/CFN_SECURITY_REVIEW_2026-10-11.md`).
-  Remaining HIGH: GitHub-deploy-role `iam:PassRole` lacks `PassedToService`; internet-facing
-  dedup/mdreview/metrics Lambdas share the broad LambdaExecutionRole. MED: entity-table PITR,
+  Remaining HIGH: GitHub-deploy-role `iam:PassRole` lacks `PassedToService`. (The shared
+  LambdaExecutionRole is unused, to be deleted in the next release: each Lambda has its own least-privilege role in `compute.yaml`,
+  see `docs/current/LAMBDA_IAM_MATRIX.md`, and the three dispatcher Lambdas have one each.) Open:
+  trigger, batch-poller and ocr-merge hold `ecs:RunTask` + `iam:PassRole` on the ECS task role, and
+  RunTask lets the caller override the container command, so each of those roles can act as the
+  task role; reclassify in the Dedup Review refuses any record that events reference (moving the
+  refs between entity arrays is not built). MED: entity-table PITR,
   deploy-role GetSecretValue, TriggerQueue SSE+DLQ, OcrSpotController `batch:*` on `*`, public
   dedup/metrics APIs, constant-time auth compare.
 

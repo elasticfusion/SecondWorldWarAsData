@@ -97,8 +97,12 @@ class TestHandleAction:
         from lambda_handlers.dedup_ui_handler import _handle_action
 
         event = {"body": json.dumps({"action": "invalid", "entity_type": "people"})}
-        resp = _handle_action(event, mock_storage, {})
-        assert resp["statusCode"] == 400
+        # the action is validated up front: a UiError(400) that the handler turns into a 400
+        from lambda_handlers._ui_common import UiError
+
+        with pytest.raises(UiError) as exc:
+            _handle_action(event, mock_storage, {})
+        assert exc.value.status == 400
 
     def test_exclude_action(self, mock_storage):
         from lambda_handlers.dedup_ui_handler import _handle_action

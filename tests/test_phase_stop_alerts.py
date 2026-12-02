@@ -378,9 +378,14 @@ def test_an_alert_that_raises_is_left_for_the_trigger_too(monkeypatch):
     assert len(marked[0]["unsent_note"]) == task_marker.UNSENT_NOTE_MAX
 
 
-def test_the_validation_note_names_the_real_log_marker():
-    src = (ee.Path(ee.__file__).parent / "scripts" / "validate_phase3.py").read_text()
-    assert "=== PHASE3 VALIDATION FAIL" in src
+def test_the_validation_note_names_the_real_log_marker(capsys):
+    from scripts import _validate_common as vc
+
+    def failing(_root, rep):
+        rep.fail("A1", "x")
+
+    vc.run_checks("phase3", str(ee.Path(ee.__file__).parent), [("A1", failing)])
+    assert "=== PHASE3 VALIDATION FAIL" in capsys.readouterr().out
 
 
 # --- the emergency (SIGTERM) sync is retried once when it fails fast (task 1.2f) -------------

@@ -256,7 +256,7 @@ Inside ECS tasks `ecs_entrypoint._patch_config()` sets `aws.enabled`, `aws.s3_bu
 |----------|-----------|
 | `network.yaml` | VPC, subnets, NAT Gateway, security groups, VPC endpoints |
 | `storage.yaml` | S3 bucket (DeletionPolicy: Retain, PublicAccessBlock enabled), DynamoDB tables, AWS Budget |
-| `iam.yaml` | Lambda and ECS IAM roles |
+| `iam.yaml` | ECS task, task-execution, scheduler, OpenSERP-worker and CI roles (each Lambda's own role is next to it in `compute.yaml`) |
 | `compute.yaml` | ECS cluster, task definitions (phase0-convert/ingest/crosscheck/video, av-scan, phase1-parse, phase2-extract, phase3-enrich, import), trigger, batch-poller, ocr-merge, slack-formatter, nat-manager/nat-teardown, idle-backstop-reaper, s3-validation-backstop Lambdas, OpenSERP service + worker service/queue, dedup/mdreview/urlreview UI, metrics API, gate and auth Lambdas |
 | `ocr.yaml` | Chandra (and Paddle) AWS Batch GPU compute, queues, job definitions, ocr-spot-controller Lambda |
 | `dispatcher.yaml` | Step Functions dispatcher + enumerate-pending / clamp-pool / human-gate Lambdas |

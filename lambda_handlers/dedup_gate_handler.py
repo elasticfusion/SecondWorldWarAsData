@@ -14,7 +14,7 @@ import os
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-STATUS_KEY = "dedup/review_status.json"
+from src.dedup import REVIEW_STATUS_KEY as STATUS_KEY  # noqa: E402
 
 
 def handler(event, _context):

@@ -223,8 +223,7 @@ flowchart LR
     Phase2 --> Maps[Maps<br/>maps/ external_maps/]
     Phase2 --> Gate["Dedup review gate<br/>+ provenance validation"]
 
-    Gate --> P3Retry["<b>phase3_retry.py</b><br/>Auto-retry wrapper"]
-    P3Retry --> Phase3["<b>phase3_enrich_data.py</b><br/>Enrich"]
+    Gate --> Phase3["<b>phase3_enrich_data.py</b><br/>Enrich (retry = pending queue)"]
     Phase3 --> Enriched[Enriched JSON<br/>entities updated in place]
 
     style Phase0 fill:#FFE4B5
@@ -233,7 +232,6 @@ flowchart LR
     style Phase3 fill:#FFB6C1
     style Gate fill:#DDA0DD
     style P2Retry fill:#FFE4B5
-    style P3Retry fill:#FFE4B5
 ```
 
 In AWS, entity records live in S3 (`output/<entity>/*.json`) and run state in the DynamoDB `{env}-wwii-api-cache` table. The former MongoDB and DynamoDB import steps were removed (`import_to_mongodb.py`, `import_to_dynamodb.py`); merge pointers live in `{env}-wwii-id-aliases`.

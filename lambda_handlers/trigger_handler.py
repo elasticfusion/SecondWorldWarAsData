@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 import boto3
 
+from src.dedup import REVIEW_STATUS_KEY as DEDUP_STATUS_KEY, reset_review_status
 from src.utils.observe import observe, observe_alert, observe_error
 
 logger = logging.getLogger()
@@ -2027,9 +2028,7 @@ def _dedup_review_marked_complete() -> bool:
     unset (Phase 1 resets it). An unreadable file raises, so the message is redelivered.
     """
     try:
-        body = boto3.client("s3").get_object(
-            Bucket=BUCKET, Key="dedup/review_status.json"
-        )
+        body = boto3.client("s3").get_object(Bucket=BUCKET, Key=DEDUP_STATUS_KEY)
     except Exception as e:
         if getattr(e, "response", {}).get("Error", {}).get("Code") in (
             "NoSuchKey",
@@ -2879,6 +2878,9 @@ def _run_task(
     # Task STARTUP (ECR/secrets/logs) rides the VPC interface endpoints, not NAT.
     _fire_nat_warmup(family)
 
+    if family == TASK_FAMILIES.get(PHASE1_TASK_DEF):
+        # a new review starts before the task does (src/dedup: the task may not write it)
+        reset_review_status(s3, BUCKET, "trigger", book_name)
     _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family)
     return True
 

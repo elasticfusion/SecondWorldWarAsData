@@ -13,8 +13,11 @@ import logging
 import sys
 from pathlib import Path
 
-from src.utils.backends import create_cache_backend
-from src.utils.config import load_config
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils.backends import create_cache_backend  # noqa: E402
+from src.utils.config import load_config  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)

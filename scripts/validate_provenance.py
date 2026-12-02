@@ -59,8 +59,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
-from src.schemas import entity_registry as _er
-from src.utils.entity_records import (
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.schemas import entity_registry as _er  # noqa: E402
+from src.utils.entity_records import (  # noqa: E402
     ENRICHED_ENTITIES,
     entity_files,
     has_source_link,
@@ -69,8 +72,8 @@ from src.utils.entity_records import (
     load_json,
     mention_sub_event,
 )
-from src.utils.paragraph_numbers import coerce_paragraph_numbers
-from src.utils.quote_match import (
+from src.utils.paragraph_numbers import coerce_paragraph_numbers  # noqa: E402
+from src.utils.quote_match import (  # noqa: E402
     EXACT,
     NEAR,
     Index,

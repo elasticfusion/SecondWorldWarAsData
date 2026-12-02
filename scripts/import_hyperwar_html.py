@@ -25,7 +25,10 @@ import time
 from pathlib import Path
 from urllib.parse import urljoin
 
-from src.utils.logger import setup_logging
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils.logger import setup_logging  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
