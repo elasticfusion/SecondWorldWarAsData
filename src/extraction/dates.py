@@ -19,6 +19,7 @@ from src.extraction.starvation_signal import (
 )
 from src.utils.entity_records import merge_mentions
 from src.utils.file_lock import write_json_with_lock
+from src.utils.observe import observe_error
 from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
 
 from src.utils.prompt_loader import get_system_prompt
@@ -148,7 +149,7 @@ def create_date_prompt(
         note_empty_fulltext_skip("dates", sub_event_id, empty_counter)
         return ""
 
-    from src.utils.prompt_loader import get_system_prompt, render_prompt
+    from src.utils.prompt_loader import render_prompt
 
     prompt = render_prompt(
         "dates",
@@ -450,7 +451,17 @@ def _extract_dates_for_sub_event(
                 if os.environ.get("PIPELINE_PHASE"):
                     logger.info("  ⊘ Sync dates fallback skipped (batch mode): %s", e)
                 else:
-                    logger.error("  ✗ All %d attempts failed: %s", max_retries, e)
+                    observe_error(
+                        "dates",
+                        "extract_failed",
+                        note="every attempt to extract this sub-event's dates failed and none "
+                        "were saved; re-run Phase 2 dates for the book",
+                        event_id=event_id,
+                        sub_event_id=sub_event_id,
+                        attempts=max_retries,
+                        reason=type(e).__name__,
+                        book=book,
+                    )
                 return 0
 
     return 0

@@ -16,9 +16,9 @@ from typing import Any, Dict, Optional
 import requests
 
 from src.grok_client import BatchModeCollecting, GrokClient
-from src.schemas import inject_metadata
 from src.utils.entity_records import is_record_file
 from src.utils.find_queue import FindNotStored
+from src.utils.observe import observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -684,7 +684,6 @@ def search_wikipedia(person_name: str, timeout: int = 30) -> Optional[str]:
     _wikipedia_rate_limit()
 
     # If Grokipedia already found a page, use slug as Wikipedia title hint
-    grok_info = get_wikipedia_image(person_name)  # check if already populated
     with _bio_cache_lock:
         grok_slug = _grokipedia_slugs.get(person_name)
     if grok_slug:
@@ -1318,12 +1317,28 @@ def enrich_person_biography(
 
         Person(**person_data)
     except Exception as e:
-        logger.error("  ❌ Validation failed for %s: %s", person_name, e)
+        observe_error(
+            "biographies",
+            "validation_failed",
+            note="the enriched person record failed validation and was NOT saved; the person "
+            "is retried next run. If it repeats, fix the field the error type points at and "
+            "re-run Phase 3 biography enrichment",
+            file=getattr(person_file, "name", str(person_file)),
+            err=type(e).__name__,
+        )
         return False
 
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(person_file, person_data, entity="people")
+    if write_json_with_lock(person_file, person_data, entity="people") is False:
+        observe_error(
+            "biographies",
+            "write_blocked",
+            note="the schema guard blocked the enriched person record (see the BLOCKED line "
+            "above), so it is NOT saved; fix the cause and re-run Phase 3 biography enrichment",
+            file=getattr(person_file, "name", str(person_file)),
+        )
+        return False
     logger.info("  ✅ Enriched %s", person_name)
     return True
 
@@ -1604,7 +1619,17 @@ def _add_member_to_group(
 
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(group_file, group_data, entity="people_groups")
+    if write_json_with_lock(group_file, group_data, entity="people_groups") is False:
+        observe_warn_counted(
+            "biographies",
+            "member_link_blocked",
+            key=(group_file.name,),
+            note="the schema guard blocked a group write (see the BLOCKED line above), so the "
+            "person was NOT linked to this group; fix the group record and re-run Phase 3 "
+            "biography enrichment",
+            file=group_file.name,
+        )
+        return False
     return True
 
 
@@ -1684,7 +1709,20 @@ def _validate_and_canonicalize_unit(
             "canonical": canonical,
             "echelon": str(parsed.get("echelon") or "").strip(),
         }
-    except Exception:  # noqa: BLE001 - validation is best-effort; never block linking
+    except BatchModeCollecting:
+        raise  # queued for the batch: not an answer, not a failure
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - validation is best-effort; never block linking
+        observe_warn_counted(
+            "biographies",
+            "unit_validation_failed",
+            key=(type(e).__name__,),
+            note="Grok's unit validation errored, so the unit got no group and the person is "
+            "not linked to it; check the Grok errors in this log and re-run Phase 3 biography "
+            "enrichment",
+            err=type(e).__name__,
+        )
         return None
 
 
@@ -1739,8 +1777,6 @@ def _create_provisional_group(
     """
     try:
         from src.extraction.people_groups import (
-            _name_to_filename,
-            _normalize_name,
             _save_group,
         )
 
@@ -1880,8 +1916,17 @@ def _link_units(
             added = _add_member_to_group(group_file, person_id, person_name, unit)
         except (
             Exception
-        ):  # noqa: BLE001 - one bad group file must not abort linking others
-            logger.debug("skip member-link for %r (group read/write failed)", unit_name)
+        ) as e:  # noqa: BLE001 - one bad group file must not abort linking others
+            observe_warn_counted(
+                "biographies",
+                "member_link_failed",
+                key=(type(e).__name__,),
+                note="a person was NOT linked to a group because its file could not be read or "
+                "written; fix the group file named in the next errors and re-run Phase 3 "
+                "biography enrichment",
+                file=getattr(group_file, "name", ""),
+                err=type(e).__name__,
+            )
             continue
         if added:
             linked += 1

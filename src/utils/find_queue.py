@@ -29,6 +29,8 @@ from typing import Any, Dict, Optional, Tuple
 from src.utils import fetch_provenance as fp
 from src.utils.url_hygiene import scrub
 
+from src.utils.observe import observe_error, url_for_alert
+
 logger = logging.getLogger(__name__)
 
 RELEVANT = "relevant"  # Grok said YES: the only verdict that reaches a human
@@ -103,13 +105,14 @@ def entity_origin(
     name = data.get(_ENTITY_NAME_FIELDS[entity_type]) or ""
     if entity_type == "source_section":
         name = (data.get("operation") or {}).get("name") or name
-    logger.error(
-        "OBSERV find_queue.entity_without_id entity=%s name=%r status=error - the record has no "
-        "ULID, so it is not searched and its finds are not queued (they could not be linked back "
-        "to it). The central write guard mints a missing primary key: find the writer that "
-        "bypassed it (scripts/check_raw_writes.sh) and give the record a ULID",
-        entity_type,
-        _text(name, 60),
+    observe_error(
+        "find_queue",
+        "entity_without_id",
+        entity=entity_type,
+        name=_text(name, 60),
+        note="the record has no ULID, so it is not searched and its finds are not queued (they "
+        "could not be linked back to it). The central write guard mints a missing primary key: "
+        "find the writer that bypassed it (scripts/check_raw_writes.sh) and give the record a ULID",
     )
     return None
 
@@ -149,10 +152,11 @@ def already_queued(
 def _refusal(provider: str, verdict: str, url: str) -> Optional[str]:
     """The cleaned URL when this find may be queued, else None (said when it is a code error)."""
     if provider not in fp.FIND_PROVIDERS:
-        logger.error(
-            "OBSERV find_queue.bad_provider provider=%r status=error - not a find provider: "
-            "add it to fetch_provenance.FIND_PROVIDERS",
-            provider[:40],
+        observe_error(
+            "find_queue",
+            "bad_provider",
+            provider=provider[:40],
+            note="not a find provider: add it to fetch_provenance.FIND_PROVIDERS",
         )
         return None
     if verdict != RELEVANT:
@@ -271,21 +275,24 @@ def enqueue_find(
         )
     except Exception as e:  # noqa: BLE001 - queueing must never crash a step
         _note_outcome(True)  # an unexpected error counts toward the breaker too
-        logger.error(
-            "OBSERV find_queue.error provider=%s err=%s status=error - the find was not queued; "
-            "it is tried again next run. Check the task role's access to the api-cache table",
-            provider,
-            type(e).__name__,
+        observe_error(
+            "find_queue",
+            "error",
+            provider=provider,
+            err=type(e).__name__,
+            note="the find was not queued; it is tried again next run. Check the task role's "
+            "access to the api-cache table",
         )
         return FAILED
     if status == FAILED:
-        logger.error(
-            "OBSERV find_queue.write_failed provider=%s url=%s status=error - the review item "
-            "could not be stored after %d try(ies); it is tried again next run. Check the task role's "
-            "DynamoDB access to the api-cache table and its throttling",
-            provider,
-            _text(clean, 120),
-            tries,
+        observe_error(
+            "find_queue",
+            "write_failed",
+            provider=provider,
+            url=_text(url_for_alert(clean), 120),
+            tries=tries,
+            note=f"the review item could not be stored after {tries} try(ies); it is tried again next run. Check the "
+            "task role's DynamoDB access to the api-cache table and its throttling",
         )
     elif status == ENQUEUED:
         logger.info(

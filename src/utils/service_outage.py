@@ -48,6 +48,7 @@ _CHECK = {
     "dynamodb": "DynamoDB service health and the task role's access to the api-cache table",
     "image_host": "the image host named in the log line (an outage, not a dead link)",
     "s3": "S3 service health and the task role's access to the data bucket",
+    "grok": "the xAI status page (https://status.x.ai), the API key secret and remaining credit",
 }
 
 

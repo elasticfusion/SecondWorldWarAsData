@@ -27,7 +27,7 @@ from src.enrichment.local_holdings import build_holdings_index, find_local_holdi
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
 from src.grok_client import BatchModeCollecting
 from src.enrichment import bibliography_finds, exact_match, nara_pull_list
 from src.extraction.bibliography import citation_key
@@ -1614,7 +1614,6 @@ def _find_in_native_source(
     ``exact_match``) is the only find, with no Grok check; else verify them via the shared
     _collect_verified_candidates, and tag each hit with ``label``. Archive.org and Gutenberg are
     independent sources that share this identical candidate-iterate-verify pattern."""
-    from src.enrichment import exact_match
 
     if not config.get(flag, True):
         return []
@@ -1783,7 +1782,6 @@ def _search_openserp_archive(
 
     saw_200 = False  # bound before the try so a future non-returning except can't leave it unbound
     try:
-        import time
 
         from src.utils.search_query_loader import render_search_queries
 
@@ -1980,7 +1978,8 @@ Return ONLY "YES" or "NO"."""
         return accepted
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - an error is not a "does not match"
+        _verify_unanswered("verify_openserp", e, entry)
         return False
 
 
@@ -2293,6 +2292,8 @@ def _search_nara(
         return None
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
+    except _VerifyUnanswered:
+        return None  # Grok errored on a candidate: already an outage (_verify_unanswered); no negative cached
     except Exception as e:  # noqa: BLE001 - one citation's search; the run goes on
         # NOT negative-cached (task 1.2f): a network error or a bad answer is no evidence that
         # NARA holds nothing; the citation is `backend_down` and retried next run
@@ -2434,7 +2435,6 @@ def _verify_nara_hits(
 def _nara_exact(url: str, title: str, record: Dict[str, Any]) -> bool:
     """D37-2: an exact match of the citation that holds page scans (most NARA records are not
     digitized: those stay finds for a person, D11)."""
-    from src.enrichment import exact_match
 
     if not _nara_digital_object_count(record):
         return False
@@ -2483,11 +2483,41 @@ def _verify_nara_match(
         )
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
-    except Exception:
-        return False  # Reject on failure rather than accept wrong documents
+    except Exception as e:  # noqa: BLE001 - an error is not a "does not match"
+        # never accept on failure, and never let the caller cache the rejection as a genuine
+        # not-found: _search_nara does not negative-cache a _VerifyUnanswered
+        _verify_unanswered("verify_nara", e)
+        raise _VerifyUnanswered(type(e).__name__) from e
 
 
 # --- Verification ---
+
+
+class _VerifyUnanswered(Exception):
+    """Grok's verification of a candidate failed (an error, not a NO). The candidate is neither
+    accepted nor rejected: the search is retried next run and no negative is cached."""
+
+
+def _verify_unanswered(
+    op: str, error: BaseException, entry: Optional[Dict] = None
+) -> None:
+    """A verify call errored (auth, parse, timeout...): record it as a Grok outage so the work item
+    in the current ``service_outage.watch()`` is retried next run (``backend_down``), never stamped
+    as a genuine miss. Run-stopping errors (GrokUnreachable, funds) are BaseExceptions and never get
+    here. Never raises."""
+    from src.utils import service_outage
+
+    observe_warn_counted(
+        "bib",
+        f"{op}_error",
+        key=(type(error).__name__,),
+        note="Grok errored while verifying a candidate; it was neither accepted nor rejected and "
+        "the citation is searched again next run. Check the Grok key/model and the errors above "
+        "in this log",
+        err=type(error).__name__,
+    )
+    _mark_backend_down(entry)
+    service_outage.failed("grok", op, type(error).__name__)
 
 
 def _ask_yes(grok_client: Any, prompt: str, system_prompt: str) -> bool:
@@ -2562,11 +2592,7 @@ Return ONLY "YES" or "NO"."""
         except (
             Exception
         ) as e:  # noqa: BLE001 - fail closed (see the no-client case above)
-            logger.warning(
-                "OBSERV bib.verify_title_error err=%s status=warn - the match was rejected "
-                "unverified and is searched again next run; check the Grok errors in this log",
-                type(e).__name__,
-            )
+            _verify_unanswered("verify_title", e)
             return False
 
     # URL found — verify page content matches the citation
@@ -2752,11 +2778,7 @@ Return ONLY "YES" or "NO". Answer "NO" if the page is unrelated, a generic searc
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - could not confirm: not a mismatch either
-        logger.warning(
-            "OBSERV bib.verify_url_error url=%s err=%s status=warn",
-            scrub(url)[:100],
-            type(e).__name__,
-        )
+        _verify_unanswered("verify_url", e)
         return None
     logger.info(
         "Verify URL content: %s | url=%s | citation=%s",
@@ -3051,6 +3073,20 @@ def _resolve_or_reuse(
     return None
 
 
+def _summary_line_failed(which: str, error: BaseException) -> None:
+    """A summary OBSERV line could not be built (a bug in its format arguments): the resolution is
+    unaffected but the operator's counts for it are missing."""
+    observe_warn_counted(
+        "bib",
+        "summary_line_failed",
+        key=(which,),
+        note="a bibliography summary line could not be built, so its counts are missing from the "
+        "log; this is a code bug in bibliography_resolver (see the traceback-free error type)",
+        line=which,
+        err=type(error).__name__,
+    )
+
+
 def _observe_resolved(f: Path, data: Dict[str, Any]) -> None:
     """OBSERV-log a resolved bibliography record (source + resource-url count). Fail-safe."""
     try:
@@ -3065,8 +3101,8 @@ def _observe_resolved(f: Path, data: Dict[str, Any]) -> None:
             src,
             len(data.get("resource_urls") or []),
         )
-    except Exception:  # noqa: BLE001 - observability must never break the resolver
-        pass
+    except Exception as e:  # noqa: BLE001 - observability must never break the resolver
+        _summary_line_failed("resolved", e)
 
 
 def _relocate_narrative_note(f: Path, data: Dict[str, Any]) -> None:
@@ -3422,8 +3458,8 @@ def _log_bib_resolution_summary(
             stats["errors"],
             not_citation_samples,
         )
-    except Exception:  # noqa: BLE001 - observability must never break resolution
-        pass
+    except Exception as e:  # noqa: BLE001 - observability must never break resolution
+        _summary_line_failed("resolve", e)
     # Canonical alias + anomaly (the pre-existing bib.resolve line is kept for back-compat but is a
     # non-standard name and had no anomaly; a high not-found/error rate is the signal to surface).
     try:
@@ -3475,5 +3511,5 @@ def _log_bib_resolution_summary(
                 stats["errors"],
                 processed,
             )
-    except Exception:  # noqa: BLE001 - observability must never break resolution
-        pass
+    except Exception as e:  # noqa: BLE001 - observability must never break resolution
+        _summary_line_failed("resolve_summary", e)

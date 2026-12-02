@@ -245,7 +245,16 @@ def run_for_phase(out: Path, phase: str = "") -> Dict[str, Any]:
     try:
         report = audit(out)
     except Exception as e:  # noqa: BLE001 - enforcement must never crash a phase
-        logger.debug("provenance audit skipped (%s): %s", phase, e)
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "provenance",
+            "audit_failed",
+            phase=phase or "?",
+            reason=type(e).__name__,
+            note="the provenance audit did not run; re-run it with "
+            "`python scripts/validate_provenance.py --book <slug> --phase <2|3>`",
+        )
         return {}
 
     logger.info(
@@ -306,7 +315,17 @@ def _maybe_alert_provenance(report: Dict[str, Any], phase: str) -> None:
     except (
         Exception
     ) as e:  # noqa: BLE001 - alerting is best-effort; never crash a phase
-        logger.debug("provenance alert skipped (%s): %s", phase, e)
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "provenance",
+            "audit_failed",
+            phase=phase or "?",
+            stage="alert",
+            reason=type(e).__name__,
+            note="the provenance alert failed; re-run the audit with "
+            "`python scripts/validate_provenance.py --book <slug> --phase <2|3>`",
+        )
 
 
 def _alert(report: Dict[str, Any], phase: str) -> None:

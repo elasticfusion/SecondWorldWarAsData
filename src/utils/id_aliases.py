@@ -27,6 +27,8 @@ from typing import Any, Dict, Optional
 
 from src.schemas import ULID_REGEX
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 ENTITIES = frozenset(
@@ -106,13 +108,15 @@ def record(entity: str, old_id: str, survivor_id: str, source: str) -> bool:
     one dedup at a time); two opposite merges at once are caught later by ``resolve``.
     """
     if not _valid(entity, old_id, survivor_id) or old_id == survivor_id:
-        logger.error(
-            "OBSERV id_aliases.refused entity=%r old=%r survivor=%r status=error - not a valid "
-            "merge pointer (unknown entity, not a ULID, or an id pointing at itself): the "
-            "merge's caller passed a bad id",
-            str(entity)[:30],
-            str(old_id)[:30],
-            str(survivor_id)[:30],
+        observe_error(
+            "id_aliases",
+            "refused",
+            entity=str(entity)[:30],
+            old=str(old_id)[:30],
+            survivor=str(survivor_id)[:30],
+            note="not a valid merge pointer (unknown entity, not a ULID, or an id pointing at "
+            "itself): the merge's caller passed a bad id; find that caller and fix the id it "
+            "passes",
         )
         return False
     try:
@@ -120,14 +124,15 @@ def record(entity: str, old_id: str, survivor_id: str, source: str) -> bool:
     except Exception as e:  # noqa: BLE001 - a merge must never crash on its pointer
         if "ConditionalCheckFailed" in f"{type(e).__name__} {e}":
             return _after_concurrent_write(entity, old_id, survivor_id)
-        logger.error(
-            "OBSERV id_aliases.write_failed entity=%s old=%s err=%s status=error - the "
-            "merged-away record is kept until its pointer is stored. Check the task role's "
-            "DynamoDB access to %s (it is created by cloudformation/storage.yaml)",
-            entity,
-            old_id,
-            type(e).__name__,
-            _safe_name(),
+        observe_error(
+            "id_aliases",
+            "write_failed",
+            entity=entity,
+            old=old_id,
+            err=type(e).__name__,
+            note="the merged-away record is kept until its pointer is stored. Check the task "
+            f"role's DynamoDB access to {_safe_name()} (it is created by "
+            "cloudformation/storage.yaml)",
         )
         return False
 
@@ -167,13 +172,13 @@ def _after_concurrent_write(entity: str, old_id: str, survivor_id: str) -> bool:
     try:
         current = _lookup(_table(), entity, old_id, consistent=True)
     except Exception as e:  # noqa: BLE001
-        logger.error(
-            "OBSERV id_aliases.read_failed entity=%s id=%s err=%s status=error - check read "
-            "access to %s",
-            entity,
-            old_id,
-            type(e).__name__,
-            _safe_name(),
+        observe_error(
+            "id_aliases",
+            "read_failed",
+            entity=entity,
+            id=old_id,
+            err=type(e).__name__,
+            note=f"check read access to {_safe_name()}",
         )
         return False
     if current is not None and _leads_to(entity, old_id, current, survivor_id):
@@ -184,14 +189,14 @@ def _after_concurrent_write(entity: str, old_id: str, survivor_id: str) -> bool:
 
 
 def _refuse(entity: str, old_id: str, survivor_id: str, why: str) -> bool:
-    logger.error(
-        "OBSERV id_aliases.conflict entity=%s old=%s survivor=%s status=error - pointer not "
-        "stored: %s. The merged-away record is kept; inspect both records and the %s item",
-        entity,
-        old_id,
-        survivor_id,
-        why[:120],
-        _safe_name(),
+    observe_error(
+        "id_aliases",
+        "conflict",
+        entity=entity,
+        old=old_id,
+        survivor=survivor_id,
+        note=f"pointer not stored: {why[:120]}. The merged-away record is kept; inspect both "
+        f"records and the {_safe_name()} item",
     )
     return False
 
@@ -251,23 +256,23 @@ def resolve(entity: str, record_id: str) -> Optional[str]:
                 break
             seen.add(nxt)
             current = nxt
-        logger.error(
-            "OBSERV id_aliases.cycle entity=%s id=%s status=error - the merge pointers loop or "
-            "run longer than %d hops; inspect the %s items for this id",
-            entity,
-            record_id,
-            MAX_HOPS,
-            _safe_name(),
+        observe_error(
+            "id_aliases",
+            "cycle",
+            entity=entity,
+            id=record_id,
+            note=f"the merge pointers loop or run longer than {MAX_HOPS} hops; inspect the "
+            f"{_safe_name()} items for this id",
         )
         return None
     except Exception as e:  # noqa: BLE001
-        logger.error(
-            "OBSERV id_aliases.read_failed entity=%s id=%s err=%s status=error - check read "
-            "access to %s",
-            entity,
-            record_id,
-            type(e).__name__,
-            _safe_name(),
+        observe_error(
+            "id_aliases",
+            "read_failed",
+            entity=entity,
+            id=record_id,
+            err=type(e).__name__,
+            note=f"check read access to {_safe_name()}",
         )
         return None
 

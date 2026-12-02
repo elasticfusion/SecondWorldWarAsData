@@ -140,6 +140,14 @@ def mock_config():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_alert_state():
+    """Each test starts with no alert rate-limit / publish-failure state from an earlier one."""
+    from src.utils import observe
+
+    observe.reset_alert_state()
+
+
+@pytest.fixture(autouse=True)
 def _no_local_blocklists(monkeypatch):
     """Tests never read a blocklist index a developer built locally (cache/link-lists): the link
     check sees no list unless a test gives it one."""

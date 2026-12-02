@@ -151,7 +151,7 @@ def test_when_the_parts_do_not_cover_it_either_the_chapter_fails_loudly(
     pf = _parsed_file(tmp_path)
     grok = _grok(tmp_path, LOW, LOW)
     monkeypatch.setattr(E, "_auto_split_and_extract", mock.Mock(return_value=None))
-    with mock.patch("src.utils.observe.observe_error") as alert:
+    with mock.patch("src.extraction.events.observe_error") as alert:
         with pytest.raises(ValueError, match="cover only 15%"):
             E.extract_events(pf, grok, pf.parent, max_retries=2)
     assert alert.call_args.args[:2] == ("events", "coverage_unrecoverable")
@@ -265,7 +265,7 @@ def test_a_truncated_reask_of_an_under_covered_chapter_still_requires_coverage(
     ]
     split = mock.Mock(return_value=None)
     monkeypatch.setattr(E, "_auto_split_and_extract", split)
-    with mock.patch("src.utils.observe.observe_error"):
+    with mock.patch("src.extraction.events.observe_error"):
         with pytest.raises(ValueError, match="cover only"):
             E.extract_events(pf, grok, pf.parent, max_retries=3)
     assert split.call_args.kwargs["require_coverage"] is True
@@ -279,7 +279,7 @@ def test_a_split_that_raises_still_raises_the_canonical_alert(tmp_path, monkeypa
         "_auto_split_and_extract",
         mock.Mock(side_effect=RuntimeError("chunk failed")),
     )
-    with mock.patch("src.utils.observe.observe_error") as alert:
+    with mock.patch("src.extraction.events.observe_error") as alert:
         with pytest.raises(RuntimeError, match="chunk failed"):
             E.extract_events(pf, grok, pf.parent, max_retries=2)
     assert alert.call_args.args[:2] == ("events", "coverage_unrecoverable")

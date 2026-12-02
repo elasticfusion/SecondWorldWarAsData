@@ -2,8 +2,6 @@
 Grok vision looking at the pages before a person sees the find (owner 2026-11-22)."""
 
 import io
-import json
-from unittest import mock
 
 import pytest
 
@@ -146,7 +144,9 @@ def test_the_download_stops_when_nara_changed_the_scan_list(monkeypatch, caplog)
     changed = {**LIVE, "digitalObjects": LIVE["digitalObjects"][:95]}
     monkeypatch.setattr(af, "_fetch_nara_record", lambda n, k: {"record": changed})
     assert af._nara_fetcher(entry, {"nara_api_key": "k"}) is None
-    assert "OBSERV acquisition.nara_scans_changed naId=6076787" in caplog.text
+    assert (
+        "OBSERV acquisition.nara_scans_changed status=error naId=6076787" in caplog.text
+    )
 
 
 def test_the_approved_fingerprint_goes_on_the_record():

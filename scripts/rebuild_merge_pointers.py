@@ -249,6 +249,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     bucket = os.environ.get("S3_BUCKET", "").strip()
     if not bucket:
+        # Operator CLI (run by a person at a terminal, never unattended): the console error IS seen,
+        # so the status=error lines of this script are not routed through observe_error.
         logger.error("OBSERV merge_pointers.no_bucket status=error - set S3_BUCKET")
         return 2
     from src.utils.storage import S3Storage

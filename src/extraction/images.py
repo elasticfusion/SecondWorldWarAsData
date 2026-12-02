@@ -373,7 +373,19 @@ def _download_image(
         filepath.write_bytes(body)
         return _relativize(filepath), ext, width, height, mime
     except Exception as exc:  # noqa: BLE001 - write failure must be non-fatal
-        logger.debug("Failed to save %s: %s", url, exc)
+        from src.utils.observe import observe_error
+
+        # The fetch succeeded but the bytes were not kept: local_copy stays None (the record then
+        # carries only the source url, never a path to a file that does not exist).
+        observe_error(
+            "images",
+            "save_failed",
+            image_id=image_id,
+            error=type(exc).__name__,
+            note="the image was fetched but not saved, so its record has no local_copy. Check "
+            "disk space / permissions on the images storage dir, then re-run the images step "
+            "for the book",
+        )
         return None, None, width, height, mime
 
 

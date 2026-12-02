@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe_error, observe_warn  # noqa: E402
 
 
 def _resolve_table(fp: Any) -> Any:
@@ -632,13 +632,14 @@ def _submit_one_find(
             )
             result["skipped"] += 1
     except find_pages.PageUnusable as e:
-        logger.error(
-            "OBSERV fetch_review.page_unusable fetch_event_id=%s reason=%s status=error - the page "
-            "this find was approved on is missing or altered in find-pages/, so it is not submitted "
-            "(it stays approved and is tried again next batch). Check the data bucket's find-pages/ "
-            "objects; if the page is lost, reject the find",
-            scrub(str(fid))[:40],
-            e,
+        observe_error(  # per find; rate-limited per scope.event
+            "fetch_review",
+            "page_unusable",
+            fetch_event_id=scrub(str(fid))[:40],
+            reason=e,
+            note="the page this find was approved on is missing or altered in find-pages/, so "
+            "it is not submitted (it stays approved and is tried again next batch). Check the "
+            "data bucket's find-pages/ objects; if the page is lost, reject the find",
         )
         result["skipped"] += 1
     except Exception as e:  # noqa: BLE001 - one bad find must not sink the batch
@@ -665,12 +666,13 @@ def _submit_download(
             str(p.get("origin_entity_id") or "-"),  # "-": never matches a kept path
         )
     except Exception as e:  # noqa: BLE001 - one bad item must not sink the batch
-        logger.error(
-            "OBSERV fetch_review.download_submit_failed fetch_event_id=%s err=%s status=error - "
-            "the approved download was not submitted (it stays approved and is tried again next "
-            "batch); check its kept_path under source/exact/ in the data bucket",
-            str(fid)[:40],
-            type(e).__name__,
+        observe_error(  # per find; rate-limited per scope.event
+            "fetch_review",
+            "download_submit_failed",
+            fetch_event_id=str(fid)[:40],
+            err=type(e).__name__,
+            note="the approved download was not submitted (it stays approved and is tried "
+            "again next batch); check its kept_path under source/exact/ in the data bucket",
         )
         result["skipped"] += 1
         return

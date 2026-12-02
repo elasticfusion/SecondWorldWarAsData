@@ -517,8 +517,18 @@ def _record_pinned_fetch(cleaned_url, status, exc) -> None:
             result_summary=summary,
             error=(f"{type(exc).__name__}: {exc}" if exc is not None else None),
         )
-    except Exception:  # noqa: BLE001 - telemetry must never affect the SSRF fetch
-        pass
+    except (
+        Exception
+    ) as exc:  # noqa: BLE001 - telemetry must never affect the SSRF fetch
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "fetch_provenance",
+            "record_failed",
+            key=("pinned",),
+            reason=type(exc).__name__,
+            note="check CACHE_TABLE / IAM; fetched content has no provenance row",
+        )
 
 
 def safe_get(url, *, timeout=None, headers=None, max_bytes=_SAFE_FETCH_MAX_BYTES):

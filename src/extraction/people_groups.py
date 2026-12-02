@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 from ulid import new as new_ulid
 
 from src.grok_client import for_chapter_book
-from src.grok_client import GrokClient
+from src.grok_client import GrokClient, current_book
 from src.json_schemas import PEOPLE_GROUP_ITEM_SCHEMA
 from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import observe_error, observe_warn
@@ -370,6 +370,18 @@ def _load_book_metadata_for_groups(event_file: Path) -> tuple[str, str, str]:
     return load_book_metadata(parsed_sibling(event_file))
 
 
+def _groups_ids(event_data: Any, event_file: Path) -> Dict[str, Any]:
+    """The ``event_id`` / ``book`` / ``file`` fields a groups alert carries so it names what to
+    re-run (never raises)."""
+    event = event_data.get("Event") if isinstance(event_data, dict) else None
+    event_id = event.get("EventID", "") if isinstance(event, dict) else ""
+    return {
+        "event_id": event_id,
+        "book": current_book.get() or "",
+        "file": getattr(event_file, "name", str(event_file)),
+    }
+
+
 def _call_groups_grok(prompt, event_file, event_data, grok_client):
     """Call Grok for group extraction; return the parsed answer, or None on a handled drop
     (truncation / empty) after emitting the canonical point-of-loss OBSERV + yield observer.
@@ -392,7 +404,14 @@ def _call_groups_grok(prompt, event_file, event_data, grok_client):
             # #16 PATTERN-8: truncation bypassed the yield observer -> loud canonical OBSERV + run
             # the yield observer (produced=0) so the whole-event drop is visible, not silent.
             observe_error(
-                "groups", "truncation_error", produced=0, reason="GrokTruncationError"
+                "groups",
+                "truncation_error",
+                note="the event was too large for one answer and its groups were NOT extracted; "
+                "re-run Phase 2 people_groups for the book after splitting the event (smaller "
+                "windows)",
+                produced=0,
+                reason="GrokTruncationError",
+                **_groups_ids(event_data, event_file),
             )
             _observe_groups_yield(event_data, 0)
             return None
@@ -401,7 +420,15 @@ def _call_groups_grok(prompt, event_file, event_data, grok_client):
     if response is None or response == "":
         logger.error("  Failed to get response from Grok API")
         # Empty response is also a point-of-loss drop that bypassed the yield observer.
-        observe_error("groups", "empty_response", produced=0, reason="empty_response")
+        observe_error(
+            "groups",
+            "empty_response",
+            note="Grok returned nothing for this event and its groups were NOT extracted; "
+            "re-run Phase 2 people_groups for the book",
+            produced=0,
+            reason="empty_response",
+            **_groups_ids(event_data, event_file),
+        )
         _observe_groups_yield(event_data, 0)
         return None
     return response
@@ -455,7 +482,15 @@ def extract_people_groups(
         # #8 PATTERN-8: the JSONDecodeError path returned groups_dir BEFORE the yield observer ran,
         # so a parse-failure was indistinguishable from a legitimate zero. Emit a canonical
         # point-of-loss OBSERV and run the yield observer (produced=0) AHEAD of the early return.
-        observe_error("groups", "parse_error", produced=0, reason=type(e).__name__)
+        observe_error(
+            "groups",
+            "parse_error",
+            note="Grok's answer could not be parsed and this event's groups were NOT extracted; "
+            "re-run Phase 2 people_groups for the book",
+            produced=0,
+            reason=type(e).__name__,
+            **_groups_ids(event_data, event_file),
+        )
         _observe_groups_yield(event_data, 0)
         return groups_dir
 

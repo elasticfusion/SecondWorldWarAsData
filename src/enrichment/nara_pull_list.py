@@ -37,6 +37,8 @@ from src.ingestion.book_slug import book_slug, is_safe_slug
 from src.schemas import ULID_BODY, ULID_REGEX
 from src.utils.url_hygiene import scrub
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 STATUSES = ("needed", "requested", "pulled", "scanned", "ingested", "unobtainable")
@@ -579,20 +581,23 @@ def scan_bindings(
             if _valid_scan(row):
                 out.setdefault(str(row["BibliographyID"]), []).append(row)
             else:
-                logger.error(
-                    "OBSERV nara_pull.scan_row_invalid slug=%r status=error - a pullscan# row "
-                    "fails its checks and is ignored; inspect it (only scripts/nara_pull_list.py "
-                    "writes these)",
-                    scrub(row.get("slug") or "")[:60],
+                observe_error(  # per row; rate-limited per scope.event
+                    "nara_pull",
+                    "scan_row_invalid",
+                    slug=scrub(row.get("slug") or "")[:60],
+                    note="a pullscan# row fails its checks and is ignored; inspect it (only "
+                    "scripts/nara_pull_list.py writes these)",
                 )
         for rows in out.values():
             rows.sort(key=lambda r: str(r["slug"]))
         return out
     except Exception as e:  # noqa: BLE001
-        logger.error(
-            "OBSERV nara_pull.scans_unreadable err=%s status=error - added NARA scans are not bound "
-            "to their bibliography records this run; check read access to the cache table",
-            type(e).__name__,
+        observe_error(
+            "nara_pull",
+            "scans_unreadable",
+            err=type(e).__name__,
+            note="added NARA scans are not bound to their bibliography records this run; "
+            "check read access to the cache table",
         )
         return None
 

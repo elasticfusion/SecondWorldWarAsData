@@ -167,6 +167,8 @@ def _slug_in_use(s3: Any, bucket: str, table: Any, slug: str) -> bool:
 def _remove_row(table: Any, slug: str) -> None:
     try:
         table.delete_item(Key={"cache_key": npl.SCAN_PREFIX + slug})
+        # Operator CLI (run by a person at a terminal, never unattended): a status=error line on the
+        # console IS seen, so it is not routed through observe_error (no SNS from a laptop).
         logger.error(
             "OBSERV nara_pull.scan_rolled_back slug=%s status=error - the upload failed",
             slug,

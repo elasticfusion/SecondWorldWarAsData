@@ -163,7 +163,9 @@ def _resume_mocks(monkeypatch, claim=True, lock=True):
         ee, "_start_openserp_if_needed", lambda ph: order.append("openserp")
     )
     monkeypatch.setattr(ee, "_remove_lock", lambda ph: order.append("remove_lock"))
-    monkeypatch.setattr(ee, "_give_back_own_attempt", lambda: order.append("give_back"))
+    monkeypatch.setattr(
+        ee, "_give_back_own_attempt", lambda **k: order.append("give_back")
+    )
     monkeypatch.setattr(ee, "_release_nat_lease", lambda: order.append("release_nat"))
     monkeypatch.setattr(ee, "PHASE3_RESUME_LOCK_WAIT_S", 0)
     return order

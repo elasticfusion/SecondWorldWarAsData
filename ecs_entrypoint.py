@@ -124,6 +124,13 @@ def _requeue_interrupted_resume() -> None:
             Exception
         ):  # noqa: BLE001 - cannot tell: hand the batch back (a resume is cheap)
             newer = None
+            observe_warn(
+                "batch",
+                "live_batch_check_failed",
+                book=os.environ.get("BOOK_NAME", ""),
+                note="could not tell whether a later batch round is live, so the interrupted "
+                "batch is handed back for a resume; check DynamoDB access to the job queue",
+            )
         if newer:
             # the resumed run already handed off / submitted the NEXT round: retrieving this one
             # again would start a second resume that asks for that round's requests again
@@ -282,8 +289,11 @@ def _failure_counted() -> bool:
     return _phase_failed
 
 
-def _give_back_own_attempt() -> bool:
-    """Give back the attempt THIS task claimed, at most once (task 1.2b). Never raises."""
+def _give_back_own_attempt(stop_alerted: bool = False) -> bool:
+    """Give back the attempt THIS task claimed, at most once (task 1.2b). Never raises.
+    ``stop_alerted``: the SIGTERM path, whose stop alert was just sent and whose 30 s window must
+    not wait on a second publish, so a failed give back is only logged there; on every other path
+    it is alerted."""
     global _attempt_claimed
     if not _attempt_claimed:
         return False
@@ -301,11 +311,14 @@ def _give_back_own_attempt() -> bool:
             )  # the trigger Lambda must not give it back again
         return given
     except Exception as e:  # noqa: BLE001 - exit paths must reach their alert and exit
-        logger.error(
-            "OBSERV queue.give_back_failed book=%s err=%s status=error - this attempt still "
-            "counts toward queue.phase3_max_attempts",
-            book,
-            type(e).__name__,
+        observe_error(
+            "queue",
+            "give_back_failed",
+            book=book,
+            err=type(e).__name__,
+            note="this attempt still counts toward queue.phase3_max_attempts; check the task "
+            "role's DynamoDB access to the pending queue",
+            escalate=not stop_alerted,
         )
         return False
 
@@ -339,10 +352,15 @@ def _emergency_sync(started: Optional[float] = None) -> bool:
     if worker.is_alive():
         # it may go on uploading for the few seconds until the task exits (S3 puts are atomic per
         # object); the alert says unsynced, so the operator knows work may be missing
-        logger.error(
-            "OBSERV phase.emergency_sync_failed attempt=2 err=deadline status=error - the "
-            "retry did not finish in %.0f s; changes since the last sync may be lost",
-            EMERGENCY_SYNC_BUDGET_S,
+        # escalate=False: the SIGTERM handler's own "unsynced" alert follows on this path
+        observe_error(
+            "phase",
+            "emergency_sync_failed",
+            attempt=2,
+            err="deadline",
+            note=f"the retry did not finish in {EMERGENCY_SYNC_BUDGET_S:.0f} s; changes since "
+            "the last sync may be lost: re-trigger the phase for this book",
+            escalate=False,
         )
         return False
     return bool(done and done[0])
@@ -355,11 +373,16 @@ def _sync_attempt(attempt: int) -> bool:
         logger.info("Emergency sync complete (attempt %d)", attempt)
         return True
     except Exception as e:  # noqa: BLE001 - the emergency path must reach its exit
-        logger.error(
-            "OBSERV phase.emergency_sync_failed attempt=%d took_s=%.1f err=%s status=error",
-            attempt,
-            time.monotonic() - started,
-            type(e).__name__,
+        # escalate=False: the SIGTERM handler's own "unsynced" alert follows on this path
+        observe_error(
+            "phase",
+            "emergency_sync_failed",
+            attempt=attempt,
+            took_s=f"{time.monotonic() - started:.1f}",
+            err=type(e).__name__,
+            note="the emergency sync failed; changes since the last sync may be lost: "
+            "re-trigger the phase for this book",
+            escalate=False,
         )
         return False
 
@@ -410,17 +433,23 @@ def _stop_child() -> None:
         if exited.wait(CHILD_STOP_WAIT_S):
             return
         proc.kill()
-        logger.error(
-            "OBSERV phase.child_killed status=error - the phase process did not stop "
-            "within %.0f s of SIGTERM and was killed; its last writes may be partial (the "
-            "next run of the book redoes them)",
-            CHILD_STOP_WAIT_S,
+        # escalate=False: the SIGTERM handler's stop alert follows on this path
+        observe_error(
+            "phase",
+            "child_killed",
+            note=f"the phase process did not stop within {CHILD_STOP_WAIT_S:.0f} s of SIGTERM "
+            "and was killed; its last writes may be partial (the next run of the book redoes "
+            "them)",
+            escalate=False,
         )
     except Exception as e:  # noqa: BLE001 - the emergency path must reach its exit
-        logger.error(
-            "OBSERV phase.child_stop_failed err=%s status=error - the phase process may "
-            "still be running until the task exits",
-            type(e).__name__,
+        # escalate=False: the SIGTERM handler's stop alert follows on this path
+        observe_error(
+            "phase",
+            "child_stop_failed",
+            err=type(e).__name__,
+            note="the phase process may still be running until the task exits",
+            escalate=False,
         )
 
 
@@ -455,7 +484,16 @@ def _emergency_stop() -> None:
         try:
             step()
         except Exception as e:  # noqa: BLE001 - the emergency path must reach the alert
-            logger.error("SIGTERM cleanup step failed: %s", type(e).__name__)
+            # escalate=False: the stop alert sent at the end of this handler reports the stop
+            observe_error(
+                "phase",
+                "sigterm_cleanup_failed",
+                err=type(e).__name__,
+                book=os.environ.get("BOOK_NAME", ""),
+                note="a lock/NAT-lease/batch re-queue step failed on SIGTERM; a stale lock "
+                "blocks a re-trigger until its TTL: delete the .lock under output/ for this book",
+                escalate=False,
+            )
     next_step, outside = _sigterm_next_step()
     # An outside stop is reported by the trigger Lambda, which knows its cause (Spot reclaim, ECS
     # stop, deploy) and the next launch (src/utils/spot_ladder): one alert, not two. The task only
@@ -471,7 +509,7 @@ def _emergency_stop() -> None:
     if (
         outside
     ):  # after the alert: a slow DynamoDB call must not cost the alert (30 s window)
-        _give_back_own_attempt()
+        _give_back_own_attempt(stop_alerted=True)
 
 
 def _alert_stop_in_task(synced: bool, next_step: str) -> None:
@@ -498,7 +536,8 @@ signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
 def _read_s3_manifest(prefix_filter: str = "") -> list:
-    """Read the pending manifest from S3. Returns list of S3 keys matching prefix."""
+    """Read the pending manifest from S3. Returns list of S3 keys matching prefix ([] when there
+    is none). Any other S3 error is observed and re-raised."""
     try:
         s3 = _s3_client()
         resp = s3.get_object(Bucket=BUCKET, Key="manifests/pending.json")
@@ -508,13 +547,17 @@ def _read_s3_manifest(prefix_filter: str = "") -> list:
         return keys
     except Exception as e:  # noqa: BLE001 - no manifest = the caller's full download
         if not _is_s3_missing(e):
-            observe_warn(
+            # Not "no manifest": returning [] would make the caller download ALL content
+            # (cost/time runaway after a transient S3 error). Fail loud; the run is retried.
+            observe_error(
                 "s3_sync",
                 "manifest_unreadable",
                 error=type(e).__name__,
-                note="The pending manifest could not be read, so this run downloads ALL "
-                "content (slower, nothing lost). Check s3://<bucket>/manifests/pending.json",
+                note="The pending manifest could not be read; the run stops instead of "
+                "downloading ALL content. Check s3://<bucket>/manifests/pending.json and the "
+                "task role's s3:GetObject, then re-trigger the phase",
             )
+            raise
         return []
 
 
@@ -906,10 +949,14 @@ class BackgroundSync:
                 except (
                     Exception
                 ) as e:  # noqa: BLE001 - the SIGTERM below alerts instead
-                    logger.error(
-                        "OBSERV watchdog.notify_failed err=%s status=error - the stop "
-                        "alert is sent by the SIGTERM handler instead",
-                        type(e).__name__,
+                    # escalate=False: the alert channel is what failed; the SIGTERM handler
+                    # below sends the stop alert instead
+                    observe_error(
+                        "watchdog",
+                        "notify_failed",
+                        err=type(e).__name__,
+                        note="the stop alert is sent by the SIGTERM handler instead",
+                        escalate=False,
                     )
                 # _notify_failure marks the stop alerted when it was delivered, so the SIGTERM
                 # below alerts only if that notice failed
@@ -1397,11 +1444,14 @@ def _nat_attempt(state: dict, where: str, optional: bool) -> bool:
     if status == "ready" and not state["failed_over"]:
         state["failed_over"] = True
         state["request"] = {"action": "failover", "nat_id": payload.get("nat", "")}
-        logger.error(
-            "OBSERV nat.no_egress status=error phase=%s nat=%s - NAT reported ready but the "
-            "internet is unreachable; asking nat-manager to fail over to the other AZ",
-            where,
-            payload.get("nat", ""),
+        observe_error(
+            "nat",
+            "no_egress",
+            phase=where,
+            nat=payload.get("nat", ""),
+            note="NAT reported ready but the internet is unreachable; asking nat-manager to "
+            "fail over to the other AZ. If it repeats, check the NAT instances and route "
+            "tables (nat-manager logs)",
         )
         return False
     logger.warning(
@@ -2721,7 +2771,18 @@ def _download_map_link_targets(s3) -> int:
     for f in sorted((WORKDIR / "output" / "maps").glob("*.json")):
         try:
             due += bool(needs_features(json.loads(f.read_text(encoding="utf-8"))))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            observe_warn_counted(
+                "phase3",
+                "map_record_unreadable",
+                key=("link_targets",),
+                file=f.name,
+                error=type(e).__name__,
+                note="A map record could not be read, so its interior features may not be read "
+                "this run. Repair or delete output/maps/"
+                + f.name
+                + "; the next run retries",
+            )
             continue
     if not due:
         return 0
@@ -2749,8 +2810,20 @@ def _download_pending_map_images(s3) -> int:
     for f in sorted((WORKDIR / "output" / "maps").glob("*.json")):
         try:
             rec = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue  # the index or an unreadable record: nothing to fetch
+        except (OSError, ValueError) as e:
+            # (the index file is a list/dict that parses; only a corrupt record lands here)
+            observe_warn_counted(
+                "phase3",
+                "map_record_unreadable",
+                key=("images",),
+                file=f.name,
+                error=type(e).__name__,
+                note="A map record could not be read, so its image is not fetched for the "
+                "vision check. Repair or delete output/maps/"
+                + f.name
+                + "; the next run retries",
+            )
+            continue
         lip = rec.get("local_image_path") if isinstance(rec, dict) else None
         if not lip or not (needs_vision_image(rec) or needs_features(rec)):
             continue
@@ -3323,6 +3396,7 @@ def _final_sync_failed_phase(phase_script: str) -> None:
             "final_sync_failed",
             phase=Path(phase_script).stem,
             error=type(e).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
             note="The failed phase's last changes were NOT uploaded (the traceback is in this "
             "task's log). The cleanup and failure alert still ran; re-trigger the phase for "
             "this book once the cause (S3 access, a held record lock) is fixed",
@@ -3475,6 +3549,7 @@ def _provenance_gate_mode() -> str:
             "provenance",
             "gate_mode_unavailable",
             error=type(e).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
             note="The provenance gate mode could not be read, so the gate is CLOSED (block): a "
             "book with a failed provenance check is held. Fix scripts/validate_provenance "
             "(import error in this task's log) or set PROVENANCE_GATE",
@@ -3891,11 +3966,13 @@ def _attempt_counts() -> None:
         return
     _attempt_claimed, _phase_failed = False, True
     if not _mark_task(claimed=False) and os.environ.get("ECS_TASK_ID"):
-        logger.error(
-            "OBSERV queue.attempt_counted_unmarked book=%s status=error - the stop marker "
-            "still says claimed: if ECS stops this task from outside, the trigger may give "
-            "this failed attempt back (one extra retry). Check the task role's DynamoDB access",
-            os.environ.get("BOOK_NAME", ""),
+        observe_error(
+            "queue",
+            "attempt_counted_unmarked",
+            book=os.environ.get("BOOK_NAME", ""),
+            note="the stop marker still says claimed: if ECS stops this task from outside, the "
+            "trigger may give this failed attempt back (one extra retry). Check the task "
+            "role's DynamoDB access",
         )
 
 
@@ -4039,11 +4116,14 @@ def _queue_followup(cause: str, reason: str) -> str:
             pending_queue.max_funding_deferrals(_config_or_empty()),
         )
     except Exception as e:  # noqa: BLE001 - the caller is on its way to exit
-        logger.error(
-            "OBSERV queue.enrich_defer_failed book=%s cause=%s err=%s status=error",
-            book,
-            cause,
-            type(e).__name__,
+        observe_error(
+            "queue",
+            "enrich_defer_failed",
+            book=book,
+            cause=cause,
+            err=type(e).__name__,
+            note="the book could not be marked deferred, so this attempt still counts; its queue "
+            "row stays and the hourly reconcile retries it. Check the task role's DynamoDB access",
         )
         _attempt_counts()  # as the alert says: this attempt counts (no later give-back)
         return (
@@ -4450,6 +4530,7 @@ def _reclassify_military_units() -> None:
             "dedup",
             "reclassify_failed",
             error=type(e).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
             note="Military units filed as places were NOT moved to groups this run, so dedup "
             "sees them as places. Fix the error (traceback in this task's log), then re-run "
             "the Phase 2 dedup step",
@@ -4476,6 +4557,7 @@ def _cleanup_entity_indexes() -> None:
             "dedup",
             "index_cleanup_failed",
             error=type(e).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
             note="Stale entity index entries were NOT removed before dedup, so dedup may "
             "compare against records that no longer exist. Fix the error (traceback in this "
             "task's log), then re-run the Phase 2 dedup step",
@@ -4587,11 +4669,12 @@ def _reconcile_bibliography_full_corpus() -> None:
         if record_merge_pointers(bib_dir):
             _delete_merged_bibliography_records(s3, bib_dir, removed)
         elif removed:
-            logger.error(
-                "OBSERV bib.merged_delete_deferred count=%d status=error - merge pointers were "
-                "not all stored (see id_aliases.write_failed), so the merged-away records stay on "
-                "S3 and are combined again next run",
-                len(set(removed)),
+            observe_error(
+                "bib",
+                "merged_delete_deferred",
+                count=len(set(removed)),
+                note="merge pointers were not all stored (see id_aliases.write_failed), so the "
+                "merged-away records stay on S3 and are combined again next run",
             )
         logger.info(
             "Full-corpus bibliography reconcile: merged_away=%d, uploaded %d canonical files",
@@ -4822,10 +4905,12 @@ def _delete_merged_bibliography_records(s3, bib_dir: Path, removed: list) -> Non
         if (bib_dir / name).exists():
             continue  # a file of that name is back: it is a record, never deleted
         if not _re.fullmatch(r"bib_[0-9A-Za-z_.-]{1,120}\.json", name):
-            logger.error(
-                "OBSERV bib.merged_delete_skipped name=%r status=error - an unexpected file name; "
-                "its S3 copy is kept and returns next run: check and delete it by hand",
-                name[:120],
+            observe_error(
+                "bib",
+                "merged_delete_skipped",
+                name=name[:120],
+                note="an unexpected file name; its S3 copy is kept and returns next run: check "
+                f"output/bibliography/ in s3://{BUCKET} and delete it by hand",
             )
             continue
         deleted += 1
@@ -4833,11 +4918,13 @@ def _delete_merged_bibliography_records(s3, bib_dir: Path, removed: list) -> Non
             s3.delete_object(Bucket=BUCKET, Key=f"output/bibliography/{name}")
         except Exception as e:  # noqa: BLE001
             failed += 1
-            logger.error(
-                "OBSERV bib.merged_delete_failed key=output/bibliography/%s err=%s status=error - "
-                "a merged-away record is still on S3 and returns next run; delete it by hand",
-                name,
-                type(e).__name__,
+            observe_error(
+                "bib",
+                "merged_delete_failed",
+                key=f"output/bibliography/{name}",
+                err=type(e).__name__,
+                note="a merged-away record is still on S3 and returns next run; delete it by "
+                "hand (aws s3 rm) or check the task role's s3:DeleteObject",
             )
     logger.info(
         "OBSERV bib.merged_deleted count=%d failed=%d", deleted - failed, failed
@@ -7199,8 +7286,12 @@ def _dispatch(argv: list) -> None:
         try:
             _remove_lock(_current_phase_script)
         except Exception as e:  # noqa: BLE001 - the alert below still goes out
-            logger.error(
-                "OBSERV lock.release_failed err=%s status=error", type(e).__name__
+            observe_error(
+                "lock",
+                "release_failed",
+                err=type(e).__name__,
+                note="the phase lock was not removed and blocks a re-trigger until its TTL; "
+                "delete the .lock file under output/ for this book in S3",
             )
         if isinstance(crash, RecordLockTimeout):
             note = (

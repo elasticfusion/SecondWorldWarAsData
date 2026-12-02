@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 import requests
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
+from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -368,10 +369,15 @@ def _save_enriched_data(
         from src.utils.file_lock import write_json_with_lock
 
         if not write_json_with_lock(supplemental_file, data, entity=entity):
-            logger.warning(
-                "%s enrichment write BLOCKED by schema guard: %s",
-                entity,
-                supplemental_file.name,
+            observe_error(
+                "supplemental",
+                "enrichment_write_blocked",
+                note="the schema guard blocked the enriched record (see the BLOCKED line above "
+                "for the field); the enrichment is lost for this file until fixed - re-run "
+                "Phase 3 enrichment for the book",
+                entity=entity,
+                file=supplemental_file.name,
+                enriched=enriched_count,
             )
             return False
         logger.info("Enriched %d materials with advanced features", enriched_count)
@@ -383,7 +389,15 @@ def _save_enriched_data(
         logger.info("Enriched %d materials with advanced features", enriched_count)
         return True
     except OSError as e:
-        logger.error("Error writing supplemental file: %s", e)
+        observe_error(
+            "supplemental",
+            "enrichment_write_failed",
+            note="the enriched supplemental file could not be written; check disk space and "
+            "permissions, then re-run Phase 3 enrichment for the book",
+            file=supplemental_file.name,
+            enriched=enriched_count,
+            err=type(e).__name__,
+        )
         return False
 
 

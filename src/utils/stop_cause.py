@@ -65,15 +65,33 @@ def run_main(main: Callable[[], Any]) -> Any:
     exceptions are unchanged (a model that is gone still stops the run with an error).
     """
     from src.utils.grok_models import GrokFundsExhausted, GrokUnreachable
+    from src.utils.observe import observe_error
 
     try:
         return main()
     except GrokFundsExhausted as e:
-        logger.error("OBSERV phase.stopped status=error cause=funding detail=%s", e)
+        # escalate=False: the exit code makes ecs_entrypoint._notify_failure publish the run's
+        # "<phase> FAILED" alert, which names the funding stop and what to do
+        observe_error(
+            "phase",
+            "stopped",
+            escalate=False,
+            cause="funding",
+            detail=str(e)[:200],
+            note="xAI credit is exhausted: top up at https://console.x.ai (Billing); the book "
+            "is deferred and resumes on its own",
+        )
         return EXIT_FUNDING
     except GrokUnreachable as e:
-        logger.error(
-            "OBSERV phase.stopped status=error cause=connectivity detail=%s", e
+        # escalate=False: same run-failure alert as the funding stop above
+        observe_error(
+            "phase",
+            "stopped",
+            escalate=False,
+            cause="connectivity",
+            detail=str(e)[:200],
+            note="Grok (api.x.ai) was unreachable: check the task's network (NAT) and "
+            "https://status.x.ai; the book is deferred and resumes on its own",
         )
         return EXIT_CONNECTIVITY
 

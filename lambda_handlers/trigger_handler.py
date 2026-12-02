@@ -1540,11 +1540,14 @@ def _report_done(facts: dict, delivered: bool = True) -> None:
         ExpressionAttributeNames={"#s": "status"},
         ExpressionAttributeValues={":s": "failed", ":f": json.dumps(facts)},
     )
-    logger.error(
-        "OBSERV phase.stop_alert_undelivered status=error task=%s - SNS did not take the "
-        "alert; the next scheduled check re-sends it. Check SNS (the phase2-complete topic) "
-        "if this repeats",
-        task_id,
+    # escalate=False: the alert channel (SNS) is what failed, so publishing again cannot help
+    observe_error(
+        "phase",
+        "stop_alert_undelivered",
+        task=task_id,
+        note="SNS did not take the alert; the next scheduled check re-sends it. Check SNS "
+        "(the phase2-complete topic) if this repeats",
+        escalate=False,
     )
     raise StopAlertUndelivered(task_id)
 
@@ -1670,11 +1673,16 @@ def _sweep_failed_stop_reports() -> int:
         try:
             outcome = _resend_failed_stop(task_id)
         except Exception as e:  # noqa: BLE001 - one bad id must not block the others
-            logger.error(
-                "OBSERV stop.resend_failed task=%s err=%s status=error - kept for the next "
-                "check; check the trigger Lambda's DynamoDB access and this task's stopevt# row",
-                task_id[:64],
-                type(e).__name__,
+            # escalate=False: this is the re-send of an undelivered alert (phase.stop_alert_
+            # undelivered already reported it); the alert channel may be what failed
+            observe_error(
+                "stop",
+                "resend_failed",
+                task=task_id[:64],
+                err=type(e).__name__,
+                note="kept for the next check; check the trigger Lambda's DynamoDB access and "
+                "this task's stopevt# row",
+                escalate=False,
             )
             continue
         if outcome is False:
@@ -1911,11 +1919,19 @@ def _process_records(event) -> None:
     topics, s3_keys = _extract_records(event)
     logger.info("Trigger topics: %s, keys: %d", topics, len(s3_keys))
 
-    # Write manifest for incremental processing
+    # Write manifest for incremental processing. A manifest that cannot be updated (alerted where
+    # it fails) must not stop routing: the topics are still routed, then the error is re-raised so
+    # the record is retried and its keys are added on a later attempt.
+    manifest_error: Optional[BaseException] = None
     if s3_keys:
-        _update_manifest(s3_keys)
+        try:
+            _update_manifest(s3_keys)
+        except Exception as e:  # noqa: BLE001 - re-raised after routing
+            manifest_error = e
 
     _route_topics(topics, s3_keys)
+    if manifest_error is not None:
+        raise manifest_error
 
 
 SQS_FALLBACK_RESERVE_MS = (
@@ -2433,13 +2449,61 @@ def _update_manifest(s3_keys):
     logger.error("Manifest update exhausted retries for %d keys", len(s3_keys))
 
 
+def _s3_key_missing(e: BaseException) -> bool:
+    """True for an S3 "no such key" error (404): an expected absence, not a failure."""
+    code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
+    return str(code) in ("NoSuchKey", "404", "NotFound")
+
+
 def _read_manifest(manifest_key: str):
-    """Read the current pending manifest + its ETag. Missing/unreadable -> ([], None) (create)."""
+    """Read the current pending manifest + its ETag. Missing -> ([], None) (create). Any other
+    error is observed and re-raised: returning ([], None) would make the caller's create-write
+    replace the existing manifest with only the new keys (the old chapters would never parse).
+    """
     try:
         resp = s3.get_object(Bucket=BUCKET, Key=manifest_key)
-        return json.loads(resp["Body"].read()), resp["ETag"]
-    except Exception:  # noqa: BLE001 - no manifest yet
-        return [], None
+        body = resp["Body"].read()
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - missing is the create case; the rest is re-raised
+        if _s3_key_missing(e):
+            return [], None
+        observe_error(
+            "manifest",
+            "read_failed",
+            key=manifest_key,
+            err=type(e).__name__,
+            note="the pending manifest exists but could not be read, so it was NOT overwritten "
+            "(the S3 event is retried). Check the trigger Lambda's s3:GetObject on manifests/ "
+            "and that manifests/pending.json is valid JSON",
+        )
+        raise
+    try:
+        keys = json.loads(body)
+        if not isinstance(keys, list):
+            raise ValueError("not a list")
+    except ValueError:  # JSONDecodeError is a ValueError
+        return _quarantine_manifest(manifest_key, body), resp["ETag"]
+    return keys, resp["ETag"]
+
+
+def _quarantine_manifest(manifest_key: str, body: bytes) -> list:
+    """The manifest is not a JSON list: every invocation would fail on it forever. Keep a copy
+    beside it, alert, and let the caller replace it (IfMatch on its ETag) with the new keys.
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    copy_key = f"{manifest_key[:-5]}.corrupt-{stamp}.json"
+    s3.put_object(Bucket=BUCKET, Key=copy_key, Body=body)
+    observe_error(
+        "manifest",
+        "corrupt_replaced",
+        key=manifest_key,
+        copy=copy_key,
+        note=f"the pending manifest was not a JSON list; it was copied to {copy_key} and "
+        "replaced with the new keys only. Merge the chapter keys from the copy back into "
+        f"{manifest_key} (a JSON list of S3 keys), then delete the copy",
+    )
+    return []
 
 
 def _manifest_retry(e: Exception, attempt: int, s3_keys) -> bool:
@@ -3131,8 +3195,19 @@ def _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family):
         logger.error("run_task failed for %s (%s) — releasing lock", lock_key, e)
         try:
             dynamo.delete_item(Key={"cache_key": lock_key})
-        except Exception:  # noqa: BLE001
-            pass
+        except (
+            Exception
+        ) as del_err:  # noqa: BLE001 - the launch error below is re-raised
+            observe_error(
+                "launch",
+                "lock_release_failed",
+                lock=lock_key,
+                book=book_name or "all",
+                err=type(del_err).__name__,
+                note="the launch failed and its lock could not be deleted, so the next launch "
+                "is blocked until the lock's TTL: delete the item cache_key="
+                f"{lock_key} from the cache table",
+            )
         raise
     # Notify operator that a task was launched
     _notify_launch(family, book_name, source)
@@ -3440,7 +3515,21 @@ def _queue_parsed(keys):
         try:
             s3.head_object(Bucket=BUCKET, Key=event_key)
             logger.info("Skipping %s (event file exists)", key.split("/")[-1])
-        except Exception:
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - not-found queues; any other error does not
+            if not _s3_key_missing(e):
+                # cannot tell whether the chapter was processed: queueing it could run it twice
+                observe_error(
+                    "queue",
+                    "event_check_failed",
+                    key=key,
+                    err=type(e).__name__,
+                    note="could not check whether this chapter's event file exists, so the "
+                    "chapter was NOT queued. Check the trigger Lambda's s3:GetObject/ListBucket "
+                    "on output/content/, then re-upload or re-trigger the chapter",
+                )
+                continue
             # Extract book name from key: output/content/{BookName}/chapter*-parsed.json
             parts = key.split("/")
             book = parts[2] if len(parts) >= 4 else "unknown"

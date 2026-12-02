@@ -13,13 +13,14 @@ import ulid
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.utils.entity_records import merge_mentions
-from src.grok_client import GrokClient, BatchModeCollecting
+from src.grok_client import GrokClient, BatchModeCollecting, current_book
 from src.extraction.starvation_signal import (
     note_empty_fulltext_skip,
     warn_all_subevents_empty,
 )
 from src.extraction.recall_gap import record_people_recall_gaps, _text_from_sub_event
 from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.observe import observe_error
 from src.utils.text_utils import normalize_name
 from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
 
@@ -578,7 +579,7 @@ def create_people_prompt(
         note_empty_fulltext_skip("people", sub_event_id, empty_counter)
         return ""
 
-    from src.utils.prompt_loader import get_system_prompt, render_prompt
+    from src.utils.prompt_loader import render_prompt
 
     prompt = render_prompt(
         "people",
@@ -618,12 +619,24 @@ def _load_person_file(person_file: Path) -> Dict[str, Any]:
         return json.load(f)
 
 
-def _save_person_file(person_file: Path, person_data: Dict[str, Any]) -> None:
+def _save_person_file(person_file: Path, person_data: Dict[str, Any]) -> bool:
     """Save a person file (via write_json_with_lock: cross-host flock + dual-write
-    to DynamoEntityStore — #8, required for correct isolation under concurrency)."""
+    to DynamoEntityStore — #8, required for correct isolation under concurrency). False (alerted)
+    when the schema guard blocked it."""
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(person_file, person_data)
+    if write_json_with_lock(person_file, person_data) is False:
+        observe_error(
+            "people",
+            "save_blocked",
+            note="the schema guard blocked this person record (see the BLOCKED line above for "
+            "the field), so it is NOT saved; fix the cause and re-run Phase 2 people for the "
+            "book",
+            file=person_file.name,
+            book=current_book.get() or "",
+        )
+        return False
+    return True
 
 
 def backfill_people_identity(people_dir: Path) -> tuple:
@@ -1097,8 +1110,9 @@ def _create_new_person(
     person_id: str,
     grok_client: Optional[GrokClient],
     prefetched: bool = False,
-) -> None:
+) -> bool:
     """Create a brand-new person file + index entry (enrich before save). Mutates ``index``.
+    False when the file was not saved (alerted): it is then not indexed.
 
     ``prefetched``: the bounded-parallel fetch already enriched ``person`` (and
     counted it), so ``_enrich_person_phase2`` is a no-op and only the serial save
@@ -1107,9 +1121,11 @@ def _create_new_person(
     filename = _name_to_filename(name, person_id)
     person_file = people_dir / filename
     _enrich_person_phase2(person, grok_client, prefetched=prefetched)
-    _save_person_file(person_file, person)
+    if not _save_person_file(person_file, person):
+        return False
     index[name_key] = filename
     logger.debug("  Created: %s", name)
+    return True
 
 
 def _process_person(
@@ -1147,7 +1163,7 @@ def _process_person(
             return False, True
         else:
             # Index points to missing file, create new
-            _create_new_person(
+            created = _create_new_person(
                 person,
                 people_dir,
                 index,
@@ -1157,10 +1173,10 @@ def _process_person(
                 grok_client,
                 prefetched,
             )
-            return True, False
+            return created, False
     else:
         # New person
-        _create_new_person(
+        created = _create_new_person(
             person,
             people_dir,
             index,
@@ -1170,7 +1186,7 @@ def _process_person(
             grok_client,
             prefetched,
         )
-        return True, False
+        return created, False
 
 
 def _extract_people_for_sub_event(
@@ -1228,7 +1244,17 @@ def _extract_people_for_sub_event(
                 if os.environ.get("PIPELINE_PHASE"):
                     logger.info("  ⊘ Sync people fallback skipped (batch mode): %s", e)
                 else:
-                    logger.error(f"  ✗ All {max_retries} attempts failed: {e}")
+                    observe_error(
+                        "people",
+                        "extract_failed",
+                        note="every attempt to extract this sub-event's people failed and none "
+                        "were saved; re-run Phase 2 people for the book",
+                        event_id=event_id,
+                        sub_event_id=sub_event_id,
+                        attempts=max_retries,
+                        reason=type(e).__name__,
+                        book=book,
+                    )
                 return None
 
     return None

@@ -26,6 +26,7 @@ from src.grok_client import BatchModeCollecting
 from src.utils import find_pages, find_queue
 from src.utils.batch_pending import Pending
 from src.utils.file_lock import write_json_with_lock
+from src.utils.observe import observe_error, observe_warn_counted
 
 # Circuit breaker: skip all OpenSERP searches after N consecutive failures
 _CIRCUIT_BREAKER_THRESHOLD = 5
@@ -110,7 +111,15 @@ def _validate_before_write(data: Dict, entity: str) -> bool:
         return _validate_entity(
             _P(f"output/{entity}/_precheck.json"), data, record_stats=False
         )
-    except Exception:  # noqa: BLE001 - guard unavailable -> don't block the write
+    except Exception as e:  # noqa: BLE001 - guard unavailable -> don't block the write
+        observe_error(
+            "openserp",
+            "prewrite_guard_unavailable",
+            note="the schema pre-write check could not run and the write was allowed; the real "
+            "write guard still runs. Check src/utils/file_lock._validate_entity imports/schemas",
+            entity=entity,
+            err=type(e).__name__,
+        )
         return True
 
 
@@ -482,7 +491,13 @@ def _drop_excluded_domains(results: List[Dict]) -> List[Dict]:
         except (
             Exception
         ):  # noqa: BLE001 - a filter error must never drop the whole result set
-            pass
+            observe_warn_counted(
+                "openserp",
+                "site_filter_failed",
+                key=("is_domain_excluded",),
+                note="the excluded-site check failed for a result, which was kept unfiltered; "
+                "check the url_registry denylist table",
+            )
         kept.append(r)
     if dropped:
         _metric("results_site_excluded", dropped)
@@ -507,7 +522,6 @@ def _config_int(
     raw = cfg.get(key, default)
     if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= hi:
         return raw
-    from src.utils.observe import observe_warn_counted
 
     observe_warn_counted(
         section,
@@ -802,7 +816,6 @@ def _parse_cursor(raw: Any) -> int:
     start = int(raw) if ok else -1
     if 0 <= start <= (pages - 1) * limit and start % limit == 0:
         return start
-    from src.utils.observe import observe_warn_counted
 
     observe_warn_counted(
         "openserp",
@@ -1051,14 +1064,14 @@ def _count_unavailable_run(trace: Dict[str, Any]) -> int:
         "openserp_unavailable_days", ident, _UNAVAILABLE_TTL_DAYS, once_per_day=True
     )
     if runs == UNAVAILABLE_RUN_CAP:  # once, on the day it is reached
-        logger.error(
-            "OBSERV openserp.entity_never_searched status=error entity=%s name=%s days=%d - its "
-            "searches only errored on %d different days; still retried. Check the OpenSERP "
-            "service and its engines (and this entity's name) for what keeps failing",
-            trace.get("entity"),
-            " ".join(str(trace.get("name", "")).split())[:60],
-            runs,
-            runs,
+        observe_error(
+            "openserp",
+            "entity_never_searched",
+            note=f"its searches only errored on {runs} different days; still retried. Check the "
+            "OpenSERP service and its engines (and this entity's name) for what keeps failing",
+            entity=trace.get("entity"),
+            name=" ".join(str(trace.get("name", "")).split())[:60],
+            days=runs,
         )
     return runs
 
@@ -1176,8 +1189,16 @@ def _ask_verdicts(
             grok_client.clear_cache_entry(
                 prompt, cache_type, temperature=0.0, system_prompt=system_prompt
             )
-        except Exception:  # noqa: BLE001 - the re-ask below still happens
-            pass
+        except Exception as e:  # noqa: BLE001 - the re-ask below still happens
+            observe_warn_counted(
+                "openserp",
+                "verdict_evict_failed",
+                key=(cache_type,),
+                note="a verdict-less answer could not be evicted from the cache; the re-ask may "
+                "read it back. Check the api-cache table access",
+                cache_type=cache_type,
+                err=type(e).__name__,
+            )
         if attempt == 1:
             _metric("verify_reasked")
     raise VerifyFailed(f"{cache_type}: no usable verdict after a re-ask")
@@ -1566,8 +1587,17 @@ def _finalize_url(url: str, result: Any, relevant: bool, context: str) -> None:
             first_wayback_ts=(result.wayback_ts or ""),
             http_status=result.http_status,
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - the page is summarised; only its registry stamp is lost
+        observe_warn_counted(
+            "openserp",
+            "finalize_url_failed",
+            key=(type(e).__name__,),
+            note="the URL registry could not be stamped searched, so the URL may be fetched and "
+            "summarised again next run (paid). Check the url_registry/api-cache table access",
+            err=type(e).__name__,
+        )
 
 
 def _url_verdict_cached(url: str) -> Optional[str]:
@@ -1599,8 +1629,15 @@ def _cache_url_verdict(
             verdict,
             ttl_days=ttl_days,
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001 - the verdict is just not cached
+        observe_warn_counted(
+            "openserp",
+            "verdict_cache_write_failed",
+            key=(type(e).__name__,),
+            note="a URL verdict could not be cached, so the URL is judged again next run (paid "
+            "Grok). Check the api-cache table access",
+            err=type(e).__name__,
+        )
 
 
 def _wayback_ts_to_iso(ts: str) -> str:
@@ -2572,7 +2609,6 @@ def _verify_failed(entity: str, name: Any, error: Exception) -> None:
     """An entity whose search results Grok could not verify: left UNSEARCHED (not marked, not
     written), so the next run asks again. Counted per run, logged on the first and every 25th.
     """
-    from src.utils.observe import observe_warn_counted
 
     observe_warn_counted(
         "openserp",
@@ -2779,10 +2815,13 @@ def _process_equipment_file(f, openserp_url: str, grok_client: Any) -> bool:
     _mark_openserp_searched(data)
     if not write_json_with_lock(f, data, entity="equipment"):
         _metric("write_failed")
-        logger.warning(
-            "OBSERV openserp.equipment_write_failed file=%s name=%s status=error",
-            f.name,
-            name,
+        observe_error(
+            "openserp",
+            "equipment_write_failed",
+            note="the schema guard blocked the enriched equipment record (see the BLOCKED line "
+            "above); it is searched again next run. Fix the schema violation named there",
+            file=f.name,
+            name=name,
         )
         return False
     if changed:
@@ -2903,10 +2942,13 @@ def _process_one_source_section(
     _mark_openserp_searched(data)
     if not write_json_with_lock(f, data, entity="source_section"):
         _metric("write_failed")
-        logger.warning(
-            "OBSERV openserp.source_section_write_failed file=%s op=%s status=error",
-            getattr(f, "name", f),
-            op_name,
+        observe_error(
+            "openserp",
+            "source_section_write_failed",
+            note="the schema guard blocked the enriched source section (see the BLOCKED line "
+            "above); it is searched again next run. Fix the schema violation named there",
+            file=getattr(f, "name", f),
+            op=op_name,
         )
         return False
     if changed:

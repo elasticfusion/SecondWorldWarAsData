@@ -21,11 +21,32 @@ from typing import Any, Dict
 logger = logging.getLogger(__name__)
 
 
+def _prov_failed(kind: str, exc: Exception, note: str) -> None:
+    """An event->section provenance step failed: events go unstamped. One counted warning per step
+    and error type."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "event_provenance",
+        "step_failed",
+        key=(kind, type(exc).__name__),
+        step=kind,
+        reason=type(exc).__name__,
+        note=note,
+    )
+
+
 def _section_event_pair(sf: Path):
     """(EventID, SourceSectionID) from a source_section file, or None. Fail-safe."""
     try:
         rec = json.loads(sf.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _prov_failed(
+            "read_section",
+            e,
+            "a source_section file is unreadable, so its event cannot be stamped with its "
+            "source section; repair or remove the file, then re-run the stamping step",
+        )
         return None
     if not isinstance(rec, dict):
         return None
@@ -53,7 +74,12 @@ def _build_event_section_index(out: Path) -> Dict[str, str]:
             if pair:
                 index.setdefault(pair[0], pair[1])
     except Exception as e:  # noqa: BLE001
-        logger.debug("event->section index skipped: %s", e)
+        _prov_failed(
+            "section_index",
+            e,
+            "the event->section index could not be built, so events are not stamped with their "
+            "source section (no provenance); fix the error and re-run the stamping step",
+        )
     return index
 
 
@@ -61,7 +87,13 @@ def _load_event(event_file: Path):
     """(data, event_dict) from an event file, or (None, None) if unusable. Fail-safe."""
     try:
         data = json.loads(event_file.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _prov_failed(
+            "read_event",
+            e,
+            "an event file is unreadable, so it is not stamped with its source section; repair "
+            "or remove the file, then re-run the stamping step",
+        )
         return None, None
     if not isinstance(data, dict) or not isinstance(data.get("Event"), dict):
         return None, None
@@ -129,7 +161,12 @@ def stamp_event_source_sections(out: Path) -> int:
             if _stamp_one_event(ef, index):
                 stamped += 1
     except Exception as e:  # noqa: BLE001 - stamping must never crash the phase
-        logger.debug("event_provenance stamp walk skipped: %s", e)
+        _prov_failed(
+            "stamp_walk",
+            e,
+            "the event stamping walk stopped early, so later events have no source section; "
+            "fix the error and re-run the stamping step",
+        )
 
     logger.info(
         "OBSERV event_provenance.stamp scanned=%d stamped=%d index_size=%d",

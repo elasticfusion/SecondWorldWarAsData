@@ -49,6 +49,8 @@ def check(storage) -> int:
     try:
         due = upgrade_state.pending(upgrade_state.read_state(storage))
     except Exception as e:  # noqa: BLE001 - cannot tell: do not deploy
+        # Operator CLI / deploy check (run by a person or the deploy step, exit 1 is shown): the
+        # console error IS seen, so it is not routed through observe_error.
         logger.error(
             "OBSERV schema_upgrade.check status=error err=%s - %s cannot be read or is not a "
             "valid upgrade record, so it is unknown whether the data has had this code's breaking "

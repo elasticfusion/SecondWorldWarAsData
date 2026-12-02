@@ -134,7 +134,7 @@ def test_the_phase_process_is_stopped_before_the_emergency_sync(monkeypatch):
     monkeypatch.setattr(ee, "_requeue_interrupted_resume", lambda: None)
     monkeypatch.setattr(ee, "_sigterm_next_step", lambda: ("x", True))
     monkeypatch.setattr(ee, "_mark_task", lambda **k: True)
-    monkeypatch.setattr(ee, "_give_back_own_attempt", lambda: None)
+    monkeypatch.setattr(ee, "_give_back_own_attempt", lambda **k: None)
     with pytest.raises(SystemExit) as stop:
         ee._handle_sigterm(15, None)
     assert stop.value.code == 143
@@ -383,9 +383,10 @@ def test_a_missing_manifest_is_quiet_but_an_unreadable_one_is_said(monkeypatch):
         assert ee._read_s3_manifest() == []
     warn.assert_not_called()
     s3.get_object.side_effect = RuntimeError("throttled")
-    with mock.patch.object(ee, "observe_warn") as warn:
-        assert ee._read_s3_manifest() == []
-    assert warn.call_args.args[:2] == ("s3_sync", "manifest_unreadable")
+    with mock.patch.object(ee, "observe_error") as err:
+        with pytest.raises(RuntimeError):
+            ee._read_s3_manifest()
+    assert err.call_args.args[:2] == ("s3_sync", "manifest_unreadable")
 
 
 def test_every_internet_phase_brings_nat_up():

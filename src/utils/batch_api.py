@@ -11,6 +11,8 @@ import requests
 
 from src.utils import batch_stats
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://api.x.ai/v1"
@@ -330,13 +332,15 @@ def align_by_request_id(
     if ordered and not matched:
         return _no_ids_of_ours(ours, ordered, batch_id, strict)
     if len(matched) != len(ids) or len(set(matched)) != len(matched):
-        logger.error(
-            "OBSERV batch.align status=error batch=%s results=%d ours=%d distinct=%d: result ids "
-            "are mixed or repeated - retrying every request rather than guess",
-            batch_id,
-            len(ids),
-            len(matched),
-            len(set(matched)),
+        observe_error(
+            "batch",
+            "align",
+            batch=batch_id,
+            results=len(ids),
+            ours=len(matched),
+            distinct=len(set(matched)),
+            note="result ids are mixed or repeated - retrying every request rather than guess. "
+            "If this repeats, xAI changed the results format: check retrieve_results_ordered",
         )
         return [BatchResult(request_id=i, error=RESULT_UNALIGNABLE) for i in ours]
     return _aligned(ours, ids, ordered, batch_id)

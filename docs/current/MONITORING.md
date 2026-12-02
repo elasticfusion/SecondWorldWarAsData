@@ -37,14 +37,13 @@ All alarms publish to the SNS topic `dev-wwii-alarms`. Email subscribes directly
 | DLQ Messages | ApproximateNumberOfMessagesVisible | ≥ 1 | 5 min | Watches queue `{env}-wwii-phase2-dlq`, which no template creates, so it cannot fire. The OpenSERP work DLQ has its own alarm below |
 | Credit Hold | CreditHolds | ≥ 1 | 5 min | Credit gate is holding work: top up credit / raise budget |
 | Spend Alert | SpendAlerts | ≥ 1 | 5 min | Accrued Grok spend crossed a $10 multiple (heads-up) |
-| Merge Retry Exhausted | MergeRetryExhausted | ≥ 1 | 5 min | An entity mention merge exhausted retries; a cross-book write was lost |
 | Batch Submission Error | BatchSubmissionErrors | ≥ 1 | 5 min | xAI rejected/cancelled a batch |
 | NAT Lease Failures | NatLeaseFailures | ≥ 5 | 5 min | NAT lease accounting may drift |
 | Dispatcher / enumerate-pending / clamp-pool / human-gate | ExecutionsFailed, TimedOut, Lambda Errors | see `cloudformation/events.yaml` | 5 min | Step Functions dispatcher failures |
 | OpenSERP work DLQ | queue depth | ≥ 1 | — | OpenSERP worker message dead-lettered |
 | ECS task failure rule | EventBridge `{env}-wwii-task-failure` | non-zero container exit | — | Invokes the trigger Lambda with `check_locks` (lock reconciliation); the operator alert comes from `ecs_entrypoint._notify_failure` via `phase2-complete` |
 
-Alarm names are listed in `cloudformation/events.yaml`. Pipeline alerts that are not CloudWatch alarms (for example `batch.rounds_over_cap`, `ocr_merge.crosscheck_died`, `ocr_merge.claim_stale`) publish to `dev-wwii-phase2-complete`, which fans out to email and, via the slack-formatter Lambda, to Slack.
+Alarm names are listed in `cloudformation/events.yaml`; `tests/unit/test_metric_filter_emitters.py` fails when a log-metric filter matches text no code emits. A shared-record upload that kept conflicting (`record_lock.conflict_retries`, the old Merge Retry Exhausted alarm, whose filter matched text no code wrote) alerts through `observe_error`. Pipeline alerts that are not CloudWatch alarms (for example `batch.rounds_over_cap`, `ocr_merge.crosscheck_died`, `ocr_merge.claim_stale`) publish to `dev-wwii-phase2-complete`, which fans out to email and, via the slack-formatter Lambda, to Slack.
 
 ### Check Alarm State
 

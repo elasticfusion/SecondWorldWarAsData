@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 import logging
 import threading
 from datetime import datetime, timezone
@@ -15,8 +14,13 @@ from pydantic import BaseModel, Field, field_validator
 
 from src.utils.entity_records import merge_mentions
 from src.grok_client import for_chapter_book
-from src.grok_client import GrokClient, BatchModeCollecting
-from src.utils.observe import observe, observe_error, observe_warn
+from src.grok_client import GrokClient, BatchModeCollecting, current_book
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
 
@@ -1084,7 +1088,7 @@ def _extract_image_urls_from_page(
             return image_urls
 
     except Exception as e:
-        logger.debug("Failed to extract images from %s: %s", page_url, e)
+        _media_search_failed("page_images", type(e).__name__)
 
     return []
 
@@ -1096,6 +1100,20 @@ def _build_search_query(
     identifier = technical_identifier or common_name
     year_str = year if year else "1939-1945"
     return f"{identifier} {common_name} WWII {year_str} photo wikipedia commons"
+
+
+def _media_search_failed(op: str, reason: str) -> None:
+    """An equipment media search step failed: the equipment is written without those images (a
+    later enrichment run may add them), counted rather than one line per item."""
+    observe_warn_counted(
+        "equipment",
+        "media_search_failed",
+        key=(op, reason),
+        note="equipment media lookup failed, so records are written without these images; check "
+        "tools/search_media and the OpenSERP service, then re-run Phase 3 image enrichment",
+        op=op,
+        reason=reason,
+    )
 
 
 def _run_openserp_search(search_query: str) -> list:
@@ -1112,19 +1130,19 @@ def _run_openserp_search(search_query: str) -> list:
         )
 
         if result.returncode != 0:
-            logger.debug("OpenSERP search failed: %s", result.stderr)
+            _media_search_failed("search_exit", f"exit{result.returncode}")
             return []
 
         return json.loads(result.stdout)
 
     except FileNotFoundError:
-        logger.debug("OpenSERP tool not found, skipping")
+        _media_search_failed("tool_missing", "FileNotFoundError")
         return []
     except subprocess.TimeoutExpired:
-        logger.warning("OpenSERP search timed out")
+        _media_search_failed("search_timeout", "TimeoutExpired")
         return []
     except json.JSONDecodeError as e:
-        logger.debug("Failed to parse OpenSERP response: %s", e)
+        _media_search_failed("search_parse", type(e).__name__)
         return []
 
 
@@ -1192,7 +1210,7 @@ def _extract_media_with_openserp(
         return media_list
 
     except Exception as e:
-        logger.debug("OpenSERP search error: %s", e)
+        _media_search_failed("search_error", type(e).__name__)
         return []
 
 
@@ -1830,7 +1848,6 @@ def _is_enrichment_target(equipment_data: dict, grok_client: GrokClient) -> bool
 
 def _alert_enrich_deferred(equipment_data: dict, err: Exception) -> None:
     """One counted alert per name (the wikimedia/grokipedia transient lines say why)."""
-    from src.utils.observe import observe_warn_counted
 
     name = str(equipment_data.get("common_name") or "")
     observe_warn_counted(
@@ -2086,7 +2103,6 @@ def _resolve_named_vessel(
     equipment_data["canonical_name"] = (
         f"{name} (unresolved vessel, {year})" if year else f"{name} (unresolved vessel)"
     )
-    from src.utils.observe import observe_warn_counted
 
     observe_warn_counted(
         "equipment",
@@ -2108,6 +2124,14 @@ def _resolve_named_vessel(
         transient=transient,
     )
     return True
+
+
+def _ids(event_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The ``event_id`` and ``book`` fields an equipment alert carries so it names the chapter to
+    re-run (never raises)."""
+    event = (event_data or {}).get("Event") if isinstance(event_data, dict) else None
+    event_id = event.get("EventID", "") if isinstance(event, dict) else ""
+    return {"event_id": event_id, "book": current_book.get() or ""}
 
 
 def _validate_event_data(event_data: Dict[str, Any], event_file: Path) -> bool:
@@ -2217,9 +2241,17 @@ def _extract_equipment_broad(
             return _extract_equipment_broad_one({}, event_data, grok_client)
         except BatchModeCollecting:
             raise
-        except (
-            Exception
-        ):  # noqa: BLE001 - alerted as broad_failed; a loud empty, not a crash
+        except Exception as e:  # noqa: BLE001 - a loud empty, not a crash
+            # _extract_equipment_broad_one alerts broad_failed for the whole-event call; this
+            # covers the rest of the event (prompt render, cache key, pinning), which it does not
+            observe_error(
+                "equipment",
+                "broad_event_failed",
+                note="equipment extraction produced nothing for this whole event; re-run Phase 2 "
+                "equipment for the book (the event is not marked processed)",
+                reason=type(e).__name__,
+                **_ids(event_data),
+            )
             return []
     found = per_sub_event.run_sync(
         lambda se, view: _extract_equipment_broad_one(se, view, grok_client),
@@ -2265,7 +2297,14 @@ def _extract_equipment_broad_one(
         if (
             not se
         ):  # whole-event call; a sub-event's failure is alerted by sub_events.run_sync
-            observe_error("equipment", "broad_failed", reason=type(e).__name__)
+            observe_error(
+                "equipment",
+                "broad_failed",
+                note="the broad equipment call for this event failed; re-run Phase 2 equipment "
+                "for the book and check the Grok errors in this log",
+                reason=type(e).__name__,
+                **_ids(view),
+            )
         raise
     if isinstance(out, dict):
         for _k in ("Equipment", "equipment"):
@@ -2465,7 +2504,13 @@ def _refine_or_fallback(
     except Exception as e:  # noqa: BLE001 - never lose the broad find
         name = str(item.get("name") or item.get("common_name") or "").strip()
         observe_error(
-            "equipment", "refine_failed", reason=type(e).__name__, item=name[:40]
+            "equipment",
+            "refine_failed",
+            note="refining this equipment item failed; the broad find was kept as a minimal "
+            "record. Re-run Phase 2 equipment for the book to refine it",
+            reason=type(e).__name__,
+            item=name[:40],
+            **_ids(event_data),
         )
         rec = _unwrap_refined_record(None, name)
         rec["original_text"] = str(item.get("original_text", "")).strip() or None
@@ -2547,7 +2592,13 @@ def _call_refine(
         Exception
     ) as e:  # noqa: BLE001 - never lose the item; caller emits a minimal record
         observe_error(
-            "equipment", "refine_failed", reason=type(e).__name__, item=name[:40]
+            "equipment",
+            "refine_failed",
+            note="the refine call for this equipment item failed; the broad find is kept as a "
+            "minimal record. Re-run Phase 2 equipment for the book to refine it",
+            reason=type(e).__name__,
+            item=name[:40],
+            **_ids(event_data),
         )
         return None
 
@@ -2634,7 +2685,6 @@ def _find_sub_event(
             for key in fulltext:
                 if _para_number(key) in paragraph_numbers:
                     return se
-    from src.utils.observe import observe_warn_counted
 
     observe_warn_counted(
         "equipment",
@@ -3011,20 +3061,16 @@ def _prepare_equipment_item(
     return eq, mention, equipment_data
 
 
-def _persist_equipment_item(
-    prepared: Tuple["EquipmentExtraction", Dict[str, Any], Dict[str, Any]],
+def _link_record_level(
+    eq: "EquipmentExtraction",
+    equipment_data: Dict[str, Any],
     people_index: Dict[str, str],
     output_dir: Path,
     equipment_index: Dict[str, Path],
     grok_client: GrokClient,
-    enable_enrichment: bool = False,
-) -> Optional[Path]:
-    """Link related records and merge or create the equipment file. Writes, so the items of a
-    chapter are persisted one after another. On a batch collect pass a call here (vessel
-    disambiguation, enrichment) raises BatchModeCollecting before this item's record is written;
-    an item already written is a no-op when its chapter is processed again (one mention per
-    sub-event)."""
-    eq, mention, equipment_data = prepared
+    mention: Dict[str, Any],
+) -> None:
+    """Stamp the narrative-sourced record-level links on ``equipment_data``."""
 
     # Record-level related_equipment (narrative-sourced). Resolve/auto-create distinct
     # related records so links carry a real EquipmentID.
@@ -3049,6 +3095,31 @@ def _persist_equipment_item(
         if linked_env:
             equipment_data["environmental_performance"] = linked_env
 
+
+def _persist_equipment_item(
+    prepared: Tuple["EquipmentExtraction", Dict[str, Any], Dict[str, Any]],
+    people_index: Dict[str, str],
+    output_dir: Path,
+    equipment_index: Dict[str, Path],
+    grok_client: GrokClient,
+    enable_enrichment: bool = False,
+) -> Optional[Path]:
+    """Link related records and merge or create the equipment file. Writes, so the items of a
+    chapter are persisted one after another. On a batch collect pass a call here (vessel
+    disambiguation, enrichment) raises BatchModeCollecting before this item's record is written;
+    an item already written is a no-op when its chapter is processed again (one mention per
+    sub-event)."""
+    eq, mention, equipment_data = prepared
+    _link_record_level(
+        eq,
+        equipment_data,
+        people_index,
+        output_dir,
+        equipment_index,
+        grok_client,
+        mention,
+    )
+
     # Merge or create
     try:
         eq_file = merge_or_create_equipment(
@@ -3064,7 +3135,15 @@ def _persist_equipment_item(
     except BatchModeCollecting:
         raise  # batch collect pass: a Grok call was queued; the retrieve pass saves it
     except Exception as e:
-        logger.error("Failed to save equipment '%s': %s", eq.common_name, e)
+        observe_error(
+            "equipment",
+            "save_failed",
+            note="an equipment record was NOT written; re-run Phase 2 equipment for the book",
+            item=str(eq.common_name)[:60],
+            reason=type(e).__name__,
+            event_id=mention.get("EventID", "") if isinstance(mention, dict) else "",
+            book=current_book.get() or "",
+        )
         return None
 
 
@@ -3550,6 +3629,44 @@ def _observe_persist_shortfall(
     )
 
 
+def _load_event_indices(
+    event_file: Path, output_dir: Path, output_root: Path
+) -> Optional[tuple]:
+    """(people, people_groups, dates, equipment, places) name indices, or None (alerted) when they
+    cannot be loaded."""
+    try:
+        people_index, people_groups_index, dates_index = load_entity_indices(
+            output_root
+        )
+        equipment_index = load_equipment_index(output_dir)
+        # Places name -> PlaceID index. Use the places module's OWN alias-aware index
+        # (keys on current_name AND every alias) rather than a bare 'name' lookup, so a
+        # mention's place_name resolves even when the source uses an alias/variant. Falls
+        # back to the generic index if the places module is unavailable.
+        try:
+            from src.extraction.places import _build_place_name_index
+
+            places_index, _ = _build_place_name_index(output_root / "places")
+        except Exception:  # noqa: BLE001 - fall back to the generic name index
+            from src.utils.entity_index import build_name_index
+
+            places_index = build_name_index(
+                output_root / "places", "PlaceID", "current_name"
+            )
+    except Exception as e:
+        observe_error(
+            "equipment",
+            "indices_failed",
+            note="the entity indices could not be loaded, so this event's equipment was skipped; "
+            "re-run Phase 2 equipment for the book after fixing the file named by the error type",
+            reason=type(e).__name__,
+            event_file=str(event_file)[-120:],
+            book=current_book.get() or "",
+        )
+        return None
+    return people_index, people_groups_index, dates_index, equipment_index, places_index
+
+
 @for_chapter_book
 def extract_equipment_from_event(
     event_file: Path,
@@ -3589,30 +3706,13 @@ def extract_equipment_from_event(
     if not event_data:
         return []
 
-    # Load indices
     output_root = output_root or output_dir.parent
-    try:
-        people_index, people_groups_index, dates_index = load_entity_indices(
-            output_root
-        )
-        equipment_index = load_equipment_index(output_dir)
-        # Places name -> PlaceID index. Use the places module's OWN alias-aware index
-        # (keys on current_name AND every alias) rather than a bare 'name' lookup, so a
-        # mention's place_name resolves even when the source uses an alias/variant. Falls
-        # back to the generic index if the places module is unavailable.
-        try:
-            from src.extraction.places import _build_place_name_index
-
-            places_index, _ = _build_place_name_index(output_root / "places")
-        except Exception:  # noqa: BLE001 - fall back to the generic name index
-            from src.utils.entity_index import build_name_index
-
-            places_index = build_name_index(
-                output_root / "places", "PlaceID", "current_name"
-            )
-    except Exception as e:
-        logger.error("Failed to load indices: %s", e)
+    indices = _load_event_indices(event_file, output_dir, output_root)
+    if indices is None:
         return []
+    people_index, people_groups_index, dates_index, equipment_index, places_index = (
+        indices
+    )
 
     # Extract equipment using LLM: discovery in the chapter's paragraph windows (windows)
     from src.extraction import windows

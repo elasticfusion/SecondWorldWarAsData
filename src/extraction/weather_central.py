@@ -23,6 +23,7 @@ from src.utils.entity_records import is_record_file, merge_mentions
 from src.utils.file_lock import write_json_with_lock
 from src.utils.fetch_provenance import STRUCTURED, recorded_fetch
 from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.observe import observe_error, observe_warn_counted
 from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
 
 from src.utils.prompt_loader import get_system_prompt
@@ -219,7 +220,16 @@ def _build_date_id_lookup(dates_dir: Path) -> Dict[str, Dict[str, Any]]:
             continue
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as e:
+            observe_warn_counted(
+                "weather",
+                "date_record_unreadable",
+                key=(type(e).__name__,),
+                note="a date record cannot be read, so weather mentions on it carry no DateID; "
+                "fix or restore that file in output/dates and re-run Phase 2 weather",
+                file=f.name,
+                err=type(e).__name__,
+            )
             continue
         ds = data.get("date_start")
         did = data.get("DateID")
@@ -271,7 +281,14 @@ def _lookup_coordinates(
         from src.extraction.places import _build_place_name_index
 
         name_to_id, file_data = _build_place_name_index(places_dir)
-    except Exception:  # noqa: BLE001 - places unavailable
+    except Exception as e:  # noqa: BLE001 - places unavailable
+        observe_error(
+            "weather",
+            "place_index_failed",
+            note="the places index could not be built, so weather is written WITHOUT PlaceIDs; "
+            "fix output/places and re-run Phase 2 weather for the book",
+            err=type(e).__name__,
+        )
         return None, None, None, None
 
     pid = _match_place_id(place_name, name_to_id)
@@ -841,7 +858,7 @@ def _batch_extract_weather(
     from src.utils.chunked_extract import extend_lists, extract_with_chunk_halving
 
     def _extract_weather_chunk(chunk):
-        from src.utils.prompt_loader import get_system_prompt, render_prompt as _rp
+        from src.utils.prompt_loader import render_prompt as _rp
 
         prompt = _rp(
             "weather_batch",
@@ -1326,8 +1343,20 @@ def _load_weather_processed(weather_dir: Path) -> Dict[str, bool]:
         try:
             with open(reg, encoding="utf-8") as f:
                 return json.load(f)
-        except (OSError, ValueError):
-            return {}
+        except (OSError, ValueError) as e:
+            # an unreadable registry must NOT read as "nothing processed": every event's weather
+            # would be re-extracted (paid Grok calls repeated). Stop this event instead.
+            observe_error(
+                "weather",
+                "processed_registry_unreadable",
+                note=f"{reg.name} in {weather_dir.name} cannot be read, so weather is not "
+                "extracted (it would repeat every paid call). Restore it from S3 (versioned) "
+                "and re-run Phase 2 weather; deleting it re-extracts every event's weather "
+                "(paid calls repeat)",
+                file=str(reg)[-120:],
+                err=type(e).__name__,
+            )
+            raise RuntimeError(f"weather processed registry unreadable: {reg}") from e
     return {}
 
 
@@ -1338,7 +1367,14 @@ def _save_weather_processed(weather_dir: Path, processed: Dict[str, bool]) -> No
         with open(reg, "w", encoding="utf-8") as f:
             json.dump(processed, f, indent=2)
     except OSError as e:
-        logger.warning("weather processed-registry write failed: %s", e)
+        observe_error(
+            "weather",
+            "processed_registry_write_failed",
+            note="the weather processed registry could not be written, so this event's weather "
+            "will be extracted (and paid for) again next run; check disk space and permissions "
+            f"on {weather_dir.name}",
+            err=type(e).__name__,
+        )
 
 
 def _build_places_name_index(places_dir: Path) -> Dict[str, str]:
@@ -1349,7 +1385,14 @@ def _build_places_name_index(places_dir: Path) -> Dict[str, str]:
 
         name_to_id, _file_data = _build_place_name_index(places_dir)
         return name_to_id
-    except Exception:  # noqa: BLE001 - places unavailable
+    except Exception as e:  # noqa: BLE001 - places unavailable
+        observe_error(
+            "weather",
+            "place_index_failed",
+            note="the places index could not be built, so weather is written WITHOUT PlaceIDs; "
+            "fix output/places and re-run Phase 2 weather for the book",
+            err=type(e).__name__,
+        )
         return {}
 
 

@@ -18,6 +18,7 @@ import boto3
 from src.utils import grok_balance
 from src.utils.aws_clients import get_dynamo_table
 from src.utils.credit_hold import BALANCE_KEY, CACHE_SECONDS
+from src.utils.observe import observe_error
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -54,11 +55,12 @@ def handler(_event=None, _context=None, sm=None, table=None, session=None):
     except (
         Exception
     ) as e:  # noqa: BLE001 - reported to the caller, which lets the task decide
-        logger.error(
-            "OBSERV credit.check_failed reason=secret_%s status=error - the xAI keys could not "
-            "be read; check the xai-management-key and grok-api-key secrets and this "
-            "Lambda's role",
-            type(e).__name__,
+        observe_error(
+            "credit",
+            "check_failed",
+            reason=f"secret_{type(e).__name__}",
+            note="the xAI keys could not be read; check the xai-management-key and grok-api-key "
+            "secrets and this Lambda's role",
         )
         return {"error": "config", "reason": f"secret: {type(e).__name__}"}
     try:

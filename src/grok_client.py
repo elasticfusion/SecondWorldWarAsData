@@ -2618,6 +2618,20 @@ class GrokClient:
             idx = end
         return objects, truncated
 
+    @staticmethod
+    def _concat_lost(what: str, reason: str, response: str, **fields: Any) -> None:
+        """A concatenated Grok answer that could not be recovered was dropped: say so loudly."""
+        observe_error(
+            "grok",
+            "concat_json_unrecoverable",
+            note=f"a concatenated Grok answer {what} and was dropped; the caller's own alert "
+            "names the event. Re-run the phase for the book (the answer is asked again)",
+            reason=reason,
+            length=len(response),
+            book=current_book.get() or "",
+            **fields,
+        )
+
     def _merge_concatenated_json(self, response: str) -> Optional[Dict[str, Any]]:
         """Parse a response containing MULTIPLE concatenated top-level JSON objects and merge them
         into one dict. For each key, list values are concatenated (the common case: one
@@ -2630,51 +2644,40 @@ class GrokClient:
         """
         try:
             objects, truncated = self._decode_all_objects(response)
-            # Only engage on genuine concatenation: >=2 objects, OR 1 object + trailing garbage
-            # (a single clean object is the normal path and must fall through to the caller).
-            if not objects or (len(objects) < 2 and not truncated):
-                # PATTERN-8: `not objects AND truncated` means the response HAD extra/trailing data
-                # (so it was meant to be concatenated JSON) yet NOTHING decoded — a total loss, not
-                # a normal single-object fall-through. Make that loud. The recoverable-partial path
-                # already warns via grok.concat_json_truncated (do NOT duplicate).
-                if not objects and truncated:
-                    observe_error(
-                        "grok",
-                        "concat_json_unrecoverable",
-                        reason="no_objects_decoded",
-                        length=len(response),
-                    )
-                return None
-            if truncated:
-                logger.warning(
-                    "OBSERV grok.concat_json_truncated recovered_objects=%d "
-                    "(a later concatenated object was malformed/truncated; recovered the valid "
-                    "earlier ones instead of dropping all)",
-                    len(objects),
-                )
-            merged = self._merge_object_list(objects)
-            if not merged:
-                # Objects decoded but merged to nothing usable — a total concat-JSON loss. Loud.
-                observe_error(
-                    "grok",
-                    "concat_json_unrecoverable",
-                    reason="merged_empty",
-                    length=len(response),
-                    objects=len(objects),
-                )
-                return None
-            return merged
         except (
             Exception
         ) as merge_exc:  # noqa: BLE001 - repair must never raise; caller falls through
-            # Fail-safe total loss: emit a LOUD OBSERV before swallowing so the drop is greppable.
-            observe_error(
-                "grok",
-                "concat_json_unrecoverable",
-                reason=type(merge_exc).__name__,
-                length=len(response),
+            self._concat_lost(
+                "could not be decoded", type(merge_exc).__name__, response
             )
             return None
+        # Only engage on genuine concatenation: >=2 objects, OR 1 object + trailing garbage
+        # (a single clean object is the normal path and must fall through to the caller).
+        if not objects or (len(objects) < 2 and not truncated):
+            # PATTERN-8: `not objects AND truncated` means the response HAD extra/trailing data
+            # (so it was meant to be concatenated JSON) yet NOTHING decoded — a total loss, not
+            # a normal single-object fall-through. Make that loud. The recoverable-partial path
+            # already warns via grok.concat_json_truncated (do NOT duplicate).
+            if truncated:
+                self._concat_lost(
+                    "could not be recovered", "no_objects_decoded", response
+                )
+            return None
+        if truncated:
+            logger.warning(
+                "OBSERV grok.concat_json_truncated recovered_objects=%d "
+                "(a later concatenated object was malformed/truncated; recovered the valid "
+                "earlier ones instead of dropping all)",
+                len(objects),
+            )
+        merged = self._merge_object_list(objects)
+        if not merged:
+            # Objects decoded but merged to nothing usable — a total concat-JSON loss. Loud.
+            self._concat_lost(
+                "merged to nothing", "merged_empty", response, objects=len(objects)
+            )
+            return None
+        return merged
 
     def _merge_object_list(self, objects: list) -> Dict[str, Any]:
         """Merge a list of dict objects: list-valued keys concatenated, scalars keep-first."""
@@ -3039,9 +3042,13 @@ class GrokClient:
         observe_error(
             "grok",
             "json_failed",
+            note="Grok's answer was not valid JSON even after repair and was evicted from the "
+            "cache; the caller's own alert names the event. Re-run the phase for the book, and "
+            "check the Grok model if it repeats",
             reason=type(e).__name__,
             length=len(response),
             cache_type=cache_type,
+            book=current_book.get() or "",
         )
         raise _parse_error(
             f"Failed to parse JSON response: {e}\n"

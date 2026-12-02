@@ -12,6 +12,7 @@ fails loudly.
 """
 
 import logging
+from botocore.exceptions import ClientError
 import os
 from unittest.mock import MagicMock, patch
 
@@ -192,7 +193,9 @@ def test_14_manifest_keys_dropped_retries_exhausted(caplog):
     point of loss BEFORE the exception propagates to the caller."""
     s3 = MagicMock()
     # Always read an empty manifest (etag None -> create path) ...
-    s3.get_object.side_effect = Exception("no manifest yet")
+    s3.get_object.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchKey"}}, "GetObject"
+    )
     # ... and always fail the conditional PUT with a RETRYABLE conflict so the loop exhausts
     # all 8 attempts and raises at the exhaustion point (keys dropped).
     err = Exception("conflict")
@@ -218,7 +221,9 @@ def test_14_manifest_keys_dropped_non_retryable(caplog):
     """A non-retryable write error (e.g. AccessDenied) also drops the keys — it too must emit the
     canonical OBSERV at the point of loss before surfacing."""
     s3 = MagicMock()
-    s3.get_object.side_effect = Exception("no manifest yet")
+    s3.get_object.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchKey"}}, "GetObject"
+    )
     err = Exception("denied")
     err.response = {"Error": {"Code": "AccessDenied"}}
     s3.put_object.side_effect = err

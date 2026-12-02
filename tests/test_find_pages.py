@@ -63,7 +63,10 @@ def test_a_failed_write_is_retried_then_reported(monkeypatch, caplog):
     with caplog.at_level(logging.ERROR):
         assert find_pages.keep(URL, HTML) == {"page_kept": False}
     assert len(tries) == find_pages._WRITE_ATTEMPTS
-    assert "OBSERV find_pages.write_failed what=page err=OSError" in caplog.text
+    assert (
+        "OBSERV find_pages.write_failed status=error what=page err=OSError"
+        in caplog.text
+    )
 
 
 def test_a_url_with_no_kept_page_says_so(caplog):
@@ -252,7 +255,10 @@ def test_an_altered_kept_page_is_not_submitted(monkeypatch, caplog):
     with caplog.at_level(logging.ERROR):
         out, puts = _submit(monkeypatch, find)
     assert out["submitted"] == 0 and out["skipped"] == 1 and puts == []
-    assert "OBSERV fetch_review.page_unusable fetch_event_id=e1" in caplog.text
+    assert (
+        "OBSERV fetch_review.page_unusable status=error fetch_event_id=e1"
+        in caplog.text
+    )
 
 
 def test_a_find_without_a_kept_page_is_submitted_as_a_stub_and_says_so(

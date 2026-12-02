@@ -26,7 +26,7 @@ from src.extraction import sub_events as per_sub_event
 from src.extraction import windows as _windows
 from src.utils.quote_match import QUOTE_RULE
 from src.utils.grok_models import GrokModelUnavailable, raise_if_unavailable
-from src.utils.observe import observe_error, observe_warn
+from src.utils.observe import observe_error, observe_warn, observe_warn_counted
 from src.utils.json_validator import _fix_invalid_ulids, _ULID_PATTERN
 from src.utils.entity_records import is_record_file
 
@@ -126,7 +126,17 @@ def _contained_entity_path(entity_dir: Path, safe_name: str):
         )
         return None
     except Exception as e:  # noqa: BLE001 - fail-closed
-        logger.warning("entity path containment check failed for %s: %s", safe_name, e)
+        observe_error(
+            "entity",
+            "path_check_failed",
+            note="the entity path could not be checked, so the entity was NOT written/read; "
+            "check the output directory (permissions, symlinks, disk) and re-run Phase 2 for "
+            "the book",
+            dir=entity_dir.name,
+            name=safe_name,
+            err=type(e).__name__,
+            book=current_book.get() or "",
+        )
         return None
 
 
@@ -238,13 +248,33 @@ def _is_not_a_person(name: str) -> bool:
 
 
 def _load_index(index_file: Path, entity_type: str) -> dict:
-    """Load a JSON index file, returning empty dict on failure."""
+    """Load a JSON index file ({} when there is none yet). An unreadable index raises
+    ``EntityIndexIncomplete`` (alerted): starting it empty would create every existing entity of
+    this type again as a duplicate with a new ULID."""
+    from src.utils.entity_index import EntityIndexIncomplete
+
     try:
-        if index_file.exists():
-            return json.loads(index_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        logger.warning("Failed to load %s index, starting fresh: %s", entity_type, e)
-    return {}
+        if not index_file.exists():
+            return {}
+        return json.loads(index_file.read_text(encoding="utf-8"))
+    except (
+        OSError,
+        ValueError,
+    ) as e:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        observe_error(
+            "entity_index",
+            "load_failed",
+            note=f"the {entity_type} index is unreadable, so this chapter was NOT extracted "
+            f"(an empty index would duplicate every existing entity); restore {index_file.name} "
+            "from S3 (versioned) or a backup, then re-run Phase 2 for the book",
+            entity=entity_type,
+            file=index_file.name,
+            err=type(e).__name__,
+            book=current_book.get() or "",
+        )
+        raise EntityIndexIncomplete(
+            f"{entity_type} index unreadable: {index_file.name}"
+        ) from e
 
 
 def _build_date_id_lookup(dates_dir: Path) -> Dict[str, str]:
@@ -271,8 +301,13 @@ def _build_date_id_lookup(dates_dir: Path) -> Dict[str, str]:
         if ds and did:
             lookup[ds] = did
     if dropped > 0:
-        logger.warning(
-            "OBSERV date_index.load_skipped dropped=%d dir=%s", dropped, dates_dir.name
+        observe_warn(
+            "date_index",
+            "load_skipped",
+            note="unreadable date files were skipped, so events lose their DateID backfill; "
+            "restore or delete the corrupt files in the directory named and re-run Phase 2",
+            dropped=dropped,
+            dir=dates_dir.name,
         )
     return lookup
 
@@ -336,48 +371,88 @@ def _make_date_filename(key: str, entity_id: str) -> str:
     return f"{safe}_{entity_id_suffix(entity_id)}.json"
 
 
-def _get_or_create_entity(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def _entity_lost(
+    event: str, note: str, file: str, entity_dir: Path, **fields: Any
+) -> None:
+    """An entity record was not written or read: say which, where, and for which book."""
+    observe_error(
+        "entity",
+        event,
+        note=note,
+        file=file,
+        dir=entity_dir.name,
+        book=current_book.get() or "",
+        **fields,
+    )
+
+
+def _create_entity(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     key: str,
     obj: dict,
     index: dict,
     entity_dir: Path,
     make_record: Callable[[dict], dict],
     id_field: str,
-    make_filename: Optional[Callable[[str, str], str]] = None,
+    make_filename: Optional[Callable[[str, str], str]],
 ) -> tuple:
-    """Get existing or create new entity file. Returns (entity_file, entity_id, record)."""
-    if key not in index:
-        entity_id = str(ulid_mod.new())
-        record = make_record(obj)
-        if id_field:
-            record[id_field] = entity_id
-            record["event_mentions"] = []
-        filename = make_filename(key, entity_id) if make_filename else f"{key}.json"
-        # Harden against path traversal: the key/filename derives from untrusted LLM output (an
-        # entity NAME), and the default f"{key}.json" does not strip "/" or ".." — a name like
-        # "/abs/x" or "../../x" would escape entity_dir. Reduce to the basename, whitelist chars,
-        # and fall back to the ULID if nothing safe remains.
-        filename = _safe_entity_filename(filename, entity_id)
-        entity_file = _contained_entity_path(entity_dir, filename)
-        if entity_file is None:
-            logger.error(
-                "Refusing to write entity %s: path escapes %s (symlink?)",
-                filename,
-                entity_dir.name,
-            )
-            return None, None, None
-        try:
-            write_json_with_lock(entity_file, record)
-        except Exception as e:
-            logger.error("Failed to write entity file %s: %s", filename, e)
-            return None, None, None
-        index[key] = str(entity_file.name)
-        # Register in book manifest
-        book = current_book.get()
-        if book:
-            _register_entity(book, entity_dir.name, filename)
-        return entity_file, entity_id, record
+    """Write a new entity file and index it. (entity_file, entity_id, record), or three Nones
+    (alerted) when it was not written."""
+    entity_id = str(ulid_mod.new())
+    record = make_record(obj)
+    if id_field:
+        record[id_field] = entity_id
+        record["event_mentions"] = []
+    filename = make_filename(key, entity_id) if make_filename else f"{key}.json"
+    # Harden against path traversal: the key/filename derives from untrusted LLM output (an
+    # entity NAME), and the default f"{key}.json" does not strip "/" or ".." — a name like
+    # "/abs/x" or "../../x" would escape entity_dir. Reduce to the basename, whitelist chars,
+    # and fall back to the ULID if nothing safe remains.
+    filename = _safe_entity_filename(filename, entity_id)
+    entity_file = _contained_entity_path(entity_dir, filename)
+    if entity_file is None:
+        _entity_lost(
+            "write_refused_path_escape",
+            "the entity was NOT written: its path resolves outside the entity directory (a "
+            "symlink?). Remove the symlink in the directory named, then re-run Phase 2 for the book",
+            filename,
+            entity_dir,
+        )
+        return None, None, None
+    try:
+        written = write_json_with_lock(entity_file, record)
+    except Exception as e:
+        _entity_lost(
+            "write_failed",
+            "an entity record was NOT written; check disk space and permissions on the "
+            "directory named, then re-run Phase 2 for the book",
+            filename,
+            entity_dir,
+            err=type(e).__name__,
+        )
+        return None, None, None
+    if written is False:
+        # the schema guard blocked it (BLOCKED line above): never index a file not written
+        _entity_lost(
+            "write_blocked",
+            "the schema guard blocked this entity record (see the BLOCKED line above for the "
+            "field); fix the schema/extraction and re-run Phase 2 for the book",
+            filename,
+            entity_dir,
+        )
+        return None, None, None
+    index[key] = str(entity_file.name)
+    # Register in book manifest
+    book = current_book.get()
+    if book:
+        _register_entity(book, entity_dir.name, filename)
+    return entity_file, entity_id, record
 
+
+def _read_indexed_entity(
+    key: str, index: dict, entity_dir: Path, id_field: str
+) -> tuple:
+    """(entity_file, entity_id, record) of an indexed entity; an unreadable one is alerted and
+    read as an empty record."""
     # Read-side path-traversal guard (HIGH#3): index[key] may have been written by PRE-FIX code (or
     # tampered with) and could contain "../" or an absolute path, which would escape entity_dir on
     # read and on any subsequent relationship-write. Reduce the stored value to a safe basename the
@@ -396,10 +471,12 @@ def _get_or_create_entity(  # pylint: disable=too-many-arguments,too-many-positi
         index[key] = safe_name
     entity_file = _contained_entity_path(entity_dir, safe_name)
     if entity_file is None:
-        logger.error(
-            "Refusing to read entity %s: path escapes %s (symlink?)",
+        _entity_lost(
+            "read_refused_path_escape",
+            "an indexed entity was NOT read: its path resolves outside the entity directory (a "
+            "symlink?). Remove the symlink in the directory named, then re-run Phase 2 for the book",
             safe_name,
-            entity_dir.name,
+            entity_dir,
         )
         return None, "", {}
     try:
@@ -409,14 +486,36 @@ def _get_or_create_entity(  # pylint: disable=too-many-arguments,too-many-positi
         # An INDEXED entity whose file is corrupt/missing is a real drop (the key resolves but the
         # record is lost -> empty record propagates downstream). Keep the fail-safe empty-record
         # behavior, but make the drop LOUD + greppable instead of silent. Never raises.
-        logger.warning(
-            "OBSERV entity_index.load_skipped dropped=1 dir=%s key=%s err=%s",
-            entity_dir.name,
-            str(key)[:80],
-            e,
+        observe_error(
+            "entity_index",
+            "load_skipped",
+            note="an indexed entity file is missing or corrupt, so its mention was dropped; "
+            "restore the file named or delete its index entry, then re-run Phase 2 for the book",
+            dropped=1,
+            dir=entity_dir.name,
+            key=str(key)[:80],
+            err=type(e).__name__,
+            book=current_book.get() or "",
         )
         record = {}
     return entity_file, record.get(id_field, ""), record
+
+
+def _get_or_create_entity(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    key: str,
+    obj: dict,
+    index: dict,
+    entity_dir: Path,
+    make_record: Callable[[dict], dict],
+    id_field: str,
+    make_filename: Optional[Callable[[str, str], str]] = None,
+) -> tuple:
+    """Get existing or create new entity file. Returns (entity_file, entity_id, record)."""
+    if key not in index:
+        return _create_entity(
+            key, obj, index, entity_dir, make_record, id_field, make_filename
+        )
+    return _read_indexed_entity(key, index, entity_dir, id_field)
 
 
 def _enrich_mention_from_source(
@@ -551,6 +650,54 @@ def _process_entity_obj(  # pylint: disable=too-many-arguments,too-many-position
     return True
 
 
+def _resolve_seid(
+    raw_seid: str,
+    se_by_id: dict,
+    norm_index: Dict[str, list],
+    seid_stats: Dict[str, int],
+) -> Optional[str]:
+    """The real Sub-eventID the model echoed: exact, else a UNIQUE normalized near-match, else
+    None (dropped). Counts the outcome in ``seid_stats``."""
+    if raw_seid in se_by_id:
+        seid_stats["exact"] += 1
+        return raw_seid
+    cand = norm_index.get(_normalize_ulid(raw_seid), [])
+    if len(cand) == 1:  # unambiguous cosmetic-noise recovery only
+        seid_stats["recovered"] += 1
+        return cand[0]
+    seid_stats["dropped"] += 1
+    return None
+
+
+def _report_seid_stats(
+    response_key: str, event_id: str, seid_stats: Dict[str, int]
+) -> None:
+    """The per-response sub-event id outcome line, and a counted warning when items were dropped."""
+    if seid_stats["dropped"]:
+        observe_warn_counted(
+            "xref",
+            "seid_dropped",
+            key=(response_key,),
+            note="items whose sub_event_id matched no real sub-event were DROPPED (the model "
+            "mangled the id); re-run Phase 2 for the book if the count is large",
+            entity=response_key,
+            event_id=event_id,
+            dropped=seid_stats["dropped"],
+            book=current_book.get() or "",
+        )
+    try:
+        logger.info(
+            "OBSERV xref.seid entity=%s event=%s exact=%d recovered=%d dropped=%d",
+            response_key,
+            event_id,
+            seid_stats["exact"],
+            seid_stats["recovered"],
+            seid_stats["dropped"],
+        )
+    except Exception:  # noqa: BLE001 - observability must never break extraction
+        pass
+
+
 def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     response: dict,
     response_key: str,
@@ -589,18 +736,11 @@ def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-posi
     for item in response.get(response_key, []):
         if not isinstance(item, dict):
             continue
-        raw_seid = item.get("sub_event_id", "")
-        if raw_seid in se_by_id:
-            seid = raw_seid
-            seid_stats["exact"] += 1
-        else:
-            cand = norm_index.get(_normalize_ulid(raw_seid), [])
-            if len(cand) == 1:  # unambiguous cosmetic-noise recovery only
-                seid = cand[0]
-                seid_stats["recovered"] += 1
-            else:
-                seid_stats["dropped"] += 1
-                continue  # ambiguous/unknown -> drop rather than write a dangling/mis-attributed mention
+        seid = _resolve_seid(
+            item.get("sub_event_id", ""), se_by_id, norm_index, seid_stats
+        )
+        if seid is None:
+            continue  # ambiguous/unknown -> drop rather than write a dangling/mis-attributed mention
         se_name = se_by_id.get(seid, {}).get("Sub-event_summary", "")
 
         for obj in item.get(inner_key, []):
@@ -624,17 +764,7 @@ def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-posi
             ):
                 count += 1
 
-    try:
-        logger.info(
-            "OBSERV xref.seid entity=%s event=%s exact=%d recovered=%d dropped=%d",
-            response_key,
-            event_id,
-            seid_stats["exact"],
-            seid_stats["recovered"],
-            seid_stats["dropped"],
-        )
-    except Exception:  # noqa: BLE001 - observability must never break extraction
-        pass
+    _report_seid_stats(response_key, event_id, seid_stats)
     return {"count": count, "links": links}
 
 
@@ -1164,6 +1294,8 @@ def _process_batch_results(
             observe_error(
                 "phase2",
                 "chapter_failed",
+                note=f"this chapter's Phase 2 extraction failed and is not marked done; re-run "
+                f"Phase 2 for the book: python phase2_extract.py --book {book_name}",
                 book=book_name,
                 chapter=name,
                 error=type(result).__name__,
@@ -1524,11 +1656,14 @@ def _process_one_relationship(rel, entity_dir, index):
     from_path = _contained_entity_path(entity_dir, safe_from)
     to_path = _contained_entity_path(entity_dir, safe_to)
     if from_path is None or to_path is None:
-        logger.error(
-            "Skipping relationship %s->%s: path escapes %s (symlink?)",
-            from_key,
-            to_key,
-            entity_dir.name,
+        observe_error(
+            "entity",
+            "relationship_path_escape",
+            note="a place relationship was skipped: an endpoint path resolves outside the "
+            "entity directory (a symlink?). Remove the symlink, then re-run Phase 2 for the book",
+            dir=entity_dir.name,
+            rel=rel_type,
+            book=current_book.get() or "",
         )
         return
     _add_relationship(from_path, to_path, rel_type)
@@ -1548,7 +1683,18 @@ def _add_relationship(from_path, to_path, rel_type):
     try:
         data = json.loads(from_path.read_text(encoding="utf-8"))
         to_data = json.loads(to_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as e:
+        observe_warn_counted(
+            "entity",
+            "relationship_endpoint_unreadable",
+            key=(type(e).__name__,),
+            note="a place relationship was NOT recorded: an endpoint place file is missing or "
+            "corrupt. Restore the file named, then re-run Phase 2 for the book",
+            file=from_path.name,
+            to=to_path.name,
+            err=type(e).__name__,
+            book=current_book.get() or "",
+        )
         return
     to_id = to_data.get("PlaceID", "")
     if not to_id:
@@ -1558,7 +1704,16 @@ def _add_relationship(from_path, to_path, rel_type):
         return
     related.append({"PlaceID": to_id, "relationship": rel_type})
     data["related_places"] = related
-    write_json_with_lock(from_path, data)
+    if write_json_with_lock(from_path, data) is False:
+        observe_warn_counted(
+            "entity",
+            "relationship_write_blocked",
+            key=(rel_type,),
+            note="the schema guard blocked a place relationship write (see the BLOCKED line "
+            "above); fix the schema violation and re-run Phase 2 for the book",
+            file=from_path.name,
+            book=current_book.get() or "",
+        )
 
 
 # Sub-event requests in flight per process: each holds an executor thread while it waits for the

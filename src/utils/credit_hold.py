@@ -32,10 +32,10 @@ import math
 import os
 import re
 import time
-from typing import Any, Callable, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from src.utils import grok_balance
-from src.utils.observe import observe_alert, observe_warn_counted
+from src.utils.observe import observe_alert, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -307,13 +307,13 @@ def held_requests(
             if isinstance(req, dict) and valid_hold(req, env_rules):
                 out[str(rid)] = req
                 continue
-            logger.error(
-                "OBSERV credit.hold_invalid id=%s status=error - a held launch is unreadable or "
-                "not one the credit gate writes, so it is NOT replayed: inspect holds.%s in item "
-                "%s of the api-cache table, re-trigger the launch by hand, then remove the entry",
-                str(rid)[:64],
-                str(rid)[:64],
-                key,
+            observe_error(
+                "credit",
+                "hold_invalid",
+                id=str(rid)[:64],
+                note="a held launch is unreadable or not one the credit gate writes, so it is "
+                f"NOT replayed: inspect holds.{str(rid)[:64]} in item {key} of the api-cache "
+                "table, re-trigger the launch by hand, then remove the entry",
             )
     return out
 
