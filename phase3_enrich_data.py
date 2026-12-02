@@ -56,21 +56,32 @@ def _update_lock_status(status: str) -> None:
     """Update the Phase 3 lock with current enrichment status (best-effort)."""
     if not os.environ.get("ECS_CONTAINER_METADATA_URI"):
         return  # Local mode — no lock
-    try:
-        import boto3
+    from src.utils.aws_clients import get_dynamo_table
+    from src.utils.phase_lock import PHASE3_SUFFIX, lock_key
+    from src.utils.record_lock import condition_failed
 
-        region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-        table_name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
-        env_name = os.environ.get("ENV_NAME", "dev")
-        table = boto3.resource("dynamodb", region_name=region).Table(table_name)
-        table.update_item(
-            Key={"cache_key": f"lock#{env_name}-wwii-phase3-enrich"},
+    key = lock_key(PHASE3_SUFFIX, os.environ.get("BOOK_NAME", ""))
+    try:
+        # only the lock that exists: an update_item would otherwise CREATE a lock row (with no
+        # ttl) that nobody holds, blocking every later Phase 3 launch
+        get_dynamo_table().update_item(
+            Key={"cache_key": key},
             UpdateExpression="SET #s = :s",
+            ConditionExpression="attribute_exists(cache_key)",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={":s": status},
         )
     except Exception as e:  # noqa: BLE001 - best-effort status, but DON'T go silent
-        logger.warning("Could not update Phase 3 lock status '%s': %s", status, e)
+        if condition_failed(e):
+            logger.info(
+                "Phase 3 lock %s is not held: status '%s' not recorded", key, status
+            )
+            return
+        logger.warning(
+            "OBSERV phase3.lock_status_failed status=warn err=%s - the lock row shows a stale "
+            "step; check DynamoDB access",
+            type(e).__name__,
+        )
 
 
 # NOTE: people Grokipedia/Wikipedia enrichment MOVED TO PHASE 2 (people.py
@@ -556,7 +567,6 @@ def _load_parsed_docs(out, unreadable_books=None) -> list:
     """Load all parsed.json docs under out/content (shared by the M1 map-link + M3 image-person
     steps). ``unreadable_books``: a set that receives the book (``content/<book>/``) of each parsed
     file that could not be read. Fail-safe: returns [] on any error."""
-    import json
     import logging
 
     log = logging.getLogger(__name__)

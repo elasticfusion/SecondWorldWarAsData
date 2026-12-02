@@ -138,7 +138,7 @@ def _run_post_process(monkeypatch, held_by, multi_doc=False):
     monkeypatch.setattr(
         ee, "_hold_book_for_dedup_review", lambda r: held.append("hold")
     )
-    ee._post_process("phase2_extract.py", {})
+    ee._post_process("phase2_extract.py")
     return held
 
 

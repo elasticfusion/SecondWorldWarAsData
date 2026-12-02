@@ -113,7 +113,7 @@ def test_submit_only_adds_batch_flag(entrypoint):
         patch.object(entrypoint, "_stop_openserp_if_running"),
         patch.object(entrypoint, "_enqueue_from_metrics"),
         patch.object(entrypoint, "_notify_complete"),
-        patch("subprocess.run") as mock_run,
+        patch.object(entrypoint, "_run_child") as mock_run,
         patch("src.utils.batch_api.poll_batch"),
         patch("src.utils.batch_api.retrieve_results"),
     ):
@@ -170,7 +170,7 @@ def test_post_process_phase1_multidoc_advances_not_invokes(entrypoint):
             patch.object(entrypoint, "_clear_processed_content_keys"),
             patch.object(entrypoint.boto3, "client") as bc,
         ):
-            entrypoint._post_process("phase1_parse.py", {})
+            entrypoint._post_process("phase1_parse.py")
     adv.assert_called_once_with("1")
     evt.assert_not_called()  # no event-chain phase2 launch under multi-doc
     # no trigger invoke for {source:manual,phase:2}
@@ -190,7 +190,7 @@ def test_post_process_phase1_serial_invokes_not_advances(entrypoint):
             patch.object(entrypoint, "_clear_processed_content_keys"),
             patch.object(entrypoint.boto3, "client"),
         ):
-            entrypoint._post_process("phase1_parse.py", {})
+            entrypoint._post_process("phase1_parse.py")
     adv.assert_not_called()  # no doc lifecycle in serial
     evt.assert_called_once_with("1")
 
@@ -261,23 +261,6 @@ def test_phase1_book_scoped_zero_download_fails_loud(entrypoint, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         entrypoint._download_phase1_inputs()
     assert exc.value.code != 0
-
-
-def test_entities_materialized_in_task_detects_event_files(
-    entrypoint, monkeypatch, tmp_path
-):
-    """BUG #4: _entities_materialized_in_task is True iff the scoped book has event
-    files on disk (batch completed in-task -> run _post_process, don't defer)."""
-    monkeypatch.setattr(entrypoint, "WORKDIR", tmp_path)
-    book = "RoerDams"
-    monkeypatch.setenv("BOOK_NAME", book)
-    # No event files yet
-    assert entrypoint._entities_materialized_in_task() is False
-    # Create an event file for the book
-    d = tmp_path / "output" / "content" / book
-    d.mkdir(parents=True)
-    (d / "chapter2a-event.json").write_text("{}")
-    assert entrypoint._entities_materialized_in_task() is True
 
 
 def test_phase1_ensure_nat_is_noop(entrypoint, monkeypatch):

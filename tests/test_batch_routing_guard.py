@@ -58,7 +58,7 @@ def test_aws_batch_request_forces_submit_only(monkeypatch):
         patch.object(
             ecs_entrypoint,
             "run_submit_only",
-            side_effect=lambda ps, ea: called.setdefault("submit_only", (ps, ea)),
+            side_effect=lambda ps, ea, **_k: called.setdefault("submit_only", (ps, ea)),
         ),
         patch.object(ecs_entrypoint, "_acquire_nat_lease"),
         patch.object(ecs_entrypoint, "_load_secrets"),
@@ -72,7 +72,7 @@ def test_aws_batch_request_forces_submit_only(monkeypatch):
         patch.object(ecs_entrypoint, "_setup_symlinks"),
         patch.object(ecs_entrypoint, "_download_inputs"),
         patch.object(ecs_entrypoint, "BackgroundSync", MagicMock()),
-        patch("subprocess.run") as subrun,
+        patch.object(ecs_entrypoint, "_run_child") as subrun,
     ):
         ecs_entrypoint.run_phase("phase2_extract.py", ["--batch"])
 
@@ -103,7 +103,9 @@ def test_local_batch_request_does_not_force_submit_only(monkeypatch):
         patch.object(ecs_entrypoint, "_post_process"),
         patch.object(ecs_entrypoint, "_final_sync"),
         patch.object(ecs_entrypoint, "_release_nat_lease"),
-        patch("subprocess.run", return_value=MagicMock(returncode=0)),
+        patch.object(
+            ecs_entrypoint, "_run_child", return_value=MagicMock(returncode=0)
+        ),
     ):
         ecs_entrypoint.run_phase("phase2_extract.py", ["--batch"])
 

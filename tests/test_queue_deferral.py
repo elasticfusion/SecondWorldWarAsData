@@ -523,8 +523,8 @@ def test_run_phase_defers_on_a_connectivity_exit(phase3, monkeypatch):
         ee, "_claim_enrich_attempt", lambda: ee._mark_attempt_claimed() or True
     )
     monkeypatch.setattr(
-        ee.subprocess,
-        "run",
+        ee,
+        "_run_child",
         lambda *a, **k: mock.Mock(returncode=stop_cause.EXIT_CONNECTIVITY),
     )
     with pytest.raises(SystemExit):

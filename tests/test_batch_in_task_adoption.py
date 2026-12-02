@@ -178,7 +178,7 @@ def test_a_resumed_run_stopped_mid_run_goes_back_to_the_poller(ep, monkeypatch):
     monkeypatch.setattr(ep, "_current_resume_batch", "b-3")
     with (
         mock.patch("src.utils.job_queue.update_job_status") as status,
-        mock.patch("src.utils.observe.observe_error") as warn,
+        mock.patch.object(ep, "observe_error") as warn,
     ):
         ep._requeue_interrupted_resume()
     status.assert_called_once_with("b-3", "ready")
@@ -217,7 +217,7 @@ def test_the_submitted_ids_fall_back_to_the_dynamo_metrics_copy(ep):
 def test_a_hand_off_alerts_the_book_and_round_on_the_standard_topic(ep, monkeypatch):
     monkeypatch.setenv("BOOK_NAME", "USA-E-XChannel")
     monkeypatch.delenv("BATCH_IN_TASK_WAIT_MINUTES", raising=False)
-    with mock.patch("src.utils.observe.publish_alert") as alert:
+    with mock.patch.object(ep, "publish_alert") as alert:
         ep._alert_handed_off("b-5", "phase2-USA-E-XChannel-15files-r3-812reqs")
     subject, text = alert.call_args.args
     assert "round 3 handed to the poller" in subject and "USA-E-XChannel" in subject

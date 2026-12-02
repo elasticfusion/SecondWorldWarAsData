@@ -187,7 +187,7 @@ def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
         ee, "_offramp_doc_needs_review", lambda r: calls.append(("held", r))
     )
     monkeypatch.setattr(ee, "publish_alert", mock.Mock())
-    ee._post_process("phase3_enrich_data.py", {})
+    ee._post_process("phase3_enrich_data.py")
     return calls
 
 

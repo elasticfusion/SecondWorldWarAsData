@@ -82,7 +82,7 @@ def test_a_hand_off_that_could_not_be_enqueued_frees_the_lock_and_fails_loudly(e
     _results(ee, pending_batch="b9")
     with (
         mock.patch.object(ee, "_enqueue_from_metrics", return_value=False),
-        mock.patch("src.utils.observe.observe_error") as err,
+        mock.patch.object(ee, "observe_error") as err,
         pytest.raises(SystemExit) as stop,
     ):
         ee._settle_phase2_task(P3, 75)
@@ -135,9 +135,7 @@ def test_the_resumed_task_continues_the_round_count_for_both_phases():
 
 def test_the_handed_off_alert_names_phase_3(monkeypatch):
     sent = []
-    monkeypatch.setattr(
-        "src.utils.observe.publish_alert", lambda s, m: sent.append((s, m))
-    )
+    monkeypatch.setattr(ee, "publish_alert", lambda s, m: sent.append((s, m)))
     monkeypatch.setenv("BOOK_NAME", "BookA")
     ee._alert_handed_off("b9", "phase3-BookA-r2-40reqs", P3)
     subject, text = sent[0]
@@ -297,7 +295,7 @@ def _retrieve_mocks(monkeypatch, begin=True):
         ran.append((cmd, k["env"]))
         return mock.Mock(returncode=0)
 
-    monkeypatch.setattr(ee.subprocess, "run", run)
+    monkeypatch.setattr(ee, "_run_child", run)
     monkeypatch.setattr(ee, "BackgroundSync", lambda *a: mock.Mock())
     return order, ran
 
@@ -345,7 +343,7 @@ def test_a_job_row_with_an_unsafe_book_is_not_retrieved(monkeypatch):
     job = mock.Mock(book="../etc", batch_name="n", phase="phase3", request_count=1)
     monkeypatch.setattr("src.utils.job_queue.get_job", lambda b: job)
     with (
-        mock.patch("src.utils.observe.observe_error") as err,
+        mock.patch.object(ee, "observe_error") as err,
         pytest.raises(SystemExit),
     ):
         ee.run_retrieve_only(P3, [], "b9")
@@ -491,7 +489,7 @@ def test_a_sigterm_mid_resume_does_not_requeue_a_batch_when_a_later_round_is_liv
     monkeypatch.setattr(job_queue, "_get_table", lambda: table)
     _job(table, "old", "phase3", "BookA", "retrieved")
     _job(table, "new", "phase3", "BookA", "in_task")
-    with mock.patch("src.utils.observe.observe_error") as err:
+    with mock.patch.object(ee, "observe_error") as err:
         ee._requeue_interrupted_resume()
     assert err.call_count == 0
     assert (
@@ -499,7 +497,7 @@ def test_a_sigterm_mid_resume_does_not_requeue_a_batch_when_a_later_round_is_liv
         == "retrieved"
     )
     table.delete_item(Key={"cache_key": "batch_job#new"})
-    with mock.patch("src.utils.observe.observe_error"):
+    with mock.patch.object(ee, "observe_error"):
         ee._requeue_interrupted_resume()
     assert (
         table.get_item(Key={"cache_key": "batch_job#old"})["Item"]["status"] == "ready"

@@ -64,42 +64,6 @@ def test_lock_key_respects_env_name():
             )
 
 
-# --- _other_phase_locked: same phase (another book) is NOT "another phase" ---
-
-
-def test_other_phase_locked_ignores_same_phase_different_book():
-    """Two books both in phase2 → not 'another phase'; must return False."""
-    held = [
-        "lock#dev-wwii-phase2-extract#BookA",
-        "lock#dev-wwii-phase2-extract#BookB",
-    ]
-    with patch.object(ecs_entrypoint, "_multi_doc_enabled", return_value=True):
-        with patch.object(ecs_entrypoint, "_held_lock_keys", return_value=held):
-            with patch.dict(os.environ, {"ENV_NAME": "dev"}):
-                assert ecs_entrypoint._other_phase_locked("phase2_extract.py") is False
-
-
-def test_other_phase_locked_detects_different_phase():
-    """A phase3 lock while we're phase2 → another phase IS active."""
-    held = [
-        "lock#dev-wwii-phase2-extract#BookA",
-        "lock#dev-wwii-phase3-enrich#BookA",
-    ]
-    with patch.object(ecs_entrypoint, "_multi_doc_enabled", return_value=True):
-        with patch.object(ecs_entrypoint, "_held_lock_keys", return_value=held):
-            with patch.dict(os.environ, {"ENV_NAME": "dev"}):
-                assert ecs_entrypoint._other_phase_locked("phase2_extract.py") is True
-
-
-def test_other_phase_locked_serial_singleton_same_phase():
-    """Serial singleton key of the same phase → not 'another phase'."""
-    held = ["lock#dev-wwii-phase2-extract"]
-    with patch.object(ecs_entrypoint, "_multi_doc_enabled", return_value=False):
-        with patch.object(ecs_entrypoint, "_held_lock_keys", return_value=held):
-            with patch.dict(os.environ, {"ENV_NAME": "dev"}):
-                assert ecs_entrypoint._other_phase_locked("phase2_extract.py") is False
-
-
 # --- _openserp_demand_present: operator rule — multiple jobs in play => keep up;
 #     no jobs => allow shutdown (aggregate demand, not single-job completion) ---
 

@@ -88,7 +88,7 @@ def test_a_failing_hand_off_alert_does_not_fail_the_settle(ep):
 def test_a_hand_off_with_nothing_to_enqueue_fails_loudly(ep):
     _results(ep)  # no pending_batch
     with (
-        mock.patch("src.utils.observe.observe_error") as err,
+        mock.patch.object(ep, "observe_error") as err,
         pytest.raises(SystemExit) as stop,
     ):
         ep._settle_phase2_task("phase2_extract.py", 75)
