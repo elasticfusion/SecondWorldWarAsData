@@ -3,7 +3,12 @@
 
 from pathlib import Path
 
-from src.json_schemas import (
+import sys
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.json_schemas import (  # noqa: E402
     CASUALTIES_SCHEMA,
     DATE_SCHEMA,
     EQUIPMENT_SCHEMA,
@@ -14,7 +19,7 @@ from src.json_schemas import (
     PLACE_SCHEMA,
     SUPPLEMENTAL_SCHEMA,
 )
-from src.utils.type_stub_generator import generate_all_stubs
+from src.utils.type_stub_generator import generate_all_stubs  # noqa: E402
 
 
 def main():

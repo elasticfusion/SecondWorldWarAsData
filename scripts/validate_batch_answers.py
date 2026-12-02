@@ -20,7 +20,12 @@ import logging
 import os
 import sys
 
-from src.utils import answer_validation as av
+from pathlib import Path
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils import answer_validation as av  # noqa: E402
 
 
 def main(argv=None) -> int:

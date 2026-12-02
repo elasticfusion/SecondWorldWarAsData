@@ -330,6 +330,8 @@ def test_no_service_role_may_write_an_approval_row():
     src = (root / "dispatcher.yaml").read_text()
     assert src.count("- rounds#*") == 2  # the dispatcher Lambda and its state machine
     assert (root / "ocr.yaml").read_text().count("- rounds#*") == 1
-    assert (root / "iam.yaml").read_text().count(
-        "- rounds#*"
-    ) == 2  # task role + Lambda role
+    assert (root / "iam.yaml").read_text().count("- rounds#*") == 2
+    # the task role + the unused LambdaExecutionRole (removed in the next release)
+    # the Lambda roles with an unrestricted cache-table write: trigger, batch-poller, ocr-merge
+    # (each denies it itself; the narrower roles list the keys they may write instead)
+    assert (root / "compute.yaml").read_text().count("- rounds#*") == 3

@@ -23,6 +23,9 @@ from pathlib import Path
 import boto3
 import yaml
 
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 ENV = "dev"
 REGION = None  # Set from --region flag or AWS_DEFAULT_REGION
 JOB_QUEUE = None

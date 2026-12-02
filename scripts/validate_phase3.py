@@ -38,8 +38,11 @@ from typing import Any, Dict
 # Reuse the Phase-2 validator wholesale (same repo, same semantics).
 import jsonschema
 
-from scripts.validate_phase2 import (  # type: ignore[import-not-found]
-    Report,
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts._validate_common import Report, run_checks  # noqa: E402
+from scripts.validate_phase2 import (  # noqa: E402
     _entity_files,
     _iter_mentions,
     _load,
@@ -48,10 +51,10 @@ from scripts.validate_phase2 import (  # type: ignore[import-not-found]
     check_schema_and_version,
     check_source_traceback,
 )
-from src.schemas import ENTITY_SCHEMA_VERSIONS
-from src.utils.entity_records import ENRICHED_ENTITIES, is_enriched
-from src.utils.entity_records import has_source_link as _has_link
-from src.schemas import entity_registry as _er
+from src.schemas import ENTITY_SCHEMA_VERSIONS  # noqa: E402
+from src.utils.entity_records import ENRICHED_ENTITIES, is_enriched  # noqa: E402
+from src.utils.entity_records import has_source_link as _has_link  # noqa: E402
+from src.schemas import entity_registry as _er  # noqa: E402
 
 
 # entity name -> (schema dict, target version) for the P3-A5 full-compliance check. Built lazily
@@ -206,43 +209,14 @@ def check_coverage_floors(root: Path, rep: Report, strict: bool) -> None:
 
 
 def run(output_root: str, strict_coverage: bool) -> int:
-    root = Path(output_root)
-    rep = Report()
-    if not root.exists():
-        print(
-            f"OBSERV phase3.validation result=FAIL — output root {root} does not exist"
-        )
-        return 1
-
     checks = [
-        ("A1/A2", lambda: check_schema_and_version(root, rep)),
-        ("A3", lambda: check_source_traceback(root, rep)),
-        ("A3/B1", lambda: check_referential_integrity(root, rep)),
-        ("P3-A5", lambda: check_enriched_source_linkage(root, rep)),
-        ("P3-B4", lambda: check_coverage_floors(root, rep, strict_coverage)),
+        ("A1/A2", check_schema_and_version),
+        ("A3", check_source_traceback),
+        ("A3/B1", check_referential_integrity),
+        ("P3-A5", check_enriched_source_linkage),
+        ("P3-B4", lambda root, rep: check_coverage_floors(root, rep, strict_coverage)),
     ]
-    for label, fn in checks:
-        try:
-            fn()
-        except (
-            Exception
-        ) as ex:  # noqa: BLE001 - a crashing check is itself a hard failure
-            rep.fail(label, f"check crashed: {type(ex).__name__}: {ex}")
-
-    result = "FAIL" if rep.failures else "PASS"
-    print(
-        f"OBSERV phase3.validation result={result} files_checked={rep.checks_run} "
-        f"failures={len(rep.failures)} warnings={len(rep.warnings)}"
-    )
-    for w in rep.warnings:
-        print(f"  WARN  {w}")
-    for fail in rep.failures:
-        print(f"  FAIL  {fail}")
-    if rep.failures:
-        print(f"=== PHASE3 VALIDATION FAIL: {len(rep.failures)} hard failure(s) ===")
-        return 1
-    print("=== PHASE3 VALIDATION PASS ===")
-    return 0
+    return run_checks("phase3", output_root, checks)
 
 
 def main() -> int:

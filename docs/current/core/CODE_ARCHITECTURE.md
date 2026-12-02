@@ -80,8 +80,8 @@ Enriches extracted entities with external data.
 python3 phase3_enrich_data.py [--people-only] [--max-items 50]
 ```
 
-#### `phase2_retry.py` / `phase3_retry.py`
-Automatic retry wrappers for Phase 2 and Phase 3.
+#### `phase2_retry.py`
+Automatic retry wrapper for Phase 2. (`phase3_retry.py` was retired: Phase 3 retry is the pending queue, `src/utils/pending_queue.py`, with exit codes in `src/utils/stop_cause.py`; re-queue a held book with `scripts/resume_book.py`.)
 
 **Features:**
 - Runs the underlying phase script multiple times
@@ -92,7 +92,6 @@ Automatic retry wrappers for Phase 2 and Phase 3.
 **Usage:**
 ```bash
 python3 phase2_retry.py [--max-attempts 5]
-python3 phase3_retry.py [--max-attempts 5]
 ```
 
 ### Dedup detectors (`src/dedup/`, CLI wrappers in `scripts/`)

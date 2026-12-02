@@ -59,8 +59,6 @@ Parameters:
     Type: String
   OpenSerpSGId:
     Type: String
-  LambdaExecutionRoleArn:
-    Type: String
   ECSTaskRoleArn:
     Type: String
   OpenSerpWorkerTaskRoleArn:
@@ -614,10 +612,1159 @@ Resources:
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: phase3
 
+  # ===========================================================================================
+  # Per-function Lambda execution roles (owner decision 2026-12-02: "Each Lambda should have a
+  # separate role, least privileged"). One role per function, replacing the shared
+  # <env>-wwii-lambda-role. What each grant is for, and the code that needs it, is in
+  # docs/current/LAMBDA_IAM_MATRIX.md. tests/unit/test_lambda_roles.py pins the rules.
+  #
+  # Rules every role below follows:
+  #   - Inline policies only (no AWS::IAM::ManagedPolicy): the CI deploy role cannot create
+  #     managed policies.
+  #   - AWSLambdaBasicExecutionRole (logs) unless the function is in the VPC
+  #     (AWSLambdaVPCAccessExecutionRole: only nat-teardown).
+  #   - Lambda-to-Lambda invokes, SNS topics, SQS queues, DynamoDB tables, ECS task definitions,
+  #     secrets are named by ARN. A function's own ARN is built from its name with !Sub, never
+  #     !GetAtt (a role that points at its function would be a circular dependency).
+  #   - s3:ListBucket carries no s3:prefix condition on purpose: without a bucket-level ListBucket
+  #     S3 answers a GetObject/HeadObject of a MISSING key with 403 instead of 404, and several
+  #     handlers branch on 404 (manifest create, marker checks).
+  #   - Resource '*' only where the API cannot take a resource (listed in the unit test).
+  # ===========================================================================================
+
+  # --- trigger: S3/SQS upload events -> ECS RunTask, OCR Batch submit, AV scan, stop sweeps ---
+  TriggerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-trigger-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: trigger
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a function that handles untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/reference/noaa-ghcnd/*
+              - Sid: NoRoundApprovalWrites
+                # Group 2: the operator's batch-round approval rows (see the ECS task role)
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - rounds#*
+                      # D27: the record locks are taken by the phase tasks only (ECS task role);
+                      # no Lambda can forge, hold or delete one
+                      - reclock#*
+                      # the NARA pull list's status rows and added-scan provenance rows are a
+                      # person's (scripts/nara_pull_list.py), never a function's
+                      - pull#*
+                      - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
+              - Sid: S3Read
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/manifests/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/unscanned/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/quarantine/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/dedup/review_status.json
+                  # a clean scanned binary is promoted from unscanned/ to its production key
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/person_photos/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/award_sources/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/artifacts/*
+              - Sid: S3List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: S3Write
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/manifests/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/unscanned/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/quarantine/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/*
+                  # promotion destinations of av_scan._move_key: exactly av_scan.STAGED_PREFIXES
+                  # (tests/unit/test_lambda_roles.py pins the two together). output/* because
+                  # ecs_entrypoint.s3_sync_up stages any binary under output/
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/person_photos/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/award_sources/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/artifacts/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/find-pages/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/link-lists/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/corpus-links/*
+                  # a Phase 1 launch resets the dedup review status (_reset_dedup_review)
+                  - !Sub arn:aws:s3:::${DataBucketName}/dedup/review_status.json
+              - Sid: S3Delete
+                Effect: Allow
+                # quarantine/promote moves (copy then delete), metadata-marker clear, infected
+                # fetched binaries (av_scan.FETCHED_PREFIXES)
+                Action: s3:DeleteObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/unscanned/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/photos/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/maps/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/images/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/person_photos/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/award_sources/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/artifacts/*
+              - Sid: CacheTable
+                # locks, claims, pending queue, stop reports, spot ladder, credit holds, batch jobs,
+                # task markers, doc lifecycle: arbitrary keys of the one cache table. Scan: the
+                # stale-lock and pending-queue sweeps (ddb_scan.scan_prefix).
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: GrokSecret
+                # the multi-file title-uniqueness check (_llm_same_work) reads SECRETS_ID
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/grok-api-key-??????
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+              - Sid: RunPipelineTasks
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource:
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase0-convert:*
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase0-video:*
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase1-parse:*
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase2-extract:*
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase3-enrich:*
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-av-scan:*
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EnvironmentName}-wwii-pipeline
+              - Sid: ListRunningTasks
+                # ecs:ListTasks cannot take a resource (the lock/stop sweeps list a family's tasks)
+                Effect: Allow
+                Action: ecs:ListTasks
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: PassTaskRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Ref ECSTaskRoleArn
+                  - !Ref ECSTaskExecutionRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: OcrBatchSubmit
+                Effect: Allow
+                Action: batch:SubmitJob
+                Resource:
+                  - !Sub arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-queue/${EnvironmentName}-wwii-chandra-gpu
+                  - !Sub arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-queue/${EnvironmentName}-wwii-chandra-gpu-ondemand
+                  - !Sub arn:aws:batch:${AWS::Region}:${AWS::AccountId}:job-definition/${EnvironmentName}-wwii-chandra*
+              - Sid: OcrBatchDemandCheck
+                # batch:ListJobs cannot take a resource (_ocr_jobs_in_flight, every OCR queue)
+                Effect: Allow
+                Action: batch:ListJobs
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: InvokeCompanions
+                # nat-manager (NAT warm-up), credit-check (balance), itself (async AV drain)
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-credit-check
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-trigger
+              - Sid: Dispatcher
+                Effect: Allow
+                Action:
+                  - states:StartExecution
+                  - states:ListExecutions
+                Resource: !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${EnvironmentName}-wwii-dispatcher
+              - Sid: CancelDelayedTeardown
+                Effect: Allow
+                Action: scheduler:DeleteSchedule
+                Resource: !Sub arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${EnvironmentName}-wwii-delayed-teardown
+              - Sid: TriggerQueueSource
+                # the SQS event source mapping polls with the function's role
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-trigger-queue
+              - Sid: TriggerDeadLetterQueue
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-trigger-dlq
+
+  # --- openserp-manager: idle monitor that scales the OpenSERP browser service to 0 ---
+  OpenSerpManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-openserp-manager-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: openserp-manager
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ScaleOpenSerpService
+                Effect: Allow
+                Action:
+                  - ecs:DescribeServices
+                  - ecs:UpdateService
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${EnvironmentName}-wwii-pipeline/${EnvironmentName}-wwii-openserp
+              - Sid: DescribeClusterTasks
+                Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/${EnvironmentName}-wwii-pipeline/*
+              - Sid: ListClusterTasks
+                # ecs:ListTasks cannot take a resource
+                Effect: Allow
+                Action: ecs:ListTasks
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: NatAge
+                # ec2:DescribeNatGateways cannot take a resource
+                Effect: Allow
+                Action: ec2:DescribeNatGateways
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: LockScan
+                # _any_lock_held scans lock# / nat#lease# (a Scan cannot be limited by key)
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- nat-manager: creates / verifies / deletes the NAT gateway, route and VPC endpoints ---
+  NatManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-nat-manager-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: nat-manager
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NatNetworking
+                # The EC2 networking calls of nat_manager (NAT, EIP, route, interface endpoints).
+                # Most take a resource but the NAT/EIP/route/endpoint ids are created at run time,
+                # so they stay on '*' pinned to this region. ReleaseAddress, CreateRoute and ReplaceRoute cannot be
+                # tag-limited: the code creates the EIP untagged and the route table is the VPC stack's.
+                Effect: Allow
+                Action:
+                  - ec2:CreateNatGateway
+                  - ec2:DescribeNatGateways
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeAddresses
+                  - ec2:AllocateAddress
+                  - ec2:ReleaseAddress
+                  - ec2:CreateRoute
+                  - ec2:ReplaceRoute
+                  - ec2:CreateVpcEndpoint
+                  - ec2:DescribeVpcEndpoints
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: DeleteOwnNatGateway
+                # nat_manager tags every NAT gateway it creates Name=<env>-nat (NAT_TAG) and finds
+                # it by that tag, so a delete is limited to those
+                Effect: Allow
+                Action: ec2:DeleteNatGateway
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+                    ec2:ResourceTag/Name: !Sub ${EnvironmentName}-nat
+              - Sid: DeleteOwnVpcEndpoints
+                # the interface endpoints it creates carry ManagedBy=<env>-wwii-pipeline (MANAGED_TAG)
+                Effect: Allow
+                Action: ec2:DeleteVpcEndpoints
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+                    ec2:ResourceTag/ManagedBy: !Sub ${EnvironmentName}-wwii-pipeline
+              - Sid: TagOnCreate
+                # CreateNatGateway / CreateVpcEndpoint carry TagSpecifications
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+                    ec2:CreateAction:
+                      - CreateNatGateway
+                      - CreateVpcEndpoint
+                      - AllocateAddress
+              - Sid: DemandCheckTasks
+                Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/${EnvironmentName}-wwii-pipeline/*
+              - Sid: DemandCheckListTasks
+                # ecs:ListTasks cannot take a resource
+                Effect: Allow
+                Action: ecs:ListTasks
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: DemandCheckOcrJobs
+                # batch:ListJobs cannot take a resource (every OCR queue)
+                Effect: Allow
+                Action: batch:ListJobs
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: NatRows
+                # lock#nat-manager (single-flight), nat#lease#gateway (the lease floor), nat#azstate
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - lock#nat-manager
+                      - nat#lease#*
+                      - nat#azstate
+              - Sid: DemandCheckScan
+                # leases and pending batch_job# rows (a Scan cannot be limited by key)
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- openserp-worker-autoscaler: sizes the SQS worker pool, launches Phase 3 of a drained book ---
+  OpenSerpWorkerAutoscalerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-openserp-worker-autoscaler-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: openserp-worker-autoscaler
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WorkQueueDepth
+                Effect: Allow
+                Action:
+                  - sqs:GetQueueUrl
+                  - sqs:GetQueueAttributes
+                Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-openserp-work
+              - Sid: ScaleWorkerService
+                Effect: Allow
+                Action:
+                  - ecs:DescribeServices
+                  - ecs:UpdateService
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${EnvironmentName}-wwii-pipeline/${EnvironmentName}-wwii-openserp-worker
+              - Sid: DrainRows
+                # openserp_drain# fill rows, the openserp_drain_active book list, and the
+                # openserp_drain_alerted# once-a-day alert claims (alert_window)
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - openserp_drain*
+              - Sid: InvokeNatManagerAndTrigger
+                # nat-manager (NAT ready before scale-up from zero), trigger (launch Phase 3)
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-trigger
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- idle-backstop-reaper: hourly two-strike cost backstop ---
+  IdleBackstopReaperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-idle-backstop-reaper-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: idle-backstop-reaper
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CountOutputObjects
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: NatUp
+                # ec2:DescribeNatGateways cannot take a resource
+                Effect: Allow
+                Action: ec2:DescribeNatGateways
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: LockAndLeaseScan
+                # a Scan cannot be limited by key
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: StrikeState
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - reaper#state
+              - Sid: ScaleOpenSerpToZero
+                Effect: Allow
+                Action: ecs:UpdateService
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${EnvironmentName}-wwii-pipeline/${EnvironmentName}-wwii-openserp
+              - Sid: DeleteNat
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- nat-teardown: the sole NAT teardown decider (in the VPC, polls each task's /status) ---
+  NatTeardownRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-nat-teardown-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: nat-teardown
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NatPresent
+                # ec2:DescribeNatGateways cannot take a resource
+                Effect: Allow
+                Action: ec2:DescribeNatGateways
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: RunningTaskIps
+                Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/${EnvironmentName}-wwii-pipeline/*
+              - Sid: ListRunningTasks
+                # ecs:ListTasks cannot take a resource
+                Effect: Allow
+                Action: ecs:ListTasks
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: OcrJobsInFlight
+                # batch:ListJobs cannot take a resource (nat_manager._nat_demand_present)
+                Effect: Allow
+                Action: batch:ListJobs
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: DemandScan
+                # leases, locks and pending batch_job# rows (a Scan cannot be limited by key)
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: DeleteNat
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
+              - Sid: RecheckSchedule
+                Effect: Allow
+                Action:
+                  - scheduler:CreateSchedule
+                  - scheduler:UpdateSchedule
+                Resource: !Sub arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${EnvironmentName}-wwii-nat-teardown-recheck
+              - Sid: PassSchedulerRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-scheduler-role
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: scheduler.amazonaws.com
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- metrics: read-only batch metrics page behind the Basic-auth authorizer ---
+  MetricsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-metrics-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: metrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadMetricsRows
+                # scripts/view_metrics scans the table for metrics# rows (a Scan cannot be limited
+                # by key); it writes nothing
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- batch-poller: polls xAI batches, launches the submit / retrieve ECS tasks ---
+  BatchPollerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-batch-poller-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: batch-poller
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NoRoundApprovalWrites
+                # Group 2: the operator's batch-round approval rows (see the ECS task role)
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - rounds#*
+                      # D27: the record locks are taken by the phase tasks only (ECS task role);
+                      # no Lambda can forge, hold or delete one
+                      - reclock#*
+                      # the NARA pull list's status rows and added-scan provenance rows are a
+                      # person's (scripts/nara_pull_list.py), never a function's
+                      - pull#*
+                      - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
+              - Sid: CacheTable
+                # batch_job# rows (scan + update), retrieve# claims, batch_stats# rows, credit#
+                # hold rows (credit_hold)
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: GrokSecret
+                # the xAI Batch API key (SECRETS_ID)
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/grok-api-key-??????
+              - Sid: RunSubmitAndRetrieveTasks
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource:
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase2-extract:*
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase3-enrich:*
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EnvironmentName}-wwii-pipeline
+              - Sid: PassTaskRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Ref ECSTaskRoleArn
+                  - !Ref ECSTaskExecutionRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: WaitForNat
+                # ec2:DescribeNatGateways cannot take a resource
+                Effect: Allow
+                Action: ec2:DescribeNatGateways
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: InvokeNatManagerAndCreditCheck
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-credit-check
+              - Sid: Alerts
+                # _notify / observe_error / publish_alert -> the phase2-complete topic
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- ocr-merge: merges OCR chunks into the book, promotes it, launches the OOB / crosscheck tasks ---
+  OcrMergeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-ocr-merge-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ocr-merge
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a function that handles untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/reference/noaa-ghcnd/*
+              - Sid: NoRoundApprovalWrites
+                # Group 2: the operator's batch-round approval rows (see the ECS task role)
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - rounds#*
+                      # D27: the record locks are taken by the phase tasks only (ECS task role);
+                      # no Lambda can forge, hold or delete one
+                      - reclock#*
+                      # the NARA pull list's status rows and added-scan provenance rows are a
+                      # person's (scripts/nara_pull_list.py), never a function's
+                      - pull#*
+                      - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
+              - Sid: S3Read
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/*
+                  # the metadata-gap marker is read (HEAD) before it is cleared
+                  - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
+              - Sid: S3List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: S3Write
+                # merged markdown + claims + manifests (ocr-output/), the promoted chapters and
+                # the OOB markdown (contentrepository/), the metadata-gap / reject markers
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
+              - Sid: S3Delete
+                # a merge claim / merged marker is released with a conditional delete; a resolved
+                # metadata-gap marker is cleared
+                Effect: Allow
+                Action: s3:DeleteObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
+              - Sid: CacheTable
+                # the Grok answer cache (translation, metadata fill: hash keys, item by item)
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: GrokSecret
+                # translation + book-metadata fill (book_metadata._secret_key, SECRETS_ID)
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/grok-api-key-??????
+              - Sid: RunOobAndCrosscheckTasks
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource:
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase0-ingest:*
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-phase0-crosscheck:*
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EnvironmentName}-wwii-pipeline
+              - Sid: PassTaskRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Ref ECSTaskRoleArn
+                  - !Ref ECSTaskExecutionRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- slack-formatter: wraps phase2-complete messages for Chatbot, republishes to the slack topic ---
+  SlackFormatterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-slack-formatter-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: slack-formatter
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PublishToSlackTopic
+                # events.yaml SlackTopicPublishPolicy names THIS role as the topic's only publisher
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-slack
+
+  # --- dedup-ui / mdreview-ui / urlreview-ui: internet-facing review UIs behind the Basic-auth
+  # authorizer. They cannot run ECS tasks, touch the NAT, read any secret, or invoke a Lambda. ---
+  DedupUIRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-dedup-ui-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: dedup-ui
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a function that handles untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/reference/noaa-ghcnd/*
+              - Sid: S3Read
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/dedup/*
+              - Sid: S3List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: S3Write
+                # entity records and event files (ref repointing), merge snapshots, review status
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/people/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/places/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/people_groups/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/equipment/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/content/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/dedup/*
+              - Sid: S3DeleteMergedRecords
+                # a merge deletes the secondary record file; a reclassify moves a file
+                Effect: Allow
+                Action: s3:DeleteObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/people/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/places/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/people_groups/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/equipment/*
+              - Sid: ReviewRows
+                # exclusion# / name_exclusion# / reviewed# (src/dedup/exclusions, BatchWriteItem for
+                # reviewed#), book_manifest# moves (book_manifest), manifest#phase2 (changed keys)
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:BatchWriteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - exclusion#*
+                      - name_exclusion#*
+                      - reviewed#*
+                      - book_manifest#*
+                      - manifest#phase2
+              - Sid: ReviewRowScan
+                # the exclusion / reviewed / book_manifest loaders scan (a Scan cannot be limited
+                # by key)
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: MergePointers
+                # id_aliases: a pointer from a merged-away id to its survivor (put-if-absent, get)
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${EnvironmentName}-wwii-id-aliases
+              - Sid: DedupComplete
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-dedup-complete
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  MdReviewUIRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-mdreview-ui-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: mdreview-ui
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a function that handles untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/reference/noaa-ghcnd/*
+              - Sid: S3Read
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
+              - Sid: S3List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: SaveReviewedSnippet
+                # only ocr-output/<book>/reviewed/pN.md
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*/reviewed/*
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  UrlReviewUIRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-urlreview-ui-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: urlreview-ui
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a function that handles untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/reference/noaa-ghcnd/*
+              - Sid: S3Read
+                # kept find pages, kept exact downloads
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/find-pages/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/source/exact/*
+              - Sid: S3List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: SubmitAffirmedFinds
+                # contentrepository/_system/<title>/fetchfind-*.html and the copied exact download
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/_system/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/org-exact-downloads/*
+              - Sid: FindRows
+                # fetchevent# (review status), contenthash# (global content dedup), url# /
+                # fetchgate# / excludedomain# (url_registry exclusions)
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - fetchevent#*
+                      - contenthash#*
+                      - url#*
+                      - fetchgate#*
+                      - excludedomain#*
+              - Sid: FindRowScan
+                # fetch_review lists fetchevent# rows with a Scan (it cannot be limited by key)
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- dedup-gate: forwards to Phase 3 once the dedup review is marked complete ---
+  DedupGateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-dedup-gate-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: dedup-gate
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadReviewStatus
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${DataBucketName}/dedup/review_status.json
+              - Sid: ReadReviewStatusList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: ForwardToPhase3
+                # UNCERTAIN: PHASE3_FUNCTION_NAME names <env>-wwii-phase3-enrich, which is an ECS
+                # task family in this stack, not a function; the invoke only runs when config
+                # aws.enabled is true. Granted for exactly that name.
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-phase3-enrich
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  # --- dedup-auth: the Basic-auth API Gateway authorizer. Logs only: it compares the token with
+  # AUTH_TOKEN, which CloudFormation resolves from Secrets Manager at deploy time (the deploying
+  # principal reads the secret, not this role). It has no data access at all. ---
+  DedupAuthRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-dedup-auth-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
   # --- Trigger Lambda (SNS → ECS RunTask) ---
   # task 1.1b follow-up: an async invoke (EventBridge task-stop rules, schedules, SNS, ECS tasks)
   # that failed Lambda's 2 retries lands here instead of being dropped; alarmed in events.yaml
-  # (<env>-wwii-trigger-dlq-not-empty). LambdaExecutionRole may send to <env>-wwii-*-dlq. Also the
+  # (<env>-wwii-trigger-dlq-not-empty). TriggerRole may send to it (TriggerDeadLetterQueue). Also the
   # redrive target of <env>-wwii-trigger-queue (events.yaml, task 1.2f): SQS moves those itself.
   TriggerDLQ:
     Type: AWS::SQS::Queue
@@ -646,7 +1793,7 @@ Resources:
       # handler reads the manifest + creates boto3 clients (batch/ecs/sns/ec2/dynamo)
       # + waits on NAT; 512MB gives headroom.
       MemorySize: 512
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt TriggerRole.Arn
       Code:
         S3Bucket: !Ref LambdaCodeBucket
         S3Key: !Ref LambdaCodeKey
@@ -938,7 +2085,10 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 120
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt OpenSerpManagerRole.Arn
+      Environment:
+        Variables:
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   # --- NAT Gateway Manager ---
   NatManagerFunction:
@@ -952,7 +2102,7 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 300
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt NatManagerRole.Arn
       Environment:
         Variables:
           ENV_NAME: !Ref EnvironmentName
@@ -978,7 +2128,7 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 120  # allows synchronous NAT create+verify before scale-up from zero
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt OpenSerpWorkerAutoscalerRole.Arn
       Environment:
         Variables:
           ENV_NAME: !Ref EnvironmentName
@@ -1018,7 +2168,7 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 120
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt IdleBackstopReaperRole.Arn
       Environment:
         Variables:
           ENV_NAME: !Ref EnvironmentName
@@ -1061,7 +2211,7 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 300
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt NatTeardownRole.Arn
       # IN-VPC so it can reach each pipeline task's private-IP /status endpoint on 8077
       # (option 3 — the real on-container 'ongoing task?' API). Its own AWS-API calls
       # (ec2/ecs/lambda/sts/scheduler/dynamodb) egress via the RUNNING NAT: nat_teardown
@@ -1080,6 +2230,7 @@ Resources:
           NAT_TEARDOWN_RECHECK_MINUTES: "10"
           STATUS_PORT: "8077"
           SCHEDULER_ROLE_ARN: !Sub arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-scheduler-role
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   NatTeardownSchedule:
     Type: AWS::Events::Rule
@@ -1121,10 +2272,11 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 30
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt MetricsRole.Arn
       Environment:
         Variables:
           CACHE_TABLE: !Ref CacheTableName
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   # --- Batch Poller ---
   BatchPollerFunction:
@@ -1138,7 +2290,7 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 300
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt BatchPollerRole.Arn
       Environment:
         Variables:
           ENV_NAME: !Ref EnvironmentName
@@ -1152,6 +2304,7 @@ Resources:
           # the SECRETS_ID gap above).
           PRIVATE_SUBNET_IDS: !Sub "${PrivateSubnet1Id},${PrivateSubnet2Id}"
           SECURITY_GROUP_ID: !Ref LambdaSGId
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
   # (EventBridge rule in events.yaml), merge ocr-output/{book} markdown into
   # contentrepository/{book}/{book}.md, which triggers the parse phase.
   OcrMergeFunction:
@@ -1165,7 +2318,7 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 256
       Timeout: 300
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt OcrMergeRole.Arn
       Environment:
         Variables:
           ENV_NAME: !Ref EnvironmentName
@@ -1194,7 +2347,7 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
       Timeout: 30
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt SlackFormatterRole.Arn
       Environment:
         Variables:
           ENV_NAME: !Ref EnvironmentName
@@ -1315,12 +2468,13 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 512
       Timeout: 30
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt DedupUIRole.Arn
       Environment:
         Variables:
           S3_BUCKET: !Ref DataBucketName
           CACHE_TABLE: !Ref CacheTableName
           DEDUP_COMPLETE_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-dedup-complete
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   # --- OCR Markdown Review UI (shares DedupApi + auth) ---
   MdReviewUILogGroup:
@@ -1340,10 +2494,11 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 512
       Timeout: 30
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt MdReviewUIRole.Arn
       Environment:
         Variables:
           S3_BUCKET: !Ref DataBucketName
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   # --- URL (fetch-find) Review UI (shares DedupApi + auth) ---
   UrlReviewUILogGroup:
@@ -1363,12 +2518,13 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 512
       Timeout: 30
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt UrlReviewUIRole.Arn
       Environment:
         Variables:
           S3_BUCKET: !Ref DataBucketName
           CACHE_TABLE: !Ref CacheTableName
           ENV_NAME: !Ref EnvironmentName
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   DedupGateFunction:
     Type: AWS::Lambda::Function
@@ -1381,11 +2537,12 @@ Resources:
         S3Key: !Ref LambdaCodeKey
       MemorySize: 256
       Timeout: 300
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt DedupGateRole.Arn
       Environment:
         Variables:
           S3_BUCKET: !Ref DataBucketName
           PHASE3_FUNCTION_NAME: !Sub ${EnvironmentName}-wwii-phase3-enrich
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   DedupAuthFunction:
     Type: AWS::Lambda::Function
@@ -1432,7 +2589,7 @@ Resources:
                                  'Resource': arn}]}}
       MemorySize: 128
       Timeout: 5
-      Role: !Ref LambdaExecutionRoleArn
+      Role: !GetAtt DedupAuthRole.Arn
       Environment:
         Variables:
           AUTH_TOKEN: !Sub '{{resolve:secretsmanager:${EnvironmentName}-wwii-pipeline/dedup-auth}}'
@@ -1989,6 +3146,9 @@ Outputs:
     Value: !GetAtt OcrMergeFunction.Arn
   OpenSerpManagerFunctionArn:
     Value: !GetAtt OpenSerpManagerFunction.Arn
+  SlackFormatterRoleArn:
+    Value: !GetAtt SlackFormatterRole.Arn
+    Description: The only principal allowed to publish to the Slack topic (events.yaml)
   DedupGateFunctionArn:
     Value: !GetAtt DedupGateFunction.Arn
   ECSClusterName:

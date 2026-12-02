@@ -378,6 +378,21 @@ def _quarantine_and_freeze(r, outcome, s3_client, bucket: str, region: str) -> N
 # reject_to_review. Folder-exists is validated before placing/moving.
 UNSCANNED_PREFIX = "unscanned/"
 QUARANTINE_PREFIX = "quarantine/"
+# every production prefix code stages binaries for (unscanned/<prefix>...): the drain promotes a
+# clean one back there, so the drain's role needs s3:PutObject on exactly these (the IAM test
+# tests/unit/test_lambda_roles.py checks the trigger role against this tuple, and this tuple
+# against the modules' own prefix constants). output/ + artifacts/: ecs_entrypoint.s3_sync_up;
+# the rest: S3Storage.write_bytes callers (find_pages, open_blocklists, corpus_links,
+# award_source_pages, enrich_biographies)
+STAGED_PREFIXES = (
+    "output/",
+    "artifacts/",
+    "person_photos/",
+    "award_sources/",
+    "find-pages/",
+    "link-lists/",
+    "corpus-links/",
+)
 
 
 # what a task may upload straight to its key: text the pipeline writes itself. DENY BY DEFAULT -

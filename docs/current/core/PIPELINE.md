@@ -371,12 +371,12 @@ python3 phase3_enrich_data.py --no-references        # Skip reference following 
 
 ## Retry Wrappers
 
-Both Phase 2 and Phase 3 have retry wrappers that handle transient errors automatically:
+Phase 2 has a retry wrapper that handles transient errors automatically. Phase 3 has none (`phase3_retry.py` was retired): retry, backoff and the stop causes (exit codes in `src/utils/stop_cause.py`) belong to the pending queue (`src/utils/pending_queue.py`), and `scripts/resume_book.py` re-queues a held book.
 
 ```bash
-# Recommended: use retry wrappers instead of calling phases directly
+# Phase 2 only; Phase 3 is retried by the pending queue
 python3 phase2_retry.py    # Retries until all event files exist (default: 3 attempts)
-python3 phase3_retry.py    # Retries until all people are enriched (default: 3 attempts)
+python3 phase3_enrich_data.py   # Phase 3: no wrapper; retry is the pending queue (scripts/resume_book.py re-queues a held book)
 ```
 
 **Features:**

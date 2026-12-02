@@ -8,7 +8,12 @@ from pathlib import Path
 
 import yaml
 
-from src.grok_client import GrokClient
+import sys
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.grok_client import GrokClient  # noqa: E402
 
 
 def is_metadata_incomplete(metadata: dict) -> bool:

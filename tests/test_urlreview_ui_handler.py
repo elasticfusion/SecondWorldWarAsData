@@ -1,15 +1,14 @@
 """Lambda URL-review UI handler: routes, affirm->stage, reject->won't-do, fail-safe."""
 
 import json
+from tests.ui_events import post_event
 import lambda_handlers.urlreview_ui_handler as H
 
 
 def _ev(method, path, body=None):
-    return {
-        "httpMethod": method,
-        "path": path,
-        "body": json.dumps(body) if body else None,
-    }
+    if method == "POST":  # the CSRF check admits only a same-origin JSON POST
+        return post_event(path, body)
+    return {"httpMethod": method, "path": path}
 
 
 def test_get_ui_serves_html():

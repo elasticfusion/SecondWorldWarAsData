@@ -1,6 +1,8 @@
 """Batched Phase-1 submission of affirmed URL-review finds (one infra spin-up per batch)."""
 
 import json
+
+from tests.ui_events import post_event
 import os
 
 os.environ.setdefault("S3_BUCKET", "test-bucket")
@@ -102,7 +104,7 @@ def test_handler_submit_route(monkeypatch):
         "src.enrichment.fetch_review.submit_affirmed_batch",
         lambda: {"submitted": 3, "source_ids": ["a", "b", "c"], "skipped": 0},
     )
-    r = H.handler({"httpMethod": "POST", "path": "/urlreview/api/submit"}, None)
+    r = H.handler(post_event("/urlreview/api/submit"), None)
     d = json.loads(r["body"])
     assert r["statusCode"] == 200 and d["submitted"] == 3
 

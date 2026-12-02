@@ -499,7 +499,7 @@ def test_phase_tasks_may_not_write_the_credit_gate_items():
 @pytest.mark.parametrize(
     "template,role,keys",
     [("ocr.yaml", "OcrSpotControllerRole", 3), ("dispatcher.yaml", "DispatcherStateMachineRole", 3),
-     ("dispatcher.yaml", "DispatcherLambdaRole", 2)],
+     ("dispatcher.yaml", "EnumeratePendingRole", 2)],
 )  # fmt: skip
 def test_other_roles_may_not_write_the_credit_gate_items(template, role, keys):
     import yaml

@@ -1,6 +1,8 @@
 """Site-level exclusion: registry store, Grok scope decision, handler action, OpenSERP filter."""
 
 import json
+
+from tests.ui_events import post_event
 import types
 
 
@@ -134,11 +136,9 @@ def test_handler_exclude_action(monkeypatch):
         "src.enrichment.fetch_review.exclude_fetch_find",
         lambda f, g: {"scope": "site", "ok": True, "host": "spam.example"},
     )
-    ev = {
-        "httpMethod": "POST",
-        "path": "/urlreview/api/action",
-        "body": json.dumps({"fetch_event_id": "e1", "decision": "exclude"}),
-    }
+    ev = post_event(
+        "/urlreview/api/action", {"fetch_event_id": "e1", "decision": "exclude"}
+    )
     r = H.handler(ev, None)
     d = json.loads(r["body"])
     assert (

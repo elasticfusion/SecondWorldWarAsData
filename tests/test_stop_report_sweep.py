@@ -201,11 +201,16 @@ def test_one_trigger_error_raises_the_alarm():
 
 
 def test_the_trigger_may_send_to_its_dlq():
-    """The DLQ name matches LambdaExecutionRole's <env>-wwii-*-dlq SendMessage grant."""
-    text = (ROOT / "cloudformation" / "iam.yaml").read_text(encoding="utf-8")
-    assert "${EnvironmentName}-wwii-*-dlq" in text
+    """The DLQ name matches the trigger role's SendMessage grant (and no other role's)."""
     src = (ROOT / "cloudformation" / "compute.yaml").read_text(encoding="utf-8")
     assert "QueueName: !Sub ${EnvironmentName}-wwii-trigger-dlq" in src
+    role = _resources("compute.yaml")["TriggerRole"]["Properties"]["Policies"][0]
+    sids = [st.get("Sid") for st in role["PolicyDocument"]["Statement"]]
+    assert "TriggerDeadLetterQueue" in sids
+    assert (
+        "Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-trigger-dlq"
+        in src
+    )
 
 
 def _task_denies():

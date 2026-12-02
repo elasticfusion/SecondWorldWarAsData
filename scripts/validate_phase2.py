@@ -24,35 +24,23 @@ import argparse
 import importlib
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Tuple
 
 import jsonschema
 
 # --- reuse real mechanisms ---------------------------------------------------------------------
-from src.schemas import ENTITY_SCHEMA_VERSIONS, entity_version
-from src.schemas import entity_registry as _er
-from src.utils.storage import LocalStorage
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts._validate_common import Report, run_checks  # noqa: E402,F401
+from src.schemas import ENTITY_SCHEMA_VERSIONS  # noqa: E402
+from src.schemas import entity_registry as _er  # noqa: E402
+from src.utils.storage import LocalStorage  # noqa: E402
 
 # record files, JSON loading and mention iteration: ONE definition (src/utils/entity_records)
-from src.utils.entity_records import SKIP_NAMES as _SKIP_NAMES  # noqa: E402,F401
 from src.utils.entity_records import entity_files as _entity_files  # noqa: E402
 from src.utils.entity_records import iter_mentions as _iter_mentions  # noqa: E402
 from src.utils.entity_records import load_json as _load  # noqa: E402
-
-
-class Report:
-    """Accumulates A-level failures (hard) and B-level warnings (soft)."""
-
-    def __init__(self) -> None:
-        self.failures: List[str] = []  # A — hard, non-zero exit
-        self.warnings: List[str] = []  # B — soft
-        self.checks_run = 0
-
-    def fail(self, check: str, detail: str) -> None:
-        self.failures.append(f"[{check}] {detail}")
-
-    def warn(self, check: str, detail: str) -> None:
-        self.warnings.append(f"[{check}] {detail}")
 
 
 def _resolve_schema(spec: str) -> Dict[str, Any]:
@@ -238,59 +226,20 @@ def check_dedup_indexes(root: Path, rep: Report) -> None:
         data = _load(idx)
         if not isinstance(data, dict):
             continue
-        seen: Dict[str, str] = {}
         for key, filename in data.items():
-            if filename in seen and seen[filename] != key:
-                # two distinct normalized names -> same file is fine (aliases);
-                # two names mapping to DIFFERENT files for the same identity is the smell — but the
-                # index is name->file, so flag only a name pointing at a missing file.
-                pass
             if not (root / name / str(filename)).exists():
                 rep.warn("B3", f"{name}/index.json: '{key}' -> missing file {filename}")
-            seen[filename] = key
 
 
 def run(output_root: str, strict_enrichment: bool) -> int:
-    root = Path(output_root)
-    rep = Report()
-    if not root.exists():
-        print(
-            f"OBSERV phase2.validation result=FAIL — output root {root} does not exist"
-        )
-        return 1
-
-    # Each check is dispatched fail-safe: an unexpected exception becomes a HARD failure (never a
-    # silent crash) and does NOT abort the remaining checks or the LOUD summary.
     checks = [
-        ("A1/A2", lambda: check_schema_and_version(root, rep)),
-        ("A3", lambda: check_source_traceback(root, rep)),
-        ("A3/B1", lambda: check_referential_integrity(root, rep)),
-        ("A4", lambda: check_people_enrichment(root, rep, strict_enrichment)),
-        ("B3", lambda: check_dedup_indexes(root, rep)),
+        ("A1/A2", check_schema_and_version),
+        ("A3", check_source_traceback),
+        ("A3/B1", check_referential_integrity),
+        ("A4", lambda root, rep: check_people_enrichment(root, rep, strict_enrichment)),
+        ("B3", check_dedup_indexes),
     ]
-    for label, fn in checks:
-        try:
-            fn()
-        except (
-            Exception
-        ) as ex:  # noqa: BLE001 - a crashing check is itself a hard failure
-            rep.fail(label, f"check crashed: {type(ex).__name__}: {ex}")
-
-    # LOUD summary
-    result = "FAIL" if rep.failures else "PASS"
-    print(
-        f"OBSERV phase2.validation result={result} files_checked={rep.checks_run} "
-        f"failures={len(rep.failures)} warnings={len(rep.warnings)}"
-    )
-    for w in rep.warnings:
-        print(f"  WARN  {w}")
-    for fail in rep.failures:
-        print(f"  FAIL  {fail}")
-    if rep.failures:
-        print(f"=== PHASE2 VALIDATION FAIL: {len(rep.failures)} hard failure(s) ===")
-        return 1
-    print("=== PHASE2 VALIDATION PASS ===")
-    return 0
+    return run_checks("phase2", output_root, checks)
 
 
 def main() -> int:
