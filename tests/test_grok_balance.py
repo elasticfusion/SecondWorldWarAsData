@@ -356,7 +356,9 @@ def test_the_management_key_is_loaded_for_grok_phases_only(monkeypatch, script, 
     monkeypatch.setenv("GROK_API_KEY", "set")
     monkeypatch.setenv("NARA_API_KEY", "set")
     monkeypatch.setenv("SAFE_BROWSING_API_KEY", "set")
-    monkeypatch.setenv("NOAA_API_KEY", "set")  # else it is read from Secrets Manager too (D25)
+    monkeypatch.setenv(
+        "NOAA_API_KEY", "set"
+    )  # else it is read from Secrets Manager too (D25)
     monkeypatch.setenv("ENV_NAME", "dev")
     monkeypatch.setattr(ee, "_current_phase_script", script)
     sm = mock.Mock()
