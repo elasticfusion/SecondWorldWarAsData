@@ -294,7 +294,8 @@ def test_ecs_loads_the_key_from_its_secret(monkeypatch):
     monkeypatch.setenv("S3_BUCKET", "test-bucket")  # ecs_entrypoint reads it on import
     import ecs_entrypoint as ee
 
-    for name in ("GROK_API_KEY", "NARA_API_KEY"):
+    # NOAA_API_KEY too: else it is read from Secrets Manager as well (D25)
+    for name in ("GROK_API_KEY", "NARA_API_KEY", "NOAA_API_KEY"):
         monkeypatch.setenv(name, "set")
     monkeypatch.setenv("ENV_NAME", "dev")
     monkeypatch.setenv(
