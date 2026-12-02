@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional
 
 from src.enrichment.source_acquisition import AcquisitionTarget, register_fetcher
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 _NAID_RE = re.compile(r"/id/(\d+)")
@@ -65,12 +67,12 @@ def _nara_fetcher(
             naid,
         )
     elif approved != looked_up.get("manifest_sha256"):
-        logger.error(
-            "OBSERV acquisition.nara_scans_changed naId=%s status=error - NARA's scan list is not "
-            "the one a person approved; nothing is downloaded. Review the record's scans again "
-            "(https://catalog.archives.gov/id/%s)",
-            naid,
-            naid,
+        observe_error(
+            "acquisition",
+            "nara_scans_changed",
+            naId=naid,
+            note="NARA's scan list is not the one a person approved; nothing is downloaded. "
+            f"Review the record's scans again (https://catalog.archives.gov/id/{naid})",
         )
         return None
     objs = looked_up["object_urls"]

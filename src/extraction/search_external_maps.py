@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any, List
 import re
 
 from src.grok_client import BatchModeCollecting, GrokClient
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +78,28 @@ def _check_duplicate(output_dir: Path, external_source_url: str) -> bool:
                 existing = json.load(f)
             if existing.get("external_source_url") == external_source_url:
                 return True
-        except Exception:  # nosec B112
+        except Exception as e:  # nosec B112
+            _step_failed(
+                "duplicate_check",
+                e,
+                "an existing map record could not be read during the duplicate check, so a "
+                "duplicate may be created; fix or remove the unreadable file in the output "
+                "directory",
+            )
             continue  # Skip invalid files
     return False
+
+
+def _step_failed(op: str, error: BaseException, note: str) -> None:
+    """One external-map search step failed (counted per op and error type, not one line per map)."""
+    observe_warn_counted(
+        "external_maps",
+        "step_failed",
+        key=(op, type(error).__name__),
+        note=note,
+        op=op,
+        err=type(error).__name__,
+    )
 
 
 def _validate_image_url(url: Optional[str]) -> bool:
@@ -121,7 +141,12 @@ def _validate_image_url(url: Optional[str]) -> bool:
         return False
 
     except Exception as e:
-        logger.debug(f"Image validation failed for {url}: {e}")
+        _step_failed(
+            "image_validate",
+            e,
+            "a candidate map image could not be validated and was skipped; if every search "
+            "fails, check the network path to the map hosts",
+        )
         return False
 
 
@@ -156,7 +181,12 @@ def _extract_loc_image_url(catalog_url: str) -> Optional[str]:
         return None
 
     except Exception as e:
-        logger.debug(f"Failed to extract LOC image URL from {catalog_url}: {e}")
+        _step_failed(
+            "loc_image",
+            e,
+            "the LOC catalog page could not be read for its image and the map was skipped; "
+            "check loc.gov reachability if this repeats",
+        )
         return None
 
 
@@ -309,7 +339,12 @@ def _extract_map_images(
     try:
         parser.feed(html_content)
     except Exception as e:
-        logger.debug(f"HTML parsing error: {e}")
+        _step_failed(
+            "html_parse",
+            e,
+            "a map page could not be parsed and its images were skipped; this is a code or "
+            "markup problem if it repeats",
+        )
 
     return parser.images
 
@@ -328,7 +363,12 @@ def _download_page(map_url: str, page_timeout: int) -> Optional[str]:
             return None
         return text
     except Exception as e:
-        logger.warning(f"   ⚠ Page download failed: {e}")
+        _step_failed(
+            "page_download",
+            e,
+            "a map page could not be downloaded and was skipped; check the network path to "
+            "the map host if this repeats",
+        )
         return None
 
 
@@ -487,7 +527,7 @@ def _verify_map_relevance(
         )
 
         if not map_images:
-            logger.info(f"   ⚠ No map images found in HTML")
+            logger.info("   ⚠ No map images found in HTML")
             return False, False, None, None, None
 
         logger.info(f"   Found {len(map_images)} potential map image(s)")
@@ -512,5 +552,10 @@ def _verify_map_relevance(
     except BatchModeCollecting:
         raise  # queued for the batch, not a rejection
     except Exception as e:
-        logger.warning(f"   ⚠ Verification failed: {e}")
+        _step_failed(
+            "verify",
+            e,
+            "the map verification errored and the candidate was rejected unverified; check "
+            "the Grok errors in this log and re-run the external map search",
+        )
         return False, False, None, None, None

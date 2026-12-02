@@ -881,6 +881,7 @@ def record_merge_pointers(bib_dir: Path) -> bool:
     not be read (it may be a survivor): then the merged-away files must not be deleted yet (the
     next run combines them again and retries)."""
     from src.utils import id_aliases
+    from src.utils.observe import observe_error
 
     ok = stored = unreadable = 0
     for f in sorted(Path(bib_dir).glob("bib_*.json")):
@@ -888,10 +889,13 @@ def record_merge_pointers(bib_dir: Path) -> bool:
             rec = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             unreadable += 1
-            logger.error(
-                "OBSERV bib.merge_pointers_unreadable file=%s status=error - a bibliography record "
-                "could not be read, so merged-away records are kept this run; fix or remove it",
-                f.name,
+            observe_error(  # per file; rate-limited per scope.event, the summary below has the count
+                "bib",
+                "merge_pointers_unreadable",
+                file=f.name,
+                note="a bibliography record could not be read, so merged-away records are kept "
+                "this run; fix it (restore its previous S3 version) or remove it, then re-run "
+                "the reconcile",
             )
             continue
         absorbed = rec.get("merged_from") if isinstance(rec, dict) else None

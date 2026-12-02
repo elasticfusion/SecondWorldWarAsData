@@ -265,12 +265,14 @@ def store_merge_pointer(
     if not ok(old_id) or old_id == survivor_id:
         return True
     if not ok(survivor_id):
-        logger.error(
-            "OBSERV dedup.merge_pointer_refused entity=%s old=%s status=error - the survivor has "
-            "no valid id, so the merged-away record is kept (it would have nowhere to point). "
-            "Give the survivor a ULID (the central write guard does) and re-run",
-            entity,
-            old_id,
+        observe_error(
+            "dedup",
+            "merge_pointer_refused",
+            entity=entity,
+            old=old_id,
+            note="the survivor has no valid id, so the merged-away record is kept (it would "
+            "have nowhere to point). Give the survivor a ULID (the central write guard does) "
+            "and re-run",
         )
         return False
     return id_aliases.record(entity, old_id, survivor_id, source)
@@ -319,7 +321,36 @@ def _rebase_event_file(f: Path, old_id: str, new_id: str, ref_key: str) -> int:
             note="event file unreadable — refs may dangle",
         )
         return 0
-    event = d.get("Event", d)
+    if not _repoint_refs(d, old_id, new_id, ref_key):
+        return 0  # the common case: no lock, no lock sidecar, no write
+    # something to change: redo it under the file's lock on a FRESH read, so a concurrent writer's
+    # update is not overwritten by this read-modify-write (crash-atomic, schema-guarded save)
+    from src.utils.file_lock import locked_json
+    from src.utils.stop_cause import RecordCorrupt
+
+    try:
+        with locked_json(f) as (fresh, save):
+            changed = _repoint_refs(fresh, old_id, new_id, ref_key)
+            if changed and not save(fresh):
+                return 0  # the guard refused (it said why): the refs are not repointed
+            return changed
+    except (OSError, RecordCorrupt) as e:
+        observe_error(
+            "dedup",
+            "ref_rebase_error",
+            reason=type(e).__name__,
+            file=f.name,
+            ref_key=ref_key,
+            old_id=old_id,
+            new_id=new_id,
+            note="event file unreadable under lock — refs may dangle",
+        )
+        return 0
+
+
+def _repoint_refs(d: Any, old_id: str, new_id: str, ref_key: str) -> int:
+    """Repoint every old_id->new_id in ``d``'s sub-event ``ref_key`` arrays, in place; the count."""
+    event = d.get("Event", d) if isinstance(d, dict) else {}
     changed = 0
     sub_events = event.get("Sub-events", []) if isinstance(event, dict) else []
     for se in sub_events if isinstance(sub_events, list) else []:
@@ -333,12 +364,6 @@ def _rebase_event_file(f: Path, old_id: str, new_id: str, ref_key: str) -> int:
             if val == old_id:
                 refs[idx] = new_id
                 changed += 1
-    if changed:
-        from src.utils.file_lock import _atomic_write_json
-
-        # crash-atomic: a kill mid-write must not leave a truncated record, which Phase 3 would
-        # take for corruption and hold the book (task 1.2f)
-        _atomic_write_json(f, d)
     return changed
 
 

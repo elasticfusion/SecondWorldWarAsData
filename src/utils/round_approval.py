@@ -16,6 +16,8 @@ import re
 import time
 from typing import Any, Optional
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 APPROVAL_TTL_S = 7 * 86400
@@ -54,13 +56,14 @@ def approved_extra(phase: str, scope: str) -> int:
     except (
         Exception
     ) as e:  # noqa: BLE001 - an unreadable approval is "none", said loudly
-        logger.error(
-            "OBSERV batch.approval_unreadable phase=%s scope=%s err=%s status=error - the round "
-            "cap cannot be raised until the approval row can be read (check the table and "
-            "dynamodb:GetItem)",
-            phase,
-            scope,
-            type(e).__name__,
+        observe_error(
+            "batch",
+            "approval_unreadable",
+            phase=phase,
+            approval_scope=scope,
+            err=type(e).__name__,
+            note="the round cap cannot be raised until the approval row can be read (check the "
+            "table and dynamodb:GetItem)",
         )
         return 0
 

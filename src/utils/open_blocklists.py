@@ -43,6 +43,8 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 SOURCES: Dict[str, Dict[str, str]] = {
@@ -460,10 +462,12 @@ def refresh(force: bool = False) -> int:
     try:
         return _refresh(force)
     except Exception as e:  # noqa: BLE001 - a refresh must never stop Phase 3
-        logger.error(
-            "OBSERV open_blocklists.refresh_failed err=%s status=error - the blocklist index was "
-            "not rebuilt (the last one is used); check S3 access to link-lists/ and the log above",
-            type(e).__name__,
+        observe_error(
+            "open_blocklists",
+            "refresh_failed",
+            err=type(e).__name__,
+            note="the blocklist index was not rebuilt (the last one is used); check S3 access "
+            "to link-lists/ and the log above",
         )
         return 0
 

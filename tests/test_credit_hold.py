@@ -257,7 +257,7 @@ def test_a_hold_the_gate_could_not_have_written_is_never_replayed(table, caplog,
     )
     held = cg.held_requests(table, ALLOWED)
     assert "forged" not in held and len(held) == 1
-    assert "OBSERV credit.hold_invalid id=forged" in caplog.text
+    assert "OBSERV credit.hold_invalid status=error id=forged" in caplog.text
 
 
 # --- the credit-check Lambda ----------------------------------------------------------------------

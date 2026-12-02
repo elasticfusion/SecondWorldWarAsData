@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -1463,25 +1464,7 @@ def main():
     import os as _os
 
     if not _os.environ.get("S3_BUCKET"):
-        try:
-            from src.utils.referential_integrity import run_for_phase as _ref_enforce
-
-            _ref_enforce(args.output_dir, phase="Phase 3 (local)")
-        except Exception as _e:  # noqa: BLE001 - enforcement must never crash a phase
-            logger.warning("referential-integrity enforcement skipped: %s", _e)
-        try:
-            from src.utils.provenance_integrity import run_for_phase as _prov_enforce
-
-            _prov_enforce(args.output_dir, phase="Phase 3 (local)")
-        except Exception as _e:  # noqa: BLE001 - enforcement must never crash a phase
-            logger.warning("provenance-completeness enforcement skipped: %s", _e)
-        try:
-            from scripts.validate_phase3 import run as _validate_phase3
-
-            rc = _validate_phase3(str(args.output_dir), strict_coverage=False)
-            logger.info("Post-Phase-3 validation exit=%d (0=pass, 1=fail)", rc)
-        except Exception as _e:  # noqa: BLE001 - validation must not crash a phase
-            logger.warning("Post-Phase-3 validation skipped: %s", _e)
+        _run_local_end_checks(args.output_dir)
     return _exit_for_steps(source_stats)
 
 
@@ -1500,47 +1483,153 @@ def _raised_step_stats(e: BaseException) -> dict:
     }
 
 
+def _run_local_end_checks(output_dir) -> None:
+    """The end-of-phase checks for a run with no S3 (the ECS task runs them on the post-sync
+    corpus instead). A check that cannot run, or a validation that fails, is said loudly: the
+    output is otherwise unchecked."""
+    from src.utils.observe import observe_error
+
+    def _not_run(check: str, e: Exception) -> None:
+        observe_error(
+            "phase3",
+            "local_check_not_run",
+            note=f"the {check} check could not run, so this output is unchecked. Run it by hand "
+            "(python -m scripts.validate_phase3 --output-root <dir>, scripts/validate_provenance.py)",
+            check=check,
+            error=type(e).__name__,
+        )
+
+    try:
+        from src.utils.referential_integrity import run_for_phase as _ref_enforce
+
+        _ref_enforce(output_dir, phase="Phase 3 (local)")
+    except Exception as e:  # noqa: BLE001 - enforcement must never crash a phase
+        _not_run("referential_integrity", e)
+    try:
+        from src.utils.provenance_integrity import run_for_phase as _prov_enforce
+
+        _prov_enforce(output_dir, phase="Phase 3 (local)")
+    except Exception as e:  # noqa: BLE001 - enforcement must never crash a phase
+        _not_run("provenance", e)
+    try:
+        from scripts.validate_phase3 import run as _validate_phase3
+
+        rc = _validate_phase3(str(output_dir), strict_coverage=False)
+        logger.info("Post-Phase-3 validation exit=%d (0=pass, 1=fail)", rc)
+    except Exception as e:  # noqa: BLE001 - validation must not crash a phase
+        _not_run("validate_phase3", e)
+        return
+    if rc != 0:
+        observe_error(
+            "phase3",
+            "validation_failed",
+            note="the Phase 3 validation found hard failures (the FAIL lines above '=== PHASE3 "
+            "VALIDATION FAIL' in this log). Fix the records or the step that wrote them, then "
+            "re-run Phase 3",
+            exit_code=rc,
+        )
+
+
+class _StepLogTally(logging.Handler):
+    """Counts WARNING and ERROR lines logged while one step runs, so the step's summary can tell
+    "enriched=0, nothing to do" from "enriched=0, every item failed in a handler that only logs".
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.warnings = 0
+        self.errors = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno >= logging.ERROR:
+            self.errors += 1
+        else:
+            self.warnings += 1
+
+
+def _step_count(result) -> Tuple[int, str]:
+    """(enriched count, the result's type name when it is not a count)."""
+    if isinstance(result, bool) or not isinstance(result, int):
+        geocoded = getattr(result, "geocoded", None)
+        if isinstance(geocoded, int):
+            return geocoded, ""
+        return 0, type(result).__name__
+    return result, ""
+
+
 def run_enrichment_step(source_stats: dict, name: str, fn) -> int:
     """Run one enrichment source; record enriched/status/error in ``source_stats``. Returns the
     enriched count (0 on error). Never raises - a failed source is captured, logged, and
     surfaced, not swallowed. ``corrupt`` marks a step stopped by the book's own bad data
-    (``stop_cause.RecordCorrupt``), which holds the book. Emits OBSERV phase3.step per source so
-    the whole Phase-3 hand-off (N enriched / status / error) is visible in one query."""
+    (``stop_cause.RecordCorrupt``), which holds the book. Emits ``OBSERV phase3.step_start`` and
+    one ``OBSERV phase3.step`` per source with the warnings/errors logged while it ran and its
+    duration, so the whole Phase-3 hand-off is visible in one query. A step that returns something
+    other than a count is said (``result=<type>``). A failed step is logged status=error but not
+    sent on its own: the run's failure alert (exit code 82, ``_notify_failure``) names it.
+    """
+    from src.utils.observe import observe, observe_error
+
+    tally = _StepLogTally()
+    root = logging.getLogger()
+    observe("phase3", "step_start", name=name)
+    started = time.monotonic()
+    root.addHandler(tally)
     try:
-        result = fn()
-        count = (
-            result if isinstance(result, int) else getattr(result, "geocoded", 0) or 0
-        )
-        # rounds repeat the pass: the step's total is every pass's count
-        total = count + _stat_enriched(source_stats, name)
-        source_stats[name] = {"enriched": total, "status": "ok"}
-        try:
-            logger.info("OBSERV phase3.step name=%s enriched=%d status=ok", name, count)
-        except Exception:  # noqa: BLE001 - observability never breaks the step
-            pass
-        return count
+        count, odd = _step_count(fn())
+        status = "ok"
     except BatchModeCollecting:
         # requests were queued for the batch: not an answer and not a failure (the next round
         # asks again; a step that is still pending when the rounds end is reported)
-        source_stats[name] = {
-            "enriched": _stat_enriched(source_stats, name),
-            "status": "pending",
-        }
-        logger.info("OBSERV phase3.step name=%s enriched=0 status=pending", name)
-        return 0
+        count, odd, status = 0, "", "pending"
     except Exception as e:  # noqa: BLE001 - capture + surface, don't abort Phase 3
         logger.error("Enrichment source '%s' FAILED: %s", name, e, exc_info=True)
         source_stats[name] = _raised_step_stats(e)
-        try:
-            logger.info(
-                "OBSERV phase3.step name=%s enriched=0 status=error corrupt=%s error=%s",
-                name,
-                source_stats[name]["corrupt"],
-                _CTRL.sub(" ", str(e))[:120],
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        observe_error(
+            "phase3",
+            "step",
+            escalate=False,
+            note="the step stopped part-way; this run's failure alert names it and the book is "
+            "retried (or held when corrupt=True)",
+            name=name,
+            enriched=0,
+            corrupt=source_stats[name]["corrupt"],
+            error=_CTRL.sub(" ", str(e))[:120],
+            warnings=tally.warnings,
+            errors=tally.errors,
+            seconds=round(time.monotonic() - started, 1),
+        )
         return 0
+    finally:
+        root.removeHandler(tally)
+    # rounds repeat the pass: the step's total is every pass's count
+    source_stats[name] = {
+        "enriched": count + _stat_enriched(source_stats, name),
+        "status": status,
+    }
+    observe(
+        "phase3",
+        "step",
+        status=(
+            "warn" if odd or (status == "ok" and not count and tally.errors) else "ok"
+        ),
+        note=(
+            f"the step returned a {odd}, not a count: its enriched number is unknown"
+            if odd
+            else (
+                "nothing was enriched and the step logged errors: read them above"
+                if status == "ok" and not count and tally.errors
+                else ""
+            )
+        ),
+        name=name,
+        enriched=count,
+        outcome=status,
+        result=odd or None,
+        warnings=tally.warnings,
+        errors=tally.errors,
+        seconds=round(time.monotonic() - started, 1),
+    )
+    return count
 
 
 def _corrupt_record_names(limit: int = 50) -> list:

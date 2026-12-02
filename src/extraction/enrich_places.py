@@ -24,6 +24,7 @@ def _should_re_search(data: dict) -> bool:
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.schemas import inject_metadata
 from src.utils.file_lock import write_json_with_lock
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -514,7 +515,15 @@ def enrich_place(place_file: Path, grok_client: GrokClient) -> bool:
     try:
         data = json.loads(place_file.read_text(encoding="utf-8"))
     except Exception as exc:
-        logger.debug("Failed to load %s: %s", place_file.name, exc)
+        observe_warn_counted(
+            "places",
+            "enrich_file_unreadable",
+            key=(type(exc).__name__,),
+            note="a place record cannot be read and is not enriched; fix or restore the file "
+            "named, then re-run Phase 3 place enrichment",
+            file=place_file.name,
+            err=type(exc).__name__,
+        )
         return False
 
     name = data.get("current_name") or data.get("name", "")

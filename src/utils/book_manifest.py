@@ -31,6 +31,23 @@ MANIFESTED_ENTITY_TYPES = (
 )
 
 
+def _manifest_error(event: str, book: str, entity_type: str, exc: Exception) -> None:
+    """A manifest read/write that failed: the book's scoped Phase 3 download would miss files
+    (one alert per book per 300 s)."""
+    from src.utils.observe import observe_error
+
+    observe_error(
+        "book_manifest",
+        event,
+        book=book,
+        entity=entity_type,
+        error=type(exc).__name__,
+        note="the book manifest is incomplete, so its Phase 3 download can miss entity files. "
+        "Check DynamoDB access (CACHE_TABLE / IAM) or the output/.manifests file, then re-run "
+        "Phase 2 for the book: registering its entities rebuilds the manifest",
+    )
+
+
 class BookManifest:
     """Track entity files per book."""
 
@@ -131,7 +148,7 @@ class BookManifest:
                 ExpressionAttributeValues={":f": {filename}},
             )
         except Exception as e:
-            logger.debug("Failed to register %s in manifest: %s", filename, e)
+            _manifest_error("register_failed", book, entity_type, e)
 
     def _get_dynamo(self, book: str, entity_type: str) -> List[str]:
         key = self._make_key(book, entity_type)
@@ -141,7 +158,7 @@ class BookManifest:
             if item:
                 return list(item.get("filenames", set()))
         except Exception as e:
-            logger.debug("Failed to read manifest for %s/%s: %s", book, entity_type, e)
+            _manifest_error("read_failed", book, entity_type, e)
         return []
 
     # --- Local filesystem ---
@@ -158,8 +175,10 @@ class BookManifest:
         if path.exists():
             try:
                 existing = set(json.loads(path.read_text(encoding="utf-8")))
-            except Exception:
-                pass
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - observed; the rewrite below drops the old list
+                _manifest_error("read_failed", book, entity_type, e)
         existing.add(filename)
         self._write_local(path, existing)
 
@@ -173,7 +192,10 @@ class BookManifest:
             return []
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - observed: an empty list means "no files"
+            _manifest_error("read_failed", book, entity_type, e)
             return []
 
 

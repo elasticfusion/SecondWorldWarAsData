@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, Optional
 from jsonschema import ValidationError, validate
 
 from src.utils.file_lock import write_json_with_lock
+from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +224,14 @@ def validate_and_write_json(
 
     # Write to file
     if use_lock:
-        write_json_with_lock(filepath, data)
+        if write_json_with_lock(filepath, data) is False:
+            observe_error(
+                "json_validator",
+                "write_blocked",
+                note="the schema guard blocked this record (see the BLOCKED line above for the "
+                "field), so it is NOT written; fix the cause and re-run the step that produced it",
+                file=filepath.name,
+            )
     else:
         from src.schemas import inject_metadata
 
@@ -233,7 +241,14 @@ def validate_and_write_json(
             with open(filepath, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
         except (OSError, IOError) as e:
-            logger.error("Error writing file %s: %s", filepath, e)
+            observe_error(
+                "json_validator",
+                "write_failed",
+                note="a validated record could not be written (it is re-raised to the caller); "
+                "check disk space and permissions on the directory named, then re-run the step",
+                file=filepath.name,
+                err=type(e).__name__,
+            )
             raise
 
 

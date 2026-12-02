@@ -44,6 +44,8 @@ from typing import Any, List, Optional, Tuple
 from src.utils.ddb_scan import scan_prefix
 from src.utils.record_lock import condition_failed as _condition_failed
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 KINDS = ("parsed", "enrich")
@@ -350,11 +352,13 @@ def claim_attempt(
         except (
             Exception
         ) as e:  # noqa: BLE001 - fail closed: past the cap the run never starts
-            logger.error(
-                "OBSERV queue.defer_failed book=%s err=%s status=error - past the cap, not run; "
-                "the row keeps its count, so the next start is refused again",
-                book,
-                type(e).__name__,
+            observe_error(
+                "queue",
+                "defer_failed",
+                book=book,
+                err=type(e).__name__,
+                note="past the cap, not run; the row keeps its count, so the next start is "
+                f"refused again. Check the task role's DynamoDB access, then `{RESUME_COMMAND} {book}`",
             )
         return attempts, False
     # only now clear a deferral (this run is the retry): clearing it in the counting update
@@ -367,13 +371,13 @@ def claim_attempt(
             ConditionExpression="attribute_exists(cache_key)",
         )
     except Exception as e:  # noqa: BLE001 - the attempt IS counted; run it
-        logger.error(
-            "OBSERV queue.defer_clear_failed book=%s err=%s status=error - the attempt is "
-            "counted, but an old deferral may remain on the row; `%s %s` clears it",
-            book,
-            type(e).__name__,
-            RESUME_COMMAND,
-            book,
+        observe_error(
+            "queue",
+            "defer_clear_failed",
+            book=book,
+            err=type(e).__name__,
+            note="the attempt is counted, but an old deferral may remain on the row; "
+            f"`{RESUME_COMMAND} {book}` clears it",
         )
     return attempts, True
 

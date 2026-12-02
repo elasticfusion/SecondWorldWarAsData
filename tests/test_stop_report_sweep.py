@@ -95,7 +95,7 @@ def test_a_sweep_that_died_mid_report_is_retried_once_stale(
     assert len(sent) == 2 and _failed_list(table) == set()
 
 
-def test_one_bad_id_does_not_block_the_rest(trigger, table, monkeypatch, caplog):
+def test_one_bad_id_does_not_block_the_rest(trigger, table, monkeypatch):
     _deliveries(trigger, monkeypatch, [False, False, True])
     _fail_report(trigger, "a1")
     _fail_report(trigger, "a2")
@@ -108,7 +108,12 @@ def test_one_bad_id_does_not_block_the_rest(trigger, table, monkeypatch, caplog)
 
     monkeypatch.setattr(trigger, "_resend_failed_stop", flaky)
     assert trigger._sweep_failed_stop_reports() == 1
-    assert _failed_list(table) == {"a1"} and "OBSERV stop.resend_failed" in caplog.text
+    assert _failed_list(table) == {"a1"}
+    # logged, not sent: the alert channel may be what failed (the fixture captures observe_error)
+    assert any(
+        e == "resend_failed" and k.get("escalate") is False
+        for e, _n, k in trigger.alerts
+    )
 
 
 def test_the_stop_event_handler_does_not_fail_for_an_undelivered_alert(

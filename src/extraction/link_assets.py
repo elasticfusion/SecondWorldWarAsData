@@ -52,6 +52,21 @@ class LinkAsset:
     is_anchor: bool  # True for a same-document #fragment (intra-corpus navigation)
 
 
+def _link_failed(kind: str, exc: Exception, note: str) -> None:
+    """A link-asset step failed and a link/blacklist was lost: one counted warning per step kind
+    and error type."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "link_asset",
+        "step_failed",
+        key=(kind, type(exc).__name__),
+        step=kind,
+        reason=type(exc).__name__,
+        note=note,
+    )
+
+
 def _recognize_media_type(url: str) -> MediaType:
     """Detect the link target's media type from its path extension (offline). ``unsupported`` when
     no extension matches (e.g. an extensionless page or a bare ``#anchor``)."""
@@ -84,7 +99,13 @@ def _resolve_target(target: str, base_url: str) -> Optional[tuple]:
             if resolved.startswith(("http://", "https://")):
                 return (resolved, False)
         return None
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _link_failed(
+            "resolve_target",
+            e,
+            "a link target could not be resolved and is dropped; code defect in "
+            "_resolve_target, fix it and re-run the link-asset step for the book",
+        )
         return None
 
 
@@ -110,7 +131,12 @@ def extract_link_assets(content: str, base_url: str = "") -> List[LinkAsset]:
                 )
             )
     except Exception as e:  # noqa: BLE001
-        logger.debug("extract_link_assets skipped: %s", e)
+        _link_failed(
+            "extract",
+            e,
+            "link extraction stopped early, so later links of this content are not queued; "
+            "code defect in extract_link_assets, fix it and re-run the link-asset step",
+        )
     return out
 
 
@@ -208,7 +234,13 @@ def _safe_load_blacklist(loader) -> List[str]:
     """Load the license-rejection blacklist; [] on any error (fail-safe)."""
     try:
         return loader()
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _link_failed(
+            "load_blacklist",
+            e,
+            "the license-rejection blacklist could not be loaded, so previously rejected "
+            "links may be queued for review again; check the blacklist file / store",
+        )
         return []
 
 

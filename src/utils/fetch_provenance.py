@@ -133,7 +133,15 @@ def _table():
         region = aws.get("region", "us-east-1")
         return get_dynamo_table(name, region=region)
     except Exception as e:  # noqa: BLE001
-        logger.debug("fetch-provenance table unavailable: %s", e)
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "fetch_provenance",
+            "table_unavailable",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="check CACHE_TABLE / IAM; fetched content has no provenance row",
+        )
         return None
 
 
@@ -171,18 +179,21 @@ def _persist(record: Dict[str, Any], once: bool = False) -> bool:
     except Exception as e:  # noqa: BLE001 - recording must never block a fetch
         if type(e).__name__ == "ConditionalCheckFailedException":
             return False  # recorded by an earlier run
-        if (
-            once
-        ):  # a review item that was not stored: say so (it is queued again next run)
-            logger.warning(
-                "OBSERV fetch_provenance.write_failed provider=%s err=%s status=warn - the "
-                "review item was not stored; the next run queues it again. Check the task "
-                "role's DynamoDB access to the api-cache table",
-                str(record.get("provider"))[:40],
-                type(e).__name__,
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "fetch_provenance",
+            "write_failed",
+            key=(str(record.get("provider"))[:40], bool(once)),
+            provider=str(record.get("provider"))[:40],
+            reason=type(e).__name__,
+            note=(
+                "the review item was not stored; the next run queues it again. "
+                if once
+                else "this fetch has no provenance row. "
             )
-        else:
-            logger.debug("fetch-provenance persist skipped: %s", e)
+            + "check CACHE_TABLE / IAM (task role DynamoDB access to the api-cache table)",
+        )
         return False
 
 

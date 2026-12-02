@@ -39,6 +39,8 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 RECHECK_SOURCE = "find_recheck_v1"
@@ -101,11 +103,12 @@ def _save(fetch_event_id: str, record: Dict[str, Any]) -> bool:
         )
         return True
     except Exception as e:  # noqa: BLE001 - said; the find is checked again next run
-        logger.error(
-            "OBSERV find_recheck.state_not_saved err=%s status=error - the re-check result was "
-            "not stored, so the find is checked again next run. Check the task role's access to "
-            "the api-cache table",
-            type(e).__name__,
+        observe_error(
+            "find_recheck",
+            "state_not_saved",
+            err=type(e).__name__,
+            note="the re-check result was not stored, so the find is checked again next run. "
+            "Check the task role's access to the api-cache table",
         )
         return False
 
@@ -443,12 +446,18 @@ def run(config: Optional[Dict[str, Any]] = None, now: Optional[float] = None) ->
                 event["fetch_event_id"],
                 _retry(event, state, now, backoff, f"error: {type(e).__name__}"),
             )
-            logger.error(
-                "OBSERV find_recheck.error fetch_event_id=%s err=%s status=error - the find "
-                "was not re-checked; it is tried again after a day. See the traceback",
+            logger.warning(
+                "find_recheck traceback for %s",
                 clean_for_log(event.get("fetch_event_id"), 40),
-                type(e).__name__,
                 exc_info=True,
+            )
+            observe_error(  # per find; rate-limited per scope.event; the summary has the count
+                "find_recheck",
+                "error",
+                fetch_event_id=clean_for_log(event.get("fetch_event_id"), 40),
+                err=type(e).__name__,
+                note="the find was not re-checked; it is tried again after a day. See the "
+                "traceback logged just before this line",
             )
     checked = sum(counts.values()) - counts[FAILED]
     logger.log(

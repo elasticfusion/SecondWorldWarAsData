@@ -28,6 +28,8 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 DEPICTED = "depicted"
@@ -140,22 +142,26 @@ def store(map_file: Path, depicted: Any, prov: Dict[str, Any]) -> bool:
     try:
         record = json.loads(map_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        logger.error(
-            "OBSERV map_depicted.read_failed map=%s err=%s status=error - the vision answer "
-            "was not stored, so the map is asked about again next run. Check the Map record",
-            map_file.name,
-            type(e).__name__,
+        observe_error(
+            "map_depicted",
+            "read_failed",
+            map=map_file.name,
+            err=type(e).__name__,
+            note="the vision answer was not stored, so the map is asked about again next run. "
+            "Check the Map record (restore its previous S3 version if it is corrupt)",
         )
         return False
     if not isinstance(record, dict):
         return False
     if write_json_with_lock(map_file, apply(record, depicted, prov), entity="maps"):
         return True
-    logger.error(
-        "OBSERV map_depicted.write_blocked map=%s status=error - the schema guard refused the "
-        "Map record, so the vision answer is not stored and the map is asked about again next "
-        "run. Fix the record's schema errors (see the guard's log line)",
-        map_file.name,
+    observe_error(
+        "map_depicted",
+        "write_blocked",
+        map=map_file.name,
+        note="the schema guard refused the Map record, so the vision answer is not stored and "
+        "the map is asked about again next run. Fix the record's schema errors (see the "
+        "guard's log line)",
     )
     return False
 

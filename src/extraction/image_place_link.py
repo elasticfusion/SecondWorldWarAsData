@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 
@@ -100,6 +100,19 @@ def _grok_is_terrain(caption: str, grok_client: Any) -> Tuple[bool, str]:
         return (False, "grok-error")
 
 
+def _link_failed(kind: str, exc: Exception, note: str) -> None:
+    """A place-link step failed and its data was lost or skipped: one counted warning per step
+    kind and error type."""
+    observe_warn_counted(
+        "image_place",
+        "step_failed",
+        key=(kind, type(exc).__name__),
+        step=kind,
+        reason=type(exc).__name__,
+        note=note,
+    )
+
+
 def _clean_place(raw: str) -> str:
     """Trim a captured place tail to a clean place phrase: cut at a comma / sentence / trailing
     prose cue (dates, 'looking inland', 'during'...), strip leading articles + generic 'port of'
@@ -139,7 +152,12 @@ def parse_caption_place_names(caption: str) -> List[str]:
                 out.append(cand)
                 seen.add(key)
     except Exception as e:  # noqa: BLE001
-        logger.debug("parse_caption_place_names skipped: %s", e)
+        _link_failed(
+            "parse_caption",
+            e,
+            "a caption's place names were not parsed, so that image is not linked to a place; "
+            "code defect in parse_caption_place_names, fix it and re-run the image-place step",
+        )
     return out
 
 
@@ -197,8 +215,11 @@ def _resolve_or_create_place(
             logger.info("OBSERV image_place.created place=%s", place_name)
         return pf
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV image_place.error place=%s reason=%s", place_name, str(e)[:120]
+        _link_failed(
+            "create_place",
+            e,
+            "the place for an image caption was not created, so those images stay unlinked; "
+            "check the places directory (permissions/space) and re-run the image-place step",
         )
         return None
 
@@ -219,7 +240,13 @@ def _read_place_id(place_file: Path) -> Optional[str]:
 
         rec = _json.loads(place_file.read_text(encoding="utf-8"))
         return rec.get("PlaceID") if isinstance(rec, dict) else None
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _link_failed(
+            "read_place_id",
+            e,
+            "a place file could not be read, so its image is not linked; repair or remove the "
+            "unreadable place file and re-run the image-place step",
+        )
         return None
 
 
@@ -233,11 +260,23 @@ def _find_image_record_by_url(images_dir: Path, url: str) -> Optional[Path]:
                 continue
             try:
                 rec = _json.loads(imf.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                _link_failed(
+                    "read_image_record",
+                    e,
+                    "an image record could not be read while linking, so it can be skipped; "
+                    "repair or remove the unreadable file in images/",
+                )
                 continue
             if isinstance(rec, dict) and (rec.get("url") or "") == url:
                 return imf
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _link_failed(
+            "scan_images",
+            e,
+            "the images directory could not be scanned, so the image is not linked; check the "
+            "images directory and re-run the image-place step",
+        )
         return None
     return None
 
@@ -321,8 +360,11 @@ def _append_place_image(
         )
         return True
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV image_place.error place=%s reason=%s", place_file.name, str(e)[:120]
+        _link_failed(
+            "append_image",
+            e,
+            "an image was not added to its place record, so the place lacks that image; check "
+            "the places directory and re-run the image-place step",
         )
         return False
 
@@ -380,7 +422,13 @@ def _safe_load_index(places_dir: Path, loader) -> Dict[str, str]:
     """Load the places index via the canonical pipeline loader; {} on any error (fail-safe)."""
     try:
         return loader(places_dir) or {}
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _link_failed(
+            "load_places_index",
+            e,
+            "the places index could not be loaded, so existing places are not matched and "
+            "duplicates may be created; fix the error and re-run the image-place step",
+        )
         return {}
 
 
@@ -388,7 +436,13 @@ def _section_book_pair(sf: Path) -> Optional[Tuple[str, str]]:
     """(book_lower, SourceSectionID) from a source_section file, or None (skip). Fail-safe."""
     try:
         rec = json.loads(sf.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _link_failed(
+            "read_section",
+            e,
+            "a source_section file could not be read, so images of its book may lack a source "
+            "section; repair or remove the unreadable file",
+        )
         return None
     if not isinstance(rec, dict):
         return None
@@ -412,7 +466,12 @@ def _build_book_section_index(out: Path) -> Dict[str, str]:
             if pair:
                 out_map.setdefault(pair[0], pair[1])
     except Exception as e:  # noqa: BLE001
-        logger.debug("book->section index skipped: %s", e)
+        _link_failed(
+            "section_index",
+            e,
+            "the book->section index could not be built, so image places carry no source "
+            "section; fix the error and re-run the image-place step",
+        )
     return out_map
 
 

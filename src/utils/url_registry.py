@@ -78,6 +78,21 @@ class UrlRecord:
     http_status: Optional[int] = None  # last live/terminal HTTP code (future filtering)
 
 
+def _obs(event: str, where: str, exc: Exception, note: str) -> None:
+    """One counted warning per (event, where, error type): the registry is a dedup/politeness
+    layer, so a failing call is repeated per URL and must not page per URL."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "url_registry",
+        event,
+        key=(where, type(exc).__name__),
+        where=where,
+        reason=type(exc).__name__,
+        note=note,
+    )
+
+
 def _url_key(clean: str) -> str:
     return f"{_KEY_PREFIX}{hashlib.sha256(clean.encode('utf-8')).hexdigest()}"
 
@@ -128,7 +143,13 @@ def _resolve_table():
             region = os.environ.get("AWS_REGION", "us-east-1")
             return boto3.resource("dynamodb", region_name=region).Table(name)
         except Exception as e:  # noqa: BLE001
-            logger.debug("url_registry CACHE_TABLE resolve failed: %s", e)
+            _obs(
+                "table_unavailable",
+                "resolve_cache_table",
+                e,
+                "the review Lambda cannot reach CACHE_TABLE, so domain exclusions are not "
+                "applied; check the CACHE_TABLE env var and the Lambda role's DynamoDB access",
+            )
             return None
     return _table()
 
@@ -167,9 +188,16 @@ def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> b
         return False
 
 
+class DenylistUnreadable(RuntimeError):
+    """The site-level denylist could not be read: whether the domain is excluded is unknown."""
+
+
 def is_domain_excluded(url_or_host: str) -> bool:
-    """True iff the URL's host is on the persistent site-level denylist. Fail-safe (False on error
-    / no table / no host)."""
+    """True iff the URL's host is on the persistent site-level denylist. No table (local/test) or no
+    host -> False. A read ERROR raises ``DenylistUnreadable`` (counted as a DynamoDB failure, so a
+    lasting outage stops the run): an unknown answer is neither "excluded" (which records the URL
+    as searched) nor "allowed" (which fetches an excluded site). ``decide`` defers the URL.
+    """
     host = _host_of(url_or_host)
     if not host:
         return False
@@ -178,10 +206,11 @@ def is_domain_excluded(url_or_host: str) -> bool:
         return False
     try:
         item = table.get_item(Key={"cache_key": _excludedomain_key(host)}).get("Item")
-        return bool(item)
     except Exception as e:  # noqa: BLE001
-        logger.debug("is_domain_excluded check failed for %s: %s", host, e)
-        return False
+        service_outage.dynamodb_failed("domain_denylist", e)
+        raise DenylistUnreadable(host) from e
+    service_outage.ok("dynamodb")
+    return bool(item)
 
 
 def _table():
@@ -197,7 +226,13 @@ def _table():
         region = aws.get("region", "us-east-1")
         return get_dynamo_table(name, region=region)
     except Exception as e:  # noqa: BLE001
-        logger.debug("URL registry table unavailable: %s", e)
+        _obs(
+            "table_unavailable",
+            "table",
+            e,
+            "the URL registry is OFF for this run: fetches are not deduplicated or rate-limited "
+            "and repeat; check CACHE_TABLE / IAM and the aws config",
+        )
         return None
 
 
@@ -208,7 +243,13 @@ def _load_raw(table, clean: str) -> Tuple[Optional[UrlRecord], str]:
     try:
         item = table.get_item(Key={"cache_key": _url_key(clean)}).get("Item")
     except Exception as e:  # noqa: BLE001
-        logger.debug("URL registry read failed: %s", e)
+        _obs(
+            "read_failed",
+            "load",
+            e,
+            "a registry read failed, so the URL is treated as unseen and may be fetched again; "
+            "check CACHE_TABLE / IAM (dynamodb:GetItem)",
+        )
         return None, ""
     if not item:
         return None, ""
@@ -267,16 +308,18 @@ def decide(url: str) -> Tuple[str, Optional[UrlRecord]]:
       SKIP_KNOWN       -> already searched/dead; reuse record's verdict (record given).
       DEFER_INPROGRESS -> another task is fetching it now; caller retries later.
       DEFER_DOMAIN     -> domain in politeness cooldown; caller retries later.
-    Fail-safe: a non-clean URL is SKIP_KNOWN (never fetched); any error -> GO (allow).
+    Fail-safe: a non-clean URL is SKIP_KNOWN (never fetched); an unreadable denylist ->
+    DEFER_DOMAIN (asked again later, never recorded); a registry read error -> GO (allow).
     """
     clean = clean_url(url)
     if not clean:
         return SKIP_KNOWN, None
-    if is_domain_excluded(clean):
-        return (
-            SKIP_KNOWN,
-            None,
-        )  # site-level denylist: never search/re-search this domain
+    try:
+        if is_domain_excluded(clean):
+            # site-level denylist: never search/re-search this domain
+            return SKIP_KNOWN, None
+    except DenylistUnreadable:
+        return DEFER_DOMAIN, None
     table = _table()
     if table is None:
         return GO, None  # local/test: no coordination, just proceed
@@ -343,10 +386,18 @@ def claim(url: str) -> bool:
             _stamp_domain(table, clean, now)
             logger.info("Reclaimed stale in_progress URL claim: %s", clean)
             return True
-        except (
-            Exception
-        ):  # noqa: BLE001 - another task reclaimed first (condition failed)
-            return False
+        except Exception as e:  # noqa: BLE001
+            if not _is_conditional_failure(e):
+                # not a lost race: a throttle/5xx/timeout. Deferred to the next run, counted.
+                service_outage.dynamodb_failed("url_claim", e)
+                _obs(
+                    "claim_failed",
+                    "reclaim",
+                    e,
+                    "a stale URL claim could not be reclaimed (DynamoDB error, not a lost "
+                    "race); the URL is retried next run; check CACHE_TABLE / IAM",
+                )
+            return False  # condition failed: another task reclaimed first
     return False
 
 
@@ -355,14 +406,12 @@ def _is_conditional_failure(e: Exception) -> bool:
     exists / optimistic-lock mismatch) — distinguished from a transient error so a
     throttle/5xx is never misread as 'claim lost'. Typed-first (botocore ClientError
     error Code), name-fallback for test doubles."""
-    code = ""
+    from src.utils.record_lock import condition_failed
+
     try:
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-    except Exception:  # noqa: BLE001
-        code = ""
-    return code == "ConditionalCheckFailedException" or (
-        "ConditionalCheckFailed" in type(e).__name__
-    )
+        return condition_failed(e) or "ConditionalCheckFailed" in type(e).__name__
+    except Exception:  # noqa: BLE001 - a malformed response attribute: judge by name
+        return "ConditionalCheckFailed" in type(e).__name__
 
 
 def _stamp_domain(table, clean: str, now: int) -> None:
@@ -458,14 +507,25 @@ def should_fetch_content(url: str) -> bool:
     window (decide() -> SKIP_KNOWN) — so e.g. two UNMERGED "George Patton" person records
     don't each re-render the same Grokipedia page; the second is skipped. Returns True on
     GO or any DEFER/error (fail-safe: prefer a fetch over silently dropping enrichment —
-    DEFER politeness cooldown does not apply to these stable first-party endpoints).
+    DEFER politeness cooldown does not apply to these stable first-party endpoints, and an
+    unreadable denylist (DEFER_DOMAIN) does not stop them either: the denylist names third-party
+    sites, not Wikipedia/Grokipedia).
 
     Callers that fetch should call finalize_searched(url, ...) afterwards so the next
     duplicate is skipped."""
     try:
         action, _rec = decide(url)
         return action != SKIP_KNOWN
-    except Exception:  # noqa: BLE001 - never block enrichment
+    except Exception as e:  # noqa: BLE001 - never block enrichment
+        # Fail OPEN on purpose: dropping first-party enrichment costs data, a repeated fetch
+        # costs one request. Observed so a registry that is down is visible.
+        _obs(
+            "should_fetch_failed",
+            "should_fetch_content",
+            e,
+            "the dedup check failed, so the content is fetched again (duplicates possible); "
+            "check CACHE_TABLE / IAM",
+        )
         return True
 
 

@@ -413,7 +413,7 @@ def test_a_slow_failing_emergency_sync_is_not_retried(monkeypatch, caplog):
         monkeypatch, [RuntimeError("slow"), None], took=ee.EMERGENCY_RETRY_IF_UNDER_S
     )
     assert ee._emergency_sync() is False and len(calls) == 1
-    assert "OBSERV phase.emergency_sync_failed attempt=1" in caplog.text
+    assert "OBSERV phase.emergency_sync_failed status=error attempt=1" in caplog.text
 
 
 def test_an_emergency_sync_that_fails_twice_reports_unsynced(monkeypatch):

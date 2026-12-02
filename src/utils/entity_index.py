@@ -153,9 +153,20 @@ def _read_json(filepath: Path, failed: List[str]) -> Any:
         return None
 
 
-def _say_failures(where: str, failed: List[str]) -> None:
+class EntityIndexIncomplete(RuntimeError):
+    """The name index has holes (records that could not be read): building on it would mint
+    duplicate ULIDs, so the build stops instead of returning a partial index."""
+
+
+def _say_failures(where: str, failed: List[str], fatal: bool = True) -> None:
     """ONE alert per index build that could not read some records: those names are missing from
     the index, so find-or-create would mint a DUPLICATE entity (a new ULID) for each of them.
+
+    ``fatal``: raise ``EntityIndexIncomplete`` after the alert when a record failed for a reason
+    other than corruption. A corrupt record is already reported through the corrupt-record path
+    (the book is held at the end of the run), so it keeps the partial index; a transient read
+    error (OSError, S3) has no such hold and would silently mint duplicates. ``fatal=False`` is
+    for the index.json read, which falls back to a complete rebuild from the listing.
     """
     if not failed:
         return
@@ -174,6 +185,10 @@ def _say_failures(where: str, failed: List[str]) -> None:
             "dedup step if duplicates were already created"
         ),
     )
+    if fatal and any(not f.endswith(":corrupt") for f in failed):
+        raise EntityIndexIncomplete(
+            f"{len(failed)} record(s) unreadable under {where}; first: {failed[0][:120]}"
+        )
 
 
 def _name_and_id_from_file(
@@ -198,7 +213,9 @@ def _build_from_index_json(
     try:
         raw = json.loads(index_file.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
-        _say_failures(str(index_file), [f"{index_file.name}:{type(e).__name__}"])
+        _say_failures(
+            str(index_file), [f"{index_file.name}:{type(e).__name__}"], fatal=False
+        )
         return _build_from_filenames(entity_dir, id_field)
 
     index: Dict[str, str] = {}
@@ -281,7 +298,11 @@ def build_name_index_s3(
     except s3_client.exceptions.NoSuchKey:
         pass  # no index yet: the listing below is the index
     except Exception as e:  # noqa: BLE001 - fall back to the listing, said
-        _say_failures(f"s3://{bucket}/{index_key}", [f"index.json:{type(e).__name__}"])
+        _say_failures(
+            f"s3://{bucket}/{index_key}",
+            [f"index.json:{type(e).__name__}"],
+            fatal=False,  # the listing below rebuilds the index
+        )
 
     # Fall back to listing keys
     return _build_from_s3_listing(s3_client, bucket, prefix, id_field)

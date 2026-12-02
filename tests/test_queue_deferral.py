@@ -373,7 +373,7 @@ def test_the_sigterm_alert_says_what_happens_next(phase3, monkeypatch):
     )
     real = ee._give_back_own_attempt
     monkeypatch.setattr(
-        ee, "_give_back_own_attempt", lambda: order.append("give_back") or real()
+        ee, "_give_back_own_attempt", lambda **k: order.append("give_back") or real(**k)
     )
     ee._claim_enrich_attempt()
     with pytest.raises(SystemExit):

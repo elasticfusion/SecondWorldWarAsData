@@ -14,6 +14,7 @@ from src.json_schemas import EVENT_SCHEMA
 from src.utils.json_validator import _fix_invalid_ulids
 from src.schemas import ULID_PATTERN
 
+from src.utils.observe import observe_error
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.paragraph_numbers import paragraph_key
 
@@ -605,8 +606,11 @@ def _write_processing_summary(parsed_data: dict) -> None:
         f.write(json.dumps(summary) + "\n")
 
 
-def _save_event_output(response: dict, parsed_file: Path, output_dir: Path) -> Path:
-    """Save event extraction output to file."""
+def _save_event_output(
+    response: dict, parsed_file: Path, output_dir: Path
+) -> Optional[Path]:
+    """Save event extraction output to file. None when the schema guard BLOCKED the write (the
+    event is not on disk: never report it as saved)."""
     output_file = output_dir / parsed_file.name.replace("-parsed.json", "-event.json")
     from src.utils.file_lock import write_json_with_lock
 
@@ -624,14 +628,18 @@ def _save_event_output(response: dict, parsed_file: Path, output_dir: Path) -> P
         _observe_coverage(response, parsed_file)
         _emit_source_section_safe(response, parsed_file, output_dir)
     else:
-        logger.warning(
-            "Event write BLOCKED for %s — skipping its source_section to avoid a dangling ref",
-            output_file.name,
+        observe_error(
+            "events",
+            "save_blocked",
+            note="the schema guard blocked this chapter's event record (see the BLOCKED line "
+            "above for the field), so it is NOT saved and its source_section was skipped; fix "
+            "the cause and re-run Phase 2 event extraction for the book",
+            event_id=(response.get("Event", {}) or {}).get("EventID") or "?",
+            file=output_file.name,
+            persisted=0,
+            book=current_book.get() or parsed_file.parent.name,
         )
-        logger.info(
-            "OBSERV events.extract event_id=%s status=blocked persisted=0",
-            (response.get("Event", {}) or {}).get("EventID") or "?",
-        )
+        return None
     return output_file
 
 
@@ -663,8 +671,6 @@ def _observe_coverage(response: dict, parsed_file: Path) -> None:
         len(missing),
     )
     if share < _MIN_COVERAGE:
-        from src.utils.observe import observe_error
-
         observe_error(
             "events",
             "coverage_low",
@@ -1055,19 +1061,19 @@ def _validate_paragraph_range(response: dict, parsed_data: dict, attempt: int) -
     # A few stray refs are tolerable; a MAJORITY out-of-range is a hallucinated response.
     if frac < 0.5:
         return
-    try:
-        logger.warning(
-            "OBSERV events.paragraph_range_invalid status=error attempt=%d out_of_range=%d/%d "
-            "max_valid=%d sample=%s — rejecting + resubmitting (hallucinated paragraph_numbers "
-            "would starve entity extraction)",
-            attempt + 1,
-            len(out_of_range),
-            len(nums),
-            max_valid,
-            out_of_range[:5],
-        )
-    except Exception:  # noqa: BLE001
-        pass
+    # escalate=False: each attempt is resubmitted; the exhausted retry loop alerts
+    # events.validation_failed (_handle_validation_failure) for a chapter that never passes.
+    observe_error(
+        "events",
+        "paragraph_range_invalid",
+        escalate=False,
+        note="rejecting + resubmitting: hallucinated paragraph_numbers would starve entity "
+        "extraction. If every attempt fails, re-run Phase 2 event extraction for the book",
+        attempt=attempt + 1,
+        out_of_range=f"{len(out_of_range)}/{len(nums)}",
+        max_valid=max_valid,
+        sample=out_of_range[:5],
+    )
     raise ValidationError(
         f"paragraph_numbers out of range: {len(out_of_range)} of {len(nums)} cited numbers "
         f"are not among the {len(valid)} paragraphs provided (valid range 1..{max_valid}). "
@@ -1211,6 +1217,8 @@ def _save_accepted(response, parsed_file, output_dir, attempt, grok_client, aske
     asked as), so a re-run of the chapter
     is served it instead of re-asking - and re-rejecting - the first answer."""
     output_file = _save_event_output(response, parsed_file, output_dir)
+    if output_file is None:
+        return None  # blocked (alerted): never cache an answer that was not saved
     if attempt > 0:
         logger.info(f"  Validation passed on attempt {attempt + 1}")
         _cache_answer(grok_client, *asked)
@@ -1344,8 +1352,6 @@ def _split_after_low_coverage(
         out, error = None, e
     if out:
         return out
-    from src.utils.observe import observe_error
-
     observe_error(
         "events",
         "coverage_unrecoverable",
@@ -1429,8 +1435,17 @@ def _handle_validation_failure(
         ulid_error = f"does not match '{ULID_PATTERN}'" in e.message
         return None, _build_retry_prompt(prompt, error_msg, ulid_error)
 
-    logger.error(f"  Validation failed after {max_retries} attempts")
-    logger.error(f"  Final error: {e.message}")
+    observe_error(
+        "events",
+        "validation_failed",
+        note="this chapter's event extraction failed validation on every attempt and its "
+        "events were NOT saved; clear the chapter's events cache and re-run Phase 2 event "
+        "extraction for the book",
+        file=parsed_file.name,
+        attempts=max_retries,
+        path=str(getattr(e, "json_path", ""))[:120],
+        book=current_book.get() or parsed_file.parent.name,
+    )
     raise ValueError(
         f"JSON validation failed after {max_retries} attempts: {e.message}"
     ) from e

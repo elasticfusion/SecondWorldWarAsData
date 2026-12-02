@@ -76,8 +76,11 @@ group; equipment_images; noaa_weather.
 | 8 | `noaa_weather` | NOAA GHCND observations | `api.noaa_api_token` non-empty and `output/weather` exists (`P3:945`) |
 
 `_run_step` (`P3:821`) wraps every step except geocode. It records `{enriched, status[, error]}` in
-`source_stats`, logs `OBSERV phase3.step name=<n> enriched=<c> status=ok|error`, and never lets one
-step abort the phase. A raising step is logged with `exc_info`.
+`source_stats`, logs `OBSERV phase3.step_start name=<n>` and then `OBSERV phase3.step name=<n>
+enriched=<c> outcome=ok|pending warnings=<w> errors=<e> seconds=<s>` (status=warn when nothing was
+enriched but errors were logged, or the step returned something other than a count), and never lets
+one step abort the phase. A raising step is logged with `exc_info` and a status=error step line that
+is not sent on its own: the run's failure alert names the step.
 
 After the steps: `log_cache_stats`, the optional batch submit and re-run (section 5), `close_session`,
 then `output/.phase_results.json` (`enriched`, `entity_counts` for people, people_groups, places, dates,

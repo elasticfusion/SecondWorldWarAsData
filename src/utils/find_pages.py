@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 S3_PREFIX = "find-pages"
@@ -118,14 +120,15 @@ def _with_retry(what: str, write) -> bool:
             err = type(e).__name__
             if attempt < _WRITE_ATTEMPTS:
                 time.sleep(_RETRY_BASE_S * attempt)
-    logger.error(
-        "OBSERV find_pages.write_failed what=%s err=%s attempts=%d status=error - not kept (a "
-        "find's page: its approval gives Phase 0 only the URL and summary; a photo: it is not "
-        "attached). Check the task role's s3:PutObject on find-pages/ and unscanned/ in the data "
-        "bucket",
-        what,
-        err,
-        _WRITE_ATTEMPTS,
+    observe_error(
+        "find_pages",
+        "write_failed",
+        what=what,
+        err=err,
+        attempts=_WRITE_ATTEMPTS,
+        note="not kept (a find's page: its approval gives Phase 0 only the URL and summary; a "
+        "photo: it is not attached). Check the task role's s3:PutObject on find-pages/ and "
+        "unscanned/ in the data bucket",
     )
     return False
 

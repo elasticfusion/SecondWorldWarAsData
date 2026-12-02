@@ -36,6 +36,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 S3_PREFIX = "corpus-links"
@@ -308,13 +310,13 @@ def _write(store: Any, path: str, data: Dict[str, Any]) -> bool:
 
 
 def _write_failed(what: str, path: str, e: Exception) -> None:
-    logger.error(
-        "OBSERV corpus_links.%s_failed path=%s err=%s status=error - the citation index is "
-        "incomplete until the book's next Phase 3 run. Check the task role's s3:PutObject / "
-        "s3:DeleteObject on corpus-links/ in the data bucket",
-        what,
-        path[:160],
-        type(e).__name__,
+    observe_error(
+        "corpus_links",
+        f"{what}_failed",
+        path=path[:160],
+        err=type(e).__name__,
+        note="the citation index is incomplete until the book's next Phase 3 run. Check the "
+        "task role's s3:PutObject / s3:DeleteObject on corpus-links/ in the data bucket",
     )
 
 

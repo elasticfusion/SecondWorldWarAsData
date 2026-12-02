@@ -536,12 +536,15 @@ def _delete_infected(r, outcome, s3_client, bucket: str, prod: str) -> None:
         Exception
     ) as e:  # noqa: BLE001 - said; it stays in unscanned/, never promoted
         deleted = False
-        logger.error(
-            "OBSERV av.infected_delete_failed key=%s err=%s status=error - it stays in "
-            "unscanned/ (never promoted); the next drain tries again. Check the role's "
-            "s3:DeleteObject on unscanned/",
-            r.key,
-            type(e).__name__,
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "av",
+            "infected_delete_failed",
+            key=r.key,
+            err=type(e).__name__,
+            note="it stays in unscanned/ (never promoted); the next drain tries again. Check "
+            "the role's s3:DeleteObject on unscanned/",
         )
     outcome.quarantined_keys.append(r.key)
     logger.error(
@@ -561,12 +564,15 @@ def _mark_infected(s3_client, bucket: str, prod: str, signature: str) -> bool:
         s3_client.put_object(Bucket=bucket, Key=infected_marker(prod), Body=body)
         return True
     except Exception as e:  # noqa: BLE001 - said; the record keeps a dangling entry
-        logger.error(
-            "OBSERV av.infected_marker_failed key=%s err=%s status=error - the record that "
-            "names this file is not cleaned up. Remove its entry by hand "
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "av",
+            "infected_marker_failed",
+            key=prod,
+            err=type(e).__name__,
+            note="the record that names this file is not cleaned up. Remove its entry by hand "
             "(scripts/retract_photo.py for a photo)",
-            prod,
-            type(e).__name__,
         )
         return False
 
@@ -751,6 +757,12 @@ def _list_unscanned_keys(s3_client, bucket: str) -> list:
     return keys
 
 
+def _s3_missing(e: BaseException) -> bool:
+    """True for an S3 "no such key" (404) error: an expected absence, not a failure."""
+    code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
+    return str(code) in ("404", "NoSuchKey", "NotFound")
+
+
 def _acquire_drain_lock(s3_client, bucket: str) -> bool:
     """Single-drainer S3 lock: conditional-ish put of a lock marker. If a FRESH marker exists,
     another drainer holds it -> skip (return False, loud). A marker older than the TTL is stale and
@@ -769,10 +781,18 @@ def _acquire_drain_lock(s3_client, bucket: str) -> bool:
         logger.warning(
             "OBSERV av.drain_lock_stale age_s=%d status=warn (reclaiming)", int(age)
         )
-    except (
-        Exception
-    ):  # noqa: BLE001 - no marker (expected) -> acquire  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    except Exception as e:  # noqa: BLE001 - no marker (expected) -> acquire; else said
+        if not _s3_missing(e):
+            from src.utils.observe import observe_warn
+
+            observe_warn(
+                "av",
+                "drain_lock_check_failed",
+                err=type(e).__name__,
+                note="the drain lock could not be read, so this drain goes ahead without it "
+                "(an overlap only repeats a scan). Check the drainer role's s3:GetObject/"
+                "ListBucket on av-scan/",
+            )
     try:
         s3_client.put_object(
             Bucket=bucket, Key=_DRAIN_LOCK_KEY, Body=str(_time.time()).encode()
@@ -788,10 +808,17 @@ def _acquire_drain_lock(s3_client, bucket: str) -> bool:
 def _release_drain_lock(s3_client, bucket: str) -> None:
     try:
         s3_client.delete_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
-    except (
-        Exception
-    ):  # noqa: BLE001 - best effort; TTL reclaims it otherwise  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    except Exception as e:  # noqa: BLE001 - best effort; the TTL reclaims it, but said
+        from src.utils.observe import observe_warn
+
+        observe_warn(
+            "av",
+            "drain_lock_release_failed",
+            err=type(e).__name__,
+            note=f"the drain lock was not released: the next drains skip until it is "
+            f"{_DRAIN_LOCK_TTL // 60} min old. Delete {_DRAIN_LOCK_KEY} in the bucket, and "
+            "check the role's s3:DeleteObject on av-scan/",
+        )
 
 
 def _rotated(keys: list) -> list:
@@ -857,12 +884,16 @@ def drain_unscanned(
             agg.quarantined_keys.extend(out.quarantined_keys)
             if not (out.clean_keys or out.quarantined_keys):
                 agg.more = False  # ClamAV decided nothing: do not keep launching scans
-                logger.error(
-                    "OBSERV av.drain_no_verdict keys=%d left=%d status=error - the ClamAV task "
-                    "returned no verdict for a whole chunk; the drain stops (the 15-minute "
-                    "schedule tries again). Check the AvScanTaskDef task's logs and its signature DB",
-                    len(chunk),
-                    len(keys) - i - len(chunk),
+                from src.utils.observe import observe_error
+
+                observe_error(
+                    "av",
+                    "drain_no_verdict",
+                    keys=len(chunk),
+                    left=len(keys) - i - len(chunk),
+                    note="the ClamAV task returned no verdict for a whole chunk; the drain "
+                    "stops (the 15-minute schedule tries again). Check the AvScanTaskDef "
+                    "task's logs and its signature DB",
                 )
                 break
         agg.scanned = bool(agg.results)

@@ -25,6 +25,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.utils import find_queue
 from src.utils import fetch_provenance as fp
 
+from src.utils.observe import observe_error, url_for_alert
+
 logger = logging.getLogger(__name__)
 
 # the resolver's source label -> the provider the find is queued under (one per finder, so a
@@ -236,12 +238,13 @@ def _provider_for(source: str, url: str) -> Optional[str]:
     provider = SOURCE_PROVIDER.get(source)
     if provider is not None and not _NOT_A_PAGE.search(url or ""):
         return provider
-    logger.error(
-        "OBSERV bib_finds.not_a_find source=%r url=%r status=error - not queued: the source "
-        "has no find provider, or the URL is an API address and not the item's page. Fix "
-        "the finder (bibliography_finds.SOURCE_PROVIDER)",
-        find_queue.clean_for_log(source, 40),
-        find_queue.clean_for_log(url, 120),
+    observe_error(  # per find; rate-limited per scope.event
+        "bib_finds",
+        "not_a_find",
+        source=find_queue.clean_for_log(source, 40),
+        url=find_queue.clean_for_log(url_for_alert(url), 120),
+        note="not queued: the source has no find provider, or the URL is an API address and "
+        "not the item's page. Fix the finder (bibliography_finds.SOURCE_PROVIDER)",
     )
     return None
 
@@ -329,11 +332,12 @@ def finds_index() -> Optional[Dict[str, List[Dict[str, Any]]]]:
 
     events, errors = fetch_review.load_events()
     if errors:
-        logger.error(
-            "OBSERV bib_finds.index_unreadable errors=%d status=error - bibliography finds are "
-            "not reconciled this run (a failed read would look like no finds). Check the task "
-            "role's DynamoDB read access to the api-cache table",
-            errors,
+        observe_error(
+            "bib_finds",
+            "index_unreadable",
+            errors=errors,
+            note="bibliography finds are not reconciled this run (a failed read would look "
+            "like no finds). Check the task role's DynamoDB read access to the api-cache table",
         )
         return None
     out: Dict[str, List[Dict[str, Any]]] = {}

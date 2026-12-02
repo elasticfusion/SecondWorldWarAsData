@@ -14,7 +14,6 @@ It REUSES the existing needs-review off-ramp pattern (cf. ``src/ingestion/review
 ``people/review_queue.json`` with ``category='recall-gap'`` for operator triage.
 """
 
-import json
 import logging
 import re
 from pathlib import Path
@@ -71,6 +70,22 @@ _RANKS = [
 
 # Rank alternation, longest-first so "Lieutenant Colonel" wins over "Lieutenant". Each inter-word
 # space tolerates an abbreviation period ("Lt. Col."); a trailing period on the rank is optional too.
+def _gap_check_failed(kind: str, exc: Exception) -> None:
+    """The recall-gap check failed and is OFF for that call (and, for a systematic error, the whole
+    run): one counted warning per step kind and error type."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "recall_gap",
+        "check_failed",
+        key=(kind, type(exc).__name__),
+        step=kind,
+        reason=type(exc).__name__,
+        note="the people recall-gap check did not run, so missed people go unflagged; this is a "
+        "code defect in src/extraction/recall_gap.py, fix it and re-run Phase 2 for the book",
+    )
+
+
 def _rank_pattern(rank: str) -> str:
     words = rank.split()
     return r"\.?\s+".join(re.escape(w) for w in words)
@@ -98,7 +113,7 @@ def find_rank_anchored_mentions(text: str) -> List[str]:
                 seen[key] = phrase
         return list(seen.values())
     except Exception as e:  # noqa: BLE001 - detection must never break extraction
-        logger.debug("find_rank_anchored_mentions skipped: %s", e)
+        _gap_check_failed("find_mentions", e)
         return []
 
 
@@ -109,7 +124,7 @@ def _extracted_name_keys(extracted_people: List[dict]) -> set:
         for person in extracted_people or []:
             keys.update(_person_name_keys(person))
     except Exception as e:  # noqa: BLE001
-        logger.debug("_extracted_name_keys skipped: %s", e)
+        _gap_check_failed("name_keys", e)
     return keys
 
 
@@ -167,7 +182,7 @@ def detect_recall_gaps(text: str, extracted_people: List[dict]) -> List[str]:
         extracted_keys = _extracted_name_keys(extracted_people)
         return [m for m in mentions if not _mention_resolved(m, extracted_keys)]
     except Exception as e:  # noqa: BLE001
-        logger.debug("detect_recall_gaps skipped: %s", e)
+        _gap_check_failed("detect", e)
         return []
 
 
@@ -235,7 +250,7 @@ def record_people_recall_gaps(
         )
         return len(gaps)
     except Exception as e:  # noqa: BLE001 - recall-gap review must never fail the run
-        logger.debug("record_people_recall_gaps skipped for %s: %s", event_id, e)
+        _gap_check_failed("record", e)
         return 0
 
 
@@ -250,5 +265,6 @@ def _text_from_sub_event(sub_event: Optional[dict]) -> str:
         if isinstance(fulltext, str):
             return fulltext
         return ""
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _gap_check_failed("sub_event_text", e)
         return ""

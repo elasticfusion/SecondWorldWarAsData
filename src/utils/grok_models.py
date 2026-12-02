@@ -95,11 +95,18 @@ def stop_run(cls: type, where: str, detail: str) -> None:
                 "until": _time.time() + TRANSIENT_STOP_SECONDS,
             }
     if first:
-        logger.error(
-            "OBSERV grok.run_stopped status=error kind=%s where=%s detail=%s",
-            cls.__name__,
-            where,
-            detail[:200],
+        from src.utils.observe import observe_error
+
+        # escalate=False: the ECS wrapper's "<phase> FAILED" notice for the exit code is the alert
+        observe_error(
+            "grok",
+            "run_stopped",
+            escalate=False,
+            kind=cls.__name__,
+            where=where,
+            detail=detail[:200],
+            note="Grok calls are stopped for this process (funding or connectivity): top up at "
+            "https://console.x.ai or restore the network; the book resumes on its own",
         )
     raise cls(f"{where}: {detail}")
 

@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Set
 from urllib.parse import urlparse
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 PROVIDER = "map-find"
@@ -256,10 +258,12 @@ def apply_approved(output_dir: Path, ext_config: Optional[Dict[str, Any]]) -> in
 
     events, errors = fetch_review.load_events()
     if errors:
-        logger.error(
-            "OBSERV map_finds.queue_unreadable errors=%d status=error - approved map finds are not "
-            "imported this run; check the task role's read access to the api-cache table",
-            errors,
+        observe_error(
+            "map_finds",
+            "queue_unreadable",
+            errors=errors,
+            note="approved map finds are not imported this run; check the task role's read "
+            "access to the api-cache table",
         )
         return 0
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -355,9 +359,10 @@ def _approved_draft(event: Dict[str, Any]) -> Optional[tuple]:
 def _bad(
     event: Dict[str, Any], why: str
 ) -> None:  # says why an approved item is not used
-    logger.error(
-        "OBSERV map_finds.draft_invalid event=%s status=error - an approved map find is not "
-        "imported: %s; inspect the review item (only map_finds.queue writes these)",
-        str(event.get("fetch_event_id") or "")[:40],
-        why,
+    observe_error(  # per item; rate-limited per scope.event
+        "map_finds",
+        "draft_invalid",
+        fetch_event_id=str(event.get("fetch_event_id") or "")[:40],
+        note=f"an approved map find is not imported: {why}; inspect the review item (only "
+        "map_finds.queue writes these)",
     )

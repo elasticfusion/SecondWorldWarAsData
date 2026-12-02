@@ -25,7 +25,6 @@ price; when none is left it goes to the on-demand queue, which holds the origina
 A reclaim is handled at once (EventBridge: Batch job FAILED) and by the hourly sweep.
 """
 
-import json
 import logging
 import os
 import time
@@ -34,6 +33,7 @@ from typing import Optional
 import boto3
 
 from src.utils import gpu_ladder
+from src.utils.observe import observe_error
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -56,11 +56,13 @@ LADDER = gpu_ladder.parse_ladder(os.getenv("OCR_GPU_LADDER", "")) or ["g5.xlarge
 LADDER[0] = LADDER[0] or "g5.xlarge"
 MAX_FRACTION = gpu_ladder.max_fraction(os.getenv("OCR_MAX_FRACTION", "1.0"))
 if str(os.getenv("OCR_MAX_FRACTION", "1.0")) not in (str(MAX_FRACTION), "1.0"):
-    logger.error(
-        "OBSERV ocr.max_fraction_ignored value=%s used=%s status=error - OCR_MAX_FRACTION may "
-        "tighten the limit (0 < f <= 1), never loosen it; fix the controller's environment",
-        os.getenv("OCR_MAX_FRACTION"),
-        MAX_FRACTION,
+    observe_error(
+        "ocr",
+        "max_fraction_ignored",
+        value=os.getenv("OCR_MAX_FRACTION"),
+        used=MAX_FRACTION,
+        note="OCR_MAX_FRACTION may tighten the limit (0 < f <= 1), never loosen it; fix the "
+        "controller's environment (OCR_MAX_FRACTION in cloudformation/ocr.yaml)",
     )
 MIN_GPU_MIB = int(os.getenv("OCR_MIN_GPU_MIB", str(gpu_ladder.MIN_GPU_MIB)))
 SPOT_QUEUES = gpu_ladder.queue_names(ENV_NAME, len(LADDER))
@@ -263,12 +265,14 @@ def _resubmit(
             table.put_item(Item=prior)
         else:
             table.delete_item(Key={"cache_key": ident})
-        logger.error(
-            "OBSERV ocr.resubmit status=error job=%s queue=%s err=%s - the job is retried "
-            "by the next hourly run",
-            name,
-            queue,
-            type(e).__name__,
+        observe_error(
+            "ocr",
+            "resubmit",
+            job=name,
+            queue=queue,
+            err=type(e).__name__,
+            note="the job is retried by the next hourly run; if it repeats check the "
+            "controller's batch:SubmitJob permission and the queue state",
         )
         return False
     # The new job is running: the claim is KEPT whatever happens next (releasing it would let the
@@ -278,12 +282,14 @@ def _resubmit(
         try:
             batch.terminate_job(jobId=job["jobId"], reason=f"rerouted to {queue}")
         except Exception as e:
-            logger.error(
-                "OBSERV ocr.resubmit_terminate status=error job=%s old_job=%s err=%s - the job "
-                "WAS resubmitted; terminate the old job by hand",
-                name,
-                job["jobId"],
-                type(e).__name__,
+            observe_error(
+                "ocr",
+                "resubmit_terminate",
+                job=name,
+                old_job=job["jobId"],
+                err=type(e).__name__,
+                note="the job WAS resubmitted; terminate the old job by hand: aws batch "
+                f"terminate-job --job-id {job['jobId']} --reason rerouted",
             )
     logger.info("Routed %s -> %s (%s)", name, queue, resp["jobId"])
     return True
@@ -306,13 +312,14 @@ def _record_move(job, ident, queue, new_id, prior, ondemand, rung) -> None:
             ExpressionAttributeValues=values,
         )
     except Exception as e:
-        logger.error(
-            "OBSERV ocr.resubmit_bookkeeping status=error job=%s new_job=%s err=%s - the job "
-            "WAS resubmitted; check that %s is terminated",
-            job["jobName"],
-            new_id,
-            type(e).__name__,
-            job["jobId"],
+        observe_error(
+            "ocr",
+            "resubmit_bookkeeping",
+            job=job["jobName"],
+            new_job=new_id,
+            err=type(e).__name__,
+            note=f"the job WAS resubmitted; check that {job['jobId']} is terminated (the 48 h "
+            "on-demand cap cannot find the new job until its claim row is repaired)",
         )
 
 
@@ -366,12 +373,12 @@ def _next_move(rung: int) -> "gpu_ladder.Move":
                 shapes[t] = gpu_ladder.shape_of(ec2, t)
                 spot[t] = gpu_ladder.spot_hourly(ec2, t, azs)
         except Exception as e:  # noqa: BLE001 - unknown prices: no climbing
-            logger.error(
-                "OBSERV ocr.ladder_prices_unavailable err=%s status=error - the job goes "
-                "on-demand at %s (the original type); check the controller's pricing / ec2 "
-                "permissions",
-                type(e).__name__,
-                LADDER[0],
+            observe_error(
+                "ocr",
+                "ladder_prices_unavailable",
+                err=type(e).__name__,
+                note=f"the job goes on-demand at {LADDER[0]} (the original type); check the "
+                "controller's pricing / ec2 permissions",
             )
             shapes, spot = {}, {}
     return gpu_ladder.next_move(
@@ -452,11 +459,13 @@ def _over_cap(rung: int) -> Optional[str]:
         od = gpu_ladder.load_on_demand(_table(), pricing, LADDER[0], REGION)
         price = gpu_ladder.spot_hourly(ec2, t, _azs())
     except Exception as e:  # noqa: BLE001
-        logger.error(
-            "OBSERV ocr.cap_check status=error rung=%d err=%s - the price check of a waiting "
-            "job was skipped; check the controller's pricing / ec2 permissions",
-            rung,
-            type(e).__name__,
+        observe_error(
+            "ocr",
+            "cap_check",
+            rung=rung,
+            err=type(e).__name__,
+            note="the price check of a waiting job was skipped; check the controller's "
+            "pricing / ec2 permissions",
         )
         return None
     if od and price and price > od * MAX_FRACTION:
@@ -639,28 +648,29 @@ def _check_original_type() -> None:
         shape = gpu_ladder.shape_of(ec2, LADDER[0])
         od = gpu_ladder.load_on_demand(_table(), pricing, LADDER[0], REGION)
     except Exception as e:  # noqa: BLE001
-        logger.error(
-            "OBSERV ocr.original_type_check status=error err=%s - cannot verify %s; check the "
-            "controller's pricing / ec2 permissions",
-            type(e).__name__,
-            LADDER[0],
+        observe_error(
+            "ocr",
+            "original_type_check",
+            err=type(e).__name__,
+            note=f"cannot verify {LADDER[0]}; check the controller's pricing / ec2 permissions",
         )
         return
     if not gpu_ladder.capable(shape, MIN_GPU_MIB):
-        logger.error(
-            "OBSERV ocr.original_type_unfit type=%s status=error - the original GPU type cannot "
-            "run the OCR job (needs 1 GPU >= %d MiB, %d vCPU, %d MiB); set GpuRung0Type in "
-            "cloudformation/ocr.yaml to a capable type",
-            LADDER[0],
-            MIN_GPU_MIB,
-            gpu_ladder.JOB_VCPU,
-            gpu_ladder.JOB_MEMORY_MIB,
+        observe_error(
+            "ocr",
+            "original_type_unfit",
+            type=LADDER[0],
+            note="the original GPU type cannot run the OCR job (needs 1 GPU >= "
+            f"{MIN_GPU_MIB} MiB, {gpu_ladder.JOB_VCPU} vCPU, {gpu_ladder.JOB_MEMORY_MIB} MiB); "
+            "set GpuRung0Type in cloudformation/ocr.yaml to a capable type",
         )
     if od is None:
-        logger.error(
-            "OBSERV ocr.original_price_unknown type=%s status=error - the on-demand price (the "
-            "cap) cannot be read, so no job climbs the ladder; check pricing:GetProducts",
-            LADDER[0],
+        observe_error(
+            "ocr",
+            "original_price_unknown",
+            type=LADDER[0],
+            note="the on-demand price (the cap) cannot be read, so no job climbs the ladder; "
+            "check pricing:GetProducts on the controller's role",
         )
 
 

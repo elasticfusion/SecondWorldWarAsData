@@ -31,7 +31,7 @@ def test_a_grok_error_on_the_title_check_rejects(caplog):
             "A title", "a citation", _Answers(error=RuntimeError("x"))
         )
     assert ok is False
-    assert "bib.verify_title_error err=RuntimeError" in caplog.text
+    assert "bib.verify_title_error" in caplog.text and "err=RuntimeError" in caplog.text
 
 
 def test_a_yes_still_accepts_and_a_no_rejects():

@@ -194,7 +194,7 @@ def update_job_status(batch_id: str, status: str) -> None:
             "batch",
             "job_row_missing",
             batch=batch_id,
-            status=status,
+            job_status=status,
             note="The batch's job row is gone, so its status was not recorded (no row is "
             "created). The poller only retrieves batches that have a row: if this batch is "
             "still unretrieved at xAI, re-create its row with job_queue.enqueue_job",

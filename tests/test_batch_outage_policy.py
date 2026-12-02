@@ -5,7 +5,6 @@ GrokUnreachable (402: GrokFundsExhausted) - never an ordinary error counted as a
 A batch already submitted when xAI goes away is kept for the poller, never marked failed.
 """
 
-from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -156,7 +155,8 @@ def test_a_batch_is_never_created_twice(monkeypatch, slept, tmp_path, first):
     f.write_text("{}\n")
     alerts = []
     monkeypatch.setattr(
-        "src.utils.observe.observe_error", lambda s, e, **k: alerts.append(e)
+        "src.utils.observe.observe_error",
+        lambda s, e, **k: alerts.append(e) if k.get("escalate", True) else None,
     )
     req = mock.Mock(side_effect=[_resp(200, {"id": "file1"}), first, _resp(200)])
     monkeypatch.setattr(ba.requests, "request", req)
@@ -231,7 +231,8 @@ def test_a_refused_create_is_not_reported_as_uncertain(
     f.write_text("{}\n")
     alerts = []
     monkeypatch.setattr(
-        "src.utils.observe.observe_error", lambda s, e, **k: alerts.append(e)
+        "src.utils.observe.observe_error",
+        lambda s, e, **k: alerts.append(e) if k.get("escalate", True) else None,
     )
     req = mock.Mock(side_effect=[_resp(200, {"id": "file1"}), first])
     monkeypatch.setattr(ba.requests, "request", req)

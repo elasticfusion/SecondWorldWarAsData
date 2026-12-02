@@ -13,6 +13,7 @@ control (no cross-file import-order / moto pollution).
 """
 
 import json
+from botocore.exceptions import ClientError
 import os
 from unittest import mock
 
@@ -194,7 +195,7 @@ def _s3_stub(initial=None, etag='"v1"'):
 
     def _get(Bucket, Key):
         if state["body"] is None:
-            raise Exception("NoSuchKey")
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         return {"Body": _Body(state["body"]), "ETag": state["etag"]}
 
     def _put(Bucket, Key, Body, **cond):

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from src.enrichment.places_grok_geocode import GeocodeResult
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -352,8 +353,15 @@ def _shared_put(ident: str, result: GeocodeResult) -> None:
             result.model_dump_json(),
             ttl_days=SHARED_TTL_DAYS if result.found else SHARED_MISS_TTL_DAYS,
         )
-    except Exception:  # noqa: BLE001 - kept on local disk; a later task asks again
-        pass
+    except Exception as e:  # noqa: BLE001 - kept on local disk; a later task asks again
+        observe_warn_counted(
+            "geocode",
+            "shared_cache_write_failed",
+            key=(type(e).__name__,),
+            note="a geocode answer could not be shared through the api-cache table, so other "
+            "tasks repeat the Nominatim query (rate-limited); check the table access",
+            err=type(e).__name__,
+        )
 
 
 def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
@@ -405,8 +413,16 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
         result = _to_result(raw)
         try:
             cache_file.write_text(result.model_dump_json(), encoding="utf-8")
-        except OSError:
-            pass
+        except OSError as e:
+            observe_warn_counted(
+                "geocode",
+                "local_cache_write_failed",
+                key=(type(e).__name__,),
+                note="a geocode answer could not be cached on disk, so the place is queried "
+                "again next run (rate-limited); check disk space and permissions on the "
+                "geocode cache directory",
+                err=type(e).__name__,
+            )
         _shared_put(ident, result)
         return result
 

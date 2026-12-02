@@ -22,6 +22,8 @@ from src.schemas import ULID_REGEX
 from src.schemas.bibliography_output import COPY_ISSUES as ISSUES
 from src.utils.url_hygiene import scrub
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 PREFIX = "copynote#"
@@ -174,19 +176,21 @@ def notes_by_record(
             if valid(row):
                 out.setdefault(str(row["BibliographyID"]), []).append(row)
             else:
-                logger.error(
-                    "OBSERV copy_issues.row_invalid note=%r status=error - a copynote# row fails "
-                    "its checks and is ignored; inspect it (only scripts/copy_issues.py writes "
-                    "these)",
-                    scrub(str(row.get("note_id") or ""))[:30],
+                observe_error(  # per row; rate-limited per scope.event
+                    "copy_issues",
+                    "row_invalid",
+                    note_id=scrub(str(row.get("note_id") or ""))[:30],
+                    note="a copynote# row fails its checks and is ignored; inspect it (only "
+                    "scripts/copy_issues.py writes these)",
                 )
         return out
     except Exception as e:  # noqa: BLE001
-        logger.error(
-            "OBSERV copy_issues.unreadable err=%s status=error - copy notes are not updated on "
-            "the bibliography records this run (they keep the notes they had); check read access "
-            "to the cache table",
-            type(e).__name__,
+        observe_error(
+            "copy_issues",
+            "unreadable",
+            err=type(e).__name__,
+            note="copy notes are not updated on the bibliography records this run (they keep "
+            "the notes they had); check read access to the cache table",
         )
         return None
 

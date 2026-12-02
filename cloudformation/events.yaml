@@ -499,33 +499,6 @@ Resources:
       AlarmActions:
         - !Ref AlarmSNSTopic
 
-  MergeRetryExhaustedMetricFilter:
-    Type: AWS::Logs::MetricFilter
-    Properties:
-      LogGroupName: !Sub /ecs/${EnvironmentName}-wwii-pipeline
-      FilterPattern: '"mentions NOT merged"'
-      MetricTransformations:
-        - MetricName: MergeRetryExhausted
-          MetricNamespace: !Sub ${EnvironmentName}-wwii/concurrency
-          MetricValue: '1'
-          DefaultValue: 0
-
-  MergeRetryExhaustedAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub ${EnvironmentName}-wwii-merge-retry-exhausted
-      AlarmDescription: Entity mention merge exhausted retries — a cross-book write was LOST (§3.3)
-      MetricName: MergeRetryExhausted
-      Namespace: !Sub ${EnvironmentName}-wwii/concurrency
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmSNSTopic
-
   BatchSubmissionErrorMetricFilter:
     Type: AWS::Logs::MetricFilter
     Properties:

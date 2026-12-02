@@ -32,6 +32,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
 # Book names become a path segment; keep them to a safe token (defense-in-depth — the book
@@ -93,10 +95,14 @@ def record_scope(
         )
         return True
     except Exception as e:  # noqa: BLE001 - recording must never crash the phase
-        logger.warning(
-            "OBSERV run_scope.record status=error book=%s reason=%s",
-            book,
-            type(e).__name__,
+        observe_error(
+            "run_scope",
+            "record",
+            book=book,
+            reason=type(e).__name__,
+            note="the section count was not recorded, so the consumer falls back to the "
+            "section ceiling. Check disk space and write access to the output directory, "
+            "then re-run the phase",
         )
         return False
 
