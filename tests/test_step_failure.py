@@ -198,9 +198,7 @@ def test_run_phase_with_a_step_exit_alerts_syncs_and_frees_the_lock(monkeypatch,
     _stub_run_phase_to_failure(monkeypatch, order)
     from unittest import mock
 
-    monkeypatch.setattr(
-        ee.subprocess, "run", lambda *a, **k: mock.Mock(returncode=code)
-    )
+    monkeypatch.setattr(ee, "_run_child", lambda *a, **k: mock.Mock(returncode=code))
     monkeypatch.setattr(ee, "_phase_results", _corrupt_results)
     monkeypatch.setattr(ee, "observe_error", lambda *a, **k: order.append("loud"))
     monkeypatch.setattr(ee, "_queue_followup", lambda *a: order.append("held") or "")

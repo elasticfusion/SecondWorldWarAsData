@@ -7,10 +7,11 @@ Manages: content queuing, Phase 1/2/3 launches, lock management, dedup reconcili
 import json
 import logging
 import os
+import re as _re_title
 import time
 import urllib.parse
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 import boto3
 
@@ -107,8 +108,6 @@ def _multi_doc_active() -> bool:
     """True if concurrency dispatch is switched on AND a state machine is wired."""
     return MULTI_DOC_ENABLED and bool(DISPATCHER_STATE_MACHINE_ARN)
 
-
-import re as _re_title
 
 # A content title must be a plain safe token (no path separators, no '..') since
 # it becomes a filesystem path segment, a subprocess --book arg, and a DynamoDB key.
@@ -672,9 +671,9 @@ def _lock_key(family: str, book_name: str) -> str:
     `lock#{family}#{book}` so different books hold the same phase concurrently
     while the same book+phase still serializes (matches ecs_entrypoint._lock_key).
     """
-    if MULTI_DOC_ENABLED and book_name:
-        return f"lock#{family}#{book_name}"
-    return f"lock#{family}"
+    from src.utils.phase_lock import lock_key_for_family
+
+    return lock_key_for_family(family, book_name, MULTI_DOC_ENABLED)
 
 
 # Stale-lock reclaim grace window. The trigger no longer waits on NAT (the phase
@@ -1390,7 +1389,8 @@ TASK_FAMILIES = {
 
 ecs = boto3.client("ecs")
 s3 = boto3.client("s3")
-dynamo = boto3.resource("dynamodb").Table(CACHE_TABLE)
+_dynamodb: Any = boto3.resource("dynamodb")  # untyped boto3
+dynamo = _dynamodb.Table(CACHE_TABLE)
 
 
 # ECS stop codes for a stop from OUTSIDE the task: not the book's fault (owner 2026-11-18)
@@ -1559,7 +1559,6 @@ def _report_task_stop(detail: dict) -> None:
     * an outside stop of a Phase 3 task gives back the attempt the task claimed, if the task could
       not (src/utils/task_marker).
     """
-    from src.utils import task_marker
 
     facts = _stop_facts(detail)
     if facts["family"] not in set(TASK_FAMILIES.values()) or not facts["task_id"]:

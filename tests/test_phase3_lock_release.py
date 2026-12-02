@@ -39,7 +39,7 @@ def _stub_run_phase_to_failure(monkeypatch, order):
     monkeypatch.setattr(ee, "BackgroundSync", mock.MagicMock())
     monkeypatch.setattr(ee, "_should_use_batch_mode", lambda s: False)
     monkeypatch.setattr(ee, "_resolve_ecs_batch_args", lambda s, a, n, y: (False, a))
-    monkeypatch.setattr(ee.subprocess, "run", lambda *a, **k: mock.Mock(returncode=1))
+    monkeypatch.setattr(ee, "_run_child", lambda *a, **k: mock.Mock(returncode=1))
     for name, tag in (
         ("_notify_failure", "alert"),
         ("_final_sync_failed_phase", "sync"),
@@ -95,7 +95,7 @@ def test_phase3_releases_the_lock_after_the_repair_and_before_the_next_book(
 ):
     order = []
     _stub_phase3_post_process(monkeypatch, order)
-    ee._post_process(PHASE3, {})
+    ee._post_process(PHASE3)
     # (a second "next" is the end-of-task check on whether networking can come down)
     assert order[:6] == ["repair", "gate", "done", "finish", "lock", "next"]
     assert order.count("lock") == 1
@@ -111,7 +111,7 @@ def test_a_repair_crash_still_releases_the_lock_and_keeps_the_book_queued(
 
     _stub_phase3_post_process(monkeypatch, order, fix=boom)
     with pytest.raises(RuntimeError):
-        ee._post_process(PHASE3, {})
+        ee._post_process(PHASE3)
     # lock freed for the reconcile's retry; the row is not finished, so the book stays queued;
     # no next book is started from a crashed task (the _dispatch crash handler alerts)
     assert order == ["lock"]

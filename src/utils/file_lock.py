@@ -998,3 +998,9 @@ def write_parsed_with_guard(filepath: Path, data: Dict[str, Any]) -> bool:
     filepath.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_json(filepath, data)
     return True
+
+
+# Public names for writers outside this module that must take the same lock and write the same
+# way (ecs_entrypoint's schema stamping): one lock, one atomic write.
+exclusive_lock = _exclusive
+atomic_write_json = _atomic_write_json

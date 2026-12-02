@@ -102,11 +102,14 @@ def publish_alert(
     message: str,
     topic_arn: str = "",
     region: str = "",
+    attempts: int = 1,
 ) -> bool:
     """Publish an operator alert to the notify topic (``NOTIFICATION_TOPIC_ARN``, the
     ``{env}-wwii-phase2-complete`` topic: email + Slack via the formatter). The ONE publisher for
     pipeline alerts. True when published. Best-effort: no topic -> False; never raises. Put counts
-    and ids in ``message``, never record values."""
+    and ids in ``message``, never record values. ``attempts``: 1 (the default) on paths with a
+    deadline (the SIGTERM window); a notice with time to spare passes 3, so one SNS blip does not
+    drop it."""
     topic = topic_arn or os.environ.get("NOTIFICATION_TOPIC_ARN", "")
     if not topic:
         logger.debug("No NOTIFICATION_TOPIC_ARN - alert not sent: %s", subject)
@@ -122,13 +125,23 @@ def publish_alert(
         )
         # short timeouts, one attempt: an alert must never hold up the pipeline (e.g. a
         # spot-termination handler with a 30 s window)
-        quick = Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 1})
+        quick = Config(
+            connect_timeout=3,
+            read_timeout=5,
+            retries={"max_attempts": max(1, int(attempts))},
+        )
         boto3.client("sns", region_name=region, config=quick).publish(
             TopicArn=topic, Subject=subject[:100], Message=message
         )
         return True
     except Exception as e:  # noqa: BLE001 - alerting must NEVER stop the pipeline
-        logger.warning("Failed to send alert %r: %s", subject, type(e).__name__)
+        logger.warning(
+            "OBSERV alert.publish_failed subject=%r err=%s status=warn - this alert reached "
+            "nobody (its text is in this log). Check sns:Publish on the task role and "
+            "NOTIFICATION_TOPIC_ARN",
+            subject[:100],
+            type(e).__name__,
+        )
         return False
 
 
