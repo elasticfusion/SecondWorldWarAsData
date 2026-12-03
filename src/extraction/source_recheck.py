@@ -18,7 +18,7 @@ Usage — declare a spec per entity type and reuse the engine:
     )
     SourceRechecker(spec).recheck(record, grok_client)
 
-The group-specific logic (CC parent division, source-book nationality hint) lives in the
+The group-specific logic (CC parent division) lives in the
 caller's ``needed``/post-hooks, keeping this engine entity-agnostic.
 """
 
@@ -62,8 +62,8 @@ class FieldRecheckSpec:
     label: str = "entity"
     #: name field candidates to describe the entity in the prompt
     name_fields: tuple = ("name", "group_name", "current_name")
-    #: optional post-hook(record, filled_fields)->extra_filled for fallbacks (e.g. a
-    #: source-book nationality hint). Runs after the LLM result is applied.
+    #: optional post-hook(record, filled_fields)->extra_filled for fallbacks. Runs after the
+    #: LLM result is applied.
     post_hook: Optional[Callable[[Dict[str, Any], List[str]], int]] = None
     #: optional per-field type coercion applied to the stringified LLM value before it
     #: is stored (e.g. {"quantity": int}). A coercion that raises skips that field.

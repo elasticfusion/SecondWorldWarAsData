@@ -3,7 +3,8 @@
 Recovers the two CRITICAL group fields from retained source text:
   * nationality (absolute dedup veto; also required for Wikipedia disambiguation);
   * a Combat Command's parent division (makes a bare CCA/CCB/CCR identifiable).
-Gap-fill only; source-first; fail-safe. See src/extraction/source_recheck.py.
+Gap-fill only; source-first; fail-safe. See src/extraction/source_recheck.py. Nationality is
+Grok's judgement of the passage around the unit; it is never taken from the source book.
 """
 
 from __future__ import annotations
@@ -11,23 +12,16 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List
 
-from src.extraction.source_recheck import (
-    FieldRecheckSpec,
-    SourceRechecker,
-    set_sourced,
-)
-
-# Source books whose nationality is unambiguous — a prior when the text is thin.
-_SOURCE_NATIONALITY_HINT = {
-    "cross-channel attack": "USA",
-    "the ardennes: battle of the bulge": "USA",
-    "united states army in world war ii": "USA",
-}
+from src.extraction.source_recheck import FieldRecheckSpec, SourceRechecker
 
 _CC_RE = re.compile(r"\bcc[\s\-]*[abr]\b|\bcombat command\s+[abr]\b", re.I)
 
 _FIELDS = {
-    "nationality": "ISO 3166-1 alpha-3 (e.g. USA, DEU, GBR) or null",
+    # judged by Grok from the passage around the unit (owner 2026-12-03), never from the book
+    "nationality": "ISO 3166-1 alpha-3 (e.g. USA, DEU, GBR) of the nation this unit belongs to, "
+    "judged from the passage's context (the side it fights on, its name, commanders and the units "
+    "around it), or null if the passage does not show it. Never infer it from the book or its "
+    "author",
     "parent_organization": 'the parent division name (e.g. "3rd Armored Division") or null',
 }
 
@@ -43,32 +37,21 @@ def _needs(rec: Dict[str, Any]) -> List[str]:
     return out
 
 
-def _source_book(rec: Dict[str, Any]) -> str:
-    for m in rec.get("event_mentions", []) or []:
-        if m.get("book"):
-            return m["book"]
-    return ""
+# provenance of the removed source-book prior (repaired by enrich_groups.reset_book_prior)
+BOOK_PRIOR = "source_book_hint"
 
 
-def _book_hint_posthook(rec: Dict[str, Any], filled: List[str]) -> int:
-    """If nationality was needed but not recovered from the text, fall back to a curated
-    source-book prior."""
-    if "nationality" in filled:
-        return 0
-    if rec.get("nationality") or rec.get("country_of_origin"):
-        return 0
-    hint = _SOURCE_NATIONALITY_HINT.get(_source_book(rec).strip().lower())
-    if hint:
-        set_sourced(rec, "nationality", hint, "source_book_hint", 0.6)
-        return 1
-    return 0
+def from_book_prior(rec: Dict[str, Any]) -> bool:
+    """The record's nationality came from the source book's title, not its text."""
+    provenance = rec.get("_provenance")
+    prov = provenance.get("nationality") if isinstance(provenance, dict) else None
+    return isinstance(prov, dict) and prov.get("sourced_from") == BOOK_PRIOR
 
 
 _SPEC = FieldRecheckSpec(
     fields=_FIELDS,
     needed=_needs,
     label="people_group",
-    post_hook=_book_hint_posthook,
 )
 _RECHECKER = SourceRechecker(_SPEC)
 
