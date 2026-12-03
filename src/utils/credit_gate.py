@@ -252,6 +252,39 @@ def held_stop_class(config: Optional[Dict[str, Any]] = None) -> type:
     return grok_models.GrokFundsExhausted
 
 
+def _as_amount(value: Any) -> float:
+    """A dollar amount as a float; anything that is not a number is NaN (callers hold/skip it)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError, ArithmeticError):  # e.g. float(10**400) overflows
+        return math.nan
+
+
+def _say_held(
+    estimated_cost_usd: float, budget: float, whole_budget: bool = False
+) -> None:
+    """A reservation over the budget: HOLD (the "HOLDING work" text is what the CloudWatch
+    credit-hold alarm matches)."""
+    if whole_budget:
+        # waiting never helps: no counter state can admit a request bigger than the budget
+        logger.error(
+            "Credit gate: one reservation of $%.4f is larger than the whole budget $%.2f — "
+            "HOLDING work. Check the estimator (credit_gate.estimate_cost_usd and the request's "
+            "token counts); if the estimate is right, raise cost.budget_usd (or GROK_BUDGET_USD) "
+            "and resume the held book",
+            estimated_cost_usd,
+            budget,
+        )
+        return
+    logger.error(
+        "Credit gate: reservation of $%.4f would exceed budget $%.2f — HOLDING work. Raise "
+        "cost.budget_usd (or GROK_BUDGET_USD) and resume the held books, or wait for the "
+        "next budget",
+        estimated_cost_usd,
+        budget,
+    )
+
+
 def reserve(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) -> bool:
     """Atomically reserve estimated cost against the budget before submitting.
 
@@ -285,16 +318,37 @@ def reserve(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) 
             "credit_gating off, then resume the work",
         )
         return False
+    estimated_cost_usd = _as_amount(estimated_cost_usd)
+    if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
+        # a NaN would raise below and a negative one would LOWER the counter (admitting more)
+        observe_error(
+            "credit_gate",
+            "bad_estimate",
+            estimate=str(estimated_cost_usd)[:40],
+            note="HOLDING work: the cost estimate is not a non-negative number, so nothing is "
+            "submitted. Fix the estimator (credit_gate.estimate_cost_usd / its token counts)",
+        )
+        return False
+    cost = Decimal(str(estimated_cost_usd))
+    room = (
+        Decimal(str(budget)) - cost
+    )  # the most the counter may hold before this reservation
+    if room < 0:
+        # this one request alone is over the whole budget: no counter state can admit it
+        _say_held(estimated_cost_usd, budget, whole_budget=True)
+        return False
     try:
         table = _table()
-        # Atomic add with a condition that the new total stays within budget.
+        # Atomic add, admitted only while the counter leaves room for it. A DynamoDB CONDITION
+        # cannot use if_not_exists() or arithmetic (only the update can), so the room is computed
+        # here and the condition compares the stored value to it; an absent counter is 0.
         resp = table.update_item(
             Key={"cache_key": SPEND_KEY},
             UpdateExpression="SET spend_usd = if_not_exists(spend_usd, :z) + :c",
-            ConditionExpression="if_not_exists(spend_usd, :z) + :c <= :b",
+            ConditionExpression="attribute_not_exists(spend_usd) OR spend_usd <= :room",
             ExpressionAttributeValues={
-                ":c": Decimal(str(estimated_cost_usd)),
-                ":b": Decimal(str(budget)),
+                ":c": cost,
+                ":room": room,
                 ":z": Decimal("0"),
             },
             ReturnValues="UPDATED_NEW",
@@ -307,12 +361,7 @@ def reserve(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) 
         from src.utils.record_lock import condition_failed
 
         if condition_failed(e):
-            # the "HOLDING work" text is what the CloudWatch HOLDING-work alarm matches
-            logger.error(
-                "Credit gate: reservation of $%.4f would exceed budget $%.2f — HOLDING work",
-                estimated_cost_usd,
-                budget,
-            )
+            _say_held(estimated_cost_usd, budget)
         else:
             observe_error(
                 "credit_gate",
@@ -331,18 +380,37 @@ def release(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) 
             return
     except BadAmount:
         return  # reserve() held (never reserved) with this budget: nothing to roll back
+    estimated_cost_usd = _as_amount(estimated_cost_usd)
+    if not math.isfinite(estimated_cost_usd) or estimated_cost_usd <= 0:
+        # silent: reserve() never reserved such an amount and already alerted (bad_estimate)
+        return
     try:
+        # never below zero: a counter that went negative would silently admit more than the
+        # budget (a double release, or a release after the counter was reset)
         _table().update_item(
             Key={"cache_key": SPEND_KEY},
-            UpdateExpression="SET spend_usd = if_not_exists(spend_usd, :z) - :c",
-            ExpressionAttributeValues={
-                ":c": Decimal(str(estimated_cost_usd)),
-                ":z": Decimal("0"),
-            },
+            UpdateExpression="SET spend_usd = spend_usd - :c",
+            ConditionExpression="spend_usd >= :c",
+            ExpressionAttributeValues={":c": Decimal(str(estimated_cost_usd))},
         )
     except (
         Exception
     ) as e:  # noqa: BLE001 - the reservation stays counted (over, never under)
+        from src.utils.record_lock import condition_failed
+
+        if condition_failed(e):
+            from src.utils.observe import observe_error
+
+            # an accounting error, not a transient: logged every time (not rate-limited)
+            observe_error(
+                "credit_gate",
+                "release_below_zero",
+                error=type(e).__name__,
+                note="A release was larger than the spend counter, or there is no counter (released "
+                "twice, or the counter was reset or deleted), so the counter was left as it is. Check credit#spend in the cache "
+                "table against the real spend",
+            )
+            return
         _say(
             "release_failed",
             e,

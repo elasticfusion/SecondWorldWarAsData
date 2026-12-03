@@ -97,6 +97,9 @@ def test_reserve_true_when_within_budget():
     with patch.object(credit_gate, "_table", return_value=table):
         assert credit_gate.reserve(3.0, config=cfg) is True
     table.update_item.assert_called_once()
+    cond = table.update_item.call_args.kwargs["ConditionExpression"]
+    # DynamoDB rejects functions and arithmetic in a CONDITION (only the update may use them)
+    assert "if_not_exists" not in cond and "+" not in cond and "-" not in cond
 
 
 def test_reserve_false_when_would_exceed_budget(caplog):
@@ -127,11 +130,11 @@ def test_env_budget_override():
     with patch.dict("os.environ", {"GROK_BUDGET_USD": "100"}):
         with patch.object(credit_gate, "_table", return_value=table):
             assert credit_gate.reserve(50.0, config=cfg) is True
-    # the condition value passed should reflect the env budget (100), not 10
+    # the room the condition allows reflects the env budget (100 - 50), not 10
     kwargs = table.update_item.call_args.kwargs
-    assert kwargs["ExpressionAttributeValues"][":b"] == __import__("decimal").Decimal(
-        "100"
-    )
+    assert kwargs["ExpressionAttributeValues"][":room"] == __import__(
+        "decimal"
+    ).Decimal("50.0")
 
 
 def test_current_spend_reads_counter():
