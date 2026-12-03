@@ -99,14 +99,27 @@ def test_fractional_reservations_fill_the_budget_exactly(table):
     assert credit_gate.reserve(0.1, config) is False
 
 
-def test_concurrent_reservations_never_exceed_the_budget(table):
+def test_concurrent_reservations_never_exceed_the_budget(table, monkeypatch):
+    """DynamoDB applies a conditional update atomically; moto does not across threads (CI saw 14
+    of 20 admitted). The lock stands in for DynamoDB's atomicity, so this checks OUR condition
+    under concurrent callers, not moto's locking."""
+    import threading
     from concurrent.futures import ThreadPoolExecutor
 
+    lock = threading.Lock()
+    real = table.update_item
+
+    class _Atomic:
+        def update_item(self, **kwargs):
+            with lock:
+                return real(**kwargs)
+
+    monkeypatch.setattr(credit_gate, "_table", lambda: _Atomic())
     config = {"cost": {"credit_gating": True, "budget_usd": 5}}
     with ThreadPoolExecutor(max_workers=8) as pool:
         admitted = list(pool.map(lambda _: credit_gate.reserve(1, config), range(20)))
     assert admitted.count(True) == 5  # 20 asks for $1 against $5: exactly five fit
-    assert _spend(table) == Decimal(admitted.count(True))
+    assert _spend(table) == Decimal("5")
 
 
 def test_a_reservation_of_exactly_the_whole_budget_is_admitted(table):
