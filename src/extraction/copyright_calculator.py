@@ -229,6 +229,117 @@ def _public_domain_fact(material: dict, citation: dict) -> str:
     return _nara_record(material, citation)
 
 
+# The licence the deterministic footnote pass used to copy from a HyperWar page onto EVERY work the
+# page cited (removed 2026-12-03: "bibliography is not an inheritable license, each item has to be
+# judged individually"). Exact texts, so only that pass's stamp is recognised and reset.
+_INHERITED_NOTES = "US Government work (US Army CMH / ibiblio hyperwar); public domain."
+_INHERITED_BASIS = "US Government work hosted on ibiblio hyperwar (CMH green books)."
+
+
+def drop_inherited_licence(material: dict, record_id: str = "") -> bool:
+    """Reset a licence / copyright status that was copied from the citing HyperWar page (not judged
+    for the cited work), so the rule judges the work itself. Either stamp resets both (they were
+    written together); a record whose licence has an origin (the rule's, a person's) is never
+    touched. True when something was reset."""
+    if material.get("license_origin") is not None:
+        return False
+    status = material.get("copyright_status")
+    inherited = material.get("license_notes") == _INHERITED_NOTES or (
+        isinstance(status, dict)
+        and status.get("determination_basis") == _INHERITED_BASIS
+    )
+    if not inherited:
+        return False
+    if (
+        material.get("license_notes") == _INHERITED_NOTES
+        or material.get("license") == PUBLIC_DOMAIN
+    ):
+        material.update(license=UNKNOWN, license_notes=None, license_origin=None)
+    if (
+        isinstance(status, dict)
+        and status.get("determination_basis") == _INHERITED_BASIS
+    ):
+        material["copyright_status"] = None
+    from src.utils.url_hygiene import scrub
+
+    logger.info(
+        "OBSERV license.inherited_reset id=%s - a licence copied from the citing HyperWar page was "
+        "reset; the cited work is judged on its own facts",
+        scrub(str(record_id))[:40],
+    )
+    return True
+
+
+def _first_edition(material: dict) -> Optional[dict]:
+    """The earliest Open Library edition of the cited work with a year."""
+    from src.enrichment.book_editions import OPEN_LIBRARY
+
+    best = None
+    for e in material.get("editions") or []:
+        if not (isinstance(e, dict) and e.get("found_in") == OPEN_LIBRARY):
+            continue
+        year = e.get("year")
+        if type(year) is int and (best is None or year < best["year"]):
+            best = e
+    return best
+
+
+def _open_library_facts(material: dict, citation: dict) -> Optional[Tuple[str, str]]:
+    """What Open Library's earliest edition says for a book the citation does not date. It decides
+    only IN COPYRIGHT: Open Library is matched by title + surname and is user-edited, so a wrong
+    work or a stray early year is possible; the true first edition is then the same or later, so
+    "still in its term" stays true. It never decides PUBLIC DOMAIN (a US Government publisher or an
+    ended term): that stays unknown, noted with the edition for a person to confirm. Amazon listings
+    carry no dates and decide nothing. None when Open Library says nothing."""
+    first = _first_edition(material) if _undated_book(citation) else None
+    if not first:
+        return None
+    verdict = _edition_verdict(citation, first)
+    if verdict:
+        from src.utils.url_hygiene import scrub
+
+        logger.info(
+            "OBSERV license.open_library verdict=%s year=%s url=%s",
+            verdict[0],
+            first["year"],
+            scrub(str(first.get("source_url") or ""))[:80],
+        )
+    return verdict
+
+
+def _undated_book(citation: dict) -> bool:
+    doc_type = str(citation.get("document_type") or "").strip().lower()
+    return not citation.get("publication_date") and (
+        not doc_type or doc_type in BOOK_TYPES
+    )
+
+
+def _edition_verdict(citation: dict, first: dict) -> Optional[Tuple[str, str]]:
+    """In copyright by the edition's year, else a public-domain SUGGESTION (unknown), else None."""
+    where = f"Open Library edition {first.get('source_url') or ''}".strip()
+    status, notes = _by_term(
+        {**citation, "publication_date": str(first["year"]), "document_type": "book"}
+    )
+    gov = us_government_publisher(first.get("publisher"))
+    if status == COPYRIGHT and not gov:
+        return (
+            COPYRIGHT,
+            f"{notes}; earliest edition known: {first['year']} ({where})",
+        )
+    if status != PUBLIC_DOMAIN and not gov:
+        return None
+    why = (
+        "a US Government publisher"
+        if gov
+        else f"an earliest edition of {first['year']}"
+    )
+    return (
+        UNKNOWN,
+        f"Open Library suggests public domain ({why}, {where}); not decided, because the "
+        "match is by title and author only. A person confirms the work and its first edition",
+    )
+
+
 def rule_owned(material: dict) -> bool:
     """The licence is this rule's to (re)write: none yet, ``unknown``, or written by this rule
     (``license_origin`` "rule"). A record from before the marker counts only when its notes are
@@ -440,7 +551,8 @@ def determine_license(material: dict) -> Tuple[str, str]:
         tuple: (license, license_notes)
 
     Facts first (a U.S. Government publisher, a Project Gutenberg copy, a record held at NARA, a
-    copyright term that has ended), then the owner's Internet Archive presumption (2026-11-27): an
+    copyright term that has ended; for an undated book, Open Library's earliest edition can show it
+    is still in copyright, never that it is public domain), then the owner's Internet Archive presumption (2026-11-27): an
     approved archive.org copy anyone can download in full is presumed public domain, one that can
     only be borrowed is presumed in copyright; then the term rule.
     """
@@ -451,6 +563,8 @@ def determine_license(material: dict) -> Tuple[str, str]:
     if fact:
         return (PUBLIC_DOMAIN, fact)
     by_term = _by_term(citation)
+    if by_term[0] == UNKNOWN:
+        by_term = _open_library_facts(material, citation) or by_term
     if by_term[0] == PUBLIC_DOMAIN:
         return by_term
     return _archive_org_presumption(material) or by_term

@@ -316,34 +316,10 @@ def _note_to_material(note: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "source_url": url,
         "resource_urls": [],
     }
-    # DETERMINISTIC license: anything sourced from ibiblio/hyperwar (the US Army CMH
-    # "green books" and material hosted there) is a US Government work -> PUBLIC DOMAIN.
-    # Knowable at parse time from the source domain, so set it here (not deferred to the
-    # Phase-3 resolver / LLM).
-    material.update(_public_domain_fields(url))
+    # NO licence here (owner 2026-12-03): a bibliography licence is not inherited from the page
+    # that cites the work (a HyperWar volume is public domain; a commercial book it cites is
+    # not). Each cited work is judged on its own facts by copyright_calculator in Phase 3.
     return material
-
-
-# ibiblio hyperwar hosts the US Army Center of Military History "green books" (US Gov
-# works) + related public-domain material. A citation sourced from there is public domain.
-_PUBLIC_DOMAIN_HOSTS = ("ibiblio.org/hyperwar", "hyperwar")
-
-
-def _public_domain_fields(url: str) -> Dict[str, Any]:
-    """Deterministic public-domain license fields for a US-Gov/ibiblio-hyperwar source
-    URL; empty dict otherwise (left for Phase-3 resolution / LLM)."""
-    u = (url or "").lower()
-    if not any(h in u for h in _PUBLIC_DOMAIN_HOSTS):
-        return {}
-    return {
-        "license": "public_domain",
-        "license_notes": "US Government work (US Army CMH / ibiblio hyperwar); public domain.",
-        "copyright_status": {
-            "status": "public_domain",
-            "determination_basis": "US Government work hosted on ibiblio hyperwar (CMH green books).",
-            "jurisdiction": "US",
-        },
-    }
 
 
 # NOTE: alt_title is intentionally NOT derived deterministically. It is a SEMANTIC field
