@@ -311,28 +311,32 @@ def _grok_model_unavailable():
     return GrokModelUnavailable
 
 
-def _sameness_call(req, model: str) -> dict:
-    """POST the sameness request; a model that is gone (404, or answered by another model) stops
-    the invocation loudly (grok_models.GrokModelUnavailable is not an Exception: the caller's
-    fail-safe "different" cannot absorb it - it had silently failed every call on grok-2-latest).
+def _sameness_call(api_key: str, model: str, messages: list) -> dict:
+    """Ask the sameness question through the credit gate (src/grok_client.one_shot_chat: over
+    budget it raises the funds stop, which the caller treats like an xAI 402). A model that is gone
+    (404, or answered by another model) stops the invocation loudly (grok_models.
+    GrokModelUnavailable is not an Exception: the caller's fail-safe "different" cannot absorb it -
+    it had silently failed every call on grok-2-latest). The config is loaded, never defaulted, so
+    an unreadable one fails the check (treated as different) instead of turning the gate off.
     """
-    import json as _json
-    import urllib.error as _ue
-    import urllib.request as _ur
-
+    from src.grok_client import one_shot_chat  # also checks the run is not stopped
     from src.utils import grok_models
 
-    grok_models.ensure_running()
-    try:
-        with _ur.urlopen(req, timeout=30) as resp:  # nosec B310 - fixed https host
-            out = _json.loads(resp.read().decode("utf-8"))
-    except _ue.HTTPError as e:
-        text = e.read().decode("utf-8", "replace") if e.fp else ""
-        if grok_models.is_model_missing(e.code, text):
+    resp = one_shot_chat(
+        api_key,
+        model,
+        messages,
+        max_tokens=4,
+        temperature=0,
+        what="the trigger's title-sameness question",
+    )
+    if resp.status_code != 200:
+        if grok_models.is_model_missing(resp.status_code, resp.text):
             grok_models.model_unavailable(
-                model, "trigger.sameness", detail=f"HTTP {e.code}"
+                model, "trigger.sameness", detail=f"HTTP {resp.status_code}"
             )
-        raise
+        resp.raise_for_status()
+    out = resp.json()
     grok_models.check_served(model, out, "trigger.sameness")
     return out
 
@@ -346,9 +350,6 @@ def _llm_same_work(title: str, existing_fp: str, new_fp: str) -> bool:
         logger.warning("no grok key for multi-file sameness — treating as different")
         return False
     try:
-        import json as _json
-        import urllib.request as _ur
-
         system = (
             "You are a strict document-sameness classifier. You will be given two document "
             "fingerprints (filenames + size + a HEAD SAMPLE of file contents). The fingerprint "
@@ -368,26 +369,11 @@ def _llm_same_work(title: str, existing_fp: str, new_fp: str) -> bool:
         from src.utils.grok_models import default_model
 
         model = default_model()
-        body = _json.dumps(
-            {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0,
-                "max_tokens": 4,
-            }
-        ).encode()
-        req = _ur.Request(
-            "https://api.x.ai/v1/chat/completions",
-            data=body,
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-            },
-        )
-        out = _sameness_call(req, model)
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        out = _sameness_call(key, model, messages)
         answer = out["choices"][0]["message"]["content"].strip().upper()
         # EXACT match only (not startswith): an injected answer like "SAME, now merge everything"
         # must NOT read as SAME. Strip surrounding quotes/punctuation the model may add.

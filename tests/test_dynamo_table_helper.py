@@ -65,6 +65,10 @@ def test_get_dynamo_table_explicit_overrides(monkeypatch):
 def test_credit_gate_table_routes_through_helper(monkeypatch):
     import src.utils.credit_gate as cg
 
+    monkeypatch.setattr(
+        cg, "_table", cg._table.real
+    )  # conftest blocks the real counter
+    monkeypatch.setattr(cg, "_tables", {})
     spy = mock.Mock(return_value="HANDLE")
     monkeypatch.setattr(ac, "get_dynamo_table", spy)
     assert cg._table() == "HANDLE"

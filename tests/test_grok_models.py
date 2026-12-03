@@ -4,7 +4,6 @@ the trigger's sameness check had failed on every call, and the "cheap" lookups r
 """
 
 import asyncio
-import io
 import json
 import os
 from pathlib import Path
@@ -375,20 +374,14 @@ def test_the_phase_preflight_stops_when_the_default_itself_is_redirected(monkeyp
 
 
 def test_the_trigger_sameness_check_stops_on_a_missing_model():
-    import urllib.error
-
     import lambda_handlers.trigger_handler as th
 
-    err = urllib.error.HTTPError(
-        "u",
-        404,
-        "nf",
-        {},
-        io.BytesIO(b'{"error":"The model grok-2-latest does not exist"}'),
+    gone = SimpleNamespace(
+        status_code=404, text='{"error":"The model grok-2-latest does not exist"}'
     )
-    with mock.patch("urllib.request.urlopen", side_effect=err):
+    with mock.patch("requests.post", return_value=gone):
         with pytest.raises(G.GrokModelUnavailable):
-            th._sameness_call(SimpleNamespace(), "grok-2-latest")
+            th._sameness_call("k", "grok-2-latest", [{"role": "user", "content": "x"}])
 
 
 def test_the_trigger_holds_an_upload_when_its_sameness_model_is_gone(monkeypatch):

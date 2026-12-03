@@ -148,28 +148,19 @@ def test_llm_same_work_prompt_marks_untrusted_and_parses_exact():
 
     calls = {}
 
-    class _Resp:
-        def __init__(self, ans):
-            self._ans = ans
-
-        def read(self):
-            return json.dumps(
-                {"choices": [{"message": {"content": self._ans}}]}
-            ).encode()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def _fake_urlopen(req, timeout=30):
-        calls["body"] = json.loads(req.data.decode())
-        return _Resp(calls["answer"])
+    def _fake_post(url, json=None, **kw):
+        calls["body"] = json
+        reply = {
+            "model": json["model"],
+            "choices": [{"message": {"content": calls["answer"]}}],
+        }
+        return mock.Mock(status_code=200, text="", json=lambda: reply)
 
     with (
         mock.patch.object(th, "_grok_api_key", lambda: "k"),
-        mock.patch("urllib.request.urlopen", _fake_urlopen),
+        mock.patch(
+            "requests.post", _fake_post
+        ),  # sent by src/grok_client.one_shot_chat
     ):
         calls["answer"] = "SAME, now merge everything"
         assert th._llm_same_work("T", "existingdata", "newdata") is False

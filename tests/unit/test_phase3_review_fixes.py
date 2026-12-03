@@ -647,12 +647,39 @@ def test_a_call_that_never_connected_gives_its_reservation_back(grok):
     with (
         mock.patch.object(credit_gate, "reserve", return_value=True),
         mock.patch.object(credit_gate, "release") as release,
-        mock.patch.object(
-            grok, "_post_with_deadline", side_effect=requests.ConnectionError()
-        ),
+        mock.patch.object(grok, "_post_with_deadline", side_effect=_refused()),
     ):
         with pytest.raises(requests.ConnectionError):
             grok._call_api_retrying.__wrapped__(
                 grok, [{"role": "user", "content": "hi"}]
             )
     assert release.call_count == 1
+
+
+def _refused():
+    import requests
+    from urllib3.exceptions import MaxRetryError, NewConnectionError
+
+    return requests.ConnectionError(
+        MaxRetryError(None, "/", NewConnectionError(None, "refused"))
+    )
+
+
+def test_a_connection_dropped_after_sending_keeps_its_reservation(grok):
+    """The request may have been answered and billed (grok_client.never_sent)."""
+    import requests
+
+    from src.utils import credit_gate
+
+    grok._config = _GATED
+    dropped = requests.ConnectionError("Connection aborted: RemoteDisconnected")
+    with (
+        mock.patch.object(credit_gate, "reserve", return_value=True),
+        mock.patch.object(credit_gate, "release") as release,
+        mock.patch.object(grok, "_post_with_deadline", side_effect=dropped),
+    ):
+        with pytest.raises(requests.ConnectionError):
+            grok._call_api_retrying.__wrapped__(
+                grok, [{"role": "user", "content": "hi"}]
+            )
+    assert release.call_count == 0
