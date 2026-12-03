@@ -326,6 +326,17 @@ map_features:
   enabled: false                       # paid: turn on with the owner's go (dev re-read approved 2026-12-01)
   max_maps_per_run: 100                # cost cap per run (alerts when hit; the rest is read next run)
 
+
+# Credit gating (M4.2, src/utils/credit_gate): before any Grok submission its estimated cost is
+# reserved against ONE cluster-wide running-spend counter (DynamoDB credit#spend, never reset by
+# the code). Work that would take the counter over budget_usd is HELD (queued, never dropped) and
+# alerted; it resumes when the budget is raised. budget_usd is a cumulative ceiling from the day
+# the counter started, not a monthly one. Gating on with no budget_usd holds ALL Grok work.
+cost:
+  credit_gating: false                 # dev's config.yaml turns it on
+  # budget_usd: 0                      # USD; or env GROK_BUDGET_USD
+  # spend_alert_usd: 10                # soft heads-up at each multiple of this (env GROK_SPEND_ALERT_USD)
+
 storage:
   entity_backend: "filesystem"
 

@@ -52,7 +52,10 @@ KINDS = ("parsed", "enrich")
 DEFAULT_MAX_ATTEMPTS = 3
 
 AUTO_RESUME = ("funding", "connectivity")
-MANUAL_RESUME = ("failure", "config")
+# held for the operator: past the attempt cap / bad data, a bad key or model, or Phase 3 output
+# that failed its post-sync validation (quarantined: needs-review/phase3-validation/<book>.json)
+VALIDATION_HOLD = "validation"
+MANUAL_RESUME = ("failure", "config", VALIDATION_HOLD)
 # held until a release: the upgrade script resumes schema_upgrade; "Mark complete" in the Dedup
 # Review UI (the trigger, on the dedup-complete message) resumes dedup_review
 REVIEW_HOLD = "dedup_review"
@@ -446,22 +449,37 @@ def _defer_update(cause: str, field: str, counted: bool) -> Tuple[str, dict]:
 
 def _hold(table: Any, book: str, cause: str, stops: int, reason: str) -> str:
     """Too many automatic stops: hold the book for the operator ('failure'); '' if it finished."""
+    held = hold_for_operator(
+        table,
+        book,
+        "failure",
+        f"stopped for {cause} {stops} times since the last resume: {reason}",
+    )
+    return "failure" if held else ""
+
+
+def hold_for_operator(table: Any, book: str, cause: str, reason: str) -> bool:
+    """Hold the book's Phase 3 row for the operator (``cause`` in MANUAL_RESUME): the reconcile
+    skips it and reminds the operator daily; ``scripts/resume_book.py <book>`` releases it.
+    False when the book has no row (it finished)."""
+    if cause not in MANUAL_RESUME:
+        raise ValueError(f"not an operator hold: {cause!r}")
     try:
         table.update_item(
             Key={"cache_key": row_key("enrich", book)},
-            UpdateExpression="SET defer_cause = :c, defer_reason = :r",
+            UpdateExpression="SET defer_cause = :c, defer_reason = :r, deferred_at = :t",
             ConditionExpression="attribute_exists(cache_key)",
             ExpressionAttributeValues={
-                ":c": "failure",
-                ":r": f"stopped for {cause} {stops} times since the last resume: "
-                f"{reason}"[:500],
+                ":c": cause,
+                ":r": " ".join(str(reason).split())[:500],
+                ":t": int(time.time()),
             },
         )
     except Exception as e:  # noqa: BLE001 - re-raised unless the book just finished
         if _condition_failed(e):
-            return ""
+            return False
         raise
-    return "failure"
+    return True
 
 
 def give_back(table: Any, book: str, task_id: str = "") -> bool:

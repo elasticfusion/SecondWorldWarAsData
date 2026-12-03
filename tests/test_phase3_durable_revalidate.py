@@ -40,7 +40,8 @@ def test_durable_fix_overwrites_repaired_entity_dirs_before_validate(monkeypatch
     )
     monkeypatch.setattr(
         "scripts.validate_phase3.run",
-        lambda root, strict_coverage: calls.__setitem__("validated", True) or 0,
+        lambda root, strict_coverage, report=None: calls.__setitem__("validated", True)
+        or 0,
     )
 
     ee._phase3_durable_referential_fix()
@@ -62,7 +63,9 @@ def test_durable_fix_failsafe_never_raises(monkeypatch):
     monkeypatch.setattr(ee, "_s3_client", lambda: object())
     monkeypatch.setattr(ee, "_download_s3_prefix_skip_existing", lambda s3, p: (0, 0))
     monkeypatch.setattr(ee, "_download_s3_prefix", lambda s3, p: 0)
-    monkeypatch.setattr("scripts.validate_phase3.run", lambda root, strict_coverage: 0)
+    monkeypatch.setattr(
+        "scripts.validate_phase3.run", lambda root, strict_coverage, report=None: 0
+    )
     ee._phase3_durable_referential_fix()  # must not raise
 
 
@@ -82,7 +85,9 @@ def test_durable_fix_runs_provenance_enforcement_in_prod(monkeypatch):
     monkeypatch.setattr(ee, "_s3_client", lambda: object())
     monkeypatch.setattr(ee, "_download_s3_prefix_skip_existing", lambda s3, p: (0, 0))
     monkeypatch.setattr(ee, "_download_s3_prefix", lambda s3, p: 0)
-    monkeypatch.setattr("scripts.validate_phase3.run", lambda root, strict_coverage: 0)
+    monkeypatch.setattr(
+        "scripts.validate_phase3.run", lambda root, strict_coverage, report=None: 0
+    )
 
     ee._phase3_durable_referential_fix()
 

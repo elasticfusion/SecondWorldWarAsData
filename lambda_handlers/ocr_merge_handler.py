@@ -363,23 +363,30 @@ def _release_claim(s3, book: str, plan: "_ChunkPlan") -> None:
 
 
 def _alert_grok_stop(book: str, e: BaseException) -> None:
-    from src.utils.grok_models import GrokFundsExhausted
+    from src.utils.grok_models import GrokFundsExhausted, GrokGateMisconfigured
 
     funding = isinstance(e, GrokFundsExhausted)
+    if isinstance(e, GrokGateMisconfigured):
+        why = "credit gating is on without a usable cost.budget_usd (set it)"
+    elif funding:
+        why = "xAI has no credit, or the credit gate's budget is used up (top up at "
+        why += "https://console.x.ai or raise cost.budget_usd)"
+    else:
+        why = "Grok is unreachable (check status.x.ai)"
     observe_error(
         "ocr_merge",
         "grok_unavailable",
         note=(
-            (
-                "xAI has no credit (top up at https://console.x.ai)"
-                if funding
-                else "Grok is unreachable (check status.x.ai)"
-            )
+            why
             + ", so the OCR merge stopped before translating; nothing was published. Then "
             "re-drive: " + _redrive(book)
         ),
         book=book,
-        cause="funding" if funding else "connectivity",
+        cause=(
+            "config"
+            if isinstance(e, GrokGateMisconfigured)
+            else "funding" if funding else "connectivity"
+        ),
     )
 
 

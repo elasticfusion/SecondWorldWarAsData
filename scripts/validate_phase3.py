@@ -33,7 +33,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 # Reuse the Phase-2 validator wholesale (same repo, same semantics).
 import jsonschema
@@ -208,7 +208,11 @@ def check_coverage_floors(root: Path, rep: Report, strict: bool) -> None:
             )
 
 
-def run(output_root: str, strict_coverage: bool) -> int:
+def run(
+    output_root: str, strict_coverage: bool, report: Optional[Report] = None
+) -> int:
+    """Exit 0 (pass) / 1 (hard failures); ``report`` (a ``_validate_common.Report``) is filled in
+    when given."""
     checks = [
         ("A1/A2", check_schema_and_version),
         ("A3", check_source_traceback),
@@ -216,7 +220,7 @@ def run(output_root: str, strict_coverage: bool) -> int:
         ("P3-A5", check_enriched_source_linkage),
         ("P3-B4", lambda root, rep: check_coverage_floors(root, rep, strict_coverage)),
     ]
-    return run_checks("phase3", output_root, checks)
+    return run_checks("phase3", output_root, checks, report)
 
 
 def main() -> int:

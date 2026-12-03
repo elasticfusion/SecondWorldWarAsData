@@ -64,7 +64,7 @@ def _stub_phase3_post_process(monkeypatch, order, fix=None):
     monkeypatch.setattr(
         ee,
         "_phase3_durable_referential_fix",
-        fix or (lambda: order.append("repair") or True),
+        fix or (lambda: order.append("repair") or ee._PostSyncCheck(True)),
     )
     monkeypatch.setattr(
         ee,

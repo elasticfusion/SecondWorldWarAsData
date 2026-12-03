@@ -202,8 +202,9 @@ def test_a_failed_post_sync_validation_alerts(alerts, monkeypatch):
         "src.utils.provenance_integrity.run_for_phase", lambda *a, **k: None
     ):
         with mock.patch("scripts.validate_phase3.run", return_value=1):
-            ee._phase3_durable_referential_fix()
-    assert _one(alerts, "validation_failed")["exit_code"] == 1
+            check = ee._phase3_durable_referential_fix()
+    # logged, not sent: the quarantine (tests/unit/test_phase3_quarantine.py) sends the one alert
+    assert _one(alerts, "validation_failed")["exit_code"] == 1 and check.quarantine
 
 
 def test_a_passing_post_sync_validation_is_silent(alerts, monkeypatch):
@@ -225,8 +226,9 @@ def test_a_validation_that_could_not_run_alerts(alerts, monkeypatch):
     with mock.patch(
         "src.utils.provenance_integrity.run_for_phase", lambda *a, **k: None
     ):
-        ee._phase3_durable_referential_fix()
+        check = ee._phase3_durable_referential_fix()
     _one(alerts, "validation_not_run")
+    assert check.quarantine
 
 
 @pytest.mark.parametrize(

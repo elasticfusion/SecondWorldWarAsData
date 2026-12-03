@@ -162,7 +162,9 @@ def test_an_unreadable_gate_mode_is_closed(monkeypatch):
 def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
     monkeypatch.setenv("PROVENANCE_GATE", mode)
     calls = []
-    monkeypatch.setattr(ee, "_phase3_durable_referential_fix", lambda: refreshed)
+    monkeypatch.setattr(
+        ee, "_phase3_durable_referential_fix", lambda: ee._PostSyncCheck(refreshed)
+    )
     for name in (
         "_remove_lock",
         "_notify_url_review_pending",
