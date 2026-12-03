@@ -9,22 +9,26 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import ulid
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.utils.entity_records import merge_mentions
-from src.grok_client import GrokClient, BatchModeCollecting, current_book
-from src.extraction.starvation_signal import (
-    note_empty_fulltext_skip,
-    warn_all_subevents_empty,
+from src.extraction._entity_common import (
+    load_book_metadata,
+    load_json_index,
+    load_processed_registry,
+    parsed_sibling,
+    persist_index,
+    save_processed_registry,
 )
-from src.extraction.recall_gap import record_people_recall_gaps, _text_from_sub_event
+from src.extraction.recall_gap import _text_from_sub_event, record_people_recall_gaps
+from src.extraction.starvation_signal import note_empty_fulltext_skip
+from src.grok_client import BatchModeCollecting, GrokClient, current_book
+from src.utils.entity_records import merge_mentions
+from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import observe_error
-from src.utils.text_utils import normalize_name
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
-
 from src.utils.prompt_loader import get_system_prompt
+from src.utils.text_utils import normalize_name
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
@@ -596,21 +600,18 @@ def create_people_prompt(
     return prompt
 
 
-@lru_cache(maxsize=5000)
-def _normalize_name(name: str) -> str:
-    """Normalize person name for matching (deprecated - use text_utils.normalize_name)."""
-    return normalize_name(name)
-
-
 def _name_to_filename(name: str, person_id: str) -> str:
-    """Convert person name to safe filename."""
+    """Convert person name to safe filename ending in the ULID's random part (the timestamp head
+    made two same-millisecond people with alike names share a file; new files only)."""
+    from src.extraction.batch_parallel import entity_id_suffix
+
     # Remove special characters, keep alphanumeric and spaces
     safe_name = _SPECIAL_CHARS_PATTERN.sub("", name)
     # Replace spaces with underscores
     safe_name = _WHITESPACE_PATTERN.sub("_", safe_name)
-    # Limit length and add ULID suffix for uniqueness
+    # Limit length and add the ULID's random part for uniqueness
     safe_name = safe_name[:50]
-    return f"{safe_name}_{person_id[:12]}.json"
+    return f"{safe_name}_{entity_id_suffix(person_id)}.json"
 
 
 def _load_person_file(person_file: Path) -> Dict[str, Any]:
@@ -648,6 +649,7 @@ def backfill_people_identity(people_dir: Path) -> tuple:
     only records that were missing a field, via the locked save path. Returns (scanned, fixed).
     """
     import glob as _glob
+
     from src.utils.file_lock import write_json_with_lock
 
     scanned = fixed = blocked = 0
@@ -667,7 +669,7 @@ def backfill_people_identity(people_dir: Path) -> tuple:
                 changed = True
                 logger.info("OBSERV person.repaired field=name name=%s", name)
             if not rec.get("PersonID"):
-                rec["PersonID"] = str(ulid.new())
+                rec["PersonID"] = new_ulid()
                 changed = True
                 logger.info("OBSERV person.repaired field=PersonID name=%s", name)
             if changed:
@@ -690,24 +692,6 @@ def backfill_people_identity(people_dir: Path) -> tuple:
         blocked,
     )
     return scanned, fixed
-
-
-def _update_index(index_file: Path, name: str, filename: str) -> None:
-    """Update the people index atomically."""
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            index = json.load(f)
-    else:
-        index = {}
-
-    name_key = _normalize_name(name)
-    index[name_key] = filename
-
-    # Atomic write: write to temp file, then rename
-    temp_file = index_file.with_suffix(".tmp")
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False)
-    temp_file.replace(index_file)
 
 
 def _merge_list_field(existing: list, new: list, dedupe_func=None) -> list:
@@ -745,21 +729,26 @@ def _merge_family(
     return existing_family
 
 
+# The single-value biographical_profile fields a later source may fill when they are missing
+# (people extraction and the biography enrichment merge the same list).
+BIO_SIMPLE_FIELDS = (
+    "birth_date",
+    "birth_place",
+    "death_date",
+    "death_place",
+    "nationality",
+    "nationality_served",
+    "role_type",
+    "primary_group_id",
+    "biographical_details",
+)
+
+
 def _update_missing_fields(
     existing_bio: Dict[str, Any], new_bio: Dict[str, Any]
 ) -> None:
     """Update biographical fields if new data exists and old doesn't."""
-    for field in [
-        "birth_date",
-        "birth_place",
-        "death_date",
-        "death_place",
-        "nationality",
-        "nationality_served",
-        "role_type",
-        "primary_group_id",
-        "biographical_details",
-    ]:
+    for field in BIO_SIMPLE_FIELDS:
         if new_bio.get(field) and not existing_bio.get(field):
             existing_bio[field] = new_bio[field]
 
@@ -830,44 +819,17 @@ def _merge_person(
 
 def _check_if_processed(event_file: Path, people_dir: Path) -> bool:
     """Check if event file has already been processed. Returns True if processed."""
-    processed_registry = people_dir / ".processed_events.json"
-    event_file_str = event_file.name
+    processed = load_processed_registry(people_dir, "people")
+    if event_file.name in processed:
+        from src.utils.config import should_reprocess
 
-    if processed_registry.exists():
-        with open(processed_registry, "r", encoding="utf-8") as f:
-            processed = json.load(f)
-        if event_file_str in processed:
-            from src.utils.config import should_reprocess
-
-            if not should_reprocess("people"):
-                logger.info(
-                    f"Event already processed for people extraction: {event_file.name}"
-                )
-                return True
+        if not should_reprocess("people"):
+            logger.info(
+                f"Event already processed for people extraction: {event_file.name}"
+            )
+            return True
 
     return False
-
-
-def _load_book_metadata(event_file: Path) -> tuple[str, str, str]:
-    """Load book metadata from the ``-parsed.json`` sibling. Returns (book, author, series)."""
-    from src.extraction._entity_common import load_book_metadata, parsed_sibling
-
-    return load_book_metadata(parsed_sibling(event_file))
-
-
-def _load_people_index(index_file: Path) -> dict:
-    """Load people index from file."""
-    from src.extraction._entity_common import load_json_index
-
-    return load_json_index(index_file)
-
-
-def _save_people_index(index_file: Path, index: dict) -> None:
-    """Save people index atomically."""
-    temp_file = index_file.with_suffix(".tmp")
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False)
-    temp_file.replace(index_file)
 
 
 # Phase-2 people-enrichment coverage counters (observability). A wholesale no-op (0 of N people
@@ -1004,8 +966,8 @@ def _enrich_person_batch_apply(
     """
     if grok_client is None:
         return
-    from src.utils.file_lock import locked_json
     from src.schemas.schema_contract import read_for_update
+    from src.utils.file_lock import locked_json
 
     try:
         with locked_json(entity_file) as (data, save):
@@ -1048,7 +1010,7 @@ def _mint_person_ids(person: dict, person_id: str) -> None:
     for _m in person.get("event_mentions", []) or []:
         if isinstance(_m, dict):
             _llm_mid = _m.get("MentionID")
-            _m["MentionID"] = str(ulid.new())
+            _m["MentionID"] = new_ulid()
             if _llm_mid and _llm_mid != _m["MentionID"]:
                 logger.info(
                     "OBSERV id.minted entity=person field=MentionID replaced_llm_value=1"
@@ -1070,8 +1032,8 @@ def _update_existing_person(
     merge carries that bio into ``merged`` and ``_enrich_person_phase2`` is a
     no-op (already counted), so only the serial locked save runs here.
     """
-    from src.utils.file_lock import locked_json
     from src.schemas.schema_contract import read_for_update
+    from src.utils.file_lock import locked_json
 
     with locked_json(person_file) as (existing_person, save):
         # Read the historical record under this module's schema contract: a
@@ -1145,9 +1107,9 @@ def _process_person(
     # HIGH#7a: PersonID is a NEW entity id — MINT it server-side, never trust the LLM's value.
     # (A PersonID is not embedded in the prompt as a reference, so there is nothing to honor; a
     # hallucinated/colliding LLM id would otherwise become a cross-reference target.)
-    person_id = str(ulid.new())
+    person_id = new_ulid()
     _mint_person_ids(person, person_id)
-    name_key = _normalize_name(name)
+    name_key = normalize_name(name)
 
     # Check in-memory index for existing person
     existing_filename = index.get(name_key)
@@ -1268,23 +1230,17 @@ def _mark_event_processed(
     updated_people_count: int,
 ) -> None:
     """Mark event file as processed in registry."""
-    processed_registry = people_dir / ".processed_events.json"
-    event_file_str = event_file.name
-
-    if processed_registry.exists():
-        with open(processed_registry, "r", encoding="utf-8") as f:
-            processed = json.load(f)
-    else:
-        processed = {}
-
-    processed[event_file_str] = {
-        "processed_at": event_data.get("extracted_date", ""),
-        "new_people": new_people_count,
-        "updated_people": updated_people_count,
-    }
-
-    with open(processed_registry, "w", encoding="utf-8") as f:
-        json.dump(processed, f, indent=2)
+    save_processed_registry(
+        people_dir,
+        "people",
+        {
+            event_file.name: {
+                "processed_at": event_data.get("extracted_date", ""),
+                "new_people": new_people_count,
+                "updated_people": updated_people_count,
+            }
+        },
+    )
 
 
 def _record_recall_gaps_safe(
@@ -1321,7 +1277,7 @@ def _already_enriched_on_disk_view(person: dict, people_dir: Path, index: dict) 
     ``_merge_bio_lists`` folded new data in and the CONTENT could differ from serial.
 
     This resolves each person against the people index exactly as
-    ``_process_person`` does (``_normalize_name`` -> index -> existing file), builds
+    ``_process_person`` does (``normalize_name`` -> index -> existing file), builds
     the SAME merged view as ``_merge_person`` on a THROWAWAY copy (so the real
     person dict and the serial persist's authoritative re-merge are untouched), and
     returns whether that view is already-enriched. Evaluating the gate on the merged
@@ -1338,7 +1294,7 @@ def _already_enriched_on_disk_view(person: dict, people_dir: Path, index: dict) 
     name = person.get("name")
     if not name:
         return False
-    existing_filename = index.get(_normalize_name(name))
+    existing_filename = index.get(normalize_name(name))
     if not existing_filename:
         return False
     person_file = people_dir / existing_filename
@@ -1466,7 +1422,7 @@ def extract_people(
         event_data = json.load(f)
 
     # Get book metadata
-    book, author, series = _load_book_metadata(event_file)
+    book, author, series = load_book_metadata(parsed_sibling(event_file))
 
     event_name = event_data.get("Chapter", "")
     event_obj = event_data.get("Event", {})
@@ -1478,7 +1434,8 @@ def extract_people(
 
     # Load index
     index_file = people_dir / "index.json"
-    index = _load_people_index(index_file)
+    index = load_json_index(index_file)
+    index_base = dict(index)  # persist_index writes only what this run adds or changes
 
     empty_counter: dict = {"empty": 0}
 
@@ -1527,7 +1484,7 @@ def extract_people(
             updated_people_count += 1
 
     # Save index
-    _save_people_index(index_file, index)
+    persist_index(index_file, index, base=index_base)
 
     _emit_enrich_summary("sync")
 
@@ -1539,15 +1496,8 @@ def extract_people(
     logger.info(
         "People directory: %d new, %d updated", new_people_count, updated_people_count
     )
-    observe_yield(
-        "people",
-        event_id or "?",
-        len(sub_events),
-        count_nonempty_fulltext(event_data),
-        new_people_count + updated_people_count,
-    )
-    warn_all_subevents_empty(
-        "people", event_id or "?", len(sub_events), int(empty_counter.get("empty", 0))
+    observe_extraction(
+        "people", event_data, new_people_count + updated_people_count, empty_counter
     )
 
     return people_dir

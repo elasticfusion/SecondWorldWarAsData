@@ -9,11 +9,12 @@ Automated workflow:
 
 import json
 import logging
-from pathlib import Path
-from typing import Optional, Dict, Any, List
 import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from src.grok_client import BatchModeCollecting, GrokClient
+from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,7 @@ RATE_LIMIT_DELAY = 2.0
 # Image validation timeout
 IMAGE_VALIDATION_TIMEOUT = 5.0
 # User-Agent to avoid bot detection
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+USER_AGENT = BROWSER_USER_AGENT
 
 
 def _validate_map_data(map_data: Dict[str, Any]) -> bool:

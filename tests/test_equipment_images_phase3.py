@@ -177,7 +177,7 @@ def test_unreachable_wikipedia_defers_candidates_and_alerts(
     assert "equipment_image_candidates_deferred" in caplog.text
 
 
-def test_wiki_json_unreachable_or_non_dict_is_none(monkeypatch):
+def test_wikimedia_json_unreachable_or_non_dict_is_none(monkeypatch):
     import src.utils.wikimedia_client as WC
 
     class R:
@@ -199,7 +199,9 @@ def test_wiki_json_unreachable_or_non_dict_is_none(monkeypatch):
     ):
         monkeypatch.setattr(WC, "wikimedia_get", lambda *a, _r=resp, **k: _r)
         assert (
-            EIM._wiki_json("https://en.wikipedia.org/w/api.php", "wikipedia", {}, "s")
+            WC.wikimedia_json(
+                "wikipedia", "https://en.wikipedia.org/w/api.php", {}, "s"
+            )
             == expected
         )
 

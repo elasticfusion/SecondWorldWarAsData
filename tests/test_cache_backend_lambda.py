@@ -1,7 +1,7 @@
 """diskcache is not in the Lambda package (owner 2026-11-26): every Lambda cache is DynamoDB.
 
 The shipped config.yaml keeps aws.enabled false (only the ECS wrapper turns it on), so the cache
-choice for a Lambda rests on its CACHE_TABLE env var. Before, the URL-review Lambda built a disk
+choice for a Lambda rests on AWS_LAMBDA_FUNCTION_NAME (CACHE_TABLE names the table). Before, the URL-review Lambda built a disk
 cache on Lambda's read-only file system and silently lost its Grok client.
 """
 
@@ -39,6 +39,7 @@ def test_a_lambda_with_cache_table_gets_dynamodb_even_with_aws_disabled(monkeypa
 
     _no_diskcache(monkeypatch)
     monkeypatch.setenv("CACHE_TABLE", "dev-wwii-api-cache")
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "fn")
     cache = backends.create_cache_backend(
         {"aws": {"enabled": False}}, Path("cache/api")
     )
@@ -52,6 +53,7 @@ def test_book_metadata_uses_the_same_rule(monkeypatch):
 
     _no_diskcache(monkeypatch)
     monkeypatch.setenv("CACHE_TABLE", "dev-wwii-api-cache")
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "fn")
     assert isinstance(book_metadata._cache(), DynamoCacheBackend)
 
 
@@ -87,6 +89,7 @@ def test_a_grok_client_built_from_a_path_in_a_lambda_uses_dynamodb(monkeypatch):
 
     _no_diskcache(monkeypatch)
     monkeypatch.setenv("CACHE_TABLE", "dev-wwii-api-cache")
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "fn")
     monkeypatch.setattr(
         "src.utils.config.load_config", lambda *a, **k: {"aws": {"enabled": False}}
     )

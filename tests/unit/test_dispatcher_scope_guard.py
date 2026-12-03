@@ -95,15 +95,17 @@ def test_dispatched_set_bounded_by_guarded_snapshot(monkeypatch):
     # Simulate 2 docs already claimed by a concurrent drain (conditional fails).
     calls = {"i": 0}
 
-    class _CCFE(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
-    table.meta.client.exceptions.ConditionalCheckFailedException = _CCFE
+    table.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
 
     def _update(**kwargs):
         calls["i"] += 1
         if calls["i"] <= 2:
-            raise _CCFE()
+            raise ConditionalCheckFailedException()
         return {}
 
     table.update_item.side_effect = _update

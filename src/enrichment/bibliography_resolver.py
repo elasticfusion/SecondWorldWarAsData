@@ -10,28 +10,29 @@ Each search result is verified by Grok before acceptance.
 """
 
 import functools
+import html
 import json
 import logging
 import os
-import html
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import ulid
-
-from src.utils.http_pool import get_session
 from src.enrichment.local_holdings import build_holdings_index, find_local_holding
+from src.utils.aws_clients import data_bucket, get_s3
+from src.utils.http_pool import get_session
+from src.utils.ids import new_ulid
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
-from src.grok_client import BatchModeCollecting
 from src.enrichment import bibliography_finds, exact_match, nara_pull_list
 from src.extraction.bibliography import citation_key
+from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
+from src.utils.clock import utc_now_iso
+from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
 from src.utils.url_hygiene import scrub
 
 # Untrusted-at-rest text goes through ``scrub`` before it enters a log line (OBSERV line forging).
@@ -123,23 +124,13 @@ def _verbatim_looks_citational(verbatim: str) -> bool:
     return total >= 2
 
 
-# Document types that are military/government records
-ARCHIVE_TYPES = {
-    "primary source",
-    "primary source document",
-    "after action report",
-    "field order",
-    "military message",
-    "letter",
-    "memo",
-    "cable",
-    "report",
-    "journal",
-    "war diary",
-}
-
 # the published-work types: ONE list, shared with the copyright rule
-from src.extraction.copyright_calculator import ARTICLE_TYPES, BOOK_TYPES  # noqa: E402
+# the archive-record and published-work types: ONE list each, shared with the copyright rule
+from src.extraction.copyright_calculator import (  # noqa: E402
+    ARCHIVE_TYPES,
+    ARTICLE_TYPES,
+    BOOK_TYPES,
+)
 
 
 def _apply_local_holding(entry: Dict[str, Any], holdings: Any) -> bool:
@@ -1172,7 +1163,6 @@ def _apply_exact(entry: Dict, found: Dict, config: Dict) -> Tuple[str, str]:
     its URL is the record's copy, and ``source_metadata.findings`` says how (``exact_match`` and
     the fields that matched: the provenance of a resolution no person made). Returns the
     single-result contract of ``_search_in_order`` with no URL, so nothing is queued."""
-    import datetime as _dt
 
     from src.enrichment import book_editions
 
@@ -1185,7 +1175,7 @@ def _apply_exact(entry: Dict, found: Dict, config: Dict) -> Tuple[str, str]:
         "source": source,
         "verified_by": "exact_match",
         "matched": found["matched"],
-        "matched_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "matched_at": utc_now_iso(),
     }
     if source == "archive_org":
         item["access"] = meta.get("archive_org_access") or "download"
@@ -3118,7 +3108,7 @@ def _relocate_narrative_note(f: Path, data: Dict[str, Any]) -> None:
 
         mention = (data.get("mentions") or [{}])[0]
         note = {
-            "NarrativeNoteID": data.get("BibliographyID") or str(ulid.new()),
+            "NarrativeNoteID": data.get("BibliographyID") or new_ulid(),
             "text": mention.get("verbatim_reference")
             or (data.get("citation") or {}).get("alt_title")
             or data.get("alt_title")
@@ -3189,7 +3179,7 @@ def _archive_s3_bibliography_object(filename: str) -> None:
     ``relocated/`` prefix has a 60-day expiration lifecycle (see cloudformation/storage.yaml) and is
     outside ``output/`` so the additive output sync cannot pull it back as a zombie. No-op outside
     S3 mode; best-effort and fail-safe."""
-    bucket = os.environ.get("S3_BUCKET") or os.environ.get("DATA_BUCKET")
+    bucket = data_bucket()
     if not bucket:
         return  # local/test mode — nothing in S3 to move
     # Defense-in-depth: reduce to a basename so a future/less-trusted caller cannot inject "/" or
@@ -3200,9 +3190,7 @@ def _archive_s3_bibliography_object(filename: str) -> None:
     src_key = f"output/bibliography/{filename}"
     dst_key = f"relocated/bibliography/{filename}"
     try:
-        import boto3
-
-        s3 = boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+        s3 = get_s3()
         # Copy to the archive path first; only delete the source if the copy succeeds (a move that
         # never loses the object on a partial failure).
         s3.copy_object(

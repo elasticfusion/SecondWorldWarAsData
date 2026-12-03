@@ -3,17 +3,15 @@
 import pytest
 from jsonschema import Draft7Validator, SchemaError
 
-from src.json_schemas import (
+from src.json_schemas import EVENT_SCHEMA, SCHEMA_VERSION, SUPPLEMENTAL_SCHEMA
+from tests.legacy_json_schemas import (
     CASUALTIES_SCHEMA,
     DATE_SCHEMA,
     EQUIPMENT_SCHEMA,
-    EVENT_SCHEMA,
     MAP_SCHEMA,
     PEOPLE_GROUPS_SCHEMA,
     PEOPLE_SCHEMA,
     PLACE_SCHEMA,
-    SCHEMA_VERSION,
-    SUPPLEMENTAL_SCHEMA,
 )
 
 

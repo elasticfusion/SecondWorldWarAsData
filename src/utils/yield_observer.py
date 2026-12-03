@@ -60,8 +60,24 @@ def observe_yield(
             logger.info(line, *args)
         return verdict
     except Exception as e:  # noqa: BLE001 - observability must never break extraction
-        logger.debug("observe_yield skipped for %s: %s", entity, e)
+        _observer_failed("observe_yield", entity, e)
         return "ok"
+
+
+def _observer_failed(observer: str, entity: str, error: BaseException) -> None:
+    """A yield observer itself failed: the entity's yield went unobserved. Counted, said once per
+    (observer, entity, error)."""
+    from src.utils.observe import observe_warn
+
+    observe_warn(
+        "yield",
+        "observer_failed",
+        note="the yield check of this entity did not run, so a zero yield would go unnoticed; "
+        "fix the error (run the step with DEBUG logging for the traceback)",
+        observer=observer,
+        entity=entity,
+        err=type(error).__name__,
+    )
 
 
 def _classify_yield(sub_events: int, fulltext_nonempty: int, produced: int) -> str:
@@ -95,3 +111,36 @@ def count_nonempty_fulltext(event_data: Optional[dict]) -> int:
         return sum(1 for se in subs if _has_real_fulltext(se))
     except Exception:  # noqa: BLE001
         return 0
+
+
+def observe_extraction(
+    entity: str,
+    event_data: Optional[dict],
+    produced: int,
+    empty_counter: Optional[dict] = None,
+) -> str:
+    """The ONE yield observation of an entity extractor for one event: emits ``observe_yield``
+    (baseline from ``event_data``: its EventID and sub-event count) and the whole-event
+    ``all_subevents_empty`` alarm. ``empty_counter`` is the ``{"empty": n}`` dict the extractor
+    fills through ``note_empty_fulltext_skip``; without one the empties are derived from
+    ``event_data`` (sub-events without real fulltext). Returns the verdict. Never raises.
+    """
+    try:
+        from src.extraction.starvation_signal import warn_all_subevents_empty
+
+        event_obj = event_data.get("Event") if isinstance(event_data, dict) else None
+        event_obj = event_obj if isinstance(event_obj, dict) else {}
+        sub_events = len(event_obj.get("Sub-events") or [])
+        event_id = event_obj.get("EventID") or "?"
+        nonempty = count_nonempty_fulltext(event_data)
+        verdict = observe_yield(entity, event_id, sub_events, nonempty, produced)
+        empty = (
+            int(empty_counter.get("empty", 0))
+            if isinstance(empty_counter, dict)
+            else sub_events - nonempty
+        )
+        warn_all_subevents_empty(entity, event_id, sub_events, empty)
+        return verdict
+    except Exception as e:  # noqa: BLE001 - observability must never break extraction
+        _observer_failed("observe_extraction", entity, e)
+        return "ok"

@@ -88,7 +88,7 @@ def test_a_find_whose_upload_fails_is_not_lost(table, monkeypatch):
     assert (
         result["skipped"] == 1 and statuses == []
     )  # still AFFIRMED: retried next batch
-    digest = fr._content_sha256(b"<html>doc</html>")
+    digest = fr.sha256_tagged(b"<html>doc</html>")
     assert _claimed(table, digest) is None  # and not blocked as a "duplicate"
     client.put_object.side_effect = None
     fr._submit_one_find({"fetch_event_id": "f1"}, client, "bucket", result)

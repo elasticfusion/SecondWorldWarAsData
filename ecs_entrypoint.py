@@ -15,9 +15,14 @@ from typing import Any, Dict, List, NoReturn, Optional, Union
 
 import boto3
 
+from src.schemas.entity_registry import PHASE23_ENTITY_DIRS
+from src.utils.aws_clients import (
+    get_aws_region,
+    get_dynamo_table,
+    get_s3,
+    is_s3_not_found,
+)
 from src.utils.file_lock import is_local_artifact
-from src.utils.record_lock import WAIT_ENV as RECORD_LOCK_WAIT_ENV
-from src.utils.record_lock import RecordLockTimeout
 from src.utils.observe import (
     observe,
     observe_alert,
@@ -26,6 +31,8 @@ from src.utils.observe import (
     observe_warn_counted,
     publish_alert,
 )
+from src.utils.record_lock import WAIT_ENV as RECORD_LOCK_WAIT_ENV
+from src.utils.record_lock import RecordLockTimeout
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(message)s"
@@ -53,7 +60,7 @@ if os.environ.get("ECS_CONTAINER_METADATA_URI"):
 logger = logging.getLogger(__name__)
 
 BUCKET = os.environ["S3_BUCKET"]
-REGION = os.environ.get("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "us-east-1"))
+REGION = get_aws_region()
 WORKDIR = Path("/tmp/pipeline")
 SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL", "120"))  # seconds
 # Process (= ECS task) start time, used by the reconcile drain barrier's freshness guard: a barrier
@@ -62,22 +69,7 @@ _TASK_START_TS = time.time()
 # Entity subdirs Phase 3 downloads and Phases 2/3 upload at final sync — ONE list (DRY), so a new
 # entity dir cannot be downloaded-but-never-uploaded (images were missing from both: Phase 2 image
 # records were never final-synced and Phase 3 never saw them).
-_PHASE23_ENTITY_DIRS = (
-    "people",
-    "people_groups",
-    "places",
-    "dates",
-    "equipment",
-    "weather",
-    "logistics",
-    "casualties",
-    "maps",
-    "map_features",
-    "images",
-    "supplemental",
-    "bibliography",
-    "narrative_notes",
-)
+_PHASE23_ENTITY_DIRS = PHASE23_ENTITY_DIRS
 # Shared across books, so a book-scoped Phase 3 downloads them in FULL (the per-book manifest cannot
 # list them): bibliography + supplemental (keyed bib_<hash>.json by the deterministic pass), maps
 # (URL-keyed; one foldout is referenced from many chapters and books: map_common) and narrative_notes
@@ -546,7 +538,7 @@ def _read_s3_manifest(prefix_filter: str = "") -> list:
             keys = [k for k in keys if k.startswith(prefix_filter)]
         return keys
     except Exception as e:  # noqa: BLE001 - no manifest = the caller's full download
-        if not _is_s3_missing(e):
+        if not is_s3_not_found(e):
             # Not "no manifest": returning [] would make the caller download ALL content
             # (cost/time runaway after a transient S3 error). Fail loud; the run is retried.
             observe_error(
@@ -559,12 +551,6 @@ def _read_s3_manifest(prefix_filter: str = "") -> list:
             )
             raise
         return []
-
-
-def _is_s3_missing(error: BaseException) -> bool:
-    """True for an S3 "no such key" (404) error: an expected absence, not a failure."""
-    code = (getattr(error, "response", None) or {}).get("Error", {}).get("Code", "")
-    return str(code) in ("NoSuchKey", "404", "NotFound")
 
 
 def _download_keys(keys: list, local_dir: Path) -> int:
@@ -621,17 +607,7 @@ def _s3_client():
     """The wrapper's S3 client (one per process): adaptive retries and bounded timeouts, so a
     short S3 throttle or blip is retried here instead of failing a sync (task 1.2f)."""
     if "c" not in _s3:
-        from botocore.config import Config
-
-        _s3["c"] = boto3.client(
-            "s3",
-            region_name=REGION,
-            config=Config(
-                retries={"mode": "adaptive", "max_attempts": 10},
-                connect_timeout=10,
-                read_timeout=60,
-            ),
-        )
+        _s3["c"] = get_s3(region=REGION)
     return _s3["c"]
 
 
@@ -1915,7 +1891,7 @@ def _preflight_notification_subscriptions() -> None:
     nowhere. This never aborts the run — it only logs a WARNING so the pipeline
     keeps working while making the misconfiguration visible in logs.
     """
-    region = os.environ.get("AWS_DEFAULT_REGION", REGION)
+    region = REGION
     account = os.environ.get("AWS_ACCOUNT_ID", "")
     env = os.environ.get("ENV_NAME", "dev")
     # The topics that are supposed to reach a human operator.
@@ -2559,7 +2535,7 @@ def _get_barrier(s3: Any, key: str) -> Any:
     try:
         return s3.get_object(Bucket=BUCKET, Key=key)
     except Exception as e:  # noqa: BLE001 - polled again until the deadline
-        if not _is_s3_missing(e):
+        if not is_s3_not_found(e):
             observe_warn_counted(
                 "reconcile",
                 "barrier_read_failed",
@@ -3229,7 +3205,7 @@ def _download_s3_file(s3, key: str, *, optional: Union[bool, str] = False) -> No
         s3.download_file(BUCKET, key, str(local))
         _note_download(key, local)
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("404", "NoSuchKey") and optional:
+        if is_s3_not_found(e) and optional:
             observe(
                 "download",
                 "optional_absent",
@@ -3237,7 +3213,7 @@ def _download_s3_file(s3, key: str, *, optional: Union[bool, str] = False) -> No
                 key=key,
                 bucket=BUCKET,
             )
-        elif e.response["Error"]["Code"] in ("404", "NoSuchKey"):
+        elif is_s3_not_found(e):
             # #15: a key enumerated by list_objects_v2 that 404s on download means a PARSED
             # file vanished between list and download — the corpus is silently shortened. This
             # was a debug-level skip (indistinguishable from an intentional no-op). Make it a
@@ -3830,8 +3806,7 @@ def _cache_table_name() -> str:
 def _cache_table() -> Any:
     """The api-cache table (queues, leases, locks, manifests): the ONE handle builder of this
     module, with the one name rule (``aws_clients.cache_table_name``)."""
-    dynamodb: Any = boto3.resource("dynamodb", region_name=REGION)  # untyped boto3
-    return dynamodb.Table(_cache_table_name())
+    return get_dynamo_table(_cache_table_name(), region=REGION)
 
 
 def _get_next_pending_book() -> str:
@@ -4758,8 +4733,7 @@ def _read_run_marker(s3) -> Optional[dict]:
     try:
         raw = s3.get_object(Bucket=BUCKET, Key=_RECONCILE_RUN_MARKER_KEY)
     except Exception as e:  # noqa: BLE001
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-        if code not in ("NoSuchKey", "404") and not isinstance(e, KeyError):
+        if not is_s3_not_found(e) and not isinstance(e, KeyError):
             observe_warn_counted(
                 "reconcile",
                 "run_marker_read_failed",
@@ -5386,12 +5360,7 @@ def _changed_in_s3_since_download(s3, key: str) -> bool:
     try:
         head = s3.head_object(Bucket=BUCKET, Key=key)
     except Exception as e:  # noqa: BLE001
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-        return code not in (
-            "404",
-            "NoSuchKey",
-            "NotFound",
-        )  # gone already: nothing to do
+        return not is_s3_not_found(e)  # gone already: nothing to do
     etag = _synced_etag.get(key)
     if etag:  # the S3 object's own identity: no clock involved
         return head.get("ETag") != etag

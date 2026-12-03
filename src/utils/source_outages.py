@@ -83,12 +83,12 @@ def _note_down(table: Any, key: Dict[str, str], now: float) -> float:
 
 
 def _clear(table: Any, key: Dict[str, str]) -> None:
-    from botocore.exceptions import ClientError
+    from src.utils.record_lock import condition_failed
 
     try:
         table.delete_item(Key=key, ConditionExpression="attribute_exists(cache_key)")
-    except ClientError as e:
-        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+    except Exception as e:  # noqa: BLE001 - only "already gone" is expected
+        if not condition_failed(e):
             raise
 
 

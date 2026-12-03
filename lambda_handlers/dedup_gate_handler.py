@@ -21,12 +21,13 @@ def handler(event, _context):
     """Check dedup gate and conditionally invoke Phase 3."""
     import os
 
-    from src.utils.config import load_config
+    from src.utils.aws_clients import data_bucket
+    from src.utils.config import get_aws_region, load_config
     from src.utils.storage import S3Storage
 
     config = load_config()
-    bucket = os.environ.get("S3_BUCKET", "")
-    region = config.get("aws", {}).get("region", "us-east-1")
+    bucket = data_bucket()
+    region = get_aws_region(config)
     storage = S3Storage(bucket=bucket, region=region) if bucket else None
 
     # Check if dedup review is complete
@@ -51,7 +52,7 @@ def handler(event, _context):
     # In AWS mode, invoke Phase 3 for all pending entity files
     import boto3
 
-    lambda_client = boto3.client("lambda", region_name=aws.get("region", "us-east-1"))
+    lambda_client = boto3.client("lambda", region_name=get_aws_region(config))
     phase3_function = os.getenv("PHASE3_FUNCTION_NAME", "")
 
     # Regular entity event — forward directly to Phase 3

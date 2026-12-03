@@ -9,15 +9,19 @@ Validates source URLs by fetching content and verifying relevance via Grok.
 import json
 import logging
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import requests
 
+from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
-from src.utils.entity_records import is_record_file
+from src.utils.clock import utc_today_iso
+from src.extraction._entity_common import load_json_index
+from src.utils.entity_records import is_record_file, load_record
 from src.utils.find_queue import FindNotStored
+from src.utils.http_pool import BROWSER_HEADERS
+from src.utils.ids import new_ulid
 from src.utils.observe import observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
@@ -155,16 +159,14 @@ def _award_storage():
         return None
 
 
-_URL_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-}
+# Award pages and Grokipedia are not Wikimedia sites: many public sources answer a plain client
+# only with a browser profile (see src.utils.http_pool.BROWSER_HEADERS), so they keep that one
+# shared browser User-Agent. Wikipedia calls use src.utils.wikimedia_client.USER_AGENT.
+_URL_HEADERS = {"User-Agent": BROWSER_HEADERS["User-Agent"]}
 
 
 _GROKIPEDIA_PAGE = "https://grokipedia.com/page/"
-_GROKIPEDIA_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+_GROKIPEDIA_UA = BROWSER_HEADERS["User-Agent"]
 # A cached article carries the page it came from on its first line (citation provenance that
 # survives across runs; the in-memory slug map does not).
 _SOURCE_HEADER = "SOURCE_URL: "
@@ -358,12 +360,11 @@ def _match_grokipedia_page(
     return None
 
 
-def _build_wikipedia_request(person_name: str) -> tuple[str, dict, dict]:
-    """Build Wikipedia API request parameters. Returns (url, params, headers)."""
+def _build_wikipedia_request(person_name: str) -> tuple[str, dict]:
+    """Build Wikipedia API request parameters. Returns (url, params)."""
     api_url = "https://en.wikipedia.org/w/api.php"
     params = {
         "action": "query",
-        "format": "json",
         "titles": person_name,
         "prop": "extracts|pageimages",
         "exintro": "True",
@@ -371,12 +372,7 @@ def _build_wikipedia_request(person_name: str) -> tuple[str, dict, dict]:
         "redirects": "1",
         "piprop": "original",
     }
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    return api_url, params, headers
+    return api_url, params
 
 
 def _extract_page_content(response_data: dict) -> Optional[str]:
@@ -542,7 +538,7 @@ def _is_military_relevant(text: str) -> bool:
     return sum(1 for kw in _MILITARY_KEYWORDS if kw in lower) >= 2
 
 
-def _search_wikipedia_fallback(person_name: str, headers: dict, timeout: int) -> Any:
+def _search_wikipedia_fallback(person_name: str, timeout: int) -> Any:
     """Fall back to Wikipedia search API when direct title lookup misses.
 
     Returns the content, None (genuine miss) or ``search_cache.TRANSIENT`` (rate limit / block /
@@ -560,32 +556,33 @@ def _search_wikipedia_fallback(person_name: str, headers: dict, timeout: int) ->
             # this search fallback — funnels through the same _wikipedia_rate_limit lock, so
             # TOTAL Wikipedia request rate stays <= the politeness bound across all threads.
             _wikipedia_rate_limit()
-            from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+            from src.utils.wikimedia_client import (
+                TRANSIENT,
+                wikimedia_json_or_transient,
+            )
 
-            resp = wikimedia_get(
+            data = wikimedia_json_or_transient(
                 "wikipedia",
                 "https://en.wikipedia.org/w/api.php",
-                params={
+                {
                     "action": "query",
-                    "format": "json",
                     "list": "search",
                     "srsearch": srsearch,
                     "srlimit": "3",
                 },
-                headers=headers,
+                person_name,
                 timeout=timeout,
-                subject=person_name,
-                result_summary_fn=lambda r: f"search status={r.status_code}",
+                summary="search",
             )
-            if resp is TRANSIENT:
+            if data is TRANSIENT:
                 return TRANSIENT
-            if resp.status_code != 200:
+            if data is None:
                 return None
-            results = resp.json().get("query", {}).get("search", [])
+            results = data.get("query", {}).get("search", [])
             if not results:
                 continue
             content = _wiki_fallback_match(
-                results, person_name, last_name, first_initial, headers, timeout
+                results, person_name, last_name, first_initial, timeout
             )
             if (
                 content
@@ -631,7 +628,6 @@ def _wiki_fallback_match(
     person_name: str,
     last_name: str,
     first_initial: str,
-    headers: dict,
     timeout: int,
 ) -> Any:
     """For each Wikipedia search hit, require last-name + first-initial agreement, then fetch the
@@ -640,32 +636,26 @@ def _wiki_fallback_match(
     for result in results:
         if not _title_matches_person(result.get("title", ""), last_name, first_initial):
             continue
-        from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
-
-        resp2 = wikimedia_get(
-            "wikipedia",
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "format": "json",
-                "titles": result["title"],
-                "prop": "extracts|pageimages",
-                "exintro": "True",
-                "explaintext": "True",
-                "redirects": "1",
-                "piprop": "original",
-            },
-            headers=headers,
-            timeout=timeout,
-            subject=person_name,
-            result_summary_fn=lambda r: f"extract status={r.status_code}",
+        from src.utils.wikimedia_client import (
+            TRANSIENT,
+            wikimedia_json_or_transient,
         )
-        if resp2 is TRANSIENT:
+
+        api_url, params = _build_wikipedia_request(result["title"])
+        data = wikimedia_json_or_transient(
+            "wikipedia",
+            api_url,
+            params,
+            person_name,
+            timeout=timeout,
+            summary="extract",
+        )
+        if data is TRANSIENT:
             return TRANSIENT
-        if resp2.status_code == 200:
-            content = _extract_page_content(resp2.json())
+        if data is not None:
+            content = _extract_page_content(data)
             if content and _is_military_relevant(content):
-                _store_wikipedia_image(person_name, resp2.json())
+                _store_wikipedia_image(person_name, data)
                 return content
     return None
 
@@ -709,27 +699,21 @@ def _fetch_wikipedia_bio(
     person_name: str, wiki_title: str, timeout: int
 ) -> Optional[str]:
     """Direct-title lookup (then search fallback) through the shared Wikimedia client."""
-    from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+    from src.utils.wikimedia_client import TRANSIENT, wikimedia_json_or_transient
 
-    api_url, params, headers = _build_wikipedia_request(wiki_title)
+    api_url, params = _build_wikipedia_request(wiki_title)
     # 429 / 503 / 403 / 5xx / transport errors are handled once, in the shared client (polite
     # back-off, loud OBSERV); here they mean "unknown, try next run", never "not found".
-    response = wikimedia_get(
-        "wikipedia",
-        api_url,
-        params=params,
-        headers=headers,
-        timeout=timeout,
-        subject=person_name,
-        result_summary_fn=lambda r: f"status={r.status_code}",
+    data = wikimedia_json_or_transient(
+        "wikipedia", api_url, params, person_name, timeout=timeout, summary="bio"
     )
-    if response is TRANSIENT:
+    if data is TRANSIENT:
         _mark_transient_miss(person_name, "lookup")
         return None
-    if response.status_code == 200:
-        return _handle_wikipedia_200(person_name, response, timeout)
-    logger.debug("Wikipedia returned %d for %s", response.status_code, person_name)
-    return None
+    if data is None:
+        logger.debug("Wikipedia returned no usable answer for %s", person_name)
+        return None
+    return _handle_wikipedia_200(person_name, data, timeout)
 
 
 def _mark_transient_miss(person_name: str, reason: str) -> None:
@@ -756,22 +740,21 @@ def _wikipedia_rate_limit() -> None:
         search_wikipedia._last_call = time.time()  # type: ignore[attr-defined]
 
 
-def _handle_wikipedia_200(person_name: str, response, timeout: int) -> Optional[str]:
+def _handle_wikipedia_200(person_name: str, data: dict, timeout: int) -> Optional[str]:
     """Handle a 200 Wikipedia API response: extract content, preserve the photo
     (image + license), cache, and fall back to the search API on a direct-title
     miss. Extracted verbatim from search_wikipedia — the photo-preserve path
     (_store_wikipedia_image) and BOTH cache_result writes are unchanged."""
     from src.utils.search_cache import cache_result
 
-    _, _, headers = _build_wikipedia_request(person_name)
-    content = _extract_page_content(response.json())
+    content = _extract_page_content(data)
     # Store image + license + preserve the photo itself.
-    _store_wikipedia_image(person_name, response.json())
+    _store_wikipedia_image(person_name, data)
     if content:
         cache_result("wikipedia", person_name, content)
         return content
     # Direct title miss — try search API
-    content = _search_wikipedia_fallback(person_name, headers, timeout)
+    content = _search_wikipedia_fallback(person_name, timeout)
     from src.utils.search_cache import TRANSIENT
 
     if content is TRANSIENT:
@@ -1191,20 +1174,13 @@ def _followed_page(
     return 0
 
 
-def _should_re_search(data: dict) -> bool:
-    """Check if a not_found entity should be re-searched based on age."""
-    from src.enrichment.enrichment_gate import should_re_search
-
-    return should_re_search(data)
-
-
 def _load_person_for_enrichment(person_file: Path) -> Optional[tuple]:
     """Load person file, return (data, name, bio_profile) or None if skip."""
-    try:
-        with open(person_file, encoding="utf-8") as f:
-            person_data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.error("Failed to load %s: %s", person_file.name, e)
+    from src.utils.entity_records import load_record
+
+    # a corrupt record is alerted (record.corrupt) and the book held at the end of the run
+    person_data = load_record(person_file, "enrich_biographies")
+    if person_data is None:
         return None
 
     person_name = person_data.get("name", "")
@@ -1285,9 +1261,7 @@ def enrich_person_biography(
     if not enriched:
         logger.info("  No new data found")
         person_data["enrichment_status"] = "not_found"
-        person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
+        person_data["last_enrichment_search"] = utc_today_iso()
         from src.utils.file_lock import write_json_with_lock
 
         write_json_with_lock(person_file, person_data, entity="people")
@@ -1295,9 +1269,7 @@ def enrich_person_biography(
 
     person_data["biographical_profile"] = bio_profile
     person_data["enrichment_status"] = "enriched"
-    person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-        "%Y-%m-%d"
-    )
+    person_data["last_enrichment_search"] = utc_today_iso()
 
     # Authoritative award citations (US personnel in an award context): fill
     # verbatim citation text + provenance from Hall of Valor (direct, polite,
@@ -1353,7 +1325,7 @@ def _is_already_enriched(person_data: Dict[str, Any]) -> bool:
     bio_profile = person_data.get("biographical_profile") or {}
     if bio_profile.get("birth_date") or bio_profile.get("biographical_details"):
         return True
-    if person_data.get("enrichment_status") == "not_found" and not _should_re_search(
+    if person_data.get("enrichment_status") == "not_found" and not should_re_search(
         person_data
     ):
         return True
@@ -1373,7 +1345,7 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
 
     GATED: skips (returns False) when the record is already enriched or is a fresh
     ``not_found`` (same staleness logic as ``enrich_all_people`` via
-    ``_load_person_for_enrichment`` / ``_should_re_search``). On a genuine
+    ``_load_person_for_enrichment`` / ``enrichment_gate.should_re_search``). On a genuine
     ``BatchModeCollecting`` the request is collected and False is returned (not marked
     not_found).
     """
@@ -1412,16 +1384,12 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
 
     if not enriched:
         person_data["enrichment_status"] = "not_found"
-        person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
+        person_data["last_enrichment_search"] = utc_today_iso()
         return True
 
     person_data["biographical_profile"] = bio_profile
     person_data["enrichment_status"] = "enriched"
-    person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-        "%Y-%m-%d"
-    )
+    person_data["last_enrichment_search"] = utc_today_iso()
 
     # Authoritative award citations (opt-in via AWARD_CITATIONS_ENABLED). Fail-safe.
     _source_award_citations(person_data)
@@ -1437,20 +1405,10 @@ def _merge_simple_fields(
     bio_profile: Dict[str, Any], enrichment: Dict[str, Any]
 ) -> bool:
     """Merge simple fields. Returns True if modified."""
-    modified = False
-    simple_fields = [
-        "birth_date",
-        "birth_place",
-        "death_date",
-        "death_place",
-        "nationality",
-        "nationality_served",
-        "role_type",
-        "primary_group_id",
-        "biographical_details",
-    ]
+    from src.extraction.people import BIO_SIMPLE_FIELDS
 
-    for field in simple_fields:
+    modified = False
+    for field in BIO_SIMPLE_FIELDS:
         if enrichment.get(field) and not bio_profile.get(field):
             bio_profile[field] = enrichment[field]
             modified = True
@@ -1591,8 +1549,9 @@ def _add_member_to_group(
     group_file: Path, person_id: str, person_name: str, unit: Dict[str, Any]
 ) -> bool:
     """Add person as member to a group file. Returns True if added."""
-    with open(group_file, "r", encoding="utf-8") as f:
-        group_data = json.load(f)
+    group_data = load_record(group_file, "enrich_biographies")  # corrupt: alerted once
+    if group_data is None:
+        return False
 
     members = group_data.setdefault("members", [])
     if any(m.get("PersonID") == person_id for m in members):
@@ -1640,8 +1599,11 @@ def _link_person_to_groups(
     if not people_groups_dir.exists():
         return 0
 
-    with open(person_file, "r", encoding="utf-8") as f:
-        person_data = json.load(f)
+    person_data = load_record(
+        person_file, "enrich_biographies"
+    )  # corrupt: alerted once
+    if person_data is None:
+        return 0
 
     bio = person_data.get("biographical_profile", {})
     units = bio.get("units_served", [])
@@ -1657,8 +1619,9 @@ def _link_person_to_groups(
     index_file = people_groups_dir / "index.json"
     if not index_file.exists():
         return 0
-    with open(index_file, "r", encoding="utf-8") as f:
-        group_index = json.load(f)
+    group_index = load_json_index(
+        index_file, "people_groups"
+    )  # unreadable: raises, holds
 
     linked = _link_units(
         units,
@@ -1730,7 +1693,6 @@ def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
     """Carry the person's event/source lineage onto a minted group so the group is traceable
     back to WHERE it came from ("track the event source"). Fresh MentionID per item; the
     EventID/Sub_eventID references are preserved verbatim (never re-minted)."""
-    from ulid import new as new_ulid
 
     out = []
     for em in person_data.get("event_mentions", []) or []:
@@ -1740,7 +1702,7 @@ def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
         # while a person's EventID is nullable — so a None/absent reference must be OMITTED, never
         # written as null (the item has no `required` list, so omission is schema-valid).
         item: Dict[str, Any] = {
-            "MentionID": str(new_ulid()),
+            "MentionID": new_ulid(),
             "context": "Unit membership derived from a person's service record",
         }
         for key in (
@@ -1830,14 +1792,12 @@ def _resolve_saved_group_path(
 ) -> Optional[Path]:
     """Resolve the path _save_group wrote (via index.json), update the in-memory index, and
     verify the file actually exists (a blocked write must NOT yield a phantom path)."""
-    from src.extraction.people_groups import _name_to_filename, _normalize_name
+    from src.extraction.people_groups import _name_to_filename
+    from src.utils.text_utils import normalize_name
 
     index_file = people_groups_dir / "index.json"
-    norm = _normalize_name(canonical)
-    filename = None
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            filename = json.load(f).get(norm)
+    norm = normalize_name(canonical)
+    filename = load_json_index(index_file, "people_groups").get(norm)
     if not filename:
         filename = _name_to_filename(canonical, str(group.get("GroupID", "")))
     group_index[norm] = filename

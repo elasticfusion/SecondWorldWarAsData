@@ -19,7 +19,6 @@ Fail-safe (never raises into the pipeline); OBSERV image_place.* .
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from pathlib import Path
@@ -27,9 +26,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
+from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
 
 # Deterministic terrain/aerial cues in a caption (lowercased). Conservative: a people/equipment photo
 # caption should NOT trip these.
@@ -224,15 +223,6 @@ def _resolve_or_create_place(
         return None
 
 
-def _build_place_image_entry(
-    url: str, caption: str, book: str, source_section_id: Optional[str]
-) -> Dict[str, Any]:
-    """Construct a schema-valid place image entry with durable ULID attribution."""
-    from src.extraction._entity_common import build_image_entry
-
-    return build_image_entry(url, caption, book, source_section_id)
-
-
 def _read_place_id(place_file: Path) -> Optional[str]:
     """PlaceID from a resolved place file, or None. Fail-safe."""
     try:
@@ -326,39 +316,14 @@ def _append_place_image(
     book: str,
     source_section_id: Optional[str] = None,
 ) -> bool:
-    """Append a document-sourced image entry to a place's images[] (schema-valid
-    {url,title,source,SourceSectionID}; dedup by url) under a LOCKED read-modify-write so a
-    concurrent linker (or enrich_biographies, which also appends images[]) cannot lose-update the
-    append. ``locked_json``'s save runs the SAME central guard (validates as 'places' from the
-    path). Fail-safe; True iff written."""
-    try:
-        from src.utils.file_lock import locked_json
+    """Append a document-sourced image entry to a place's images[]
+    (``_entity_common.append_entity_image``). Fail-safe; True iff written."""
+    from src.extraction._entity_common import append_entity_image
 
-        with locked_json(place_file) as (rec, save):
-            if not isinstance(rec, dict) or not rec:
-                return False  # missing/non-dict record — nothing to append to
-            images = rec.get("images")
-            if not isinstance(images, list):
-                images = []
-            if any(isinstance(e, dict) and e.get("url") == url for e in images):
-                return False  # already linked (dedup by url)
-            images.append(
-                _build_place_image_entry(url, caption, book, source_section_id)
-            )
-            rec["images"] = images
-            if not save(rec):
-                logger.warning(
-                    "OBSERV image_place.write_blocked place=%s — guard refused",
-                    place_file.name,
-                )
-                return False
-        logger.info(
-            "OBSERV image_place.linked place=%s book=%s source_section=%s",
-            place_file.stem,
-            book,
-            source_section_id or "-",
+    try:
+        return append_entity_image(
+            place_file, "image_place", url, caption, book, source_section_id
         )
-        return True
     except Exception as e:  # noqa: BLE001
         _link_failed(
             "append_image",
@@ -386,10 +351,11 @@ def link_images_to_places(
         "skipped": 0,
         "created": 0,
     }
-    from src.extraction.places import _build_place_name_index, _load_places_index
+    from src.extraction._entity_common import load_json_index
+    from src.extraction.places import _build_place_name_index
 
     name_to_id, _ = _build_place_name_index(places_dir)
-    index = _safe_load_index(places_dir, _load_places_index)
+    index = _safe_load_index(places_dir, lambda d: load_json_index(d / "index.json"))
     # CRITICAL provenance: map book -> SourceSectionID ULID so every link is ULID-attributed.
     book_to_section = _build_book_section_index(places_dir.parent)
     pending = Pending()
@@ -419,9 +385,13 @@ def link_images_to_places(
 
 
 def _safe_load_index(places_dir: Path, loader) -> Dict[str, str]:
-    """Load the places index via the canonical pipeline loader; {} on any error (fail-safe)."""
+    """Load the places index via the canonical pipeline loader; {} on a failure of the loader itself (an unreadable index raises)."""
+    from src.utils.entity_index import EntityIndexIncomplete
+
     try:
         return loader(places_dir) or {}
+    except EntityIndexIncomplete:
+        raise  # an unreadable index is never read as empty: it would duplicate every place
     except Exception as e:  # noqa: BLE001
         _link_failed(
             "load_places_index",
@@ -432,39 +402,24 @@ def _safe_load_index(places_dir: Path, loader) -> Dict[str, str]:
         return {}
 
 
-def _section_book_pair(sf: Path) -> Optional[Tuple[str, str]]:
-    """(book_lower, SourceSectionID) from a source_section file, or None (skip). Fail-safe."""
-    try:
-        rec = json.loads(sf.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001
-        _link_failed(
-            "read_section",
-            e,
-            "a source_section file could not be read, so images of its book may lack a source "
-            "section; repair or remove the unreadable file",
-        )
-        return None
-    if not isinstance(rec, dict):
-        return None
+def _book_section_key(rec: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """(book_lower, SourceSectionID) of a source_section record, or None (skip)."""
     sid = rec.get("SourceSectionID")
     book = (rec.get("source") or {}).get("book")
-    if sid and isinstance(book, str) and book.strip():
+    if isinstance(sid, str) and sid and isinstance(book, str) and book.strip():
         return (book.strip().lower(), sid)
     return None
 
 
 def _build_book_section_index(out: Path) -> Dict[str, str]:
     """Map lowercased book name -> SourceSectionID ULID from the committed source_section records
-    (content/<book>/source_section/*.json; src/utils/source_sections). The source_section is the canonical source entity; this gives every
-    image link a durable ULID attribution back to its source. Fail-safe -> {}."""
-    out_map: Dict[str, str] = {}
-    try:
-        from src.utils.source_sections import iter_section_files
+    (``source_sections.section_index``). The source_section is the canonical source entity; this
+    gives every image link a durable ULID attribution back to its source. Fail-safe -> {}.
+    """
+    from src.utils.source_sections import section_index
 
-        for sf in iter_section_files(out):
-            pair = _section_book_pair(sf)
-            if pair:
-                out_map.setdefault(pair[0], pair[1])
+    try:
+        return section_index(out, _book_section_key, "image_place")
     except Exception as e:  # noqa: BLE001
         _link_failed(
             "section_index",
@@ -472,7 +427,7 @@ def _build_book_section_index(out: Path) -> Dict[str, str]:
             "the book->section index could not be built, so image places carry no source "
             "section; fix the error and re-run the image-place step",
         )
-    return out_map
+        return {}
 
 
 def _link_doc_images(

@@ -2088,6 +2088,8 @@ Resources:
       Role: !GetAtt OpenSerpManagerRole.Arn
       Environment:
         Variables:
+          ENV_NAME: !Ref EnvironmentName
+          CACHE_TABLE: !Ref CacheTableName
           NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   # --- NAT Gateway Manager ---

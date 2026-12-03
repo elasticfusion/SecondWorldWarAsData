@@ -8,13 +8,13 @@ Import external maps from YAML file and link to events/places/dates.
 
 import json
 import logging
-from src.extraction.map_common import base_map_record, external_map_fields
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ulid
 import yaml
+
+from src.extraction.map_common import base_map_record, external_map_fields
+from src.utils.ids import new_ulid
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -190,7 +190,7 @@ def create_map_record(
 ) -> Dict[str, Any]:
     """Create map record with all metadata."""
     event_id, event_name, sub_event_id, sub_event_name = event_match
-    map_id = str(ulid.new())
+    map_id = new_ulid()
 
     record = {
         **base_map_record(

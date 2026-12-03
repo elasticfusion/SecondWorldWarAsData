@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import date
 from typing import Optional
+
+from src.utils.clock import utc_today_iso
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,7 @@ def preserve_page(
 
 
 def today_iso() -> str:
-    return date.today().isoformat()
+    return utc_today_iso()
 
 
 ERRORS_PREFIX = "award_sourcing_errors"

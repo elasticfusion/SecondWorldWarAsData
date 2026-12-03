@@ -5,11 +5,10 @@ completeness audit (``src/utils/provenance_integrity``)."""
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +28,7 @@ SKIP_NAMES = frozenset(
         "not_citation.json",
         "not_equipment.json",
         "coords.json",  # places/coords.json: the regenerable map coordinates cache
+        "openserp_search_history.json",  # cache/: regenerable (shared search cache), not a record
     }
 )
 # A mention's sub-event reference: entities spell it two ways.
@@ -51,28 +51,41 @@ def entity_files(root: Path, glob: str) -> List[Path]:
 
 
 def load_json(f: Path) -> Any:
-    """The file's JSON, or None when unreadable."""
-    try:
-        return json.loads(Path(f).read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return None
+    """The file's JSON, or None when it is missing or unreadable (an unreadable file is alerted:
+    ``json_io.read_json``)."""
+    from src.utils.json_io import ALERT, read_json
+
+    return read_json(
+        Path(f),
+        default=None,
+        on_corrupt=ALERT,
+        scope="entity_records",
+        note=f"{Path(f).name} cannot be read, so it is treated as missing; repair or delete the "
+        "file (and its S3 copy), then re-run the step",
+    )
+
+
+_MISSING = object()
 
 
 def read_record(f: Path) -> Any:
     """A stored record's JSON. Raises ``stop_cause.RecordCorrupt`` when the file exists but is
     not text or not JSON (the book's own data is bad: Phase 3 holds the book, owner 2026-11-18);
     an OSError (missing file, disk) is raised as is, since it is not corruption."""
+    from src.utils.json_io import RAISE, read_json
     from src.utils.stop_cause import RecordCorrupt
 
-    raw = Path(f).read_bytes()
     try:
-        return json.loads(raw.decode("utf-8"))
+        data = read_json(Path(f), default=_MISSING, on_corrupt=RAISE)
     except (
         UnicodeDecodeError,
         ValueError,
         RecursionError,
     ) as e:  # too deeply nested too
         raise RecordCorrupt(f, type(e).__name__) from e
+    if data is _MISSING:
+        raise FileNotFoundError(str(f))
+    return data
 
 
 # The stored records this process found corrupt (task 1.2f PART 2, owner 2026-11-18): each step
@@ -166,11 +179,18 @@ def reset_corrupt_records() -> None:
 
 
 def load_json_index_keys(index_file: Path) -> set:
-    """The keys of a name -> file ``index.json`` (empty when missing or unreadable)."""
-    try:
-        data = json.loads(Path(index_file).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set()
+    """The keys of a name -> file ``index.json`` (empty when missing; an unreadable one is
+    alerted and read as empty - this is a lookup, nothing is written from it)."""
+    from src.utils.json_io import ALERT, read_json
+
+    data = read_json(
+        Path(index_file),
+        default={},
+        on_corrupt=ALERT,
+        scope="entity_records",
+        note=f"index {Path(index_file).name} cannot be read, so its names are treated as unknown; "
+        "restore it from S3 (versioned bucket), then re-run the step",
+    )
     return set(data) if isinstance(data, dict) else set()
 
 
@@ -272,6 +292,82 @@ def merge_mentions(
             seen.add(key)
             added += 1
     return added
+
+
+def entity_target_for(entity_file: Path) -> str:
+    """The schema-version target of the entity that OWNS this file, from its ``output/<entity>/``
+    directory (the write guard's resolution). A record of ANOTHER entity must not be judged by the
+    events version (that wrongly classified newer entities as 'future' and skipped their mention
+    backlinks). An unknown directory falls back to the events version."""
+    from src.schemas import ENTITY_SCHEMA_VERSIONS
+    from src.schemas import entity_version as _entity_version
+    from src.utils.file_lock import _resolve_entity_type
+
+    try:
+        resolved = _resolve_entity_type(Path(entity_file))
+        if resolved in ENTITY_SCHEMA_VERSIONS:
+            return _entity_version(resolved)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - never block a mention-add on target resolution
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "entity_records",
+            "target_unresolved",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            note="the schema version of an entity file could not be resolved, so the events "
+            "version was used to read it; fix the error (run with DEBUG logging)",
+        )
+    return _entity_version("events")
+
+
+def add_event_mention(
+    entity_file: Path,
+    mention_fields: Union[Dict[str, Any], Callable[[Dict[str, Any]], Dict[str, Any]]],
+    *,
+    id_key: str = "MentionID",
+    target: Optional[str] = None,
+    before: Optional[Callable[[Dict[str, Any]], None]] = None,
+    after: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """Add one event mention to an entity file, under the file lock (the ONE mention writer of
+    dates, places, weather and the batch entities).
+
+    ``mention_fields`` is the mention without its id (or a callable taking the locked record and
+    returning it, for a mention built from the record); the id is minted here under ``id_key``
+    (``MentionID``; dates keep their stored ``DateMentionID``, a required key of the dates schema).
+    The record is read under its own entity's schema contract (``target``, default: the entity
+    that owns the file's directory): a FUTURE-schema record is skipped, an older one merged. The
+    mention is added by the ONE mention rule (``merge_mentions``): the same statement of the same
+    sub-event is a repeat and is not added. ``before(data)`` runs on the record before the merge;
+    ``after(data)`` runs only when the mention was added, before the save.
+
+    Returns ``(record, added)``: the record as read under the lock (with the mention when added),
+    and whether the mention was added and saved (False: a future-schema record, a repeat, or the
+    write guard refused it).
+    """
+    from src.schemas.schema_contract import read_for_update
+    from src.utils.file_lock import locked_json
+    from src.utils.ids import new_ulid
+
+    entity_file = Path(entity_file)
+    with locked_json(entity_file) as (data, save):
+        data, skip = read_for_update(
+            data, target or entity_target_for(entity_file), logger, entity_file.name
+        )
+        if skip:
+            return data, False
+        if before:
+            before(data)
+        fields = mention_fields(data) if callable(mention_fields) else mention_fields
+        mention = {id_key: new_ulid(), **fields}
+        if not merge_mentions(data.setdefault("event_mentions", []), [mention]):
+            return data, False
+        if after:
+            after(data)
+        return data, bool(save(data))
 
 
 def map_mention_identity(m: Dict[str, Any]) -> tuple:

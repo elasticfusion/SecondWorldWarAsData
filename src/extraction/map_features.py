@@ -19,7 +19,6 @@ first, then the tiles, so a batch run needs two rounds. Nothing is stored for a 
 from __future__ import annotations
 
 import base64
-import datetime as _dt
 import io
 import json
 import logging
@@ -33,7 +32,10 @@ from PIL import Image
 from src.grok_client import BatchModeCollecting, book_scope
 from src.schemas import is_ulid
 from src.utils.batch_pending import Pending
+from src.utils.clock import utc_now_iso
+from src.utils.entity_records import load_json
 from src.utils.observe import observe, observe_warn
+from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +53,6 @@ MAX_TEXT = 200
 SEND_EDGE_PX = 1600  # the long edge of each image sent (small labels must stay legible)
 SINGLE_CALL_MAX_EDGE = 1600  # at most this long an edge: one call, else a 2x2 tile grid
 TILE_OVERLAP = 0.12
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _LINE_KINDS = ("front_line", "unit_boundary", "route", "movement")
 _AFFILIATIONS = ("friend", "hostile", "unknown")
 
@@ -272,8 +273,7 @@ def _text(value: Any, limit: int = MAX_TEXT) -> Optional[str]:
     """Untrusted model text: a short single line, or None."""
     if not isinstance(value, str):
         return None
-    clean = " ".join(_CONTROL.sub(" ", value).split())[:limit]
-    return clean or None
+    return collapse_text(value, limit) or None
 
 
 def _norm(value: Optional[str]) -> str:
@@ -586,20 +586,13 @@ def to_feature_collection(
             "request_ids": read.request_ids,
             "image_url": (image_url or "")[:2000] or None,
             "found_in": found_in or None,
-            "read_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "read_at": utc_now_iso(),
             "tiles": len(read.tiles),
         },
     }
 
 
 # --- the Phase 3 step ------------------------------------------------------------------------
-
-
-def _load(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
 
 
 def _read_one(
@@ -646,7 +639,7 @@ def _due_maps(out: Path, cap: int) -> List[Tuple[Path, Dict[str, Any]]]:
     """The maps whose interior is still to be read, at most ``cap`` (the rest wait, said)."""
     due: List[Tuple[Path, Dict[str, Any]]] = []
     for map_file in sorted((out / "maps").glob("*.json")):
-        rec = _load(map_file) if map_file.name != "index.json" else None
+        rec = load_json(map_file) if map_file.name != "index.json" else None
         if not isinstance(rec, dict) or not needs_features(rec):
             continue
         if len(due) >= cap:

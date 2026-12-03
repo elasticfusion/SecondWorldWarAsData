@@ -140,6 +140,17 @@ def mock_config():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_corrupt_ledger():
+    """Each test starts with no corrupt records from an earlier one (the ledger is per process:
+    a corrupt index reported in one test would otherwise hold the next test's run)."""
+    from src.utils import entity_records
+
+    entity_records.reset_corrupt_records()
+    yield
+    entity_records.reset_corrupt_records()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_alert_state():
     """Each test starts with no alert rate-limit / publish-failure state from an earlier one."""
     from src.utils import observe
@@ -185,6 +196,16 @@ def untraced():
         yield
     finally:
         sys.settrace(before)
+
+
+@pytest.fixture(autouse=True)
+def _local_run_is_not_aws_mode(request, monkeypatch):
+    """No test runs in "AWS mode" (``aws_clients.aws_mode``: ``aws.enabled``, a Lambda or an ECS
+    task) unless it sets the marker itself: the Lambda/ECS markers are removed. CACHE_TABLE only
+    NAMES the table (it no longer switches modes), so it is left alone."""
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    monkeypatch.delenv("ECS_CONTAINER_METADATA_URI_V4", raising=False)
+    monkeypatch.delenv("ECS_CONTAINER_METADATA_URI", raising=False)
 
 
 @pytest.fixture
@@ -380,3 +401,14 @@ def _no_noted_manifest_moves():
     book_manifest.discard_moves()
     yield
     book_manifest.discard_moves()
+
+
+@pytest.fixture
+def no_rename_check(monkeypatch):
+    """The trigger's slug-rename check fails CLOSED when it cannot read the upload (a missing or
+    unreadable object is not processed). Tests of other submit logic use keys with no object, so
+    they turn the check off with this fixture (list it AFTER any moto fixture: the trigger module
+    builds its clients at import)."""
+    import lambda_handlers.trigger_handler as th
+
+    monkeypatch.setattr(th, "_source_renamed", lambda key, slug: False)

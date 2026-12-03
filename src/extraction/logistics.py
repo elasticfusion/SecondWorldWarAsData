@@ -3,20 +3,24 @@
 import json
 import logging
 import re
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ulid
 from pydantic import BaseModel, Field
 
-from src.grok_client import for_chapter_book
-from src.grok_client import GrokClient, BatchModeCollecting, GrokTruncationError
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
+from src.grok_client import (
+    BatchModeCollecting,
+    GrokClient,
+    GrokTruncationError,
+    for_chapter_book,
+)
 from src.utils.entity_records import is_record_file
+from src.utils.ids import new_ulid
+from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
 
 logger = logging.getLogger(__name__)
 
+from src.utils.clock import utc_now_iso
 from src.utils.observe import observe_warn  # noqa: E402
 
 
@@ -775,7 +779,7 @@ def _build_logistics_data(
 ) -> Dict[str, Any]:
     """Build complete logistics data structure."""
     data = {
-        "LogisticsID": str(ulid.new()),
+        "LogisticsID": new_ulid(),
         "logistics_type": _clamp_enum(extraction.type, _VALID_TYPES, "supply_shortage"),
         "category": _clamp_enum(extraction.category, _VALID_CATEGORIES, "general"),
         "description": extraction.description,
@@ -790,14 +794,14 @@ def _build_logistics_data(
         ),
         "event_mentions": [
             {
-                "EventMentionID": str(ulid.new()),
+                "EventMentionID": new_ulid(),
                 "EventID": event_data.get("EventID"),
                 "Sub_eventID": sub_event.get("Sub-eventID"),
                 "paragraph_numbers": extraction.paragraphs,
                 "context": extraction.context or "",
             }
         ],
-        "extracted_date": datetime.now(timezone.utc).isoformat(),
+        "extracted_date": utc_now_iso(),
     }
 
     # Add optional fields
@@ -915,8 +919,8 @@ def _save_extraction(
         # (mirrors dates.py/weather_central.py/casualties.py; the one date-in-filename writer the
         # Pattern-3 campaign missed).
         from src.extraction.batch_parallel import (
-            _safe_entity_filename,
             _contained_entity_path,
+            _safe_entity_filename,
         )
 
         # the ULID's RANDOM tail, not its head: [:8] is the millisecond timestamp, so two records

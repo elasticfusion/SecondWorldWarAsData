@@ -46,7 +46,6 @@ import re
 import subprocess  # nosec B404 - fixed argv (git rev-parse), no shell, no user input
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -62,6 +61,7 @@ from scripts.e2e_reset_data import (  # noqa: E402
     _batch_delete,
     _delete_objects,
 )
+from src.utils.clock import utc_now_iso
 
 PREFIXES = ("output", "dedup", "manifests")
 BACKUP_ROOT = "backups"
@@ -471,7 +471,7 @@ def backup(s3, ddb, ecs, env: str, name: str, log=print) -> dict:
     )
     manifest = {
         "name": name,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": utc_now_iso(),
         "git_sha": _git_sha(),
         "s3_objects": counts,
         "dynamodb_backup_arn": arn,

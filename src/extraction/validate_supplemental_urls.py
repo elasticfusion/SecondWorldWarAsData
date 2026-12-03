@@ -1,9 +1,10 @@
 """URL validation for supplemental material."""
 
 import logging
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from src.utils.clock import utc_today_iso
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def validate_material_urls(material: Dict[str, Any]) -> None:
 
     if not urls:
         material["url_validation_status"] = "no_urls"
-        material["url_validation_date"] = datetime.now().strftime("%Y-%m-%d")
+        material["url_validation_date"] = utc_today_iso()
         return
 
     statuses = []
@@ -67,7 +68,7 @@ def validate_material_urls(material: Dict[str, Any]) -> None:
         overall_status = "broken"
 
     material["url_validation_status"] = overall_status
-    material["url_validation_date"] = datetime.now().strftime("%Y-%m-%d")
+    material["url_validation_date"] = utc_today_iso()
 
     logger.info("Validated %d URL(s): %s", len(urls), overall_status)
 

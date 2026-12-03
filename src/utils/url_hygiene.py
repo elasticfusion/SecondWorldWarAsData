@@ -22,6 +22,8 @@ import unicodedata
 from typing import NamedTuple, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from src.utils.http_pool import BROWSER_USER_AGENT
+
 logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = ("http", "https")
@@ -302,10 +304,7 @@ def _filter_identity_query(raw_query: str) -> str:
 # for image bytes) rather than calling requests.get directly.
 
 _SAFE_FETCH_TIMEOUT = 30
-_SAFE_FETCH_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+_SAFE_FETCH_UA = BROWSER_USER_AGENT
 _SAFE_FETCH_MAX_BYTES = 10 * 1024 * 1024  # 10MB cap on a fetched page/body
 
 

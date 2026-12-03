@@ -125,9 +125,7 @@ def test_the_advanced_enricher_uses_the_same_rule():
 def test_title_page_metadata_uses_the_same_rule(monkeypatch):
     from src.ingestion import book_metadata as bm
 
-    monkeypatch.setattr(
-        cc, "datetime", type("D", (), {"now": staticmethod(lambda: _Y(2026))})
-    )
+    monkeypatch.setattr(cc, "utc_now", lambda: _Y(2026))
     assert bm.license_for("", "1930")[0] == "public_domain"
     assert bm.license_for("", "1931")[0] == "in_copyright"
     assert (

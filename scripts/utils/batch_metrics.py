@@ -50,9 +50,9 @@ def _grok_key() -> str:
         return key
     import boto3
 
-    sm = boto3.client(
-        "secretsmanager", region_name=os.getenv("AWS_REGION", "us-east-1")
-    )
+    from src.utils.config import get_aws_region
+
+    sm = boto3.client("secretsmanager", region_name=get_aws_region())
     secret_id = os.getenv("GROK_SECRET_ID", "dev-wwii-pipeline/grok-api-key")
     val = sm.get_secret_value(SecretId=secret_id)["SecretString"]
     try:
@@ -129,13 +129,11 @@ def duration_stats(phase: Optional[str] = None) -> Dict[str, Any]:
     Only jobs with a completed_at > 0 contribute to durations (i.e. jobs whose completion was
     observed via the poller/retrieve path). Returns counts of how many lacked timing so the
     coverage is honest."""
-    import boto3
     from boto3.dynamodb.conditions import Attr
 
-    table_name = os.getenv("CACHE_TABLE", "dev-wwii-api-cache")
-    t = boto3.resource(
-        "dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")
-    ).Table(table_name)
+    from src.utils.aws_clients import get_dynamo_table
+
+    t = get_dynamo_table()
     items: List[Dict[str, Any]] = []
     kwargs = {"FilterExpression": Attr("cache_key").begins_with("batch_job#")}
     resp = t.scan(**kwargs)

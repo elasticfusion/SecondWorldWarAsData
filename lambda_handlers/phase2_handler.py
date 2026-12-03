@@ -99,7 +99,9 @@ def _notify_phase2_complete(results: dict, config: dict) -> None:
 
     import boto3
 
-    sns = boto3.client("sns", region_name=aws.get("region", "us-east-1"))
+    from src.utils.config import get_aws_region
+
+    sns = boto3.client("sns", region_name=get_aws_region(config))
     dedup_url = os.getenv("DEDUP_REVIEW_URL", "")
 
     message = (

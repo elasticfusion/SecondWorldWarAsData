@@ -8,14 +8,13 @@ the reconcile on its own; resuming one here only ends the hold sooner).
   <book> [<book> ...]  clear the deferral and the attempt count; the next hourly reconcile runs it
   --all [--cause C]    resume every deferred book (optionally only cause C)
 
-Uses the api-cache table named by CACHE_TABLE (default dev-wwii-api-cache) in AWS_DEFAULT_REGION.
+Uses the api-cache table named by CACHE_TABLE (default {ENV_NAME}-wwii-api-cache) in AWS_REGION / AWS_DEFAULT_REGION.
 Exit 1 if a named book has no queue row or an AWS call fails.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,14 +23,11 @@ from typing import Any, Optional, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import pending_queue  # noqa: E402
+from src.utils.aws_clients import get_dynamo_table  # noqa: E402
 
 
 def _table() -> Any:
-    import boto3
-
-    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-    name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
-    return boto3.resource("dynamodb", region_name=region).Table(name)
+    return get_dynamo_table()
 
 
 def _when(ts: int) -> str:

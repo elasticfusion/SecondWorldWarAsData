@@ -27,9 +27,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 from src.utils import fetch_provenance as fp
-from src.utils.url_hygiene import scrub
-
 from src.utils.observe import observe_error, url_for_alert
+from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
 

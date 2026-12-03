@@ -32,13 +32,14 @@ either way. A server error, a block (403) or a rate limit is "not checked", neve
 
 from __future__ import annotations
 
-import datetime as _dt
 import logging
 import re
 import threading
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+
+from src.utils.clock import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -317,7 +318,7 @@ def _resolve(page_url: str, html: str) -> Optional[Dict[str, Any]]:
                 "found_by": how,
                 "pages": pages,
                 "found_on": page_url,
-                "checked_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+                "checked_at": utc_now_iso(),
             }
     if unchecked:
         raise _Unchecked("a candidate could not be checked")

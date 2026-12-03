@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date
 from typing import Callable, List, Optional, Protocol
+
+from src.utils.clock import utc_today_iso
 
 logger = logging.getLogger(__name__)
 
@@ -577,4 +578,4 @@ def _scan_source_results(src, src_name: str, results, award_hint: str):
 
 
 def today_iso() -> str:
-    return date.today().isoformat()
+    return utc_today_iso()

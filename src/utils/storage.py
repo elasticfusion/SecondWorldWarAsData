@@ -4,7 +4,7 @@ import json
 import logging
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Optional, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -89,11 +89,11 @@ class S3Storage:
     """S3-backed storage with same interface as LocalStorage."""
 
     def __init__(self, bucket: str, prefix: str = "", region: str = "us-east-1"):
-        import boto3
+        from src.utils.aws_clients import get_s3
 
         self.bucket = bucket
         self.prefix = prefix.strip("/")
-        self.s3 = boto3.client("s3", region_name=region)
+        self.s3 = get_s3(region=region)
 
     def _key(self, path: str) -> str:
         # Defense in depth: reject absolute paths / '..' segments that would escape the prefix.

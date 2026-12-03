@@ -1,20 +1,19 @@
 """Supplemental material extraction from event data - Phase 1: Core Extraction."""
 
-import json
-import math
-import logging
 import hashlib
+import json
+import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-import ulid
+
 from jsonschema import ValidationError, validate
 
-from src.grok_client import for_chapter_book
-from src.grok_client import BatchModeCollecting, GrokClient
-from src.utils.json_validator import _fix_invalid_ulids
+from src.grok_client import BatchModeCollecting, GrokClient, for_chapter_book
 from src.json_schemas import SUPPLEMENTAL_SCHEMA
+from src.utils.ids import new_ulid
+from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import observe_warn
-
 from src.utils.prompt_loader import get_system_prompt
 
 logger = logging.getLogger(__name__)
@@ -446,11 +445,10 @@ def _resolve_reference_id(
     if known_id:
         material[field] = known_id
         return
-    import ulid
 
     from src.utils.observe import observe_error
 
-    minted = str(ulid.new())
+    minted = new_ulid()
     material[field] = minted
     observe_error(
         "supplemental",
@@ -521,7 +519,6 @@ def _apply_defaults(
     GENERATE_NEW_ULID sentinel) because this record is validated without a guaranteed generate_ulids
     pass afterward — an empty string or the literal sentinel both fail the strict ULID pattern.
     """
-    import ulid
 
     # The LLM emits the class as "classification" (prompt); routing reads "content_class".
     # Reconcile BEFORE defaulting so the LLM's real class (citation/prose/hybrid) actually
@@ -531,7 +528,7 @@ def _apply_defaults(
         material["content_class"] = material["classification"]
 
     if material.get("MaterialID") is None:
-        material["MaterialID"] = str(ulid.new())
+        material["MaterialID"] = new_ulid()
     # References: derive from the known parent rather than fabricate (never-dangle rule).
     _resolve_reference_id(
         material, "EventID", known_event_id, material_id=material["MaterialID"]
@@ -906,7 +903,7 @@ def generate_ulids(data: Any) -> Any:
     if isinstance(data, list):
         return [generate_ulids(item) for item in data]
     if isinstance(data, str) and data == "GENERATE_NEW_ULID":
-        return str(ulid.new())
+        return new_ulid()
     return data
 
 

@@ -32,6 +32,7 @@ from src.extraction.equipment_identity import (
     deterministic_scope,
     mentions_wwii,
 )
+from src.utils.clock import utc_today_iso
 from src.utils.observe import observe_warn
 
 logger = logging.getLogger(__name__)
@@ -140,35 +141,6 @@ def _qualified_article_title(rec: Dict[str, Any]) -> Optional[str]:
     return unquote(url.split("/wiki/", 1)[1]).replace("_", " ")
 
 
-def _wiki_json(
-    endpoint: str, provider: str, params: Dict[str, Any], subject: str
-) -> Optional[Dict[str, Any]]:
-    """One Wikimedia API call via the shared client (back-off, provenance). The JSON dict, or
-    None when unreachable / not JSON (transient: the caller retries next run)."""
-    from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
-
-    resp = wikimedia_get(
-        provider,
-        endpoint,
-        params={"format": "json", **params},
-        headers={"User-Agent": "SecondWorldWarAsData/1.0 (equipment images)"},
-        timeout=15,
-        subject=subject,
-        result_summary_fn=lambda r: f"equip-images status={r.status_code}",
-    )
-    if resp is TRANSIENT or getattr(resp, "status_code", 0) != 200:
-        return None
-    try:
-        data = resp.json()  # type: ignore[union-attr]
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or "error" in data:
-        return (
-            None  # not JSON, or MediaWiki's maxlag / rate-limit error body: transient
-        )
-    return data
-
-
 def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
     """Image candidates (url/title/license...) from a Wikipedia article and Commons; None when
     Wikipedia/Commons was unreachable (transient).
@@ -177,10 +149,11 @@ def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
         _build_wikipedia_media_list,
         _filter_wikipedia_image_titles,
     )
+    from src.utils.wikimedia_client import wikimedia_json
 
-    data = _wiki_json(
-        "https://en.wikipedia.org/w/api.php",
+    data = wikimedia_json(
         "wikipedia",
+        "https://en.wikipedia.org/w/api.php",
         {
             "action": "query",
             "titles": title,
@@ -195,9 +168,9 @@ def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
     files = _filter_wikipedia_image_titles((data.get("query") or {}).get("pages") or {})
     media: List[Dict[str, Any]] = []
     for i in range(0, min(len(files), MAX_CANDIDATES), _COMMONS_BATCH):
-        info = _wiki_json(
-            "https://commons.wikimedia.org/w/api.php",
+        info = wikimedia_json(
             "wikimedia-commons",
+            "https://commons.wikimedia.org/w/api.php",
             {
                 "action": "query",
                 "titles": "|".join(files[i : i + _COMMONS_BATCH]),
@@ -268,7 +241,7 @@ def _add_article_candidates(rec: Dict[str, Any], counts: Dict[str, int]) -> None
     if found is None:
         counts["candidates_transient"] += 1
         return  # unknown: retried next run (not stamped)
-    rec["image_candidates_checked_at"] = _dt.date.today().isoformat()
+    rec["image_candidates_checked_at"] = utc_today_iso()
     page_url = (rec.get("external_data") or {}).get("wikipedia_url")
     images = rec.setdefault("images", [])
     known = {img.get("url") for img in images if isinstance(img, dict)}

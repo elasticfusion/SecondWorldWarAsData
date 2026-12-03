@@ -7,23 +7,12 @@ from typing import Any, Optional
 
 import requests
 
-
-def _today():
-    from datetime import datetime, timezone
-
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
-def _should_re_search(data: dict) -> bool:
-    """Check if a not_found entity should be re-searched based on age."""
-    from src.enrichment.enrichment_gate import should_re_search
-
-    return should_re_search(data)
-
-
+from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.schemas import inject_metadata
+from src.utils.clock import utc_today_iso
 from src.utils.file_lock import write_json_with_lock
+from src.utils.http_pool import BROWSER_HEADERS
 from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
@@ -54,9 +43,9 @@ SKIP_FILES = frozenset(
     ["index.json", "duplicate_report.json", ".processed_events.json"]
 )
 
-_WIKI_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-}
+# Grokipedia is not a Wikimedia site: it is fetched with the shared browser profile (see
+# src.utils.http_pool.BROWSER_HEADERS); Wikipedia calls use src.utils.wikimedia_client.USER_AGENT.
+_GROKIPEDIA_HEADERS = {"User-Agent": BROWSER_HEADERS["User-Agent"]}
 
 _WIKI_API = "https://en.wikipedia.org/w/api.php"
 
@@ -137,20 +126,19 @@ def _fetch_place_wikipedia_full(name: str) -> Optional[dict]:
             return None
     except Exception:  # noqa: BLE001
         pass
-    try:
-        from src.utils.wikimedia_client import (
-            PLACES,
-            TRANSIENT,
-            mark_transient,
-            wikimedia_get,
-        )
+    from src.utils.wikimedia_client import (
+        PLACES,
+        TRANSIENT,
+        mark_transient,
+        wikimedia_json_or_transient,
+    )
 
-        resp = wikimedia_get(
+    try:
+        data = wikimedia_json_or_transient(
             "wikipedia",
             _WIKI_API,
-            params={  # type: ignore[arg-type]
+            {
                 "action": "query",
-                "format": "json",
                 "titles": name,
                 "prop": "extracts|pageimages|categories|pageprops",
                 "ppprop": "wikibase_item",
@@ -160,23 +148,32 @@ def _fetch_place_wikipedia_full(name: str) -> Optional[dict]:
                 "piprop": "original",
                 "cllimit": 20,
             },
-            headers=_WIKI_HEADERS,
-            timeout=15,
-            subject=name,
-            result_summary_fn=lambda r: f"status={r.status_code} place={name[:40]!r}",
+            name,
+            summary=f"place={name[:40]!r}",
         )
-        if resp is TRANSIENT:
+        if data is TRANSIENT:
             mark_transient(PLACES, name, "place_lookup")
             return None
-        if resp.status_code != 200:
+        if data is None:
             return None
-        pages = resp.json().get("query", {}).get("pages", {})
+        pages = data.get("query", {}).get("pages", {})
         for page_id, page_data in pages.items():
             if page_id == "-1" or page_data.get("missing") is not None:
                 continue
             return _build_wiki_place_result(name, page_data)
-    except Exception:
-        pass
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - observed; the place is looked up again next run
+        mark_transient(PLACES, name, f"error:{type(e).__name__}")
+        observe_warn_counted(
+            "wikipedia",
+            "place_lookup_failed",
+            key=(type(e).__name__,),
+            place=name[:80],
+            error=type(e).__name__,
+            note="place Wikipedia lookup raised; the place is left unstamped and retried next run. "
+            "If it repeats, check the Wikipedia response format",
+        )
     return None
 
 
@@ -199,13 +196,12 @@ def enrich_place_from_grokipedia(place: dict) -> bool:
 
     Returns True if a Grokipedia URL was applied, else False.
     """
-    from datetime import datetime, timezone
 
     # Gate: already have a URL, or already checked (hit or miss) -> never re-fetch.
     if place.get("grokipedia_url") or place.get("grokipedia_checked_at"):
         return False
 
-    place["grokipedia_checked_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    place["grokipedia_checked_at"] = utc_today_iso()
 
     name = place.get("current_name") or place.get("name", "")
     if not name:
@@ -240,13 +236,12 @@ def enrich_place_from_wikipedia(place: dict) -> bool:
 
     Returns True if a Wikipedia URL was applied, else False.
     """
-    from datetime import date
 
     # Gate: already have a URL, or already checked (hit or miss) -> never re-fetch.
     if place.get("wikipedia_url") or place.get("wikipedia_checked_at"):
         return False
 
-    place["wikipedia_checked_at"] = date.today().isoformat()
+    place["wikipedia_checked_at"] = utc_today_iso()
 
     name = place.get("current_name") or place.get("name", "")
     if not name:
@@ -326,7 +321,7 @@ def _search_grokipedia_place_status(name: str) -> Any:
             kind=TEXTUAL,
             method="GET",
             params={"q": f"{name} World War"},
-            headers=_WIKI_HEADERS,
+            headers=_GROKIPEDIA_HEADERS,
             timeout=15,
             result_summary_fn=lambda r: f"status={r.status_code} place={name[:40]!r}",
         )
@@ -480,7 +475,7 @@ def _stamp_place_status(
     """
     if changed:
         data["enrichment_status"] = "enriched"
-        data["last_enrichment_search"] = _today()
+        data["last_enrichment_search"] = utc_today_iso()
         return True
     if errored:
         # M3: a transient source error is NOT a clean negative — do NOT stamp
@@ -489,7 +484,7 @@ def _stamp_place_status(
         logger.warning("Place '%s' enrichment errored — leaving for retry", name)
         return False
     data["enrichment_status"] = "not_found"
-    data["last_enrichment_search"] = _today()
+    data["last_enrichment_search"] = utc_today_iso()
     return None
 
 
@@ -505,7 +500,7 @@ def _place_needs_work(place_file: Path) -> bool:
     name = data.get("current_name") or data.get("name", "")
     if not name or not _needs_enrichment(data):
         return False
-    if data.get("enrichment_status") == "not_found" and not _should_re_search(data):
+    if data.get("enrichment_status") == "not_found" and not should_re_search(data):
         return False
     return True
 
@@ -531,7 +526,7 @@ def enrich_place(place_file: Path, grok_client: GrokClient) -> bool:
         return False
 
     if data.get("enrichment_status") == "not_found":
-        if not _should_re_search(data):
+        if not should_re_search(data):
             logger.debug("Previously searched, not found: %s", name)
             return False
         logger.info("Re-searching (stale not_found): %s", name)

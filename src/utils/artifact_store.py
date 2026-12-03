@@ -20,13 +20,14 @@ into the caller — it returns None so enrichment proceeds.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import re
-from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+from src.utils.clock import utc_today_iso
+from src.utils.hashing import sha256_hex
+from src.utils.text_utils import safe_path_segment
 
 logger = logging.getLogger(__name__)
 
@@ -34,8 +35,6 @@ logger = logging.getLogger(__name__)
 # output at /tmp/pipeline/output; artifacts/ is its sibling so the sync picks it
 # up. Locally it resolves to ./artifacts. Callers may override via artifact_root().
 _DEFAULT_ROOT = Path("artifacts")
-
-_SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def artifact_root(output_root: Optional[Path] = None) -> Path:
@@ -45,16 +44,6 @@ def artifact_root(output_root: Optional[Path] = None) -> Path:
     if output_root is not None:
         return output_root.parent / "artifacts"
     return _DEFAULT_ROOT
-
-
-def _safe(segment: str, fallback: str = "unknown") -> str:
-    """Sanitize a path segment (source / id) to a safe, bounded token."""
-    cleaned = _SAFE_SEGMENT.sub("_", (segment or "").strip()).strip("._-")
-    return (cleaned or fallback)[:128]
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def store_master(
@@ -82,9 +71,9 @@ def store_master(
         return None
     try:
         base = (root or artifact_root(output_root)).resolve()
-        src = _safe(source, "unknown-source")
-        aid = _safe(artifact_id, "unknown-id")
-        fname = _safe(filename, "artifact")
+        src = safe_path_segment(source, "unknown-source")
+        aid = safe_path_segment(artifact_id, "unknown-id")
+        fname = safe_path_segment(filename, "artifact")
         art_dir = base / src / aid
         orig_dir = art_dir / "original"
         orig_dir.mkdir(parents=True, exist_ok=True)
@@ -92,7 +81,7 @@ def store_master(
         master = orig_dir / fname
         master.write_bytes(data)
 
-        checksum = _sha256(data)
+        checksum = sha256_hex(data)
         manifest: Dict[str, Any] = {
             "source": src,
             "artifact_id": aid,
@@ -102,7 +91,7 @@ def store_master(
             "size_bytes": len(data),
             "content_type": content_type or "",
             "status": status,
-            "stored_at": date.today().isoformat(),
+            "stored_at": utc_today_iso(),
             "provenance": provenance or {},
         }
         (art_dir / "manifest.json").write_text(

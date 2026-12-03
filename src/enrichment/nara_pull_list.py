@@ -24,7 +24,6 @@ review (trusted = human-added, owner 2026-11-21).
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import logging
 import re
@@ -35,9 +34,9 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from src.ingestion.book_slug import book_slug, is_safe_slug
 from src.schemas import ULID_BODY, ULID_REGEX
-from src.utils.url_hygiene import scrub
-
+from src.utils.hashing import sha256_file
 from src.utils.observe import observe_error
+from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
 
@@ -447,14 +446,6 @@ def scan_slug(
     return slug
 
 
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def check_scan_file(path: Path) -> Dict[str, Any]:
     """The scan's size and sha256. Raises ValueError for a missing, oversized or unsupported file."""
     if not path.is_file():
@@ -469,7 +460,7 @@ def check_scan_file(path: Path) -> Dict[str, Any]:
         raise ValueError(
             f"scan size {size} bytes is outside 1..{MAX_SCAN_BYTES}; split it with --part"
         )
-    return {"suffix": suffix, "size": size, "sha256": _sha256(path)}
+    return {"suffix": suffix, "size": size, "sha256": sha256_file(path)}
 
 
 def _checked_person(

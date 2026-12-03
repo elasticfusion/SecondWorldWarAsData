@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.aws_clients import is_s3_not_found
 from src.utils.observe import observe, observe_error
 from src.utils.record_lock import RecordLockTimeout, record_lock
 from src.utils.record_merge import merge_records
@@ -92,13 +93,15 @@ def _load(raw: bytes) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
+_CHANGED_CODES = ("PreconditionFailed", "412", "ConditionalRequestConflict")
+
+
 def _head_etag(s3: Any, bucket: str, key: str) -> Optional[str]:
     """The stored object's ETag, or None when it does not exist."""
     try:
         return s3.head_object(Bucket=bucket, Key=key)["ETag"]
     except Exception as e:  # noqa: BLE001 - only "not there" is an answer
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-        if code in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(e):
             return None
         raise
 
@@ -111,14 +114,10 @@ def _put(s3: Any, bucket: str, key: str, body: bytes, stored_etag: Optional[str]
             Bucket=bucket, Key=key, Body=body, ContentType="application/json", **cond
         )["ETag"]
     except Exception as e:  # noqa: BLE001 - only a failed condition is retried
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-        if code in (
-            "PreconditionFailed",
-            "412",
-            "ConditionalRequestConflict",
-            "NoSuchKey",
-            "404",
-        ):
+        response = getattr(e, "response", None)
+        error = response.get("Error") if isinstance(response, dict) else None
+        code = error.get("Code", "") if isinstance(error, dict) else ""
+        if code in _CHANGED_CODES or is_s3_not_found(e):
             return None  # changed or removed since we read it: read again
         raise
 

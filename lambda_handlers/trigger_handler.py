@@ -11,25 +11,34 @@ import re as _re_title
 import time
 import urllib.parse
 import uuid
-from typing import Any, Optional
+from typing import Optional
 
 import boto3
 
+from src.utils.record_lock import condition_failed
 from src.dedup import REVIEW_STATUS_KEY as DEDUP_STATUS_KEY, reset_review_status
-from src.utils.observe import observe, observe_alert, observe_error
+from src.utils.observe import observe, observe_alert, observe_error, observe_warn
+from src.utils.aws_clients import (
+    cache_table_name,
+    data_bucket,
+    get_aws_region,
+    get_dynamo_table,
+    get_s3,
+    is_s3_not_found,
+)
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 # Environment variables (set by CloudFormation)
 CLUSTER = os.environ.get("ECS_CLUSTER", "")
-AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+AWS_REGION = get_aws_region()
 SUBNETS = [
     s.strip() for s in os.environ.get("PRIVATE_SUBNET_IDS", "").split(",") if s.strip()
 ]
 SG = os.environ.get("SECURITY_GROUP_ID", "")
-BUCKET = os.environ.get("S3_BUCKET", "")
-CACHE_TABLE = os.environ.get("CACHE_TABLE", "")
+BUCKET = data_bucket()
+CACHE_TABLE = cache_table_name()
 NOTIFY_TOPIC = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
 ENV_NAME = os.environ.get("ENV_NAME", "dev")
 NAT_MANAGER_FN = os.environ.get("NAT_MANAGER_FN", f"{ENV_NAME}-wwii-nat-manager")
@@ -166,10 +175,10 @@ def _title_claim(title: str):
             ConditionExpression="attribute_not_exists(cache_key)",
         )
         return "claimed", None
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
-        item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
-        return _existing_claim(item, now, title)
     except Exception as e:  # noqa: BLE001 - fail-open: proceed, don't false-collide
+        if condition_failed(e):
+            item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
+            return _existing_claim(item, now, title)
         logger.warning("title claim failed for %s: %s — proceeding", title, e)
         return "inflight", None
 
@@ -268,7 +277,7 @@ def _grok_api_key() -> str:
     try:
         sm = boto3.client(
             "secretsmanager",
-            region_name=os.environ.get("AWS_REGION", "us-east-1"),
+            region_name=get_aws_region(),
         )
         return sm.get_secret_value(SecretId=secret_id)["SecretString"]
     except Exception as e:  # noqa: BLE001
@@ -389,10 +398,11 @@ def _llm_same_work(title: str, existing_fp: str, new_fp: str) -> bool:
         return False
 
 
-def _bind_source(checksum: str, title: str) -> str:
+def _bind_source(checksum: str, title: str, strict: bool = False) -> str:
     """Bind a single-file source (its checksum) to its slug, once: ``source#<checksum>`` ->
     title. Returns the OTHER slug the same document is already bound to (it must not get a
-    second, immutable identity), else "". Fail-open (""): the title gate still runs."""
+    second, immutable identity), else "". Fail-open ("", alerted): the title gate still runs.
+    ``strict``: a failure raises instead (the caller fails closed)."""
     import datetime as _dt
 
     key = f"source#{checksum}"
@@ -407,11 +417,13 @@ def _bind_source(checksum: str, title: str) -> str:
             ExpressionAttributeValues={":t": title},
         )
         return ""
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
-        item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
-        other = str(item.get("title") or "")
-        return other if other and other != title else ""
     except Exception as e:  # noqa: BLE001 - fail-open, loudly
+        if condition_failed(e):
+            item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
+            other = str(item.get("title") or "")
+            return other if other and other != title else ""
+        if strict:
+            raise
         observe_error(
             "intake",
             "source_bind_failed",
@@ -548,7 +560,7 @@ def _enforce_title_uniqueness_at_launch(keys: list) -> list:
     """
     from src.ingestion.review_reject import reject_to_review
 
-    s3 = boto3.client("s3")
+    s3 = get_s3()
     by_title: dict = {}
     proceed: list = []
     for k in keys:
@@ -757,7 +769,7 @@ def _validate_parse_keys(keys: list) -> list:
     """
     import re as _re
 
-    s3 = boto3.client("s3")
+    s3 = get_s3()
     min_chars = int(os.environ.get("PARSE_MIN_USABLE_CHARS", "20"))
     kept = []
     for k in keys:
@@ -883,7 +895,7 @@ def _content_keys(keys: list) -> list:
                     k
                 )  # observable SAFE_TITLE fallback (S3/review key)
                 reject_to_review(
-                    boto3.client("s3"),
+                    get_s3(),
                     BUCKET,
                     k,
                     book,
@@ -1080,7 +1092,7 @@ def _ocr_media_mismatch(pdf_key: str, book: str) -> bool:
         from src.ingestion.media_detection import detect_media_mismatch
         from src.ingestion.review_reject import reject_to_review
 
-        s3 = boto3.client("s3")
+        s3 = get_s3()
         head = s3.get_object(Bucket=BUCKET, Key=pdf_key, Range="bytes=0-4095")[
             "Body"
         ].read()
@@ -1139,7 +1151,9 @@ def _claim_or_reclaim_ocr(claim_key: str, pdf_name: str) -> bool:
             Item=item, ConditionExpression="attribute_not_exists(cache_key)"
         )
         return True
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         pass
     if _ocr_job_in_flight(pdf_name):
         logger.info(
@@ -1161,9 +1175,7 @@ def _validation_url(key: str) -> str:
     optional URL field), cleaned (http(s), public host). "" when absent or unusable - the OCR is
     then sanitised but never cross-checked against nothing. Never raises."""
     try:
-        meta = (
-            boto3.client("s3").head_object(Bucket=BUCKET, Key=key).get("Metadata") or {}
-        )
+        meta = get_s3().head_object(Bucket=BUCKET, Key=key).get("Metadata") or {}
     except Exception as e:  # noqa: BLE001 - absent/transient: no validation
         logger.warning("validation-url lookup failed for %s: %s", key, e)
         return ""
@@ -1245,7 +1257,7 @@ def _submit_ocr(pdf_key: str) -> bool:
         # reliably, unlike the original upload's S3 tags).
         if _is_structured_reference(pdf_key):
             try:
-                boto3.client("s3").put_object(
+                get_s3().put_object(
                     Bucket=BUCKET,
                     Key=f"ocr-output/{pdf_name}/.structured",
                     Body=b"oob",
@@ -1266,7 +1278,7 @@ def _submit_ocr(pdf_key: str) -> bool:
             # The merge promotes only once EVERY chunk of this submission is in (one merge,
             # whole book): record the expected chunks BEFORE any job can finish.
             manifest.write_manifest(
-                boto3.client("s3"),
+                get_s3(),
                 BUCKET,
                 pdf_name,
                 manifest.build_manifest(
@@ -1389,9 +1401,8 @@ TASK_FAMILIES = {
 }
 
 ecs = boto3.client("ecs")
-s3 = boto3.client("s3")
-_dynamodb: Any = boto3.resource("dynamodb")  # untyped boto3
-dynamo = _dynamodb.Table(CACHE_TABLE)
+s3 = get_s3()
+dynamo = get_dynamo_table(CACHE_TABLE, region=AWS_REGION)
 
 
 # ECS stop codes for a stop from OUTSIDE the task: not the book's fault (owner 2026-11-18)
@@ -1506,8 +1517,7 @@ def _first_report(task_id: str) -> bool:
         )
         return True
     except Exception as e:  # noqa: BLE001 - only the guard means "already reported"
-        code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
-        if code == "ConditionalCheckFailedException":
+        if condition_failed(e):
             return False
         raise
 
@@ -2028,12 +2038,9 @@ def _dedup_review_marked_complete() -> bool:
     unset (Phase 1 resets it). An unreadable file raises, so the message is redelivered.
     """
     try:
-        body = boto3.client("s3").get_object(Bucket=BUCKET, Key=DEDUP_STATUS_KEY)
+        body = get_s3().get_object(Bucket=BUCKET, Key=DEDUP_STATUS_KEY)
     except Exception as e:
-        if getattr(e, "response", {}).get("Error", {}).get("Code") in (
-            "NoSuchKey",
-            "404",
-        ):
+        if is_s3_not_found(e):
             return False
         raise
     return bool(json.loads(body["Body"].read()).get("complete"))
@@ -2089,10 +2096,10 @@ def _handle_content_topic(s3_keys: list) -> None:
     _submit_ocr_batch(ocr_keys)
     # EPUB/DOCX -> Phase-0 convert task (pandoc); its chapter-structure upload re-triggers parse.
     for k in convert_keys:
-        _submit_convert(k)
+        _submit_phase0(k, PHASE0_TASK_DEF, "content-uploaded-convert", "CONVERT_KEY")
     # Video -> Phase-0 video task (transcribe + speaker-id) -> chapter structure -> parse.
     for k in video_keys:
-        _submit_video(k)
+        _submit_phase0(k, PHASE0_VIDEO_TASK_DEF, "content-uploaded-video", "VIDEO_KEY")
     if not parse_keys:
         return
     parse_keys = _validate_parse_keys(parse_keys)
@@ -2448,12 +2455,6 @@ def _update_manifest(s3_keys):
     logger.error("Manifest update exhausted retries for %d keys", len(s3_keys))
 
 
-def _s3_key_missing(e: BaseException) -> bool:
-    """True for an S3 "no such key" error (404): an expected absence, not a failure."""
-    code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
-    return str(code) in ("NoSuchKey", "404", "NotFound")
-
-
 def _read_manifest(manifest_key: str):
     """Read the current pending manifest + its ETag. Missing -> ([], None) (create). Any other
     error is observed and re-raised: returning ([], None) would make the caller's create-write
@@ -2465,7 +2466,7 @@ def _read_manifest(manifest_key: str):
     except (
         Exception
     ) as e:  # noqa: BLE001 - missing is the create case; the rest is re-raised
-        if _s3_key_missing(e):
+        if is_s3_not_found(e):
             return [], None
         observe_error(
             "manifest",
@@ -2586,7 +2587,7 @@ def _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries):
         BUCKET,
         binaries,
         _make_av_scanner(),
-        region=os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
+        region=get_aws_region(),
     )
     clean = set(outcome.clean_keys)
     if outcome.quarantined_keys:
@@ -2617,21 +2618,36 @@ def _source_renamed(key: str, slug: str) -> bool:
     """True (and the upload sent to review) when this source document is already ingested under
     ANOTHER slug: its slug is immutable, so the same document is not ingested twice under two
     names. Checksums the file (a file over SOURCE_BIND_MAX_BYTES is not checked, logged).
-    Fail-open: on an error the upload proceeds (alerted by _bind_source)."""
-    s3 = boto3.client("s3")
+
+    Fail-CLOSED (the owner rule: a document already ingested under one slug is never ingested
+    under another). An error reading the file or its binding means the check did not run, so the
+    upload is NOT processed: it is recorded in needs-review/source-check-failed/ (alerted, with
+    how to retry) rather than ingested unchecked."""
+    s3 = get_s3()
     try:
         size = int(s3.head_object(Bucket=BUCKET, Key=key).get("ContentLength", 0))
         if size > _SOURCE_BIND_MAX_BYTES:
-            logger.info(
-                "OBSERV intake.source_bind_skipped key=%s bytes=%d (over the limit)",
-                key,
-                size,
+            # a content hash cannot stop a deliberate re-name (any changed byte is a new hash);
+            # the check is against accidental re-uploads, and a file this large is not hashed
+            observe_warn(
+                "intake",
+                "source_bind_skipped",
+                note="this file is over the checksum limit, so it is not checked against the "
+                "documents already ingested under another slug; check by hand that it is new",
+                key=key,
+                bytes=size,
             )
             return False
-        other = _bind_source(_title_checksum(s3, [key]), slug)
-    except Exception as e:  # noqa: BLE001 - fail-open
-        logger.warning("source binding skipped for %s: %s", key, type(e).__name__)
-        return False
+        other = _bind_source(_title_checksum(s3, [key]), slug, strict=True)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - fail closed: parked, never ingested unchecked
+        if is_s3_not_found(e):
+            # the upload is gone (deleted, or moved by an earlier event): nothing to process
+            logger.info("OBSERV intake.source_gone key=%s status=ok", key)
+            return True
+        _park_unchecked_source(s3, key, slug, e)
+        return True
     if not other:
         return False
     from src.ingestion.review_reject import reject_to_review
@@ -2647,9 +2663,52 @@ def _source_renamed(key: str, slug: str) -> bool:
             f"re-process it)",
             category="source-renamed",
         )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("reject_to_review failed for %s: %s", key, e)
+    except Exception as e:  # noqa: BLE001 - the upload is still not processed
+        observe_error(
+            "intake",
+            "reject_to_review_failed",
+            note="a renamed re-upload was not processed but could not be moved to needs-review/; "
+            "move it by hand (or delete it) so it is not left in the upload folder",
+            key=key,
+            category="source-renamed",
+            reason=type(e).__name__,
+        )
     return True
+
+
+def _park_unchecked_source(s3, key: str, slug: str, e: BaseException) -> None:
+    """The rename check could not run: the upload is not processed (fail closed) and is recorded
+    in needs-review/source-check-failed/ with an alert saying how to retry."""
+    from src.ingestion.review_reject import reject_to_review
+
+    retry = (
+        "Check the trigger role's S3 read and DynamoDB access to the api-cache table, then "
+        f"re-upload s3://{BUCKET}/{key} (the file is left where it is) to run the check again"
+    )
+    try:
+        reject_to_review(
+            s3,
+            BUCKET,
+            key,
+            slug,
+            f"the check that this document is not already ingested under another slug could "
+            f"not run ({type(e).__name__}), so it was not processed",
+            category="source-check-failed",
+            alert_subject="WWII Pipeline: upload not processed (slug check could not run)",
+            alert_message=f"{key} was NOT processed: the check that it is not already "
+            f"ingested under another slug failed with {type(e).__name__}. {retry}.",
+        )
+    except Exception as review_error:  # noqa: BLE001 - still not processed; say so
+        observe_error(
+            "intake",
+            "source_check_failed",
+            note=f"{key} was NOT processed (its slug check could not run) and the needs-review "
+            f"record could not be written either. {retry}",
+            key=key,
+            slug=slug,
+            reason=type(e).__name__,
+            review_error=type(review_error).__name__,
+        )
 
 
 def _unnamed_upload(key: str, slug: str) -> bool:
@@ -2661,7 +2720,7 @@ def _unnamed_upload(key: str, slug: str) -> bool:
 
     try:
         reject_to_review(
-            boto3.client("s3"),
+            get_s3(),
             BUCKET,
             key,
             "unknown",
@@ -2670,36 +2729,31 @@ def _unnamed_upload(key: str, slug: str) -> bool:
             category="unnamed-upload",
         )
     except Exception as e:  # noqa: BLE001 - the upload is still not processed
-        logger.warning("reject_to_review failed for %s: %s", key, e)
+        observe_error(
+            "intake",
+            "reject_to_review_failed",
+            note="an unnamed upload was not processed but could not be moved to needs-review/; "
+            "rename it to a safe book name and re-upload",
+            key=key,
+            category="unnamed-upload",
+            reason=type(e).__name__,
+        )
     return True
 
 
-def _submit_video(key: str) -> None:
-    """Launch a demand-only Phase-0 VIDEO task for one video key (VIDEO_KEY
-    override). Transcribes + speaker-ids -> chapter structure -> parse fires.
-    Never a standing service — launched per upload, like _submit_ocr/_submit_convert."""
+def _submit_phase0(key: str, task_def: str, source: str, env_name: str) -> None:
+    """Launch a demand-only Phase-0 task (``task_def``) for one source key, passed as ``env_name``
+    (``CONVERT_KEY`` for an epub/docx, ``VIDEO_KEY`` for a video). The task writes the chapter
+    structure, which re-triggers parse. Never a standing service: launched per upload, like
+    _submit_ocr. An unnamed or renamed re-upload is sent to review instead."""
     book = _safe_stem_from_key(key)  # the book's slug (src/ingestion/book_slug)
     if _unnamed_upload(key, book) or _source_renamed(key, book):
         return
     _run_task(
-        PHASE0_VIDEO_TASK_DEF,
-        "content-uploaded-video",
+        task_def,
+        source,
         book_name=book,
-        extra_env=[{"name": "VIDEO_KEY", "value": key}],
-    )
-
-
-def _submit_convert(key: str) -> None:
-    """Launch a Phase-0 convert task for one epub/docx key (CONVERT_KEY override).
-    The task writes the chapter structure -> parse fires on that upload."""
-    book = _safe_stem_from_key(key)  # the book's slug (src/ingestion/book_slug)
-    if _unnamed_upload(key, book) or _source_renamed(key, book):
-        return
-    _run_task(
-        PHASE0_TASK_DEF,
-        "content-uploaded-convert",
-        book_name=book,
-        extra_env=[{"name": "CONVERT_KEY", "value": key}],
+        extra_env=[{"name": env_name, "value": key}],
     )
 
 
@@ -2720,7 +2774,9 @@ def _reclaim_stale_lock(lock_key, item, observed_ts, lock_age, grace_s) -> bool:
             ExpressionAttributeNames={"#r": "response"},
             ExpressionAttributeValues={":observed": str(observed_ts)},
         )
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         logger.info(
             "Stale-lock reclaim lost the race for %s (lock changed under us), skipping",
             lock_key,
@@ -2731,7 +2787,9 @@ def _reclaim_stale_lock(lock_key, item, observed_ts, lock_age, grace_s) -> bool:
             Item=item, ConditionExpression="attribute_not_exists(cache_key)"
         )
         return True
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         logger.info("Another invocation claimed lock for %s, skipping", lock_key)
         return False
 
@@ -2792,7 +2850,9 @@ def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
             Item=item, ConditionExpression="attribute_not_exists(cache_key)"
         )
         return True
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         pass
 
     live = ecs.list_tasks(cluster=CLUSTER, family=family, desiredStatus="RUNNING").get(
@@ -3484,7 +3544,11 @@ def _resolve_pending_launch_book() -> Optional[str]:
                         len(proceed),
                         len(keys),
                     )
-                except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+                except (
+                    Exception
+                ) as e:  # noqa: BLE001 - only a failed condition is expected here
+                    if not condition_failed(e):
+                        raise
                     logger.info(
                         "pending#content changed concurrently — skipping rewrite "
                         "(dropped keys will be re-gated next cycle)"
@@ -3520,7 +3584,7 @@ def _queue_parsed(keys):
         except (
             Exception
         ) as e:  # noqa: BLE001 - not-found queues; any other error does not
-            if not _s3_key_missing(e):
+            if not is_s3_not_found(e):
                 # cannot tell whether the chapter was processed: queueing it could run it twice
                 observe_error(
                     "queue",

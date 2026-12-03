@@ -29,12 +29,12 @@ import json
 import logging
 import os
 import threading
-from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.grok_client import BatchModeCollecting
+from src.utils.clock import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -334,7 +334,7 @@ def _write_suggestion(raw: str, result: Dict[str, Any]) -> None:
             "equivalents": result.get("equivalents", []),
             **_lineage(result),
             "confidence": result.get("confidence"),
-            "suggested_at": datetime.now(timezone.utc).isoformat(),
+            "suggested_at": utc_now_iso(),
         }
         with open(_SUGGESTIONS_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")

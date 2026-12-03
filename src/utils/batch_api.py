@@ -898,15 +898,9 @@ def verify_served_models(results: Iterable["BatchResult"], where: str) -> None:
 # cached. Single source of truth (was duplicated as a literal regex in grok_client + ecs_entrypoint).
 import re as _re  # noqa: E402  (kept local to this section's helpers)
 
-_CONTROL_CHARS_RE = _re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]")
-
-
-def strip_control_chars(text: str) -> str:
-    """Remove non-whitespace control characters (0x00-0x1f except tab/newline/CR) from model
-    output. Single source of truth for the control-char strip shared across batch-result handling.
-    """
-    return _CONTROL_CHARS_RE.sub("", text or "")
-
+# strip_control_chars lives in text_utils (no requests/batch imports for its other callers);
+# re-exported here for the importers of ``batch_api.strip_control_chars``.
+from src.utils.text_utils import strip_control_chars  # noqa: E402
 
 # One escape at a time, left to right: a valid escape (``\\`` included) is consumed WHOLE, so the
 # backslash after an escaped backslash is never mistaken for the start of an escape. A per-backslash

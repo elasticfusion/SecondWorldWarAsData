@@ -8,8 +8,8 @@ by searching external sources and merging additional data.
 
 import argparse
 import json
+import logging
 import os
-import re
 import time
 from pathlib import Path
 from typing import Optional, Tuple
@@ -19,17 +19,16 @@ from src.extraction.enrich_places import enrich_all_places
 from src.extraction.places import link_parent_place_ids
 from src.extraction.supplemental_advanced import enrich_bibliography
 from src.grok_client import BatchModeCollecting, GrokClient
+from src.schemas.entity_registry import PHASE3_COUNTED_ENTITY_DIRS
 from src.utils.batch_pending import Pending
 from src.utils.config import load_config
 from src.utils.logger import setup_logging
-
-import logging
+from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
 
 # Strip C0 controls (\n, \r, etc.) from exception text before it enters a log line or the
 # operator-facing source_stats error — prevents OBSERV log-line forging (repo convention).
-_CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _notify_enrichment_started() -> None:
@@ -42,7 +41,9 @@ def _notify_enrichment_started() -> None:
         topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
         if not topic_arn:
             return
-        region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+        from src.utils.config import get_aws_region
+
+        region = get_aws_region()
         book = os.environ.get("BOOK_NAME", "all")
         boto3.client("sns", region_name=region).publish(
             TopicArn=topic_arn,
@@ -474,6 +475,8 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
     try:
         from src.enrichment.openserp_enrichment import (
             reset_metrics as _reset_openserp_metrics,
+        )
+        from src.enrichment.openserp_enrichment import (
             write_metrics as _write_openserp_metrics,
         )
 
@@ -1234,8 +1237,8 @@ def _run_batch_rounds(
     from src.utils.batch_api import BatchCollector, BatchPending, in_task_wait_minutes
     from src.utils.batch_rounds import (
         DEFAULT_MAX_ROUNDS,
-        BatchRounds,
         HANDED_OFF_EXIT,
+        BatchRounds,
         first_round_from_env,
     )
 
@@ -1405,18 +1408,7 @@ def main():
 
     # Write results for entrypoint notification
     entity_counts = {}
-    for subdir in [
-        "people",
-        "people_groups",
-        "places",
-        "dates",
-        "equipment",
-        "weather",
-        "logistics",
-        "casualties",
-        "maps",
-        "supplemental",
-    ]:
+    for subdir in PHASE3_COUNTED_ENTITY_DIRS:
         d = args.output_dir / subdir
         if d.exists():
             entity_counts[subdir] = len(
@@ -1477,7 +1469,7 @@ def _raised_step_stats(e: BaseException) -> dict:
     return {
         "enriched": 0,
         "status": "error",
-        "error": _CTRL.sub(" ", str(e))[:300],
+        "error": collapse_text(e, 300),
         # data corruption cannot be fixed by a retry: the book is held (owner 2026-11-18)
         "corrupt": is_data_corruption(e),
     }
@@ -1593,7 +1585,7 @@ def run_enrichment_step(source_stats: dict, name: str, fn) -> int:
             name=name,
             enriched=0,
             corrupt=source_stats[name]["corrupt"],
-            error=_CTRL.sub(" ", str(e))[:120],
+            error=collapse_text(e, 120),
             warnings=tally.warnings,
             errors=tally.errors,
             seconds=round(time.monotonic() - started, 1),
@@ -1650,7 +1642,6 @@ def _exit_for_steps(source_stats: dict) -> int:
     book stays queued and is retried), or EXIT_DATA_CORRUPT when the cause was bad data (held
     for the operator: a retry cannot fix it)."""
     from src.utils import stop_cause
-
     from src.utils.entity_records import corrupt_records
 
     failed = [s for s in source_stats.values() if s.get("status") == "error"]

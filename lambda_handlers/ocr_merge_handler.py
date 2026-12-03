@@ -20,11 +20,12 @@ import boto3
 
 from src.ingestion.book_slug import book_slug
 from src.utils.observe import observe_error, observe_warn
+from src.utils.aws_clients import get_aws_region, get_s3
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 # Match the convention used by every other handler (empty default + guard) so a
 # missing S3_BUCKET fails loud rather than silently writing to a wrong bucket.
 BUCKET = os.environ.get("S3_BUCKET", "")
@@ -191,7 +192,7 @@ def _redrive(book: str) -> str:
 
 
 def _s3():
-    return boto3.client("s3", region_name=REGION)
+    return get_s3(region=REGION)
 
 
 def _book_from_event(detail: dict) -> str:
@@ -385,7 +386,6 @@ def _alert_grok_stop(book: str, e: BaseException) -> None:
 def _merge_ready(s3, book: str, plan: "_ChunkPlan") -> str:
     from src.ingestion import ocr_promote
 
-    prefix = f"ocr-output/{book}/"
     if not plan.keys:
         # OCR produced no markdown at all — do NOT silently drop. Off-ramp to
         # needs-review (e.g. a photo/map sent to OCR, a blank scan, or a job that

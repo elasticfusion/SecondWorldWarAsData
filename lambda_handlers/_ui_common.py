@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from pathlib import Path
 
+from src.utils.aws_clients import is_s3_not_found
 from src.dedup.merge import member_file_name
 from src.ingestion.book_slug import is_safe_slug
 from src.utils.entity_records import is_record_file
@@ -247,8 +248,7 @@ def is_not_found(exc: BaseException) -> bool:
     """
     if isinstance(exc, (KeyError, FileNotFoundError)):
         return True
-    code = str((getattr(exc, "response", None) or {}).get("Error", {}).get("Code", ""))
-    return code in ("NoSuchKey", "404", "NotFound")
+    return is_s3_not_found(exc)
 
 
 def error_response(scope: str, exc: BaseException, *, where: str = "") -> dict:

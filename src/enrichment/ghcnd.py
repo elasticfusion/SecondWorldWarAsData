@@ -18,13 +18,13 @@ import gzip
 import io
 import json
 import logging
-import os
 import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.enrichment.noaa_weather import DATATYPE_MAP
+from src.utils.aws_clients import is_s3_not_found, s3_and_bucket
 from src.utils.geo import bearing_deg, compass16, haversine_km
 from src.utils.observe import observe, observe_warn
 
@@ -209,10 +209,7 @@ class PinnedCopy:
                 "Body"
             ].read()
         except Exception as exc:  # noqa: BLE001 - NoSuchKey is the normal "not pinned"
-            if getattr(exc, "response", {}).get("Error", {}).get("Code") not in (
-                "NoSuchKey",
-                "404",
-            ):
+            if not is_s3_not_found(exc):
                 observe_warn(
                     "ghcnd",
                     "pin_unreadable",
@@ -281,16 +278,9 @@ class _Raw(io.RawIOBase):
         return len(chunk)
 
 
-def _bucket_client() -> Tuple[Any, str]:
-    bucket = os.environ.get("S3_BUCKET", "").strip()
-    if not bucket:
-        return None, ""
-    import boto3
-
-    return (
-        boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1")),
-        bucket,
-    )
+_bucket_client = (
+    s3_and_bucket  # (client, bucket) or (None, ""): the one owner is aws_clients
+)
 
 
 def _wanted(weather_dir: Path, pin: PinnedCopy, max_items: int) -> Dict[int, list]:

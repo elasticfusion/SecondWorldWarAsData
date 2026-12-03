@@ -15,6 +15,8 @@ import logging
 import time
 from typing import Any, Optional
 
+from src.utils.record_lock import condition_failed
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,7 +40,7 @@ def claim(table: Any, key: str, seconds: int, now: Optional[float] = None) -> bo
     except (
         Exception
     ) as e:  # noqa: BLE001 - sent in this window already (or DynamoDB down)
-        if type(e).__name__ == "ConditionalCheckFailedException":
+        if condition_failed(e):
             return False
         logger.warning(
             "OBSERV alert_window.marker_failed key=%s err=%s status=warn - alerting anyway",

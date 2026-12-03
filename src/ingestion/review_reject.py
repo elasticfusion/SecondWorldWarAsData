@@ -22,6 +22,7 @@ import os
 import boto3
 
 from src.ingestion.book_slug import _SAFE_SLUG_RE
+from src.utils.config import get_aws_region
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,7 @@ def reject_to_review(
     needs-review prefix. The ORIGINAL (unsanitized) book/category are preserved in
     the marker BODY for auditability.
     """
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     safe_book = _sanitize_segment(book, "unknown")
     safe_category = _sanitize_segment(category, "intake")
     marker_key = f"needs-review/{safe_category}/{safe_book}.json"

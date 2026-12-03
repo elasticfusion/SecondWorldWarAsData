@@ -17,12 +17,12 @@ never judged by Grok again (``seen``). Phase 3 turns an approved one into its re
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Set
 from urllib.parse import urlparse
 
+from src.utils.hashing import sha256_file, sha256_hex
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -114,7 +114,7 @@ def image_sha256(
         from src.extraction.images import fetch_image_bytes
 
         data, _ext = fetch_image_bytes(image_url)
-    return hashlib.sha256(data).hexdigest() if data else None
+    return sha256_hex(data) if data else None
 
 
 def queue(
@@ -186,7 +186,7 @@ def finished(
     if path is None:
         _not_now(record, "its image could not be downloaded")
         return None
-    if sha256 and _file_sha256(path) != sha256:
+    if sha256 and sha256_file(path) != sha256:
         Path(path).unlink(missing_ok=True)
         _not_now(
             record, "the image is no longer the one Grok approved; reject the item"
@@ -216,10 +216,6 @@ def _image(
         approved_image_url=image,
     )  # fmt: skip
     return path if ok and path else None
-
-
-def _file_sha256(path: str) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def _not_now(record: Dict[str, Any], why: str) -> None:

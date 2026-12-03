@@ -112,6 +112,9 @@ def test_mixed_exact_and_bogus_only_exact_written(tmp_path):
 
 
 def test_normalize_ulid_cosmetic_only():
+    from src.utils.deterministic_ids import _normalize_ulid
+
+    assert bp._normalize_ulid is _normalize_ulid  # one owner
     assert bp._normalize_ulid("ReAl-0000_0000 0001") == "real000000000001"
     # distinct ids stay distinct (no fuzzy collapse)
     assert bp._normalize_ulid(_R1) != bp._normalize_ulid(_R2)

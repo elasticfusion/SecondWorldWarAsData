@@ -8,10 +8,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ulid
-
 from src.schemas import ULID_REGEX
-from src.utils.entity_records import citation_identity, merge_mentions
+from src.utils.entity_records import citation_identity, load_record, merge_mentions
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -160,10 +161,16 @@ def collect_parsed_notes(parsed_file: Path) -> Optional[List[Dict[str, Any]]]:
     file is absent/unreadable (so the caller returns 0 without raising)."""
     if not parsed_file or not parsed_file.exists():
         return None
-    try:
-        data = json.loads(parsed_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:  # malformed parse must not break the pass
-        logger.warning("Deterministic bibliography: unreadable %s: %s", parsed_file, e)
+    # a malformed parse must not break the pass: alerted, then None
+    data = read_json(
+        parsed_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="bibliography",
+        note=f"{parsed_file.name} cannot be read, so this chapter's footnotes get no bibliography "
+        "records; repair the file (re-run Phase 1 for the chapter), then re-run Phase 2",
+    )
+    if data is None:
         return None
     # Accept either key — footnotes (same-page) or endnotes (end-of-chapter).
     notes: List[Dict[str, Any]] = []
@@ -378,7 +385,7 @@ def _writer_id() -> str:
     generated once per process."""
     global _WRITER_ID
     if _WRITER_ID is None:
-        _WRITER_ID = os.environ.get("ECS_TASK_ID") or str(ulid.new())
+        _WRITER_ID = os.environ.get("ECS_TASK_ID") or new_ulid()
     return _WRITER_ID
 
 
@@ -544,25 +551,27 @@ def _match_keys(material_or_entry: Dict[str, Any], title: str) -> Dict[str, str]
 def _load_index(bib_dir: Path) -> Dict[str, Dict[str, str]]:
     """Load the multi-key bibliography index. Structure:
     {'titles': {norm_title: id}, 'refs': {norm_ref: id}, 'authors': {author: id}}.
-    Back-compat: a legacy flat {norm_title: filename} index is read as 'titles'."""
-    index_file = bib_dir / "index.json"
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if raw and not any(k in raw for k in ("titles", "refs", "authors")):
-            return {"titles": raw, "refs": {}, "authors": {}}  # legacy flat
-        return {
-            "titles": raw.get("titles", {}),
-            "refs": raw.get("refs", {}),
-            "authors": raw.get("authors", {}),
-        }
-    return {"titles": {}, "refs": {}, "authors": {}}
+    Back-compat: a legacy flat {norm_title: filename} index is read as 'titles'. An unreadable
+    index raises (``load_json_index``): an empty one would duplicate every citation."""
+    from src.extraction._entity_common import load_json_index
+
+    raw = load_json_index(bib_dir / "index.json", "bibliography")
+    if raw and not any(k in raw for k in ("titles", "refs", "authors")):
+        return {"titles": raw, "refs": {}, "authors": {}}  # legacy flat
+    return {
+        "titles": raw.get("titles", {}),
+        "refs": raw.get("refs", {}),
+        "authors": raw.get("authors", {}),
+    }
 
 
 def _save_index(bib_dir: Path, index: Dict[str, Dict[str, str]]) -> None:
-    """Save the multi-key bibliography index."""
-    with open(bib_dir / "index.json", "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False, sort_keys=True)
+    """Save the multi-key bibliography index (rebuilt by reconcile, so it replaces the old one),
+    under the file lock like every index writer."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(bib_dir / "index.json") as (_, save):
+        save(index)
 
 
 def _find_match(
@@ -613,7 +622,7 @@ def _build_mention(
 ) -> Dict[str, Any]:
     """Build a mention entry from a supplemental material."""
     mention = {
-        "MentionID": str(ulid.new()),
+        "MentionID": new_ulid(),
         "book": book,
         "chapter": chapter,
         "reference_type": material.get("reference_type", ""),
@@ -624,6 +633,7 @@ def _build_mention(
     # attach them when the material carries a real 26-char ULID — never "" (which would fail
     # the pattern and block the whole bibliography write).
     import re as _re
+
     from src.schemas import ULID_PATTERN as _ULID  # single ULID source
 
     for idf in ("EventID", "Sub-eventID"):
@@ -670,7 +680,7 @@ def _build_bib_entry(material: Dict[str, Any]) -> Dict[str, Any]:
     """Build a new bibliography entry from a material."""
     citation = material.get("citation") or {}
     return {
-        "BibliographyID": str(ulid.new()),
+        "BibliographyID": new_ulid(),
         "title": _derive_bib_title(citation, material),
         "alt_title": citation.get("alt_title"),
         "citation": citation,
@@ -737,8 +747,7 @@ def _backfill_one_bib_file(f: str) -> tuple:
     """
     scanned = fixed = 0
     try:
-        with open(f, "r", encoding="utf-8") as fh:
-            rec = json.load(fh)
+        rec = load_record(Path(f), "bibliography")  # corrupt: alerted once per file
         if not isinstance(rec, dict):
             return scanned, fixed
         scanned += 1
@@ -816,8 +825,11 @@ def store_bibliography_entry(
     shard_name = _bib_shard_filename(keys)
     shard_path = bib_dir / shard_name
     if shard_path.exists():
-        with open(shard_path, "r", encoding="utf-8") as f:
-            bib_data = json.load(f)
+        bib_data = load_record(
+            shard_path, "bibliography"
+        )  # corrupt: alerted once per file
+        if bib_data is None:
+            return None  # left as it is (never rewritten): the book is held at the end of the run
         if not _has_mention(bib_data.get("mentions", []), mention):
             bib_data.setdefault("mentions", []).append(mention)
             write_json_with_lock(shard_path, bib_data, entity="bibliography")
@@ -886,8 +898,8 @@ def record_merge_pointers(bib_dir: Path) -> bool:
     ok = stored = unreadable = 0
     for f in sorted(Path(bib_dir).glob("bib_*.json")):
         try:
-            rec = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            rec = read_json(f, default=None, on_corrupt=RAISE)
+        except (OSError, ValueError, RecursionError):
             unreadable += 1
             observe_error(  # per file; rate-limited per scope.event, the summary below has the count
                 "bib",
@@ -1192,8 +1204,15 @@ def reconcile_bibliography_dir(
             merged_away += got
     try:
         _save_index(bib_dir, new_index)
-    except OSError:
-        pass
+    except OSError as e:
+        observe_error(
+            "bibliography",
+            "index_write_failed",
+            note="the rebuilt bibliography index.json could not be written, so the old index "
+            "stays and may point at merged-away records; check disk space and permissions on "
+            f"{bib_dir.name}, then re-run bibliography reconcile",
+            err=type(e).__name__,
+        )
     logger.info(
         "OBSERV bib.reconcile groups=%d merged_away=%d same_citation_folded=%d "
         "near_title_for_review=%d groups_failed=%d held=%d periodic_date_residue=%d",
@@ -1372,8 +1391,8 @@ def _usable_bib_record(f: Path, held: Optional[List[str]]) -> Optional[Dict[str,
     if not is_record_file(f):
         return None
     try:
-        data = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+        data = read_json(f, default=None, on_corrupt=RAISE)
+    except (OSError, ValueError, RecursionError) as e:
         observe_error(
             "bib",
             "record_unreadable",

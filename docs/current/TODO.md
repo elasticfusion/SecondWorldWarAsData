@@ -17,6 +17,11 @@
   in dev's config (the step is off by default: it is paid Grok vision, 2-5 calls per map, once). Then deploy
   `refactor/phase3` to dev and run Phase 3 on `USA-E-XChannel` (about 30 maps, 90-180 vision calls).
 
+- **TODO (2026-12-02) [LOW · data quality] Place bounding boxes are +-0.9 deg in longitude at every latitude
+  (narrower in km away from the equator); widening needs a backfill of existing places.** `geo.bounding_box`
+  keeps the old size so the corpus holds ONE box size. Widening it (e.g. 0.9/cos(lat)) without re-deriving the
+  boxes of existing places would leave two sizes.
+
 ---
 
 ## Phase 3 work order (dependency-grouped, 2026-11-17)

@@ -173,7 +173,7 @@ def test_unreadable_denylist_defers_the_url_and_counts_an_outage():
     table = mock.MagicMock()
     table.get_item.side_effect = RuntimeError("x")
     with (
-        mock.patch.object(ur, "_resolve_table", return_value=table),
+        mock.patch.object(ur, "_table", return_value=table),
         mock.patch.object(ur.service_outage, "dynamodb_failed") as outage,
     ):
         with pytest.raises(ur.DenylistUnreadable):
@@ -269,11 +269,13 @@ def test_semantic_flags_failure_is_counted():
 def test_image_place_and_event_provenance_and_link_assets_are_counted(tmp_path):
     from src.extraction import event_provenance, image_place_link, link_assets
 
-    bad = tmp_path / "bad.json"
-    bad.write_text("{nope")
+    sec = tmp_path / "content" / "bk" / "source_section"
+    sec.mkdir(parents=True)
+    (sec / "bad.json").write_text("{nope")
     with mock.patch("src.utils.observe.observe_warn") as warn:
-        assert event_provenance._section_event_pair(bad) is None
-        assert image_place_link._section_book_pair(bad) is None
+        assert event_provenance._build_event_section_index(tmp_path) == {}
+        assert image_place_link._build_book_section_index(tmp_path) == {}
         assert link_assets._safe_load_blacklist(mock.Mock(side_effect=OSError)) == []
     scopes = {e[0] for e in _events(warn)}
+    # an unreadable section file is said (a provenance gap), by each index builder
     assert {"event_provenance", "image_place", "link_asset"} <= scopes

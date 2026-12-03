@@ -1,7 +1,7 @@
 """Markdown content parsing with entity extraction."""
 
-import logging
 import functools
+import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -170,19 +170,29 @@ def extract_images(text: str, base_url: str = "") -> List[Tuple[str, str, str, s
     return images
 
 
+def _collect(pattern: str, make, text: str, images: list, seen: "set[str]") -> None:
+    """Append ``make(match) -> (key, row)`` for each ``pattern`` match whose key is not in
+    ``seen`` (the ONE dedupe/append loop of the image extractors)."""
+    for match in re.finditer(pattern, text):
+        key, row = make(match)
+        if key not in seen:
+            images.append(row)
+            seen.add(key)
+
+
 def _extract_combined_images(text: str, images: list, seen: "set[str]") -> None:
     # Combined format: [![alt](:/resource-id)](https://url)
     # This is a clickable image with both Joplin resource and external URL
-    for match in re.finditer(
-        r"!\[([^\]]{0,500})\]\(:([^)]{0,500})\)\]\((https?://[^\)]{0,2000})\)", text
-    ):
-        alt_text = match.group(1)
-        resource_id = match.group(2)
-        url = match.group(3)
-        key = f"combined:{resource_id}:{url}"
-        if key not in seen:
-            images.append(("combined", resource_id, alt_text, url))
-            seen.add(key)
+    _collect(
+        r"!\[([^\]]{0,500})\]\(:([^)]{0,500})\)\]\((https?://[^\)]{0,2000})\)",
+        lambda m: (
+            f"combined:{m.group(2)}:{m.group(3)}",
+            ("combined", m.group(2), m.group(1), m.group(3)),
+        ),
+        text,
+        images,
+        seen,
+    )
 
 
 def _extract_embedded_images(text: str, images: list, seen: "set[str]") -> None:
@@ -190,13 +200,20 @@ def _extract_embedded_images(text: str, images: list, seen: "set[str]") -> None:
     # Use negative lookahead to exclude those followed by ](url). The resource capture is
     # `[^)]*?` (not `.*?`) so a Joplin COMBINED shape `[![a](:/r)](url)` is NOT re-matched
     # here as a spurious embedded row (the capture stops at the first ')').
-    for match in re.finditer(r"!\[([^\]]{0,500})\]\(:([^)]{0,500}?)\)(?!\]\()", text):
-        alt_text = match.group(1)
-        resource_id = match.group(2)
-        key = f"embedded:{resource_id}"
-        if key not in seen:
-            images.append(("embedded", resource_id, alt_text, ""))
-            seen.add(key)
+    _collect(
+        r"!\[([^\]]{0,500})\]\(:([^)]{0,500}?)\)(?!\]\()",
+        lambda m: (
+            f"embedded:{m.group(2)}",
+            ("embedded", m.group(2), m.group(1), ""),
+        ),
+        text,
+        images,
+        seen,
+    )
+
+
+def _external_row(m: "re.Match[str]") -> tuple:
+    return f"external:{m.group(2)}", ("external", m.group(2), m.group(1), "")
 
 
 def _extract_html_combined_images(text: str, images: list, seen: "set[str]") -> None:
@@ -204,29 +221,25 @@ def _extract_html_combined_images(text: str, images: list, seen: "set[str]") -> 
     # in an <a> (ibiblio thumbnail-linked-to-full-res). The inner IMG_URL is the image the
     # importer selected (full-res); LINK_URL (often <...>) is ignored. Must run BEFORE the
     # external branch, whose (?<!\[) lookbehind would otherwise skip these.
-    for match in re.finditer(
-        r"\[!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)\]\(<?[^)]{0,2000}>?\)", text
-    ):
-        alt_text = match.group(1)
-        url = match.group(2)
-        key = f"external:{url}"
-        if key not in seen:
-            images.append(("external", url, alt_text, ""))
-            seen.add(key)
+    _collect(
+        r"\[!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)\]\(<?[^)]{0,2000}>?\)",
+        _external_row,
+        text,
+        images,
+        seen,
+    )
 
 
 def _extract_external_images(text: str, images: list, seen: "set[str]") -> None:
     # External images only: ![alt](https://url) - standalone external image
     # Must NOT be preceded by [![ (which would make it part of combined format)
-    for match in re.finditer(
-        r"(?<!\[)!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)(?!\])", text
-    ):
-        alt_text = match.group(1)
-        url = match.group(2)
-        key = f"external:{url}"
-        if key not in seen:
-            images.append(("external", url, alt_text, ""))
-            seen.add(key)
+    _collect(
+        r"(?<!\[)!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)(?!\])",
+        _external_row,
+        text,
+        images,
+        seen,
+    )
 
 
 def _extract_relative_external_images(

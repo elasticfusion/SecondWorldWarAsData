@@ -36,20 +36,8 @@ def _prov_failed(kind: str, exc: Exception, note: str) -> None:
     )
 
 
-def _section_event_pair(sf: Path):
-    """(EventID, SourceSectionID) from a source_section file, or None. Fail-safe."""
-    try:
-        rec = json.loads(sf.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001
-        _prov_failed(
-            "read_section",
-            e,
-            "a source_section file is unreadable, so its event cannot be stamped with its "
-            "source section; repair or remove the file, then re-run the stamping step",
-        )
-        return None
-    if not isinstance(rec, dict):
-        return None
+def _event_section_key(rec: Dict[str, Any]):
+    """(EventID, SourceSectionID) of a source_section record, or None (skip)."""
     eid = rec.get("EventID")
     sid = rec.get("SourceSectionID")
     if isinstance(eid, str) and eid and isinstance(sid, str) and sid:
@@ -61,18 +49,13 @@ def _build_event_section_index(out: Path) -> Dict[str, str]:
     """Map ``EventID`` -> ``SourceSectionID`` from the committed source_section records.
 
     The source_section is the authoritative source entity; this is the single resolvable join from
-    an event back to the section it came from. The pipeline writes these records UNDER the content
-    tree (``content/<book>/source_section/*.json``); an older/top-level layout
-    (``source_section/*.json``) is also honored. Fail-safe -> {}.
+    an event back to the section it came from (``source_sections.section_index``: both layouts; an
+    unreadable record is said). Fail-safe -> {}.
     """
-    index: Dict[str, str] = {}
-    try:
-        from src.utils.source_sections import iter_section_files
+    from src.utils.source_sections import section_index
 
-        for sf in iter_section_files(out):
-            pair = _section_event_pair(sf)
-            if pair:
-                index.setdefault(pair[0], pair[1])
+    try:
+        return section_index(Path(out), _event_section_key, "event_provenance")
     except Exception as e:  # noqa: BLE001
         _prov_failed(
             "section_index",
@@ -80,7 +63,7 @@ def _build_event_section_index(out: Path) -> Dict[str, str]:
             "the event->section index could not be built, so events are not stamped with their "
             "source section (no provenance); fix the error and re-run the stamping step",
         )
-    return index
+        return {}
 
 
 def _load_event(event_file: Path):

@@ -22,6 +22,8 @@ from typing import Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup, Tag
 
+from src.utils.month_names import MONTHS_WITH_ABBREVIATIONS
+
 logger = logging.getLogger(__name__)
 
 # Division attributed to a table that appears before any division title in the
@@ -186,35 +188,9 @@ def apply_unknown_division_flag(
     return min(confidence, 0.5), True, combined
 
 
-# Month abbreviations (and common OCR/full-name variants) -> month number.
-# Includes 3-9 letter abbreviations and full names, since the corpus mixes
+# Month abbreviations and full names -> month number (one shared table): the corpus mixes
 # "7 Nov 44" with spelled-out "1 June" (command posts).
-_MONTHS = {
-    "jan": 1,
-    "january": 1,
-    "feb": 2,
-    "february": 2,
-    "mar": 3,
-    "march": 3,
-    "apr": 4,
-    "april": 4,
-    "may": 5,
-    "jun": 6,
-    "june": 6,
-    "jul": 7,
-    "july": 7,
-    "aug": 8,
-    "august": 8,
-    "sep": 9,
-    "sept": 9,
-    "september": 9,
-    "oct": 10,
-    "october": 10,
-    "nov": 11,
-    "november": 11,
-    "dec": 12,
-    "december": 12,
-}
+_MONTHS = MONTHS_WITH_ABBREVIATIONS
 # A "day month [year]" military date, e.g. "7 Nov 44", "15 Sep 1943", "3 Sep",
 # "1 June". The month is 3-9 letters (abbrev or full name).
 _MIL_DATE_RE = re.compile(r"^\s*(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:\s+(\d{2,4}))?\s*$")

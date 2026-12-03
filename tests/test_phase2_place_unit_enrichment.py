@@ -4,7 +4,6 @@ it places the unit in WWII (deterministic text rule, no Grok request); and equip
 parallel chapters is one record."""
 
 import json
-from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -95,9 +94,7 @@ def test_a_failed_lookup_never_fails_extraction(tmp_path, caplog):
 def test_the_batch_path_wires_the_hooks():
     import inspect
 
-    src = inspect.getsource(bp._extract_places) + inspect.getsource(
-        bp._extract_people_groups
-    )
+    src = inspect.getsource(bp._places_spec) + inspect.getsource(bp._people_groups_spec)
     assert "_enrich_place_record" in src and "_enrich_group_record" in src
 
 

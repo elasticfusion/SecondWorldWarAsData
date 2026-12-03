@@ -15,6 +15,7 @@ from typing import Any, Dict
 
 import boto3
 
+from src.utils.aws_clients import cache_table_name, get_aws_region
 from src.utils import grok_balance
 from src.utils.aws_clients import get_dynamo_table
 from src.utils.credit_hold import BALANCE_KEY, CACHE_SECONDS
@@ -23,8 +24,8 @@ from src.utils.observe import observe_error
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-REGION = os.getenv("AWS_REGION", "us-east-1")
-CACHE_TABLE = os.getenv("CACHE_TABLE", "dev-wwii-api-cache")
+REGION = get_aws_region()
+CACHE_TABLE = cache_table_name()
 ENV_NAME = os.getenv("ENV_NAME", "dev")
 
 _keys: Dict[str, str] = {}  # secret id -> value, kept for a warm container

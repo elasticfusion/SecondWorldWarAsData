@@ -181,7 +181,6 @@ def test_new_content_proceeds(monkeypatch):
 def test_content_hash_failopen_without_table(monkeypatch):
     """No table (local/test) -> _register_content_hash_if_new fail-OPENS (True) so dedup never
     blocks a real submit."""
-    from src.utils import fetch_provenance as fp
 
     monkeypatch.setattr(FR, "_resolve_table", lambda _fp: None)
     assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is True
@@ -190,12 +189,27 @@ def test_content_hash_failopen_without_table(monkeypatch):
 def test_content_hash_duplicate_on_conditional_failure(monkeypatch):
     """A ConditionalCheckFailed on the claim put -> content already registered -> returns False."""
 
+    class ConditionalCheckFailedException(Exception):
+        pass
+
+    class _T:
+        def put_item(self, **k):
+            raise ConditionalCheckFailedException("exists")
+
+    monkeypatch.setattr(FR, "_resolve_table", lambda _fp: _T())
+    assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is False
+
+
+def test_content_hash_message_alone_is_not_a_duplicate(monkeypatch):
+    """The condition check is exact (code or class name): an unrelated error whose MESSAGE names
+    ConditionalCheckFailedException is a transient error, so the claim fails open."""
+
     class _T:
         def put_item(self, **k):
             raise RuntimeError("ConditionalCheckFailedException: exists")
 
     monkeypatch.setattr(FR, "_resolve_table", lambda _fp: _T())
-    assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is False
+    assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is True
 
 
 def test_content_hash_new_on_successful_put(monkeypatch):

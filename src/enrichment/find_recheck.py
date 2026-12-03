@@ -39,6 +39,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from src.utils.clock import utc_iso_from_epoch
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -73,10 +74,6 @@ def _settings(config: Optional[Dict[str, Any]]) -> "tuple[int, int]":
             cfg, "max_per_run", DEFAULT_MAX_PER_RUN, hi=1000, section="find_recheck"
         ),
     )
-
-
-def _iso(t: float) -> str:
-    return _dt.datetime.fromtimestamp(t, _dt.timezone.utc).isoformat()
 
 
 def state_for(fetch_event_id: str) -> Optional[Dict[str, Any]]:
@@ -209,7 +206,7 @@ def _record(
         "fetch_event_id": event["fetch_event_id"],
         "url": event.get("endpoint"),
         "status": status,
-        "checked_at": _iso(now),
+        "checked_at": utc_iso_from_epoch(now),
         "last_checked_at": now,
         "next_check_at": next_s,
         "text_sha256": prev.get("text_sha256") or "",
@@ -223,7 +220,7 @@ def _dead_since(prev: Dict[str, Any], now: float) -> str:
     """The date the page was FIRST seen dead, kept across later dead checks."""
     if prev.get("status") == DEAD and prev.get("dead_since"):
         return str(prev["dead_since"])
-    return _iso(now)
+    return utc_iso_from_epoch(now)
 
 
 def _retry(
@@ -268,7 +265,7 @@ def _queue_changed(
     if not page.get("page_kept"):
         return None  # find_pages said why
     params = event.get("request_params") or {}
-    changed_at = _iso(now)
+    changed_at = utc_iso_from_epoch(now)
     new_params = {
         "title": params.get("title"),
         "previous_summary": params.get("summary"),

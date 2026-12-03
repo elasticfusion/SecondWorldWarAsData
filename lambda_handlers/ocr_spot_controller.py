@@ -32,15 +32,17 @@ from typing import Optional
 
 import boto3
 
+from src.utils.record_lock import condition_failed
 from src.utils import gpu_ladder
 from src.utils.observe import observe_error
+from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 ENV_NAME = os.getenv("ENV_NAME", "dev")
-REGION = os.getenv("AWS_REGION", "us-east-1")
-CACHE_TABLE = os.getenv("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
+REGION = get_aws_region()
+CACHE_TABLE = cache_table_name()
 ONDEMAND_QUEUE = os.getenv(
     "OCR_ONDEMAND_QUEUE", f"{ENV_NAME}-wwii-chandra-gpu-ondemand"
 )
@@ -85,7 +87,7 @@ def _batch():
 
 
 def _table():
-    return boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    return get_dynamo_table(CACHE_TABLE, region=REGION)
 
 
 def _notify(subject: str, message: str) -> None:
@@ -179,7 +181,9 @@ def _claim_move(job: dict, ident: str, ondemand: bool) -> Optional[dict]:
             Item=claim, ConditionExpression="attribute_not_exists(cache_key)"
         )
         return {}
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         existing = table.get_item(Key={"cache_key": ident}).get("Item", {})
         if job["jobId"] in _handled_ids(existing):
             logger.info("Already routed %s (same job) — skip", job["jobName"])
@@ -187,29 +191,37 @@ def _claim_move(job: dict, ident: str, ondemand: bool) -> Optional[dict]:
         if not _claim_is_stale(existing, job["jobId"]):
             logger.info("Route claim for %s held by a live job — skip", job["jobName"])
             return None
-        logger.info(
-            "Stale route claim for %s (prior job terminal) — reclaiming", job["jobName"]
+        return _reclaim_stale_claim(table, job, claim, existing, ondemand)
+
+
+def _reclaim_stale_claim(
+    table, job: dict, claim: dict, existing: dict, ondemand: bool
+) -> Optional[dict]:
+    """Overwrite a stale route claim (compare-and-set on the old spot job id). Returns the prior
+    row when this handler won, None when another handler took it first."""
+    logger.info(
+        "Stale route claim for %s (prior job terminal) — reclaiming", job["jobName"]
+    )
+    claim["moves"] = existing.get("moves", 0)
+    claim["moved_from"] = _handled_ids(existing) | {job["jobId"]}
+    if "ondemand_started_at" in existing and ondemand:
+        if existing.get("resubmitted_job_id") == job["jobId"]:  # the same chain
+            claim["ondemand_started_at"] = existing["ondemand_started_at"]  # 48 h cap
+    try:
+        # compare-and-set: of two handlers (event + sweep, a duplicate event) only one wins
+        table.put_item(
+            Item=claim,
+            ConditionExpression="spot_job_id = :p",
+            ExpressionAttributeValues={":p": existing.get("spot_job_id")},
         )
-        claim["moves"] = existing.get("moves", 0)
-        claim["moved_from"] = _handled_ids(existing) | {job["jobId"]}
-        if "ondemand_started_at" in existing and ondemand:
-            if existing.get("resubmitted_job_id") == job["jobId"]:  # the same chain
-                claim["ondemand_started_at"] = existing[
-                    "ondemand_started_at"
-                ]  # 48 h cap
-        try:
-            # compare-and-set: of two handlers (event + sweep, a duplicate event) only one wins
-            table.put_item(
-                Item=claim,
-                ConditionExpression="spot_job_id = :p",
-                ExpressionAttributeValues={":p": existing.get("spot_job_id")},
-            )
-        except table.meta.client.exceptions.ConditionalCheckFailedException:
-            logger.info(
-                "Route claim for %s taken by another handler — skip", job["jobName"]
-            )
-            return None
-        return existing
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
+        logger.info(
+            "Route claim for %s taken by another handler — skip", job["jobName"]
+        )
+        return None
+    return existing
 
 
 def _handled_ids(row: dict) -> set:
@@ -564,7 +576,11 @@ def _flag_oom_failures() -> int:
                     },
                     ConditionExpression="attribute_not_exists(cache_key)",
                 )
-            except table.meta.client.exceptions.ConditionalCheckFailedException:
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - only a failed condition is expected here
+                if not condition_failed(e):
+                    raise
                 continue  # already alerted once
             _notify(
                 "WWII Pipeline: OCR job OOM on 24GB GPU — needs review",

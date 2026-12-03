@@ -3,18 +3,14 @@
 Searches Wikipedia for military unit articles, extracts images + metadata.
 """
 
-import json
 import logging
 import threading
 from pathlib import Path
 from typing import Optional
 
-logger = logging.getLogger(__name__)
+from src.utils.clock import utc_today_iso
 
-_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-}
+logger = logging.getLogger(__name__)
 
 _groups_wiki_images: dict = {}
 # H3: guarded — written during the threaded Wikipedia enrich + read later.
@@ -55,57 +51,12 @@ def _in_wwii(extract: Optional[str]) -> bool:
 
 
 def _lookup_group(title: str):  # -> dict | None | search_cache.TRANSIENT sentinel
-    """Direct Wikipedia lookup for a military unit page."""
-    # URL-keyed dedup (not entity-keyed): skip if this article URL was fetched <90d ago.
-    _canon = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
-    try:
-        from src.utils import url_registry
+    """Direct Wikipedia lookup for a military unit page (shared HTTP lookup, group rules)."""
+    from src.enrichment._wikipedia_common import lookup_wikipedia_page
 
-        if not url_registry.should_fetch_content(_canon):
-            return None
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
-
-        resp = wikimedia_get(
-            "wikipedia",
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "format": "json",
-                "titles": title,
-                "prop": "extracts|pageimages",
-                "exintro": "True",
-                "explaintext": "True",
-                "redirects": "1",
-                "piprop": "original",
-            },
-            headers=_HEADERS,
-            timeout=15,
-            subject=title,
-            result_summary_fn=lambda r: f"status={r.status_code} title={title[:40]!r}",
-        )
-        if resp is TRANSIENT:
-            return TRANSIENT  # rate limit / block / 5xx / network: not a genuine miss
-        if resp.status_code != 200:
-            return (
-                TRANSIENT  # other non-200: not a genuine miss either (prior behaviour)
-            )
-
-        pages = resp.json().get("query", {}).get("pages", {})
-        for page_id, page_data in pages.items():
-            if page_id == "-1":
-                continue
-            result = _extract_group_page(page_data, title)
-            if result is not None:
-                return result
-    except Exception as e:
-        logger.debug("Wikipedia group lookup failed for %s: %s", title, e)
-        from src.utils.search_cache import TRANSIENT
-
-        return TRANSIENT  # network/transient failure -> don't negative-cache
-    return None
+    return lookup_wikipedia_page(
+        title, subject="group", accept_page=_extract_group_page
+    )
 
 
 # Keywords that mark a Wikipedia extract as a military UNIT/organization.
@@ -145,27 +96,9 @@ def _extract_group_page(page_data: dict, title: str) -> Optional[dict]:
         )
         return None  # a same-named modern / other-war unit (the next title variant is tried)
 
-    img_url = page_data.get("original", {}).get("source", "")
-    license_info = None
-    if img_url:
-        license_info = _fetch_license(img_url.rsplit("/", 1)[-1])
+    from src.enrichment._wikipedia_common import page_result
 
-    page_title = page_data.get("title", title)
-    _resolved = f"https://en.wikipedia.org/wiki/{page_title.replace(' ', '_')}"
-    try:
-        from src.utils import url_registry as _reg
-
-        _reg.finalize_searched(
-            _resolved, relevant=True, context="wikipedia", source="wikipedia"
-        )
-    except Exception:  # noqa: BLE001
-        pass
-    return {
-        "extract": extract,
-        "wikipedia_url": _resolved,
-        "image": img_url,
-        "license": license_info or "unknown",
-    }
+    return page_result(page_data, title, _fetch_license)  # late-bound (tests patch it)
 
 
 def _fetch_license(filename: str) -> Optional[str]:
@@ -186,13 +119,14 @@ def enrich_group_from_wikipedia(group: dict) -> bool:
 
     Returns True if a Wikipedia hit was applied, else False.
     """
-    from datetime import date
+
+    from src.enrichment._wikipedia_common import add_wikipedia_image
 
     # Gate: already checked (hit or miss) -> never re-fetch.
     if group.get("wikipedia_checked_at"):
         return False
 
-    group["wikipedia_checked_at"] = date.today().isoformat()
+    group["wikipedia_checked_at"] = utc_today_iso()
 
     name = group.get("group_name", "")
     if not name or len(name) < 3:
@@ -215,7 +149,7 @@ def enrich_group_from_wikipedia(group: dict) -> bool:
 
     group["wikipedia_url"] = result["wikipedia_url"]
     group["wikipedia_extract"] = result["extract"][:500]
-    _add_wikipedia_image(group, result)
+    add_wikipedia_image(group, result)
     logger.debug("Wikipedia enriched group %s → %s", name, result["wikipedia_url"])
     return True
 
@@ -239,92 +173,43 @@ def _apply_group_grokipedia(group: dict, name: str) -> bool:
     return False
 
 
-def _add_wikipedia_image(rec: dict, result: dict) -> None:
-    """Put the article's image first in ``images`` - once (a retry adds no second copy)."""
-    image = result.get("image")
-    known = {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
-    if image and image not in known:
-        rec.setdefault("images", []).insert(
-            0,
-            {
-                "url": image,
-                "license": result.get("license", "unknown"),
-                "source": "wikipedia",
-            },
-        )
-
-
 def _apply_group_wikipedia(rec, result):
     """Stamp wikipedia_checked_at always; fold in result fields when present."""
-    from datetime import date
 
-    rec["wikipedia_checked_at"] = date.today().isoformat()
+    from src.enrichment._wikipedia_common import add_wikipedia_image
+
+    rec["wikipedia_checked_at"] = utc_today_iso()
     if result:
         rec["wikipedia_url"] = result["wikipedia_url"]
         rec["wikipedia_extract"] = result["extract"][:500]
-        _add_wikipedia_image(rec, result)
+        add_wikipedia_image(rec, result)
         rec["enrichment_status"] = "enriched"
     return rec
 
 
 def _enrich_one_group_file(f: Path) -> tuple[bool, bool]:
-    """Process one group file. Returns (did_lookup, enriched).
+    """Process one group file. Returns (did_lookup, enriched): see ``enrich_file``."""
+    from src.enrichment._wikipedia_common import enrich_file
+    from src.utils.wikimedia_client import GROUPS
 
-    `did_lookup` is True only when the file passed all gates and a Wikipedia lookup ran
-    (the point at which the original code applies its 1s rate-limit sleep). `enriched` is
-    True iff a result was found. Preserves skip conditions (parse-fail, already-checked,
-    missing/short name) and always stamps via update_enriched (negative-cache) on lookup.
-    """
-    from src.utils.entity_records import load_record
-
-    data = load_record(f, "groups_wikipedia")  # corrupt: alerted, the book is held
-    if data is None:
-        return False, False
-
-    if data.get("wikipedia_url") or data.get("wikipedia_checked_at"):
-        return False, False
-
-    name = data.get("group_name", "")
-    if not name or len(name) < 3:
-        return False, False
-
-    result = search_group_wikipedia(name)
-    from src.utils.wikimedia_client import GROUPS, lookup_was_transient
-
-    if lookup_was_transient(GROUPS, name, result):
-        return True, False  # unknown, not a miss: do NOT stamp wikipedia_checked_at
-
-    def _apply(rec, _result=result):
-        return _apply_group_wikipedia(rec, _result)
-
-    from src.enrichment.enrich_write import update_enriched
-
-    update_enriched(f, "people_groups", _apply)
-    if result:
-        logger.info(
-            "  ✓ Wikipedia enriched group: %s → %s", name, result["wikipedia_url"]
-        )
-        return True, True
-    return True, False
+    return enrich_file(
+        f,
+        scope="groups_wikipedia",
+        name_field="group_name",
+        entity="people_groups",
+        namespace=GROUPS,
+        search=search_group_wikipedia,  # resolved at call time (tests patch it)
+        apply=_apply_group_wikipedia,
+        label="group",
+    )
 
 
 def enrich_all_groups_wikipedia(
     groups_dir: Path, max_items: Optional[int] = None
 ) -> int:
     """Enrich people_groups entities with Wikipedia data. Returns count enriched."""
-    import time
+    from src.enrichment._wikipedia_common import enrich_files
 
-    enriched = 0
-    for f in sorted(groups_dir.glob("*.json")):
-        if f.name == "index.json":
-            continue
-        if max_items and enriched >= max_items:
-            break
-        did_lookup, was_enriched = _enrich_one_group_file(f)
-        if was_enriched:
-            enriched += 1
-        if did_lookup:
-            time.sleep(1)
-
-    logger.info("Groups Wikipedia enrichment: %d enriched", enriched)
-    return enriched
+    return enrich_files(
+        groups_dir, _enrich_one_group_file, label="Groups", max_items=max_items
+    )

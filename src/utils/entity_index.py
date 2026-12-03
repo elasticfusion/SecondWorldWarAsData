@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.schemas import ULID_CHARS
+from src.utils.aws_clients import is_s3_not_found
 
 logger = logging.getLogger(__name__)
 
@@ -295,14 +296,13 @@ def build_name_index_s3(
         resp = s3_client.get_object(Bucket=bucket, Key=index_key)
         raw = json.loads(resp["Body"].read())
         return _build_from_s3_index_json(raw, s3_client, bucket, prefix, id_field)
-    except s3_client.exceptions.NoSuchKey:
-        pass  # no index yet: the listing below is the index
-    except Exception as e:  # noqa: BLE001 - fall back to the listing, said
-        _say_failures(
-            f"s3://{bucket}/{index_key}",
-            [f"index.json:{type(e).__name__}"],
-            fatal=False,  # the listing below rebuilds the index
-        )
+    except Exception as e:  # noqa: BLE001 - fall back to the listing
+        if not is_s3_not_found(e):  # no index yet is normal: the listing is the index
+            _say_failures(
+                f"s3://{bucket}/{index_key}",
+                [f"index.json:{type(e).__name__}"],
+                fatal=False,  # the listing below rebuilds the index
+            )
 
     # Fall back to listing keys
     return _build_from_s3_listing(s3_client, bucket, prefix, id_field)

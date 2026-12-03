@@ -77,15 +77,17 @@ def _collect_aws_status(status: dict) -> None:
     """Collect status from AWS (ECS, DynamoDB, S3)."""
     import boto3  # pylint: disable=import-outside-toplevel
 
-    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    from src.utils.aws_clients import cache_table_name, get_dynamo_table, get_s3
+    from src.utils.config import get_aws_region
+
+    region = get_aws_region()
     env = os.environ.get("ENV_NAME", "dev")
     cluster = f"{env}-wwii-pipeline"
-    table_name = os.environ.get("CACHE_TABLE", f"{env}-wwii-api-cache")
     bucket = os.environ.get("S3_BUCKET", f"{env}-wwii-data")
 
     ecs = boto3.client("ecs", region_name=region)
-    dynamo = boto3.resource("dynamodb", region_name=region).Table(table_name)
-    s3 = boto3.client("s3", region_name=region)
+    dynamo = get_dynamo_table(cache_table_name(), region=region)
+    s3 = get_s3(region=region)
 
     families = {
         "phase1": f"{env}-wwii-phase1-parse",

@@ -12,6 +12,36 @@ from src.schemas import (
 )
 from src.schemas.photo_fields import WEB_PHOTO_PROPERTIES
 
+# The place types the extraction prompt offers and the extractor accepts (one tuple: the prompt text,
+# batch_parallel's validity check and the PlaceMention model derive from it). The stored
+# ``geography_type`` below stays a FREE string on purpose: stored records and later enrichment
+# (e.g. the situational/relative types in extraction/places.py) carry values outside this tuple,
+# and narrowing the schema would be a schema-version change.
+GEOGRAPHY_TYPES = (
+    "city",
+    "town",
+    "village",
+    "country",
+    "region",
+    "province",
+    "state",
+    "sea",
+    "ocean",
+    "river",
+    "lake",
+    "mountain",
+    "island",
+    "peninsula",
+    "continent",
+    "military_base",
+    "battlefield",
+    "fortification",
+    "bridge",
+    "port",
+    "airfield",
+    "other",
+)
+
 PLACES_OUTPUT_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "version": entity_version("places"),

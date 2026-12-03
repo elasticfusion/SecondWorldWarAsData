@@ -72,3 +72,19 @@ class TestValidateMaterialUrls:
         material = {}
         validate_material_urls(material)
         assert material["url_validation_status"] == "no_urls"
+
+
+def test_stored_validation_timestamps_are_utc(monkeypatch):
+    import re
+
+    from src.utils import clock, validation_reports
+
+    monkeypatch.setattr(clock, "utc_now_iso", lambda: "2026-01-02T03:04:05+00:00")
+    monkeypatch.setattr(validation_reports, "utc_now_iso", clock.utc_now_iso)
+    report = validation_reports.generate_validation_report(
+        {"total": 0, "valid": 0, "invalid": 0, "errors": [], "warnings": []},
+        "s",
+        __import__("pathlib").Path("."),
+    )
+    assert "2026-01-02T03:04:05+00:00" in report
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", clock.utc_today_iso())

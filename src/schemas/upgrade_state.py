@@ -18,8 +18,10 @@ An entity missing from the record has had no breaking step: every breaking step 
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
+
+from src.utils.aws_clients import is_s3_not_found
+from src.utils.clock import utc_now_iso
 
 STATE_KEY = "manifests/schema_upgrade/state.json"
 UPGRADE_COMMAND = "python3 scripts/schema_upgrade.py"
@@ -36,8 +38,7 @@ def _absent(e: Exception) -> bool:
     throttling, a network error) is an unreadable state."""
     if isinstance(e, (FileNotFoundError, KeyError)):
         return True
-    code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
-    return code in ("NoSuchKey", "404")
+    return is_s3_not_found(e)
 
 
 def read_state(storage: Any) -> Dict[str, Any]:
@@ -100,7 +101,7 @@ def recorded(
     state: Dict[str, Any], entities: Dict[str, str], git_sha: str
 ) -> Dict[str, Any]:
     """A copy of ``state`` with each entity marked upgraded through its version."""
-    now = datetime.now(timezone.utc).isoformat()
+    now = utc_now_iso()
     done = dict(state.get("entities", {}))
     for entity, through in entities.items():
         done[entity] = {"through": through, "at": now, "git_sha": git_sha[:40]}

@@ -1,49 +1,36 @@
 #!/usr/bin/env python3
-"""Generate TypedDict stubs from JSON schemas."""
+"""Generate TypedDict stubs (src/types.py) from the enforced output schemas.
 
-from pathlib import Path
+The source is ``src/schemas/entity_registry`` (the schemas the central write guard enforces, i.e.
+the real corpus contract), not the pre-refactor ``src/json_schemas`` shapes.
+"""
 
 import sys
+from pathlib import Path
+from typing import Any, Dict
 
 # Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.json_schemas import (  # noqa: E402
-    CASUALTIES_SCHEMA,
-    DATE_SCHEMA,
-    EQUIPMENT_SCHEMA,
-    EVENT_SCHEMA,
-    MAP_SCHEMA,
-    PEOPLE_GROUPS_SCHEMA,
-    PEOPLE_SCHEMA,
-    PLACE_SCHEMA,
-    SUPPLEMENTAL_SCHEMA,
-)
+from src.schemas.entity_registry import ENTITY_REGISTRY, load_schema  # noqa: E402
 from src.utils.type_stub_generator import generate_all_stubs  # noqa: E402
 
+OUTPUT_PATH = Path(__file__).parent.parent / "src" / "types.py"
 
-def main():
+
+def registry_schemas() -> Dict[str, Dict[str, Any]]:
+    """Entity name -> its enforced output schema, for every registered entity type."""
+    return {spec.name: load_schema(spec) for spec in ENTITY_REGISTRY}
+
+
+def main(output_path: Path = OUTPUT_PATH) -> int:
     """Generate type stubs."""
-    schemas = {
-        "event": EVENT_SCHEMA,
-        "date": DATE_SCHEMA,
-        "place": PLACE_SCHEMA,
-        "supplemental": SUPPLEMENTAL_SCHEMA,
-        "people": PEOPLE_SCHEMA,
-        "people_groups": PEOPLE_GROUPS_SCHEMA,
-        "equipment": EQUIPMENT_SCHEMA,
-        "map": MAP_SCHEMA,
-        "casualties": CASUALTIES_SCHEMA,
-    }
-
-    stubs = generate_all_stubs(schemas)
-
-    output_path = Path(__file__).parent.parent / "src" / "types.py"
-    output_path.write_text(stubs)
-
+    schemas = registry_schemas()
+    output_path.write_text(generate_all_stubs(schemas))
     print(f"✓ Generated type stubs: {output_path}")
     print(f"  Classes: {len(schemas)}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -11,14 +11,13 @@ change — the emitted keys/values are identical to the former inline dicts.
 
 import json
 import logging
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-
-import ulid
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
+from src.utils.clock import utc_now_iso_z
+from src.utils.ids import new_ulid
 from src.utils.observe import observe_warn  # noqa: E402
 
 
@@ -70,7 +69,7 @@ def base_map_record(
         "PeopleGroup_Name": people_group_name,
         "is_map": None,
         "map_vision_checked_at": None,
-        "extracted_date": datetime.utcnow().isoformat() + "Z",
+        "extracted_date": utc_now_iso_z(),
     }
 
 
@@ -158,8 +157,8 @@ def _append_shared_map(
     """EXISTING map: append this chapter's footprint to the shared record (deduped). Containment on
     READ too (defense-in-depth) — a crafted index value (if ever rehydrated from untrusted input)
     is refused, not path-joined blindly."""
-    from src.utils.file_lock import write_json_with_lock
     from src.extraction.batch_parallel import _contained_entity_path
+    from src.utils.file_lock import write_json_with_lock
 
     existing_file = _contained_entity_path(maps_dir, Path(url_index[key]).name)
     if existing_file is None:
@@ -199,13 +198,13 @@ def _create_new_map(
 ) -> Optional[Path]:
     """NEW map: mint MapID, build + write the record, register url -> filename. Path-traversal safe
     (server-minted ULID filename + contained path)."""
-    from src.utils.file_lock import write_json_with_lock
     from src.extraction.batch_parallel import (
-        _safe_entity_filename,
         _contained_entity_path,
+        _safe_entity_filename,
     )
+    from src.utils.file_lock import write_json_with_lock
 
-    map_id = str(ulid.new())
+    map_id = new_ulid()
     record = build_record(map_id)
     record.setdefault("references", references or [])
     filename = _safe_entity_filename(f"{map_id}.json", f"map_{map_id[:12]}")
@@ -258,8 +257,8 @@ def download_map_image(url: str, map_id: str, files_dir: Path) -> tuple:
     images.fetch_image_bytes gate). Returns (local_image_path|None, file_format|None). Fail-safe:
     a blocked/non-image/failed download returns (None, None) with a loud OBSERV — never raises.
     """
-    from src.extraction.images import fetch_image_bytes
     from src.extraction.batch_parallel import _contained_entity_path
+    from src.extraction.images import fetch_image_bytes
 
     try:
         body, ext = fetch_image_bytes(url)
@@ -414,7 +413,6 @@ def maybe_vision_classify_map(
     images and ONLY once (idempotent). Mutates record in place. image_bytes_loader() -> bytes|None
     is called lazily (only for the tier-3 vision path). Fail-safe; never raises into the phase.
     """
-    import datetime as _dt
 
     if record.get("map_vision_checked_at"):
         return  # already classified -> never re-submit (don't-resubmit guarantee)
@@ -438,7 +436,7 @@ def maybe_vision_classify_map(
     # backstop must never silently self-disable, nor record a failed call as a verdict).
     vision_ran = _vision_classify_ambiguous(record, image_bytes_loader, grok_client)
     if vision_ran:
-        record["map_vision_checked_at"] = _dt.datetime.utcnow().isoformat() + "Z"
+        record["map_vision_checked_at"] = utc_now_iso_z()
 
 
 def _vision_classify_ambiguous(

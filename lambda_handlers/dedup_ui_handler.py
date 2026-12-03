@@ -20,7 +20,12 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 from src.utils.entity_records import merge_map_mentions, merge_mentions  # noqa: E402
-from src.utils.aws_clients import cache_table_name, get_dynamo_table  # noqa: E402
+from src.utils.aws_clients import (  # noqa: E402
+    cache_table_name,
+    data_bucket,
+    get_aws_region,
+    get_dynamo_table,
+)
 from lambda_handlers import _ui_common as ui_common  # noqa: E402
 from lambda_handlers._ui_common import (  # noqa: E402
     UiError,
@@ -31,6 +36,7 @@ from src.utils.book_manifest import (  # noqa: E402
     discard_moves,
     flush_moves,
 )
+from src.utils.ids import new_ulid  # noqa: E402
 from src.utils.observe import observe_error, observe_warn_counted  # noqa: E402
 
 from src.dedup import REVIEW_STATUS_KEY as STATUS_KEY  # noqa: E402
@@ -86,8 +92,8 @@ def _dispatch(event, context):
         ui_common.check_post(event)  # CSRF: same-origin JSON only, before any work
 
     config = load_config()
-    bucket = os.environ.get("S3_BUCKET", "")
-    region = config.get("aws", {}).get("region", "us-east-1")
+    bucket = data_bucket()
+    region = get_aws_region(config)
     storage = S3Storage(bucket=bucket, region=region) if bucket else None
     route_key = f"{method} {path}"
 
@@ -1437,8 +1443,6 @@ def _transform_schema(data, source_type, target_type):
     """The record as the target category: every field it has is kept (provenance, aliases,
     enrichment), the source category's own ID is dropped, and the target's ID is a NEW ULID (never
     an empty or another type's ID) unless the record already carries one."""
-    import ulid
-
     name = _record_name(data)
     mentions = data.get("event_mentions", [])
     lang = data.get("source_language", "English")
@@ -1447,9 +1451,7 @@ def _transform_schema(data, source_type, target_type):
     target_pk = ENTITY_PK_AND_REFKEY[target_type][0]
     out = {k: v for k, v in data.items() if k != source_pk}
     existing = data.get(target_pk)
-    out[target_pk] = (
-        existing if isinstance(existing, str) and existing else str(ulid.new())
-    )
+    out[target_pk] = existing if isinstance(existing, str) and existing else new_ulid()
     out.update({"name": name, "source_language": lang, "event_mentions": mentions})
     if target_type == "groups":
         out.update(group_name=name, country_of_origin=nation)
@@ -1698,7 +1700,7 @@ def _mark_complete(storage, config, event=None):
         try:
             import boto3
 
-            region = config.get("aws", {}).get("region", "us-east-1")
+            region = get_aws_region(config)
             sns = boto3.client("sns", region_name=region)
             sns.publish(
                 TopicArn=topic_arn, Message=json.dumps({"dedup_complete": True})

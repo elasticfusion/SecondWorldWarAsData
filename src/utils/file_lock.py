@@ -8,8 +8,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-# ULID pattern: single source of truth (src.schemas.ULID_REGEX).
 from src.schemas import ULID_REGEX as _ULID_RE
+
+# ULID pattern: single source of truth (src.schemas.ULID_REGEX).
+from src.utils.ids import new_ulid
 
 logger = logging.getLogger(__name__)
 
@@ -348,10 +350,8 @@ def _is_empty_id(key: str, value: Any) -> bool:
 
 def _fill_or_leave(data: Dict[str, Any], key: str, left: list) -> None:
     """Fill an empty mention id (its own identity); note any other empty id (a reference)."""
-    import ulid
-
     if key.endswith("MentionID"):
-        data[key] = str(ulid.new())
+        data[key] = new_ulid()
     else:
         left.append(key)
 
@@ -406,8 +406,6 @@ def _repair_primary_key(entity_type: str, data: Dict[str, Any], filepath: Path) 
     schema-enforced entity via its registry ``required_id``. Reference IDs are untouched.
     """
     try:
-        import ulid
-
         from src.schemas.entity_registry import ENTITY_REGISTRY
 
         spec = next((s for s in ENTITY_REGISTRY if s.name == entity_type), None)
@@ -416,7 +414,7 @@ def _repair_primary_key(entity_type: str, data: Dict[str, Any], filepath: Path) 
         pk = spec.required_id
         val = data.get(pk)
         if not isinstance(val, str) or not _ULID_RE.match(val):
-            data[pk] = str(ulid.new())
+            data[pk] = new_ulid()
             _report_rekey(entity_type, pk, filepath, val, data[pk])
     except Exception as e:  # noqa: BLE001 - best-effort; the schema check still runs
         _repair_failed("primary_key", entity_type, filepath, e)
@@ -557,7 +555,7 @@ def _validate_entity(
         return True  # not a schema-enforced entity
 
     # Auto-repair a missing/empty/malformed PRIMARY-KEY ULID. The PK (PersonID/PlaceID/…) is the
-    # record's OWN identity, minted locally (str(ulid.new())) — it is NOT a reference to another
+    # record's OWN identity, minted locally (new_ulid()) — it is NOT a reference to another
     # record, so synthesizing one loses nothing and orphans nothing, and needs NO reanalysis of
     # the record. This heals PK-corrupt records (incl. legacy fragments) in-place across ALL
     # features instead of blocking them. Reference IDs (EventID/Sub_eventID/cross-ref MentionIDs)

@@ -3,32 +3,38 @@
 import asyncio
 import contextvars
 import json
+import logging
 import math
 import os
-import logging
 import re
 import threading
 import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import ulid as ulid_mod
-
+from src.extraction import sub_events as per_sub_event
+from src.extraction import windows as _windows
+from src.extraction._entity_common import load_json_index
 from src.grok_client import (
     SOURCE_TEXT_INTRO,
     BatchModeCollecting,
     GrokClient,
     current_book,
 )
-from src.utils.file_lock import write_json_with_lock
-from src.utils.entity_records import merge_mentions
-from src.extraction import sub_events as per_sub_event
-from src.extraction import windows as _windows
-from src.utils.quote_match import QUOTE_RULE
+from src.utils.deterministic_ids import _normalize_ulid
+from src.utils.entity_records import (
+    add_event_mention,
+    entity_target_for,
+    is_record_file,
+)
+from src.utils.file_lock import locked_json, write_json_with_lock
 from src.utils.grok_models import GrokModelUnavailable, raise_if_unavailable
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, read_json
+from src.utils.json_validator import _ULID_PATTERN, _fix_invalid_ulids
 from src.utils.observe import observe_error, observe_warn, observe_warn_counted
-from src.utils.json_validator import _fix_invalid_ulids, _ULID_PATTERN
-from src.utils.entity_records import is_record_file
+from src.utils.quote_match import QUOTE_RULE
+from src.utils.text_utils import normalize_name
 
 _book_manifest = None
 
@@ -57,14 +63,6 @@ def _register_entity(book: str, entity_type: str, filename: str) -> None:
 
 
 logger = logging.getLogger(__name__)
-
-
-def _normalize_ulid(value: str) -> str:
-    """Normalize a (possibly LLM-mangled) ULID for near-match recovery: lowercase + drop any
-    non-alphanumeric chars. Recovers only COSMETIC noise (case, stray dashes/spaces/quotes a model
-    may introduce); it does NOT fuzzy-match distinct ids, so a near-match is used only when it maps
-    to exactly one real Sub-eventID."""
-    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
 
 
 def _safe_entity_filename(filename: str, entity_id: str) -> str:
@@ -142,31 +140,14 @@ def _contained_entity_path(entity_dir: Path, safe_name: str):
 
 # Schema version this module targets — derived from the central per-entity map.
 from src.schemas import entity_version as _entity_version
+from src.schemas.places_output import GEOGRAPHY_TYPES
 
 # This writer EMITS event-mention records, so its own output contract targets the 'events' entity
 # version (asserted by tests/test_schema_target_guard.py). NOTE: when READING an existing record of
-# ANOTHER entity to add a mention, use _entity_target_for(file) below — NOT this constant — because
+# ANOTHER entity to add a mention, use entity_records.entity_target_for(file) — NOT this constant — because
 # the record belongs to that other entity (places 2.29, groups 2.28, ...), and gating it on the
 # events version (2.24) wrongly classified it 'future' and skipped it -> dangling cross-references.
 SCHEMA_TARGET = _entity_version("events")
-
-
-def _entity_target_for(entity_file: Path) -> str:
-    """The schema-version target for the entity that OWNS this file, from its output/<entity>/ dir
-    (same dir->entity resolution the write-guard uses). Falls back to the events version if the
-    entity is unknown (keeps the prior conservative behavior for unrecognized dirs)."""
-    try:
-        from src.utils.file_lock import _resolve_entity_type
-        from src.schemas import ENTITY_SCHEMA_VERSIONS
-
-        resolved = _resolve_entity_type(entity_file)
-        # _resolve_entity_type echoes the dir name verbatim for unrecognized dirs; entity_version
-        # would then MIN-fallback. Honor the documented contract: unknown -> events version.
-        if resolved not in ENTITY_SCHEMA_VERSIONS:
-            return _entity_version("events")
-        return _entity_version(resolved)
-    except Exception:  # noqa: BLE001 - never block a mention-add on target resolution
-        return _entity_version("events")
 
 
 _RANK_PREFIX = re.compile(
@@ -212,8 +193,15 @@ def _load_people_exclusions(people_dir: Path) -> None:
     """Load persistent exclusion patterns from people directory."""
     global _people_exclusion_patterns, _people_exclusions_file  # pylint: disable=global-statement
     _people_exclusions_file = people_dir / "not_people.json"
-    if _people_exclusions_file.exists():
-        data = json.loads(_people_exclusions_file.read_text(encoding="utf-8"))
+    data = read_json(
+        _people_exclusions_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="people_exclusions",
+        note="not_people.json cannot be read, so its exclusion patterns are not applied and "
+        "non-person names may become people; repair it or restore it from S3, then re-run Phase 2",
+    )
+    if isinstance(data, dict):
         _people_exclusion_patterns = [
             re.compile(p, re.IGNORECASE) for p in data.get("patterns", [])
         ]
@@ -226,13 +214,13 @@ def _add_people_exclusion(name: str) -> None:
     """Add a name to the persistent exclusion list (logged for manual pattern creation)."""
     if not _people_exclusions_file:
         return
-    data: dict = {"patterns": [], "auto_caught": []}
-    if _people_exclusions_file.exists():
-        data = json.loads(_people_exclusions_file.read_text(encoding="utf-8"))
-    caught = data.setdefault("auto_caught", [])
-    if name not in caught:
-        caught.append(name)
-        _people_exclusions_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with locked_json(_people_exclusions_file) as (data, save):
+        if not isinstance(data, dict) or not data:
+            data = {"patterns": [], "auto_caught": []}
+        caught = data.setdefault("auto_caught", [])
+        if name not in caught:
+            caught.append(name)
+            save(data)
     logger.debug("Excluded non-person: %s", name)
 
 
@@ -245,36 +233,6 @@ def _is_not_a_person(name: str) -> bool:
         _add_people_exclusion(name)
         return True
     return False
-
-
-def _load_index(index_file: Path, entity_type: str) -> dict:
-    """Load a JSON index file ({} when there is none yet). An unreadable index raises
-    ``EntityIndexIncomplete`` (alerted): starting it empty would create every existing entity of
-    this type again as a duplicate with a new ULID."""
-    from src.utils.entity_index import EntityIndexIncomplete
-
-    try:
-        if not index_file.exists():
-            return {}
-        return json.loads(index_file.read_text(encoding="utf-8"))
-    except (
-        OSError,
-        ValueError,
-    ) as e:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
-        observe_error(
-            "entity_index",
-            "load_failed",
-            note=f"the {entity_type} index is unreadable, so this chapter was NOT extracted "
-            f"(an empty index would duplicate every existing entity); restore {index_file.name} "
-            "from S3 (versioned) or a backup, then re-run Phase 2 for the book",
-            entity=entity_type,
-            file=index_file.name,
-            err=type(e).__name__,
-            book=current_book.get() or "",
-        )
-        raise EntityIndexIncomplete(
-            f"{entity_type} index unreadable: {index_file.name}"
-        ) from e
 
 
 def _build_date_id_lookup(dates_dir: Path) -> Dict[str, str]:
@@ -397,7 +355,7 @@ def _create_entity(  # pylint: disable=too-many-arguments,too-many-positional-ar
 ) -> tuple:
     """Write a new entity file and index it. (entity_file, entity_id, record), or three Nones
     (alerted) when it was not written."""
-    entity_id = str(ulid_mod.new())
+    entity_id = new_ulid()
     record = make_record(obj)
     if id_field:
         record[id_field] = entity_id
@@ -554,41 +512,23 @@ def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-pos
     date_id_lookup: Optional[Dict[str, str]] = None,
 ) -> None:
     """Add event_mention to entity record if not already present (thread-safe)."""
-    from src.utils.file_lock import locked_json
-    from src.schemas.schema_contract import read_for_update
 
-    with locked_json(entity_file) as (data, save):
-        # Read the historical record under ITS OWN entity's schema contract. Previously this used a
-        # single module-level SCHEMA_TARGET = events-version (2.24) for every entity, so a record of
-        # a newer entity (places 2.29, people_groups 2.28, ...) was wrongly seen as "future schema"
-        # and SKIPPED -> its event_mention backlink was never added -> dangling cross-references.
-        # Resolve the target from the record's own directory (output/<entity>/) instead.
-        _target = _entity_target_for(entity_file)
-        data, skip = read_for_update(data, _target, logger, entity_file.name)
-        if not skip:
-            mentions = data.get("event_mentions", [])
-            mention = {
-                "MentionID": str(ulid_mod.new()),
-                "Event_Name": event_name,
-                "EventID": event_id,
-                "Sub_event_Name": se_name,
-                "Sub_eventID": seid,
-                "book": meta.get("book", ""),
-                "author": meta.get("author", ""),
-                "series": meta.get("series", ""),
-            }
-            if source_obj:
-                _enrich_mention_from_source(mention, data, source_obj, date_id_lookup)
-            # The ONE mention rule (entity_records.merge_mentions): the same statement of the same
-            # sub-event is a repeat; every other statement is its own mention. This used
-            # to dedup on (EventID, book, Sub_event_Name) - the sub-event's SUMMARY text - so two
-            # sub-events with the same (or no) summary kept only the first one's mention. A
-            # re-extraction mints new Sub-eventIDs: purge the chapter first
-            # (scripts/purge_chapter_event.py), or its mentions are kept beside the new ones.
-            if not merge_mentions(mentions, [mention]):
-                return
-            data["event_mentions"] = mentions
-            save(data)
+    def _fields(data: dict) -> dict:
+        fields = {
+            "Event_Name": event_name,
+            "EventID": event_id,
+            "Sub_event_Name": se_name,
+            "Sub_eventID": seid,
+            "book": meta.get("book", ""),
+            "author": meta.get("author", ""),
+            "series": meta.get("series", ""),
+        }
+        if source_obj:
+            # backfills the locked record (rank, nationality) as well as the mention
+            _enrich_mention_from_source(fields, data, source_obj, date_id_lookup)
+        return fields
+
+    data, _ = add_event_mention(entity_file, _fields)
     # Update the in-memory record to reflect the change
     record["event_mentions"] = data.get("event_mentions", [])
 
@@ -988,7 +928,7 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
     to_enrich: List[Path] = []
     lock = _get_index_lock(index_file)
     with lock:
-        index = _load_index(index_file, entity_type)
+        index = load_json_index(index_file, entity_type)
 
         result = _process_batch_response(
             response,
@@ -1511,83 +1451,20 @@ async def extract_dates_batch_async(
     windows_event: Optional[Dict[str, Any]] = None,
     ask_only: bool = False,
 ) -> Dict[str, Any]:
-    """Extract dates one sub-event - or one paragraph window (``windows``) - at a time."""
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "dates")
-    return await _per_sub_event(
-        lambda one: _extract_dates(one, grok_client, output_root, book_meta, **window),
-        asked,
+    """Extract dates one sub-event - or one paragraph window (``windows``) - at a time.
+    ``parsed_data`` is unused (kept: callers pass it positionally)."""
+    return await _run_entity(
         "dates",
-    )
-
-
-async def _extract_dates(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One dates request for the sub-event(s) in ``event_data``."""
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
         event_data,
         grok_client,
         output_root,
-        entity_type="dates",
-        cache_type="dates",
-        prompt_header=(
-            f"Extract all dates and times from {what}. Return JSON:\n"
-            '{"dates": [{"sub_event_id": "ID", "dates": ['
-            '{"date_start": "YYYY-MM-DD", "date_end": null, '
-            '"time_start": "HH:MM or null", "time_end": null, '
-            '"time_precision": "exact|approximate|null", '
-            '"date_precision": "exact|early|mid|late|spring|summer|fall|winter", '
-            '"time_source": "German|Allied|Zulu|Local|null", '
-            '"original_text": "ONE passage copied exactly from the text"}'
-            "]}]}\n"
-            f"original_text: {QUOTE_RULE}\n"
-            "For approximate dates use prefix: mid-1944-07, early-1944, summer-1942\n"
-            "Sub-events:"
-        ),
-        response_key="dates",
-        inner_key="dates",
-        make_key=_make_date_key,
-        make_record=_make_date_record,
-        id_field="DateID",
-        sub_event_key="dates",
-        book_meta=book_meta,
-        include_fulltext=True,
-        make_filename=_make_date_filename,
-        **window,
+        book_meta,
+        windows_event,
+        ask_only,
     )
 
 
-_VALID_GEO_TYPES = frozenset(
-    [
-        "city",
-        "town",
-        "village",
-        "country",
-        "region",
-        "province",
-        "state",
-        "sea",
-        "ocean",
-        "river",
-        "lake",
-        "mountain",
-        "island",
-        "peninsula",
-        "continent",
-        "military_base",
-        "battlefield",
-        "fortification",
-        "bridge",
-        "port",
-        "airfield",
-        "other",
-    ]
-)
+_VALID_GEO_TYPES = frozenset(GEOGRAPHY_TYPES)
 
 
 def _make_place_record(obj: dict) -> dict:
@@ -1838,10 +1715,7 @@ def _sub_events_phrase(event_data: Dict[str, Any]) -> str:
     return "this sub-event" if n == 1 else f"these {n} sub-events"
 
 
-_GEO_TYPES = (
-    "city|town|village|country|region|province|state|sea|ocean|river|lake|mountain|island|"
-    "peninsula|continent|military_base|battlefield|fortification|bridge|port|airfield|other"
-)
+_GEO_TYPES = "|".join(GEOGRAPHY_TYPES)
 # original_text is the provenance anchor and the key a windowed answer is attributed by: the ONE
 # quote rule (quote_match.QUOTE_RULE, imported above) for every extractor's prompt.
 # Shapes the groups answer (the model reads every echelon as in scope); make_record does not store
@@ -1861,54 +1735,16 @@ async def extract_places_batch_async(
     windows_event: Optional[Dict[str, Any]] = None,
     ask_only: bool = False,
 ) -> Dict[str, Any]:
-    """Extract places one sub-event - or one paragraph window (``windows``) - at a time."""
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "places")
-    return await _per_sub_event(
-        lambda one: _extract_places(one, grok_client, output_root, book_meta, **window),
-        asked,
+    """Extract places one sub-event - or one paragraph window (``windows``) - at a time.
+    ``parsed_data`` is unused (kept: callers pass it positionally)."""
+    return await _run_entity(
         "places",
-    )
-
-
-async def _extract_places(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One places request for the sub-event(s) in ``event_data``. No coordinates: Phase 3
-    geocodes (asking for them was a guess, and it cut the answer short)."""
-    from src.utils.text_utils import normalize_name
-
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
         event_data,
         grok_client,
         output_root,
-        entity_type="places",
-        cache_type="places",
-        prompt_header=(
-            f"Extract EVERY place named in {what}: each town, village, hamlet, region, river, "
-            "beach, height, bridge, port or other location the text names, even once - a long "
-            "passage names many. Return JSON:\n"
-            f'{{"places": [{{"sub_event_id": "ID", "places": [{{"name": "Name", "type": '
-            f'"{_GEO_TYPES}", "date_context": "YYYY-MM-DD or null", "role_in_event": '
-            '"role or null", "original_text": "exact quote"}], "relationships": [{"from": '
-            '"Place A", "to": "Place B", "type": "part_of|near|contains|connected_by_route"}]}]}'
-            "\n\nSub-events:"
-        ),
-        response_key="places",
-        inner_key="places",
-        make_key=lambda obj: normalize_name(obj.get("name", "")),
-        make_record=_make_place_record,
-        id_field="PlaceID",
-        sub_event_key="places",
-        book_meta=book_meta,
-        include_fulltext=True,
-        post_process=_process_place_relationships,
-        enrich_record=_enrich_place_record,
-        **window,
+        book_meta,
+        windows_event,
+        ask_only,
     )
 
 
@@ -1935,15 +1771,15 @@ def _enrich_in_place(
     changed. HTTP lookups only (no Grok): never fails extraction."""
     import os
 
-    from src.utils.file_lock import locked_json
     from src.schemas.schema_contract import read_for_update
+    from src.utils.file_lock import locked_json
 
     if os.environ.get("PHASE2_REFERENCE_LOOKUPS", "1") == "0":
         return  # off (tests: no network)
     try:
         with locked_json(entity_file) as (data, save):
             data, skip = read_for_update(
-                data, _entity_target_for(entity_file), logger, entity_file.name
+                data, entity_target_for(entity_file), logger, entity_file.name
             )
             if skip or not isinstance(data, dict):
                 return
@@ -1991,31 +1827,107 @@ async def extract_people_groups_batch_async(
     ask_only: bool = False,
 ) -> Dict[str, Any]:
     """Extract people groups one sub-event - or one paragraph window - at a time."""
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "people_groups")
-    return await _per_sub_event(
-        lambda one: _extract_people_groups(
-            one, grok_client, output_root, book_meta, **window
-        ),
-        asked,
+    return await _run_entity(
         "people_groups",
-    )
-
-
-async def _extract_people_groups(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One people-groups request for the sub-event(s) in ``event_data``."""
-    from src.extraction.people_groups import _normalize_name
-
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
         event_data,
         grok_client,
         output_root,
+        book_meta,
+        windows_event,
+        ask_only,
+    )
+
+
+async def extract_people_batch_async(
+    event_data: Optional[Dict[str, Any]],
+    grok_client: GrokClient,
+    output_root: Path,
+    book_meta: Optional[Dict[str, str]] = None,
+    windows_event: Optional[Dict[str, Any]] = None,
+    ask_only: bool = False,
+) -> Dict[str, Any]:
+    """Extract people one sub-event - or one paragraph window - at a time — includes fulltext.
+    The people-enrichment coverage is counted around the apply pass (not when only asking:
+    nothing is recorded then, and the counts are shared state)."""
+    from src.extraction.people import _emit_enrich_summary, _reset_enrich_counts
+
+    _load_people_exclusions(output_root / "people")
+    return await _run_entity(
+        "people",
+        event_data,
+        grok_client,
+        output_root,
+        book_meta,
+        windows_event,
+        ask_only,
+        before=_reset_enrich_counts,
+        after=lambda: _emit_enrich_summary("batch"),
+    )
+
+
+# --- the per-entity requests: ONE table (adding an entity is one entry) -------------------------
+# Each spec returns the ``_batch_extract`` keyword arguments of one request for ``what`` (the
+# sub-event phrase). Naming is kept as stored/cached: ``people_groups`` is the entity and dir,
+# ``peoplegroups`` its cache type and sub-event key, ``groups`` its response key.
+
+
+def _dates_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    return dict(
+        entity_type="dates",
+        cache_type="dates",
+        prompt_header=(
+            f"Extract all dates and times from {what}. Return JSON:\n"
+            '{"dates": [{"sub_event_id": "ID", "dates": ['
+            '{"date_start": "YYYY-MM-DD", "date_end": null, '
+            '"time_start": "HH:MM or null", "time_end": null, '
+            '"time_precision": "exact|approximate|null", '
+            '"date_precision": "exact|early|mid|late|spring|summer|fall|winter", '
+            '"time_source": "German|Allied|Zulu|Local|null", '
+            '"original_text": "ONE passage copied exactly from the text"}'
+            "]}]}\n"
+            f"original_text: {QUOTE_RULE}\n"
+            "For approximate dates use prefix: mid-1944-07, early-1944, summer-1942\n"
+            "Sub-events:"
+        ),
+        response_key="dates",
+        inner_key="dates",
+        make_key=_make_date_key,
+        make_record=_make_date_record,
+        id_field="DateID",
+        sub_event_key="dates",
+        make_filename=_make_date_filename,
+    )
+
+
+def _places_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    """No coordinates: Phase 3 geocodes (asking for them was a guess, and it cut the answer
+    short)."""
+    return dict(
+        entity_type="places",
+        cache_type="places",
+        prompt_header=(
+            f"Extract EVERY place named in {what}: each town, village, hamlet, region, river, "
+            "beach, height, bridge, port or other location the text names, even once - a long "
+            "passage names many. Return JSON:\n"
+            f'{{"places": [{{"sub_event_id": "ID", "places": [{{"name": "Name", "type": '
+            f'"{_GEO_TYPES}", "date_context": "YYYY-MM-DD or null", "role_in_event": '
+            '"role or null", "original_text": "exact quote"}], "relationships": [{"from": '
+            '"Place A", "to": "Place B", "type": "part_of|near|contains|connected_by_route"}]}]}'
+            "\n\nSub-events:"
+        ),
+        response_key="places",
+        inner_key="places",
+        make_key=lambda obj: normalize_name(obj.get("name", "")),
+        make_record=_make_place_record,
+        id_field="PlaceID",
+        sub_event_key="places",
+        post_process=_process_place_relationships,
+        enrich_record=_enrich_place_record,
+    )
+
+
+def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    return dict(
         entity_type="people_groups",
         cache_type="peoplegroups",
         prompt_header=(
@@ -2034,7 +1946,7 @@ async def _extract_people_groups(
         ),
         response_key="groups",
         inner_key="groups",
-        make_key=lambda obj: _normalize_name(
+        make_key=lambda obj: normalize_name(
             obj.get("group_name") or obj.get("name") or ""
         ),
         make_record=lambda obj: {
@@ -2046,61 +1958,14 @@ async def _extract_people_groups(
         },
         id_field="GroupID",
         sub_event_key="peoplegroups",
-        book_meta=book_meta,
-        include_fulltext=True,
         enrich_record=_enrich_group_record,
-        **window,
     )
 
 
-async def extract_people_batch_async(
-    event_data: Optional[Dict[str, Any]],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]] = None,
-    windows_event: Optional[Dict[str, Any]] = None,
-    ask_only: bool = False,
-) -> Dict[str, Any]:
-    """Extract people one sub-event - or one paragraph window - at a time — includes fulltext."""
-    from src.extraction.people import _reset_enrich_counts, _emit_enrich_summary
+def _people_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    from src.extraction.people import _enrich_person_batch_apply
 
-    _load_people_exclusions(output_root / "people")
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "people")
-    if (
-        ask_only
-    ):  # nothing is recorded: no enrichment to count (and the counts are shared state)
-        return await _per_sub_event(
-            lambda one: _extract_people(
-                one, grok_client, output_root, book_meta, **window
-            ),
-            asked,
-            "people",
-        )
-    _reset_enrich_counts()  # batch-path people-enrichment coverage (summary after the apply pass)
-    result = await _per_sub_event(
-        lambda one: _extract_people(one, grok_client, output_root, book_meta, **window),
-        asked,
-        "people",
-    )
-    _emit_enrich_summary("batch")
-    return result
-
-
-async def _extract_people(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One people request for the sub-event(s) in ``event_data``."""
-    from src.extraction.people import _normalize_name, _enrich_person_batch_apply
-
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
-        event_data,
-        grok_client,
-        output_root,
+    return dict(
         entity_type="people",
         cache_type="people",
         prompt_header=(
@@ -2131,7 +1996,7 @@ async def _extract_people(
         make_key=lambda obj: (
             ""
             if _is_not_a_person(obj.get("name", ""))
-            else _normalize_name(_strip_rank(obj.get("name", "")))
+            else normalize_name(_strip_rank(obj.get("name", "")))
         ),
         make_record=lambda obj: {
             "name": _strip_rank(obj.get("name", "")),
@@ -2141,10 +2006,66 @@ async def _extract_people(
         },
         id_field="PersonID",
         sub_event_key="people",
-        book_meta=book_meta,
-        include_fulltext=True,
         enrich_record=lambda entity_file: _enrich_person_batch_apply(
             entity_file, grok_client
         ),
+    )
+
+
+ENTITY_SPECS: Dict[str, Callable[[str, GrokClient], Dict[str, Any]]] = {
+    "dates": _dates_spec,
+    "places": _places_spec,
+    "people_groups": _people_groups_spec,
+    "people": _people_spec,
+}
+
+
+async def _extract_entity(
+    entity: str,
+    event_data: Dict[str, Any],
+    grok_client: GrokClient,
+    output_root: Path,
+    book_meta: Optional[Dict[str, str]],
+    **window: Any,
+) -> Dict[str, Any]:
+    """One ``entity`` request for the sub-event(s) in ``event_data`` (``ENTITY_SPECS``)."""
+    spec = ENTITY_SPECS[entity](_sub_events_phrase(event_data), grok_client)
+    return await _batch_extract(
+        event_data,
+        grok_client,
+        output_root,
+        book_meta=book_meta,
+        include_fulltext=True,
+        **spec,
         **window,
     )
+
+
+async def _run_entity(
+    entity: str,
+    event_data: Optional[Dict[str, Any]],
+    grok_client: GrokClient,
+    output_root: Path,
+    book_meta: Optional[Dict[str, str]],
+    windows_event: Optional[Dict[str, Any]],
+    ask_only: bool,
+    *,
+    before: Optional[Callable[[], None]] = None,
+    after: Optional[Callable[[], None]] = None,
+) -> Dict[str, Any]:
+    """The ONE entity runner: one ``_extract_entity`` request per sub-event - or per paragraph
+    window (``windows``) - merged. ``before``/``after`` run around it, except when only asking
+    (``ask_only``: nothing is recorded)."""
+    asked, window = _window_kwargs(event_data, windows_event, ask_only, entity)
+    if before and not ask_only:
+        before()
+    result = await _per_sub_event(
+        lambda one: _extract_entity(
+            entity, one, grok_client, output_root, book_meta, **window
+        ),
+        asked,
+        entity,
+    )
+    if after and not ask_only:
+        after()
+    return result

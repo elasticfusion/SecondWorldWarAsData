@@ -23,11 +23,12 @@ from typing import Any, Dict
 from urllib.parse import unquote_plus
 
 import boto3
+from src.utils.aws_clients import get_aws_region, get_s3
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 ENV_NAME = os.getenv("ENV_NAME", "dev")
 # No fallback ARN: a malformed/placeholder topic would make sns:Publish fail silently and defeat
 # the fail-LOUD contract. If unset, _alert logs an error (visible in CloudWatch) instead.
@@ -140,7 +141,7 @@ def handler(event: Dict[str, Any], _context: Any = None) -> Dict[str, Any]:
     """EventBridge 'Object Created' entrypoint (also accepts raw S3 notifications). Fail-LOUD on an
     invalid record (quarantine+alert). On an INTERNAL error, re-raise so it surfaces in CloudWatch
     and the bounded async retry/DLQ applies — it must never silently pass."""
-    s3 = boto3.client("s3", region_name=REGION)
+    s3 = get_s3(region=REGION)
     checked = 0
     for bucket, key in _iter_bucket_keys(event):
         _handle_object(s3, bucket, key)

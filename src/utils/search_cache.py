@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from src.utils.clock import utc_today_iso
+
 logger = logging.getLogger(__name__)
 
 # Default TTL: 30 days for positive, 7 days for negative
@@ -33,14 +35,16 @@ def _get_backend():
         if "b" not in _backend:
             from src.utils.config import load_config
 
-            aws = load_config().get("aws", {})
-            if aws.get("enabled"):
-                from src.utils.aws_clients import cache_table_name
+            cfg = load_config()
+            from src.utils.aws_clients import (
+                aws_mode,
+                cache_table_name,
+                get_aws_region,
+            )
 
-                # the ONE default table name (it was a literal "dev-wwii-api-cache")
+            if aws_mode(cfg):
                 _backend["b"] = _DynamoBackend(
-                    table_name=aws.get("cache_table") or cache_table_name(),
-                    region=aws.get("region"),
+                    table_name=cache_table_name(cfg), region=get_aws_region(cfg)
                 )
             else:
                 _backend["b"] = _LocalBackend(Path("cache/search_cache"))
@@ -155,11 +159,10 @@ def bump_counter(
     the record schemas have no room for it). ``once_per_day``: at most one count per UTC day (a
     redelivered message or a retry loop is not "another run"). Returns the count, or 0 if it
     cannot be kept (callers then behave as before)."""
-    import datetime as _dt
 
     try:
         backend, key = _get_backend(), _make_key(f"counter#{namespace}", ident)
-        today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+        today = utc_today_iso()
         count, last = 0, ""
         try:
             count_s, _, last = str(backend.get(key) or "0|").partition("|")

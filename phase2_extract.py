@@ -16,6 +16,7 @@ from pathlib import Path
 from src.utils.config import load_config, get_paths
 from src.utils.observe import observe_error, observe_warn
 from src.utils.logger import setup_logging
+from src.utils.stop_cause import RecordCorrupt
 from src.grok_client import GrokClient, BatchModeCollecting, current_book
 from src.extraction.events import extract_events
 from src.extraction.external_maps import import_maps
@@ -417,6 +418,8 @@ def _extract_weather(event_file, parsed_file, grok_client, output_root, config, 
             bool(result),
         )
         _observe_optional_ok("weather", str(event_file))
+    except RecordCorrupt:
+        raise  # an unreadable index/registry holds the book (one alert per file)
     except ValueError as e:
         logger.error("    Weather config error for %s: %s", event_file.name, e)
         _observe_optional_error(logger, "weather", str(event_file), e)
@@ -455,6 +458,8 @@ def _extract_equipment(event_file, grok_client, output_root, config, logger):
             len(equipment_files or []),
         )
         _observe_optional_ok("equipment", str(event_file))
+    except RecordCorrupt:
+        raise  # an unreadable index/registry holds the book (one alert per file)
     except json.JSONDecodeError as e:
         logger.error("    Equipment JSON parse error for %s: %s", event_file.name, e)
         _observe_optional_error(logger, "equipment", str(event_file), e)
@@ -496,6 +501,8 @@ def _extract_logistics(event_file, grok_client, output_root, config, logger):
         )
         _mark_processed(output_root, "logistics", event_file.name)
         _observe_optional_ok("logistics", str(event_file))
+    except RecordCorrupt:
+        raise  # an unreadable index/registry holds the book (one alert per file)
     except json.JSONDecodeError as e:
         logger.error("    Logistics JSON parse error for %s: %s", event_file.name, e)
         _observe_optional_error(logger, "logistics", str(event_file), e)
@@ -537,6 +544,8 @@ def _extract_casualties(event_file, grok_client, output_root, config, logger):
         )
         _mark_processed(output_root, "casualties", event_file.name)
         _observe_optional_ok("casualties", str(event_file))
+    except RecordCorrupt:
+        raise  # an unreadable index/registry holds the book (one alert per file)
     except json.JSONDecodeError as e:
         logger.error("    Casualties JSON parse error for %s: %s", event_file.name, e)
         _observe_optional_error(logger, "casualties", str(event_file), e)
@@ -577,6 +586,8 @@ def _extract_supplemental(event_file, grok_client, output_root, config, logger):
             logger.info("    ✓ Supplemental updated")
         _mark_processed(output_root, "supplemental", event_file.name)
         _observe_optional_ok("supplemental", str(event_file))
+    except RecordCorrupt:
+        raise  # an unreadable index/registry holds the book (one alert per file)
     except json.JSONDecodeError as e:
         logger.error("    Supplemental JSON parse error for %s: %s", event_file.name, e)
         _observe_optional_error(logger, "supplemental", str(event_file), e)
@@ -612,6 +623,8 @@ def _extract_images(output_root, config, logger):
             download=img_config.get("download", True),
             image_storage_path=storage_path,
         )
+    except RecordCorrupt:
+        raise  # an unreadable index holds the book (alerted once per file)
     except Exception as e:
         logger.error("  Error extracting images: %s", e)
 
@@ -993,11 +1006,18 @@ def _run_core_extraction(
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [executor.submit(_process_event, ef) for ef in event_files]
+            corrupt = None
             for future in as_completed(futures):
                 try:
                     future.result()
+                except RecordCorrupt as e:
+                    corrupt = (
+                        corrupt or e
+                    )  # finish the other events, then hold the book
                 except Exception as e:
                     logger.warning("Optional extraction failed: %s", e)
+            if corrupt is not None:
+                raise corrupt
 
     return processed, failed
 
@@ -1211,6 +1231,18 @@ def _resolve_batch_mode(cli_batch: bool, logger) -> bool:
 
 
 def main():
+    """Main entry point for Phase 2. An unreadable stored index/registry/record (already alerted
+    once per file by ``entity_records.report_corrupt``) ends the run with EXIT_DATA_CORRUPT: the
+    book is held for the operator instead of retried."""
+    from src.utils.stop_cause import EXIT_DATA_CORRUPT
+
+    try:
+        return _run_phase2()
+    except RecordCorrupt:
+        return EXIT_DATA_CORRUPT
+
+
+def _run_phase2():
     """Main entry point for Phase 2."""
     parser = argparse.ArgumentParser(
         description="Extract events from parsed WWII documents"

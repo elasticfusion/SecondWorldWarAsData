@@ -38,13 +38,12 @@ Design choices (see docs/current/dataquality/INGESTION_FRONT_END.md):
 
 from __future__ import annotations
 
+import glob as _glob
 import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-import ulid
 
 from src.extraction.people import (
     _merge_person,
@@ -56,6 +55,7 @@ from src.ingestion.oob_markdown.crosswalk import (
     CrosswalkResult,
 )
 from src.utils.file_lock import write_json_with_lock
+from src.utils.ids import new_ulid
 from src.utils.text_utils import normalize_name
 
 logger = logging.getLogger(__name__)
@@ -125,7 +125,7 @@ def _oob_biographical_profile(link: Any) -> Dict[str, Any]:
 def _new_person_dict(link: Any, notes: Optional[str] = None) -> Dict[str, Any]:
     """Mint a new ``Person``-shaped dict from a crosswalk link/row."""
     person: Dict[str, Any] = {
-        "PersonID": str(ulid.new()),
+        "PersonID": new_ulid(),
         "name": link.name,
         "source_language": "English",
         "biographical_profile": _oob_biographical_profile(link),
@@ -252,17 +252,20 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
         """Resolve the people filename for a resolved PersonID.
 
         Prefers the index (matched_name -> filename); falls back to scanning for
-        a filename carrying the id's 12-char prefix (the ``_name_to_filename``
-        convention) or reading files.
+        a filename carrying the id: the current convention ends in the ULID's last 8
+        characters (``batch_parallel.entity_id_suffix``), the older one in its first 12.
         """
         if matched_name:
             fname = self._index.get(normalize_name(matched_name))
             if fname and (self.people_dir / fname).exists():
                 return fname
-        # Fallback: filename convention <name>_<id[:12]>.json
-        prefix = person_id[:12]
-        for f in self.people_dir.glob(f"*_{prefix}.json"):
-            return f.name
+        # Fallback: filename convention <name>_<last 8 of id>.json (or the full id), and the
+        # older <name>_<id[:12]>.json
+        from src.extraction.batch_parallel import entity_id_suffix
+
+        for tail in (entity_id_suffix(person_id), person_id, person_id[:12]):
+            for f in sorted(self.people_dir.glob(f"*_{_glob.escape(tail)}.json")):
+                return f.name
         return None
 
 

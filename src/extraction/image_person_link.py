@@ -213,15 +213,6 @@ def _link_one_image(
         observe_warn("image_person", "error", reason=str(e)[:120])
 
 
-def _build_person_image_entry(
-    url: str, caption: str, book: str, source_section_id: Optional[str]
-) -> Dict[str, Any]:
-    """Construct a schema-valid people image entry with durable ULID attribution."""
-    from src.extraction._entity_common import build_image_entry
-
-    return build_image_entry(url, caption, book, source_section_id)
-
-
 def _append_person_image(
     person_file: Path,
     url: str,
@@ -229,44 +220,21 @@ def _append_person_image(
     book: str,
     source_section_id: Optional[str] = None,
 ) -> bool:
-    """Append a document-sourced image entry to a person's images[] (schema-valid
-    {url,title,source,SourceSectionID}; dedup by url) under a LOCKED read-modify-write so a
-    concurrent linker (or enrich_biographies, which also appends images[]) cannot lose-update the
-    append. ``locked_json``'s save runs the SAME central guard (validates as 'people' from the
-    path). ``source_section_id`` is the durable ULID attribution. Fail-safe; True iff written.
-    """
-    try:
-        from src.utils.file_lock import locked_json
+    """Append a document-sourced image entry to a person's images[]
+    (``_entity_common.append_entity_image``). Fail-safe; True iff written."""
+    from src.extraction._entity_common import append_entity_image
 
-        with locked_json(person_file) as (rec, save):
-            if not isinstance(rec, dict) or not rec:
-                return False
-            images = rec.get("images")
-            if not isinstance(images, list):
-                images = []
-            if any(isinstance(e, dict) and e.get("url") == url for e in images):
-                return False  # already linked (dedup by url)
-            images.append(
-                _build_person_image_entry(url, caption, book, source_section_id)
-            )
-            rec["images"] = images
-            if not save(rec):
-                logger.warning(
-                    "OBSERV image_person.write_blocked person=%s — guard refused",
-                    person_file.name,
-                )
-                return False
-        logger.info(
-            "OBSERV image_person.linked person=%s book=%s source_section=%s",
-            person_file.stem,
-            book,
-            source_section_id or "-",
+    try:
+        return append_entity_image(
+            person_file, "image_person", url, caption, book, source_section_id
         )
-        return True
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV image_person.error person=%s reason=%s",
-            person_file.name,
-            str(e)[:120],
+        observe_warn(
+            "image_person",
+            "append_failed",
+            note="an image was not added to its person record, so the person lacks that "
+            "image; check the people directory and re-run the image-person step",
+            file=person_file.name,
+            err=type(e).__name__,
         )
         return False

@@ -11,6 +11,7 @@ Resources are discovered dynamically by tag, not from config.
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from src.utils.aws_clients import get_aws_region, get_dynamo_table, scan_any
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -80,7 +81,7 @@ def handler(event, _context):
     """Check cluster activity and tear down if idle."""
     import boto3
 
-    region = os.getenv("AWS_REGION", "us-east-1")
+    region = get_aws_region()
     cluster = f"{ENV_NAME}-wwii-pipeline"
     service = f"{ENV_NAME}-wwii-openserp"
 
@@ -164,30 +165,18 @@ def _any_lock_held() -> bool:
     per-task lease (`nat#lease#...`) as well as its phase lock; either means the
     network is still needed, so the idle monitor must not tear down.
     """
-    import boto3
 
     try:
-        region = os.getenv("AWS_REGION", "us-east-1")
-        table = boto3.resource("dynamodb", region_name=region).Table(
-            f"{ENV_NAME}-wwii-api-cache"
+        table = get_dynamo_table()
+        return any(
+            scan_any(
+                table,
+                FilterExpression="begins_with(cache_key, :prefix)",
+                ExpressionAttributeValues={":prefix": prefix},
+                ProjectionExpression="cache_key",
+            )
+            for prefix in ("lock#", "nat#lease#")
         )
-        for prefix in ("lock#", "nat#lease#"):
-            start_key = None
-            while True:
-                kw = dict(
-                    FilterExpression="begins_with(cache_key, :prefix)",
-                    ExpressionAttributeValues={":prefix": prefix},
-                    ProjectionExpression="cache_key",
-                )
-                if start_key:
-                    kw["ExclusiveStartKey"] = start_key
-                resp = table.scan(**kw)
-                if resp.get("Items"):
-                    return True
-                start_key = resp.get("LastEvaluatedKey")
-                if not start_key:
-                    break
-        return False
     except Exception as e:
         logger.warning("Lock check failed: %s", e)
         return True  # Assume locked on error — don't tear down
@@ -197,7 +186,7 @@ def _nat_recently_created(minutes=5):
     """Check if NAT was created within the last N minutes."""
     import boto3
 
-    ec2 = boto3.client("ec2", region_name=os.getenv("AWS_REGION", "us-east-1"))
+    ec2 = boto3.client("ec2", region_name=get_aws_region())
     try:
         resp = ec2.describe_nat_gateways(
             Filters=[
@@ -220,7 +209,7 @@ def _nat_too_old(max_hours=2):
     """Return True if NAT has been available for longer than max_hours."""
     import boto3
 
-    ec2 = boto3.client("ec2", region_name=os.getenv("AWS_REGION", "us-east-1"))
+    ec2 = boto3.client("ec2", region_name=get_aws_region())
     try:
         resp = ec2.describe_nat_gateways(
             Filters=[
@@ -243,7 +232,7 @@ def _networking_already_down():
     """Return True if no NAT gateway exists."""
     import boto3
 
-    ec2 = boto3.client("ec2", region_name=os.getenv("AWS_REGION", "us-east-1"))
+    ec2 = boto3.client("ec2", region_name=get_aws_region())
     try:
         resp = ec2.describe_nat_gateways(
             Filters=[

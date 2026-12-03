@@ -43,6 +43,8 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from src.utils.clock import utc_now_iso, utc_today_iso
+from src.utils.hashing import sha256_hex
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -354,7 +356,7 @@ def _read_index() -> Optional[Tuple[Index, Dict[str, Any]]]:
         store = _store()
         manifest = _shaped(store.read_json("manifest.json"))
         data = store.read_bytes(_index_file(manifest))
-        if hashlib.sha256(data).hexdigest() != manifest.get("index_sha256"):
+        if sha256_hex(data) != manifest.get("index_sha256"):
             raise ValueError("the index file is not the index the manifest describes")
         index = index_from_bytes(data)
     except Exception as e:  # noqa: BLE001 - no index: not checked by the lists (said)
@@ -442,10 +444,6 @@ def _age_days(when: Any) -> Optional[float]:
     return round((_dt.datetime.now(_dt.timezone.utc) - at).total_seconds() / 86400, 1)
 
 
-def _now() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).isoformat()
-
-
 def reset() -> None:
     """Forget the loaded index (tests, a refresh in this process)."""
     with _lock:
@@ -486,7 +484,7 @@ def _refresh(force: bool) -> int:
         manifest = _rebuilt(store, manifest, sources, new_psl, fetched)
     else:  # unchanged: the copies are the same, their fetch times are today's
         manifest.update(sources=sources, psl=new_psl)
-    manifest["attempted_at"] = _now()
+    manifest["attempted_at"] = utc_now_iso()
     store.write_json("manifest.json", manifest)  # last: it names the index
     _say_if_stale(manifest)
     return fetched
@@ -559,22 +557,22 @@ def _keep(
     body = _download(name, spec["url"])
     if body is None:
         return None
-    sha = hashlib.sha256(body).hexdigest()  # of the bytes as served
+    sha = sha256_hex(body)  # of the bytes as served
     if previous and previous.get("sha256") == sha and previous.get("file"):
-        return {**previous, "fetched_at": _now()}
+        return {**previous, "fetched_at": utc_now_iso()}
     text = body.decode("utf-8", errors="replace")
     entries = len(parse(text)) if name != "psl" else len(suffix_rules(text)[0])
     why = _implausible(entries, (previous or {}).get("entries"))
     if why:
         _failed(name, why)
         return None
-    path = f"{name}/{_now()[:10]}.txt"
+    path = f"{name}/{utc_today_iso()}.txt"
     store.write_bytes(path, body)
     return {
         "url": spec["url"],
         "licence": spec["licence"],
         "home": spec["home"],
-        "fetched_at": _now(),
+        "fetched_at": utc_now_iso(),
         "sha256": sha,
         "entries": entries,
         "file": path,
@@ -651,7 +649,7 @@ def _manifest(store: Any) -> Optional[Dict[str, Any]]:
 def _verified(store: Any, meta: Dict[str, Any]) -> str:
     """A kept file's text, checked against its recorded sha256 (a changed copy is refused)."""
     body = store.read_bytes(meta["file"])
-    if hashlib.sha256(body).hexdigest() != meta.get("sha256"):
+    if sha256_hex(body) != meta.get("sha256"):
         raise ValueError(f"{meta['file']} is not the copy its manifest entry describes")
     return body.decode("utf-8", errors="replace")
 
@@ -673,12 +671,12 @@ def _write_index(
         {n: parse(_verified(store, m)) for n, m in sources.items()}, rules
     )
     data = index_text(index).encode("ascii")
-    sha = hashlib.sha256(data).hexdigest()
+    sha = sha256_hex(data)
     store.write_bytes(
         f"index-{sha[:16]}.txt", data
     )  # the manifest naming it is written last
     manifest = {
-        "built_at": _now(),
+        "built_at": utc_now_iso(),
         "domains": len(index[0]),
         "index_sha256": sha,
         "index_file": f"index-{sha[:16]}.txt",

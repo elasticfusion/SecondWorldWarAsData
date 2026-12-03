@@ -12,6 +12,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.config import get_aws_region  # noqa: E402
 
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
@@ -51,7 +52,7 @@ def handler(event, _context):
     from src.utils.storage import S3Storage
 
     config = load_config()
-    region = config.get("aws", {}).get("region", "us-east-1")
+    region = get_aws_region(config)
 
     records = _extract_s3_records(event)
     results = {"processed": 0, "failed": 0}

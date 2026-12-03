@@ -123,6 +123,37 @@ ENTITY_REGISTRY = [
     ),
 ]
 
+# Entity subdirs of output/ that Phase 2/3 produce: Phase 3 downloads them and Phases 2/3 upload
+# them at the final sync. ONE list, so a new entity dir cannot be downloaded-but-never-uploaded.
+# Callers: ecs_entrypoint._PHASE23_ENTITY_DIRS and (a subset, below) phase3_enrich_data's counts.
+PHASE23_ENTITY_DIRS = (
+    "people",
+    "people_groups",
+    "places",
+    "dates",
+    "equipment",
+    "weather",
+    "logistics",
+    "casualties",
+    "maps",
+    "map_features",
+    "images",
+    "supplemental",
+    "bibliography",
+    "narrative_notes",
+)
+
+# The entity dirs whose record counts the Phase 3 result file reports (``entity_counts``). A SUBSET of
+# PHASE23_ENTITY_DIRS on purpose: map_features, images, bibliography and narrative_notes are shared or
+# derived stores that are synced but never counted there (the reported counts are the per-book entity
+# records an operator compares run to run). Derived by exclusion so a new synced dir is not silently
+# added to the counts: add it here only when the result file should report it.
+PHASE3_COUNTED_ENTITY_DIRS = tuple(
+    d
+    for d in PHASE23_ENTITY_DIRS
+    if d not in ("map_features", "images", "bibliography", "narrative_notes")
+)
+
 # All entity types now have an enforced output schema.
 UNENFORCED_ENTITIES: list = []
 

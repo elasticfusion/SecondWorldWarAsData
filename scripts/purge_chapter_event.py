@@ -40,6 +40,9 @@ import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 MENTION_TYPES = (
     "people",
@@ -347,13 +350,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="keep (mention-less) enriched records the chapter alone produced",
     )
     args = ap.parse_args(argv)
-    import boto3
 
     bucket = f"{args.env}-wwii-data-pipeline"
     if _running_tasks(args.region, f"{args.env}-wwii-pipeline"):
         print("refused: a pipeline task is running (it would race these edits)")
         return 2
-    s3 = boto3.client("s3", region_name=args.region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=args.region)
     event_id, plan = plan_purge(
         s3, bucket, args.book, args.chapter, keep_enriched=args.keep_enriched
     )

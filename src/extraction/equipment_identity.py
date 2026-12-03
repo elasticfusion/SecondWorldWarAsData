@@ -20,6 +20,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.utils.month_names import MONTHS
+
 logger = logging.getLogger(__name__)
 
 SPECIFIC = "specific"
@@ -255,26 +257,6 @@ def is_vessel_key(name: str) -> bool:
     return any(text.startswith(p + " ") for p in _ALL_PREFIXES)
 
 
-_MONTHS = {
-    m: i
-    for i, m in enumerate(
-        (
-            "january",
-            "february",
-            "march",
-            "april",
-            "may",
-            "june",
-            "july",
-            "august",
-            "september",
-            "october",
-            "november",
-            "december",
-        ),
-        start=1,
-    )
-}
 _DMY = re.compile(r"\b(\d{1,2})\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})\b")
 _MDY = re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})\b")
 _YEAR = re.compile(r"\b(1[89]\d{2}|20\d{2})\b")
@@ -299,7 +281,7 @@ _FATE_RECOVERED = re.compile(
 
 def _month(word: str) -> Optional[int]:
     w = word.lower()
-    return next((n for name, n in _MONTHS.items() if name.startswith(w[:3])), None)
+    return next((n for name, n in MONTHS.items() if name.startswith(w[:3])), None)
 
 
 def parse_date(value: str, end: bool = False) -> Optional[_dt.date]:
@@ -489,32 +471,15 @@ def _with_service_on(
 def _wiki_get(params: Dict[str, Any], subject: str) -> Optional[Dict[str, Any]]:
     """One Wikipedia API call (shared Wikimedia client: back-off, provenance). The JSON, or None
     when Wikipedia could not be reached (transient - never cached as a miss)."""
-    from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+    from src.utils.wikimedia_client import wikimedia_json
 
-    resp = wikimedia_get(
+    return wikimedia_json(
         "wikipedia",
         "https://en.wikipedia.org/w/api.php",
-        params={"format": "json", **params},
-        headers={"User-Agent": "SecondWorldWarAsData/1.0 (ship disambiguation)"},
-        timeout=15,
-        subject=subject,
-        result_summary_fn=lambda r: f"vessel status={r.status_code}",
+        params,
+        subject,
+        summary="vessel",
     )
-    if resp is TRANSIENT or getattr(resp, "status_code", 0) != 200:
-        return None
-    try:
-        data = resp.json()  # type: ignore[union-attr]
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or "error" in data:
-        if isinstance(data, dict):
-            logger.info(
-                "OBSERV equipment.vessel_wiki_error subject=%r code=%s (treated as transient)",
-                subject,
-                (data.get("error") or {}).get("code"),
-            )
-        return None
-    return data
 
 
 def _page(data: Dict[str, Any]) -> Dict[str, Any]:

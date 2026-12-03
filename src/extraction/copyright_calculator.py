@@ -22,8 +22,9 @@ other national rules are decided elsewhere or by a person (docs/current/core/cop
 
 import logging
 import re
-from datetime import datetime
 from typing import Any, Optional, Tuple
+
+from src.utils.clock import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +36,9 @@ RULE_BASIS = (
 BOOK_TYPES = frozenset({"book", "monograph", "unit history"})
 ARTICLE_TYPES = frozenset({"journal article", "periodical", "newspaper article"})
 PUBLISHED_TYPES = BOOK_TYPES | ARTICLE_TYPES
-# the citation document types that are records (an archive holds them; the bibliography resolver's
-# ARCHIVE_TYPES plus the extractor's "government_document" and "interview")
-RECORD_TYPES = frozenset(
+# the citation document types that are records an archive holds (the bibliography resolver's
+# ARCHIVE_TYPES: ONE list, defined here)
+ARCHIVE_TYPES = frozenset(
     {
         "primary source",
         "primary source document",
@@ -50,11 +51,14 @@ RECORD_TYPES = frozenset(
         "report",
         "journal",
         "war diary",
-        "government_document",
-        "government document",
-        "interview",
     }
 )
+# ... plus the extractor's "government_document" and "interview"
+RECORD_TYPES = ARCHIVE_TYPES | {
+    "government_document",
+    "government document",
+    "interview",
+}
 US_PUBLISHED_TERM = 95  # years from publication, US works published before 1978
 US_LAST_PUBLICATION_TERM_YEAR = 1977
 FIRST_YEAR = 1450  # printing: an earlier "year" is not a publication or death year here
@@ -159,7 +163,7 @@ def parse_year(text: Any) -> Optional[int]:
     if not m:
         return None
     year = int(m.group(1))
-    return year if FIRST_YEAR <= year <= datetime.now().year else None
+    return year if FIRST_YEAR <= year <= utc_now().year else None
 
 
 def _nara_record(material: dict, citation: dict) -> str:
@@ -391,7 +395,7 @@ def status_for(
     published: bool = True,
 ) -> Tuple[str, str, Optional[int]]:
     """(public_domain | copyright | unknown, notes, the first public-domain year or None)."""
-    now_year = now_year or datetime.now().year
+    now_year = now_year or utc_now().year
     end, rule = term_end_year(pub_year, death_year, country, published)
     if end is None:
         return UNKNOWN, rule, None
@@ -407,7 +411,7 @@ def status_for(
 def us_publication_term_ended(pub_year: int, now_year: Optional[int] = None) -> bool:
     """A US work published in ``pub_year`` (before 1978) is past its 95-year term."""
     end, _ = term_end_year(pub_year, None, "USA")
-    return end is not None and (now_year or datetime.now().year) > end
+    return end is not None and (now_year or utc_now().year) > end
 
 
 def calculate_copyright_expiration(

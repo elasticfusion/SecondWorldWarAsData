@@ -121,7 +121,7 @@ class TestHelpers:
         assert _make_date_key({"date_start": "9999-01-01"}) == ""  # garbage rejected
 
     def test_load_index(self, tmp_path):
-        from src.extraction.batch_parallel import _load_index
+        from src.extraction._entity_common import load_json_index as _load_index
 
         idx_file = tmp_path / "index.json"
         idx_file.write_text('{"nancy": "nancy.json"}', encoding="utf-8")
@@ -129,7 +129,7 @@ class TestHelpers:
         assert result == {"nancy": "nancy.json"}
 
     def test_load_index_missing(self, tmp_path):
-        from src.extraction.batch_parallel import _load_index
+        from src.extraction._entity_common import load_json_index as _load_index
 
         result = _load_index(tmp_path / "nope.json", "places")
         assert result == {}

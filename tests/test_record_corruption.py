@@ -22,9 +22,21 @@ def _fresh_ledger(monkeypatch):
     alerts = []
     import src.utils.observe as obs
 
-    monkeypatch.setattr(
-        obs, "observe_error", lambda s, e, **k: alerts.append((s, e, k))
-    )
+    real = obs.observe
+
+    def record(scope, event, *, status="ok", **fields):
+        # recorded at the sink and passed through: replacing observe_error itself would leak the
+        # stub into any module first imported during this test (it binds the name at import)
+        if status == "error":
+            k = {
+                f: v
+                for f, v in fields.items()
+                if not f.startswith("_") and f != "escalate"
+            }
+            alerts.append((scope, event, k))
+        return real(scope, event, status=status, **fields)
+
+    monkeypatch.setattr(obs, "observe", record)
     yield alerts
     entity_records.reset_corrupt_records()
 
