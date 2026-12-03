@@ -18,17 +18,17 @@ import boto3
 
 from src.utils import fargate_prices
 from src.utils.observe import observe, observe_error
+from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-REGION = os.getenv("AWS_REGION", "us-east-1")
-CACHE_TABLE = os.getenv("CACHE_TABLE", "dev-wwii-api-cache")
+REGION = get_aws_region()
+CACHE_TABLE = cache_table_name()
 
 
 def _table() -> Any:
-    ddb: Any = boto3.resource("dynamodb", region_name=REGION)
-    return ddb.Table(CACHE_TABLE)
+    return get_dynamo_table(CACHE_TABLE, region=REGION)
 
 
 def handler(_event=None, _context=None, ce=None, pricing=None, table=None):

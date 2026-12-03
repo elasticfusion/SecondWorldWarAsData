@@ -8,18 +8,18 @@ downloads images, verifies with Grok vision API, then imports.
 import json
 import logging
 from pathlib import Path
-from typing import Dict, Any, Optional, List
-from datetime import datetime
+from typing import Any, Dict, List, Optional
 
-import ulid
 import yaml
 
 from src.grok_client import GrokClient
+from src.utils.ids import new_ulid
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
 from src.grok_client import BatchModeCollecting
+from src.utils.clock import utc_now_iso_z
+from src.utils.observe import observe_warn  # noqa: E402
 
 
 def load_whitelisted_sites(
@@ -109,8 +109,9 @@ def _prepare_map_image(image_data: bytes) -> tuple[bool, bytes, str]:
     Returns (ok, image_data, reason). When ok is False the image is too large even after
     resize and `reason` carries the message. Raises Image.DecompressionBombError /
     other exceptions to the caller (the cap restore runs first via finally)."""
-    from PIL import Image
     from io import BytesIO
+
+    from PIL import Image
 
     # Decompression-bomb defense: cap decoded pixels so a crafted file that expands to a huge
     # raster raises DecompressionBombError. The cap MUST be held across the ENTIRE decode —
@@ -174,6 +175,7 @@ def verify_map_with_vision(
     Returns: (is_relevant, reason)
     """
     import base64
+
     from PIL import Image
 
     # Validate and convert image if needed
@@ -259,7 +261,7 @@ def create_map_json(
         "local_image_path": local_image_path,
         "source_url": map_data["image_url"],
         "file_format": file_format,
-        "extracted_date": datetime.utcnow().isoformat() + "Z",
+        "extracted_date": utc_now_iso_z(),
         "description": map_data.get("description"),
         "map_type": None,
         "storage_backend": "filesystem",
@@ -356,7 +358,7 @@ def _process_search_result(
         logger.info(f"   ⚠  Rejected: {reason}")
         return False
     draft = create_map_json(
-        result, str(ulid.new()), place_name, date, event_id, event_name,
+        result, new_ulid(), place_name, date, event_id, event_name,
         sub_event_id, sub_event_name, None,
     )  # fmt: skip
     try:
@@ -424,7 +426,7 @@ def import_grok_search_maps(
             )
 
             if not results:
-                logger.info(f"   No results from Grok search")
+                logger.info("   No results from Grok search")
                 continue
 
             logger.info(f"   Found {len(results)} potential map(s)")

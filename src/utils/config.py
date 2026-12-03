@@ -7,12 +7,13 @@ from typing import Any, Dict, Optional
 import yaml
 
 
-def get_aws_region() -> str:
-    """Get AWS region from env var, config, or default. Single source of truth."""
-    return os.environ.get(
-        "AWS_REGION",
-        os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
-    )
+def get_aws_region(config: Optional[Dict[str, Any]] = None) -> str:
+    """The ONE AWS region rule: ``AWS_REGION`` env, else ``AWS_DEFAULT_REGION``, else the
+    config's ``aws.region`` (when the caller has a config dict), else ``us-east-1``."""
+    env = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    if env:
+        return env
+    return str(((config or {}).get("aws") or {}).get("region") or "us-east-1")
 
 
 def should_reprocess(entity_type: str) -> bool:

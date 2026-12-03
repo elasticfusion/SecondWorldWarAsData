@@ -14,7 +14,6 @@ on a new place (``geocode_context``) and used three ways:
 
 from __future__ import annotations
 
-import re
 import statistics
 from math import cos, radians
 from collections import Counter
@@ -31,7 +30,6 @@ SLACK_KM = (
     50.0  # a place on the map's edge, or a map of a wider area than its known places
 )
 MAX_TEXT = 300
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass

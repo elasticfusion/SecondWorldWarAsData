@@ -20,7 +20,7 @@ def test_registry_exclude_and_check(monkeypatch):
             it = store.get(Key["cache_key"])
             return {"Item": it} if it else {}
 
-    monkeypatch.setattr(R, "_resolve_table", lambda: _T())
+    monkeypatch.setattr(R, "_table", lambda: _T())
     assert (
         R.exclude_domain("https://www.spam.example/x?q=1", reason="r", source="s")
         is True

@@ -30,20 +30,17 @@ import logging
 from typing import Any, List, Optional
 
 from src.enrichment.places_grok_geocode import GeocodeResult, ask_geocode
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.wikimedia_client import HEADERS as WIKIMEDIA_HEADERS
 
 logger = logging.getLogger(__name__)
 
 _WIKI_ENDPOINT = "https://en.wikipedia.org/w/api.php"
-_HEADERS = {"User-Agent": "SecondWorldWarAsData/1.0 (historical place geocoding)"}
+_HEADERS = WIKIMEDIA_HEADERS  # the descriptive UA Wikimedia requires
 # Grokipedia is a web app (no public JSON API); we search then fetch a page,
 # mirroring the project's existing Grokipedia usage in enrich_biographies.
 _GROKIPEDIA_SEARCH = "https://grokipedia.com/search"
-_BROWSER_UA = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
-}
+_BROWSER_UA = {"User-Agent": BROWSER_USER_AGENT}
 
 _SYSTEM_PROMPT = (
     "You are a historical military geographer for World War II (any theater — "

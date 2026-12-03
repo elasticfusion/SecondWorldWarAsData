@@ -8,6 +8,8 @@ Invoked by trigger Lambda (action=create) and idle monitor (action=delete).
 import logging
 import os
 import time
+from src.utils.record_lock import condition_failed
+from src.utils.aws_clients import get_aws_region, get_dynamo_table
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -61,19 +63,14 @@ INTERFACE_ENDPOINTS = [
 
 def _lease_table():
     """DynamoDB table for lease lookups (patchable in tests — no global boto3 patch)."""
-    import boto3
-
-    region = os.getenv("AWS_REGION", "us-east-1")
-    return boto3.resource("dynamodb", region_name=region).Table(
-        os.getenv("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
-    )
+    return get_dynamo_table()
 
 
 def _ecs_client():
     """ECS client for task lookups (patchable in tests)."""
     import boto3
 
-    region = os.getenv("AWS_REGION", "us-east-1")
+    region = get_aws_region()
     return boto3.client("ecs", region_name=region)
 
 
@@ -208,7 +205,7 @@ def _ocr_jobs_in_flight() -> bool:
     import boto3
     from botocore.exceptions import ClientError
 
-    batch = boto3.client("batch", region_name=os.getenv("AWS_REGION", "us-east-1"))
+    batch = boto3.client("batch", region_name=get_aws_region())
     from src.utils import gpu_ladder
 
     for queue in gpu_ladder.all_queues(
@@ -249,7 +246,7 @@ def handler(event, _context):
         return _handle_sns_records(event)
 
     action = event.get("action", "status")
-    region = os.getenv("AWS_REGION", "us-east-1")
+    region = get_aws_region()
     remaining = getattr(_context, "get_remaining_time_in_millis", None)
     _DEADLINE[0] = time.time() + remaining() / 1000.0 if remaining else 0.0
     ec2 = boto3.client("ec2", region_name=region)
@@ -380,7 +377,9 @@ def _create_all(ec2, region, failover_from: str = ""):
             },
             ConditionExpression="attribute_not_exists(cache_key)",
         )
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         logger.info("Another instance running, waiting for completion...")
         return _await_other_instance(ec2, region)
 
@@ -751,10 +750,9 @@ def _claim_failover(table) -> bool:
         )
         return True
     except Exception as e:  # noqa: BLE001 - the guard, or DynamoDB down
-        code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
-        if code != "ConditionalCheckFailedException":
+        if not condition_failed(e):
             logger.warning(
-                "OBSERV nat.failover_claim_failed status=warn err=%s", code or e
+                "OBSERV nat.failover_claim_failed status=warn err=%s", type(e).__name__
             )
         return False
 
@@ -1134,7 +1132,7 @@ def _notify(message):
     try:
         import boto3
 
-        region = os.getenv("AWS_REGION", "us-east-1")
+        region = get_aws_region()
         boto3.client("sns", region_name=region).publish(
             TopicArn=topic_arn,
             Subject=f"WWII Pipeline: {message.split(' — ')[0]}",

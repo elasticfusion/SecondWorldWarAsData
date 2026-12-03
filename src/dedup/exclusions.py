@@ -347,11 +347,9 @@ def get_exclusion_store(
     aws = config.get("aws", {})
 
     if aws.get("enabled"):
-        import boto3
+        from src.utils.aws_clients import get_dynamo_table
 
-        region = aws.get("region", "us-east-1")
-        table_name = aws.get("cache_table", "dev-wwii-api-cache")
-        table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+        table = get_dynamo_table(config=config)
         return ExclusionStore(entity_type, entity_dir=entity_dir, dynamo_table=table)
 
     return ExclusionStore(entity_type, entity_dir=entity_dir)
@@ -371,11 +369,9 @@ def migrate_local_to_dynamo(entity_type: str, entity_dir: Path) -> int:
     if not aws.get("enabled"):
         return 0
 
-    import boto3
+    from src.utils.aws_clients import get_dynamo_table
 
-    region = aws.get("region", "us-east-1")
-    table_name = aws.get("cache_table", "dev-wwii-api-cache")
-    table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+    table = get_dynamo_table(config=config)
     dynamo_store = ExclusionStore(entity_type, dynamo_table=table)
 
     for f1, f2 in pairs:
@@ -394,12 +390,10 @@ def load_reviewed_pairs(entity_type: str) -> Set[Tuple[str, str]]:
     if not aws.get("enabled"):
         return set()
 
-    import boto3
+    from src.utils.aws_clients import get_dynamo_table
 
     try:
-        region = aws.get("region", "us-east-1")
-        table_name = aws.get("cache_table", "dev-wwii-api-cache")
-        table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+        table = get_dynamo_table(config=config)
         prefix = f"reviewed#{entity_type}#"
         pairs: Set[Tuple[str, str]] = set()
         kwargs = {

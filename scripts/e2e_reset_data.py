@@ -32,6 +32,9 @@ from typing import Callable, Iterable, List, Sequence, Tuple
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # Always swept. lock#/batch_job#/nat# are what nat-manager's demand check reads: left behind they
 # keep the NAT up (the reset would then report NOT clean for no visible reason).
@@ -280,7 +283,9 @@ def sweep(
     """
     p = plan(full, titles, queues)
     ddb = boto3.client("dynamodb", region_name=region)
-    s3 = boto3.client("s3", region_name=region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=region)
     sqs = boto3.client("sqs", region_name=region)
     cache, bucket = f"{env}-wwii-api-cache", f"{env}-wwii-data-pipeline"
     problems = 0
@@ -336,7 +341,9 @@ def verify(
     """
     p = plan(full, titles)
     ddb = boto3.client("dynamodb", region_name=region)
-    s3 = boto3.client("s3", region_name=region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=region)
     sqs = boto3.client("sqs", region_name=region)
     cache, bucket = f"{env}-wwii-api-cache", f"{env}-wwii-data-pipeline"
     left = 0

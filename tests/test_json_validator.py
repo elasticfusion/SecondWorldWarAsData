@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 import ulid
 
-from src.json_schemas import (
+from src.json_schemas import EVENT_SCHEMA
+from tests.legacy_json_schemas import (
     CASUALTIES_SCHEMA,
     EQUIPMENT_SCHEMA,
-    EVENT_SCHEMA,
     MAP_SCHEMA,
     PEOPLE_GROUPS_SCHEMA,
     PEOPLE_SCHEMA,
@@ -337,3 +337,25 @@ class TestComplexValidation:
             ]
         }
         assert validate_json(data, EQUIPMENT_SCHEMA) is True
+
+
+def test_parse_json_safe_accepts_a_raw_newline_and_tab_inside_a_string():
+    from src.utils.json_validator import parse_json_safe
+
+    raw = '{"text": "line one\nline two\tend"}'
+    assert parse_json_safe(raw) == {"text": "line one\nline two\tend"}
+
+
+def test_strip_control_chars_is_owned_by_text_utils_and_reexported():
+    from src.utils import batch_api, text_utils
+
+    assert batch_api.strip_control_chars is text_utils.strip_control_chars
+    assert text_utils.strip_control_chars("a\x00b\nc\td\re\x1f") == "ab\nc\td\re"
+
+
+def test_safe_path_segment_caps_before_the_final_strip():
+    from src.utils.text_utils import safe_path_segment
+
+    name = "a" * 119 + "." + "b" * 10
+    assert safe_path_segment(name, limit=120, strip="._") == "a" * 119
+    assert safe_path_segment("..", fallback="x") == "x"

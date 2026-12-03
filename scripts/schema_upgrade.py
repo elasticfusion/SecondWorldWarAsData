@@ -269,6 +269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     from scripts.e2e_reset_data import SAFE_ENVS
     from scripts.phase_snapshot import _git_sha, _names
+    from src.utils.aws_clients import get_dynamo_table, get_s3
     from src.utils.storage import S3Storage
 
     if args.env not in SAFE_ENVS:
@@ -280,11 +281,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     aws = {
         "env": args.env,
         "bucket": bucket,
-        "s3": boto3.client("s3", region_name=args.region),
+        "s3": get_s3(region=args.region),
         "ecs": boto3.client("ecs", region_name=args.region),
-        "table": boto3.resource("dynamodb", region_name=args.region).Table(
-            _names(args.env)[1]
-        ),
+        "table": get_dynamo_table(_names(args.env)[1], region=args.region),
     }
     opts = {"apply": args.apply, "report": args.report, "git_sha": _git_sha()}
     return run_plan(storage, opts, aws)

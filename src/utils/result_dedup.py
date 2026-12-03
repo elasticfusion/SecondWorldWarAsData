@@ -22,9 +22,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import date
 from typing import Any, Dict, List
 
+from src.utils.clock import utc_today_iso
 from src.utils.url_hygiene import clean_url
 
 logger = logging.getLogger(__name__)
@@ -49,10 +49,6 @@ DEDUP_FIELDS: Dict[str, Dict[str, str]] = {
 }
 
 _MAX_HISTORY = 20  # cap per-entry observation log so it can't grow unbounded
-
-
-def _today() -> str:
-    return date.today().isoformat()
 
 
 def _entry_url(entry: Any) -> str:
@@ -106,14 +102,14 @@ def _observe(entry: dict, source: str = "", http_status: Any = None) -> None:
     hist = entry.get("history")
     if not isinstance(hist, list):
         hist = []
-    obs = {"checked_at": _today()}
+    obs = {"checked_at": utc_today_iso()}
     if source:
         obs["source"] = source
     if http_status is not None:
         obs["http_status"] = http_status
     hist.append(obs)
     entry["history"] = hist[-_MAX_HISTORY:]
-    entry["checked_at"] = _today()
+    entry["checked_at"] = utc_today_iso()
 
 
 def _dedup_list(items: List[Any], ident: str) -> List[Any]:

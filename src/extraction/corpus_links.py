@@ -30,12 +30,13 @@ Marking the bibliography entry as in the corpus is still open (TODO, Group 9).
 
 from __future__ import annotations
 
-import datetime as _dt
 import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from src.utils.clock import utc_now_iso
+from src.utils.text_utils import safe_path_segment
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,6 @@ logger = logging.getLogger(__name__)
 S3_PREFIX = "corpus-links"
 _LOCAL_DIR = Path("output/_corpus_links")
 INGEST_LIST = "ingest-list.json"
-_SAFE = re.compile(r"[^A-Za-z0-9._-]")
 _MAX_CITATIONS = 5000  # per (volume, book): far above any real book
 
 
@@ -53,14 +53,10 @@ def _store() -> Any:
     return find_pages.data_bucket_storage(S3_PREFIX, _LOCAL_DIR)
 
 
-def _safe(name: Any) -> str:
+def _segment(name: Any) -> str:
     """A name safe as one path segment (volume keys and slugs already are; anything else is
     reduced to the safe characters, never a separator)."""
-    return _SAFE.sub("_", str(name or ""))[:120].strip("._") or "_"
-
-
-def _now() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).isoformat()
+    return safe_path_segment(name, "_", 120, strip="._", collapse=False)
 
 
 _IBIBLIO_HOSTS = ("www.ibiblio.org", "ibiblio.org")
@@ -169,7 +165,7 @@ def _write_book(
         )
     _write(
         store,
-        f"volumes/{_safe(book)}.json",
+        f"volumes/{_segment(book)}.json",
         {
             "book": book,
             "volume": own,
@@ -179,7 +175,7 @@ def _write_book(
             "edition": info.get("edition") or None,
             "copyright_date": info.get("copyright_date") or None,
             "chapters": _chapter_pages(chapters),
-            "at": _now(),
+            "at": utc_now_iso(),
         },
     )
     return own
@@ -216,13 +212,13 @@ def _write_citations(
         )
     _write(
         store,
-        f"citations/{_safe(vol)}/{_safe(book)}.json",
+        f"citations/{_segment(vol)}/{_segment(book)}.json",
         {
             "volume": vol,
             "volume_index_url": volume_index_url(str(cites[0]["to_url"] or ""), vol),
             "cited_by_book": book,
             "citations": cites[:_MAX_CITATIONS],
-            "at": _now(),
+            "at": utc_now_iso(),
         },
     )
     return min(len(cites), _MAX_CITATIONS)
@@ -280,8 +276,8 @@ def _chapter_pages(chapters: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def _drop_stale(store: Any, book: str, cited: set) -> None:
     """Remove this book's citation files for volumes it no longer cites."""
-    name = f"{_safe(book)}.json"
-    keep = {_safe(v) for v in cited}
+    name = f"{_segment(book)}.json"
+    keep = {_segment(v) for v in cited}
     for path in _list(store, "citations"):
         parts = path.split("/")
         if len(parts) >= 2 and parts[-1] == name and parts[-2] not in keep:
@@ -366,7 +362,7 @@ def build_ingest_list(
     )
     pending = sum(1 for v in ordered if v["status"] == "pending")
     result = {
-        "built_at": _now(),
+        "built_at": utc_now_iso(),
         "pending": pending,
         "held": len(ordered) - pending,
         "partial": bool(failed),  # some records could not be read this run
@@ -519,7 +515,7 @@ def link_for(
             "at"
         ),  # when the defining copy's record was last written
         "supporting_copies": supporting,
-        "linked_at": _now(),
+        "linked_at": utc_now_iso(),
     }
 
 
@@ -543,13 +539,13 @@ def write_links(
     for citing, links in by_citing.items():
         if _write(
             store,
-            f"links/{_safe(citing)}.json",
-            {"citing_book": citing, "links": links, "built_at": _now()},
+            f"links/{_segment(citing)}.json",
+            {"citing_book": citing, "links": links, "built_at": utc_now_iso()},
         ):
             counts["links"] += len(links)
             counts["chapter"] += sum(1 for k in links if k["match"] == "chapter")
     if not partial:
-        _drop_stale_links(store, {_safe(b) for b in by_citing})
+        _drop_stale_links(store, {_segment(b) for b in by_citing})
     logger.info(
         "OBSERV corpus_links.links built=%d to_chapter=%d to_volume_only=%d books=%d",
         counts["links"],

@@ -28,7 +28,6 @@ re-examination rather than silently skip.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
@@ -36,6 +35,8 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from src.utils import service_outage
+from src.utils.hashing import sha256_hex
+from src.utils.record_lock import condition_failed
 from src.utils.url_hygiene import clean_url
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,7 @@ def _obs(event: str, where: str, exc: Exception, note: str) -> None:
 
 
 def _url_key(clean: str) -> str:
-    return f"{_KEY_PREFIX}{hashlib.sha256(clean.encode('utf-8')).hexdigest()}"
+    return f"{_KEY_PREFIX}{sha256_hex(clean)}"
 
 
 def _domain_key(clean: str) -> str:
@@ -124,36 +125,6 @@ def _excludedomain_key(host: str) -> str:
     return f"{_EXCLUDE_DOMAIN_PREFIX}{_host_of(host)}"
 
 
-def _resolve_table():
-    """DynamoDB table handle for the CURRENT runtime, or None.
-
-    The exclusion WRITE path runs in the review Lambda, where config.aws.enabled is NOT set
-    (it is only flipped on inside ECS). When genuinely in Lambda (AWS reserved env
-    AWS_LAMBDA_FUNCTION_NAME) resolve from CACHE_TABLE; otherwise defer to the config-driven
-    _table() (ECS/CLI/tests, which returns None in local/test). Fail-safe: any error -> None.
-    """
-    import os
-
-    in_lambda = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
-    name = os.environ.get("CACHE_TABLE", "").strip()
-    if in_lambda and name:
-        try:
-            import boto3
-
-            region = os.environ.get("AWS_REGION", "us-east-1")
-            return boto3.resource("dynamodb", region_name=region).Table(name)
-        except Exception as e:  # noqa: BLE001
-            _obs(
-                "table_unavailable",
-                "resolve_cache_table",
-                e,
-                "the review Lambda cannot reach CACHE_TABLE, so domain exclusions are not "
-                "applied; check the CACHE_TABLE env var and the Lambda role's DynamoDB access",
-            )
-            return None
-    return _table()
-
-
 def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> bool:
     """Persist a SITE-level exclusion (the whole domain is skipped on search/re-search), cross-run.
 
@@ -162,7 +133,7 @@ def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> b
     host = _host_of(url_or_host)
     if not host:
         return False
-    table = _resolve_table()
+    table = _table()
     if table is None:
         return False
     try:
@@ -201,7 +172,7 @@ def is_domain_excluded(url_or_host: str) -> bool:
     host = _host_of(url_or_host)
     if not host:
         return False
-    table = _resolve_table()
+    table = _table()
     if table is None:
         return False
     try:
@@ -214,17 +185,12 @@ def is_domain_excluded(url_or_host: str) -> bool:
 
 
 def _table():
-    """DynamoDB table handle (dev-wwii-api-cache), or None (local/test)."""
+    """The cache table in AWS mode (CACHE_TABLE set, aws.enabled, or a Lambda), else None
+    (local/test): ``aws_clients.cache_table_or_none``, the one predicate."""
     try:
-        from src.utils.config import load_config
-        from src.utils.aws_clients import get_dynamo_table
+        from src.utils.aws_clients import cache_table_or_none
 
-        aws = load_config().get("aws", {})
-        if not aws.get("enabled"):
-            return None
-        name = aws.get("cache_table", "dev-wwii-api-cache")
-        region = aws.get("region", "us-east-1")
-        return get_dynamo_table(name, region=region)
+        return cache_table_or_none()
     except Exception as e:  # noqa: BLE001
         _obs(
             "table_unavailable",
@@ -360,7 +326,7 @@ def claim(url: str) -> bool:
         _stamp_domain(table, clean, now)
         return True
     except Exception as e:  # noqa: BLE001
-        if not _is_conditional_failure(e):
+        if not condition_failed(e):
             # transient (throttle/5xx/timeout) — NOT a lost claim: the URL is deferred to the next
             # run, and a DynamoDB outage that lasts stops the run (task 1.2f, service_outage)
             service_outage.dynamodb_failed("url_claim", e)
@@ -387,7 +353,7 @@ def claim(url: str) -> bool:
             logger.info("Reclaimed stale in_progress URL claim: %s", clean)
             return True
         except Exception as e:  # noqa: BLE001
-            if not _is_conditional_failure(e):
+            if not condition_failed(e):
                 # not a lost race: a throttle/5xx/timeout. Deferred to the next run, counted.
                 service_outage.dynamodb_failed("url_claim", e)
                 _obs(
@@ -399,19 +365,6 @@ def claim(url: str) -> bool:
                 )
             return False  # condition failed: another task reclaimed first
     return False
-
-
-def _is_conditional_failure(e: Exception) -> bool:
-    """True iff the exception is a DynamoDB ConditionalCheckFailed (record already
-    exists / optimistic-lock mismatch) — distinguished from a transient error so a
-    throttle/5xx is never misread as 'claim lost'. Typed-first (botocore ClientError
-    error Code), name-fallback for test doubles."""
-    from src.utils.record_lock import condition_failed
-
-    try:
-        return condition_failed(e) or "ConditionalCheckFailed" in type(e).__name__
-    except Exception:  # noqa: BLE001 - a malformed response attribute: judge by name
-        return "ConditionalCheckFailed" in type(e).__name__
 
 
 def _stamp_domain(table, clean: str, now: int) -> None:
@@ -492,7 +445,7 @@ def release(url: str) -> bool:
     except (
         Exception
     ) as e:  # noqa: BLE001 - not in_progress (or a transient error): nothing to do
-        if not _is_conditional_failure(e):
+        if not condition_failed(e):
             logger.warning(
                 "url claim release failed for %s: %s", clean, type(e).__name__
             )

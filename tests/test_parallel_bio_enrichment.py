@@ -9,11 +9,9 @@ rate limiter so politeness holds across threads.
 All network is mocked — these tests make NO real calls.
 """
 
-import logging
 import threading
 import time
 
-import pytest
 
 import src.extraction.bio_enrich_parallel as BP
 import src.extraction.people as P
@@ -197,11 +195,10 @@ def test_persists_serially_for_all_successes(tmp_path, monkeypatch):
 
     monkeypatch.setattr(P, "_extract_people_for_sub_event", fake_extract)
     monkeypatch.setattr(P, "_check_if_processed", lambda *a, **k: False)
-    monkeypatch.setattr(P, "_load_book_metadata", lambda *a, **k: ("b", "a", "s"))
+    monkeypatch.setattr(P, "load_book_metadata", lambda *a, **k: ("b", "a", "s"))
     monkeypatch.setattr(P, "_record_recall_gaps_safe", lambda *a, **k: None)
     monkeypatch.setattr(P, "_mark_event_processed", lambda *a, **k: None)
-    monkeypatch.setattr(P, "observe_yield", lambda *a, **k: None)
-    monkeypatch.setattr(P, "warn_all_subevents_empty", lambda *a, **k: None)
+    monkeypatch.setattr(P, "observe_extraction", lambda *a, **k: None)
     monkeypatch.setattr(P, "_mint_person_ids", lambda person, pid: None)
 
     # Force the parallel path on.
@@ -297,7 +294,6 @@ def test_wikipedia_rate_limit_bounds_concurrent_rate(monkeypatch):
 
     real_sleep = time.sleep
     slept = []
-    orig_time = time.time
     fake_now = {"t": 1000.0}
 
     monkeypatch.setattr(EB, "search_wikipedia", sw)  # keep same object
@@ -432,7 +428,7 @@ def _run_extract_once(tmp_path, monkeypatch, parallel, fetch):
 
     # Seed the on-disk already-enriched record + index (what the serial path merges
     # into and gates on). Plain JSON write keeps the test hermetic.
-    name_key = P._normalize_name(_ENRICHED_ON_DISK["name"])
+    name_key = P.normalize_name(_ENRICHED_ON_DISK["name"])
     filename = "eisenhower.json"
     (people_dir / filename).write_text(json.dumps(_ENRICHED_ON_DISK))
     (people_dir / "index.json").write_text(json.dumps({name_key: filename}))
@@ -455,11 +451,10 @@ def _run_extract_once(tmp_path, monkeypatch, parallel, fetch):
         P, "_extract_people_for_sub_event", lambda *a, **k: [dict(raw_person)]
     )
     monkeypatch.setattr(P, "_check_if_processed", lambda *a, **k: False)
-    monkeypatch.setattr(P, "_load_book_metadata", lambda *a, **k: ("b", "a", "s"))
+    monkeypatch.setattr(P, "load_book_metadata", lambda *a, **k: ("b", "a", "s"))
     monkeypatch.setattr(P, "_record_recall_gaps_safe", lambda *a, **k: None)
     monkeypatch.setattr(P, "_mark_event_processed", lambda *a, **k: None)
-    monkeypatch.setattr(P, "observe_yield", lambda *a, **k: None)
-    monkeypatch.setattr(P, "warn_all_subevents_empty", lambda *a, **k: None)
+    monkeypatch.setattr(P, "observe_extraction", lambda *a, **k: None)
     # Deterministic id mint (the on-disk record already has a PersonID; merge keeps it).
     monkeypatch.setattr(P, "_mint_person_ids", lambda person, pid: None)
 

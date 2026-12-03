@@ -21,13 +21,13 @@ places and dates it shows to their entity records is the next step (TODO, Group 
 
 from __future__ import annotations
 
-import datetime as _dt
 import json
 import logging
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.utils.clock import utc_now_iso
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -113,7 +113,7 @@ def provenance(
         "kind": kind,
         "model": model or None,
         "request_id": request_id or None,
-        "checked_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "checked_at": utc_now_iso(),
         "image_url": (image_url or "")[:2000] or None,
         "found_in": found_in or None,
     }

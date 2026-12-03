@@ -255,12 +255,12 @@ def test_equipment_media_search_failures_are_counted(caplog):
 
 
 def test_weather_unreadable_registry_fails_loud_not_empty(caplog, tmp_path):
-    from src.extraction import weather_central as wc
+    from src.extraction._entity_common import load_processed_registry
 
     (tmp_path / ".processed_events.json").write_text("{not json")
     with caplog.at_level(logging.INFO), pytest.raises(RuntimeError):
-        wc._load_weather_processed(tmp_path)
-    _assert_error(caplog, "weather.processed_registry_unreadable", "Restore it from S3")
+        load_processed_registry(tmp_path, "weather")
+    _assert_error(caplog, "record.corrupt", "Restore it from S3")
 
 
 def test_weather_place_index_failure_is_observed(caplog, tmp_path):
@@ -394,7 +394,7 @@ def test_batch_corrupt_indexed_entity_is_observe_error(caplog, tmp_path):
 
 
 def test_batch_unreadable_index_is_observe_error(caplog, tmp_path):
-    from src.extraction import batch_parallel as bp
+    from src.extraction._entity_common import load_json_index
 
     f = tmp_path / "index.json"
     f.write_text("{bad")
@@ -402,9 +402,9 @@ def test_batch_unreadable_index_is_observe_error(caplog, tmp_path):
 
     with caplog.at_level(logging.INFO):
         with pytest.raises(EntityIndexIncomplete):
-            bp._load_index(f, "people")
-    _assert_error(caplog, "entity_index.load_failed", "duplicate")
-    assert bp._load_index(tmp_path / "none.json", "people") == {}
+            load_json_index(f, "people")
+    _assert_error(caplog, "record.corrupt", "duplicate")
+    assert load_json_index(tmp_path / "none.json", "people") == {}
 
 
 def test_batch_relationship_unreadable_endpoint_is_counted(caplog, tmp_path):

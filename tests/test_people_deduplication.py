@@ -6,8 +6,8 @@ from src.extraction.people import (
     _deduplicate_units,
     _normalize_rank,
     _normalize_branch,
-    _normalize_name,
 )
+from src.utils.text_utils import normalize_name as _normalize_name
 
 
 def test_deduplicate_ranks_prefers_dated():

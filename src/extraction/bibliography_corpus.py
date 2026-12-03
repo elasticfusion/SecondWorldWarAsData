@@ -21,11 +21,12 @@ record changes.
 
 from __future__ import annotations
 
-import datetime as _dt
 import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from src.utils.clock import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +153,7 @@ def mark_held(
     index, marked = _index(bib_dir)
     marks, counts = match_links(noted, index)
     counts["narrative"] = len(links) - len(noted)
-    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    now = utc_now_iso()
     result = {"written": 0, "cleared": 0, "blocked": 0}
     for f, mark in marks.items():
         _update(f, mark, now, result)

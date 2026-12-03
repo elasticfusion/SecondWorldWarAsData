@@ -4,6 +4,9 @@
 # aggressive caching, and limits external searches.
 # Use when: processing new books in production, budgets are tight.
 
+# Environment (not a setting here): WIKIMEDIA_CONTACT = an email or public project URL, sent in the
+# User-Agent of Wikipedia/Wikimedia requests (Wikimedia's User-Agent policy); see README.md.
+
 paths:
   content_root: "contentrepository"
   output_root: "output"

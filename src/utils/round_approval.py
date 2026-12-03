@@ -16,6 +16,7 @@ import re
 import time
 from typing import Any, Optional
 
+from src.utils.aws_clients import cache_table_or_none, get_dynamo_table
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -25,15 +26,14 @@ MAX_EXTRA = 100
 
 
 def _table() -> Optional[Any]:
-    name = os.environ.get("CACHE_TABLE", "")
-    if not name:
-        return None  # no AWS table (local run): no approvals
-    import boto3
-
-    dynamodb: Any = boto3.resource(
-        "dynamodb", region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-    )
-    return dynamodb.Table(name)
+    """The cache table, or None for a local run (no AWS table: no approvals). An operator running
+    scripts/approve_batch_rounds.py names the table with CACHE_TABLE: that explicit choice is
+    honoured from a terminal too (unlike the pipeline's aws_mode, which a stray CACHE_TABLE must
+    not switch on)."""
+    name = os.environ.get("CACHE_TABLE", "").strip()
+    if name:
+        return get_dynamo_table(name)
+    return cache_table_or_none()
 
 
 SCOPE_RE = re.compile(r"^[A-Za-z0-9._,-]{1,150}$")

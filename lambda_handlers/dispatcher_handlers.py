@@ -16,12 +16,21 @@ import os
 
 import boto3
 
+from src.utils.record_lock import condition_failed
+from src.utils.aws_clients import (
+    cache_table_name,
+    data_bucket,
+    get_aws_region,
+    get_dynamo_table,
+    get_s3,
+)
+
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 ENV_NAME = os.getenv("ENV_NAME", "dev")
-REGION = os.getenv("AWS_REGION", "us-east-1")
-CACHE_TABLE = os.getenv("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
+REGION = get_aws_region()
+CACHE_TABLE = cache_table_name()
 
 # Fargate on-demand vCPU quota code (§5.1). Soft, raisable.
 _FARGATE_VCPU_QUOTA = "L-3032A538"
@@ -45,7 +54,7 @@ _PHASE_TASK_DEF = {
 
 
 def _table():
-    return boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    return get_dynamo_table(CACHE_TABLE, region=REGION)
 
 
 def _claim_doc(table, cache_key: str, current_status: str) -> bool:
@@ -67,7 +76,9 @@ def _claim_doc(table, cache_key: str, current_status: str) -> bool:
             },
         )
         return True
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         return False
 
 
@@ -146,8 +157,8 @@ def enumerate_pending(_event, _context):
         from src.dedup import reset_review_status
 
         reset_review_status(
-            boto3.client("s3", region_name=REGION),
-            os.environ.get("S3_BUCKET", ""),
+            get_s3(region=REGION),
+            data_bucket(),
             "dispatcher",
         )
     # FIFO by doc_id (arrival/enumeration order); stable + predictable (§8).

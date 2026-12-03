@@ -41,6 +41,7 @@ from typing import Protocol
 import boto3
 
 from src.ingestion.review_reject import reject_to_review
+from src.utils.aws_clients import get_aws_region, is_s3_not_found
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +174,7 @@ def freeze_submitter(
             key,
         )
         return
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     marker = f"quarantine/frozen/{identity}.json"
     body = json.dumps(
         {
@@ -253,7 +254,7 @@ def scan_and_gate(
     Never raises — any internal failure fails closed (quarantine), so ingestion
     cannot be stalled by this gate but also cannot advance an unscanned binary.
     """
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     binaries = select_binary_keys(keys)
     non_binary = [k for k in keys if k not in set(binaries)]
     outcome = AvOutcome(scanned=bool(binaries), clean_keys=list(non_binary))
@@ -627,8 +628,7 @@ def was_infected(s3_client, bucket: str, prod_key: str) -> bool:
         s3_client.head_object(Bucket=bucket, Key=infected_marker(prod_key))
         return True
     except Exception as e:  # noqa: BLE001 - classified below
-        code = str(getattr(e, "response", {}).get("Error", {}).get("Code", ""))
-        if code not in ("404", "NoSuchKey", "NotFound"):
+        if not is_s3_not_found(e):
             from src.utils.observe import observe_warn_counted
 
             observe_warn_counted(
@@ -638,7 +638,7 @@ def was_infected(s3_client, bucket: str, prod_key: str) -> bool:
                 every=100,
                 note="the infected-file marker could not be read: infected photos may stay on "
                 "their records. Check the task role's s3:GetObject/ListBucket on av-scan/",
-                err=code or type(e).__name__,
+                err=type(e).__name__,
             )
         return False
 
@@ -721,7 +721,7 @@ def scan_staged_binaries(
     """Drain-and-disposition a batch of staged (unscanned/) binaries through the SAME scanner, then
     three-zone disposition each (clean->prod / infected->quarantine/ / unscannable->stay). Never
     raises (fail-closed). Caller handles chunking + the single-drainer lock."""
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     # Defense-in-depth: only staged keys, and reject any traversal-ish segment. Keys come from our
     # own download stager today (trusted), but a crafted "unscanned/../x" could produce an odd prod
     # key on promotion — refuse it loudly rather than disposition it.
@@ -772,12 +772,6 @@ def _list_unscanned_keys(s3_client, bucket: str) -> list:
     return keys
 
 
-def _s3_missing(e: BaseException) -> bool:
-    """True for an S3 "no such key" (404) error: an expected absence, not a failure."""
-    code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
-    return str(code) in ("404", "NoSuchKey", "NotFound")
-
-
 def _acquire_drain_lock(s3_client, bucket: str) -> bool:
     """Single-drainer S3 lock: conditional-ish put of a lock marker. If a FRESH marker exists,
     another drainer holds it -> skip (return False, loud). A marker older than the TTL is stale and
@@ -797,7 +791,7 @@ def _acquire_drain_lock(s3_client, bucket: str) -> bool:
             "OBSERV av.drain_lock_stale age_s=%d status=warn (reclaiming)", int(age)
         )
     except Exception as e:  # noqa: BLE001 - no marker (expected) -> acquire; else said
-        if not _s3_missing(e):
+        if not is_s3_not_found(e):
             from src.utils.observe import observe_warn
 
             observe_warn(

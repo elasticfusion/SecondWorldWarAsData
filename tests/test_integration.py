@@ -1,21 +1,15 @@
 """Integration tests for JSON validation system."""
 
 import json
-import tempfile
-from pathlib import Path
 
-import pytest
 
-from src.json_schemas import (
+from src.json_schemas import EVENT_SCHEMA
+from tests.legacy_json_schemas import (
     CASUALTIES_SCHEMA,
     DATE_SCHEMA,
     EQUIPMENT_SCHEMA,
-    EVENT_SCHEMA,
     MAP_SCHEMA,
-    PEOPLE_GROUPS_SCHEMA,
     PEOPLE_SCHEMA,
-    PLACE_SCHEMA,
-    SUPPLEMENTAL_SCHEMA,
 )
 from src.utils.json_validator import (
     get_validation_stats,
@@ -28,7 +22,6 @@ from src.utils.json_validator import (
 from src.utils.schema_evolution import (
     detect_schema_version,
     generate_migration_report,
-    migrate_data,
     migrate_file,
     register_migration,
     scan_versions,

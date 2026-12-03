@@ -4,30 +4,41 @@ import hashlib
 import json
 import logging
 import threading
-from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import ulid
 from pydantic import BaseModel, Field, field_validator
 
-from src.utils.entity_records import merge_mentions
-from src.grok_client import for_chapter_book
-from src.grok_client import GrokClient, BatchModeCollecting, current_book
+from src.extraction._entity_common import (
+    load_processed_registry,
+    save_processed_registry,
+)
+from src.grok_client import (
+    BatchModeCollecting,
+    GrokClient,
+    current_book,
+    for_chapter_book,
+)
+from src.schemas import entity_version as _entity_version
+from src.utils.clock import utc_now_iso, utc_today_iso
+from src.utils.entity_records import load_record, merge_mentions
+from src.utils.file_lock import locked_json
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_error,
     observe_warn,
     observe_warn_counted,
 )
-from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
 # Schema version this module targets — derived from the central per-entity map.
-from src.schemas import entity_version as _entity_version
 
 SCHEMA_TARGET = _entity_version("equipment")
 
@@ -453,16 +464,11 @@ def _load_json_files(
     for json_file in directory.glob("*.json"):
         if json_file.name in skip_files:
             continue
-        try:
-            with open(json_file, encoding="utf-8") as f:
-                data = json.load(f)
-                results.append((json_file, data))
-        except (json.JSONDecodeError, KeyError) as e:
-            logger.warning("Failed to load %s: %s", json_file.name, e)
+        data = load_record(json_file, "equipment")  # corrupt: alerted once per file
+        if data is None:
             dropped += 1
-        except Exception as e:
-            logger.warning("Skipping %s: %s", json_file.name, e)
-            dropped += 1
+            continue
+        results.append((json_file, data))
 
     if dropped > 0:
         logger.warning(
@@ -575,15 +581,13 @@ def load_equipment_index(equipment_dir: Path) -> Dict[str, Path]:
     for eq_file in sorted(equipment_dir.glob("*.json")):
         if eq_file.name in ("index.json", ".processed_events.json"):
             continue
-        try:
-            with open(eq_file, encoding="utf-8") as file_handle:
-                eq_data = json.load(file_handle)
-                if "common_name" in eq_data:
-                    index[eq_data["common_name"]] = eq_file
-                if eq_data.get("canonical_name"):
-                    canonical.setdefault(eq_data["canonical_name"], eq_file)
-        except Exception as e:
-            logger.warning("Failed to load equipment file %s: %s", eq_file.name, e)
+        eq_data = load_record(eq_file, "equipment")  # corrupt: alerted once per file
+        if eq_data is None:
+            continue
+        if "common_name" in eq_data:
+            index[eq_data["common_name"]] = eq_file
+        if eq_data.get("canonical_name"):
+            canonical.setdefault(eq_data["canonical_name"], eq_file)
 
     for name, eq_file in canonical.items():
         index.setdefault(
@@ -796,7 +800,6 @@ def _apply_wikipedia_text_extract(
 
     Returns (text, url) to ground the description, or None. Raises _SourceDeferred when
     Wikipedia could not be reached (the record is NOT stamped, so it is retried)."""
-    from datetime import date
 
     if equipment_data.get("wikipedia_checked_at"):
         return _stored_wikipedia_text(equipment_data)
@@ -804,7 +807,7 @@ def _apply_wikipedia_text_extract(
     result = _lookup_wikipedia_text(common_name)
     if result is None:
         raise _SourceDeferred(f"wikipedia: {common_name}")  # unknown, not a miss: retry
-    equipment_data["wikipedia_checked_at"] = date.today().isoformat()
+    equipment_data["wikipedia_checked_at"] = utc_today_iso()
     if not result.get("extract"):
         return None
     return _keep_if_wwii(
@@ -996,8 +999,8 @@ def _compute_image_hash(image_path) -> Optional[str]:
     if isinstance(image_path, (bytes, bytearray)):
         image_path = BytesIO(image_path)
     try:
-        from PIL import Image
         import imagehash
+        from PIL import Image
 
         # Decompression-bomb defense: imagehash.average_hash fully decodes the raster, so cap decoded
         # pixels (a bomb file on disk would otherwise expand uncapped here).
@@ -1043,7 +1046,7 @@ def _extract_image_urls_from_page(
         # Fetch page content. page_url is UNTRUSTED (wiki/search-derived), so route through
         # fetch_text_safe (SSRF-safe: clean_url + DNS-rebind resolve-check + no redirects + cap).
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": BROWSER_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.5",
             "Accept-Encoding": "gzip, deflate, br",
@@ -1359,15 +1362,15 @@ def _best_fuzzy_candidate(name_lower, equipment_index):
     for existing_name, eq_file in equipment_index.items():
         if is_vessel_key(existing_name):
             continue
-        try:
-            with open(eq_file, encoding="utf-8") as f:
-                eq_data = json.load(f)
-            for alt_name in eq_data.get("alternate_names", []):
-                ratio = SequenceMatcher(None, name_lower, alt_name.lower()).ratio()
-                if ratio > best_ratio:
-                    best_ratio, best_match = ratio, existing_name
-        except Exception:  # nosec B112
+        eq_data = load_record(
+            Path(eq_file), "equipment"
+        )  # corrupt: alerted once per file
+        if eq_data is None:
             continue
+        for alt_name in eq_data.get("alternate_names", []):
+            ratio = SequenceMatcher(None, name_lower, str(alt_name).lower()).ratio()
+            if ratio > best_ratio:
+                best_ratio, best_match = ratio, existing_name
     return best_match, best_ratio
 
 
@@ -1532,18 +1535,20 @@ def _merge_crew_accounts(existing: dict, equipment_data: dict) -> None:
 
 def _merge_related_equipment(existing: dict, equipment_data: dict) -> None:
     """Accumulate narrative-sourced related_equipment across mentions, deduped by
-    (relationship, lowercased name). New relationships are added; exact duplicates
+    (lowercased relationship, lowercased name). New relationships are added; exact duplicates
     collapse (conflicting/different relationships are all kept — each is traceable)."""
     incoming = equipment_data.get("related_equipment") or []
     if not incoming:
         return
     merged = list(existing.get("related_equipment") or [])
-    seen = {(r.get("relationship"), (r.get("name") or "").lower()) for r in merged}
-    for rel in incoming:
-        key = (rel.get("relationship"), (rel.get("name") or "").lower())
-        if key not in seen:
-            merged.append(rel)
-            seen.add(key)
+    _accumulate_deduped(
+        merged,
+        incoming,
+        lambda r: (
+            (r.get("relationship") or "").lower(),
+            (r.get("name") or "").lower(),
+        ),
+    )
     existing["related_equipment"] = merged
 
 
@@ -1558,7 +1563,6 @@ def _merge_into_existing(
     logger.debug("Merging mention into existing equipment: %s", matched_name)
 
     # Load existing
-    from src.utils.file_lock import locked_json
     from src.schemas.schema_contract import read_for_update
 
     with locked_json(eq_file) as (existing, save):
@@ -1586,7 +1590,7 @@ def _merge_into_existing(
                 _enrich_on_identity(existing, grok_client)
 
             # Stamp last-modified (equipment previously only set extracted_date on create).
-            existing["_last_updated"] = datetime.now(timezone.utc).date().isoformat()
+            existing["_last_updated"] = utc_today_iso()
 
             # Save
             save(existing)
@@ -1941,17 +1945,17 @@ def _create_new_equipment(
     # stamped (never re-enriched). Images: Phase 3 (vision-checked).
     _enrich_on_identity(equipment_data, grok_client)
 
-    equipment_id = str(ulid.new())
+    equipment_id = new_ulid()
     equipment_data["EquipmentID"] = equipment_id
     equipment_data["event_mentions"] = [new_mention]
-    equipment_data["extracted_date"] = datetime.now(timezone.utc).isoformat()
-    equipment_data["_last_updated"] = datetime.now(timezone.utc).date().isoformat()
+    equipment_data["extracted_date"] = utc_now_iso()
+    equipment_data["_last_updated"] = utc_today_iso()
 
     # Path-traversal guard (common_name is LLM-derived): harden + contain (write does
     # mkdir(parents=True)); fall back to the equipment ULID.
     from src.extraction.batch_parallel import (
-        _safe_entity_filename,
         _contained_entity_path,
+        _safe_entity_filename,
     )
 
     safe_name = common_name.replace(" ", "_").replace("/", "_")[:120]
@@ -2710,11 +2714,11 @@ def _build_mention(
 ) -> Dict[str, Any]:
     """Build equipment mention with all metadata."""
     sub_event = _find_sub_event(event_data, eq.paragraph_numbers)
-    mention_id = str(ulid.new())
+    mention_id = new_ulid()
     mention = {
         "MentionID": mention_id,
         "EventID": event_data["Event"]["EventID"],
-        "Sub_eventID": sub_event.get("Sub-eventID", str(ulid.new())),
+        "Sub_eventID": sub_event.get("Sub-eventID", new_ulid()),
     }
 
     # Add metadata and event names
@@ -3149,11 +3153,16 @@ def _persist_equipment_item(
 
 def _load_event_data(event_file: Path) -> Optional[Dict[str, Any]]:
     """Load and validate event data from file."""
-    try:
-        with open(event_file, encoding="utf-8") as f:
-            event_data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError) as e:
-        logger.error("Failed to load event file {event_file}: %s", e)
+    event_data = read_json(
+        event_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="equipment",
+        note=f"{event_file.name} cannot be read, so no equipment is extracted from it; repair "
+        "the file (re-run Phase 2 events for the chapter), then re-run the step",
+    )
+    if event_data is None:
+        logger.error("Failed to load event file %s (missing or unreadable)", event_file)
         return None
 
     if not _validate_event_data(event_data, event_file):
@@ -3176,7 +3185,7 @@ def _finalize_extraction(
             logger.warning("Failed to generate index: %s", e)
 
     processed[str(event_file)] = True
-    _save_processed_registry(output_dir, processed)
+    save_processed_registry(output_dir, "equipment", {str(event_file): True})
 
 
 def _link_supporting_units(
@@ -3236,11 +3245,10 @@ def _resolve_support_equipment_id(
             path = equipment_index.get(matched)
     if not path:
         return None
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f).get("EquipmentID")
-    except Exception:  # nosec B110 - best-effort link
-        return None
+    rec = load_record(
+        Path(path), "equipment"
+    )  # best-effort link; corrupt: alerted once
+    return rec.get("EquipmentID") if rec else None
 
 
 def _link_crew_accounts(
@@ -3366,7 +3374,7 @@ def _stub_mention(
         for k in _SOURCE_LOCATION_KEYS
         if source_mention.get(k) is not None
     }
-    mention["MentionID"] = str(ulid.new())
+    mention["MentionID"] = new_ulid()
     mention["original_text"] = original_text or source_mention.get("original_text")
     mention["context"] = f"named as related equipment ({relation or 'related'})"
     return mention
@@ -3385,11 +3393,11 @@ def _autocreate_minimal_equipment(
     identity (e.g. 'M26 Pershing') it is enriched on creation (Grokipedia/Wikipedia text;
     images come from Phase 3). Registers it in the index. Returns the EquipmentID."""
     try:
-        equipment_id = str(ulid.new())
+        equipment_id = new_ulid()
         record: Dict[str, Any] = {
             "EquipmentID": equipment_id,
             "common_name": name,
-            "extracted_date": datetime.now(timezone.utc).isoformat(),
+            "extracted_date": utc_now_iso(),
             # the mention that names it: a stub is traceable to its source like any record
             "event_mentions": [mention] if mention else [],
         }
@@ -3397,8 +3405,8 @@ def _autocreate_minimal_equipment(
         _enrich_on_identity(record, grok_client)
         # Path-traversal guard (name is LLM-derived): harden + contain; fall back to the ULID.
         from src.extraction.batch_parallel import (
-            _safe_entity_filename,
             _contained_entity_path,
+            _safe_entity_filename,
         )
 
         safe_name = name.replace(" ", "_").replace("/", "_")[:120]
@@ -3419,22 +3427,6 @@ def _autocreate_minimal_equipment(
     except Exception as e:  # noqa: BLE001 - best-effort; link falls back to name-only
         logger.warning("Could not auto-create related equipment '%s': %s", name, e)
         return None
-
-
-def _load_processed_registry(output_dir: Path) -> Dict[str, bool]:
-    """Load processed events registry."""
-    processed_registry = output_dir / ".processed_events.json"
-    if processed_registry.exists():
-        with open(processed_registry, encoding="utf-8") as f:
-            return json.load(f)
-    return {}
-
-
-def _save_processed_registry(output_dir: Path, processed: Dict[str, bool]) -> None:
-    """Save processed events registry."""
-    processed_registry = output_dir / ".processed_events.json"
-    with open(processed_registry, "w") as f:
-        json.dump(processed, f, indent=2)
 
 
 def _link_entity(
@@ -3568,31 +3560,14 @@ def _link_date_to_mention(
 
     # Add human-readable date
     date_file = output_root / "dates" / f"{dates_index[date_key]['DateID']}.json"
-    if date_file.exists():
-        with open(date_file, encoding="utf-8") as f:
-            date_data = json.load(f)
-            date_val = date_data.get("date_start") or date_data.get("date")
-            if date_val:
-                mention["date"] = date_val
+    date_data = load_record(
+        date_file, "equipment"
+    )  # missing / corrupt: skipped (alerted)
+    if date_data:
+        date_val = date_data.get("date_start") or date_data.get("date")
+        if date_val:
+            mention["date"] = date_val
     logger.debug("Linked to date %s", mention["DateID"])
-
-
-def _observe_equipment_yield(event_data: dict, produced: int) -> None:
-    """Emit the expected-yield baseline for equipment (fail-safe). Separates a starved event
-    (sub-events had no resolved fulltext) from a genuinely equipment-free section."""
-    try:
-        event_obj = event_data.get("Event", {}) if isinstance(event_data, dict) else {}
-        sub_events = event_obj.get("Sub-events", []) or []
-        event_id = event_obj.get("EventID", "") or "?"
-        observe_yield(
-            "equipment",
-            event_id,
-            len(sub_events),
-            count_nonempty_fulltext(event_data),
-            produced,
-        )
-    except Exception as e:  # noqa: BLE001 - observability must never break extraction
-        logger.debug("equipment yield observe skipped: %s", e)
 
 
 def _observe_equipment_items_dropped(extracted: int, persisted: int) -> None:
@@ -3693,7 +3668,7 @@ def extract_equipment_from_event(
 
     # Setup
     output_dir.mkdir(parents=True, exist_ok=True)
-    processed = _load_processed_registry(output_dir)
+    processed = load_processed_registry(output_dir, "equipment")
     if str(event_file) in processed:
         from src.utils.config import should_reprocess
 
@@ -3723,7 +3698,7 @@ def extract_equipment_from_event(
     )
     if not equipment_list:
         logger.info("  No equipment extracted")
-        _observe_equipment_yield(event_data, 0)
+        observe_extraction("equipment", event_data, 0)
         return []
 
     failures: List[Tuple[str, BaseException]] = []
@@ -3752,7 +3727,7 @@ def extract_equipment_from_event(
     _observe_equipment_items_dropped(len(equipment_list), len(modified_files))
     # yield MUST measure PERSISTED reality, not the pre-drop model list — the XChannel-8 false-OK
     # was produced=len(equipment_list)=7 while only 3 persisted (verdict=ok hid the 7->3 loss).
-    _observe_equipment_yield(event_data, len(modified_files))
+    observe_extraction("equipment", event_data, len(modified_files))
     return modified_files
 
 
@@ -3918,21 +3893,31 @@ def generate_equipment_index(equipment_dir: Path) -> None:
         if eq_file.name in ("index.json", ".processed_events.json"):
             continue
         try:
-            with open(eq_file, encoding="utf-8") as file_handle:
-                eq_data = json.load(file_handle)
-                index[eq_data["common_name"]] = eq_file.name
-        except Exception as e:
-            logger.warning("Failed to index %s: %s", eq_file.name, e)
+            eq_data = read_json(eq_file, default=None, on_corrupt=RAISE)
+            index[eq_data["common_name"]] = eq_file.name
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - one unreadable record must not stop the rebuild
+            observe_warn_counted(
+                "equipment",
+                "index_record_skipped",
+                key=(type(e).__name__,),
+                file=eq_file.name,
+                err=type(e).__name__,
+                note="an equipment record could not be read or has no common_name, so it is "
+                "missing from index.json; repair or delete the file and rebuild the index",
+            )
 
-    index_file = equipment_dir / "index.json"
-    with open(index_file, "w", encoding="utf-8") as file_handle:
-        json.dump(index, file_handle, indent=2, sort_keys=True)
+    # the rebuilt index replaces the old one, under the same lock as every other index writer
+    with locked_json(equipment_dir / "index.json") as (_, save):
+        save(dict(sorted(index.items())))
 
     logger.info("Generated index with %d equipment entries", len(index))
 
 
 if __name__ == "__main__":
     import sys
+
     from src.grok_client import GrokClient  # pylint: disable=reimported
 
     logging.basicConfig(level=logging.INFO)

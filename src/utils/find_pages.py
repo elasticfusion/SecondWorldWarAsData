@@ -21,7 +21,6 @@ so no photo reaches production unscanned.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import re
@@ -30,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.config import get_aws_region
+from src.utils.hashing import sha256_hex, sha256_tagged
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,7 @@ OPTIONAL_PAGE_FIELDS = ("page_links_removed",)
 
 def content_sha256(data: bytes) -> str:
     """``sha256:<hex>`` of the bytes (the digest format of the content-hash dedup)."""
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+    return sha256_tagged(data)
 
 
 def _bucket() -> str:
@@ -84,7 +85,7 @@ def _storage(prefix: str = S3_PREFIX, local_dir: Optional[Path] = None) -> Any:
     ):  # creating boto3 clients from several threads at once is not safe
         key = f"{bucket}|{prefix}"
         if key not in _STORES:
-            region = os.environ.get("AWS_REGION", "us-east-1")
+            region = get_aws_region()
             _STORES[key] = S3Storage(bucket=bucket, prefix=prefix, region=region)
         return _STORES[key]
 
@@ -107,7 +108,7 @@ def _url_path(url: str) -> Optional[str]:
     clean = clean_url(url)
     if not clean:
         return None
-    return f"urls/{hashlib.sha256(clean.encode('utf-8')).hexdigest()}.json"
+    return f"urls/{sha256_hex(clean)}.json"
 
 
 def _with_retry(what: str, write) -> bool:

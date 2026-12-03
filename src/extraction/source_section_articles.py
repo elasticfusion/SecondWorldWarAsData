@@ -21,18 +21,12 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date
 from typing import Any, Dict, List, Optional
 
-import requests
+from src.utils.clock import utc_today_iso
 
 logger = logging.getLogger(__name__)
 
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-_HEADERS = {"User-Agent": _UA}
 _WIKI_API = "https://en.wikipedia.org/w/api.php"
 _WIKI_LICENSE = "CC BY-SA 4.0"  # Wikipedia text license (stable, documented)
 _MAX_WIKI_TEXT = 6000  # bounded additive text, not the whole article
@@ -40,7 +34,7 @@ _MAX_REFERENCES = 200
 
 
 def _today() -> str:
-    return date.today().isoformat()
+    return utc_today_iso()
 
 
 # --- Wikipedia ---------------------------------------------------------------------------
@@ -86,34 +80,24 @@ def fetch_wikipedia_article(title: str, timeout: int = 20) -> Optional[Dict[str,
     hard miss (no such page / network error)."""
     if not title:
         return None
-    try:
-        from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+    from src.utils.wikimedia_client import wikimedia_json
 
-        resp = wikimedia_get(
-            "wikipedia",
-            _WIKI_API,
-            params={
-                "action": "parse",
-                "format": "json",
-                "page": title,
-                "prop": "text|externallinks",
-                "redirects": "1",
-            },
-            headers=_HEADERS,
-            timeout=timeout,
-            subject=title,
-            result_summary_fn=lambda r: f"parse-text status={r.status_code}",
-        )
-        if resp is TRANSIENT or resp.status_code != 200:
-            return None
-        data = resp.json()
-        if "error" in data:
-            return None
-        parse = data.get("parse") or {}
-        return _build_wiki_article_record(parse, title)
-    except (requests.RequestException, ValueError) as e:
-        logger.debug("wikipedia article fetch failed for %r: %s", title, e)
+    data = wikimedia_json(
+        "wikipedia",
+        _WIKI_API,
+        {
+            "action": "parse",
+            "page": title,
+            "prop": "text|externallinks",
+            "redirects": "1",
+        },
+        title,
+        timeout=timeout,
+        summary="parse-text",
+    )
+    if data is None:
         return None
+    return _build_wiki_article_record(data.get("parse") or {}, title)
 
 
 # --- Grokipedia (best-effort HTML scrape, no API) ----------------------------------------

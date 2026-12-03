@@ -25,6 +25,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from src.utils.http_pool import BROWSER_USER_AGENT
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_BLACKLIST = Path("config/domain_blacklist.yaml")
@@ -36,10 +38,7 @@ QUARANTINE_PREFIX = "bibliography/retrieved/pending_review"
 # human-paced rate limiting below. We identify as a normal browser, but we do
 # NOT hammer: one request per domain every few seconds, honoring Retry-After.
 BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": BROWSER_USER_AGENT,
     "Accept": (
         "text/html,application/xhtml+xml,application/xml;q=0.9,"
         "application/pdf,*/*;q=0.8"
@@ -149,7 +148,7 @@ def _download_to_quarantine(
     # resolved_host_is_safe (resolve + reject non-public IPs, DNS-rebinding). We do NOT rewrite url
     # to the normalized form (clean_url strips query params for dedup; a resource URL's query can be
     # significant). Redirects refused on the GETs below (a redirect can bounce to an internal addr).
-    from src.utils.url_hygiene import vet_url_for_fetch, _pinned_get
+    from src.utils.url_hygiene import _pinned_get, vet_url_for_fetch
 
     vet = vet_url_for_fetch(url, scope="source.download")
     if vet is None:

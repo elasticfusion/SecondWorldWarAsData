@@ -32,12 +32,12 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
-import boto3
 
 from lambda_handlers import _ui_common as ui_common
 from lambda_handlers._ui_common import UiError
 from src.ingestion.book_slug import is_safe_slug
 from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.aws_clients import data_bucket, get_s3
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -47,12 +47,12 @@ _json = ui_common.json_response
 
 def _s3():
     """Return an S3 client bound to the configured region."""
-    return boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+    return get_s3()
 
 
 def _bucket() -> str:
     """Return the data bucket name from the environment."""
-    return os.environ.get("S3_BUCKET", "")
+    return data_bucket()
 
 
 def _list_flagged_pages(s3, bucket: str) -> List[Dict[str, Any]]:

@@ -17,10 +17,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.ingestion import book_metadata
+from src.utils.config import get_aws_region
 from src.ingestion import ocr_publish as P
 
 logger = logging.getLogger(__name__)
@@ -267,9 +267,14 @@ def _mark_gap(s3: Any, bucket: str, book: str, pub: P.Publication, first: dict) 
         review_reject.clear_metadata_gap(s3, bucket, book)
         return
     meta_key, _ = chapter_keys(book, pub.chapters[0].number)
-    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
     review_reject.mark_metadata_gap(
-        s3, bucket, f"ocr-output/{book}/", book, region, fields=gaps, meta_key=meta_key
+        s3,
+        bucket,
+        f"ocr-output/{book}/",
+        book,
+        get_aws_region(),
+        fields=gaps,
+        meta_key=meta_key,
     )
 
 

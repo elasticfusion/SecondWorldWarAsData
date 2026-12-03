@@ -17,14 +17,12 @@ from typing import Any, Optional, Tuple
 
 import requests
 
+from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.http_text import response_text  # Grokipedia serves undeclared UTF-8
 
 logger = logging.getLogger(__name__)
 
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+_UA = BROWSER_USER_AGENT
 _HEADERS = {"User-Agent": _UA}
 
 

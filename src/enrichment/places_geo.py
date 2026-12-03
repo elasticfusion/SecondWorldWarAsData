@@ -29,11 +29,12 @@ This module is import-safe and side-effect-free until a caller invokes
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from src.utils.geo import bounding_box, map_urls
 
 logger = logging.getLogger(__name__)
 
@@ -74,26 +75,6 @@ class PlaceGeoReport:
             "non_settlement": sorted(self.non_settlement),
             "outliers": self.outliers,
         }
-
-
-def _bounding_box(lat: float, lon: float) -> Dict[str, float]:
-    """Return a ~100km bounding box around a coordinate (matches extractor)."""
-    return {
-        "north": round(lat + 0.9, 4),
-        "south": round(lat - 0.9, 4),
-        "east": round(lon + 0.9, 4),
-        "west": round(lon - 0.9, 4),
-    }
-
-
-def _map_urls(lat: float, lon: float) -> Dict[str, str]:
-    """Return map-service URLs for a coordinate (matches extractor)."""
-    return {
-        "google_maps": f"https://www.google.com/maps?q={lat},{lon}",
-        "openstreetmap": (
-            f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}&zoom=12"
-        ),
-    }
 
 
 def _coords(place: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
@@ -141,10 +122,10 @@ def enrich_place(place: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
         return place, changes
 
     if not place.get("bounding_box"):
-        place["bounding_box"] = _bounding_box(lat, lon)
+        place["bounding_box"] = bounding_box(lat, lon)
         changes.append("derived")
     if not place.get("map_urls"):
-        place["map_urls"] = _map_urls(lat, lon)
+        place["map_urls"] = map_urls(lat, lon)
         if "derived" not in changes:
             changes.append("derived")
 

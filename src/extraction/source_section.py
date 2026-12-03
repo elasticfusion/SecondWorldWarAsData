@@ -12,17 +12,15 @@ sub-event signal). The operation derivation + Grok/Wiki fetch (also Phase 2) are
 subsequent increments.
 """
 
+import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import logging
-from datetime import date
-
-import ulid
-
 from src.grok_client import for_chapter_book
 from src.schemas import entity_version, inject_metadata
+from src.utils.clock import utc_today_iso
 from src.utils.file_lock import write_json_with_lock
+from src.utils.ids import new_ulid
 
 # This module is the contract writer for the source_section entity: the version of the
 # schema it targets must equal the entity's current version (enforced by the target guard).
@@ -60,7 +58,7 @@ def build_source_section(
     if not event_id:
         return None
     record = {
-        "SourceSectionID": str(ulid.new()),
+        "SourceSectionID": new_ulid(),
         "section_title": _coerce_section_title(event_data.get("Chapter")),
         "section_summary": None,  # synthesized with the operation label in the LLM pass
         "source": source,
@@ -247,7 +245,7 @@ def fetch_section_articles(record: Dict[str, Any]) -> bool:
         return False
     operation = record.get("operation")
     # Stamp the gate marker up front so a miss (or no-operation) is never re-attempted.
-    record["wikipedia_checked_at"] = date.today().isoformat()
+    record["wikipedia_checked_at"] = utc_today_iso()
     if not operation:
         return True
     from src.extraction.source_section_articles import fetch_reference_articles
@@ -313,7 +311,6 @@ def enrich_all_source_sections(
     """Separate Phase-2 pass: for each event section, find-or-create its source_section record,
     derive section_summary + operation via one LLM call, and native-commit. Returns the count
     enriched. Fail-safe per section (one failure never aborts the pass)."""
-    import json as _json
 
     enriched = 0
     attempted = 0

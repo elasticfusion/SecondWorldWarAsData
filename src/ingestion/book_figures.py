@@ -623,13 +623,13 @@ def _read_local(key: str) -> Optional[bytes]:
 
 
 def _read_s3(key: str) -> Optional[bytes]:
-    bucket = os.environ.get("S3_BUCKET", "")
+    from src.utils.aws_clients import s3_and_bucket
+
+    s3, bucket = s3_and_bucket()
     if not bucket:
         return None
-    import boto3
-
     try:
-        resp = boto3.client("s3").get_object(Bucket=bucket, Key=key)
+        resp = s3.get_object(Bucket=bucket, Key=key)
         return resp["Body"].read(_MAX_FIGURE_BYTES + 1)
     except Exception as e:  # noqa: BLE001 - a missing figure is reported by the caller
         logger.debug("figure read failed %s: %s", key, e)

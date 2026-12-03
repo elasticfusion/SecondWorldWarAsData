@@ -11,12 +11,12 @@ Requires OpenSERP service running (ECS Fargate or localhost:7001).
 
 import contextlib
 import contextvars
+import datetime as _dt
 import functools
 import json
 import logging
 import os
 import threading
-import datetime as _dt
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
@@ -25,6 +25,7 @@ import requests
 from src.grok_client import BatchModeCollecting
 from src.utils import find_pages, find_queue
 from src.utils.batch_pending import Pending
+from src.utils.clock import utc_now_iso, utc_today_iso
 from src.utils.file_lock import write_json_with_lock
 from src.utils.observe import observe_error, observe_warn_counted
 
@@ -282,10 +283,9 @@ def write_metrics(output_dir: Any) -> Dict[str, Any]:
     """Write the OpenSERP metrics snapshot to output/metrics/openserp_metrics.json. Returns the
     snapshot (also suitable for embedding in .phase_results.json). Fail-safe."""
     import json as _json
-    from datetime import datetime, timezone
 
     snap = get_metrics()
-    snap["generated_at"] = datetime.now(timezone.utc).isoformat()
+    snap["generated_at"] = utc_now_iso()
     try:
         mdir = output_dir / "metrics"
         mdir.mkdir(parents=True, exist_ok=True)
@@ -992,7 +992,7 @@ def _review_path(output_root: Path) -> Path:
     output/ is synced to S3 by the ECS wrapper)."""
     book = _path_part(os.environ.get("BOOK_NAME", ""), "_all")
     task = _path_part(os.environ.get("ECS_TASK_ID", ""), "local")
-    day = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+    day = utc_today_iso()
     return output_root / "review" / "openserp_misses" / book / f"{day}-{task}.jsonl"
 
 
@@ -1483,6 +1483,7 @@ def _grok_summarize_html(
     provenance from the central FetchResult into ``provenance`` when the content was archived.
     """
     import re as _re
+
     from src.utils import url_fetch
 
     text = _re.sub(r"<[^>]+>", " ", html)
@@ -1764,7 +1765,7 @@ def process_positive_url(
         result["archive_capture_date"] = _wayback_ts_to_iso(
             prov.get("wayback_capture_timestamp", "")
         )
-        result["retrieved_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        result["retrieved_at"] = utc_now_iso()
     return _with_document(result, raw_html)  # the raw page: its metadata is not kept
 
 

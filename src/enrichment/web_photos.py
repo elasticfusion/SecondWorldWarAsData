@@ -328,18 +328,16 @@ _S3_LOCK = threading.Lock()
 
 
 def _s3_and_bucket() -> "tuple[Any, str]":
-    """(S3 client, data bucket), or (None, "") with no bucket (local runs)."""
-    import os
+    """(S3 client, data bucket), or (None, "") with no bucket (local runs). The client is the
+    shared ``aws_clients.get_s3`` one, made once per process."""
+    from src.utils.aws_clients import data_bucket, get_s3
 
-    bucket = os.environ.get("S3_BUCKET", "").strip()
+    bucket = data_bucket()
     if not bucket:
         return None, ""
     with _S3_LOCK:
         if "client" not in _S3:
-            import boto3
-
-            region = os.environ.get("AWS_REGION", "us-east-1")
-            _S3["client"] = boto3.client("s3", region_name=region)
+            _S3["client"] = get_s3()
         return _S3["client"], bucket
 
 

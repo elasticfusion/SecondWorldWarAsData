@@ -22,11 +22,12 @@ import html
 import logging
 import re
 import sys
-from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils.clock import utc_today_iso  # noqa: E402  (after the sys.path insert)
 
 logger = logging.getLogger("build_nara_record_groups")
 
@@ -127,7 +128,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     doc = {
         "source": {
             "url": BASE,
-            "retrieved": date.today().isoformat(),
+            "retrieved": utc_today_iso(),
             "generator": "scripts/build_nara_record_groups.py",
             "note": "record_groups is generated from NARA's index (do not edit by hand); "
             "patterns is ours (curated, case-insensitive, first match wins)",

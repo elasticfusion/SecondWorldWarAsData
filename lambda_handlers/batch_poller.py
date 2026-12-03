@@ -13,15 +13,17 @@ from typing import Any
 
 import boto3
 
+from src.utils.record_lock import condition_failed
+from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 ENV_NAME = os.getenv("ENV_NAME", "dev")
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 CLUSTER = os.getenv("ECS_CLUSTER", f"{ENV_NAME}-wwii-pipeline")
-CACHE_TABLE = os.getenv("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
+CACHE_TABLE = cache_table_name()
 NOTIFICATION_TOPIC_ARN = os.getenv("NOTIFICATION_TOPIC_ARN", "")
 # A completed batch with an error fraction >= this % triggers an operator alert (the batch still
 # proceeds on its successful fraction, but the lost fraction must not vanish silently).
@@ -222,7 +224,7 @@ def _get_api_key() -> str:
 
 def _get_pending_jobs() -> list:
     """Scan DynamoDB for pending or ready batch jobs, and adopt orphaned in-task ones."""
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     items = []
     kwargs = {
         "FilterExpression": (
@@ -306,7 +308,6 @@ def _note_xai_unavailable(batch_id: str, stop: Exception) -> None:
 
 def _check_batch_status(api_key: str, batch_id: str, submitted_at: int = 0) -> str:
     """Check batch status via Grok API. Returns 'complete', 'pending', or 'failed'."""
-    import time
 
     from src.utils import batch_api
 
@@ -435,7 +436,7 @@ def _mark_ready(batch_id: str) -> bool:
     """Atomically update job status to ready. Returns True if this invocation claimed it."""
     import time
 
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     try:
         table.update_item(
             Key={"cache_key": f"batch_job#{batch_id}"},
@@ -449,7 +450,9 @@ def _mark_ready(batch_id: str) -> bool:
             },
         )
         return True
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only the lost-claim case is expected
+        if not condition_failed(e):
+            raise
         logger.info("Job %s already claimed by another invocation", batch_id)
         return False
 
@@ -458,7 +461,7 @@ def _mark_failed(batch_id: str) -> None:
     """Update job status to failed."""
     import time
 
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     table.update_item(
         Key={"cache_key": f"batch_job#{batch_id}"},
         UpdateExpression="SET #s = :status, completed_at = :ts",
@@ -494,7 +497,7 @@ def _claim_retrieve(batch_id: str) -> bool:
     books' retrievals behind one task and falsely reported success (§3.4)."""
     import time as _t
 
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     now = int(_t.time())
     try:
         table.put_item(
@@ -508,7 +511,9 @@ def _claim_retrieve(batch_id: str) -> bool:
             ExpressionAttributeValues={":now": now},
         )
         return True
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only the held-claim case is expected
+        if not condition_failed(e):
+            raise
         return False
 
 
@@ -521,8 +526,7 @@ def _hold_retrieve(batch_id: str, attempts: int = 3) -> bool:
     last = "unknown"
     for attempt in range(attempts):
         try:
-            ddb: Any = boto3.resource("dynamodb", region_name=REGION)
-            ddb.Table(CACHE_TABLE).update_item(
+            get_dynamo_table(CACHE_TABLE, region=REGION).update_item(
                 Key={"cache_key": f"retrieve#{batch_id}"},
                 UpdateExpression="SET #ttl = :ttl",
                 ExpressionAttributeNames={"#ttl": "ttl"},
@@ -549,7 +553,7 @@ def _hold_retrieve(batch_id: str, attempts: int = 3) -> bool:
 def _release_retrieve(batch_id: str) -> None:
     """Release a per-batch retrieve claim (on launch failure, so it retries)."""
     try:
-        boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE).delete_item(
+        get_dynamo_table(CACHE_TABLE, region=REGION).delete_item(
             Key={"cache_key": f"retrieve#{batch_id}"}
         )
     except Exception as e:
@@ -749,8 +753,7 @@ def _check_stalled(job: dict, api_key: str) -> None:
     )
     # Record the notified hour so a different poll cadence can't re-alert within the same hour.
     try:
-        ddb: Any = boto3.resource("dynamodb", region_name=REGION)
-        ddb.Table(CACHE_TABLE).update_item(
+        get_dynamo_table(CACHE_TABLE, region=REGION).update_item(
             Key={"cache_key": f"batch_job#{job['batch_id']}"},
             UpdateExpression="SET last_stall_notify_hour = :h",
             ExpressionAttributeValues={":h": cur_hour},

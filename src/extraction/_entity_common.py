@@ -14,6 +14,9 @@ import json
 from pathlib import Path
 from typing import Optional, Tuple
 
+from src.utils.entity_index import EntityIndexIncomplete
+from src.utils.stop_cause import RecordCorrupt
+
 
 def parsed_sibling(event_file: Path) -> Path:
     """Derive the ``-parsed.json`` sibling of an ``-event.json`` file (same directory)."""
@@ -73,17 +76,128 @@ def require_book_provenance(book: str, author: str, entity: str, source: str) ->
         )
 
 
-def load_json_index(index_file: Path) -> dict:
-    """Load a JSON index file into a dict, or return ``{}`` if it does not exist.
-
-    The single source of truth for the ``load index.json -> dict`` read that the per-entity
-    extractors (dates, places, weather_central, people) each duplicated. Callers that hold the
-    directory pass ``entity_dir / "index.json"``.
+class EntityFileCorrupt(RecordCorrupt, EntityIndexIncomplete):
+    """An entity's index or processed-events registry cannot be read. A ``RecordCorrupt``: the
+    book is held (phase 2 re-raises it past its per-event handlers; Phase 3 holds the book at the
+    end of the run), and an ``EntityIndexIncomplete``: no step may go on with an empty index.
     """
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+
+
+def _unreadable(path: Path, scope: str, error: BaseException, note: str):
+    """Report an unreadable index/registry ONCE per file (``entity_records.report_corrupt``: the
+    book is held at the end of the run) and return the exception to raise."""
+    from src.utils.entity_records import report_corrupt
+
+    report_corrupt(path, scope, error, note=note)
+    return EntityFileCorrupt(path, f"{type(error).__name__}: unreadable")
+
+
+def load_json_index(index_file: Path, entity_type: Optional[str] = None) -> dict:
+    """Load a name -> file ``index.json`` into a dict (``{}`` when there is none yet).
+
+    The ONE index reader of the entity extractors. An unreadable index (not JSON, not an object,
+    a disk error) is alerted ONCE per file and raises ``EntityFileCorrupt`` (a ``RecordCorrupt``:
+    the book is held): starting it empty would create every existing entity of this type again as
+    a duplicate with a new ULID.
+    """
+    from src.utils.json_io import RAISE, read_json
+
+    entity = entity_type or index_file.parent.name
+    try:
+        index = read_json(index_file, default={}, on_corrupt=RAISE)
+        if not isinstance(index, dict):
+            raise ValueError("the index is not a JSON object")
+        return index
+    except (OSError, ValueError) as e:  # JSON and UTF-8 decode errors are ValueErrors
+        raise _unreadable(
+            index_file,
+            f"{entity}_index",
+            e,
+            f"the {entity} index is unreadable, so extraction of {entity} is stopped and the "
+            f"book is held (an empty index would duplicate every existing entity); restore "
+            f"{index_file.name} from S3 (versioned) or a backup, then resume the book",
+        ) from e
+
+
+def persist_index(index_file: Path, index: dict, base: Optional[dict] = None) -> None:
+    """Merge what this caller added or changed into the authoritative on-disk index under the file
+    lock - never a full overwrite (which would clobber a concurrent writer's entries). The ONE
+    index writer of the entity extractors.
+
+    ``base`` is the snapshot ``index`` was loaded as (``dict(index)`` right after
+    ``load_json_index``): only the keys ADDED or whose value CHANGED since then are written, so a
+    dedup rename/delete made on disk while the caller worked (Grok calls take minutes) is not
+    undone by the stale entries the caller still holds. Without ``base`` every entry is written
+    (a caller that built the whole index itself)."""
+    from src.utils.file_lock import locked_json
+
+    delta = (
+        index
+        if base is None
+        else {k: v for k, v in index.items() if k not in base or base[k] != v}
+    )
+    with locked_json(index_file) as (disk_index, save):
+        changed = False
+        for k, v in delta.items():
+            if disk_index.get(k) != v:
+                disk_index[k] = v
+                changed = True
+        if changed:
+            save(disk_index)
+
+
+PROCESSED_REGISTRY = ".processed_events.json"
+
+
+def load_processed_registry(entity_dir: Path, entity: str) -> dict:
+    """The entity's processed-events registry (``{}`` when there is none yet). An unreadable one
+    is alerted ONCE per file and raises ``EntityFileCorrupt`` (a ``RecordCorrupt``: the book is
+    held): reading it as empty would re-extract every event of the entity (paid Grok calls
+    repeat)."""
+    from src.utils.json_io import RAISE, read_json
+
+    reg = entity_dir / PROCESSED_REGISTRY
+    try:
+        data = read_json(reg, default={}, on_corrupt=RAISE)
+        if not isinstance(data, dict):
+            raise ValueError("the registry is not a JSON object")
+        return data
+    except (OSError, ValueError) as e:
+        raise _unreadable(
+            reg,
+            f"{entity}_registry",
+            e,
+            f"{reg.name} in {entity_dir.name} cannot be read, so {entity} is not extracted and "
+            "the book is held (an empty registry would repeat every paid call). Restore it from "
+            f"S3 (versioned), then resume the book; deleting it re-extracts every event's "
+            f"{entity} (paid calls repeat)",
+        ) from e
+
+
+def save_processed_registry(entity_dir: Path, entity: str, updates: dict) -> bool:
+    """Merge ``updates`` into the entity's processed-events registry under the file lock (a
+    concurrent writer's entries are kept). A write that fails is alerted (the events are extracted
+    again next run) and returns False."""
+    from src.utils.file_lock import locked_json
+    from src.utils.observe import observe_error
+
+    reg = entity_dir / PROCESSED_REGISTRY
+    try:
+        with locked_json(reg) as (data, save):
+            if not isinstance(data, dict):
+                data = {}
+            data.update(updates)
+            return bool(save(data))
+    except OSError as e:
+        observe_error(
+            entity,
+            "processed_registry_write_failed",
+            note=f"the {entity} processed registry could not be written, so these events' "
+            f"{entity} will be extracted (and paid for) again next run; check disk space and "
+            f"permissions on {entity_dir.name}",
+            err=type(e).__name__,
+        )
+        return False
 
 
 def build_image_entry(
@@ -103,6 +217,52 @@ def build_image_entry(
     if source_section_id:
         entry["SourceSectionID"] = source_section_id  # durable ULID attribution
     return entry
+
+
+def append_entity_image(
+    entity_file: Path,
+    entity: str,
+    url: str,
+    caption: str,
+    book: str,
+    source_section_id: Optional[str] = None,
+) -> bool:
+    """Append a document-sourced image entry ({url,title,source,SourceSectionID}; dedup by url)
+    to an entity record's images[] under a LOCKED read-modify-write, so a concurrent linker (or
+    enrich_biographies, which also appends images[]) cannot lose-update it. ``locked_json``'s
+    save runs the central write guard (validated as the entity of the path). ``entity`` names
+    the log scope (``image_person``/``image_place``). True iff written; a failure raises for the
+    caller to report (each linker has its own counted alert)."""
+    import logging as _logging
+
+    from src.utils.file_lock import locked_json
+
+    log = _logging.getLogger(__name__)
+    with locked_json(entity_file) as (rec, save):
+        if not isinstance(rec, dict) or not rec:
+            return False  # missing/non-dict record: nothing to append to
+        images = rec.get("images")
+        if not isinstance(images, list):
+            images = []
+        if any(isinstance(e, dict) and e.get("url") == url for e in images):
+            return False  # already linked (dedup by url)
+        images.append(build_image_entry(url, caption, book, source_section_id))
+        rec["images"] = images
+        if not save(rec):
+            log.warning(
+                "OBSERV %s.write_blocked file=%s — guard refused",
+                entity,
+                entity_file.name,
+            )
+            return False
+    log.info(
+        "OBSERV %s.linked file=%s book=%s source_section=%s",
+        entity,
+        entity_file.stem,
+        book,
+        source_section_id or "-",
+    )
+    return True
 
 
 def drain_enrichment_futures(futures, total: int, noun: str) -> int:

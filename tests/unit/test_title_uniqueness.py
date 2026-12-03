@@ -12,7 +12,6 @@ os.environ.setdefault("CACHE_TABLE", "test-cache")
 os.environ.setdefault("ENV_NAME", "test")
 
 from src.ingestion.title_uniqueness import (
-    IdentityDecision,
     content_checksum,
     decide_identity,
 )
@@ -212,12 +211,16 @@ def test_title_claim_same_wave_final_is_inflight_not_collision():
     from unittest.mock import MagicMock, patch
     from lambda_handlers import trigger_handler as th
 
-    class _CCFE(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
     fake = MagicMock()
-    fake.meta.client.exceptions.ConditionalCheckFailedException = _CCFE
-    fake.put_item.side_effect = _CCFE()  # claim lost (winner already finalized)
+    fake.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
+    fake.put_item.side_effect = (
+        ConditionalCheckFailedException()
+    )  # claim lost (winner already finalized)
     fake.get_item.return_value = {
         "Item": {
             "state": "final",
@@ -237,12 +240,14 @@ def test_title_claim_old_final_is_real_collision_candidate():
     from unittest.mock import MagicMock, patch
     from lambda_handlers import trigger_handler as th
 
-    class _CCFE(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
     fake = MagicMock()
-    fake.meta.client.exceptions.ConditionalCheckFailedException = _CCFE
-    fake.put_item.side_effect = _CCFE()
+    fake.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
+    fake.put_item.side_effect = ConditionalCheckFailedException()
     fake.get_item.return_value = {
         "Item": {
             "state": "final",
@@ -275,11 +280,13 @@ def test_normalised_title_ignores_case_punctuation_accents_and_a_leading_article
 def _fake_dynamo(items):
     from unittest.mock import MagicMock
 
-    class _CCFE(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
     fake = MagicMock()
-    fake.meta.client.exceptions.ConditionalCheckFailedException = _CCFE
+    fake.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
 
     def get_item(Key):
         item = items.get(Key["cache_key"])
@@ -287,7 +294,7 @@ def _fake_dynamo(items):
 
     def put_item(Item, ConditionExpression):
         if Item["cache_key"] in items:
-            raise _CCFE()
+            raise ConditionalCheckFailedException()
         items[Item["cache_key"]] = Item
 
     fake.get_item.side_effect = get_item

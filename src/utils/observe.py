@@ -199,11 +199,9 @@ def publish_alert(
         logger.debug("No NOTIFICATION_TOPIC_ARN - alert not sent: %s", subject)
         return False
     try:
-        region = (
-            region
-            or os.getenv("AWS_REGION")
-            or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
-        )
+        from src.utils.config import get_aws_region
+
+        region = region or get_aws_region()
         _sns_client(region, attempts).publish(
             TopicArn=topic, Subject=subject[:100], Message=message
         )

@@ -152,7 +152,7 @@ def test_12_status_check_error_emits_canonical_observ(caplog):
 # --- #13: trigger_handler `_submit_ocr` except -> False ------------------------------------------
 
 
-def test_13_submit_ocr_error_emits_canonical_observ(caplog):
+def test_13_submit_ocr_error_emits_canonical_observ(caplog, no_rename_check):
     """An OCR submit exception must emit a canonical OBSERV (key=..) at the point of loss and
     still return False — the raw doc is dropped from intake with nothing to re-drive it.
     """

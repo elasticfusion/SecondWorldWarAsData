@@ -3,14 +3,15 @@
 import contextlib
 import contextvars
 import json
-import re
 import logging
 import os
+import re
 import threading
 import time as _time
 from collections import Counter
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -18,7 +19,6 @@ from typing import (
     NoReturn,
     Optional,
     Tuple,
-    TYPE_CHECKING,
 )
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 import requests
 from dotenv import load_dotenv
 from pydantic import BaseModel
-
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -436,14 +435,10 @@ def _save_metrics(metrics: Any) -> None:
         from src.utils.config import load_config
 
         cfg = load_config()
-        if cfg.get("aws", {}).get("enabled"):
-            from src.utils.aws_clients import cache_table_name, get_dynamo_table
+        from src.utils.aws_clients import cache_table_or_none
 
-            # the ONE default name (it was "wwii-api-cache", a table that does not exist)
-            table = get_dynamo_table(
-                cfg["aws"].get("cache_table") or cache_table_name(),
-                region=cfg["aws"].get("region"),
-            )
+        table = cache_table_or_none(cfg)  # the one AWS-mode rule, name and region
+        if table is not None:
             table.put_item(
                 Item={
                     "cache_key": f"metrics#{metrics.batch_id}",
@@ -1191,8 +1186,8 @@ class GrokClient:
         Not answered within ``max_wait_minutes`` -> handed off (``_hand_off`` raises
         ``BatchPending``; the reservation stays: the batch is still being answered and billed).
         """
-        from src.utils.batch_api import BatchPending, submit_batch, poll_batch
         from src.utils import credit_gate
+        from src.utils.batch_api import BatchPending, poll_batch, submit_batch
 
         submitted_id = ""
         try:

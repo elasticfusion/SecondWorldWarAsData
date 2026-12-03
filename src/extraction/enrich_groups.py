@@ -5,23 +5,10 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.schemas import inject_metadata
-
-
-def _today():
-    from datetime import datetime, timezone
-
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
-def _should_re_search(data: dict) -> bool:
-    """Check if a not_found entity should be re-searched based on age."""
-    from src.enrichment.enrichment_gate import should_re_search
-
-    return should_re_search(data)
-
-
+from src.utils.clock import utc_today_iso
 from src.utils.file_lock import write_json_with_lock
 
 logger = logging.getLogger(__name__)
@@ -235,7 +222,7 @@ def _load_enrichable_group(group_file: Path):
         logger.debug("Already enriched: %s", name)
         return None
     if data.get("enrichment_status") == "not_found":
-        if not _should_re_search(data):
+        if not should_re_search(data):
             logger.debug("Previously searched, not found: %s", name)
             return None
         logger.info("Re-searching (stale not_found): %s", name)
@@ -275,7 +262,7 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
 
     if not isinstance(enrichment, dict):
         data["enrichment_status"] = "not_found"
-        data["last_enrichment_search"] = _today()
+        data["last_enrichment_search"] = utc_today_iso()
         inject_metadata(data, entity="people_groups")
         write_json_with_lock(group_file, data, entity="people_groups")
         return False
@@ -288,7 +275,7 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
         logger.warning("  ⚠ Enrichment rejected for %s — %s", name, reason)
         data["enrichment_status"] = "ambiguous"
         data["enrichment_ambiguity_reason"] = reason
-        data["last_enrichment_search"] = _today()
+        data["last_enrichment_search"] = utc_today_iso()
         inject_metadata(data, entity="people_groups")
         write_json_with_lock(group_file, data, entity="people_groups")
         return False
@@ -321,7 +308,7 @@ def _apply_group_enrichment(
         {"enrichment_data": _facts_only(enrichment)},
     )
     data["enrichment_status"] = "enriched"
-    data["last_enrichment_search"] = _today()
+    data["last_enrichment_search"] = utc_today_iso()
     if not data.get("group_name") and data.get("name"):
         data["group_name"] = data["name"]  # alias of name per spec
     if unchanged:
@@ -334,13 +321,12 @@ def _apply_group_enrichment(
     # 2026-10-19 — enrichment_data was previously unsourced). The group enrichment is produced by
     # the Grok model (cache_type=group_enrichment), grounded on its WWII/Grokipedia knowledge.
     try:
-        from datetime import datetime, timezone
 
         if isinstance(enrichment, dict) and "_source" not in enrichment:
             enrichment["_source"] = {
                 "type": "grok",
                 "query": name,
-                "retrieved_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "retrieved_at": utc_today_iso(),
             }
         logger.info(
             "OBSERV enrich.persisted entity=people_group name=%s source=grok fields=%d",

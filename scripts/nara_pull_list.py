@@ -39,12 +39,10 @@ BIB_PREFIX = "output/bibliography/"
 
 
 def _aws(env: str, region: str):
-    import boto3
+    from src.utils.aws_clients import get_dynamo_table, get_s3
 
-    table = boto3.resource("dynamodb", region_name=region).Table(
-        f"{env}-wwii-api-cache"
-    )
-    return table, boto3.client("s3", region_name=region), f"{env}-wwii-data-pipeline"
+    table = get_dynamo_table(f"{env}-wwii-api-cache", region=region)
+    return table, get_s3(region=region), f"{env}-wwii-data-pipeline"
 
 
 def _load_records(

@@ -21,32 +21,13 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.utils.month_names import MONTHS
 from src.utils.observe import observe, observe_error, observe_warn
 
 logger = logging.getLogger(__name__)
 
-_MONTHS = {
-    m: i
-    for i, m in enumerate(
-        [
-            "january",
-            "february",
-            "march",
-            "april",
-            "may",
-            "june",
-            "july",
-            "august",
-            "september",
-            "october",
-            "november",
-            "december",
-        ],
-        1,
-    )
-}
-_MONTH_RE = "|".join(sorted(_MONTHS, key=len, reverse=True))
-_MONTH_ABBR = {m[:3]: i for m, i in _MONTHS.items()}
+_MONTH_RE = "|".join(sorted(MONTHS, key=len, reverse=True))
+_MONTH_ABBR = {m[:3]: i for m, i in MONTHS.items()}
 _YEAR = re.compile(r"\b(19[3-4]\d)\b")
 _LINE_KINDS = ("front_line", "unit_boundary", "route", "movement")
 _DATED_KINDS = (
@@ -65,7 +46,7 @@ MAX_NEW_DATES_PER_MAP = 400
 
 def _month(word: str) -> Optional[int]:
     w = word.lower()
-    return _MONTHS.get(w) or _MONTH_ABBR.get(w[:3]) if len(w) >= 3 else None
+    return MONTHS.get(w) or _MONTH_ABBR.get(w[:3]) if len(w) >= 3 else None
 
 
 def _year(token: Optional[str], hint: Optional[int]) -> Optional[int]:

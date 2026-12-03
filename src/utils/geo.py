@@ -54,3 +54,30 @@ def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 def compass16(bearing: float) -> str:
     """The 16-point compass name (N, NNE, NE, ...) of a bearing in degrees."""
     return COMPASS_16[int(((bearing % 360.0) + 11.25) // 22.5) % 16]
+
+
+_MAX_LAT, _MAX_LON = 90.0, 180.0
+
+
+def bounding_box(lat: float, lon: float, half_deg: float = 0.9) -> dict:
+    """A new bounding box (+-``half_deg`` degrees, 0.9 by default) around a coordinate.
+
+    The box is ``half_deg`` wide in LONGITUDE at every latitude too, so it is narrower in km away
+    from the equator (the size every stored place box already has; widening it needs a backfill,
+    see docs/current/TODO.md). Edges are clamped to +-90 / +-180. A fresh dict on every call:
+    callers store it into records, so it must never be a shared (cached) object.
+    """
+    return {
+        "north": round(min(lat + half_deg, _MAX_LAT), 4),
+        "south": round(max(lat - half_deg, -_MAX_LAT), 4),
+        "east": round(min(lon + half_deg, _MAX_LON), 4),
+        "west": round(max(lon - half_deg, -_MAX_LON), 4),
+    }
+
+
+def map_urls(lat: float, lon: float) -> dict:
+    """Map-service URLs (Google Maps, OpenStreetMap) for a coordinate."""
+    return {
+        "google_maps": f"https://www.google.com/maps?q={lat},{lon}",
+        "openstreetmap": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}&zoom=12",
+    }

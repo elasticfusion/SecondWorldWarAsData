@@ -19,16 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import requests
-import ulid
+from src.utils.clock import utc_today_iso
+from src.utils.ids import new_ulid
 
 logger = logging.getLogger(__name__)
 
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-_HEADERS = {"User-Agent": _UA}
 _WIKI_API = "https://en.wikipedia.org/w/api.php"
 _COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 _MAX_MEDIA = 25  # bound how many images we pull per section
@@ -72,83 +67,61 @@ def _classify(filename: str) -> Optional[str]:
 
 def _list_article_image_titles(title: str, timeout: int) -> List[str]:
     """List the File: titles embedded in a Wikipedia article (action=parse prop=images)."""
-    try:
-        from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+    from src.utils.wikimedia_client import wikimedia_json
 
-        resp = wikimedia_get(
-            "wikipedia",
-            _WIKI_API,
-            params={
-                "action": "parse",
-                "format": "json",
-                "page": title,
-                "prop": "images",
-                "redirects": "1",
-            },
-            headers=_HEADERS,
-            timeout=timeout,
-            subject=title,
-            result_summary_fn=lambda r: f"parse-images status={r.status_code}",
-        )
-        if resp is TRANSIENT or resp.status_code != 200:
-            return []
-        imgs = (resp.json().get("parse") or {}).get("images") or []
-        return [f"File:{name}" for name in imgs]
-    except (requests.RequestException, ValueError) as e:
-        logger.debug("wiki image list failed for %r: %s", title, e)
-        return []
+    data = wikimedia_json(
+        "wikipedia",
+        _WIKI_API,
+        {"action": "parse", "page": title, "prop": "images", "redirects": "1"},
+        title,
+        timeout=timeout,
+        summary="parse-images",
+    )
+    imgs = ((data or {}).get("parse") or {}).get("images") or []
+    return [f"File:{name}" for name in imgs]
+
+
+def _commons_record(ii: Dict[str, Any]) -> Dict[str, Any]:
+    """The URL + license metadata of one Commons imageinfo entry (None where Commons does not
+    assert a value: null-over-fake)."""
+    meta = ii.get("extmetadata") or {}
+
+    def _m(key: str) -> Optional[str]:
+        val = (meta.get(key) or {}).get("value")
+        return re.sub(r"<[^>]+>", "", val).strip() if isinstance(val, str) else None
+
+    return {
+        "url": ii.get("url"),
+        "mime": ii.get("mime"),
+        "license": _m("LicenseShortName"),
+        "attribution": _m("Artist"),
+        "copyright_status": _m("Copyrighted"),
+    }
 
 
 def _resolve_commons_image(file_title: str, timeout: int) -> Optional[Dict[str, Any]]:
     """Resolve a File: title to its URL + license metadata via Commons imageinfo."""
-    try:
-        from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+    from src.utils.wikimedia_client import wikimedia_json
 
-        resp = wikimedia_get(
-            "wikimedia-commons",
-            _COMMONS_API,
-            params={
-                "action": "query",
-                "format": "json",
-                "titles": file_title,
-                "prop": "imageinfo",
-                "iiprop": "url|extmetadata|mime",
-            },
-            headers=_HEADERS,
-            timeout=timeout,
-            subject=file_title,
-            result_summary_fn=lambda r: f"imageinfo status={r.status_code}",
-        )
-        if resp is TRANSIENT or resp.status_code != 200:
-            return None
-        pages = (resp.json().get("query") or {}).get("pages") or {}
-        for _pid, pdata in pages.items():
-            ii = (pdata.get("imageinfo") or [None])[0]
-            if not ii:
-                continue
-            meta = ii.get("extmetadata") or {}
-
-            def _m(key: str, meta=meta) -> Optional[str]:
-                v = meta.get(key) or {}
-                val = v.get("value")
-                return (
-                    re.sub(r"<[^>]+>", "", val).strip()
-                    if isinstance(val, str)
-                    else None
-                )
-
-            return {
-                "url": ii.get("url"),
-                "mime": ii.get("mime"),
-                # null-over-fake: these are None when Commons does not assert them.
-                "license": _m("LicenseShortName"),
-                "attribution": _m("Artist"),
-                "copyright_status": _m("Copyrighted"),
-            }
-        return None
-    except (requests.RequestException, ValueError) as e:
-        logger.debug("commons resolve failed for %r: %s", file_title, e)
-        return None
+    data = wikimedia_json(
+        "wikimedia-commons",
+        _COMMONS_API,
+        {
+            "action": "query",
+            "titles": file_title,
+            "prop": "imageinfo",
+            "iiprop": "url|extmetadata|mime",
+        },
+        file_title,
+        timeout=timeout,
+        summary="imageinfo",
+    )
+    pages = ((data or {}).get("query") or {}).get("pages") or {}
+    for pdata in pages.values():
+        ii = (pdata.get("imageinfo") or [None])[0]
+        if ii:
+            return _commons_record(ii)
+    return None
 
 
 def _build_image_record(
@@ -163,7 +136,7 @@ def _build_image_record(
     """Build a schema-valid images record from resolved Wikipedia/Commons media."""
     url = resolved.get("url")
     return {
-        "ImageID": str(ulid.new()),
+        "ImageID": new_ulid(),
         "image_title": file_title.replace("File:", ""),
         "image_type": kind,  # "map" | "photo"
         "content_type": kind,
@@ -210,9 +183,8 @@ def fetch_section_media(
     # duplicate image records. Stamped even when the article yields no media.
     if record.get("media_checked_at"):
         return 0
-    from datetime import date as _date
 
-    record["media_checked_at"] = _date.today().isoformat()
+    record["media_checked_at"] = utc_today_iso()
     title = operation.get("wikipedia_title") or operation.get("name")
     if not title:
         return 0
@@ -234,7 +206,7 @@ def fetch_section_media(
         resolved = _resolve_commons_image(file_title, timeout)
         if not resolved or not resolved.get("url"):
             continue
-        img_id = str(ulid.new())
+        img_id = new_ulid()
         local_copy = None
         _w = _h = None
         _mime = None

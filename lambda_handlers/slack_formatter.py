@@ -35,11 +35,12 @@ import os
 import re
 
 import boto3
+from src.utils.aws_clients import get_aws_region
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 ENV_NAME = os.getenv("ENV_NAME", "dev")
 SLACK_TOPIC_ARN = os.environ.get("SLACK_TOPIC_ARN", "")
 

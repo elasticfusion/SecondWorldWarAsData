@@ -287,12 +287,16 @@ def test_reclaim_stale_lock_loses_race_returns_false():
     lock -> this invocation returns False (does NOT double-launch)."""
     from lambda_handlers import trigger_handler as th
 
-    class _CCF(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
     fake_dynamo = mock.Mock()
-    fake_dynamo.meta.client.exceptions.ConditionalCheckFailedException = _CCF
-    fake_dynamo.delete_item.side_effect = _CCF()  # someone changed the lock under us
+    fake_dynamo.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
+    fake_dynamo.delete_item.side_effect = (
+        ConditionalCheckFailedException()
+    )  # someone changed the lock under us
     with mock.patch.object(th, "dynamo", fake_dynamo):
         out = th._reclaim_stale_lock(
             "task_lock#b",

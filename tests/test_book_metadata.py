@@ -491,6 +491,7 @@ def test_the_client_reads_the_cache_item_by_item_and_the_key_from_secrets(monkey
     import src.grok_client  # noqa: F401 - its import loads .env: done BEFORE the env is cleared
 
     monkeypatch.setenv("CACHE_TABLE", "t")
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "fn")
     monkeypatch.setenv("SECRETS_ID", "s")
     monkeypatch.delenv("GROK_API_KEY", raising=False)
     sm = MagicMock()

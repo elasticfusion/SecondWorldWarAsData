@@ -31,10 +31,9 @@ Off until the API key exists: secret ``<env>-wwii-pipeline/safe-browsing-api-key
 
 from __future__ import annotations
 
-import datetime as _dt
 import functools
-import ipaddress
 import html as _html
+import ipaddress
 import json
 import logging
 import os
@@ -45,6 +44,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
+
+from src.utils.clock import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -443,7 +444,7 @@ def _flag(
     with the ``match``: the listed domain and the list date)."""
     if _cache_get(_ALLOWED_SOURCE, clean):
         return {}
-    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    now = utc_now_iso()
     record = {
         "url": clean,
         "threats": sorted(set(threats)),
@@ -524,7 +525,7 @@ def allow(url: str, reason: str, who: str = "operator") -> bool:
         "url": clean,
         "allowed_by": who[:80],
         "reason": reason[:300],
-        "allowed_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "allowed_at": utc_now_iso(),
         "was": flagged_record(clean),
     }
     _cache_put(_ALLOWED_SOURCE, clean, json.dumps(record), _RECORD_DAYS)

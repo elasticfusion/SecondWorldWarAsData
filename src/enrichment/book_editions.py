@@ -26,6 +26,8 @@ import time
 import unicodedata
 from typing import Any, Dict, List, Optional
 
+from src.utils.text_utils import collapse_text
+
 logger = logging.getLogger(__name__)
 
 HELD, ONLINE, OPEN_LIBRARY, AMAZON = "held", "online", "open_library", "amazon"
@@ -37,10 +39,6 @@ _YEAR = re.compile(r"\b(1[5-9][0-9][0-9]|20[0-9][0-9])\b", re.ASCII)
 _ISBN = re.compile(r"(?:[0-9]{9}[0-9X]|[0-9]{13})", re.ASCII)
 _WORK_KEY = re.compile(r"/works/OL[0-9]{1,12}W", re.ASCII)
 _EDITION_KEY = re.compile(r"/books/OL[0-9]{1,12}M", re.ASCII)
-# control characters and the bidirectional overrides / isolates (they can disguise text when shown)
-_UNSAFE_CHARS = re.compile(
-    "[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
-)
 _INT_FIELDS = frozenset({"year", "pages"})
 _LIST_FIELDS = frozenset({"isbn_10", "isbn_13"})
 
@@ -163,8 +161,8 @@ def _edition(found_in: str, url: Optional[str], **fields: Any) -> Dict[str, Any]
         elif k in _LIST_FIELDS:
             if v:
                 out[k] = v
-        elif isinstance(v, str) and _clean(v):
-            out[k] = _clean(v)
+        elif isinstance(v, str) and collapse_text(v, 300):
+            out[k] = collapse_text(v, 300)
     return out
 
 
@@ -250,14 +248,14 @@ def _author_words(names: Any) -> List[str]:
     return " ".join(_norm_title(a) for a in names if isinstance(a, str)).split()
 
 
-def _clean(text: str) -> str:
-    return " ".join(_UNSAFE_CHARS.sub(" ", text).split())[:300]
-
-
 def _publishers(values: Any) -> Optional[str]:
     if not isinstance(values, list):
         return None
-    names = [_clean(p)[:100] for p in values[:3] if isinstance(p, str) and _clean(p)]
+    names = [
+        collapse_text(p, 300)[:100]
+        for p in values[:3]
+        if isinstance(p, str) and collapse_text(p, 300)
+    ]
     return "; ".join(names) or None
 
 

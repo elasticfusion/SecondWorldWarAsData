@@ -26,6 +26,9 @@ WAIT_SECONDS = 30  # how long to wait for another writer before giving up
 WAIT_ENV = "RECORD_LOCK_WAIT_SECONDS"
 
 
+_CONDITION_FAILED = "ConditionalCheckFailedException"
+
+
 class RecordLockTimeout(RuntimeError):
     """Another writer held the record's lock for the whole wait."""
 
@@ -37,11 +40,17 @@ def _wait_seconds() -> float:
         return float(WAIT_SECONDS)
 
 
-def condition_failed(e: Exception) -> bool:
-    """True for a DynamoDB conditional-check failure (the lock is held)."""
-    return (getattr(e, "response", None) or {}).get("Error", {}).get(
-        "Code", ""
-    ) == "ConditionalCheckFailedException"
+def condition_failed(e: BaseException) -> bool:
+    """True for a DynamoDB conditional-check failure (the lock/record is held). Exact: the
+    error code ``ConditionalCheckFailedException`` (a ClientError) or the exception class of
+    that name (a boto3 table's ``exceptions`` class or a test double). The message is never
+    searched, so an unrelated error that merely mentions the name does not match."""
+    response = getattr(e, "response", None)
+    if isinstance(response, dict):
+        error = response.get("Error")
+        if isinstance(error, dict) and error.get("Code") == _CONDITION_FAILED:
+            return True
+    return type(e).__name__ == _CONDITION_FAILED
 
 
 @contextmanager

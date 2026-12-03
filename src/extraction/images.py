@@ -6,16 +6,20 @@ with event/place/date linking, and optionally downloads image files.
 
 import json
 import logging
-from datetime import datetime
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, Optional, Tuple
 
-import ulid as ulid_mod
+from src.extraction._entity_common import load_json_index
+from src.utils.clock import utc_now_iso_z
+from src.utils.entity_records import load_record
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, RAISE, read_json
 
 logger = logging.getLogger(__name__)
 
 _DOWNLOAD_TIMEOUT = 30
-_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+_USER_AGENT = BROWSER_USER_AGENT
 _MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25MB cap per image
 # Image records carry their book only inside `source`; one prefix, one parser (DRY).
 IMAGE_SOURCE_PREFIX = "Original book illustration - "
@@ -135,7 +139,7 @@ def _safe_image_response_with_reason(cleaned: str, timeout: Optional[float] = No
     (None, <ssrf_blocked|fetch_error|bad_status>)."""
     from urllib.parse import urlparse
 
-    from src.utils.url_hygiene import resolved_host_is_safe, _pinned_get
+    from src.utils.url_hygiene import _pinned_get, resolved_host_is_safe
 
     host = (urlparse(cleaned).hostname or "").lower()
     vetted = resolved_host_is_safe(host)
@@ -276,12 +280,13 @@ def _find_linked_place(
     if not index_file.exists():
         return None, None
 
-    index = json.loads(index_file.read_text())
+    index = load_json_index(index_file)  # an unreadable index raises (holds the book)
     for fname in index.values():
-        fpath = places_dir / fname
-        if not fpath.exists():
+        data = load_record(
+            places_dir / fname, "images"
+        )  # corrupt: alerted once, skipped
+        if data is None:
             continue
-        data = json.loads(fpath.read_text())
         for m in data.get("event_mentions", []):
             if m.get("Sub_eventID") == sub_event_id:
                 return data.get("PlaceID"), data.get("current_name")
@@ -296,12 +301,13 @@ def _find_linked_date(
     if not index_file.exists():
         return None, None
 
-    index = json.loads(index_file.read_text())
+    index = load_json_index(index_file)  # an unreadable index raises (holds the book)
     for fname in index.values():
-        fpath = dates_dir / fname
-        if not fpath.exists():
+        data = load_record(
+            dates_dir / fname, "images"
+        )  # corrupt: alerted once, skipped
+        if data is None:
             continue
-        data = json.loads(fpath.read_text())
         for m in data.get("event_mentions", []):
             if m.get("Sub_eventID") == sub_event_id:
                 date_val = data.get("date_start") or data.get("date")
@@ -457,7 +463,7 @@ def _create_image_record(
         "license": "Public Domain - Original source material",
         "description": alt,
         "caption": caption,
-        "extracted_date": datetime.utcnow().isoformat() + "Z",
+        "extracted_date": utc_now_iso_z(),
     }
 
     if event_ctx:
@@ -501,10 +507,15 @@ def _load_event_data(parsed_file: Path) -> Optional[dict]:
     )
     if not event_file.exists():
         return None
-    try:
-        return json.loads(event_file.read_text())
-    except (json.JSONDecodeError, OSError):
-        return None
+    return read_json(
+        event_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="images",
+        note=f"{event_file.name} cannot be read, so this chapter's images are stored without "
+        "their event link; repair the file or re-run Phase 2 events for the chapter, then "
+        "re-run the images step",
+    )
 
 
 def _apply_vision_caption(
@@ -609,7 +620,7 @@ def _process_single_image(
     deterministic ``content_type`` is the prior; vision fills the semantic
     residual, low-confidence results are flagged needs_review, never fabricated.
     """
-    image_id = str(ulid_mod.new())
+    image_id = new_ulid()
 
     event_ctx = None
     if event_data:
@@ -667,14 +678,11 @@ def _load_existing_urls(images_dir: Path, index: dict) -> set:
     """Build set of already-indexed URLs to skip duplicates."""
     urls: set = set()
     for fname in index.values():
-        fpath = images_dir / fname
-        if fpath.exists():
-            try:
-                data = json.loads(fpath.read_text())
-                if data.get("url"):
-                    urls.add(data["url"])
-            except (json.JSONDecodeError, OSError):
-                pass
+        data = load_record(
+            images_dir / fname, "images"
+        )  # corrupt: alerted once, skipped
+        if data and data.get("url"):
+            urls.add(data["url"])
     return urls
 
 
@@ -718,7 +726,7 @@ def extract_images(
             logger.warning("Could not init image captioner (skipping): %s", e)
 
     index_path = images_dir / "index.json"
-    index = json.loads(index_path.read_text()) if index_path.exists() else {}
+    index = load_json_index(index_path, "images")  # an unreadable index raises
 
     existing_urls = _load_existing_urls(images_dir, index)
 
@@ -729,7 +737,7 @@ def extract_images(
     skipped = 0
 
     for parsed_file in sorted(output_dir.rglob("*-parsed.json")):
-        parsed = json.loads(parsed_file.read_text())
+        parsed = read_json(parsed_file, default={}, on_corrupt=RAISE, scope="images")
         imgs = parsed.get("images", [])
         if not imgs:
             continue

@@ -569,8 +569,10 @@ def _enforce_for_phase(output_root: Any, phase: str) -> Dict[str, Any]:
     """
     import os
 
+    from src.utils.config import get_aws_region
+
     try:
-        region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+        region = get_aws_region()
         topic = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
         if os.environ.get("S3_BUCKET"):
             from src.utils.storage import S3Storage

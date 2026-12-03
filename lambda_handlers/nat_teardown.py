@@ -22,12 +22,13 @@ down on error).
 
 import logging
 import os
+from src.utils.aws_clients import get_aws_region, get_dynamo_table
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 ENV_NAME = os.getenv("ENV_NAME", "dev")
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 RECHECK_MINUTES = int(os.getenv("NAT_TEARDOWN_RECHECK_MINUTES", "10"))
 _RECHECK_SCHEDULE = f"{ENV_NAME}-wwii-nat-teardown-recheck"
 
@@ -218,15 +219,11 @@ def _ddb_networking_signal() -> bool:
     call. Fail-safe: on error return True (proceed to the authoritative EC2 check)."""
     import time as _t
 
-    import boto3
-
     now = int(_t.time())
     try:
         from src.utils.ddb_scan import scan_prefix  # Lambda zip carries src/; fail safe
 
-        tbl = boto3.resource("dynamodb", region_name=REGION).Table(
-            os.getenv("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
-        )
+        tbl = get_dynamo_table(region=REGION)
         for (
             item
         ) in scan_prefix(  # all pages (task 1.2), ONE scan for the three prefixes

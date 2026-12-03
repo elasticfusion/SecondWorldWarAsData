@@ -11,7 +11,7 @@ Every reader/writer must go through this module so the layout is defined exactly
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterator, List
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 # The real layout first, the legacy one last (a stale legacy copy must never shadow the real record).
 SECTION_GLOBS = ("content/*/source_section/*.json", "source_section/*.json")
@@ -38,3 +38,43 @@ def section_dirs(out: Path) -> List[Path]:
     if legacy.is_dir():
         dirs.append(legacy)
     return dirs
+
+
+def _section_unreadable(sf: Path, error: BaseException, scope: str) -> None:
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        scope,
+        "section_unreadable",
+        key=(type(error).__name__,),
+        file=sf.name,
+        err=type(error).__name__,
+        note="a source_section record cannot be read, so what it describes loses its "
+        "SourceSectionID (a provenance gap); repair or delete the file (and its S3 copy), then "
+        "re-run the step",
+    )
+
+
+def section_index(
+    out: Path,
+    key_fn: Callable[[dict], Optional[Tuple[str, str]]],
+    scope: str = "source_sections",
+) -> Dict[str, str]:
+    """``key -> SourceSectionID`` over every source_section record under ``out``: ``key_fn(rec)``
+    returns ``(key, SourceSectionID)`` or None to skip the record. The first record of a key wins
+    (stable order: real layout first). A record that cannot be read is said (counted, actionable:
+    its key goes without a SourceSectionID); the build itself raises for the caller to report.
+    """
+    from src.utils.json_io import RAISE, read_json
+
+    index: Dict[str, str] = {}
+    for sf in iter_section_files(out):
+        try:
+            rec = read_json(sf, default=None, on_corrupt=RAISE)
+        except (OSError, ValueError, RecursionError) as e:
+            _section_unreadable(sf, e, scope)
+            continue
+        pair = key_fn(rec) if isinstance(rec, dict) else None
+        if pair:
+            index.setdefault(pair[0], pair[1])
+    return index

@@ -4,12 +4,12 @@ shared writers stamp: ``write_json_with_lock`` (by ``entity=`` or the record's d
 ``locked_json``'s save; Phase 3 has no raw write to an entity record (the gate's raw-write ratchet
 keeps it so)."""
 
-import datetime as dt
 import json
 
 import pytest
 
 from src.schemas import entity_version
+from src.utils.clock import utc_today_iso
 from src.utils.file_lock import locked_json, write_json_with_lock
 
 OLD = "2000-01-01"
@@ -38,7 +38,7 @@ def test_linking_a_parent_place_refreshes_the_record(tmp_path):
     assert link_parent_place_ids(places) == 1
     rec = json.loads((places / "bastogne.json").read_text())
     assert rec["hierarchy"]["parent_place_id"] == country["PlaceID"]
-    assert rec["_last_updated"] == dt.date.today().isoformat()
+    assert rec["_last_updated"] == utc_today_iso()  # the stamp is the UTC date
     assert rec["_schema_version"] == entity_version("places")
 
 

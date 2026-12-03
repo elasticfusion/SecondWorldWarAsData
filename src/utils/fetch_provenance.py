@@ -14,16 +14,18 @@ recording error never blocks or fails the underlying fetch.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import requests
-import ulid
+
+from src.utils.clock import utc_now_iso
+from src.utils.hashing import sha256_hex
+from src.utils.ids import new_ulid
+from src.utils.record_lock import condition_failed
 
 logger = logging.getLogger(__name__)
 
@@ -88,10 +90,6 @@ _KEY_PREFIX = "fetchevent#"
 _LOCAL_DIR = Path("output/_fetch_events")
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _url_key(endpoint: str) -> Optional[str]:
     """sha256 link back to a url_registry entry (clean URL) when this is a URL fetch."""
     try:
@@ -100,7 +98,7 @@ def _url_key(endpoint: str) -> Optional[str]:
         clean = clean_url(endpoint)
         if not clean:
             return None
-        return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        return sha256_hex(clean)
     except Exception:  # noqa: BLE001 - best-effort linkage only
         return None
 
@@ -121,17 +119,11 @@ def _redact(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _table():
-    """DynamoDB table handle (dev-wwii-api-cache), or None (local/test). Mirrors url_registry."""
+    """The cache table in AWS mode (``aws_clients.cache_table_or_none``), or None (local/test)."""
     try:
-        from src.utils.config import load_config
-        from src.utils.aws_clients import get_dynamo_table
+        from src.utils.aws_clients import cache_table_or_none
 
-        aws = load_config().get("aws", {})
-        if not aws.get("enabled"):
-            return None
-        name = aws.get("cache_table", "dev-wwii-api-cache")
-        region = aws.get("region", "us-east-1")
-        return get_dynamo_table(name, region=region)
+        return cache_table_or_none()
     except Exception as e:  # noqa: BLE001
         from src.utils.observe import observe_warn_counted
 
@@ -177,7 +169,7 @@ def _persist(record: Dict[str, Any], once: bool = False) -> bool:
         _local_ids(path).add(record["fetch_event_id"])
         return True
     except Exception as e:  # noqa: BLE001 - recording must never block a fetch
-        if type(e).__name__ == "ConditionalCheckFailedException":
+        if condition_failed(e):
             return False  # recorded by an earlier run
         from src.utils.observe import observe_warn_counted
 
@@ -255,14 +247,14 @@ def record_fetch_event(
     returns '' (task 1.2f: a re-run must not queue a second review item)."""
     from src.utils.deterministic_ids import fetch_event_id as _fixed_id
 
-    fetch_event_id = _fixed_id(provider, *once_key) if once_key else str(ulid.new())
+    fetch_event_id = _fixed_id(provider, *once_key) if once_key else new_ulid()
     record: Dict[str, Any] = {
         "fetch_event_id": fetch_event_id,
         "provider": provider,
         "endpoint": endpoint,
         "request_params": _redact(request_params),
         "http_method": http_method,
-        "queried_at": queried_at or _now_iso(),
+        "queried_at": queried_at or utc_now_iso(),
         "http_status": http_status,
         "outcome": outcome,
         "result_summary": result_summary,

@@ -70,7 +70,9 @@ def get_page_count(s3_path: str) -> int:
     """Download PDF and count pages."""
     from PyPDF2 import PdfReader  # pylint: disable=import-outside-toplevel
 
-    s3 = boto3.client("s3", region_name=REGION)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=REGION)
     bucket, key = _parse_s3_path(s3_path)
 
     with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
@@ -936,7 +938,9 @@ def merge_outputs(s3_path: str, _num_chunks: int, output_key: str | None = None)
     Per-page human corrections under ``reviewed/pN.md`` override the raw OCR for
     that page and are deleted once the merge succeeds (consumed exactly once).
     """
-    s3 = boto3.client("s3", region_name=REGION)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=REGION)
     bucket, key = _parse_s3_path(s3_path)
     pdf_name = key.rsplit("/", maxsplit=1)[-1].replace(".pdf", "")
     prefix = f"ocr-output/{pdf_name}/"
@@ -989,7 +993,9 @@ def publish_individual_outputs(
         contentrepository/ETO_Order_of_Battle/1st_infantry.md
         contentrepository/ETO_Order_of_Battle/2nd_infantry.md
     """
-    s3 = boto3.client("s3", region_name=REGION)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=REGION)
     bucket, key = _parse_s3_path(s3_path)
     pdf_name = key.split("/")[-1].replace(".pdf", "")
 
@@ -1425,7 +1431,9 @@ def auto_route_table_recovery(
         _submit_page,
     )
 
-    s3 = boto3.client("s3", region_name=region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=region)
     bucket, key = _parse_s3_path(s3_path)
     pdf_name = key.rsplit("/", maxsplit=1)[-1].replace(".pdf", "")
     base_prefix = f"ocr-output/{pdf_name}/"

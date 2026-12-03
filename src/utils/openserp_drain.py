@@ -33,6 +33,8 @@ import logging
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
+from src.utils.record_lock import condition_failed
+
 logger = logging.getLogger(__name__)
 
 PREFIX = "openserp_drain#"
@@ -107,13 +109,11 @@ def usable_drained(row: Optional[Dict[str, Any]], now: Optional[float] = None) -
 
 def _conditional(call: Any, **kwargs: Any) -> bool:
     """A conditional write: False when the condition did not hold; other errors raise."""
-    from botocore.exceptions import ClientError
-
     try:
         call(**kwargs)
         return True
-    except ClientError as e:
-        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if condition_failed(e):
             return False
         raise
 

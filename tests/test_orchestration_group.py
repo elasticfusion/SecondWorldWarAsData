@@ -128,7 +128,9 @@ def test_weather_skips_already_processed(tmp_path):
     ev = tmp_path / "ch1-event.json"
     ev.write_text("{}", encoding="utf-8")
     # mark it processed
-    wc._save_weather_processed(wdir, {str(ev): True})
+    from src.extraction._entity_common import save_processed_registry
+
+    save_processed_registry(wdir, "weather", {str(ev): True})
     with mock.patch("src.utils.config.should_reprocess", return_value=False):
         out = wc.extract_weather_central(ev, wdir, object(), tmp_path / "places")
     assert out is None  # skipped, not re-extracted

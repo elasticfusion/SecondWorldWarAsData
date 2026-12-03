@@ -23,11 +23,12 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.text_utils import CONTROL_RE
+
 # a name longer than this (in UTF-8 bytes) is not an entity name (an LLM paragraph, a parse error)
 MAX_NAME = 200
 # records one process may CREATE per entity type through these entry points
 MAX_CREATED_PER_RUN = 1000
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # a date_start the dates extractor writes: ISO (partial) or a season / early-mid-late form
 _DATE_START = re.compile(r"[0-9A-Za-z][0-9A-Za-z \-/]{0,39}")
 _created: Dict[str, int] = {}
@@ -44,7 +45,7 @@ def _usable_name(name: Any) -> str:
     if (
         not text
         or len(text.encode("utf-8")) > MAX_NAME
-        or _CONTROL.search(text)
+        or CONTROL_RE.search(text)
         or text.startswith("_")
     ):
         raise ValueError(f"not a usable entity name: {text[:60]!r}")
@@ -101,7 +102,7 @@ def find_or_create_place(
 
 
 def _short_text(v: Any, limit: int) -> bool:
-    return isinstance(v, str) and 0 < len(v) <= limit and not _CONTROL.search(v)
+    return isinstance(v, str) and 0 < len(v) <= limit and not CONTROL_RE.search(v)
 
 
 def _number_in(v: Any, low: float, high: float) -> bool:
@@ -185,8 +186,9 @@ def find_or_create_group(
     are stamped on its event mentions, as Phase 2 does (on a copy: the caller's are untouched). A
     NEW group is looked up on Wikipedia first, as Phase 2 does. Returns the group file, or None when the schema guard refused the write. Raises ValueError for
     an unusable group or past the creation cap."""
-    from src.extraction.people_groups import _normalize_name, _save_group
+    from src.extraction.people_groups import _save_group
     from src.utils.entity_records import load_json_index_keys
+    from src.utils.text_utils import normalize_name
 
     if not isinstance(group, dict):
         raise ValueError("a group must be an object")
@@ -199,7 +201,7 @@ def find_or_create_group(
         if isinstance(m, dict)
     ]
     groups_dir.mkdir(parents=True, exist_ok=True)
-    known = _normalize_name(record["group_name"]) in load_json_index_keys(
+    known = normalize_name(record["group_name"]) in load_json_index_keys(
         groups_dir / "index.json"
     )
     _count_creation("people_groups", not known)

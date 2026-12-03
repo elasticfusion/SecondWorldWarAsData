@@ -2,24 +2,26 @@
 
 import json
 import logging
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ulid
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.utils.entity_records import merge_mentions, mention_sub_event
-from src.grok_client import GrokClient
-from src.extraction.starvation_signal import (
-    note_empty_fulltext_skip,
-    warn_all_subevents_empty,
+from src.extraction._entity_common import (
+    load_book_metadata,
+    load_json_index,
+    persist_index,
 )
+from src.extraction.starvation_signal import note_empty_fulltext_skip
+from src.grok_client import GrokClient
+from src.schemas.places_output import GEOGRAPHY_TYPES
+from src.utils.entity_records import add_event_mention, mention_sub_event
 from src.utils.file_lock import write_json_with_lock
+from src.utils.geo import bounding_box, map_urls
+from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
-
 from src.utils.prompt_loader import get_system_prompt
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,7 @@ class PlaceMention(BaseModel):
     longitude: float = Field(
         description="Longitude coordinate (use geographic center for large regions)"
     )
-    geography_type: str = Field(description="Type: city, country, region, sea, etc.")
+    geography_type: str = Field(description="Type: " + ", ".join(GEOGRAPHY_TYPES))
     date_context: Optional[str] = Field(
         default=None, description="Date context if mentioned"
     )
@@ -85,25 +87,6 @@ class PlaceOutput(BaseModel):
     Place_Mentions: list[PlaceMention] = Field(description="List of place mentions")
 
     model_config = ConfigDict(populate_by_name=True)
-
-
-@lru_cache(maxsize=1000)
-def _calculate_bounding_box(lat: float, lon: float) -> Dict[str, float]:
-    """Calculate 100km bounding box around coordinates."""
-    return {
-        "north": round(lat + 0.9, 4),
-        "south": round(lat - 0.9, 4),
-        "east": round(lon + 0.9, 4),
-        "west": round(lon - 0.9, 4),
-    }
-
-
-def _generate_map_urls(lat: float, lon: float) -> Dict[str, str]:
-    """Generate map service URLs for coordinates."""
-    return {
-        "google_maps": f"https://www.google.com/maps?q={lat},{lon}",
-        "openstreetmap": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}&zoom=12",
-    }
 
 
 def _is_valid_place_mention(mention: Dict[str, Any]) -> bool:
@@ -179,9 +162,9 @@ def _is_phase3_geocodable_landmark(mention: Dict[str, Any]) -> bool:
 
 def _add_geo_data(mention: Dict[str, Any], lat: float, lon: float) -> None:
     """Add bounding box and map URLs to a place mention."""
-    mention["bounding_box"] = _calculate_bounding_box(lat, lon)
+    mention["bounding_box"] = bounding_box(lat, lon)
     if "map_urls" not in mention:
-        mention["map_urls"] = _generate_map_urls(lat, lon)
+        mention["map_urls"] = map_urls(lat, lon)
 
 
 def _process_place_mention(mention: Dict[str, Any]) -> Dict[str, Any]:
@@ -248,7 +231,7 @@ def create_place_prompt(
         note_empty_fulltext_skip("places", sub_event_id, empty_counter)
         return ""
 
-    from src.utils.prompt_loader import get_system_prompt, render_prompt
+    from src.utils.prompt_loader import render_prompt
 
     prompt = render_prompt(
         "places",
@@ -260,20 +243,6 @@ def create_place_prompt(
     )
 
     return prompt
-
-
-def _load_places_index(places_dir: Path) -> dict:
-    """Load existing places index."""
-    from src.extraction._entity_common import load_json_index
-
-    return load_json_index(places_dir / "index.json")
-
-
-def _load_book_metadata(parsed_file: Optional[Path]) -> tuple[str, str, str]:
-    """Load book metadata from parsed file. Returns (book, author, series)."""
-    from src.extraction._entity_common import load_book_metadata
-
-    return load_book_metadata(parsed_file)
 
 
 def _extract_place_for_sub_event(
@@ -346,13 +315,14 @@ def extract_places(
         Path to places directory, or None if failed
     """
     places_dir.mkdir(parents=True, exist_ok=True)
-    index = _load_places_index(places_dir)
+    index = load_json_index(places_dir / "index.json")
+    index_base = dict(index)  # persist_index writes only what this run adds or changes
 
     with open(event_file, "r", encoding="utf-8") as f:
         event_data = json.load(f)
 
     # Get book metadata
-    book, author, series = _load_book_metadata(parsed_file)
+    book, author, series = load_book_metadata(parsed_file)
 
     # Validate required metadata (series is optional)
     from src.extraction._entity_common import require_book_provenance
@@ -430,7 +400,7 @@ def extract_places(
     # lock (never a full overwrite — that would clobber a concurrent/other-phase writer's
     # entries). _find_or_create_place already persisted each new entry under the same lock;
     # this union is a belt-and-suspenders for any entry only in this snapshot.
-    _persist_places_index(places_dir, index)
+    persist_index(places_dir / "index.json", index, base=index_base)
 
     _observe_places_yield(
         event_data, event_id, sub_events, places_updated, empty_counter
@@ -449,39 +419,14 @@ def _observe_places_yield(
         len(sub_events),
         places_updated,
     )
-    observe_yield(
-        "places",
-        event_id or "?",
-        len(sub_events),
-        count_nonempty_fulltext(event_data),
-        places_updated,
-    )
-    warn_all_subevents_empty(
-        "places", event_id or "?", len(sub_events), int(empty_counter.get("empty", 0))
-    )
-
-
-def _persist_places_index(places_dir: Path, index: Dict[str, str]) -> None:
-    """Union the in-memory index entries into the authoritative on-disk index under the
-    lock — never a full overwrite (which would clobber a concurrent writer's entries).
-    """
-    from src.utils.file_lock import locked_json
-
-    with locked_json(places_dir / "index.json") as (disk_index, save):
-        changed = False
-        for k, v in index.items():
-            if disk_index.get(k) != v:
-                disk_index[k] = v
-                changed = True
-        if changed:
-            save(disk_index)
+    observe_extraction("places", event_data, places_updated, empty_counter)
 
 
 def _new_place_filename(place_name: str, place_id: str, places_dir: Path) -> str:
     """Containment-safe filename for a new place (symlink-resolved; ULID fallback)."""
     from src.extraction.batch_parallel import (
-        _safe_entity_filename,
         _contained_entity_path,
+        _safe_entity_filename,
         entity_id_suffix,
     )
 
@@ -503,7 +448,7 @@ def _build_new_place_record(place_name: str, mention: Dict[str, Any]) -> Dict[st
     # HIGH#7a: PlaceID is a NEW entity id — MINT it server-side. Previously this reused the LLM's
     # PlaceMentionID (both trusting an LLM id AND conflating a per-mention id with the entity id).
     llm_place_id = mention.get("PlaceMentionID")
-    place_id = str(ulid.new())
+    place_id = new_ulid()
     if llm_place_id and llm_place_id != place_id:
         logger.info("OBSERV id.minted entity=place field=PlaceID replaced_llm_value=1")
 
@@ -531,7 +476,7 @@ def _build_new_place_record(place_name: str, mention: Dict[str, Any]) -> Dict[st
             "confidence": 0.8,
         }
         place_data["bounding_box"] = mention.get("bounding_box")
-        place_data["map_urls"] = mention.get("map_urls") or _generate_map_urls(lat, lon)
+        place_data["map_urls"] = mention.get("map_urls") or map_urls(lat, lon)
 
     # Phase-2 Grokipedia + Wikipedia descriptive lookup. Phase 2 owns ALL Grokipedia/Wikipedia
     # enrichment; this augments in place before the native save. Fail-safe: never block extraction.
@@ -866,8 +811,8 @@ def _backfill_place_data(place_data: Dict[str, Any], mention: Dict[str, Any]) ->
             "precision": "approximate",
             "confidence": 0.8,
         }
-        place_data["bounding_box"] = _calculate_bounding_box(lat, lon)
-        place_data["map_urls"] = _generate_map_urls(lat, lon)
+        place_data["bounding_box"] = bounding_box(lat, lon)
+        place_data["map_urls"] = map_urls(lat, lon)
 
     # Add historical name if provided and not already present
     hist_name = mention.get("historical_name")
@@ -894,46 +839,34 @@ def _add_event_mention(
     series: str,
 ) -> None:
     """Add event mention to place file."""
-    from src.utils.file_lock import locked_json
-    from src.schemas.schema_contract import read_for_update
 
-    with locked_json(place_file) as (place_data, save):
-        # Read the historical record under this module's schema contract: a FUTURE-schema
-        # record is skipped gracefully (code not built for it); older records merge
-        # best-effort (upgrade case-by-case if registered).
-        place_data, skip = read_for_update(
-            place_data, SCHEMA_TARGET, logger, place_file.name
-        )
-        if not skip:
-            # Backfill missing v3 fields from mention data
-            _backfill_place_data(place_data, mention)
+    def _note_legacy(place_data: Dict[str, Any]) -> None:
+        # a legacy mention predating the sub-event field is noted
+        for m in place_data.get("event_mentions", []):
+            if isinstance(m, dict) and not mention_sub_event(m):
+                logger.info(
+                    "OBSERV places.legacy_mention_no_subevent file=%s", place_file.name
+                )
 
-            # Create event mention
-            event_mention = {
-                "MentionID": str(ulid.new()),
-                "Event_Name": event_name,
-                "EventID": event_id,
-                "Sub_event_Name": sub_event_name,
-                "Sub_eventID": sub_event_id,
-                "book": book,
-                "author": author,
-                "series": series,
-                "date_context": mention.get("date_context"),
-                "DateMentionID": None,  # TODO: Link to dates extraction
-                "role_in_event": mention.get("role_in_event"),
-                "original_text": mention.get("original_text", ""),
-            }
-
-            # The mention may already be there (entity_records.merge_mentions: the same statement
-            # of the same sub-event). A legacy mention predating the sub-event field is noted.
-            for m in place_data.get("event_mentions", []):
-                if isinstance(m, dict) and not mention_sub_event(m):
-                    logger.info(
-                        "OBSERV places.legacy_mention_no_subevent file=%s",
-                        place_file.name,
-                    )
-            if merge_mentions(
-                place_data.setdefault("event_mentions", []), [event_mention]
-            ):
-                save(place_data)
-                logger.debug(f"  Added mention to {place_file.name}")
+    _, added = add_event_mention(
+        place_file,
+        {
+            "Event_Name": event_name,
+            "EventID": event_id,
+            "Sub_event_Name": sub_event_name,
+            "Sub_eventID": sub_event_id,
+            "book": book,
+            "author": author,
+            "series": series,
+            "date_context": mention.get("date_context"),
+            "DateMentionID": None,  # TODO: Link to dates extraction
+            "role_in_event": mention.get("role_in_event"),
+            "original_text": mention.get("original_text", ""),
+        },
+        target=SCHEMA_TARGET,
+        before=_note_legacy,
+        # backfill missing v3 fields from the mention data
+        after=lambda place_data: _backfill_place_data(place_data, mention),
+    )
+    if added:
+        logger.debug("  Added mention to %s", place_file.name)

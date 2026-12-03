@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from src.utils import grok_models
+from src.utils.config import get_aws_region
 
 logger = logging.getLogger(__name__)
 
@@ -325,10 +326,9 @@ def _secret_key() -> str:
         return ""
     import boto3
 
-    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
-    return boto3.client("secretsmanager", region_name=region).get_secret_value(
-        SecretId=secret_id
-    )["SecretString"]
+    return boto3.client(
+        "secretsmanager", region_name=get_aws_region()
+    ).get_secret_value(SecretId=secret_id)["SecretString"]
 
 
 # --- evidence ---------------------------------------------------------------------------------

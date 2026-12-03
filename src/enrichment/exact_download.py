@@ -31,11 +31,9 @@ recorded as ``error`` with the reason, and alerted once per run.
 
 from __future__ import annotations
 
-import datetime as _dt
 import hashlib
 import json
 import logging
-import os
 import re
 import subprocess  # nosec B404 - the file is measured in a bounded child process
 import sys
@@ -47,6 +45,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 from src.schemas import ULID_BODY, is_ulid
+from src.utils.aws_clients import is_s3_not_found, s3_and_bucket
+from src.utils.clock import utc_now_iso
+from src.utils.hashing import sha256_file
 
 logger = logging.getLogger(__name__)
 
@@ -414,7 +415,7 @@ def store_original(
         "url": url,
         **got,
         "format": fmt,
-        "fetched_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "fetched_at": utc_now_iso(),
         "exact_match": finding,
         "key": key,
     }
@@ -451,8 +452,7 @@ def exists(s3: Any, bucket: str, key: str) -> bool:
         s3.head_object(Bucket=bucket, Key=key)
         return True
     except Exception as e:  # noqa: BLE001 - classified below
-        code = str(getattr(e, "response", {}).get("Error", {}).get("Code", ""))
-        if code in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(e):
             return False
         raise
 
@@ -635,11 +635,11 @@ def _download(entry, finding, config, s3, bucket, work: Path) -> str:
 
 
 def _hash(path: Path, url: str) -> Dict[str, Any]:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(_CHUNK), b""):
-            h.update(chunk)
-    return {"sha256": h.hexdigest(), "bytes": path.stat().st_size, "resolved_url": url}
+    return {
+        "sha256": sha256_file(path),
+        "bytes": path.stat().st_size,
+        "resolved_url": url,
+    }
 
 
 def _fetched(finding, config, work: Path) -> Tuple[Path, str, str, Dict[str, Any]]:
@@ -824,13 +824,4 @@ def _service(entry: Dict[str, Any]) -> str:
     }.get(str(source), "archive_org")
 
 
-def _bucket() -> Tuple[Any, str]:
-    bucket = os.environ.get("S3_BUCKET", "").strip()
-    if not bucket:
-        return None, ""
-    import boto3
-
-    return (
-        boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1")),
-        bucket,
-    )
+_bucket = s3_and_bucket  # (client, bucket) or (None, ""): the one owner is aws_clients

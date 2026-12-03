@@ -7,22 +7,18 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import ulid
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.utils.json_validator import _fix_invalid_ulids
-
+from src.extraction._entity_common import load_book_metadata, load_json_index
+from src.extraction.starvation_signal import note_empty_fulltext_skip
 from src.grok_client import GrokClient
-from src.extraction.starvation_signal import (
-    note_empty_fulltext_skip,
-    warn_all_subevents_empty,
-)
-from src.utils.entity_records import merge_mentions
+from src.utils.entity_records import add_event_mention
 from src.utils.file_lock import write_json_with_lock
+from src.utils.ids import new_ulid
+from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import observe_error
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
-
 from src.utils.prompt_loader import get_system_prompt
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
@@ -246,7 +242,7 @@ def _find_or_create_date(
         return dates_dir / index[date_key]
 
     # Create new date file
-    date_id = str(ulid.new())
+    date_id = new_ulid()
 
     # Create safe filename from date
     safe_date = (
@@ -275,8 +271,8 @@ def _find_or_create_date(
     # containment (write_json_with_lock does mkdir(parents=True), so an unsanitized name could escape
     # dates_dir). Fall back to the deterministic ULID name if nothing safe/contained remains.
     from src.extraction.batch_parallel import (
-        _safe_entity_filename,
         _contained_entity_path,
+        _safe_entity_filename,
     )
 
     filename = _safe_entity_filename(filename, f"date_{date_id[:12]}")
@@ -324,54 +320,29 @@ def _add_event_mention(
     series: str,
 ) -> None:
     """Add event mention to existing date file."""
-    from src.utils.file_lock import locked_json
-    from src.schemas.schema_contract import read_for_update
-
-    with locked_json(date_file) as (date_data, save):
-        # Read the historical record under this module's schema contract: a FUTURE-schema
-        # record is skipped gracefully (code not built for it); older records merge
-        # best-effort (upgrade case-by-case if registered).
-        date_data, skip = read_for_update(date_data, SCHEMA_TARGET, logger, event_name)
-        if not skip:
-            # Create event mention
-            event_mention = {
-                "DateMentionID": str(ulid.new()),
-                "Event_Name": event_name,
-                "EventID": event_id,
-                "Sub_event_Name": sub_event_name,
-                "Sub_eventID": sub_event_id,
-                "book": book,
-                "author": author,
-                "series": series,
-                "context": None,  # TODO: Extract from text
-                "time_start": mention.get("time_start"),
-                "original_text": mention.get("original_text", ""),
-            }
-
-            # The ONE mention rule (entity_records.merge_mentions): the same statement of the same
-            # sub-event is a repeat; another wording, time or sub-event is kept.
-            if not merge_mentions(
-                date_data.setdefault("event_mentions", []), [event_mention]
-            ):
-                logger.info("    Date already has this statement, skipping")
-                return
-            save(date_data)
-
-    logger.info("    Added mention to %s", date_file.name)
-
-
-def _load_dates_index(dates_dir: Path) -> dict:
-    """Load dates index from file."""
-    from src.extraction._entity_common import load_json_index
-
-    return load_json_index(dates_dir / "index.json")
-
-
-def _load_book_metadata_for_dates(parsed_file: Optional[Path]) -> tuple[str, str, str]:
-    """Load book metadata from parsed file. Returns (book, author, series)."""
-    from src.extraction._entity_common import load_book_metadata
-
-    return load_book_metadata(parsed_file)
+    _, added = add_event_mention(
+        date_file,
+        {
+            "Event_Name": event_name,
+            "EventID": event_id,
+            "Sub_event_Name": sub_event_name,
+            "Sub_eventID": sub_event_id,
+            "book": book,
+            "author": author,
+            "series": series,
+            "context": None,  # TODO: Extract from text
+            "time_start": mention.get("time_start"),
+            "original_text": mention.get("original_text", ""),
+        },
+        id_key="DateMentionID",  # the stored key of dates (required by dates_output): no rename
+        target=SCHEMA_TARGET,
+    )
+    if not added:
+        logger.info(
+            "    Date mention not added to %s (repeat or skipped)", date_file.name
+        )
+    else:
+        logger.info("    Added mention to %s", date_file.name)
 
 
 def _extract_dates_for_sub_event(
@@ -490,13 +461,13 @@ def extract_dates(
     dates_dir.mkdir(parents=True, exist_ok=True)
 
     # Load index
-    index = _load_dates_index(dates_dir)
+    index = load_json_index(dates_dir / "index.json")
 
     with open(event_file, "r", encoding="utf-8") as f:
         event_data = json.load(f)
 
     # Get book metadata
-    book, author, series = _load_book_metadata_for_dates(parsed_file)
+    book, author, series = load_book_metadata(parsed_file)
 
     # Validate required metadata
     from src.extraction._entity_common import require_book_provenance
@@ -538,11 +509,5 @@ def extract_dates(
         len(sub_events),
         dates_updated,
     )
-    fulltext_nonempty = count_nonempty_fulltext(event_data)
-    observe_yield(
-        "dates", event_id or "?", len(sub_events), fulltext_nonempty, dates_updated
-    )
-    warn_all_subevents_empty(
-        "dates", event_id or "?", len(sub_events), int(empty_counter.get("empty", 0))
-    )
+    observe_extraction("dates", event_data, dates_updated, empty_counter)
     return dates_dir if dates_updated > 0 else None

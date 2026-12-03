@@ -2,14 +2,17 @@
 
 import json
 import logging
-import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from jsonschema import ValidationError, validate
 
+from src.utils.text_utils import strip_control_chars
 from src.utils.file_lock import write_json_with_lock
+from src.utils.ids import (
+    new_ulid as mint_ulid,  # (this module has a local named new_ulid)
+)
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -28,8 +31,6 @@ _custom_validators_enabled = True
 # ULID pattern: single source of truth (src.schemas.ULID_REGEX) — do NOT re-compile the literal.
 from src.schemas import ULID_REGEX as _ULID_PATTERN
 
-_CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f]")
-
 
 def sanitize_json_string(json_str: str) -> str:
     """
@@ -41,7 +42,7 @@ def sanitize_json_string(json_str: str) -> str:
     - Trailing commas
     """
     # Remove null bytes and control characters
-    json_str = _CONTROL_CHARS_PATTERN.sub("", json_str)
+    json_str = strip_control_chars(json_str)
 
     # Fix unterminated strings at end of input
     if json_str.count('"') % 2 != 0:
@@ -68,7 +69,9 @@ def parse_json_safe(json_str: str, max_retries: int = 3) -> Optional[Dict[str, A
     """
     for attempt in range(max_retries):
         try:
-            return json.loads(json_str)
+            # strict=False: a raw newline/tab inside a string value (kept by strip_control_chars)
+            # still parses
+            return json.loads(json_str, strict=False)
         except json.JSONDecodeError as e:
             logger.warning(f"JSON parse error (attempt {attempt + 1}): {e}")
 
@@ -135,9 +138,7 @@ def _fix_ulids_recursive(
                 continue
             if _is_ulid_field(key, value):
                 if value not in replacement_map:
-                    import ulid
-
-                    replacement_map[value] = str(ulid.new())
+                    replacement_map[value] = mint_ulid()
                 new_ulid = replacement_map[value]
                 data[key] = new_ulid
                 logger.debug(

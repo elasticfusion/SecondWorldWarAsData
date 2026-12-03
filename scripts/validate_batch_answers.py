@@ -26,17 +26,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import answer_validation as av  # noqa: E402
+from src.utils.aws_clients import cache_table_name  # noqa: E402
+from src.utils.config import get_aws_region  # noqa: E402
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--check", choices=["echo", "batches", "all"], default="echo")
-    ap.add_argument(
-        "--table", default=os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
-    )
-    ap.add_argument(
-        "--region", default=os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-    )
+    ap.add_argument("--table", default=cache_table_name())
+    ap.add_argument("--region", default=get_aws_region())
     ap.add_argument(
         "--before", default="2026-11-11", help="batches before this date (YYYY-MM-DD)"
     )
@@ -47,9 +45,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    import boto3
+    from src.utils.aws_clients import get_dynamo_table
 
-    table = boto3.resource("dynamodb", region_name=args.region).Table(args.table)
+    table = get_dynamo_table(args.table, region=args.region)
     report = av.Report()
     if args.check in ("echo", "all"):
         av.check_echo(table, report=report)

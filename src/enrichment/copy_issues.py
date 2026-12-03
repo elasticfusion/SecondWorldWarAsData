@@ -16,13 +16,11 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
-import ulid
-
 from src.schemas import ULID_REGEX
 from src.schemas.bibliography_output import COPY_ISSUES as ISSUES
-from src.utils.url_hygiene import scrub
-
+from src.utils.ids import new_ulid
 from src.utils.observe import observe_error
+from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +95,7 @@ def note(
     if pages and not _PAGES.fullmatch(pages.strip().lower()):
         raise ValueError("--pages must look like 40-52 or iii, 12")
     return {
-        "note_id": str(ulid.new()),
+        "note_id": new_ulid(),
         "BibliographyID": bibliography_id,
         "copy": checked_copy(copy),
         "issues": picked,

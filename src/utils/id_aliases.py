@@ -26,8 +26,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from src.schemas import ULID_REGEX
-
 from src.utils.observe import observe_error
+from src.utils.record_lock import condition_failed
 
 logger = logging.getLogger(__name__)
 
@@ -47,25 +47,23 @@ def _table_name() -> str:
     explicit = os.environ.get("ID_ALIAS_TABLE", "").strip()
     if explicit:
         return explicit
-    cache = os.environ.get("CACHE_TABLE", "").strip()
-    if not cache:
-        from src.utils.config import load_config
+    from src.utils.aws_clients import cache_table_name
+    from src.utils.config import load_config
 
-        cache = load_config().get("aws", {}).get("cache_table", "dev-wwii-api-cache")
+    cache = cache_table_name(load_config())
     return cache.rsplit("api-cache", 1)[0] + "id-aliases"
 
 
 def _table() -> Any:
     """The DynamoDB pointer table, or None in a local/test run (then the JSONL file is used)."""
-    in_lambda = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+    from src.utils.aws_clients import aws_mode
+    from src.utils.config import load_config
+
     explicit = bool(
         os.environ.get("ID_ALIAS_TABLE", "").strip()
     )  # an operator script names it
-    if not (in_lambda or explicit):
-        from src.utils.config import load_config
-
-        if not load_config().get("aws", {}).get("enabled"):
-            return None
+    if not (explicit or aws_mode(load_config())):
+        return None
     name = _table_name()
     if name not in _TABLE:
         from src.utils.aws_clients import get_dynamo_table
@@ -122,7 +120,7 @@ def record(entity: str, old_id: str, survivor_id: str, source: str) -> bool:
     try:
         return _record_checked(_table(), entity, old_id, survivor_id, source)
     except Exception as e:  # noqa: BLE001 - a merge must never crash on its pointer
-        if "ConditionalCheckFailed" in f"{type(e).__name__} {e}":
+        if condition_failed(e):
             return _after_concurrent_write(entity, old_id, survivor_id)
         observe_error(
             "id_aliases",

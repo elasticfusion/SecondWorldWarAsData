@@ -11,8 +11,6 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import ulid
-
 from src.grok_client import (
     BatchModeCollecting,
     GrokClient,
@@ -22,9 +20,10 @@ from src.grok_client import (
     for_chapter_book,
 )
 from src.json_schemas import CASUALTY_ITEM_SCHEMA
+from src.utils.entity_records import is_record_file
+from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import observe, observe_error, observe_warn
-from src.utils.entity_records import is_record_file
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +57,8 @@ def extract_casualties(
         return []
 
     # Build entity indexes
-    from src.utils.entity_index import build_name_index
-
     from src.extraction.weather_central import _build_date_id_lookup
+    from src.utils.entity_index import build_name_index
 
     dates_index = _build_date_id_lookup(output_root / "dates")
     from src.extraction.places import _build_place_name_index
@@ -339,7 +337,6 @@ def _batch_extract_casualties(
 
     # Chunk to avoid truncation on large chapters
     chunks = [relevant[i : i + chunk_size] for i in range(0, len(relevant), chunk_size)]
-    all_results: Dict[str, List[Dict[str, Any]]] = {}
 
     from src.utils.chunked_extract import extract_with_chunk_halving
 
@@ -649,7 +646,7 @@ def _validate_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     LLM field no longer rejects the whole item under additionalProperties:False (#671 class). A
     still-invalid item (a real modeled-field violation) is dropped loudly, and any net drop is
     surfaced as a canonical aggregate OBSERV (not a silent benign 0)."""
-    from jsonschema import validate, ValidationError
+    from jsonschema import ValidationError, validate
 
     received = len(items)
     valid = []
@@ -810,7 +807,7 @@ def _init_casualty_record(
 ) -> Dict[str, Any]:
     """Build the base casualty record (id, clamped side, source) before enrichment."""
     return {
-        "CasualtyID": str(ulid.new()),
+        "CasualtyID": new_ulid(),
         "type": casualty_data.get("type") or "casualties",
         "side": _known(casualty_data.get("side"), VALID_SIDES, "unknown"),
         "description": casualty_data.get("description") or "",
@@ -966,7 +963,6 @@ def _event_year_lookup(dates_dir: Path) -> Dict[str, Optional[int]]:
     """Map EventID -> the single year its linked date records fall in, or None when the
     event spans multiple years (ambiguous -> don't infer). Used to fill a year-less
     casualty date from its event's context without fabricating."""
-    import glob
 
     years: Dict[str, set] = {}
     if not dates_dir.exists():
@@ -1218,8 +1214,8 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
         )
 
     from src.extraction.batch_parallel import (
-        _safe_entity_filename,
         _contained_entity_path,
+        _safe_entity_filename,
     )
 
     proposed = f"{casualty_type}_{casualty_id}.json"

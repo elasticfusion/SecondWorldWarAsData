@@ -22,8 +22,9 @@ staleness: regenerate only when the mention set materially grew since the last s
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+from src.utils.clock import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,7 @@ def generate_date_summary(date_data: Dict[str, Any], grok_client: Any) -> bool:
             return True  # mention_count stamped; no summary produced
         date_data["summary"] = str(summary).strip()
         date_data["summary_source"] = "synthesized"
-        date_data["summary_generated_at"] = datetime.now(timezone.utc).isoformat()
+        date_data["summary_generated_at"] = utc_now_iso()
         date_data["summary_mention_count"] = count
         date_data["summary_mentions_hash"] = _mentions_hash(date_data)
         return True

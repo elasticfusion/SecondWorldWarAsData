@@ -169,7 +169,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    s3 = boto3.client("s3", region_name=args.region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=args.region)
     src_bucket, src_key = _parse_s3(args.pdf)
     md_bucket, md_prefix = _parse_s3(args.markdown_prefix)
     if not md_prefix.endswith("/"):

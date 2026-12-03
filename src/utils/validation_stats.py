@@ -19,6 +19,9 @@ import threading
 from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional
 
+from src.utils.clock import utc_now_iso
+from src.utils.config import get_aws_region
+
 logger = logging.getLogger(__name__)
 
 # Outcomes recorded for every guarded write.
@@ -301,11 +304,10 @@ def write_validation_stats(
     JSON breakdown).
     """
     import json as _json
-    from datetime import datetime, timezone
     from pathlib import Path
 
     snap = get_stats(deferred_flags)
-    snap["generated_at"] = datetime.now(timezone.utc).isoformat()
+    snap["generated_at"] = utc_now_iso()
     try:
         mdir = Path(output_dir) / "metrics"
         mdir.mkdir(parents=True, exist_ok=True)
@@ -408,10 +410,7 @@ def _alert_systematic(clusters: List[Dict[str, Any]], block_rate: float) -> None
     try:
         import boto3
 
-        region = os.environ.get(
-            "AWS_REGION", os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-        )
-        boto3.client("sns", region_name=region).publish(
+        boto3.client("sns", region_name=get_aws_region()).publish(
             TopicArn=topic,
             Subject="WWII Pipeline: DATA QUALITY — systematic validation failures",
             Message="\n".join(lines),

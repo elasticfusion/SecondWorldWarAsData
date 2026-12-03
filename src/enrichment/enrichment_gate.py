@@ -18,8 +18,9 @@ Implements three rules (owner-specified):
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
 from typing import Any, Dict, List
+
+from src.utils.clock import utc_now, utc_today_iso
 
 #: default re-check window — matches the OpenSERP gate (90 days)
 DEFAULT_RECHECK_SECONDS = 90 * 86400
@@ -43,7 +44,9 @@ def should_re_search(data: Dict[str, Any]) -> bool:
     if not last_search:
         return True
     try:
-        return (_dt.now() - _dt.strptime(last_search, "%Y-%m-%d")).days >= days
+        return (
+            utc_now().replace(tzinfo=None) - _dt.strptime(last_search, "%Y-%m-%d")
+        ).days >= days
     except (ValueError, TypeError):
         return True
 
@@ -65,7 +68,7 @@ def should_check_enrichment(
 def stamp_checked(record: Dict[str, Any]) -> None:
     """Record that a Grokipedia/Wikipedia check happened now (applies to ALL checks)."""
     record[_CHECKED_AT] = int(time.time())
-    record["_last_updated"] = datetime.now(timezone.utc).date().isoformat()
+    record["_last_updated"] = utc_today_iso()
 
 
 def diff_enrichment(existing: Dict[str, Any], incoming: Dict[str, Any]) -> List[str]:

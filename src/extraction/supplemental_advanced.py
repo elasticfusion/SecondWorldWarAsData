@@ -10,13 +10,14 @@ Implements:
 import json
 import logging
 import re
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import requests
+
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
+from src.utils.clock import utc_now, utc_now_iso
 from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ def determine_copyright_status(
     jurisdiction: str = "USA",
 ) -> Dict[str, Any]:
     """Determine copyright status based on publication date and author death date."""
-    current_year = datetime.now().year
+    current_year = utc_now().year
 
     status = {
         "status": "unknown",
@@ -234,7 +235,7 @@ def verify_archive_url(url: str, timeout: int = 10) -> Dict[str, Any]:
     """Verify archive URL is accessible and material is listed."""
     result = {
         "verified": False,
-        "verification_date": datetime.now().isoformat(),
+        "verification_date": utc_now_iso(),
         "verification_notes": None,
     }
 

@@ -201,17 +201,11 @@ class BookManifest:
 
 def get_book_manifest(output_dir: Optional[Path] = None) -> BookManifest:
     """Factory: returns DynamoDB-backed manifest in AWS mode, local otherwise."""
+    from src.utils.aws_clients import cache_table_or_none
     from src.utils.config import load_config
 
-    config = load_config()
-    aws = config.get("aws", {})
-
-    if aws.get("enabled"):
-        import boto3
-
-        region = aws.get("region", "us-east-1")
-        table_name = aws.get("cache_table", "dev-wwii-api-cache")
-        table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+    table = cache_table_or_none(load_config())
+    if table is not None:
         return BookManifest(dynamo_table=table)
 
     return BookManifest(local_dir=output_dir or Path("output"))

@@ -14,16 +14,15 @@ changes, Phase 3 keeps using the earlier pin. The pipeline roles cannot write th
 import argparse
 import json
 import logging
-import os
 import sys
-from typing import Any, List, Tuple
-
 from pathlib import Path
+from typing import Any, List, Tuple
 
 # Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.enrichment.ghcnd import PIN_PREFIX, valid_version, year_key  # noqa: E402
+from src.utils.aws_clients import data_bucket, get_s3  # noqa: E402
 
 SOURCE_BUCKET = "noaa-ghcn-pds"
 TABLES = ("ghcnd-stations.txt", "ghcnd-inventory.txt", "ghcnd-version.txt")
@@ -81,7 +80,7 @@ def main(argv=None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    bucket = os.environ.get("S3_BUCKET", "").strip()
+    bucket = data_bucket()
     if not bucket:
         logger.error("S3_BUCKET is not set: export S3_BUCKET=<env bucket> and re-run")
         return 2
@@ -92,7 +91,7 @@ def _run(args: argparse.Namespace) -> int:
     public_s3 = boto3.client(
         "s3", region_name="us-east-1", config=Config(signature_version=UNSIGNED)
     )
-    s3 = boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+    s3 = get_s3()
     years = parse_years(args.years)
     version = read_version(public_s3)
     items = plan(version, years)

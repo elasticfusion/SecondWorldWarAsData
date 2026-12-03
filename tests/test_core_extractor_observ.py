@@ -186,7 +186,7 @@ def test_groups_truncation_emits_observ_and_yield(tmp_path, caplog):
     assert "status=error" in caplog.text
     assert "produced=0" in caplog.text
     # ... AND the yield observer ran before return (produced=0 baseline visible).
-    assert "OBSERV yield.groups" in caplog.text
+    assert "OBSERV yield.people_groups" in caplog.text
 
 
 def test_groups_parse_error_emits_observ_and_yield(tmp_path, caplog):
@@ -204,7 +204,7 @@ def test_groups_parse_error_emits_observ_and_yield(tmp_path, caplog):
     assert "OBSERV groups.parse_error" in caplog.text
     assert "status=error" in caplog.text
     assert "produced=0" in caplog.text
-    assert "OBSERV yield.groups" in caplog.text
+    assert "OBSERV yield.people_groups" in caplog.text
 
 
 def test_groups_empty_response_emits_observ_and_yield(tmp_path, caplog):
@@ -218,4 +218,4 @@ def test_groups_empty_response_emits_observ_and_yield(tmp_path, caplog):
     assert result is None
     assert "OBSERV groups.empty_response" in caplog.text
     assert "status=error" in caplog.text
-    assert "OBSERV yield.groups" in caplog.text
+    assert "OBSERV yield.people_groups" in caplog.text

@@ -8,6 +8,7 @@ Baltic, Celtic, Uralic, and Hellenic language families.
 import re
 import unicodedata
 from functools import lru_cache
+from typing import Optional
 
 # European transliteration map for characters that unicodedata doesn't handle well
 _EUROPEAN_TRANSLITERATIONS = {
@@ -342,3 +343,52 @@ def similarity_ratio(text1: str, text2: str) -> float:
         None, normalize_name_ascii(text1), normalize_name_ascii(text2)
     ).ratio()
     return max(original, ascii_ratio)
+
+
+# --- control characters, untrusted text, path segments -----------------------------------------
+
+#: reject-if-present test for a control character (C0 controls and DEL). For CLEANING text use
+#: ``collapse_text`` (stored/log text) or ``strip_control_chars`` (LLM JSON: keeps
+#: TAB/LF/CR, which are legal JSON whitespace).
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_JSON_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]")
+
+
+def strip_control_chars(text: str) -> str:
+    """Remove non-whitespace control characters (0x00-0x1f except tab/newline/CR) from model
+    output. Single source of truth for the control-char strip shared across batch-result handling
+    (``batch_api`` re-exports it)."""
+    return _JSON_CONTROL_CHARS_RE.sub("", text or "")
+
+
+def collapse_text(value: object, limit: Optional[int] = None) -> str:
+    """Untrusted text as one clean line: control characters and invisible/bidi format characters
+    removed (``url_hygiene.scrub``), whitespace runs collapsed, capped at ``limit`` (None = no cap).
+    Never raises."""
+    from src.utils.url_hygiene import scrub
+
+    text = " ".join(scrub(value).split())
+    return text if limit is None else text[:limit]
+
+
+def safe_path_segment(
+    name: object,
+    fallback: str = "unknown",
+    limit: int = 128,
+    *,
+    strip: str = "._-",
+    collapse: bool = True,
+) -> str:
+    """``name`` reduced to ``[A-Za-z0-9._-]`` so it is one path segment (never a separator),
+    stripped of ``strip`` at both ends, capped at ``limit``; ``fallback`` when nothing is left.
+    ``collapse`` turns a run of unsafe characters into one ``_`` (else one ``_`` each).
+    """
+    pattern = _UNSAFE_SEGMENT_RUN if collapse else _UNSAFE_SEGMENT_CHAR
+    cleaned = pattern.sub("_", str(name or "").strip()).strip(strip)
+    # cap first, then strip again: the cut must not leave the segment ending in "." / "-" / "_"
+    return cleaned[:limit].rstrip(strip) or fallback
+
+
+_UNSAFE_SEGMENT_RUN = re.compile(r"[^A-Za-z0-9._-]+")
+_UNSAFE_SEGMENT_CHAR = re.compile(r"[^A-Za-z0-9._-]")

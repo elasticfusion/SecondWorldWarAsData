@@ -24,31 +24,16 @@ from typing import Any, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
+from src.utils.aws_clients import s3_and_bucket  # noqa: E402
+from src.utils.hashing import sha256_tagged
 from src.utils.observe import observe_error, observe_warn  # noqa: E402
+from src.utils.record_lock import condition_failed  # noqa: E402
 
 
 def _resolve_table(fp: Any) -> Any:
-    """DynamoDB cache-table handle for the current runtime, or None (local/test).
-
-    In the review Lambda there is NO config.aws.enabled flag (that is only flipped on inside ECS by
-    ecs_entrypoint), so fp._table() would return None and the UI would see an empty list. When we
-    are genuinely in Lambda (AWS reserved env AWS_LAMBDA_FUNCTION_NAME is set) resolve the table
-    directly from CACHE_TABLE, mirroring dedup_ui_handler. Otherwise defer to the config-driven
-    fp._table() (ECS/CLI/tests), which correctly returns None in local/test mode. Fail-safe -> None.
-    """
-    import os
-
-    in_lambda = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
-    table_name = os.environ.get("CACHE_TABLE", "").strip()
-    if in_lambda and table_name:
-        try:
-            import boto3
-
-            region = os.environ.get("AWS_REGION", "us-east-1")
-            return boto3.resource("dynamodb", region_name=region).Table(table_name)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("fetch_review CACHE_TABLE resolve failed: %s", e)
-            return None
+    """The cache-table handle for the current runtime, or None (local/test). ``fp._table`` is the
+    one AWS-mode rule (``aws_clients.cache_table_or_none``: CACHE_TABLE, aws.enabled or a Lambda),
+    so the review Lambda and ECS resolve the same way. Fail-safe -> None."""
     try:
         return fp._table()  # noqa: SLF001 - config-driven (ECS/CLI/test) resolution
     except Exception:  # noqa: BLE001
@@ -438,29 +423,14 @@ def _find_content_bytes(fetch_event: Dict[str, Any]) -> bytes:
 
 def _s3_client_and_bucket():
     """(boto3 s3 client, bucket) from S3_BUCKET env, or (None, '') if unavailable. Fail-safe."""
-    import os
-
-    bucket = os.environ.get("S3_BUCKET", "").strip()
-    if not bucket:
-        return None, ""
     try:
-        import boto3
-
-        region = os.environ.get("AWS_REGION", "us-east-1")
-        return boto3.client("s3", region_name=region), bucket
+        return s3_and_bucket()
     except Exception as e:  # noqa: BLE001
         logger.debug("submit_affirmed_batch s3 client unavailable: %s", e)
         return None, ""
 
 
 _CONTENT_HASH_PREFIX = "contenthash#"
-
-
-def _content_sha256(data: bytes) -> str:
-    """sha256 of the content bytes (matches trigger_handler._title_checksum's digest format)."""
-    from src.utils.find_pages import content_sha256
-
-    return content_sha256(data)
 
 
 CLAIM_WON, CLAIM_DUPLICATE, CLAIM_ERROR = "won", "duplicate", "error"
@@ -505,15 +475,9 @@ def _claim_content_hash(digest: str, source_id: str) -> str:
         )
         return CLAIM_WON
     except Exception as e:  # noqa: BLE001
-        # Duplicate iff the conditional put failed because the item already exists. Prefer the
-        # precise botocore Error.Code; fall back to a class-name/message substring so the helper
-        # stays import-light and still classifies correctly if botocore isn't the raiser.
-        code = ""
-        resp = getattr(e, "response", None)
-        if isinstance(resp, dict):
-            code = (resp.get("Error", {}) or {}).get("Code", "")
-        haystack = f"{code} {type(e).__name__} {e}"
-        if "ConditionalCheckFailed" in haystack:
+        # Duplicate iff the conditional put failed because the item already exists (exact error
+        # code or exception class; the message is never searched)
+        if condition_failed(e):
             return CLAIM_DUPLICATE  # identical content already registered
         # Transient/other error: fail-open (proceed) so dedup never blocks a real submit - but
         # nothing was claimed, so a failed write must not release (it could be a valid claim
@@ -545,7 +509,7 @@ def release_content_hash(digest: str, source_id: str) -> None:
             digest[:20],
         )
     except Exception as e:  # noqa: BLE001
-        if "ConditionalCheckFailed" in f"{type(e).__name__} {e}":
+        if condition_failed(e):
             return  # someone else's claim (or already gone): nothing of ours to release
         from src.utils.observe import observe_error
 
@@ -595,7 +559,7 @@ def _submit_one_find(
         return
     try:
         body = _find_content_bytes(find)
-        digest = _content_sha256(body)
+        digest = sha256_tagged(body)
         # (a) GLOBAL exact-content dedup across all sources/domains/titles; a failed upload
         # gives the claim back (task 1.6), so the find is not skipped as a duplicate later
         with claimed_content(digest, source_id) as new:

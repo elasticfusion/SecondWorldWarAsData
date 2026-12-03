@@ -8,25 +8,22 @@ instead of asking Grok to search (which causes hallucinations).
 import json
 import logging
 import subprocess
-from src.extraction.map_common import base_map_record, external_map_fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
-from datetime import datetime
 from urllib.parse import urlparse
 
-import ulid
-
-from src.grok_client import GrokClient
+from src.extraction.map_common import base_map_record, external_map_fields
 from src.extraction.search_external_maps import _verify_map_relevance
+from src.grok_client import BatchModeCollecting, GrokClient
+from src.utils.batch_pending import Pending
+from src.utils.clock import utc_today_iso
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.ids import new_ulid
 
 # User-Agent to avoid bot detection
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+USER_AGENT = BROWSER_USER_AGENT
 
 logger = logging.getLogger(__name__)
-
-from src.utils.observe import observe_warn  # noqa: E402
-from src.grok_client import BatchModeCollecting
-from src.utils.batch_pending import Pending
 
 
 def _is_trusted_domain(domain: str) -> bool:
@@ -492,7 +489,7 @@ def _create_map_record(
             date_created=None,
             creator=None,
             found_via=f"OpenSERP {result['engine']} search",
-            found_date=datetime.utcnow().strftime("%Y-%m-%d"),
+            found_date=utc_today_iso(),
         ),
     }
 
@@ -539,7 +536,7 @@ def _process_search_result(
         return False, 0
     depicted, request_id, approved_image_url = judged
     draft = _create_map_record(
-        str(ulid.new()), result, place_data, place_name, date, None,
+        new_ulid(), result, place_data, place_name, date, None,
         event_id, event_name, sub_event_id, sub_event_name,
     )  # fmt: skip
     _apply_depicted(draft, depicted, grok_client, request_id, approved_image_url or url)

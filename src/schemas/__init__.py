@@ -18,8 +18,9 @@ Validation rules:
 """
 
 import re
-from datetime import date
 from typing import Any, Dict, Optional
+
+from src.utils.clock import utc_today_iso
 
 # ---------------------------------------------------------------------------
 # Per-entity schema versions, CENTRALLY MANAGED.
@@ -156,7 +157,7 @@ def inject_metadata(
     per-entity version; when omitted, falls back to the max version (safe default — write
     paths thread the entity in incrementally)."""
     data["_schema_version"] = entity_version(entity)
-    data["_last_updated"] = date.today().isoformat()
+    data["_last_updated"] = utc_today_iso()
     return data
 
 

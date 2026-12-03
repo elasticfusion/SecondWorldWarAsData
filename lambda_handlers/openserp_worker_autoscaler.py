@@ -25,6 +25,7 @@ once a day (phase2-complete topic).
 import logging
 import math
 import os
+from src.utils.aws_clients import get_aws_region
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -75,7 +76,7 @@ def _ensure_nat_ready(timeout_s: int = 45) -> bool:
 
     import boto3
 
-    region = os.getenv("AWS_REGION", "us-east-1")
+    region = get_aws_region()
     lam = boto3.client("lambda", region_name=region)
     fn = f"{ENV_NAME}-wwii-nat-manager"
     try:
@@ -118,7 +119,7 @@ def _launch_phase3(book: str) -> None:
 
     import boto3
 
-    boto3.client("lambda", region_name=os.getenv("AWS_REGION", "us-east-1")).invoke(
+    boto3.client("lambda", region_name=get_aws_region()).invoke(
         FunctionName=f"{ENV_NAME}-wwii-trigger",
         InvocationType="Event",
         Payload=json.dumps({"source": "openserp-drained", "book": book}).encode(),
@@ -227,7 +228,7 @@ def handler(event, _context):
     """Scale the worker service to match the current queue backlog."""
     import boto3
 
-    region = os.getenv("AWS_REGION", "us-east-1")
+    region = get_aws_region()
     sqs = boto3.client("sqs", region_name=region)
     ecs = boto3.client("ecs", region_name=region)
     cluster = f"{ENV_NAME}-wwii-pipeline"

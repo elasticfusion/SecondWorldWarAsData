@@ -19,8 +19,6 @@ persisted here without vision.
 
 from __future__ import annotations
 
-import datetime as _dt
-import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -32,9 +30,10 @@ from src.extraction.media_classify import (
     verdict_from_classification,
     vision_is_map,
 )
-from src.utils.observe import observe_warn
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
+from src.utils.clock import utc_now_iso
+from src.utils.observe import observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +94,6 @@ def _persist_as_map(
 ) -> Optional[str]:
     """Create/append the Map entity for an image vision identified as a map. Returns the MapID."""
     from src.extraction.map_link_source import _load_url_index, persist_map_entities
-
     from src.utils.url_hygiene import clean_url
 
     url = clean_url(str(rec.get("url") or "")) or ""
@@ -188,7 +186,7 @@ def _vision_step(rec: Dict[str, Any], output_root: Path, grok_client) -> str:
         rec["map_vision_attempts"] = attempts + 1
         return "undecided"
     rec["is_map"] = is_map
-    rec["map_vision_checked_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    rec["map_vision_checked_at"] = utc_now_iso()
     rec["map_check_basis"] = "grok_vision"
     rec["vision_classification"] = classification
     if description and not rec.get("description"):
@@ -247,9 +245,8 @@ def _resolve_file(
     f: Path, output_root: Path, grok_client, download: bool
 ) -> Optional[str]:
     """Resolve one image file. Returns the outcome, 'unreadable', or None (not pending)."""
-    from src.utils.file_lock import write_json_with_lock
-
     from src.utils.entity_records import is_record_file, load_record
+    from src.utils.file_lock import write_json_with_lock
 
     if not is_record_file(f):
         return None
