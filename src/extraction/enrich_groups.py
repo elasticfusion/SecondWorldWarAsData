@@ -10,6 +10,8 @@ from src.grok_client import BatchModeCollecting, GrokClient
 from src.schemas import inject_metadata
 from src.utils.clock import utc_today_iso
 from src.utils.file_lock import write_json_with_lock
+from src.utils.observe import observe_error
+from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
 
@@ -145,24 +147,13 @@ def _enrichment_agrees(data: dict, enrich: dict) -> tuple[bool, str]:
     return True, "agrees"
 
 
-def _infer_alliance(data, enrich):
-    """Set alliance_membership from nationality if not already set."""
-    nat = enrich.get("nationality", "")
-    if nat and not data.get("alliance_membership"):
-        alliance = _ALLIANCE_MAP.get(nat)
-        if alliance:
-            data["alliance_membership"] = [alliance]
-
-
-def _promote_enrichment(data):
-    """Promote enrichment_data fields to spec-level top-level fields."""
-    enrich = data.get("enrichment_data")
-    if not enrich or not isinstance(enrich, dict):
-        return
-
+def _promoted(enrich: dict) -> dict:
+    """The top-level fields an enrichment fills (only where empty): ONE mapping for the promotion
+    and for undoing it (``reset_book_prior``)."""
     # unit_type is the hierarchy (division, corps, etc.) — group_type is the spec enum
     unit_type = enrich.get("unit_type")
-    mapping = {
+    nat = enrich.get("nationality")
+    return {
         "group_type": "military_unit" if unit_type else None,
         "country_of_origin": enrich.get("nationality"),
         "description": enrich.get("description"),
@@ -171,13 +162,85 @@ def _promote_enrichment(data):
         "common_name": enrich.get("full_name"),
         "sub_organizations": enrich.get("sub_organizations"),
         "member_countries": enrich.get("member_countries"),
+        "alliance_membership": (
+            [_ALLIANCE_MAP[nat]]
+            if isinstance(nat, str) and nat in _ALLIANCE_MAP
+            else None
+        ),
     }
 
-    for key, value in mapping.items():
+
+_ENRICHMENT_STAMPS = (
+    "enrichment_data",
+    "enrichment_status",
+    "enrichment_ambiguity_reason",
+    "last_enrichment_search",
+)
+
+
+# never undone by reset_book_prior: always "military_unit" for a unit, whoever set it
+_KEPT_ON_RESET = frozenset({"group_type"})
+
+
+def reset_book_prior(data: dict, file_name: str = "") -> bool:
+    """A nationality taken from the source book's title (removed 2026-12-03) is dropped, with the
+    enrichment looked up under it (its query carried that country) and the fields that enrichment
+    filled, so Grok judges the unit from its text and it is enriched again. A field is undone only
+    when it still equals the enrichment's value and has no provenance of its own (``group_type`` is
+    never undone); the enrichment refills what was right. True when the record changed.
+    """
+    from src.extraction.group_source_recheck import from_book_prior
+
+    if not from_book_prior(data):
+        return False
+    data.pop("nationality", None)
+    provenance = data["_provenance"]
+    provenance.pop("nationality", None)
+    dropped = []
+    enrich = data.get("enrichment_data")
+    if isinstance(enrich, dict):
+        for key, value in _promoted(enrich).items():
+            if key in _KEPT_ON_RESET or key in provenance:
+                continue
+            if value and data.get(key) == value:
+                data.pop(key, None)
+                dropped.append(key)
+    for key in _ENRICHMENT_STAMPS:
+        data.pop(key, None)
+    logger.info(
+        "OBSERV groups.book_prior_reset file=%s dropped=%s - a nationality taken from the source "
+        "book's title was dropped with the enrichment looked up under it; Grok re-judges the unit",
+        scrub(str(file_name))[:80],
+        ",".join(dropped) or "-",
+    )
+    return True
+
+
+def _saved_book_prior_reset(data: dict, group_file: Path) -> None:
+    """Reset a book-prior record and save it at once, so the wrong nationality leaves the stored
+    record even when the enrichment that follows fails or is not reached this run."""
+    if not reset_book_prior(data, group_file.name):
+        return
+    inject_metadata(data, entity="people_groups")
+    if not write_json_with_lock(group_file, data, entity="people_groups"):
+        observe_error(
+            "groups",
+            "book_prior_reset_not_saved",
+            file=scrub(group_file.name)[:80],
+            note="the reset of a book-title nationality was refused by the schema guard, so the "
+            "stored record still carries it; check the record against the people_groups schema",
+        )
+
+
+def _promote_enrichment(data):
+    """Promote enrichment_data fields to spec-level top-level fields."""
+    enrich = data.get("enrichment_data")
+    if not enrich or not isinstance(enrich, dict):
+        return
+
+    for key, value in _promoted(enrich).items():
         if value and not data.get(key):
             data[key] = value
-
-    _infer_alliance(data, enrich)
 
     if not data.get("source_language"):
         data["source_language"] = "English"
@@ -218,6 +281,8 @@ def _load_enrichable_group(group_file: Path):
     if not name:
         logger.info("OBSERV groups.enrich_skip_no_name file=%s", group_file.name)
         return None
+    # before the skips: an enriched record is reset too
+    _saved_book_prior_reset(data, group_file)
     if data.get("enrichment_data"):
         logger.debug("Already enriched: %s", name)
         return None
