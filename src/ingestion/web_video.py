@@ -36,8 +36,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Protocol, runtime_checkable
 
-import requests
-
 from src.ingestion.source_metadata import capture_now_iso
 
 
@@ -98,6 +96,62 @@ class NullTranscriber:  # pylint: disable=too-few-public-methods
         return []
 
 
+# A file whose length neither the WAV header nor ffprobe gives is costed as 128 kbit/s audio
+# (16 kB/s): the WAV phase0_video sends is always read exactly, so this is a last resort.
+_FALLBACK_BYTES_PER_SECOND = 16_000
+
+
+def audio_seconds(media_path: str) -> float:
+    """The audio's length in seconds, for the speech-to-text cost estimate: exact for a WAV (the
+    mono 16 kHz file phase0_video extracts), else ffprobe's, else estimated from the file size.
+    """
+    import wave
+
+    try:
+        with wave.open(media_path, "rb") as w:
+            rate = w.getframerate()
+            if rate > 0:
+                return w.getnframes() / float(rate)
+    except (wave.Error, EOFError, OSError):
+        pass
+    probed = _ffprobe_seconds(media_path)
+    if probed is not None:
+        return probed
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "stt",
+        "length_estimated",
+        key=("length_estimated",),
+        note="the audio's length was estimated from its size (no WAV header, no ffprobe), so "
+        "its speech-to-text reservation is approximate. Send the extracted WAV, or install ffmpeg",
+    )
+    return os.path.getsize(media_path) / float(_FALLBACK_BYTES_PER_SECOND)
+
+
+def _ffprobe_seconds(media_path: str) -> Optional[float]:
+    import math
+    import shutil
+    import subprocess  # nosec B404 - fixed argv, no shell
+
+    exe = shutil.which("ffprobe")
+    if not exe or not os.path.isfile(media_path):
+        return None
+    # an absolute path after -i, local files only: a name like "-x" or "http://..." is never an
+    # option or a URL to ffprobe
+    path = os.path.abspath(media_path)
+    argv = [exe, "-v", "error", "-protocol_whitelist", "file"]
+    argv += ["-show_entries", "format=duration", "-of", "csv=p=0", "-i", path]
+    try:
+        out = subprocess.run(  # nosec B603 - fixed argv, no shell
+            argv, capture_output=True, text=True, timeout=60, check=True
+        ).stdout.strip()
+        seconds = float(out)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
 # Group word-level timestamps into segments at these sentence-ending marks.
 _SEGMENT_END_CHARS = (".", "!", "?")
 # Cap segment length so a run without punctuation still yields usable spans.
@@ -129,6 +183,7 @@ class GrokTranscriber:  # pylint: disable=too-few-public-methods
         language: Optional[str] = None,
         diarize: bool = False,
         timeout: float = 600.0,
+        config: Optional[dict] = None,
     ) -> None:
         self.api_key = api_key or os.getenv("GROK_API_KEY") or ""
         if not self.api_key:
@@ -137,6 +192,9 @@ class GrokTranscriber:  # pylint: disable=too-few-public-methods
         self.language = language
         self.diarize = diarize
         self.timeout = timeout
+        self.config = (
+            config  # the credit gate's settings; None loads config.yaml when sending
+        )
         self.url = os.getenv("GROK_STT_URL", "https://api.x.ai/v1/stt")
 
     def transcribe(self, media_path: str) -> List[TranscriptSegment]:
@@ -155,13 +213,22 @@ class GrokTranscriber:  # pylint: disable=too-few-public-methods
             data.append(("language", self.language))
         if self.diarize:
             data.append(("diarize", "true"))
+        from src.grok_client import (
+            billed_post,
+        )  # the credit gate holds speech-to-text too
+        from src.utils.credit_gate import estimate_stt_usd
+
+        seconds = audio_seconds(media_path)
         with open(media_path, "rb") as handle:
-            resp = requests.post(
+            resp = billed_post(
                 self.url,
-                headers={"Authorization": f"Bearer {self.api_key}"},
+                api_key=self.api_key,
+                estimate=lambda config: estimate_stt_usd(seconds, config),
+                what=f"a speech-to-text upload ({seconds:.0f} s of audio)",
+                config=self.config,
+                timeout=self.timeout,
                 data=data,
                 files={"file": (os.path.basename(media_path), handle)},
-                timeout=self.timeout,
             )
         resp.raise_for_status()
         return resp.json()

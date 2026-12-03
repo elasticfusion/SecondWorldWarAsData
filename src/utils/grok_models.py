@@ -29,7 +29,6 @@ from typing import Any, Dict, Iterable, Optional, Set
 
 logger = logging.getLogger(__name__)
 
-API_BASE = "https://api.x.ai/v1"
 DEFAULT_MODEL = "grok-4.3"
 
 # a dated release of the requested model: grok-4.3 answered as grok-4.3-0430 / grok-4.3-20260430
@@ -298,6 +297,7 @@ def preflight(
     models: Iterable[str],
     timeout: float = 30.0,
     probed: Iterable[str] = (),
+    config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Each model is listed by xAI AND answers a 1-token request as itself (a retired model may
     still be listed and silently redirected). ``probed``: models the caller already probed and
@@ -306,8 +306,14 @@ def preflight(
     """
     import requests
 
+    from src.grok_client import _gate_config, api_root, one_shot_chat, require_https
+
+    # read once for every probe (the credit gate's settings)
+    config = _gate_config(config)
     headers = {"Authorization": f"Bearer {api_key}"}
-    resp = requests.get(f"{API_BASE}/language-models", headers=headers, timeout=timeout)
+    list_url = f"{api_root(config)}/language-models"
+    require_https(list_url, "the model list")
+    resp = requests.get(list_url, headers=headers, timeout=timeout)
     resp.raise_for_status()
     listed = _listed_models(resp.json())
     done = set(probed)
@@ -316,14 +322,13 @@ def preflight(
             model_unavailable(model, "preflight", detail="not in xAI's model list")
         if model in done:
             continue
-        probe = requests.post(
-            f"{API_BASE}/chat/completions",
-            headers={**headers, "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 1,
-            },
+        probe = one_shot_chat(  # the credit gate holds the probe too
+            api_key,
+            model,
+            [{"role": "user", "content": "hi"}],
+            max_tokens=1,
+            what=f"the preflight probe of {model}",
+            config=config,
             timeout=timeout,
         )
         if is_model_missing(probe.status_code, probe.text):

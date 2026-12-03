@@ -528,12 +528,7 @@ class GrokClient:
 
         config = load_config()
         self._config = config
-        self.base_url = os.getenv(
-            "GROK_API_BASE_URL",
-            config.get("api", {})
-            .get("grok", {})
-            .get("base_url", "https://api.x.ai/v1/chat/completions"),
-        )
+        self.base_url = chat_url(config)
         self.model = grok_models.default_model(config)
         self._model_map = (
             config.get("api", {}).get("grok", {}).get("model_map", {}) or {}
@@ -905,30 +900,12 @@ class GrokClient:
     def _estimate_request_cost(
         self, messages: list, model: str, is_batch: bool
     ) -> float:
-        """One request's estimated USD cost (the ONE estimate for the batch and live gates): input
-        tokens ~ characters / 4 (an image counts ``_IMAGE_CHARS``), plus a conservative output
-        allowance (``GROK_EST_OUTPUT_TOKENS``, default 2000; extractions are structured JSON,
-        typically well under it)."""
-        from src.utils import credit_gate
-
-        out_allowance = int(os.getenv("GROK_EST_OUTPUT_TOKENS", "2000"))
-        chars = sum(
-            len(_message_text(m)) + _IMAGE_CHARS * _message_images(m) for m in messages
-        )
-        return credit_gate.estimate_cost_usd(
-            max(chars // 4, 1),
-            out_allowance,
-            model=model,
-            is_batch=is_batch,
-            config=self._config,
-        )
+        """One request's estimated USD cost (``estimate_chat_usd``, the ONE estimate)."""
+        return estimate_chat_usd(messages, model, self._config, is_batch=is_batch)
 
     def _release_live(self, reserved: float) -> None:
         """Give back a live call's reservation (``_reserve_live``) when it was not billed."""
-        if reserved:
-            from src.utils import credit_gate
-
-            credit_gate.release(reserved, config=getattr(self, "_config", None))
+        release_reservation(reserved, getattr(self, "_config", None))
 
     def _reserve_live(self, messages: list, model: str) -> float:
         """The credit gate for a LIVE call (the batch gate is in ``submit_batch``): reserve the
@@ -938,20 +915,13 @@ class GrokClient:
         No-op (no AWS call) unless the operator enabled ``cost.credit_gating``. Returns the amount
         reserved (0.0 when not gating), for the caller to release if the call is not billed.
         """
-        from src.utils import credit_gate
-
-        if not credit_gate.gating_configured(getattr(self, "_config", None)):
-            return 0.0
-        est = self._estimate_request_cost(messages, model or self.model, is_batch=False)
-        if not credit_gate.reserve(est, config=self._config):
-            grok_models.stop_run(
-                credit_gate.held_stop_class(self._config),
-                "credit_gate",
-                f"the credit gate held a live call (est ${est:.4f}): over cost.budget_usd, "
-                "no or an unreadable budget, or the spend counter unreachable - see the "
-                "credit_gate alert for which",
-            )
-        return est
+        return reserve_or_stop(
+            lambda config: estimate_chat_usd(
+                messages, model or self.model, config, is_batch=False
+            ),
+            getattr(self, "_config", None),
+            "a live call",
+        )
 
     def submit_batch(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self, batch_name: str = "pipeline", max_wait_minutes: Optional[float] = None
@@ -1841,10 +1811,12 @@ class GrokClient:
         session = get_session()
         try:
             response = self._post_with_deadline(session, headers, payload)
-        except requests.ConnectionError:
-            # not connected (incl. a connect timeout): nothing was billed. A read timeout keeps
-            # its reservation - the request may have been answered and billed
-            self._release_live(reserved)
+        except requests.RequestException as e:
+            # never sent (``never_sent``): nothing was billed. Anything else - a read timeout, a
+            # connection dropped after the request went out - keeps its reservation: it may
+            # have been answered and billed (over, never under)
+            if never_sent(e):
+                self._release_live(reserved)
             raise
         logger.debug(f"API Response: {response.status_code}")
         if response.status_code != 200:
@@ -3117,3 +3089,234 @@ class GrokClient:
             cache[cache_key] = json.dumps(parsed.model_dump())
 
         return parsed
+
+
+# --- The credit gate for EVERY billed xAI call (owner 2026-12-03) --------------------------------
+# GrokClient's live calls (``_reserve_live``) and batches (``submit_batch``) and the billed calls
+# made without a GrokClient (the start-up model probes, speech-to-text, the trigger Lambda's
+# sameness question: ``one_shot_chat`` / ``billed_post``) reserve here, so cost.credit_gating
+# holds all Grok spend. tests/unit/test_billed_xai_calls.py fails on a billed endpoint called
+# from anywhere else.
+
+DEFAULT_CHAT_URL = "https://api.x.ai/v1/chat/completions"
+
+
+def chat_url(config: Optional[Dict[str, Any]]) -> str:
+    """The chat-completions URL: ``GROK_API_BASE_URL``, else ``api.grok.base_url``."""
+    grok = ((config or {}).get("api") or {}).get("grok") or {}
+    return os.getenv("GROK_API_BASE_URL", grok.get("base_url", DEFAULT_CHAT_URL))
+
+
+def api_root(config: Optional[Dict[str, Any]]) -> str:
+    """The API's root (``.../v1``) for the free endpoints (the model list), from the same
+    setting as ``chat_url`` so an override sends every call to one host."""
+    url = chat_url(config).rstrip("/")
+    suffix = "/chat/completions"
+    return url[: -len(suffix)] if url.endswith(suffix) else url
+
+
+def require_https(url: str, what: str) -> None:
+    """The API key goes in the header: never send it in clear (a mistyped GROK_API_BASE_URL)."""
+    if not str(url).lower().startswith("https://"):
+        raise ValueError(f"refusing an xAI call to a non-https URL ({what})")
+
+
+def never_sent(error: BaseException) -> bool:
+    """The request certainly never reached xAI, so nothing can have been billed: a connect
+    timeout, a refused connection or failed DNS, a TLS/proxy failure, or a request that could not
+    be built. Any other failure may have been answered (and billed) after it was sent.
+    """
+    if isinstance(
+        error,
+        (
+            requests.ConnectTimeout,
+            requests.exceptions.SSLError,
+            requests.exceptions.ProxyError,
+            requests.exceptions.InvalidURL,
+            requests.exceptions.MissingSchema,
+            requests.exceptions.InvalidSchema,
+            requests.exceptions.InvalidHeader,
+        ),
+    ):
+        return True
+    if isinstance(error, requests.ConnectionError):
+        from urllib3.exceptions import NewConnectionError  # NameResolutionError is one
+
+        reason = getattr(error.args[0], "reason", None) if error.args else None
+        return isinstance(reason, NewConnectionError)
+    return False
+
+
+def _gate_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The config the gate reads; loaded when the caller has none (a config that cannot be read
+    raises, so nothing billed is sent unchecked)."""
+    if config is not None:
+        return config
+    from src.utils.config import load_config
+
+    try:
+        return load_config()
+    except Exception as e:
+        observe_error(
+            "credit_gate",
+            "config_unreadable",
+            error=type(e).__name__,
+            note="a billed Grok call was not sent: config.yaml (cost.credit_gating, the budget) "
+            "could not be read, so the credit gate cannot check it. Fix config.yaml in the "
+            "image / Lambda package, then re-run the step",
+        )
+        raise
+
+
+def estimate_chat_usd(
+    messages: list,
+    model: str,
+    config: Optional[Dict[str, Any]],
+    *,
+    is_batch: bool = False,
+    output_tokens: Optional[int] = None,
+) -> float:
+    """One chat request's estimated USD cost (the ONE estimate for every gate): input tokens ~
+    characters / 4 (an image counts ``_IMAGE_CHARS``), plus the output allowance - the request's
+    own ``max_tokens`` when it sets one, else ``GROK_EST_OUTPUT_TOKENS`` (default 2000;
+    extractions are structured JSON, typically well under it)."""
+    from src.utils import credit_gate
+
+    if output_tokens is None:
+        output_tokens = int(os.getenv("GROK_EST_OUTPUT_TOKENS", "2000"))
+    chars = sum(
+        len(_message_text(m)) + _IMAGE_CHARS * _message_images(m) for m in messages
+    )
+    return credit_gate.estimate_cost_usd(
+        max(chars // 4, 1),
+        output_tokens,
+        model=model,
+        is_batch=is_batch,
+        config=config,
+    )
+
+
+def reserve_or_stop(
+    estimate: Callable[[Optional[Dict[str, Any]]], float],
+    config: Optional[Dict[str, Any]],
+    what: str,
+) -> float:
+    """Reserve a billed call's estimated cost against the cluster-wide budget before it is made.
+    Over budget (or a budget that cannot be confirmed) stops the run as out of funds
+    (``credit_gate.held_stop_class``: the book is held and resumes after a top-up), like an xAI
+    402. No-op (no AWS call, no estimate) unless ``cost.credit_gating`` is on. Returns the amount
+    reserved (0.0 when not gating), for ``release_reservation`` if the call is not billed.
+    """
+    from src.utils import credit_gate
+
+    if not credit_gate.gating_configured(config):
+        return 0.0
+    est = estimate(config)
+    if not credit_gate.reserve(est, config=config):
+        grok_models.stop_run(
+            credit_gate.held_stop_class(config),
+            "credit_gate",
+            f"the credit gate held {what} (est ${est:.4f}): over cost.budget_usd, no or an "
+            "unreadable budget, or the spend counter unreachable - see the credit_gate alert "
+            "for which",
+        )
+    return est
+
+
+def release_reservation(reserved: float, config: Optional[Dict[str, Any]]) -> None:
+    """Give back a reservation whose call was not billed (not connected, or an error answer)."""
+    if reserved:
+        from src.utils import credit_gate
+
+        credit_gate.release(reserved, config=config)
+
+
+def billed_post(
+    url: str,
+    *,
+    api_key: str,
+    estimate: Callable[[Optional[Dict[str, Any]]], float],
+    what: str,
+    config: Optional[Dict[str, Any]] = None,
+    timeout: float = 30.0,
+    **body: Any,
+) -> requests.Response:
+    """ONE billed xAI POST made without a GrokClient, through the credit gate: reserved before it
+    is sent, given back when it never connected or xAI answered with an error (an error answer is
+    not billed); a read timeout keeps the reservation (it may have been answered and billed).
+    ``body``: ``json=`` or ``data=``/``files=`` for ``requests.post``. Returns the response for the
+    caller to read (status checks are the caller's)."""
+    require_https(url, what)
+    grok_models.ensure_running()  # a stopped run makes no more billed calls
+    config = _gate_config(config)
+    reserved = reserve_or_stop(estimate, config, what)
+    try:
+        resp = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+            **body,
+        )
+    except Exception as e:
+        # released only when the request certainly never left; a read timeout or a connection
+        # dropped after a (large) upload may have been answered and billed: kept (over, never
+        # under)
+        unsent = never_sent(e)
+        if unsent:
+            release_reservation(reserved, config)
+        _billed_call_said(
+            what, reserved, type(e).__name__, released=unsent and bool(reserved)
+        )
+        raise
+    released = resp.status_code >= 400  # an error answer is not billed
+    if released:
+        release_reservation(reserved, config)
+    _billed_call_said(
+        what, reserved, resp.status_code, released=released and bool(reserved)
+    )
+    return resp
+
+
+def _billed_call_said(what: str, est: float, status: Any, released: bool) -> None:
+    """One OBSERV line per billed call made outside GrokClient, so its spend is traceable."""
+    logger.info(
+        "OBSERV credit_gate.billed_call what=%s est_usd=%.6f status=%s released=%s",
+        str(what)[:80],
+        est,
+        status,
+        released,
+    )
+
+
+def one_shot_chat(
+    api_key: str,
+    model: str,
+    messages: list,
+    *,
+    max_tokens: int,
+    what: str,
+    config: Optional[Dict[str, Any]] = None,
+    timeout: float = 30.0,
+    temperature: Optional[float] = None,
+) -> requests.Response:
+    """One uncached chat request outside GrokClient (a probe, a classification), gated like every
+    billed call; estimated with its own ``max_tokens`` as the output allowance."""
+    config = _gate_config(config)
+    payload: Dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    return billed_post(
+        chat_url(config),
+        api_key=api_key,
+        estimate=lambda c: estimate_chat_usd(
+            messages, model, c, output_tokens=max_tokens
+        ),
+        what=what,
+        config=config,
+        timeout=timeout,
+        json=payload,
+    )

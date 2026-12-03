@@ -86,6 +86,37 @@ def estimate_cost_usd(
     return round(cost, 6)
 
 
+# xAI speech-to-text, REST (batch) transcription, USD per hour of audio, from
+# https://x.ai/news/grok-stt-and-tts-apis (checked 2026-12-03; Cloudflare lists the same
+# $0.001667 per minute). Config api.grok.pricing.stt.usd_per_hour overrides it.
+STT_USD_PER_HOUR = 0.10
+
+
+def estimate_stt_usd(
+    audio_seconds: float, config: Optional[Dict[str, Any]] = None
+) -> float:
+    """Estimated USD cost of transcribing ``audio_seconds`` of audio (at least one second)."""
+    row = (((config or {}).get("api") or {}).get("grok") or {}).get("pricing") or {}
+    rate = (row.get("stt") or {}).get("usd_per_hour", STT_USD_PER_HOUR)
+    try:
+        rate = float(rate)
+    except (TypeError, ValueError):
+        rate = math.nan
+    if not math.isfinite(rate) or rate < 0:
+        _say(
+            "bad_stt_price",
+            ValueError(str(rate)),
+            f"api.grok.pricing.stt.usd_per_hour is not a non-negative number, so speech-to-text "
+            f"is estimated at the published ${STT_USD_PER_HOUR}/h. Fix the setting",
+        )
+        rate = STT_USD_PER_HOUR
+    if not math.isfinite(audio_seconds):
+        return (
+            math.inf
+        )  # unknown length: reserve() holds it (bad_estimate), never the cheapest
+    return round(max(audio_seconds, 1.0) / 3600.0 * rate, 6)
+
+
 class BadAmount(ValueError):
     """A configured dollar amount (env or config) that is not a number."""
 

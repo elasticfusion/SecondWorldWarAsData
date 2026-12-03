@@ -1773,19 +1773,14 @@ def _preflight_credit_check() -> None:
     from src.utils import grok_models as _grok_models
 
     try:
-        import requests as _req
+        from src.grok_client import one_shot_chat  # the credit gate holds the probe too
 
-        resp = _req.post(
-            "https://api.x.ai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": _grok_models.default_model(),
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 1,
-            },
+        resp = one_shot_chat(
+            api_key,
+            _grok_models.default_model(),
+            [{"role": "user", "content": "hi"}],
+            max_tokens=1,
+            what="the start-up credit probe",
             timeout=15,
         )
         _stop_on_preflight_refusal(resp)

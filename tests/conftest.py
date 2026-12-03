@@ -140,6 +140,41 @@ def mock_config():
 
 
 @pytest.fixture(autouse=True)
+def _never_the_real_spend_counter(monkeypatch):
+    """No test reserves against the REAL credit-gate counter (credit#spend in the cache table): a
+    developer's config may turn gating on and their default AWS profile reaches the real table.
+    A test that exercises the counter patches ``credit_gate._table`` itself (moto or a stub).
+    """
+    from src.utils import credit_gate
+
+    def _blocked():
+        raise RuntimeError(
+            "a test reached the real credit-gate spend counter; patch credit_gate._table"
+        )
+
+    _blocked.real = getattr(credit_gate._table, "real", credit_gate._table)  # type: ignore[attr-defined]
+    monkeypatch.setattr(credit_gate, "_table", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def _billed_calls_never_read_the_local_config(monkeypatch):
+    """A billed xAI call made without a GrokClient reads config.yaml for the credit gate
+    (src/grok_client._gate_config). A developer's local config may turn gating on, and with AWS
+    credentials a test would then reserve against the REAL spend counter: tests get the config
+    they pass (gating off when they pass none). ``_gate_config.real`` is the unpatched one.
+    """
+    from src import grok_client
+
+    real = getattr(grok_client._gate_config, "real", grok_client._gate_config)
+
+    def _test_config(config):
+        return config if config is not None else {}
+
+    _test_config.real = real  # type: ignore[attr-defined]
+    monkeypatch.setattr(grok_client, "_gate_config", _test_config)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_corrupt_ledger():
     """Each test starts with no corrupt records from an earlier one (the ledger is per process:
     a corrupt index reported in one test would otherwise hold the next test's run)."""
