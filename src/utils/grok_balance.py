@@ -32,7 +32,16 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-API_KEY_URL = "https://api.x.ai/v1/api-key"
+
+def api_key_url() -> str:
+    """The inference key's team lookup, on the one xAI host setting (grok_client.api_root)."""
+    from src.utils.xai_host import api_root, require_https
+
+    url = f"{api_root()}/api-key"
+    require_https(url, "the key's team lookup")  # the inference key goes in the header
+    return url
+
+
 PREVIEW_URL = (
     "https://management-api.x.ai/v1/billing/teams/{team}/postpaid/invoice/preview"
 )
@@ -145,7 +154,7 @@ def team_id(api_key: str, session: Any) -> str:
     digest = hashlib.sha256(api_key.encode()).hexdigest()
     if digest in _team:
         return _team[digest]
-    tid = _get(session, API_KEY_URL, api_key, "team lookup").get("team_id")
+    tid = _get(session, api_key_url(), api_key, "team lookup").get("team_id")
     if not isinstance(tid, str) or not _TEAM_ID.fullmatch(tid):
         raise BalanceUnreadable("config", "team lookup: no usable team_id")
     _team[digest] = tid

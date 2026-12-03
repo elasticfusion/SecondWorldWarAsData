@@ -529,6 +529,7 @@ class GrokClient:
         config = load_config()
         self._config = config
         self.base_url = chat_url(config)
+        require_https(self.base_url, "chat calls")  # the key goes in the header
         self.model = grok_models.default_model(config)
         self._model_map = (
             config.get("api", {}).get("grok", {}).get("model_map", {}) or {}
@@ -3098,27 +3099,14 @@ class GrokClient:
 # holds all Grok spend. tests/unit/test_billed_xai_calls.py fails on a billed endpoint called
 # from anywhere else.
 
-DEFAULT_CHAT_URL = "https://api.x.ai/v1/chat/completions"
-
-
-def chat_url(config: Optional[Dict[str, Any]]) -> str:
-    """The chat-completions URL: ``GROK_API_BASE_URL``, else ``api.grok.base_url``."""
-    grok = ((config or {}).get("api") or {}).get("grok") or {}
-    return os.getenv("GROK_API_BASE_URL", grok.get("base_url", DEFAULT_CHAT_URL))
-
-
-def api_root(config: Optional[Dict[str, Any]]) -> str:
-    """The API's root (``.../v1``) for the free endpoints (the model list), from the same
-    setting as ``chat_url`` so an override sends every call to one host."""
-    url = chat_url(config).rstrip("/")
-    suffix = "/chat/completions"
-    return url[: -len(suffix)] if url.endswith(suffix) else url
-
-
-def require_https(url: str, what: str) -> None:
-    """The API key goes in the header: never send it in clear (a mistyped GROK_API_BASE_URL)."""
-    if not str(url).lower().startswith("https://"):
-        raise ValueError(f"refusing an xAI call to a non-https URL ({what})")
+# The one xAI host setting lives in a light module (no pydantic/tenacity) so the batch poller
+# Lambda can build a URL without importing this one; re-exported here for every caller.
+from src.utils.xai_host import (  # noqa: E402
+    DEFAULT_CHAT_URL,  # noqa: F401 - re-exported
+    api_root,  # noqa: F401 - re-exported
+    chat_url,
+    require_https,
+)
 
 
 def never_sent(error: BaseException) -> bool:

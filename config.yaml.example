@@ -22,6 +22,9 @@ paths:
 
 api:
   grok:
+    # The ONE xAI host for every call (chat, batch, model list, speech-to-text, key lookup;
+    # src/utils/xai_host.py); GROK_API_BASE_URL overrides it. https only. Do not change it while
+    # batches are pending: a batch is polled on the host in force at poll time.
     base_url: "https://api.x.ai/v1/chat/completions"
     model: "grok-4.3"  # xAI retired grok-4.20-0309-reasoning (May 15 2026) -> redirects here; grok-4.3 is Batch-API accepted. Alias = latest stable. Verify Batch support before bumping to grok-4.6/4.7.
     # Per-request-type models (cache_type -> model). Every model named here (and api.grok.model)

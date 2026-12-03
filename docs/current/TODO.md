@@ -12,29 +12,24 @@
   unused (`tests/unit/test_lambda_roles.py` asserts no function uses it). Release 2: once release 1 is
   deployed and every function shows its new role, delete the role and the output, and change that test to
   assert they are gone.
-
 - **Map interiors on dev: enabled 2026-12-03** (`map_features.enabled: true` in dev's `config.yaml`; paid
   Grok vision, 2-5 calls per map, once). Takes effect when `refactor/phase3` is deployed to dev; then run
   Phase 3 on `USA-E-XChannel` (about 30 maps, 90-180 vision calls).
-
 - **Credit gating on in dev (owner 2026-12-03), `cost.budget_usd: 100`.** The budget is a cumulative
   ceiling on the `credit#spend` counter (dev's counter does not exist yet, so it starts at $0). Over
   budget, every Grok submission is held (funding) and alerted; raise the budget to resume.
-
 - **TODO (2026-12-03) [MED · dedup review] Reclassify a referenced record.** The Dedup Review "reclassify"
   (e.g. a person who is really a unit) refuses any record that events reference, which is nearly all of them.
   Build the move: mint the new-type ID, repoint every event's sub-event ref from the old entity array to the
   new one (`people` -> `peoplegroups`, ...), record the old ID for provenance (the target schemas have
   `additionalProperties: false`, so this needs a schema field + version bump), take an undo snapshot first.
   Code: `lambda_handlers/dedup_ui_handler.py` `_reclassify` / `_refuse_if_referenced`.
-
 - **DONE 2026-12-03 (speech-to-text goes through `grok_client.billed_post`: estimated from the WAV's length at `credit_gate.STT_USD_PER_HOUR` $0.10/h, override `api.grok.pricing.stt.usd_per_hour`; released on a non-200). Was: TODO (2026-12-03, owner: "fix video transcription") [MED · cost] Gate the xAI speech-to-text
   call.** `src/ingestion/web_video.py` `GrokSttTranscriber._request` posts the video to `/v1/stt`
   without the credit gate, so it is the one billed xAI call `cost.credit_gating` does not hold. Needs
   the STT price (per audio minute) in `credit_gate.DEFAULT_PRICING` (or `api.grok.pricing`), an
   estimate from the media duration, and `credit_gate.reserve` / `held_stop_class` before the POST
   (release on a non-200).
-
 - **TODO (2026-12-03, owner: "fix validation checks") [MED · data quality] The post-sync Phase 3
   validation checks the whole corpus, not the book.** `scripts/validate_phase3.py` runs on every
   downloaded record, so book A's run can quarantine (or, for a corpus-wide failure such as a dangling
@@ -42,13 +37,11 @@
   (the book manifest / the records whose event mentions carry its EventIDs), keep a corpus-wide audit
   as a separate scheduled check, attribute the dangling-reference failures to their records, and
   remove a book's stale needs-review record when a later run passes.
-
 - **TODO (2026-12-03) [LOW · Phase 2] Wikimedia User-Agent contact.** Wikimedia's policy asks for a
   User-Agent with a working contact. `src/utils/wikimedia_client.USER_AGENT` takes it from the env var
   `WIKIMEDIA_CONTACT` (an email or URL) and falls back to the GitHub repo URL, which is no contact if the
   repo is private. Set `WIKIMEDIA_CONTACT` in the ECS task definitions (`cloudformation/compute.yaml`) and
   `.env.example`.
-
 - **TODO (2026-12-02) [LOW · data quality] Place bounding boxes are +-0.9 deg in longitude at every latitude
   (narrower in km away from the equator); widening needs a backfill of existing places.** `geo.bounding_box`
   keeps the old size so the corpus holds ONE box size. Widening it (e.g. 0.9/cos(lat)) without re-deriving the
@@ -64,601 +57,605 @@ Second comprehensive review of the Phase 3 import closure (231 files, ~100k line
 
 **Cost / credit gate**
 
-- [x] FIXED 2026-12-03 (condition `attribute_not_exists(spend_usd) OR spend_usd <= :room`, room computed client-side, a request over the whole budget held before the call, moto test tests/unit/test_credit_gate_dynamo.py). src/utils/credit_gate.py:291-301,311-315 - reserve() ConditionExpression "if_not_exists(spend_usd,:z) + :c <= :b" invalid in DynamoDB (arithmetic/if_not_exists only in UpdateExpression; reproduced with moto "Cannot parse condition"): every reserve() fails, with credit_gating true every Grok call held; reserve_failed note blames DynamoDB access; tests use MagicMock; not deployed yet - ConditionExpression="attribute_not_exists(spend_usd) OR spend_usd <= :room" with :room = budget - cost (Decimal) plus client-side cost > budget hold; add moto/DynamoDB Local test
+- [X]  FIXED 2026-12-03 (condition `attribute_not_exists(spend_usd) OR spend_usd <= :room`, room computed client-side, a request over the whole budget held before the call, moto test tests/unit/test_credit_gate_dynamo.py). src/utils/credit_gate.py:291-301,311-315 - reserve() ConditionExpression "if_not_exists(spend_usd,:z) + :c <= :b" invalid in DynamoDB (arithmetic/if_not_exists only in UpdateExpression; reproduced with moto "Cannot parse condition"): every reserve() fails, with credit_gating true every Grok call held; reserve_failed note blames DynamoDB access; tests use MagicMock; not deployed yet - ConditionExpression="attribute_not_exists(spend_usd) OR spend_usd <= :room" with :room = budget - cost (Decimal) plus client-side cost > budget hold; add moto/DynamoDB Local test
 
 **Wrong data / licence**
 
-- [x] FIXED 2026-12-03 (owner: "bibliography is not an inheritable license, each item has to be judged individually"; the footnote pass sets no licence; `copyright_calculator.drop_inherited_licence` resets the old stamp on every record in Phase 3 (`bibliography_resolver._rejudge_inherited_licence`, `supplemental_advanced._enrich_copyright`); for an undated book Open Library's earliest edition can decide IN COPYRIGHT only; a public-domain suggestion from it (US Government publisher, old year) stays `unknown` with the edition cited for a person to confirm, since the match is by title + surname) src/extraction/bibliography.py:319-346,284-324,691-697,299-323,694,src/extraction/copyright_calculator.py:245 - every bibliography record whose note text came from a URL containing "hyperwar" (substring test; second entry makes first redundant) is written license public_domain "US Government work" describing the CITED work, license_origin None so rule_owned never lets term rule correct it - do not derive cited work's license from citing page; let determine_license decide; if rule kept, parse host with urlparse (www.ibiblio.org, /hyperwar/) and require US Government document_type; one-off repair setting ...
-- [x] FIXED 2026-12-03 (owner: "People_groups should be assessed by grok based on the context of the text around it"; prior + post-hook removed; the nationality prompt asks Grok to judge the passage's context and never the book; `enrich_groups.reset_book_prior` drops an existing `source_book_hint` nationality with the enrichment looked up under it and the fields it filled, so the group is re-judged and re-enriched; `_infer_alliance` folded into the one `_promoted` mapping. Merges the wrong USA veto may have allowed are NOT undone) src/extraction/group_source_recheck.py:21-26,53-63,34-52 - book-title prior stamps nationality=USA (conf 0.6) on every group of Cross-Channel Attack / The Ardennes / US Army in WWII whose text states none; German units become USA; nationality is an absolute dedup veto and feeds disambiguation and alliance inference; tests/test_group_source_recheck.py:57 asserts it; book-title keys are display names not slugs; .get on non-dict mention raises; _provenance not in PeopleGroups stub - drop the prior or apply only when the group's own original_text states the force; else null; if kept mark provisional, exclude from dedup veto and _infer_alliance; change test + add German-unit negative; key on slug
+- [X]  FIXED 2026-12-03 (owner: "bibliography is not an inheritable license, each item has to be judged individually"; the footnote pass sets no licence; `copyright_calculator.drop_inherited_licence` resets the old stamp on every record in Phase 3 (`bibliography_resolver._rejudge_inherited_licence`, `supplemental_advanced._enrich_copyright`); for an undated book Open Library's earliest edition can decide IN COPYRIGHT only; a public-domain suggestion from it (US Government publisher, old year) stays `unknown` with the edition cited for a person to confirm, since the match is by title + surname) src/extraction/bibliography.py:319-346,284-324,691-697,299-323,694,src/extraction/copyright_calculator.py:245 - every bibliography record whose note text came from a URL containing "hyperwar" (substring test; second entry makes first redundant) is written license public_domain "US Government work" describing the CITED work, license_origin None so rule_owned never lets term rule correct it - do not derive cited work's license from citing page; let determine_license decide; if rule kept, parse host with urlparse (www.ibiblio.org, /hyperwar/) and require US Government document_type; one-off repair setting ...
+- [X]  FIXED 2026-12-03 (owner: "People_groups should be assessed by grok based on the context of the text around it"; prior + post-hook removed; the nationality prompt asks Grok to judge the passage's context and never the book; `enrich_groups.reset_book_prior` drops an existing `source_book_hint` nationality with the enrichment looked up under it and the fields it filled, so the group is re-judged and re-enriched; `_infer_alliance` folded into the one `_promoted` mapping. Merges the wrong USA veto may have allowed are NOT undone) src/extraction/group_source_recheck.py:21-26,53-63,34-52 - book-title prior stamps nationality=USA (conf 0.6) on every group of Cross-Channel Attack / The Ardennes / US Army in WWII whose text states none; German units become USA; nationality is an absolute dedup veto and feeds disambiguation and alliance inference; tests/test_group_source_recheck.py:57 asserts it; book-title keys are display names not slugs; .get on non-dict mention raises; _provenance not in PeopleGroups stub - drop the prior or apply only when the group's own original_text states the force; else null; if kept mark provisional, exclude from dedup veto and _infer_alliance; change test + add German-unit negative; key on slug
 
 ### HIGH
 
 **Cost / credit gate**
 
-- [ ] src/ecs_entrypoint.py:7351-7388,7140-7180,7491-7523 - retrieved paid batch whose answers do not map is marked retrieved (_map_batch_results_by_index drops count_mismatch/failed_ids; _cache_batch_answers returns 0; also when GROK_CACHE_DISABLED); resumed Phase 3 re-asks Grok (double spend, no alert); no test - return MappedResults; observe_error on count_mismatch/populated<submitted/empty submitted; mark retrieved only on success; add test
-- [ ] src/enrichment/openserp_enrichment.py:3282-3314,3278,src/enrichment/unit_patch.py:46-77,148-177,183-186,75,94,99,107,111,137 - unit-patch candidates come from web search (page URLs not images): paid Grok vision call per candidate on HTML pages, almost never yields a patch; failures debug-only - use _search_openserp_images, download first with SSRF-safe fetcher, send base64 of largest first, stop at first confirmed; observe_warn_counted when none decodable
-- [ ] src/extraction/enrich_biographies.py:768-816 - billed Grok failure logged DEBUG, retried with use_cache=False (paid twice), returns None as "no data" - observe_warn_counted; re-pay only after parsed-but-empty answer
-- [ ] src/extraction/weather_central.py:289-291,394,476,527,338-343,1214 - _lookup_coordinates rebuilds full places index per call (2-3 per mention) plus SequenceMatcher over every name - build once in extract_weather_central and pass down; prefilter fuzzy loop
-- [x] FIXED 2026-12-03 (owner: "why isn't all cost gating going through the src/grok_client.py?"; both probes and the trigger Lambda's sameness question use `grok_client.one_shot_chat`, gated and honouring GROK_API_BASE_URL; guard test tests/unit/test_billed_xai_calls.py fails on a billed endpoint called outside grok_client) src/ecs_entrypoint.py:1773-1790,src/utils/grok_models.py:318-330,319,src/ecs_entrypoint.py:1768-1835 - preflight probes (billed chat/completions POST at every task start; one per configured non-default model) bypass credit_gate and hard-code https://api.x.ai/v1 ignoring GROK_API_BASE_URL; only ungated Grok spend; the probe also runs for every configured model at every task start incl. each batch-retrieve resume, and its final except proceeds on any error with a bare warning - route through credit_gate or use model-list endpoint; honour GROK_API_BASE_URL; add guard test that no other api.x.ai chat/completions caller exists
-- [ ] src/grok_client.py:1348-1352,1546-1549,615-632,src/utils/batch_api.py:485,src/phase3_enrich_data.py:1280 - batch/live-retry answers cached under current_book at SUBMIT time; BatchRequest has no book; submit_batch outside book_scope sends BOOK_CACHE_TYPES answers to global cache while rerun reads books/<book>/: miss, re-queued and re-paid each round - record book on BatchRequest at queue time (_queue_messages :2098) and write inside book_scope(req.book); test
-- [ ] src/extraction/image_captioner.py:105-110,src/extraction/map_link_source.py:614-621,src/grok_client.py:467-488,src/utils/cache_backend.py:84-105,src/extraction/images.py:720-727 - new GrokClient per caption/map call: each construction does a FULL DynamoDB Scan of Grok cache table (_preload_cache) (also loses the shared rate limiter, credit gate state and batch mode; map_link_source builds one per map even for tier 1/2 maps and swallows constructor failure silently) - memoise client; lazy/optional preload; test constructor count
+- [ ]  src/ecs_entrypoint.py:7351-7388,7140-7180,7491-7523 - retrieved paid batch whose answers do not map is marked retrieved (_map_batch_results_by_index drops count_mismatch/failed_ids; _cache_batch_answers returns 0; also when GROK_CACHE_DISABLED); resumed Phase 3 re-asks Grok (double spend, no alert); no test - return MappedResults; observe_error on count_mismatch/populated<submitted/empty submitted; mark retrieved only on success; add test
+- [ ]  src/enrichment/openserp_enrichment.py:3282-3314,3278,src/enrichment/unit_patch.py:46-77,148-177,183-186,75,94,99,107,111,137 - unit-patch candidates come from web search (page URLs not images): paid Grok vision call per candidate on HTML pages, almost never yields a patch; failures debug-only - use _search_openserp_images, download first with SSRF-safe fetcher, send base64 of largest first, stop at first confirmed; observe_warn_counted when none decodable
+- [ ]  src/extraction/enrich_biographies.py:768-816 - billed Grok failure logged DEBUG, retried with use_cache=False (paid twice), returns None as "no data" - observe_warn_counted; re-pay only after parsed-but-empty answer
+- [ ]  src/extraction/weather_central.py:289-291,394,476,527,338-343,1214 - _lookup_coordinates rebuilds full places index per call (2-3 per mention) plus SequenceMatcher over every name - build once in extract_weather_central and pass down; prefilter fuzzy loop
+- [X]  FIXED 2026-12-03 (owner: "why isn't all cost gating going through the src/grok_client.py?"; both probes and the trigger Lambda's sameness question use `grok_client.one_shot_chat`, gated and honouring GROK_API_BASE_URL; guard test tests/unit/test_billed_xai_calls.py fails on a billed endpoint called outside grok_client) src/ecs_entrypoint.py:1773-1790,src/utils/grok_models.py:318-330,319,src/ecs_entrypoint.py:1768-1835 - preflight probes (billed chat/completions POST at every task start; one per configured non-default model) bypass credit_gate and hard-code https://api.x.ai/v1 ignoring GROK_API_BASE_URL; only ungated Grok spend; the probe also runs for every configured model at every task start incl. each batch-retrieve resume, and its final except proceeds on any error with a bare warning - route through credit_gate or use model-list endpoint; honour GROK_API_BASE_URL; add guard test that no other api.x.ai chat/completions caller exists
+- [ ]  src/grok_client.py:1348-1352,1546-1549,615-632,src/utils/batch_api.py:485,src/phase3_enrich_data.py:1280 - batch/live-retry answers cached under current_book at SUBMIT time; BatchRequest has no book; submit_batch outside book_scope sends BOOK_CACHE_TYPES answers to global cache while rerun reads books/<book>/: miss, re-queued and re-paid each round - record book on BatchRequest at queue time (_queue_messages :2098) and write inside book_scope(req.book); test
+- [ ]  src/extraction/image_captioner.py:105-110,src/extraction/map_link_source.py:614-621,src/grok_client.py:467-488,src/utils/cache_backend.py:84-105,src/extraction/images.py:720-727 - new GrokClient per caption/map call: each construction does a FULL DynamoDB Scan of Grok cache table (_preload_cache) (also loses the shared rate limiter, credit gate state and batch mode; map_link_source builds one per map even for tier 1/2 maps and swallows constructor failure silently) - memoise client; lazy/optional preload; test constructor count
 
 **Errors recorded as answers**
 
-- [ ] src/enrichment/bibliography_resolver.py:1737,1753-1802 - _openserp_down process-global set on any exception, never reset; disables OpenSERP for the process, later records tagged backend_down; bare warning - reset in resolve_bibliography_dir or timed circuit breaker; catch RequestException/OSError only; observe_error openserp_down with note
-- [ ] src/enrichment/_wikipedia_common.py:56-61,104,277,128,src/enrichment/equipment_wikipedia.py:36-45 - lookup_wikipedia_page returns None when url_registry says fetched <90d ago; cached_variant_search negative-caches and enrich_file stamps wikipedia_checked_at: entity permanently loses Wikipedia (also after crash between finalize_searched and record write) - return distinct recently-fetched outcome (TRANSIENT/cached result); finalize_searched only after record write
-- [ ] src/enrichment/openserp_enrichment.py:1564-1567,1718,1738-1743,1576 - transient Grok summarize error swallowed at debug, page treated as unsummarizable; process_positive_url caches 90-day URL-wide REJECT; every entity blocked - return retry sentinel, do not cache/finalize as irrelevant; observe_warn_counted
-- [ ] src/extraction/batch_parallel.py:1416-1442,1250-1260,1428,1672 - exception escaping one entity task becomes string via _count, no alert, chapter counted processed; event file write result unchecked - observe_error phase2 entity_failed for non-dict results, mark chapter failed; check write_json_with_lock result
-- [ ] src/extraction/enrich_biographies.py:193,214-246 - _as_text turns Grokipedia TRANSIENT into None; search_grokipedia never mark_transient; outage stamps person not_found for 90 days - propagate TRANSIENT into _mark_transient_miss
-- [ ] src/extraction/openserp_maps.py:609-650,753-803,229-231,802,src/extraction/search_external_maps.py:457-462,553-561,src/extraction/search_history.py:80-90 - Grok vision/licence error read as "rejected" (_verify_map_relevance, _check_license_terms (False,url) on any error); place marked searched 90 days; outage permanently drops maps - tri-state approved/rejected/unknown; VerificationUnavailable so place not marked searched; observe_warn_counted
-- [ ] src/extraction/source_section.py:244-257,src/extraction/source_section_media.py:184-190,228,139,209 - wikipedia_checked_at/media_checked_at stamped before fetch and kept on transient miss; media write result ignored yet counted and register_image; random ImageID duplicates on re-run - stamp only when lookup answered; check write; deterministic ImageID
-- [ ] src/extraction/supplemental_advanced.py:107-137,313-330 - Grok error in death-date lookup becomes "UNKNOWN" persisted as copyright_status copyright, never re-asked; plain-text LLM death date can set public_domain with no provenance - return None on error; do not write copyright_status unless answered; store basis_source {request_id,model,asked_at}; use extract_json; LLM-only date -> needs_review
-- [ ] src/ingestion/translation.py:214-246,src/ingestion/translation.py:226-247,174-186,577,740 - translate_markdown accepts any chat answer (GrokClient.chat_completion never checks finish_reason/empty): empty/truncated/refusal replaces source chunk and is cached; document text is unfenced (see prompt-fencing entry); detect_language accepts any alphabetic first token - reject empty / <25% length / cut off; do not cache; surface finish_reason; observe_error
-- [ ] src/utils/chunked_extract.py:64-69,90-92 - size-1 chunk that still truncates and any non-truncation exception drop item/chunk with logger.error only; returned dict looks complete so event stamped processed with data missing - observe_error with entity and size; return dropped count; caller refuses to stamp when non-zero
+- [ ]  src/enrichment/bibliography_resolver.py:1737,1753-1802 - _openserp_down process-global set on any exception, never reset; disables OpenSERP for the process, later records tagged backend_down; bare warning - reset in resolve_bibliography_dir or timed circuit breaker; catch RequestException/OSError only; observe_error openserp_down with note
+  > I don't complete understand this, but wouldn't grok sort out relevency?
+  >
+- [ ]  src/enrichment/_wikipedia_common.py:56-61,104,277,128,src/enrichment/equipment_wikipedia.py:36-45 - lookup_wikipedia_page returns None when url_registry says fetched <90d ago; cached_variant_search negative-caches and enrich_file stamps wikipedia_checked_at: entity permanently loses Wikipedia (also after crash between finalize_searched and record write) - return distinct recently-fetched outcome (TRANSIENT/cached result); finalize_searched only after record write
+  > This seems like a mash up if multiple isues.  URL registry is storing incorrect data? it should be fixed.  Yes, record after write
+  >
+- [ ]  src/enrichment/openserp_enrichment.py:1564-1567,1718,1738-1743,1576 - transient Grok summarize error swallowed at debug, page treated as unsummarizable; process_positive_url caches 90-day URL-wide REJECT; every entity blocked - return retry sentinel, do not cache/finalize as irrelevant; observe_warn_counted
+- [ ]  src/extraction/batch_parallel.py:1416-1442,1250-1260,1428,1672 - exception escaping one entity task becomes string via _count, no alert, chapter counted processed; event file write result unchecked - observe_error phase2 entity_failed for non-dict results, mark chapter failed; check write_json_with_lock result
+- [ ]  src/extraction/enrich_biographies.py:193,214-246 - _as_text turns Grokipedia TRANSIENT into None; search_grokipedia never mark_transient; outage stamps person not_found for 90 days - propagate TRANSIENT into _mark_transient_miss
+- [ ]  src/extraction/openserp_maps.py:609-650,753-803,229-231,802,src/extraction/search_external_maps.py:457-462,553-561,src/extraction/search_history.py:80-90 - Grok vision/licence error read as "rejected" (_verify_map_relevance, _check_license_terms (False,url) on any error); place marked searched 90 days; outage permanently drops maps - tri-state approved/rejected/unknown; VerificationUnavailable so place not marked searched; observe_warn_counted
+- [ ]  src/extraction/source_section.py:244-257,src/extraction/source_section_media.py:184-190,228,139,209 - wikipedia_checked_at/media_checked_at stamped before fetch and kept on transient miss; media write result ignored yet counted and register_image; random ImageID duplicates on re-run - stamp only when lookup answered; check write; deterministic ImageID
+- [ ]  src/extraction/supplemental_advanced.py:107-137,313-330 - Grok error in death-date lookup becomes "UNKNOWN" persisted as copyright_status copyright, never re-asked; plain-text LLM death date can set public_domain with no provenance - return None on error; do not write copyright_status unless answered; store basis_source {request_id,model,asked_at}; use extract_json; LLM-only date -> needs_review
+- [ ]  src/ingestion/translation.py:214-246,src/ingestion/translation.py:226-247,174-186,577,740 - translate_markdown accepts any chat answer (GrokClient.chat_completion never checks finish_reason/empty): empty/truncated/refusal replaces source chunk and is cached; document text is unfenced (see prompt-fencing entry); detect_language accepts any alphabetic first token - reject empty / <25% length / cut off; do not cache; surface finish_reason; observe_error
+- [ ]  src/utils/chunked_extract.py:64-69,90-92 - size-1 chunk that still truncates and any non-truncation exception drop item/chunk with logger.error only; returned dict looks complete so event stamped processed with data missing - observe_error with entity and size; return dropped count; caller refuses to stamp when non-zero
 
 **Wrong data / licence**
 
-- [ ] src/enrichment/award_hall_of_valor.py:111,129,215-223 - page with no parsable title accepted unverified; same surname + first initial attaches citation verified=True (wrong person) - require parsed page name and full match; [] + observe_warn_counted otherwise; verified only on full match
-- [ ] src/enrichment/openserp_enrichment.py:2588-2596,2720-2746 - _openserp_recently_searched does time.time()-searched_at with no type guard; people/equipment schemas allow string openserp_searched_at (people_output.py:145, equipment_output.py:343, types.py:112,206): TypeError aborts whole driver - float() with try; observe_warn_counted; make schema one number type in all entities
-- [ ] src/extraction/bibliography.py:931-1001,1140-1156 - _merge_bib_records keeps lowest ID (older "Unknown") record, drops citation author/publisher/date/type, license, copyright_status, license_origin, record_group, editions, copy_issues, source_qualification, held_in_corpus; citation.title stays "Unknown" - merge field by field, take whole citation/license/copyright block from furthest _resolution_rank; add _align_citation_title; test
-- [ ] src/extraction/date_resolution.py:62-66,79,105,129,191,src/extraction/dates.py:212-227,300 - month 0/13 raises IllegalMonthError; "1944-02-30" accepted as valid; one bad LLM date aborts date record; also latest applies time_start to end date of a range - validate month/day, return None "unresolved" + observe_warn_counted; use time_end only when date_end absent
-- [ ] src/extraction/batch_parallel.py:295-307,1894-1898,238-270 - Phase 2 date records never get resolved_earliest/latest, resolution_method, normalized_datetime; weather_central._resolve_date_link and casualties.py:927 link by that interval so links lost - call _stamp_resolved_interval in _make_date_record or share one record builder
-- [ ] src/extraction/batch_parallel.py:273-292,src/extraction/dates.py:163-192,238 - two date index-key schemes share dates/index.json ("summer-1942" vs "1942-summer", autumn vs fall): duplicate DateIDs; date_end/time_end in neither key - one key function extended with date_end
-- [ ] src/extraction/batch_parallel.py:178-185,227-235,1996-2000,224 - _NOT_A_PERSON matches Fleet/Wing/Staff/Company anywhere: "James Van Fleet", "Maj. Gen. Leonard F. Wing" dropped, DEBUG only, auto_caught never read - match only whole-name designations; observe_warn_counted; list dropped names
-- [ ] src/extraction/image_person_link.py:72-90,34-60 - surname fallback fires for multi-token captions ("John Bradley" -> "Omar Bradley"); duplicate same-name records counted as ambiguous - allow fallback only for single-token names; test
-- [ ] src/extraction/equipment.py:1417-1433 - numeric-conflict guard ignores roman numerals: Panzer IV/V/VI, Tiger I/II, M4A1/M4A3 merge - compare roman-numeral and letter-suffix tokens; tests
-- [ ] src/extraction/enrich_places.py:63-70,365-413 - continent/country from keyword substring tests and category prefix ("Geography of Normandy" -> country Normandy); _merge_hierarchy first-writer-wins so wrong Wikipedia value blocks Grok forever; no hierarchy provenance; Grok prompt sends bare name only|derive continent from country; reject non-country categories; per-field {source,source_url - model}; higher-trust overrides; send geocode_context
-- [ ] src/extraction/image_place_link.py:35-60,115-215,185-215 - new Place records minted from regex caption fragments after loose cues (up to 1000/run) then billed through geocoding; creation provenance discarded by _usable_place_mention; alias-only match makes duplicate place - require resolvable existing place; drop generic cues; summary alert of created names
-- [ ] src/extraction/map_common.py:298-327,338-362 - link_map_entities stamps FIRST place/date/group sharing ANY sub-event as PlaceMentionID/place_name/DateMentionID/PeopleGroupID; re-reads three dirs per map - link only when exactly one candidate (count ambiguous) or use map_mentions/covered_places; one sub-event index per run
-- [ ] src/extraction/title_memberships.py:361-376,233-256,341 - state/party memberships from any "Washington"/"Georgia"/"Virginia"/"democratic" without title, iterate a set (hash-order), written implied_from_title True; \bca\b/ok/ma/pa; "virginia" in "west virginia"; governor/secretary rows have empty group - require title hit; state only from "from <State>"/"(ABBR)"; sorted tuple; drop ca/ok/ma/pa
-- [ ] src/notes.py:208-216,255-263,176,208-216 - _find_section cuts to first hr/EOF but _parse_section stops at next heading: appendix/next section after notes with no hr deleted from body, not in a note, no alert - end cut at parse stop; keep remainder in body; alert on heading break; test
-- [ ] src/utils/url_hygiene.py:36-53,254-272,549,563,src/utils/url_registry.py:97-98,455-482,503-520,src/utils/result_dedup.py:414-419,src/utils/url_fetch.py:162,179,206 - clean_url drops every query param outside a 16-name allowlist; result is registry key, result_dedup identity AND the URL fetched (and every redirect hop): viewtopic.php?t=1 and ?t=2 become one URL; one dead/searched verdict shared for 90 days/forever; two results merged (_safe_merge replaces url with longer); wrong page fetched and cited - identity via DENYLIST of tracking params (utm_*, fbclid, gclid, sid, sessionid, phpsessid, jsessionid, ref); fetch the original validated URL and redirect Location as given; test ?t=1 vs ?t=2
-- [ ] src/utils/text_utils.py:204-223,src/extraction/people.py:1112,1297,people_groups.py:308,entity_writers.py:204 - normalize_name ASCII-folds with encode("ascii","ignore"): every Cyrillic/Greek/CJK/Arabic name becomes "" and is the index key with no empty-key guard (distinct people/groups merged/overwritten); disagrees with normalize_name_ascii (o vs oe); transliterate() lacks Cyrillic - one normaliser; NFKC-casefold fallback never ""; callers alert and skip empty key; tests Жуков/ジューコフ/Döllmann
-- [ ] src/extraction/openserp_maps.py:127,135,prompts/license_check.yaml - licence verdict read from key `allowed` but prompt returns `non_commercial_allowed`: `allowed` always missing so every checked site is "not allowed" and _add_to_blacklist called (good sources blacklisted, repo-config write per check) - read non_commercial_allowed (one shared constant with prompt schema); test feeding the real schema example through _analyze_license_with_grok
-- [ ] src/extraction/openserp_maps.py:182-196,195,213,31,199-231,157-158,172-173,57,87,641,483-488,src/extraction/openserp_maps.py:157-158,172-173 - licence/copyright decision from attacker-controlled page text (10k chars) pasted raw into Grok prompt ({page_content}) with no fence; "no licence text found" and failed licence-page fetches return allowed=True (fail-open); any .gov/.edu host skips check; Grok licence result discarded (records Unknown, license_url None); up to 9 uncached fetches per candidate; _is_trusted_domain suffix match - fail closed (Unknown -> not allowed, flag review); require deterministic CC/PD allow-list match before accepting LLM "allowed"; fence page text; tri-state; record licence_type/url; cache per domain
+- [ ]  src/enrichment/award_hall_of_valor.py:111,129,215-223 - page with no parsable title accepted unverified; same surname + first initial attaches citation verified=True (wrong person) - require parsed page name and full match; [] + observe_warn_counted otherwise; verified only on full match
+- [ ]  src/enrichment/openserp_enrichment.py:2588-2596,2720-2746 - _openserp_recently_searched does time.time()-searched_at with no type guard; people/equipment schemas allow string openserp_searched_at (people_output.py:145, equipment_output.py:343, types.py:112,206): TypeError aborts whole driver - float() with try; observe_warn_counted; make schema one number type in all entities
+- [ ]  src/extraction/bibliography.py:931-1001,1140-1156 - _merge_bib_records keeps lowest ID (older "Unknown") record, drops citation author/publisher/date/type, license, copyright_status, license_origin, record_group, editions, copy_issues, source_qualification, held_in_corpus; citation.title stays "Unknown" - merge field by field, take whole citation/license/copyright block from furthest _resolution_rank; add _align_citation_title; test
+- [ ]  src/extraction/date_resolution.py:62-66,79,105,129,191,src/extraction/dates.py:212-227,300 - month 0/13 raises IllegalMonthError; "1944-02-30" accepted as valid; one bad LLM date aborts date record; also latest applies time_start to end date of a range - validate month/day, return None "unresolved" + observe_warn_counted; use time_end only when date_end absent
+- [ ]  src/extraction/batch_parallel.py:295-307,1894-1898,238-270 - Phase 2 date records never get resolved_earliest/latest, resolution_method, normalized_datetime; weather_central._resolve_date_link and casualties.py:927 link by that interval so links lost - call _stamp_resolved_interval in _make_date_record or share one record builder
+- [ ]  src/extraction/batch_parallel.py:273-292,src/extraction/dates.py:163-192,238 - two date index-key schemes share dates/index.json ("summer-1942" vs "1942-summer", autumn vs fall): duplicate DateIDs; date_end/time_end in neither key - one key function extended with date_end
+- [ ]  src/extraction/batch_parallel.py:178-185,227-235,1996-2000,224 - _NOT_A_PERSON matches Fleet/Wing/Staff/Company anywhere: "James Van Fleet", "Maj. Gen. Leonard F. Wing" dropped, DEBUG only, auto_caught never read - match only whole-name designations; observe_warn_counted; list dropped names
+- [ ]  src/extraction/image_person_link.py:72-90,34-60 - surname fallback fires for multi-token captions ("John Bradley" -> "Omar Bradley"); duplicate same-name records counted as ambiguous - allow fallback only for single-token names; test
+- [ ]  src/extraction/equipment.py:1417-1433 - numeric-conflict guard ignores roman numerals: Panzer IV/V/VI, Tiger I/II, M4A1/M4A3 merge - compare roman-numeral and letter-suffix tokens; tests
+- [ ]  src/extraction/enrich_places.py:63-70,365-413 - continent/country from keyword substring tests and category prefix ("Geography of Normandy" -> country Normandy); _merge_hierarchy first-writer-wins so wrong Wikipedia value blocks Grok forever; no hierarchy provenance; Grok prompt sends bare name only|derive continent from country; reject non-country categories; per-field {source,source_url - model}; higher-trust overrides; send geocode_context
+- [ ]  src/extraction/image_place_link.py:35-60,115-215,185-215 - new Place records minted from regex caption fragments after loose cues (up to 1000/run) then billed through geocoding; creation provenance discarded by _usable_place_mention; alias-only match makes duplicate place - require resolvable existing place; drop generic cues; summary alert of created names
+- [ ]  src/extraction/map_common.py:298-327,338-362 - link_map_entities stamps FIRST place/date/group sharing ANY sub-event as PlaceMentionID/place_name/DateMentionID/PeopleGroupID; re-reads three dirs per map - link only when exactly one candidate (count ambiguous) or use map_mentions/covered_places; one sub-event index per run
+- [ ]  src/extraction/title_memberships.py:361-376,233-256,341 - state/party memberships from any "Washington"/"Georgia"/"Virginia"/"democratic" without title, iterate a set (hash-order), written implied_from_title True; \bca\b/ok/ma/pa; "virginia" in "west virginia"; governor/secretary rows have empty group - require title hit; state only from "from <State>"/"(ABBR)"; sorted tuple; drop ca/ok/ma/pa
+- [ ]  src/notes.py:208-216,255-263,176,208-216 - _find_section cuts to first hr/EOF but _parse_section stops at next heading: appendix/next section after notes with no hr deleted from body, not in a note, no alert - end cut at parse stop; keep remainder in body; alert on heading break; test
+- [ ]  src/utils/url_hygiene.py:36-53,254-272,549,563,src/utils/url_registry.py:97-98,455-482,503-520,src/utils/result_dedup.py:414-419,src/utils/url_fetch.py:162,179,206 - clean_url drops every query param outside a 16-name allowlist; result is registry key, result_dedup identity AND the URL fetched (and every redirect hop): viewtopic.php?t=1 and ?t=2 become one URL; one dead/searched verdict shared for 90 days/forever; two results merged (_safe_merge replaces url with longer); wrong page fetched and cited - identity via DENYLIST of tracking params (utm_*, fbclid, gclid, sid, sessionid, phpsessid, jsessionid, ref); fetch the original validated URL and redirect Location as given; test ?t=1 vs ?t=2
+- [ ]  src/utils/text_utils.py:204-223,src/extraction/people.py:1112,1297,people_groups.py:308,entity_writers.py:204 - normalize_name ASCII-folds with encode("ascii","ignore"): every Cyrillic/Greek/CJK/Arabic name becomes "" and is the index key with no empty-key guard (distinct people/groups merged/overwritten); disagrees with normalize_name_ascii (o vs oe); transliterate() lacks Cyrillic - one normaliser; NFKC-casefold fallback never ""; callers alert and skip empty key; tests Жуков/ジューコフ/Döllmann
+- [ ]  src/extraction/openserp_maps.py:127,135,prompts/license_check.yaml - licence verdict read from key `allowed` but prompt returns `non_commercial_allowed`: `allowed` always missing so every checked site is "not allowed" and _add_to_blacklist called (good sources blacklisted, repo-config write per check) - read non_commercial_allowed (one shared constant with prompt schema); test feeding the real schema example through _analyze_license_with_grok
+- [ ]  src/extraction/openserp_maps.py:182-196,195,213,31,199-231,157-158,172-173,57,87,641,483-488,src/extraction/openserp_maps.py:157-158,172-173 - licence/copyright decision from attacker-controlled page text (10k chars) pasted raw into Grok prompt ({page_content}) with no fence; "no licence text found" and failed licence-page fetches return allowed=True (fail-open); any .gov/.edu host skips check; Grok licence result discarded (records Unknown, license_url None); up to 9 uncached fetches per candidate; _is_trusted_domain suffix match - fail closed (Unknown -> not allowed, flag review); require deterministic CC/PD allow-list match before accepting LLM "allowed"; fence page text; tri-state; record licence_type/url; cache per domain
 
 **Lost writes / concurrency**
 
-- [ ] src/ecs_entrypoint.py:5828-5883 - _final_sync_phase23 deletes merged losers from S3 even when a shared-record upload raised RecordLockTimeout (lock_failed) - skip deletes when lock_failed and observe_error they were deferred
-- [ ] src/enrichment/bibliography_resolver.py:3098-3202,3138,3163,3147,3172 - _relocate_narrative_note unlinks local record/shards first, S3 archive/delete failure debug-only; note resurrects as bibliography zombie next sync - S3 first, then local unlink; observe_error relocate_s3_failed
-- [ ] src/extraction/equipment_disambiguation.py:55-98,285-345 - _load_learned turns bad YAML into {} silently and _persist_learned rewrites file from it: all learned identities wiped; local file ephemeral on ECS, non-atomic; failures DEBUG; float(confidence null) raises; _write_suggestion local append lost - raise/observe_error and refuse to persist; atomic write + lock or move to DynamoDB/S3
-- [ ] src/extraction/map_link_source.py:460-483,448,src/extraction/map_link_source.py:448,474-483 - corrupt maps/index.json read as {} (or non-dict) and overwritten: all URL links lost, every map recreated with new MapID, paid vision repeated; warning only - read_json on_corrupt RAISE/ALERT or rebuild from maps/*.json; never save over unreadable index; persist_index(base=); check write
-- [ ] src/extraction/weather_central.py:1242,1247-1252,448 - weather index.json saved once at the end as a full overwrite (people/places merge with persist_index(base=)): an exception in the loop or a concurrent chapter orphans created files, re-run duplicates them with new random WeatherIDs, keys fail forever ("in the index but missing") - persist_index(index_file,index,base=index_base); save the index in a finally or per created file; explicit entity=; deterministic WeatherID
-- [ ] src/ingestion/av_scan.py:217-238,343-368 - _quarantine copy/delete failure only logger.warning: infected/unscannable upload stays at original key; copy_object cannot move >5 GB - observe_error with key and role fix; retry; use s3.copy multipart
-- [ ] src/utils/referential_integrity.py:359-410,441-445,449-501,504-549,538-549,src/utils/storage.py:113-124 - repair_dangling_subevents rewrites shared records of ALL books with unconditional S3 put_object (no record_lock/If-Match, bypasses shared_record_upload), irreversibly nulls Sub-eventID judged against event files existing at that moment, and after 90 s timeout keeps running as orphan daemon thread - report only, or repair one book's own records via shared_record_upload.upload_record with complete event listing; cancel flag per record; join thread
-- [ ] src/extraction/bibliography.py:702-715,775,755,710 - _atomic_write_json (byte-identical copy of file_lock's) rewrites a bibliography ENTITY record with no schema guard, no record lock, no _last_updated; failure debug-only (not counted by raw-write gate) - write_json_with_lock(Path(f),rec,entity="bibliography") and honour False; observe_error title_backfill_failed
-- [ ] src/enrichment/enrich_groups.py:232-340,src/extraction/enrich_places.py:508-545,src/extraction/enrich_biographies.py:1229-1316,1548-1592,src/extraction/enrich_groups.py:232-340,src/extraction/image_map_vision.py:222-243,src/extraction/image_place_link.py:274-310, ... (+17 more, see reports) - record read (often loaded up front), then a Grok/network call of seconds to hours, then the whole record written back with write_json_with_lock from the stale snapshot (the lock covers only the write): concurrent writers across ECS tasks or threads lose updates (images, mentions, enrichment fields, a paid result); bibliography/people drivers also hold the snapshot in memory - do the final write inside locked_json (re-read, apply only the fields this step owns, save), as append_entity_image and _find_or_create_place do; load lazily per file; test two writers on one record
-- [ ] src/utils/file_lock.py:798-882,824-831,969-973,686,src/extraction/map_common.py:186,215-216,src/extraction/map_link_source.py:479,611,src/extraction/images.py:855-866,src/extraction/equipment.py:1946-1971,3421,src/extraction/weather_central.py:378,509-515, ... (+17 more, see reports) - write_json_with_lock returns False for a schema-blocked record with only a raw logger.error; most of its 77 call sites ignore the result, so the record is silently lost while the caller indexes it, registers it in a manifest, counts it as written, or stamps the step done (dangling maps/images/equipment/weather references, orphaned downloads; merge infers "blocked" from mtime); only _guarded_save (locked_json) alerts - observe_error("write_json","update_refused",...) inside the block branch of _validate_entity; check the return at every listed call site (do not index/register/count on False; delete the downloaded file); S3Storage.write_json to ...
+- [ ]  src/ecs_entrypoint.py:5828-5883 - _final_sync_phase23 deletes merged losers from S3 even when a shared-record upload raised RecordLockTimeout (lock_failed) - skip deletes when lock_failed and observe_error they were deferred
+- [ ]  src/enrichment/bibliography_resolver.py:3098-3202,3138,3163,3147,3172 - _relocate_narrative_note unlinks local record/shards first, S3 archive/delete failure debug-only; note resurrects as bibliography zombie next sync - S3 first, then local unlink; observe_error relocate_s3_failed
+- [ ]  src/extraction/equipment_disambiguation.py:55-98,285-345 - _load_learned turns bad YAML into {} silently and _persist_learned rewrites file from it: all learned identities wiped; local file ephemeral on ECS, non-atomic; failures DEBUG; float(confidence null) raises; _write_suggestion local append lost - raise/observe_error and refuse to persist; atomic write + lock or move to DynamoDB/S3
+- [ ]  src/extraction/map_link_source.py:460-483,448,src/extraction/map_link_source.py:448,474-483 - corrupt maps/index.json read as {} (or non-dict) and overwritten: all URL links lost, every map recreated with new MapID, paid vision repeated; warning only - read_json on_corrupt RAISE/ALERT or rebuild from maps/*.json; never save over unreadable index; persist_index(base=); check write
+- [ ]  src/extraction/weather_central.py:1242,1247-1252,448 - weather index.json saved once at the end as a full overwrite (people/places merge with persist_index(base=)): an exception in the loop or a concurrent chapter orphans created files, re-run duplicates them with new random WeatherIDs, keys fail forever ("in the index but missing") - persist_index(index_file,index,base=index_base); save the index in a finally or per created file; explicit entity=; deterministic WeatherID
+- [ ]  src/ingestion/av_scan.py:217-238,343-368 - _quarantine copy/delete failure only logger.warning: infected/unscannable upload stays at original key; copy_object cannot move >5 GB - observe_error with key and role fix; retry; use s3.copy multipart
+- [ ]  src/utils/referential_integrity.py:359-410,441-445,449-501,504-549,538-549,src/utils/storage.py:113-124 - repair_dangling_subevents rewrites shared records of ALL books with unconditional S3 put_object (no record_lock/If-Match, bypasses shared_record_upload), irreversibly nulls Sub-eventID judged against event files existing at that moment, and after 90 s timeout keeps running as orphan daemon thread - report only, or repair one book's own records via shared_record_upload.upload_record with complete event listing; cancel flag per record; join thread
+- [ ]  src/extraction/bibliography.py:702-715,775,755,710 - _atomic_write_json (byte-identical copy of file_lock's) rewrites a bibliography ENTITY record with no schema guard, no record lock, no _last_updated; failure debug-only (not counted by raw-write gate) - write_json_with_lock(Path(f),rec,entity="bibliography") and honour False; observe_error title_backfill_failed
+- [ ]  src/enrichment/enrich_groups.py:232-340,src/extraction/enrich_places.py:508-545,src/extraction/enrich_biographies.py:1229-1316,1548-1592,src/extraction/enrich_groups.py:232-340,src/extraction/image_map_vision.py:222-243,src/extraction/image_place_link.py:274-310, ... (+17 more, see reports) - record read (often loaded up front), then a Grok/network call of seconds to hours, then the whole record written back with write_json_with_lock from the stale snapshot (the lock covers only the write): concurrent writers across ECS tasks or threads lose updates (images, mentions, enrichment fields, a paid result); bibliography/people drivers also hold the snapshot in memory - do the final write inside locked_json (re-read, apply only the fields this step owns, save), as append_entity_image and _find_or_create_place do; load lazily per file; test two writers on one record
+- [ ]  src/utils/file_lock.py:798-882,824-831,969-973,686,src/extraction/map_common.py:186,215-216,src/extraction/map_link_source.py:479,611,src/extraction/images.py:855-866,src/extraction/equipment.py:1946-1971,3421,src/extraction/weather_central.py:378,509-515, ... (+17 more, see reports) - write_json_with_lock returns False for a schema-blocked record with only a raw logger.error; most of its 77 call sites ignore the result, so the record is silently lost while the caller indexes it, registers it in a manifest, counts it as written, or stamps the step done (dangling maps/images/equipment/weather references, orphaned downloads; merge infers "blocked" from mtime); only _guarded_save (locked_json) alerts - observe_error("write_json","update_refused",...) inside the block branch of _validate_entity; check the return at every listed call site (do not index/register/count on False; delete the downloaded file); S3Storage.write_json to ...
 
 **Orchestration**
 
-- [ ] src/ecs_entrypoint.py:325-358,448-460 - SIGTERM emergency sync first attempt has no deadline (only retry is bounded); SIGKILL arrives before lock removal/NAT release/alert; _sigterm_running cleared before sys.exit(143) - run attempt 1 in the same deadline thread (EMERGENCY_SYNC_BUDGET_S); remove lock + alert after deadline regardless; do not clear the flag before exit
-- [ ] src/ecs_entrypoint.py:6519-6572,6575-6586,6588-6628 - SIGTERM handler _remove_lock takes _lock_guard that BackgroundSync._refresh_lock holds across a DynamoDB call; handler blocks inside 30 s window - do DynamoDB call outside the guard or acquire guard with timeout
-- [ ] src/ingestion/av_scan.py:666-672,743-746,894-907 - AV drain "no verdict" guard dead: ERROR keys appended to quarantined_keys; ClamAV outage keeps launching one Fargate task per chunk (10 min poll each), av.drain_no_verdict never fires; unscanned counted as quarantined; test stubs scan_staged_binaries - separate unscanned_keys; test not (clean or infected); test real scan_staged_binaries with ERROR scanner
+- [ ]  src/ecs_entrypoint.py:325-358,448-460 - SIGTERM emergency sync first attempt has no deadline (only retry is bounded); SIGKILL arrives before lock removal/NAT release/alert; _sigterm_running cleared before sys.exit(143) - run attempt 1 in the same deadline thread (EMERGENCY_SYNC_BUDGET_S); remove lock + alert after deadline regardless; do not clear the flag before exit
+- [ ]  src/ecs_entrypoint.py:6519-6572,6575-6586,6588-6628 - SIGTERM handler _remove_lock takes _lock_guard that BackgroundSync._refresh_lock holds across a DynamoDB call; handler blocks inside 30 s window - do DynamoDB call outside the guard or acquire guard with timeout
+- [ ]  src/ingestion/av_scan.py:666-672,743-746,894-907 - AV drain "no verdict" guard dead: ERROR keys appended to quarantined_keys; ClamAV outage keeps launching one Fargate task per chunk (10 min poll each), av.drain_no_verdict never fires; unscanned counted as quarantined; test stubs scan_staged_binaries - separate unscanned_keys; test not (clean or infected); test real scan_staged_binaries with ERROR scanner
 
 **Observability**
 
-- [ ] scripts/validate_provenance.py:182-203,258-262 - unreadable chapter or duplicate EventID only logged, not in Findings; mentions of that chapter skipped, book reports PASS - add HARD P2-SRC finding per skipped chapter (WARN for byte-identical duplicate); name the file to fix
-- [ ] src/enrichment/bibliography_resolver.py:3246-3265,2985-3000,3418-3503,src/phase3_enrich_data.py:1099-1104 - resolver errors (incl. schema-guard RuntimeError = lost resolution), backend_down and 0-of-N anomalies are logger.warning only; caller keeps only resolved count - observe_error resolve_failed with exc_info; observe_error in summary when errors>0; step fails/alerts on errors
-- [ ] src/enrichment/fetch_review.py:33-40,43-48,104,154,165 - _resolve_table swallows silently and falls back to empty local JSONL in AWS mode; scan failure debug-only; list_affirmed drops error count so submit_affirmed_batch silently submits nothing - observe_error in _resolve_table and scan; return error count; alert when errors>0
-- [ ] src/enrichment/acquisition_fetchers.py:426-428,52-55,417-424,61-68,254-259 - NARA lookup failure and missing nara_api_key debug-only; 401/403 look like "no scans"; second search at info; raw warnings - observe_warn_counted with status and "set nara_api_key" note; alert once per run on missing key
-- [ ] src/ (101 files; list in tmp/p3review2/work/obs.json) - 544 hand-built logger.*("OBSERV ...") lines bypass observe(): never escalate, no _safe sanitising (log forging), 306 have no status=. 6 carry status=error and never reach the operator (src/openserp_worker.py:177,224,240,312, src/phase3_enrich_data.py:598,1308); 17 ".anomaly" lines (geocode 0-of-N phase3_enrich_data.py:286-292, openserp_enrichment x6, bibliography_resolver x3, enrich_groups/enrich_places, noaa_weather, fetch_review - add observe_anomaly(scope,kind,note,**counts) via observe_error and observe_info to observe.py; codemod all 544 to observe(); test that fails on logger.*("OBSERV outside observe.py [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
-- [ ] src/ecs_entrypoint.py:2271,2188,2223,2420,4814,4841 - batch-config read failure only logger.error then silently runs paid step in-process (cost, no poller enqueue); _batch_explicitly_disabled returns False on config read error (no-batch book runs batch mode); batch requested but routing said no; scoped Phase 1 downloaded 0 files; reclassification/index cleanup logger.exception steps skipped - observe_error; fail closed
-- [ ] src/utils/batch_api.py:979,710,717 - result-count mismatch forces retry of WHOLE paid batch with raw logger.error; BatchSubmissionError metric filter fragile (class rename or traceback match) - observe_error with count and batch id; observe_error("batch","submission_error") and filter on OBSERV batch.submission_error
-- [ ] src/openserp_worker.py (whole file) - 4 status=error lines and 0 observe calls: misconfigured worker (:312, exit 2) or dead OpenSERP (:177) never alerted; no per-poll-cycle summary - observe_error at those sites; cycle summary
+- [ ]  scripts/validate_provenance.py:182-203,258-262 - unreadable chapter or duplicate EventID only logged, not in Findings; mentions of that chapter skipped, book reports PASS - add HARD P2-SRC finding per skipped chapter (WARN for byte-identical duplicate); name the file to fix
+- [ ]  src/enrichment/bibliography_resolver.py:3246-3265,2985-3000,3418-3503,src/phase3_enrich_data.py:1099-1104 - resolver errors (incl. schema-guard RuntimeError = lost resolution), backend_down and 0-of-N anomalies are logger.warning only; caller keeps only resolved count - observe_error resolve_failed with exc_info; observe_error in summary when errors>0; step fails/alerts on errors
+- [ ]  src/enrichment/fetch_review.py:33-40,43-48,104,154,165 - _resolve_table swallows silently and falls back to empty local JSONL in AWS mode; scan failure debug-only; list_affirmed drops error count so submit_affirmed_batch silently submits nothing - observe_error in _resolve_table and scan; return error count; alert when errors>0
+- [ ]  src/enrichment/acquisition_fetchers.py:426-428,52-55,417-424,61-68,254-259 - NARA lookup failure and missing nara_api_key debug-only; 401/403 look like "no scans"; second search at info; raw warnings - observe_warn_counted with status and "set nara_api_key" note; alert once per run on missing key
+- [ ]  src/ (101 files; list in tmp/p3review2/work/obs.json) - 544 hand-built logger.*("OBSERV ...") lines bypass observe(): never escalate, no _safe sanitising (log forging), 306 have no status=. 6 carry status=error and never reach the operator (src/openserp_worker.py:177,224,240,312, src/phase3_enrich_data.py:598,1308); 17 ".anomaly" lines (geocode 0-of-N phase3_enrich_data.py:286-292, openserp_enrichment x6, bibliography_resolver x3, enrich_groups/enrich_places, noaa_weather, fetch_review - add observe_anomaly(scope,kind,note,**counts) via observe_error and observe_info to observe.py; codemod all 544 to observe(); test that fails on logger.*("OBSERV outside observe.py [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
+- [ ]  src/ecs_entrypoint.py:2271,2188,2223,2420,4814,4841 - batch-config read failure only logger.error then silently runs paid step in-process (cost, no poller enqueue); _batch_explicitly_disabled returns False on config read error (no-batch book runs batch mode); batch requested but routing said no; scoped Phase 1 downloaded 0 files; reclassification/index cleanup logger.exception steps skipped - observe_error; fail closed
+- [ ]  src/utils/batch_api.py:979,710,717 - result-count mismatch forces retry of WHOLE paid batch with raw logger.error; BatchSubmissionError metric filter fragile (class rename or traceback match) - observe_error with count and batch id; observe_error("batch","submission_error") and filter on OBSERV batch.submission_error
+- [ ]  src/openserp_worker.py (whole file) - 4 status=error lines and 0 observe calls: misconfigured worker (:312, exit 2) or dead OpenSERP (:177) never alerted; no per-poll-cycle summary - observe_error at those sites; cycle summary
 
 **Provenance**
 
-- [ ] scripts/validate_phase3.py:356-429,scripts/validate_provenance.py:466-480 - Phase 3 provenance gate checks only people/groups/equipment have some URL field; geocodes, weather noaa_observed, OpenSERP web_results/images, bibliography resolution, map features unchecked - add per-entity P3 checks via entity_registry (hard: geocoded place w/o geocode_source; web_results/images w/o url+capture date+license; noaa_observed w/o station+pinned version; resolved bibliography w/o search_source)
-- [ ] src/extraction/enrich_biographies.py:743-766,663-696,1476-1506 - direct-title Wikipedia hit accepted without identity/military check; page=None so fact uncitable; fields_sourced lists every key Grok returned; hard-coded confidence 0.8 - require _is_military_relevant + name check; record page title/URL; fields_sourced from merged keys
-- [ ] src/extraction/event_provenance.py:99-160 - one failing event write aborts the rglob walk (later events get no SourceSectionID); EventID absent from index skipped uncounted - try/except per event, count unknown_event/unreadable, one observe_error at end
-- [ ] src/extraction/weather_central.py:1325-1333,src/extraction/windows.py:279-282,327-329,330 - _describe_unquoted copies model paraphrase into original_text; settle UNQUOTED credits every paragraph of the window, not logged - original_text None + quote_status "unquoted" (relax guard) or drop; observe_warn_counted per entity
-- [ ] src/parser.py:1527-1533,1440-1459,src/ingestion/markdown_structure.py:88-101,175,197 - quote_attribution keyed by detector block index but applied by enumerate(doc.paragraphs) (headings/blank blocks dropped): attribution on the wrong paragraph (only with apply_structure_repair) - carry block index through split_into_blocks or locate by text; test heading before quote
-- [ ] src/utils/result_dedup.py:475-508,src/utils/file_lock.py:519-525 - _dedup_list first-seen branch calls _observe on every entry on every guarded write: sets checked_at=today and appends history row (cap 20) for URLs never re-checked: false "verified today", record churn, S3 re-upload, merge conflicts; test only asserts length - stamp only when an enricher re-observed (flag) or history absent; at most once per day on duplicate merge; test history/checked_at unchanged by second dedup_entity
+- [ ]  scripts/validate_phase3.py:356-429,scripts/validate_provenance.py:466-480 - Phase 3 provenance gate checks only people/groups/equipment have some URL field; geocodes, weather noaa_observed, OpenSERP web_results/images, bibliography resolution, map features unchecked - add per-entity P3 checks via entity_registry (hard: geocoded place w/o geocode_source; web_results/images w/o url+capture date+license; noaa_observed w/o station+pinned version; resolved bibliography w/o search_source)
+- [ ]  src/extraction/enrich_biographies.py:743-766,663-696,1476-1506 - direct-title Wikipedia hit accepted without identity/military check; page=None so fact uncitable; fields_sourced lists every key Grok returned; hard-coded confidence 0.8 - require _is_military_relevant + name check; record page title/URL; fields_sourced from merged keys
+- [ ]  src/extraction/event_provenance.py:99-160 - one failing event write aborts the rglob walk (later events get no SourceSectionID); EventID absent from index skipped uncounted - try/except per event, count unknown_event/unreadable, one observe_error at end
+- [ ]  src/extraction/weather_central.py:1325-1333,src/extraction/windows.py:279-282,327-329,330 - _describe_unquoted copies model paraphrase into original_text; settle UNQUOTED credits every paragraph of the window, not logged - original_text None + quote_status "unquoted" (relax guard) or drop; observe_warn_counted per entity
+- [ ]  src/parser.py:1527-1533,1440-1459,src/ingestion/markdown_structure.py:88-101,175,197 - quote_attribution keyed by detector block index but applied by enumerate(doc.paragraphs) (headings/blank blocks dropped): attribution on the wrong paragraph (only with apply_structure_repair) - carry block index through split_into_blocks or locate by text; test heading before quote
+- [ ]  src/utils/result_dedup.py:475-508,src/utils/file_lock.py:519-525 - _dedup_list first-seen branch calls _observe on every entry on every guarded write: sets checked_at=today and appends history row (cap 20) for URLs never re-checked: false "verified today", record churn, S3 re-upload, merge conflicts; test only asserts length - stamp only when an enricher re-observed (flag) or history absent; at most once per day on duplicate merge; test history/checked_at unchanged by second dedup_entity
 
 **Security**
 
-- [ ] src/utils/fetch_provenance.py:382-389,src/enrichment/grokipedia.py:89-100,292-303,src/enrichment/situational_geocode.py:98-110,src/extraction/supplemental_search.py:118,273,src/extraction/enrich_biographies.py:112,270 - recorded_fetch gates only the first URL syntactically (no DNS check, no IP pin), follows redirects unvetted (allow_redirects defaults True; Grokipedia/archive.org/biography callers pass True; a redirect to 169.254.169.254 or a VPC address is followed) and has no body cap; reported by 5 reviewers - allow_redirects=False always (follow manually, re-vet each hop with vet_url_for_fetch) and stream + stream_capped; untrusted=True mode for scraped URLs; test a 302 to http://169.254.169.254/ is not requested
-- [ ] cloudformation/compute.yaml:2817-2847,2825,cloudformation/network.yaml:177-179,cloudformation/iam.yaml:281-335,cloudformation/iam.yaml:337-585,369-379,430-445,565-606,53-58,52-61,compute.yaml:582 - ECS task roles are over-privileged: the standalone OpenSERP service (headless Chromium on attacker-influenced URLs, the default Phase 3 uses) runs with the FULL ECSTaskRole (S3 write/delete on the whole bucket, Grok/xAI-management/NARA secrets, Lambda invoke, DynamoDB) and OpenSerpSG egress is 0.0.0.0/0; that one role is also shared by Phase 0/1/2/3/dedup/OCR: Phase 3 can write/delete contentrepository/* (original sources), tag - OpenSerpTaskDef TaskRoleArn: !Ref OpenSerpWorkerTaskRoleArn (or zero-grant role); a per-phase-family Phase 3 role: S3 write/delete only output/*, diagnostics/*, manifests/*, Deny contentrepository/*, prompts/*, blocklists/* ... [full: tmp/p3review2/reports/security_AB_ecs_entry.md]
-- [ ] src/utils/url_fetch.py:118-132,113,127-131,105,src/utils/url_fetch.py:205-209 - _read_hop_text (THE Phase 2/3 fetch path) caps decoded bytes only: no wall-clock deadline, no compressed-read cap/raw.tell, quadratic body+=chunk; slow-drip host (1 byte per 19 s) stalls the step and bills Fargate; over-cap truncated used as page - body,why = stream_capped(resp,_MAX_BYTES); treat too_slow/compressed_too_large as failed hop; observe_warn_counted; test slow-drip/gzip bomb
-- [ ] src/utils/link_safety.py:588-617,603,536 - strip_flagged_links keeps links past _PAGE_MAX=5000 unchecked (fail-open): attacker pads page with 5000 benign links and malicious one last; _LINK_ATTR_RE matches href="..." in text nodes - drop href/src of every link beyond cap (count in page_links_removed) or refuse to keep page; test 5001st link removed
+- [ ]  src/utils/fetch_provenance.py:382-389,src/enrichment/grokipedia.py:89-100,292-303,src/enrichment/situational_geocode.py:98-110,src/extraction/supplemental_search.py:118,273,src/extraction/enrich_biographies.py:112,270 - recorded_fetch gates only the first URL syntactically (no DNS check, no IP pin), follows redirects unvetted (allow_redirects defaults True; Grokipedia/archive.org/biography callers pass True; a redirect to 169.254.169.254 or a VPC address is followed) and has no body cap; reported by 5 reviewers - allow_redirects=False always (follow manually, re-vet each hop with vet_url_for_fetch) and stream + stream_capped; untrusted=True mode for scraped URLs; test a 302 to http://169.254.169.254/ is not requested
+- [ ]  cloudformation/compute.yaml:2817-2847,2825,cloudformation/network.yaml:177-179,cloudformation/iam.yaml:281-335,cloudformation/iam.yaml:337-585,369-379,430-445,565-606,53-58,52-61,compute.yaml:582 - ECS task roles are over-privileged: the standalone OpenSERP service (headless Chromium on attacker-influenced URLs, the default Phase 3 uses) runs with the FULL ECSTaskRole (S3 write/delete on the whole bucket, Grok/xAI-management/NARA secrets, Lambda invoke, DynamoDB) and OpenSerpSG egress is 0.0.0.0/0; that one role is also shared by Phase 0/1/2/3/dedup/OCR: Phase 3 can write/delete contentrepository/* (original sources), tag - OpenSerpTaskDef TaskRoleArn: !Ref OpenSerpWorkerTaskRoleArn (or zero-grant role); a per-phase-family Phase 3 role: S3 write/delete only output/*, diagnostics/*, manifests/*, Deny contentrepository/*, prompts/*, blocklists/* ... [full: tmp/p3review2/reports/security_AB_ecs_entry.md]
+- [ ]  src/utils/url_fetch.py:118-132,113,127-131,105,src/utils/url_fetch.py:205-209 - _read_hop_text (THE Phase 2/3 fetch path) caps decoded bytes only: no wall-clock deadline, no compressed-read cap/raw.tell, quadratic body+=chunk; slow-drip host (1 byte per 19 s) stalls the step and bills Fargate; over-cap truncated used as page - body,why = stream_capped(resp,_MAX_BYTES); treat too_slow/compressed_too_large as failed hop; observe_warn_counted; test slow-drip/gzip bomb
+- [ ]  src/utils/link_safety.py:588-617,603,536 - strip_flagged_links keeps links past _PAGE_MAX=5000 unchecked (fail-open): attacker pads page with 5000 benign links and malicious one last; _LINK_ATTR_RE matches href="..." in text nodes - drop href/src of every link beyond cap (count in page_links_removed) or refuse to keep page; test 5001st link removed
 
 **ULID / schema**
 
-- [ ] src/extraction/images.py:275-315,632-633 - PlaceMentionID/DateMentionID filled with PlaceID/DateID; "linked place" is first place in index order mentioning the sub-event - store the matching event mention's MentionID and entity id in PlaceID/contentLocation; link none if several match; one Sub_eventID index per run
-- [ ] src/extraction/equipment.py:2721,2673,2683,2717,3377 - "Sub_eventID": sub_event.get("Sub-eventID", new_ulid()) fabricates a Sub_eventID when no sub-event matches (_find_sub_event returns {} or arbitrary sub_events[0]): dangling unprovenanced reference - set None (schema allows nullable) + observe_warn_counted; never mint a reference id
-- [ ] src/utils/json_validator.py:96-146,121,142,144,src/extraction/people.py:1186,places.py:276,people_groups.py:451,weather_central.py:1132,supplemental.py:1060,batch_parallel.py:34,src/utils/json_validator.py:35-56,59-84,182-253,228-235 - _fix_invalid_ulids mints random replacement for any key ending ID/_id (PlaceID, DateID, BibliographyID, SourceSectionID, MapID, EquipmentID, PersonID references, non-ULID ids like NARA/rg12-<ULID>/external) except Event/Sub-event ids; debug only; 5 extractors call it; private name imported; sanitize_json_string also closes quotes/brackets wrongly producing valid-looking wrong JSON; validate_and_write_json has no callers and returns - replace only the entity's own primary key (as file_lock._repair_primary_key); others None + observe_warn_counted or drop; make public [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
-- [ ] src/schemas/weather_output.py:157,src/schemas/people_output.py,src/extraction/weather_central.py:681,src/extraction/enrich_biographies.py:1711,src/utils/entity_records.py:35,src/extraction/people.py:531 - event_mentions key: Sub-eventID in people and weather schemas but Sub_eventID written and in 5 other entities; mention items no required/additionalProperties false so written key unvalidated - one spelling Sub_eventID in all schemas + version_steps upgrade; registry-driven test of shared mention fields
+- [ ]  src/extraction/images.py:275-315,632-633 - PlaceMentionID/DateMentionID filled with PlaceID/DateID; "linked place" is first place in index order mentioning the sub-event - store the matching event mention's MentionID and entity id in PlaceID/contentLocation; link none if several match; one Sub_eventID index per run
+- [ ]  src/extraction/equipment.py:2721,2673,2683,2717,3377 - "Sub_eventID": sub_event.get("Sub-eventID", new_ulid()) fabricates a Sub_eventID when no sub-event matches (_find_sub_event returns {} or arbitrary sub_events[0]): dangling unprovenanced reference - set None (schema allows nullable) + observe_warn_counted; never mint a reference id
+- [ ]  src/utils/json_validator.py:96-146,121,142,144,src/extraction/people.py:1186,places.py:276,people_groups.py:451,weather_central.py:1132,supplemental.py:1060,batch_parallel.py:34,src/utils/json_validator.py:35-56,59-84,182-253,228-235 - _fix_invalid_ulids mints random replacement for any key ending ID/_id (PlaceID, DateID, BibliographyID, SourceSectionID, MapID, EquipmentID, PersonID references, non-ULID ids like NARA/rg12-<ULID>/external) except Event/Sub-event ids; debug only; 5 extractors call it; private name imported; sanitize_json_string also closes quotes/brackets wrongly producing valid-looking wrong JSON; validate_and_write_json has no callers and returns - replace only the entity's own primary key (as file_lock._repair_primary_key); others None + observe_warn_counted or drop; make public [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
+- [ ]  src/schemas/weather_output.py:157,src/schemas/people_output.py,src/extraction/weather_central.py:681,src/extraction/enrich_biographies.py:1711,src/utils/entity_records.py:35,src/extraction/people.py:531 - event_mentions key: Sub-eventID in people and weather schemas but Sub_eventID written and in 5 other entities; mention items no required/additionalProperties false so written key unvalidated - one spelling Sub_eventID in all schemas + version_steps upgrade; registry-driven test of shared mention fields
 
 ### MEDIUM
 
 **Cost / credit gate**
 
-- [ ] src/ecs_entrypoint.py:3416-3439 - _refresh_validation_corpus re-downloads every _MENTION_REPAIR_ENTITIES dir in full after every book; imports private name - download only changed keys / ETag compare
-- [ ] src/ecs_entrypoint.py:6148-6167,6104-6145,1519 - _stop_openserp_if_running: scale-to-0 failure only warns (paid Fargate keeps running); check-then-act race with _start_openserp_if_needed; _openserp_demand_present returns True on error - observe_warn_counted with note; re-check demand before update
-- [ ] src/ecs_entrypoint.py:7498,7515 - every retrieve task downloads all of output/metrics/ - download only batch_<id>_*.json
-- [ ] src/ecs_entrypoint.py:1038-1060,1768-1775 - Grok key load failure only logger.error; _preflight_credit_check returns silently, task proceeds - treat missing key for a Grok phase as a preflight stop
-- [ ] src/openserp_worker.py:186-190 - second defer path returns "defer" with no pause or oe.reset_circuit(); worker loops over every queued entity burning the 24 h deferral budget - same pause/reset as ServiceUnreachable branch
-- [ ] src/enrichment/bibliography_resolver.py:2209-2212,1830 - time.sleep(60) per NARA 429 with no streak cap; time.sleep(5) before every OpenSERP query incl. first - stop NARA after 2-3 consecutive 429s; sleep between queries only; shared limiter
-- [ ] src/enrichment/bibliography_resolver.py:1210-1230,1703-1737,1860-1900 - BatchModeCollecting raised on first find: N finds need N serial batch rounds - wrap per-find checks in Pending().item()/raise_if_queued() like _with_followed
-- [ ] src/enrichment/bibliography_resolver.py:579-610,1253-1277 - _apply_result re-queues findings[0] already queued: extra store read, duplicate-enqueue window - skip queueing when caller queued
-- [ ] src/enrichment/award_sources.py:467-470,420-451 - sourcing_attempts appended every run, never capped; no skip after no_match (comment says so, not implemented) - skip when last attempt no_match and newer than N days; cap list
-- [ ] src/enrichment/fetch_review.py:72-105,src/enrichment/find_recheck.py:426 - every call scans whole cache table with FilterExpression begins_with fetchevent# - GSI/key-prefix query or index item; aws_clients.scan_any
-- [ ] src/enrichment/web_photos.py:527-532 - paid vision verdict cached with bare cache_result; if write raises the entity aborts and next run pays again - wrap, observe_warn_counted, return verdict
-- [ ] src/enrichment/web_photos.py:129-172,2078 - find_photos runs text prefilter (Grok) before checking entity budget - return [] when budget.spent()
-- [ ] src/extraction/batch_parallel.py:1233-1247 - failed chapter advice "rm -rf cache/api/books/{book_name}/events/" makes re-run re-pay Grok; book_name unquoted in shell; duplicate logger.error - drop advice or shlex.quote; remove duplicate
-- [ ] src/extraction/bibliography.py:1297-1305 - _near_title_candidates all-pairs O(N^2) (~5 min for 13,566 groups) - bucket by first normalized token
-- [ ] src/extraction/corpus_links.py:343-380 - each book run lists/reads every volumes/citations file and rewrites all links/*.json; concurrent tasks rebuild same files - rebuild only touched volumes or once per run
-- [ ] src/extraction/bio_enrich_parallel.py:153-172,111-116 - after GrokModelUnavailable queued persons still run (shutdown wait=True); _fetch_one catches BaseException - shutdown(wait=False,cancel_futures=True); catch Exception
-- [ ] src/extraction/events.py:24-52,200-215,713 - _is_footnote_paragraph rescans all paragraphs per paragraph (O(n^2)); isdigit accepts unicode digits then int() raises - compute header index once; isascii()
-- [ ] src/extraction/image_map_vision.py:222-243,98-101 - exception after verdict turns to undecided, record not saved, Grok re-asked; rejected URL returns persist_failed and alerts forever - save verdict; terminal needs_review state; log traceback
-- [ ] src/extraction/link_relevancy.py:54-85,35-45,100-114 - billed call per link with free-text title in prompt, no BookID/RequestID, Grok errors warning, should_enqueue_link swallows to undecided - add book/request id; observe_warn_counted
-- [ ] src/extraction/enrich_biographies.py:2029-2060,1509-1545,1724-1790,726-741 - _link_people_to_groups O(people x units x groups); _find_group_file swallows to None (duplicate provisional group); _create_provisional_group failure DEBUG; 5 s Wikipedia sleep inside a lock with hasattr-lazy lock race (6 workers act as 1) - index once; observe; proper lock
-- [ ] src/extraction/equipment.py:3607-3645,1350-1375 - _load_event_indices reloads all entity files per event file; _best_fuzzy_candidate re-reads every record per name - build once per run
-- [ ] src/extraction/openserp_maps.py:609-650 - free _check_duplicate_map runs after paid vision/licence; parses every JSON per call - move first; reuse downloaded_urls
-- [ ] src/phase3_enrich_data.py:452-456,src/extraction/openserp_maps.py:806-870 - no spend cap when external_maps.max_places unset (places x 50 results x vision) - default cap + per-run result budget
-- [ ] src/ingestion/av_scan.py:477-497,259 - _ensure_prefix does head_bucket + .keep PUT before every move (2 extra requests/file, .keep objects); set(binaries) rebuilt per key - drop or once per prefix
-- [ ] src/grok_client.py:905-924,941-954,1230-1245,1682,912 - reservations are flat estimates (chars/4 in, 2000 out) never trued up against usage; reasoning models up to 131072 tokens under-counted; gate is a throttle not a ledger; int(os.getenv GROK_EST_OUTPUT_TOKENS) raises on typo - release(est-actual) from result["usage"]; model-aware allowance; parse once
-- [ ] src/grok_client.py:1242-1253,1203 - exception after batch submitted RELEASES reservation though batch billed at xAI; job row written - never release when submitted_id set; hand off or mark failed
-- [ ] src/grok_client.py:1010-1035,1503-1526 - count mismatch forces live retry of EVERY request (force=True skips 20% guard) on top of paid batch - re-fetch results first (free); cap forced retries; alert with count and cost
-- [ ] src/grok_client.py:2210-2250,2212-2250,2358-2376,2232 - _vision_json no single-flight/cache re-check (identical vision requests billed); TOCTOU key in cache then cache[key]; vision cache key ignores system_prompt - route via _single_flight; one lookup; add system_prompt to key
-- [ ] src/grok_client.py:3059-3115,src/extraction/dates.py:370,places.py:266,people.py:1177 - extract_structured in batch mode never consumes batch answer (use_cache=False, private key never written); re-queued and paid each round; ignores system_prompt; ValidationError after paid answer uncaught - delete or make batch-aware; observe_error and evict
-- [ ] src/utils/cache_backend.py:89-102,134-155 - preload() scans whole api-cache table (batch_stats#, fetchevent#, locks, queue rows) on every task start; __contains__/__getitem__ two get_items without preload - dedicated table/sparse index; skip fetchevent#/batch_stats#; drop _preloaded gate on hit path
-- [ ] src/utils/fetch_provenance.py:121-137,140-189,153-158 - _table() does load_config() YAML parse + new boto3 resource per fetch event and per event_recorded; every fetch event permanent DynamoDB item (no ttl) - one cached handle; ttl for non-review events
-- [ ] src/utils/batch_api.py:331 - [i for i in ids if i in set(ours)] O(n^2) (~4x10^8 ops at 20,000 requests) - hoist set
-- [ ] src/utils/batch_rounds.py:41-50,150-170,225-240 - invalid BATCH_ROUND_START silently becomes 1 (resumed book gets fresh round cap: cost bypass); observe_error then publish_alert = two alerts per event - warn once with value; observe_error(escalate=False)
-- [ ] src/utils/credit_gate.py:56-66 - model missing from price table priced as grok-4.3 (under-reserves); override without input/output prices at $0 - observe_warn_counted on fallback; require prices
-- [ ] src/utils/http_pool.py:39-48 - respect_retry_after_header=True with stock Retry: uncapped Retry-After sleep (3600 s x3 holds a thread) - subclass Retry capping sleep_for_retry (60 s)
-- [ ] src/utils/config.py:56-66,aws_clients.py:101-104,book_manifest.py:207 - load_config() re-parses config.yaml on every call incl. per-record - lru_cache by path+mtime with test reset
-- [ ] src/utils/job_queue.py:306-309,148 - mark_in_task failure bare warning: row stays in_task, poller adopts after IN_TASK_ADOPT_SECONDS and batch retrieved/processed twice; ttl 0/None treated as expired (relaunch risk of double-paid batch) - observe_error; check ttl presence
-- [ ] src/utils/nat_lease.py:76-78,94-95,124-126,src/ecs_entrypoint.py:6345-6384,2178 - lease acquire/heartbeat/release failures and "count failed, assuming demand" bare warnings, pragma no cover: lease expires under live task or NAT never removed (cost runaway); live_lease_count raw scan of whole cache table; ecs_entrypoint NAT lease acquire/heartbeat/release failures are - observe_warn_counted with action; ddb_scan.scan_prefix with projection; tests [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
+- [ ]  src/ecs_entrypoint.py:3416-3439 - _refresh_validation_corpus re-downloads every _MENTION_REPAIR_ENTITIES dir in full after every book; imports private name - download only changed keys / ETag compare
+- [ ]  src/ecs_entrypoint.py:6148-6167,6104-6145,1519 - _stop_openserp_if_running: scale-to-0 failure only warns (paid Fargate keeps running); check-then-act race with _start_openserp_if_needed; _openserp_demand_present returns True on error - observe_warn_counted with note; re-check demand before update
+- [ ]  src/ecs_entrypoint.py:7498,7515 - every retrieve task downloads all of output/metrics/ - download only batch_<id>_*.json
+- [ ]  src/ecs_entrypoint.py:1038-1060,1768-1775 - Grok key load failure only logger.error; _preflight_credit_check returns silently, task proceeds - treat missing key for a Grok phase as a preflight stop
+- [ ]  src/openserp_worker.py:186-190 - second defer path returns "defer" with no pause or oe.reset_circuit(); worker loops over every queued entity burning the 24 h deferral budget - same pause/reset as ServiceUnreachable branch
+- [ ]  src/enrichment/bibliography_resolver.py:2209-2212,1830 - time.sleep(60) per NARA 429 with no streak cap; time.sleep(5) before every OpenSERP query incl. first - stop NARA after 2-3 consecutive 429s; sleep between queries only; shared limiter
+- [ ]  src/enrichment/bibliography_resolver.py:1210-1230,1703-1737,1860-1900 - BatchModeCollecting raised on first find: N finds need N serial batch rounds - wrap per-find checks in Pending().item()/raise_if_queued() like _with_followed
+- [ ]  src/enrichment/bibliography_resolver.py:579-610,1253-1277 - _apply_result re-queues findings[0] already queued: extra store read, duplicate-enqueue window - skip queueing when caller queued
+- [ ]  src/enrichment/award_sources.py:467-470,420-451 - sourcing_attempts appended every run, never capped; no skip after no_match (comment says so, not implemented) - skip when last attempt no_match and newer than N days; cap list
+- [ ]  src/enrichment/fetch_review.py:72-105,src/enrichment/find_recheck.py:426 - every call scans whole cache table with FilterExpression begins_with fetchevent# - GSI/key-prefix query or index item; aws_clients.scan_any
+- [ ]  src/enrichment/web_photos.py:527-532 - paid vision verdict cached with bare cache_result; if write raises the entity aborts and next run pays again - wrap, observe_warn_counted, return verdict
+- [ ]  src/enrichment/web_photos.py:129-172,2078 - find_photos runs text prefilter (Grok) before checking entity budget - return [] when budget.spent()
+- [ ]  src/extraction/batch_parallel.py:1233-1247 - failed chapter advice "rm -rf cache/api/books/{book_name}/events/" makes re-run re-pay Grok; book_name unquoted in shell; duplicate logger.error - drop advice or shlex.quote; remove duplicate
+- [ ]  src/extraction/bibliography.py:1297-1305 - _near_title_candidates all-pairs O(N^2) (~5 min for 13,566 groups) - bucket by first normalized token
+- [ ]  src/extraction/corpus_links.py:343-380 - each book run lists/reads every volumes/citations file and rewrites all links/*.json; concurrent tasks rebuild same files - rebuild only touched volumes or once per run
+- [ ]  src/extraction/bio_enrich_parallel.py:153-172,111-116 - after GrokModelUnavailable queued persons still run (shutdown wait=True); _fetch_one catches BaseException - shutdown(wait=False,cancel_futures=True); catch Exception
+- [ ]  src/extraction/events.py:24-52,200-215,713 - _is_footnote_paragraph rescans all paragraphs per paragraph (O(n^2)); isdigit accepts unicode digits then int() raises - compute header index once; isascii()
+- [ ]  src/extraction/image_map_vision.py:222-243,98-101 - exception after verdict turns to undecided, record not saved, Grok re-asked; rejected URL returns persist_failed and alerts forever - save verdict; terminal needs_review state; log traceback
+- [ ]  src/extraction/link_relevancy.py:54-85,35-45,100-114 - billed call per link with free-text title in prompt, no BookID/RequestID, Grok errors warning, should_enqueue_link swallows to undecided - add book/request id; observe_warn_counted
+- [ ]  src/extraction/enrich_biographies.py:2029-2060,1509-1545,1724-1790,726-741 - _link_people_to_groups O(people x units x groups); _find_group_file swallows to None (duplicate provisional group); _create_provisional_group failure DEBUG; 5 s Wikipedia sleep inside a lock with hasattr-lazy lock race (6 workers act as 1) - index once; observe; proper lock
+- [ ]  src/extraction/equipment.py:3607-3645,1350-1375 - _load_event_indices reloads all entity files per event file; _best_fuzzy_candidate re-reads every record per name - build once per run
+- [ ]  src/extraction/openserp_maps.py:609-650 - free _check_duplicate_map runs after paid vision/licence; parses every JSON per call - move first; reuse downloaded_urls
+- [ ]  src/phase3_enrich_data.py:452-456,src/extraction/openserp_maps.py:806-870 - no spend cap when external_maps.max_places unset (places x 50 results x vision) - default cap + per-run result budget
+- [ ]  src/ingestion/av_scan.py:477-497,259 - _ensure_prefix does head_bucket + .keep PUT before every move (2 extra requests/file, .keep objects); set(binaries) rebuilt per key - drop or once per prefix
+- [ ]  src/grok_client.py:905-924,941-954,1230-1245,1682,912 - reservations are flat estimates (chars/4 in, 2000 out) never trued up against usage; reasoning models up to 131072 tokens under-counted; gate is a throttle not a ledger; int(os.getenv GROK_EST_OUTPUT_TOKENS) raises on typo - release(est-actual) from result["usage"]; model-aware allowance; parse once
+- [ ]  src/grok_client.py:1242-1253,1203 - exception after batch submitted RELEASES reservation though batch billed at xAI; job row written - never release when submitted_id set; hand off or mark failed
+- [ ]  src/grok_client.py:1010-1035,1503-1526 - count mismatch forces live retry of EVERY request (force=True skips 20% guard) on top of paid batch - re-fetch results first (free); cap forced retries; alert with count and cost
+- [ ]  src/grok_client.py:2210-2250,2212-2250,2358-2376,2232 - _vision_json no single-flight/cache re-check (identical vision requests billed); TOCTOU key in cache then cache[key]; vision cache key ignores system_prompt - route via _single_flight; one lookup; add system_prompt to key
+- [ ]  src/grok_client.py:3059-3115,src/extraction/dates.py:370,places.py:266,people.py:1177 - extract_structured in batch mode never consumes batch answer (use_cache=False, private key never written); re-queued and paid each round; ignores system_prompt; ValidationError after paid answer uncaught - delete or make batch-aware; observe_error and evict
+- [ ]  src/utils/cache_backend.py:89-102,134-155 - preload() scans whole api-cache table (batch_stats#, fetchevent#, locks, queue rows) on every task start; __contains__/__getitem__ two get_items without preload - dedicated table/sparse index; skip fetchevent#/batch_stats#; drop _preloaded gate on hit path
+- [ ]  src/utils/fetch_provenance.py:121-137,140-189,153-158 - _table() does load_config() YAML parse + new boto3 resource per fetch event and per event_recorded; every fetch event permanent DynamoDB item (no ttl) - one cached handle; ttl for non-review events
+- [ ]  src/utils/batch_api.py:331 - [i for i in ids if i in set(ours)] O(n^2) (~4x10^8 ops at 20,000 requests) - hoist set
+- [ ]  src/utils/batch_rounds.py:41-50,150-170,225-240 - invalid BATCH_ROUND_START silently becomes 1 (resumed book gets fresh round cap: cost bypass); observe_error then publish_alert = two alerts per event - warn once with value; observe_error(escalate=False)
+- [ ]  src/utils/credit_gate.py:56-66 - model missing from price table priced as grok-4.3 (under-reserves); override without input/output prices at $0 - observe_warn_counted on fallback; require prices
+- [ ]  src/utils/http_pool.py:39-48 - respect_retry_after_header=True with stock Retry: uncapped Retry-After sleep (3600 s x3 holds a thread) - subclass Retry capping sleep_for_retry (60 s)
+- [ ]  src/utils/config.py:56-66,aws_clients.py:101-104,book_manifest.py:207 - load_config() re-parses config.yaml on every call incl. per-record - lru_cache by path+mtime with test reset
+- [ ]  src/utils/job_queue.py:306-309,148 - mark_in_task failure bare warning: row stays in_task, poller adopts after IN_TASK_ADOPT_SECONDS and batch retrieved/processed twice; ttl 0/None treated as expired (relaunch risk of double-paid batch) - observe_error; check ttl presence
+- [ ]  src/utils/nat_lease.py:76-78,94-95,124-126,src/ecs_entrypoint.py:6345-6384,2178 - lease acquire/heartbeat/release failures and "count failed, assuming demand" bare warnings, pragma no cover: lease expires under live task or NAT never removed (cost runaway); live_lease_count raw scan of whole cache table; ecs_entrypoint NAT lease acquire/heartbeat/release failures are - observe_warn_counted with action; ddb_scan.scan_prefix with projection; tests [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
 
 **Errors recorded as answers**
 
-- [ ] src/ecs_entrypoint.py:6196-6213,6330-6342 - _notify_complete sent for held/quarantined books and hard-codes "All entities enriched"; silent without topic - pass outcome into notice or skip it
-- [ ] src/enrichment/bibliography_resolver.py:2196-2230 - NARA 401/403/400 INFO only, returned as transient; revoked key gives not_found every run - service_outage.failed("nara","auth") + observe_error naming key
-- [ ] src/enrichment/exact_download.py:175-177,734-740,570 - DNS failure (vet_url_for_fetch None) raised as Refused, recorded download_status error, never retried - distinguish unresolved (Unavailable) from unsafe (Refused)
-- [ ] src/enrichment/document_link.py:166,359,386,422-429,383-388,541-556 - parse failure (except pass) or archive.org metadata outage cached as "no document" for 90 days; unchecked log INFO - raise _Unchecked in both; observe_warn_counted
-- [ ] src/enrichment/nara_pull_list.py:274-282,285-294,307 - corrupt pull# row returns None silently, operator item shown "needed" and set_status overwrites history; apply_statuses N+1 get_item - observe_warn_counted and keep raw row; batch_get_item
-- [ ] src/enrichment/nara_vision.py:113-121 - any Grok exception becomes verdict "unsure" (warning) - return unchecked + observe_warn_counted
-- [ ] src/enrichment/noaa_weather.py:56-90,110-161,297-303 - non-200 (401/403/5xx) all TRANSIENT, INFO, uncached: bad token = silent retry storm (3 calls per file); weather.anomaly only warning - observe_error and fail step on 401/403; stop after N consecutive
-- [ ] src/dedup/unit_key.py:329-345 - _load_nicknames returns {} on missing/corrupt yaml and lru_cache keeps it; CWD-relative path - observe_error once; anchor path; do not cache failures
-- [ ] src/ingestion/book_figures.py:597-636 - _read_s3 failure debug-only; read_figure reports AccessDenied/throttle as "missing" and map dropped - observe_warn_counted with error class; distinguish not-found
-- [ ] src/utils/fetch_provenance.py:209-211 - event_recorded returns False on any error with DEBUG; find_queue.already_queued then re-pays Grok relevance - observe_warn_counted; treat unknown separately
-- [ ] src/utils/html_safety.py:95-98,src/utils/find_pages.py:162-178 - non-zero child exit (nh3 missing) raises PageTooComplex: infrastructure failure classified as page problem, no find keeps a page - distinct SanitizerFailed + observe_error
-- [ ] src/utils/wikimedia_client.py:502-503 - non-200 other than 403/429/5xx (400/401/414/404) returns None silent: malformed request becomes 90-day not_found - count and say statuses
-- [ ] src/utils/open_blocklists.py:641-646,582-594 - _manifest swallows every exception as "none yet": transient S3 error resets plausibility baseline, poisoned list passes, manifest forgets copies - treat only not-found as none (is_s3_not_found); alert otherwise
+- [ ]  src/ecs_entrypoint.py:6196-6213,6330-6342 - _notify_complete sent for held/quarantined books and hard-codes "All entities enriched"; silent without topic - pass outcome into notice or skip it
+- [ ]  src/enrichment/bibliography_resolver.py:2196-2230 - NARA 401/403/400 INFO only, returned as transient; revoked key gives not_found every run - service_outage.failed("nara","auth") + observe_error naming key
+- [ ]  src/enrichment/exact_download.py:175-177,734-740,570 - DNS failure (vet_url_for_fetch None) raised as Refused, recorded download_status error, never retried - distinguish unresolved (Unavailable) from unsafe (Refused)
+- [ ]  src/enrichment/document_link.py:166,359,386,422-429,383-388,541-556 - parse failure (except pass) or archive.org metadata outage cached as "no document" for 90 days; unchecked log INFO - raise _Unchecked in both; observe_warn_counted
+- [ ]  src/enrichment/nara_pull_list.py:274-282,285-294,307 - corrupt pull# row returns None silently, operator item shown "needed" and set_status overwrites history; apply_statuses N+1 get_item - observe_warn_counted and keep raw row; batch_get_item
+- [ ]  src/enrichment/nara_vision.py:113-121 - any Grok exception becomes verdict "unsure" (warning) - return unchecked + observe_warn_counted
+- [ ]  src/enrichment/noaa_weather.py:56-90,110-161,297-303 - non-200 (401/403/5xx) all TRANSIENT, INFO, uncached: bad token = silent retry storm (3 calls per file); weather.anomaly only warning - observe_error and fail step on 401/403; stop after N consecutive
+- [ ]  src/dedup/unit_key.py:329-345 - _load_nicknames returns {} on missing/corrupt yaml and lru_cache keeps it; CWD-relative path - observe_error once; anchor path; do not cache failures
+- [ ]  src/ingestion/book_figures.py:597-636 - _read_s3 failure debug-only; read_figure reports AccessDenied/throttle as "missing" and map dropped - observe_warn_counted with error class; distinguish not-found
+- [ ]  src/utils/fetch_provenance.py:209-211 - event_recorded returns False on any error with DEBUG; find_queue.already_queued then re-pays Grok relevance - observe_warn_counted; treat unknown separately
+- [ ]  src/utils/html_safety.py:95-98,src/utils/find_pages.py:162-178 - non-zero child exit (nh3 missing) raises PageTooComplex: infrastructure failure classified as page problem, no find keeps a page - distinct SanitizerFailed + observe_error
+- [ ]  src/utils/wikimedia_client.py:502-503 - non-200 other than 403/429/5xx (400/401/414/404) returns None silent: malformed request becomes 90-day not_found - count and say statuses
+- [ ]  src/utils/open_blocklists.py:641-646,582-594 - _manifest swallows every exception as "none yet": transient S3 error resets plausibility baseline, poisoned list passes, manifest forgets copies - treat only not-found as none (is_s3_not_found); alert otherwise
 
 **Wrong data / licence**
 
-- [ ] scripts/read_map_features.py:25,62-71 - default --map-id is the ULID-spec example (fake MapID written); schema-invalid result still written, exit 0; GrokClient cache cache/api differs from cache/grok_cache (map paid twice); direct jsonschema.validate - new_ulid() or require flag; exit 1 on invalid; use cache/grok_cache; use schema_contract validator
-- [ ] src/enrichment/bibliography_resolver.py:739,1190,1404-1406,246-249,416-418 - setdefault("source_metadata",{}) returns None when stored null (schema allows null): crashes at .update/.get - one _meta(entry) helper used everywhere
-- [ ] src/enrichment/award_sources.py:563,award_hall_of_valor.py:115,127 - source results filtered by canonical award then compared with raw award_hint ("DSC","silver star" never match): citation dropped, no_match recorded - canonicalise both sides in one shared function
-- [ ] src/enrichment/award_polite_source.py:63-78,183,192 - body truncated at 10 MB cached and preserved as complete; quadratic body += chunk - treat over-cap as failure or mark truncated; bytearray
-- [ ] src/enrichment/_wikipedia_common.py:281-330,146,267,150-163 - transient Commons licence failure stored as license "unknown" and positively cached; images stored with only url/license/source (no article URL or retrieval date) - do not cache unresolved licence; add source_page_url and retrieved; locked append
-- [ ] src/enrichment/equipment_images.py:106-123,385 - _strip_enrichment deletes images (incl. vision-passed) when scope flips to GENERIC; nothing recorded - log EquipmentID and dropped URLs; alert before stripping vision-verdict images
-- [ ] src/enrichment/fetch_review.py:384-421,544-611,609-611,695-699 - find with no kept page submitted as HTML stub (Phase 0-3 cost on no content, unprovenanced); failures logger.warning not escalated - refuse with observe_warn_counted; escalate batch failures
-- [ ] src/enrichment/source_retrieval.py:80-86,130 - load_blacklist returns [] on read/parse error (cwd-relative path): licence gate off, rejected domains downloaded - fail closed + observe_error
-- [ ] src/enrichment/wayback.py:155-165 - body += chunk O(n^2); cap truncates silently and returns cut HTML as page - bytearray; truncated flag or reject
-- [ ] src/enrichment/wayback.py:81-95 - strong block markers match in bodies of any length: long real page rejected as WAF - apply short-body bound to all markers
-- [ ] src/enrichment/ghcnd.py:286-305,323-371 - ghcnd _wanted holds every weather record in memory; (stale-snapshot overwrite listed in the read-Grok-overwrite entry); no_data files only counted, not listed; noaa_observed stamps the nearest station at any distance (a 500 km station shown as local weather) - add a distance cap flag; list no_data files
-- [ ] src/enrichment/hyperwar_biblio.py:305-398,440-448 - loose-word category regexes assert authoritative holding, first match wins; derived biblio_note_url never checked to exist - mark match_basis keyword, verified False; emit URL only when in map
-- [ ] src/extraction/batch_parallel.py:676,686,1519-1520,1551,1554,1579-1581 - JSON null lists/strings (response.get(key,[]), rel.get("from","")) crash _process_batch_response/_process_one_relationship after entities written (orphans) - (x or []) / isinstance; count skips
-- [ ] src/extraction/batch_parallel.py:1519-1526,1549-1555 - relationship key name.lower().replace(" ","_") vs index key normalize_name: multi-word place relationships never written, silent - use normalize_name both ends; count unmatched
-- [ ] src/extraction/bibliography.py:1239-1256,1056-1070 - _exact_title_collapse_groups merges on normalized title alone ("Report","Diary" of different units collapse) - require equal author key/archive ref or send to merge-review
-- [ ] src/extraction/bibliography.py:85-93 - _resolve_opcit falls back to previous work (guess) - return None; count
-- [ ] src/extraction/dates.py:198-209,348-438 - _build_normalized_datetime appends Z to source-zone time; legacy extract_dates sends empty prompt to Grok, retries re-pay, swallows BatchModeCollecting, index overwrite; only caller is tests - delete dead path
-- [ ] src/extraction/caption_names.py:236-243,193-197 - _TITLE_NAME IGNORECASE makes [A-Z] match lowercase ("General Eisenhower addresses paratroopers" -> 'Eisenhower addresses paratroopers'), feeds image_person_link; cue regex lacks leading \b - (?i:) for titles only; \b
-- [ ] src/extraction/copyright_calculator.py:139,109-115,275-300 - missing publication_country treated as USA; foreign work gets home-term only; URAA restoration/France wartime extensions ignored; owner decision needed - add US-term check for foreign works or return unknown
-- [ ] src/extraction/events.py:910-930,589-610,506-545,480-503,931-1000 - retry prompt says "paragraphs" but key is paragraph_numbers; _write_processing_summary writes to CWD, unlocked append, IndexError on empty chapter, reads nonexistent "section"; EventID derived from free-text chapter_title; Sub-eventIDs from LLM paragraph range; _auto_split chunk ValidationError - fix key; remove/repair summary; stable ids; alert chunk failures [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
-- [ ] src/extraction/image_person_link.py:151-170,34-60 - _is_people_photo calls caption(None,...) so never calls Grok (vision gate no-op, always True); index errors DEBUG; observe_warn without note - real vision call or remove claim
-- [ ] src/extraction/enrich_groups.py:110-145,207-230,232-345,286-300,356-405 - nationality compare on raw strings (GBR vs UK) rejects correct enrichment as ambiguous; ambiguous not gated by should_re_search so re-sent to Grok every run; military_hierarchy dict .strip() raises; unreadable file DEBUG; _load_enrichable_group twice; write results ignored (logs "Enriched"); only - normalise nationality; gate ambiguous; observe [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
-- [ ] src/extraction/equipment.py:1461-1490,1872-1925,935-985 - latest mention overwrites description/subcategory/specifications nondeterministically, description_source_url stale; variants KeyError; alternate_names list(set()) unordered/unhashable raises; generic exception in _enrich_on_identity runs stamp_checked (failure treated as negative); source_text cut - keep first/merge deterministically; no stamp on error [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
-- [ ] src/extraction/map_features.py:392-394,322,334-337 - features past 400 cut silently, dropped counted never read, map then marked read - observe_warn kept/dropped; do not mark read or record features_truncated
-- [ ] src/extraction/map_feature_links.py:568-576,1070-1084,216,406,623 - _date_known added before find_or_create_date succeeds (record neither counted nor registered); fill_coordinates write unchecked; unreadable records treated as missing (duplicate place) - add after success; check write; observe
-- [ ] src/extraction/map_unit_match.py:16-51 - group_affiliation substring tests ("ss" in "Assault"); "us" in "russian/australian/austrian"; wrong affiliation vetoes right unit; no tests - word-boundary regex / exact sets
-- [ ] src/extraction/openserp_maps.py:773-803,896-898,725 - no per-result try/except: malformed result aborts place (poison pill repeating paid verification); open() without encoding - per-result try; count
-- [ ] src/extraction/people.py:722-760,655-690 - _merge_bio_lists drops group_affiliations (loser's vanish); _deduplicate_ranks keeps latest date (promotion is earliest) and only rank/date/branch; _deduplicate_awards collapses repeat awards (second Silver Star lost) - merge affiliations; earliest date
-- [ ] src/extraction/people.py:1394-1503,1237,823 - registry keyed by event_file.name ("chapter1-event.json") shared across books: second book's chapter1 skipped; failed sub-event still marked processed; extract_people dead sync path - delete dead path or key by resolved path/book
-- [ ] src/extraction/people_groups.py:192-203,228-229,463-475,265,68-112,54-60 - invalid group items dropped with warning only; key-coercion failure debug; _save_group None ignored then event marked processed (group lost); _merge_group drops aliases/nationality/group_type/parent_organization/constituent_units; mentions without MentionID dropped; re-minted MentionIDs duplicate - count; do not mark processed on failure; merge fields [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
-- [ ] src/extraction/places.py:104-128,469-477,805-814 - places with null current_name/coords dropped debug-only, takes event link along; hard-coded confidence 0.8 precision approximate for LLM coordinates, no geocode_source; 0.0 coordinate falsy - observe_warn_counted mention_dropped; no invented confidence
-- [ ] src/extraction/recall_gap.py:189-207 - appends without dedupe (review_queue.json grows); non-list replaced silently; surname-token matching false positives ("Major Offensive") - dedupe; stricter matching
-- [ ] src/extraction/source_section_media.py:32,58-65,149,84-99 - _MAP_HINTS substrings "plan","front","_de_" classify Airplane/Frontline as map; Commons attribution stored in description, creditText/copyrightHolder/acquireLicensePage never stored (CC-BY attribution lost) - word-boundary; store credit fields
-- [ ] src/extraction/supplemental_advanced.py:66-104,53-63,387-389,269 - ISBN from plain-text LLM answer no checksum, rejects ISBN-10 ending X, no provenance; enrich_bibliography unlocked read-then-write; raw open(...,"w") container file; verify_archive_url catches only RequestException, debug - ISBN checksum; locked_json; write_json_with_lock
-- [ ] src/dedup/unit_key.py:188-209,195-209 - letter companies parse as Roman numbers ("Company C"=100, "Company I"=1, "Company L"=50, "civ"=104) - accept Roman only before echelon noun other than company/troop/battery or 2+ letters; tests
-- [ ] src/dedup/unit_key.py:21-41,363-407 - key has no nationality ("5th Panzer Army" matches "5th Army"); callers group_resolver.py:59-62, map_unit_match.py:120-126, enrich_biographies.py:1529-1538 call unit_keys_match without affiliation veto - add veto in callers or key
-- [ ] src/ingestion/chunk_pages.py:291-309 - split_pages discards separator page index: one lost/doubled separator shifts every later page (table recovery renders wrong PDF page) - compare index to position, observe_warn on mismatch
-- [ ] src/parser.py:28-52,40-46 - YAML meta license defaults to "Public Domain" when absent (legacy default ""): missing licence asserted public domain; yaml syntax errors uncaught; series/book/author/source_url None when key null - default ""; catch yaml.YAMLError with observe_error; str(data.get(k) or "")
-- [ ] src/parser.py:268-281,427-438,583-593 - three copies of 500_000-char scan cap: content past cap not scanned for images/maps/footnotes, raw warning only - one _cap_scanned helper; chunked scan at paragraph boundaries; observe_warn_counted with chars dropped
-- [ ] src/utils/grok_models.py:236-237 - default_model swallows config error, falls back to grok-4.3 - observe_warn_counted
+- [ ]  scripts/read_map_features.py:25,62-71 - default --map-id is the ULID-spec example (fake MapID written); schema-invalid result still written, exit 0; GrokClient cache cache/api differs from cache/grok_cache (map paid twice); direct jsonschema.validate - new_ulid() or require flag; exit 1 on invalid; use cache/grok_cache; use schema_contract validator
+- [ ]  src/enrichment/bibliography_resolver.py:739,1190,1404-1406,246-249,416-418 - setdefault("source_metadata",{}) returns None when stored null (schema allows null): crashes at .update/.get - one _meta(entry) helper used everywhere
+- [ ]  src/enrichment/award_sources.py:563,award_hall_of_valor.py:115,127 - source results filtered by canonical award then compared with raw award_hint ("DSC","silver star" never match): citation dropped, no_match recorded - canonicalise both sides in one shared function
+- [ ]  src/enrichment/award_polite_source.py:63-78,183,192 - body truncated at 10 MB cached and preserved as complete; quadratic body += chunk - treat over-cap as failure or mark truncated; bytearray
+- [ ]  src/enrichment/_wikipedia_common.py:281-330,146,267,150-163 - transient Commons licence failure stored as license "unknown" and positively cached; images stored with only url/license/source (no article URL or retrieval date) - do not cache unresolved licence; add source_page_url and retrieved; locked append
+- [ ]  src/enrichment/equipment_images.py:106-123,385 - _strip_enrichment deletes images (incl. vision-passed) when scope flips to GENERIC; nothing recorded - log EquipmentID and dropped URLs; alert before stripping vision-verdict images
+- [ ]  src/enrichment/fetch_review.py:384-421,544-611,609-611,695-699 - find with no kept page submitted as HTML stub (Phase 0-3 cost on no content, unprovenanced); failures logger.warning not escalated - refuse with observe_warn_counted; escalate batch failures
+- [ ]  src/enrichment/source_retrieval.py:80-86,130 - load_blacklist returns [] on read/parse error (cwd-relative path): licence gate off, rejected domains downloaded - fail closed + observe_error
+- [ ]  src/enrichment/wayback.py:155-165 - body += chunk O(n^2); cap truncates silently and returns cut HTML as page - bytearray; truncated flag or reject
+- [ ]  src/enrichment/wayback.py:81-95 - strong block markers match in bodies of any length: long real page rejected as WAF - apply short-body bound to all markers
+- [ ]  src/enrichment/ghcnd.py:286-305,323-371 - ghcnd _wanted holds every weather record in memory; (stale-snapshot overwrite listed in the read-Grok-overwrite entry); no_data files only counted, not listed; noaa_observed stamps the nearest station at any distance (a 500 km station shown as local weather) - add a distance cap flag; list no_data files
+- [ ]  src/enrichment/hyperwar_biblio.py:305-398,440-448 - loose-word category regexes assert authoritative holding, first match wins; derived biblio_note_url never checked to exist - mark match_basis keyword, verified False; emit URL only when in map
+- [ ]  src/extraction/batch_parallel.py:676,686,1519-1520,1551,1554,1579-1581 - JSON null lists/strings (response.get(key,[]), rel.get("from","")) crash _process_batch_response/_process_one_relationship after entities written (orphans) - (x or []) / isinstance; count skips
+- [ ]  src/extraction/batch_parallel.py:1519-1526,1549-1555 - relationship key name.lower().replace(" ","_") vs index key normalize_name: multi-word place relationships never written, silent - use normalize_name both ends; count unmatched
+- [ ]  src/extraction/bibliography.py:1239-1256,1056-1070 - _exact_title_collapse_groups merges on normalized title alone ("Report","Diary" of different units collapse) - require equal author key/archive ref or send to merge-review
+- [ ]  src/extraction/bibliography.py:85-93 - _resolve_opcit falls back to previous work (guess) - return None; count
+- [ ]  src/extraction/dates.py:198-209,348-438 - _build_normalized_datetime appends Z to source-zone time; legacy extract_dates sends empty prompt to Grok, retries re-pay, swallows BatchModeCollecting, index overwrite; only caller is tests - delete dead path
+- [ ]  src/extraction/caption_names.py:236-243,193-197 - _TITLE_NAME IGNORECASE makes [A-Z] match lowercase ("General Eisenhower addresses paratroopers" -> 'Eisenhower addresses paratroopers'), feeds image_person_link; cue regex lacks leading \b - (?i:) for titles only; \b
+- [ ]  src/extraction/copyright_calculator.py:139,109-115,275-300 - missing publication_country treated as USA; foreign work gets home-term only; URAA restoration/France wartime extensions ignored; owner decision needed - add US-term check for foreign works or return unknown
+- [ ]  src/extraction/events.py:910-930,589-610,506-545,480-503,931-1000 - retry prompt says "paragraphs" but key is paragraph_numbers; _write_processing_summary writes to CWD, unlocked append, IndexError on empty chapter, reads nonexistent "section"; EventID derived from free-text chapter_title; Sub-eventIDs from LLM paragraph range; _auto_split chunk ValidationError - fix key; remove/repair summary; stable ids; alert chunk failures [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
+- [ ]  src/extraction/image_person_link.py:151-170,34-60 - _is_people_photo calls caption(None,...) so never calls Grok (vision gate no-op, always True); index errors DEBUG; observe_warn without note - real vision call or remove claim
+- [ ]  src/extraction/enrich_groups.py:110-145,207-230,232-345,286-300,356-405 - nationality compare on raw strings (GBR vs UK) rejects correct enrichment as ambiguous; ambiguous not gated by should_re_search so re-sent to Grok every run; military_hierarchy dict .strip() raises; unreadable file DEBUG; _load_enrichable_group twice; write results ignored (logs "Enriched"); only - normalise nationality; gate ambiguous; observe [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
+- [ ]  src/extraction/equipment.py:1461-1490,1872-1925,935-985 - latest mention overwrites description/subcategory/specifications nondeterministically, description_source_url stale; variants KeyError; alternate_names list(set()) unordered/unhashable raises; generic exception in _enrich_on_identity runs stamp_checked (failure treated as negative); source_text cut - keep first/merge deterministically; no stamp on error [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
+- [ ]  src/extraction/map_features.py:392-394,322,334-337 - features past 400 cut silently, dropped counted never read, map then marked read - observe_warn kept/dropped; do not mark read or record features_truncated
+- [ ]  src/extraction/map_feature_links.py:568-576,1070-1084,216,406,623 - _date_known added before find_or_create_date succeeds (record neither counted nor registered); fill_coordinates write unchecked; unreadable records treated as missing (duplicate place) - add after success; check write; observe
+- [ ]  src/extraction/map_unit_match.py:16-51 - group_affiliation substring tests ("ss" in "Assault"); "us" in "russian/australian/austrian"; wrong affiliation vetoes right unit; no tests - word-boundary regex / exact sets
+- [ ]  src/extraction/openserp_maps.py:773-803,896-898,725 - no per-result try/except: malformed result aborts place (poison pill repeating paid verification); open() without encoding - per-result try; count
+- [ ]  src/extraction/people.py:722-760,655-690 - _merge_bio_lists drops group_affiliations (loser's vanish); _deduplicate_ranks keeps latest date (promotion is earliest) and only rank/date/branch; _deduplicate_awards collapses repeat awards (second Silver Star lost) - merge affiliations; earliest date
+- [ ]  src/extraction/people.py:1394-1503,1237,823 - registry keyed by event_file.name ("chapter1-event.json") shared across books: second book's chapter1 skipped; failed sub-event still marked processed; extract_people dead sync path - delete dead path or key by resolved path/book
+- [ ]  src/extraction/people_groups.py:192-203,228-229,463-475,265,68-112,54-60 - invalid group items dropped with warning only; key-coercion failure debug; _save_group None ignored then event marked processed (group lost); _merge_group drops aliases/nationality/group_type/parent_organization/constituent_units; mentions without MentionID dropped; re-minted MentionIDs duplicate - count; do not mark processed on failure; merge fields [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
+- [ ]  src/extraction/places.py:104-128,469-477,805-814 - places with null current_name/coords dropped debug-only, takes event link along; hard-coded confidence 0.8 precision approximate for LLM coordinates, no geocode_source; 0.0 coordinate falsy - observe_warn_counted mention_dropped; no invented confidence
+- [ ]  src/extraction/recall_gap.py:189-207 - appends without dedupe (review_queue.json grows); non-list replaced silently; surname-token matching false positives ("Major Offensive") - dedupe; stricter matching
+- [ ]  src/extraction/source_section_media.py:32,58-65,149,84-99 - _MAP_HINTS substrings "plan","front","_de_" classify Airplane/Frontline as map; Commons attribution stored in description, creditText/copyrightHolder/acquireLicensePage never stored (CC-BY attribution lost) - word-boundary; store credit fields
+- [ ]  src/extraction/supplemental_advanced.py:66-104,53-63,387-389,269 - ISBN from plain-text LLM answer no checksum, rejects ISBN-10 ending X, no provenance; enrich_bibliography unlocked read-then-write; raw open(...,"w") container file; verify_archive_url catches only RequestException, debug - ISBN checksum; locked_json; write_json_with_lock
+- [ ]  src/dedup/unit_key.py:188-209,195-209 - letter companies parse as Roman numbers ("Company C"=100, "Company I"=1, "Company L"=50, "civ"=104) - accept Roman only before echelon noun other than company/troop/battery or 2+ letters; tests
+- [ ]  src/dedup/unit_key.py:21-41,363-407 - key has no nationality ("5th Panzer Army" matches "5th Army"); callers group_resolver.py:59-62, map_unit_match.py:120-126, enrich_biographies.py:1529-1538 call unit_keys_match without affiliation veto - add veto in callers or key
+- [ ]  src/ingestion/chunk_pages.py:291-309 - split_pages discards separator page index: one lost/doubled separator shifts every later page (table recovery renders wrong PDF page) - compare index to position, observe_warn on mismatch
+- [ ]  src/parser.py:28-52,40-46 - YAML meta license defaults to "Public Domain" when absent (legacy default ""): missing licence asserted public domain; yaml syntax errors uncaught; series/book/author/source_url None when key null - default ""; catch yaml.YAMLError with observe_error; str(data.get(k) or "")
+- [ ]  src/parser.py:268-281,427-438,583-593 - three copies of 500_000-char scan cap: content past cap not scanned for images/maps/footnotes, raw warning only - one _cap_scanned helper; chunked scan at paragraph boundaries; observe_warn_counted with chars dropped
+- [ ]  src/utils/grok_models.py:236-237 - default_model swallows config error, falls back to grok-4.3 - observe_warn_counted
 
 **Lost writes / concurrency**
 
-- [ ] src/phase3_enrich_data.py:1187-1191 - .phase_results.json (control file) written with bare write_text; SIGTERM mid-write loses errored_sources/corrupt_records/service_outages - temp + os.replace or write_json_with_lock
-- [ ] src/enrichment/bibliography_resolver.py:3229-3280,3239,3277,3118 - re-reads file with raw json.loads outside try; concurrent delete/bad JSON aborts run loop - use data in hand or json_io.read_json
-- [ ] src/enrichment/award_source_pages.py:103-136 - one error file per (person,award,day) overwritten; person_id unsanitised in key; failure warning only - safe_path_segment; observe_warn_counted
-- [ ] src/enrichment/fetch_review.py:168-186,188-207 - set_review_status get_item+put_item of only {cache_key,response} drops other attributes (TTL), no condition, any transition allowed; local JSONL rewrite non-atomic - update_item SET response with ConditionExpression on previous review_status
-- [ ] src/extraction/batch_parallel.py:930-952 - index full overwrite under in-process lock only; result ignored (guard refusal leaves unindexed entities) - persist_index(index_file,index,base=snapshot); alert on False
-- [ ] src/extraction/image_place_link.py:243-310,513 - _set_image_content_location scans every image per name (O(n^2)), flips contentLocation between places each run, unlocked; observe_warn without note - stable choice; locked_json
-- [ ] src/extraction/equipment.py:3174-3190,3383-3430,2019-2045 - index generation failure raw warning; _autocreate_minimal_equipment outside lock and not in _CREATED_THIS_RUN (duplicate stubs); process-local locks so two ECS tasks duplicate records - lock; cross-task dedup
-- [ ] src/extraction/entity_writers.py:55-76,134-160 - _count_creation counts attempt not creation; observe_error (SNS) runs while holding dates index lock - count on success; alert outside lock
-- [ ] src/extraction/map_finds.py:233-246,275-289 - refused approved-map write only warning, retried every run; unreadable records skipped so find may import twice - observe_error
-- [ ] src/extraction/people.py:1118-1178,956-1000 - network enrichment (~3 min/person) inside locked_json(person_file); Person(**merged) failure inside lock aborts with no alert - enrich a copy, then lock/merge/save
-- [ ] src/extraction/map_features.py:105-112,src/extraction/map_common.py:255-285,src/extraction/openserp_maps.py:433 - out.write_bytes(body) non-atomic (truncated image read as map); download_map_image duplicated in openserp _download_map_image - atomic write; one helper
-- [ ] src/ingestion/av_scan.py:686-710 - _infected ignores _move_key result: reports dest quarantined, reject/freeze every 15-min drain while file sits in unscanned/ - observe_error once, skip reject/freeze until move succeeds
-- [ ] src/dedup/merge.py:509-553,696-701 - after merge update_event_refs rewrites primary on disk but next secondary merged from stale in-memory primary, reverting rebased ids - re-read primary after update_event_refs
-- [ ] src/dedup/merge.py:292-300,281 - update_index raw non-atomic write, crashes on corrupt index after primary written; merge_generic never updates index - read_json + write_json_with_lock; observe_error
-- [ ] src/ingestion/review_reject.py:109,266 - one marker per (category, book): second reject overwrites first (lost evidence); unnamed books share unknown - include key hash or timestamp in marker name
-- [ ] src/utils/cache_backend.py:169-185 - clear() begins_with(cache_key,prefix) without "#" boundary deletes sibling prefixes; local drop disagrees; no caller today - filter prefix + "#"
-- [ ] src/utils/artifact_store.py:81-99 - master and manifest non-atomic; same-name artifact overwritten silently; safe_path_segment may merge ids; missing provenance stores {}; plain warning - temp+replace; refuse differing overwrite; require provenance; observe_warn_counted
-- [ ] src/utils/record_lock.py:56-122,36-40 - fixed 60 s lock with no heartbeat or lost signal (slow 50 MB merge outlives it); release_failed INFO; RECORD_LOCK_WAIT_SECONDS=nan loops forever - observe_warn when conditional delete fails; validate nan
-- [ ] src/utils/record_merge.py:178-191,75-90,116 - _schema_version conflict resolved "ours": stale task downgrades stored version; duplicate identities fallback not re-checked so identical list items collapse silently - take greater schema version; recheck
-- [ ] src/utils/search_cache.py:155-186,217-248 - bump_counter read-modify-write (lost counts, once_per_day double); cached_answer records empty answer 90 days when fetcher swallowed an error without service_outage.failed - update_item ADD with condition; enforce contract
-- [ ] src/utils/storage.py:132-138,49-59,113-124 - S3Storage.exists treats every ClientError as missing; write_json returns None silently when schema guard blocks; LocalStorage.write_json non-atomic - is_s3_not_found; return bool; atomic
-- [ ] src/extraction/equipment_disambiguation.py:339-340 - append to shared JSONL from parallel threads/tasks with no lock; failure debug - locked append; observe_warn_counted
-- [ ] src/utils/shared_record_upload.py:126-148,133-148 - key_collision (names from LLM text, attacker-steerable) replaces stored record; not_mergeable (non-object or >50 MB) replaces stored with local: hostile record forces clobber; field conflicts are logged at INFO only so the other task's change is silently discarded; record_merge _schema_version - refuse upload, quarantine local under new name, alert; keep stored copy on not_mergeable [full: tmp/p3review2/reports/security_G_utils.md]
+- [ ]  src/phase3_enrich_data.py:1187-1191 - .phase_results.json (control file) written with bare write_text; SIGTERM mid-write loses errored_sources/corrupt_records/service_outages - temp + os.replace or write_json_with_lock
+- [ ]  src/enrichment/bibliography_resolver.py:3229-3280,3239,3277,3118 - re-reads file with raw json.loads outside try; concurrent delete/bad JSON aborts run loop - use data in hand or json_io.read_json
+- [ ]  src/enrichment/award_source_pages.py:103-136 - one error file per (person,award,day) overwritten; person_id unsanitised in key; failure warning only - safe_path_segment; observe_warn_counted
+- [ ]  src/enrichment/fetch_review.py:168-186,188-207 - set_review_status get_item+put_item of only {cache_key,response} drops other attributes (TTL), no condition, any transition allowed; local JSONL rewrite non-atomic - update_item SET response with ConditionExpression on previous review_status
+- [ ]  src/extraction/batch_parallel.py:930-952 - index full overwrite under in-process lock only; result ignored (guard refusal leaves unindexed entities) - persist_index(index_file,index,base=snapshot); alert on False
+- [ ]  src/extraction/image_place_link.py:243-310,513 - _set_image_content_location scans every image per name (O(n^2)), flips contentLocation between places each run, unlocked; observe_warn without note - stable choice; locked_json
+- [ ]  src/extraction/equipment.py:3174-3190,3383-3430,2019-2045 - index generation failure raw warning; _autocreate_minimal_equipment outside lock and not in _CREATED_THIS_RUN (duplicate stubs); process-local locks so two ECS tasks duplicate records - lock; cross-task dedup
+- [ ]  src/extraction/entity_writers.py:55-76,134-160 - _count_creation counts attempt not creation; observe_error (SNS) runs while holding dates index lock - count on success; alert outside lock
+- [ ]  src/extraction/map_finds.py:233-246,275-289 - refused approved-map write only warning, retried every run; unreadable records skipped so find may import twice - observe_error
+- [ ]  src/extraction/people.py:1118-1178,956-1000 - network enrichment (~3 min/person) inside locked_json(person_file); Person(**merged) failure inside lock aborts with no alert - enrich a copy, then lock/merge/save
+- [ ]  src/extraction/map_features.py:105-112,src/extraction/map_common.py:255-285,src/extraction/openserp_maps.py:433 - out.write_bytes(body) non-atomic (truncated image read as map); download_map_image duplicated in openserp _download_map_image - atomic write; one helper
+- [ ]  src/ingestion/av_scan.py:686-710 - _infected ignores _move_key result: reports dest quarantined, reject/freeze every 15-min drain while file sits in unscanned/ - observe_error once, skip reject/freeze until move succeeds
+- [ ]  src/dedup/merge.py:509-553,696-701 - after merge update_event_refs rewrites primary on disk but next secondary merged from stale in-memory primary, reverting rebased ids - re-read primary after update_event_refs
+- [ ]  src/dedup/merge.py:292-300,281 - update_index raw non-atomic write, crashes on corrupt index after primary written; merge_generic never updates index - read_json + write_json_with_lock; observe_error
+- [ ]  src/ingestion/review_reject.py:109,266 - one marker per (category, book): second reject overwrites first (lost evidence); unnamed books share unknown - include key hash or timestamp in marker name
+- [ ]  src/utils/cache_backend.py:169-185 - clear() begins_with(cache_key,prefix) without "#" boundary deletes sibling prefixes; local drop disagrees; no caller today - filter prefix + "#"
+- [ ]  src/utils/artifact_store.py:81-99 - master and manifest non-atomic; same-name artifact overwritten silently; safe_path_segment may merge ids; missing provenance stores {}; plain warning - temp+replace; refuse differing overwrite; require provenance; observe_warn_counted
+- [ ]  src/utils/record_lock.py:56-122,36-40 - fixed 60 s lock with no heartbeat or lost signal (slow 50 MB merge outlives it); release_failed INFO; RECORD_LOCK_WAIT_SECONDS=nan loops forever - observe_warn when conditional delete fails; validate nan
+- [ ]  src/utils/record_merge.py:178-191,75-90,116 - _schema_version conflict resolved "ours": stale task downgrades stored version; duplicate identities fallback not re-checked so identical list items collapse silently - take greater schema version; recheck
+- [ ]  src/utils/search_cache.py:155-186,217-248 - bump_counter read-modify-write (lost counts, once_per_day double); cached_answer records empty answer 90 days when fetcher swallowed an error without service_outage.failed - update_item ADD with condition; enforce contract
+- [ ]  src/utils/storage.py:132-138,49-59,113-124 - S3Storage.exists treats every ClientError as missing; write_json returns None silently when schema guard blocks; LocalStorage.write_json non-atomic - is_s3_not_found; return bool; atomic
+- [ ]  src/extraction/equipment_disambiguation.py:339-340 - append to shared JSONL from parallel threads/tasks with no lock; failure debug - locked append; observe_warn_counted
+- [ ]  src/utils/shared_record_upload.py:126-148,133-148 - key_collision (names from LLM text, attacker-steerable) replaces stored record; not_mergeable (non-object or >50 MB) replaces stored with local: hostile record forces clobber; field conflicts are logged at INFO only so the other task's change is silently discarded; record_merge _schema_version - refuse upload, quarantine local under new name, alert; keep stored copy on not_mergeable [full: tmp/p3review2/reports/security_G_utils.md]
 
 **Orchestration**
 
-- [ ] src/ecs_entrypoint.py:1496-1557,1215,1218 - OpenSERP start: running service with empty IP returns silently (stale openserp_url); forceNewDeployment can kill another task's deployment; RUNNING treated ready without health probe; IP discovery debug/warning only - fail loudly on empty IP; probe :7001; observe the failure cases
-- [ ] src/ecs_entrypoint.py:2323-2352 - _indexed_keys: unreadable entity index only observe_warn; Phase 3 may recreate existing entities - stop the run (observe_error + raise)
-- [ ] src/ecs_entrypoint.py:6631-6672 - run_submit_only called directly from _dispatch --submit-only does not call _claim_enrich_attempt (no attempt cap) - claim in run_submit_only when not prepared
-- [ ] src/openserp_worker.py:133,120 - heartbeat failure debug-only (visibility lapses, duplicate work, stale delete); 45-min cap plain warning - observe_warn with action; flag checked before delete
-- [ ] src/openserp_worker.py:155-185,216-250,266-301 - SQS receive/delete/send unguarded; transient ClientError kills worker with no OBSERV; failed delete after requeue duplicates message - _sqs_call wrapper retry once + observe_error; log requeue_delete_failed
-- [ ] src/openserp_worker.py:182 - time.sleep(OUTAGE_PAUSE_S) not interruptible by SIGTERM - _shutdown.wait(OUTAGE_PAUSE_S)
-- [ ] src/phase3_enqueue_openserp.py:174-190 - enqueue sent messages but mark_draining fails: returns RUN, Phase 3 and workers duplicate searches - return WAIT when sent>0 or tag messages with run id
-- [ ] src/enrichment/exact_download.py:657-698,597,211-212 - NARA record over NARA_MAX_SCANS set gated with no approval enqueued, waits forever, INFO ok; LinkFlagged/other _hop exceptions become Unavailable retried every 12 h - status needs_operator + observe_warn_counted; map LinkFlagged to Refused
-- [ ] src/extraction/batch_parallel.py:953,1758-1799,2009-2011,1301-1306 - _enrich_each runs HTTP/Grok enrichment synchronously inside async _batch_extract, blocking loop for hours (heartbeats, other chapters) - run_in_executor with copied context, semaphore
-- [ ] src/extraction/intra_corpus.py:116-128,61-75 - _corpus_volumes_present swallows failure at DEBUG and returns partial set: phase3_enrich_data.py:759 reports held volumes as missing; from_SourceSectionID None when book not in book_to_section (keyed on title not slug); observe_warn without note - observe_error; key on slug
-- [ ] src/extraction/equipment.py:1555-1600,1930-1985,2019 - _merge_into_existing/_create_new_equipment call _enrich_on_identity (network+Grok) while holding exclusive file lock / process-wide _FIND_OR_CREATE_LOCK - enrich outside the lock
-- [ ] src/extraction/places.py:532-544 - _build_new_place_record (Grokipedia+Wikipedia network) inside locked_json(index_file): all place creations wait - build, release lock, re-check, write
-- [ ] src/extraction/source_section.py:386-396,407,482-484 - BatchModeCollecting (an Exception) swallowed at 482/386/394 if Phase 2 client in batch mode - except BatchModeCollecting: raise
-- [ ] src/ingestion/av_scan.py:781-814 - drain lock non-atomic head+put (two drainers both scan, Fargate cost); lock failure warning only - put_object IfNoneMatch="*" / IfMatch=etag
-- [ ] src/dedup/merge.py:534-541,707-714,515-553,748 - inconsistent backup-failure semantics (people returns merged=False; generic repoints and returns True leaving duplicate); records without id not repointed, info only - one semantics; observe_error
-- [ ] src/utils/link_safety.py:206-209,215-226,327-331,src/utils/url_fetch.py:207-209,src/utils/url_registry.py:260-265,src/utils/url_hygiene.py:576-578 - ServiceUnreachable/GrokUnreachable (Exception subclasses) swallowed by except Exception: a lasting DynamoDB outage does not defer the book - shared _reraise_stop (from search_cache) first in each handler; test
-- [ ] src/utils/url_fetch.py:205-209 - after claim, exception in _do_fetch returns DEFERRED with logger.error and never release(): URL in_progress for 10 min, others defer - release(clean) in handler; observe_warn_counted
-- [ ] src/utils/pending_queue.py:388-427,628-630,182-186 - defer() has no condition on existing defer_cause: late funding/connectivity/source_outage deferral replaces an operator hold (failure/config/validation/dedup_review/schema_upgrade) and resets attempts; source_outage_retry_hours swallows config error; remind_held failure bare warning - ConditionExpression on defer_cause; counted warn; observe_warn
-- [ ] src/utils/openserp_drain.py:293-302,212-213 - note_backlog claims row drained THEN forget can raise: autoscaler never launches Phase 3 for that book - wrap forget (counted warn); always return claim result
+- [ ]  src/ecs_entrypoint.py:1496-1557,1215,1218 - OpenSERP start: running service with empty IP returns silently (stale openserp_url); forceNewDeployment can kill another task's deployment; RUNNING treated ready without health probe; IP discovery debug/warning only - fail loudly on empty IP; probe :7001; observe the failure cases
+- [ ]  src/ecs_entrypoint.py:2323-2352 - _indexed_keys: unreadable entity index only observe_warn; Phase 3 may recreate existing entities - stop the run (observe_error + raise)
+- [ ]  src/ecs_entrypoint.py:6631-6672 - run_submit_only called directly from _dispatch --submit-only does not call _claim_enrich_attempt (no attempt cap) - claim in run_submit_only when not prepared
+- [ ]  src/openserp_worker.py:133,120 - heartbeat failure debug-only (visibility lapses, duplicate work, stale delete); 45-min cap plain warning - observe_warn with action; flag checked before delete
+- [ ]  src/openserp_worker.py:155-185,216-250,266-301 - SQS receive/delete/send unguarded; transient ClientError kills worker with no OBSERV; failed delete after requeue duplicates message - _sqs_call wrapper retry once + observe_error; log requeue_delete_failed
+- [ ]  src/openserp_worker.py:182 - time.sleep(OUTAGE_PAUSE_S) not interruptible by SIGTERM - _shutdown.wait(OUTAGE_PAUSE_S)
+- [ ]  src/phase3_enqueue_openserp.py:174-190 - enqueue sent messages but mark_draining fails: returns RUN, Phase 3 and workers duplicate searches - return WAIT when sent>0 or tag messages with run id
+- [ ]  src/enrichment/exact_download.py:657-698,597,211-212 - NARA record over NARA_MAX_SCANS set gated with no approval enqueued, waits forever, INFO ok; LinkFlagged/other _hop exceptions become Unavailable retried every 12 h - status needs_operator + observe_warn_counted; map LinkFlagged to Refused
+- [ ]  src/extraction/batch_parallel.py:953,1758-1799,2009-2011,1301-1306 - _enrich_each runs HTTP/Grok enrichment synchronously inside async _batch_extract, blocking loop for hours (heartbeats, other chapters) - run_in_executor with copied context, semaphore
+- [ ]  src/extraction/intra_corpus.py:116-128,61-75 - _corpus_volumes_present swallows failure at DEBUG and returns partial set: phase3_enrich_data.py:759 reports held volumes as missing; from_SourceSectionID None when book not in book_to_section (keyed on title not slug); observe_warn without note - observe_error; key on slug
+- [ ]  src/extraction/equipment.py:1555-1600,1930-1985,2019 - _merge_into_existing/_create_new_equipment call _enrich_on_identity (network+Grok) while holding exclusive file lock / process-wide _FIND_OR_CREATE_LOCK - enrich outside the lock
+- [ ]  src/extraction/places.py:532-544 - _build_new_place_record (Grokipedia+Wikipedia network) inside locked_json(index_file): all place creations wait - build, release lock, re-check, write
+- [ ]  src/extraction/source_section.py:386-396,407,482-484 - BatchModeCollecting (an Exception) swallowed at 482/386/394 if Phase 2 client in batch mode - except BatchModeCollecting: raise
+- [ ]  src/ingestion/av_scan.py:781-814 - drain lock non-atomic head+put (two drainers both scan, Fargate cost); lock failure warning only - put_object IfNoneMatch="*" / IfMatch=etag
+- [ ]  src/dedup/merge.py:534-541,707-714,515-553,748 - inconsistent backup-failure semantics (people returns merged=False; generic repoints and returns True leaving duplicate); records without id not repointed, info only - one semantics; observe_error
+- [ ]  src/utils/link_safety.py:206-209,215-226,327-331,src/utils/url_fetch.py:207-209,src/utils/url_registry.py:260-265,src/utils/url_hygiene.py:576-578 - ServiceUnreachable/GrokUnreachable (Exception subclasses) swallowed by except Exception: a lasting DynamoDB outage does not defer the book - shared _reraise_stop (from search_cache) first in each handler; test
+- [ ]  src/utils/url_fetch.py:205-209 - after claim, exception in _do_fetch returns DEFERRED with logger.error and never release(): URL in_progress for 10 min, others defer - release(clean) in handler; observe_warn_counted
+- [ ]  src/utils/pending_queue.py:388-427,628-630,182-186 - defer() has no condition on existing defer_cause: late funding/connectivity/source_outage deferral replaces an operator hold (failure/config/validation/dedup_review/schema_upgrade) and resets attempts; source_outage_retry_hours swallows config error; remind_held failure bare warning - ConditionExpression on defer_cause; counted warn; observe_warn
+- [ ]  src/utils/openserp_drain.py:293-302,212-213 - note_backlog claims row drained THEN forget can raise: autoscaler never launches Phase 3 for that book - wrap forget (counted warn); always return claim result
 
 **Observability**
 
-- [ ] src/ecs_entrypoint.py:3590-3598 - _prov_enforce failure is a bare logger.warning; end-of-phase provenance repair silently skipped - observe_warn/observe_error(escalate=False) with note
-- [ ] src/ecs_entrypoint.py:3382-3413 - _post_sync_referential_enforce reports failed/NOT-MEASURED audit as observe(warn) with no note - add note; observe_warn for unknown/error
-- [ ] src/ecs_entrypoint.py:7086-7102,7090 - _notify_batch_submitted reads SNS_TOPIC_ARN which is set nowhere (infra sets NOTIFICATION_TOPIC_ARN); notice never sent; tests set the var themselves - use one variable or publish_alert default topic; test with only NOTIFICATION_TOPIC_ARN
-- [ ] src/ecs_entrypoint.py:3295-3349,6387 - _advance_doc_lifecycle("3")/_offramp_doc_needs_review failures only logger.warning (held book re-dispatched); MULTI_DOC_ENABLED parsed twice - observe_error with manual command; use _multi_doc_enabled()
-- [ ] src/ecs_entrypoint.py:3184-3230 - manifest-listed key that 404s alerts every run after merges (benign alert) - reconcile manifest on delete or counted warn for deleted keys
-- [ ] scripts/validate_provenance.py:581-596 - gate_mode() swallows config error / unknown value and returns warn: configured block gate fails open - observe_warn naming the bad value
-- [ ] src/openserp_worker.py:279,283-286 - undecodable body / missing ReceiptHandle: bare except, no OBSERV, no count; message deleted - catch (ValueError,TypeError); observe_warn_counted; log clean_for_log(body[:80])
-- [ ] src/phase3_enqueue_openserp.py:74-79 - unreadable entity file skipped with logger.debug, bypasses entity_records.load_record (corrupt alert + hold); no isinstance(dict) guard so list JSON aborts the fill - use load_record; count skipped; warn once
-- [ ] src/phase3_enrich_data.py:30,54,287,1577 - raw exception text logged despite own comment requiring C0 stripping - use collapse_text(e,N); delete dangling comment
-- [ ] src/phase3_enrich_data.py:1167-1180,1096 - NOAA/GHCN-D step skipped silently when output/weather missing; ghcnd/bibliography_resolver imports outside run_step - log/observe the skip; import inside the lambda
-- [ ] src/enrichment/bibliography_resolver.py:436-477,455 - _enrich_from_biblio_note swallows every exception at DEBUG after mutating source_metadata (half-applied) - build changes first, apply atomically, observe_warn_counted
-- [ ] src/enrichment/award_registry.py:43-45,94-100,103-105 - missing registry returns () cached, plain warning (award sourcing silently off); unimplemented adapter skipped at debug; sources_for rebuilds sources per person per award - observe_warn_counted each; cache per (code,storage)
-- [ ] src/enrichment/fetch_review.py:485 - _claim_content_hash non-conflict errors debug and fail open (duplicate ingested) - observe_warn_counted
-- [ ] src/enrichment/followed_links.py:84-85,123-124,293-294,247-269 - three silent broad excepts (config, HTML parse, find_pages); follow budget per process so batch relaunches reset it - observe_warn_counted; persist budget
-- [ ] src/enrichment/unit_patch.py:243-248 - output_root None returns with debug: every SQS-worker run silently skips patches - observe_warn_counted once per process
-- [ ] src/extraction/batch_parallel.py:1157-1164,1182-1189 - observe_warn("phase2","slow") has no note - add note
-- [ ] src/extraction/batch_parallel.py:1790-1799,1777 - _enrich_in_place failures logger.warning uncounted; enrichment silently skipped when PHASE2_REFERENCE_LOOKUPS=0 - observe_warn_counted; one-time notice
-- [ ] src/extraction/bibliography.py:269-281 - _store_notes broad except plain warning per note, failure count not alerted - observe_error once per chapter
-- [ ] src/extraction/bibliography.py:1459-1489,1470-1475,1484-1488,1259-1288 - _persist_merged_bib guard refusal raw logger.error; broad except returns -1 with warning (outer observe_error never sees it); except OSError pass leaves shard - observe_error with group and action; count unlink failures
-- [ ] src/extraction/corpus_links.py:125-145,281,325 - store.list_files errors unguarded despite docstring "said not raised"; abort step, build_ingest_list not run - catch with observe_error + s3:ListBucket note
-- [ ] src/extraction/_entity_common.py:268-306,26-43 - drain_enrichment_futures failures raw warning uncounted; load_book_metadata raises on malformed JSON despite docstring - observe_warn_counted with failed count; json_io.read_json
-- [ ] src/extraction/events.py:376-384,427-470,415-424,1042-1070,1397-1412,692-700,749-780 - _marks_from_refs failure swallowed at DEBUG (sub-event loses refs); _sample_norefs function attribute racy; _validate_paragraph_range bare except; _emit_source_section_safe only warning though missing section breaks entity->event->section chain; coverage re-reads via json.load - observe_warn_counted / observe_error with file and fix
-- [ ] src/extraction/images.py:720-727,819-866 - images.py: captioner init failure only a plain warning (vision captioning silently off for the run); url-less images never deduped (random new_ulid, re-run duplicates them) - observe_error; dedupe by content hash
-- [ ] src/extraction/image_captioner.py:112-160 - caption failure warning without image id/url; NaN confidence auto-accepted; classification unvalidated; no BookID on vision request - log id; clamp/check NaN; validate enum
-- [ ] src/extraction/enrich_places.py:508-545,580-624,490-500,449-460 - ignored write result; anomaly only at 0 enriched raw warning; logger.error "Directory not found" return 0 silent no-op in enrich_all_* - observe_error
-- [ ] src/extraction/enrich_biographies.py:1229-1316,1983-2026,30-70,109-160 - not_found write result ignored; worker failures raw warning with no needed/enriched anomaly for people; Heartbeat.stop not in finally; award citation/title membership logger.warning only; _persist_award_errors/_award_storage DEBUG-only - observe_*; try/finally
-- [ ] src/extraction/openserp_maps.py:276-348,290-300,351 - search_with_openserp failures logger.warning OBSERV per place (missing ./tools/search_maps = hundreds); dead query work; _get_event_context dead - observe_warn_counted
-- [ ] src/extraction/search_history.py:76-77,89-90,110-111 - three except pass with no signal: cache outage makes mark_searched local only (Spot replacement repeats paid searches); _save rewrites whole list per mark - observe_warn_counted; batch saves
-- [ ] src/extraction/starvation_signal.py:462-492,src/extraction/recall_gap.py:243 - starvation alarm and recall-gap notice are plain logger.warning: the loud alarm never reaches Slack/email - observe_warn(_counted)
-- [ ] src/ingestion/av_scan.py:961-972,948-950 - _poll_av_result swallows every error for 10 min then bare TimeoutError; raw logger.error - retry only not-found; include last error; observe_error
-- [ ] src/ingestion/review_reject.py:130-159,261-283 - marker write and SNS failures logger.warning (no topic = silent); clear_metadata_gap head_object any error returns silently; pragma no cover hides branches - observe_error; publish_alert; is_s3_not_found
-- [ ] src/grok_client.py:2870-2897,2882-2896 - _observe_identity observe_error/warn without note (escalated alert with no action); identity_missing per answer not counted; _record_desync_drop escalates once per request (500-request desync = 500 Slack alerts) - add note; observe_warn_counted; one observe_error with count
-- [ ] src/grok_client.py:2428,2527-2530,2569-2579,1713-1715,2502-2516 - truncation/unparseable vision/short answer raw logger.error for lost paid answer; cache-clear hint has wrong key/backend - observe_error/observe_warn_counted with note; evict via cache.pop
-- [ ] src/schemas/schema_contract.py:325-340 - say_unusable raw warning for records excluded from merges: no count, no escalation - observe_warn_counted; observe_error for invalid
-- [ ] src/utils/batch_api.py:1030-1033,978-985,560-565,618-621,689-694 - on_desync failure DEBUG only (the one alert can vanish); count mismatch raw logger.error and fires "0 != 0" for empty submit; two distinct requests sharing a request id second dropped with warning and no counter; billed-or-not decided by "HTTP 429" in str(e) - observe_warn_counted/observe_error with note; counter; typed attribute on XaiUnavailable
-- [ ] src/utils/grok_balance.py:236-238,214-234,99-113 - monitor thread _run has no try/except: dies silently, low-balance monitoring stops; thresholds_invalid warning each call - wrap check(); observe_error
-- [ ] src/utils/fargate_prices.py:199-217 - load() returns None silently (absent/unreadable/insane/stale): ladder never upsizes; stale = price_refresh failing - observe_warn_counted with reason
-- [ ] src/utils/url_hygiene.py:551,576-578,src/utils/url_fetch.py:104-106,130-132 - safe_get returns None for blocked and for ANY network/TLS/LinkFlagged exception with only logger.debug - observe_warn_counted("fetch","failed",key=(host,exc type)); log LinkFlagged separately
-- [ ] src/utils/source_outages.py:374-391 - alert_window.claim taken before publish_alert; failed publish suppresses the "down N days" alert 24 h; False result unchecked - release claim when not published
-- [ ] src/utils/referential_integrity.py:156-173,186-189,468,542-548,597,601-622,87-93,401-403 - skipped unreadable record only warning and audit report does not say incomplete; _event_files swallows listing exception (empty PK set makes every ref dangle); status=unknown only warning (advisory at 90 s on S3); alert lists counts with no action - return skipped_records/event_files_unreadable; observe_warn_counted; observe_alert with command
-- [ ] src/utils/provenance_integrity.py:221-226,331-357,288-295 - except continue drops entity whose schema failed to load (report says none missing); _alert bypasses observe_*, silent without topic, static schema "structural gaps" alert every run (benign) - observe_error schema_unloadable; use observe_alert; drop static alert
-- [ ] src/utils/yield_observer.py:481-497,549-550,484-497 - starvation/regression verdicts only logger.warning with no action; count_nonempty_fulltext returns 0 on exception (false starvation) - observe_warn/observe_error with event, chapter, command
-- [ ] src/utils/runtime_tables.py:473-487 - escalated error note says "loaders silently fall back to empty tables" with no action - name the fix (rebuild image, Dockerfile COPY config/ data/)
-- [ ] src/utils/search_cache.py:255,src/utils/batch_rounds.py:251 - shared cache failures return "not searched"/False/None: paid search or request repeated while cache down - observe_warn_counted
-- [ ] src/extraction/enrich_places.py:100,127,498,560,enrich_groups.py:340,98,places_grok_geocode.py:215,904,grokipedia.py:159,201,221,fetch_review.py:93,132,155,map_common.py:309,322,openserp_maps.py:57,87,157,172,intra_corpus.py:76,95,106 - silent/debug handlers hiding repeat failures (registry never learns URL searched; known-person set silently empty; licence fetch failure read as no licence; classify_link returns external on error); fetch_review.py:155 observe_warn load_errors without note - observe_warn_counted with note
-- [ ] src/extraction/people.py:686,enrich_biographies.py:115,462,948,1785,equipment.py:834,2902,events.py:457,bibliography.py:758,people_groups.py:228,enrich_places.py:36,source_recheck.py:146,openserp_enrichment.py:1565,3277,bibliography_resolver.py:476,3201,starvation_signal.py:41,62 - DEBUG-only per-item failures: step tally (_StepLogTally WARNING+ only) reports enriched=0 warnings=0 after 400 failures - one observe_warn_counted per handler
-- [ ] src/utils/referential_integrity.py:424,186,src/utils/deterministic_ids.py:128,156,src/phase3_enrich_data.py:895,src/extraction/events.py:1059,1351,1410,src/ecs_entrypoint.py:5944,5042,1457,1338,4338, ... (+1 more, see crosscut_obs_ulid_dry) - _repaired_record_is_writable returns True on ANY exception (writes record it could not validate); reconcile_echoed_keys returns keyed unchanged on error; _book_section_index {} silent; event normalisation failures; _dir_all_current False; barrier/NAT control-plane results {} / False - return False + observe_error; observe_error; observe_warn_counted
-- [ ] src/ecs_entrypoint.py:136,439,3499,3221,930,src/dedup/merge.py:313,338,425,src/extraction/batch_parallel.py:889,equipment.py:2161,windows.py:210,sub_events.py:65,src/utils/validation_stats.py:159,src/enrichment/exact_download.py:775 - alert notes that do not say what to do (informational at status=error; no remedy) - add action/remedy; escalate=False for benign
-- [ ] src/enrichment/bibliography_resolver.py:165,fetch_review.py:155,batch_parallel.py:1157,1182,equipment.py:675,686,image_person_link.py:213,image_place_link.py:98,308,515,intra_corpus.py:176,link_assets.py:213,361,map_common.py:213,282,map_feature_links.py:919, ... (+4 more, see crosscut_obs_ulid_dry) - 20 observe_warn without note (18 observe( calls without note; check 6 with status warn/error); people_groups.py:265 create_blocked (schema guard refused new group), map_common.py:213,282 path-escape attempt, runtime_tables.py:71 missing DynamoDB table should be observe_error - add note= to every one; observe_error for those four
-- [ ] src/ecs_entrypoint.py:1903,4696,src/phase3_enrich_data.py:48,src/utils/validation_stats.py:413,src/ingestion/av_scan.py:203,review_reject.py:145,src/utils/validation_stats.py:384-417 - six direct SNS publishes bypass publish_alert (attempts, failure line, subject cap, no-topic handling); av_scan and review_reject lose "publish failed" line - publish_alert(subject,message)
-- [ ] src/ecs_entrypoint.py:1051,4814,4841,src/dedup/merge.py:174,179,519,679,535,708,src/extraction/batch_parallel.py:897,1350,1357,equipment.py:2144,2147,3165,weather_central.py:1190,places.py:289,people_groups.py:349,370,supplemental_advanced.py:269,chunked_extract.py:64, ... (+15 more, see crosscut_obs_ulid_dry) - raw logger.error reporting a loss that never escalates (secret load failed, merge write BLOCKED / backup failed, batch extraction failed, event/parsed file unreadable, all N attempts failed, truncated/no response, items dropped, grok wasted spend, validation drop, "Directory not found") - observe_error with note (rate-based for grok_client); one observe_error for missing input dir
-- [ ] src/phase3_enrich_data.py:180,200,1308,1419 - geocode steps (_geocode_places, _geocode_late_places) not wrapped by run_enrichment_step (no step_start/step/duration); steps gated off by config print nothing; steps return one integer so failed/skipped/not_found invisible (no summary line: bibliography, bibliography_resolve, equipment_images, - wrap both geocode steps; emit phase3.step_skipped reason=config; StepResult(enriched,failed,skipped,not_found); verify set-aside alert fires [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
+- [ ]  src/ecs_entrypoint.py:3590-3598 - _prov_enforce failure is a bare logger.warning; end-of-phase provenance repair silently skipped - observe_warn/observe_error(escalate=False) with note
+- [ ]  src/ecs_entrypoint.py:3382-3413 - _post_sync_referential_enforce reports failed/NOT-MEASURED audit as observe(warn) with no note - add note; observe_warn for unknown/error
+- [ ]  src/ecs_entrypoint.py:7086-7102,7090 - _notify_batch_submitted reads SNS_TOPIC_ARN which is set nowhere (infra sets NOTIFICATION_TOPIC_ARN); notice never sent; tests set the var themselves - use one variable or publish_alert default topic; test with only NOTIFICATION_TOPIC_ARN
+- [ ]  src/ecs_entrypoint.py:3295-3349,6387 - _advance_doc_lifecycle("3")/_offramp_doc_needs_review failures only logger.warning (held book re-dispatched); MULTI_DOC_ENABLED parsed twice - observe_error with manual command; use _multi_doc_enabled()
+- [ ]  src/ecs_entrypoint.py:3184-3230 - manifest-listed key that 404s alerts every run after merges (benign alert) - reconcile manifest on delete or counted warn for deleted keys
+- [ ]  scripts/validate_provenance.py:581-596 - gate_mode() swallows config error / unknown value and returns warn: configured block gate fails open - observe_warn naming the bad value
+- [ ]  src/openserp_worker.py:279,283-286 - undecodable body / missing ReceiptHandle: bare except, no OBSERV, no count; message deleted - catch (ValueError,TypeError); observe_warn_counted; log clean_for_log(body[:80])
+- [ ]  src/phase3_enqueue_openserp.py:74-79 - unreadable entity file skipped with logger.debug, bypasses entity_records.load_record (corrupt alert + hold); no isinstance(dict) guard so list JSON aborts the fill - use load_record; count skipped; warn once
+- [ ]  src/phase3_enrich_data.py:30,54,287,1577 - raw exception text logged despite own comment requiring C0 stripping - use collapse_text(e,N); delete dangling comment
+- [ ]  src/phase3_enrich_data.py:1167-1180,1096 - NOAA/GHCN-D step skipped silently when output/weather missing; ghcnd/bibliography_resolver imports outside run_step - log/observe the skip; import inside the lambda
+- [ ]  src/enrichment/bibliography_resolver.py:436-477,455 - _enrich_from_biblio_note swallows every exception at DEBUG after mutating source_metadata (half-applied) - build changes first, apply atomically, observe_warn_counted
+- [ ]  src/enrichment/award_registry.py:43-45,94-100,103-105 - missing registry returns () cached, plain warning (award sourcing silently off); unimplemented adapter skipped at debug; sources_for rebuilds sources per person per award - observe_warn_counted each; cache per (code,storage)
+- [ ]  src/enrichment/fetch_review.py:485 - _claim_content_hash non-conflict errors debug and fail open (duplicate ingested) - observe_warn_counted
+- [ ]  src/enrichment/followed_links.py:84-85,123-124,293-294,247-269 - three silent broad excepts (config, HTML parse, find_pages); follow budget per process so batch relaunches reset it - observe_warn_counted; persist budget
+- [ ]  src/enrichment/unit_patch.py:243-248 - output_root None returns with debug: every SQS-worker run silently skips patches - observe_warn_counted once per process
+- [ ]  src/extraction/batch_parallel.py:1157-1164,1182-1189 - observe_warn("phase2","slow") has no note - add note
+- [ ]  src/extraction/batch_parallel.py:1790-1799,1777 - _enrich_in_place failures logger.warning uncounted; enrichment silently skipped when PHASE2_REFERENCE_LOOKUPS=0 - observe_warn_counted; one-time notice
+- [ ]  src/extraction/bibliography.py:269-281 - _store_notes broad except plain warning per note, failure count not alerted - observe_error once per chapter
+- [ ]  src/extraction/bibliography.py:1459-1489,1470-1475,1484-1488,1259-1288 - _persist_merged_bib guard refusal raw logger.error; broad except returns -1 with warning (outer observe_error never sees it); except OSError pass leaves shard - observe_error with group and action; count unlink failures
+- [ ]  src/extraction/corpus_links.py:125-145,281,325 - store.list_files errors unguarded despite docstring "said not raised"; abort step, build_ingest_list not run - catch with observe_error + s3:ListBucket note
+- [ ]  src/extraction/_entity_common.py:268-306,26-43 - drain_enrichment_futures failures raw warning uncounted; load_book_metadata raises on malformed JSON despite docstring - observe_warn_counted with failed count; json_io.read_json
+- [ ]  src/extraction/events.py:376-384,427-470,415-424,1042-1070,1397-1412,692-700,749-780 - _marks_from_refs failure swallowed at DEBUG (sub-event loses refs); _sample_norefs function attribute racy; _validate_paragraph_range bare except; _emit_source_section_safe only warning though missing section breaks entity->event->section chain; coverage re-reads via json.load - observe_warn_counted / observe_error with file and fix
+- [ ]  src/extraction/images.py:720-727,819-866 - images.py: captioner init failure only a plain warning (vision captioning silently off for the run); url-less images never deduped (random new_ulid, re-run duplicates them) - observe_error; dedupe by content hash
+- [ ]  src/extraction/image_captioner.py:112-160 - caption failure warning without image id/url; NaN confidence auto-accepted; classification unvalidated; no BookID on vision request - log id; clamp/check NaN; validate enum
+- [ ]  src/extraction/enrich_places.py:508-545,580-624,490-500,449-460 - ignored write result; anomaly only at 0 enriched raw warning; logger.error "Directory not found" return 0 silent no-op in enrich_all_* - observe_error
+- [ ]  src/extraction/enrich_biographies.py:1229-1316,1983-2026,30-70,109-160 - not_found write result ignored; worker failures raw warning with no needed/enriched anomaly for people; Heartbeat.stop not in finally; award citation/title membership logger.warning only; _persist_award_errors/_award_storage DEBUG-only - observe_*; try/finally
+- [ ]  src/extraction/openserp_maps.py:276-348,290-300,351 - search_with_openserp failures logger.warning OBSERV per place (missing ./tools/search_maps = hundreds); dead query work; _get_event_context dead - observe_warn_counted
+- [ ]  src/extraction/search_history.py:76-77,89-90,110-111 - three except pass with no signal: cache outage makes mark_searched local only (Spot replacement repeats paid searches); _save rewrites whole list per mark - observe_warn_counted; batch saves
+- [ ]  src/extraction/starvation_signal.py:462-492,src/extraction/recall_gap.py:243 - starvation alarm and recall-gap notice are plain logger.warning: the loud alarm never reaches Slack/email - observe_warn(_counted)
+- [ ]  src/ingestion/av_scan.py:961-972,948-950 - _poll_av_result swallows every error for 10 min then bare TimeoutError; raw logger.error - retry only not-found; include last error; observe_error
+- [ ]  src/ingestion/review_reject.py:130-159,261-283 - marker write and SNS failures logger.warning (no topic = silent); clear_metadata_gap head_object any error returns silently; pragma no cover hides branches - observe_error; publish_alert; is_s3_not_found
+- [ ]  src/grok_client.py:2870-2897,2882-2896 - _observe_identity observe_error/warn without note (escalated alert with no action); identity_missing per answer not counted; _record_desync_drop escalates once per request (500-request desync = 500 Slack alerts) - add note; observe_warn_counted; one observe_error with count
+- [ ]  src/grok_client.py:2428,2527-2530,2569-2579,1713-1715,2502-2516 - truncation/unparseable vision/short answer raw logger.error for lost paid answer; cache-clear hint has wrong key/backend - observe_error/observe_warn_counted with note; evict via cache.pop
+- [ ]  src/schemas/schema_contract.py:325-340 - say_unusable raw warning for records excluded from merges: no count, no escalation - observe_warn_counted; observe_error for invalid
+- [ ]  src/utils/batch_api.py:1030-1033,978-985,560-565,618-621,689-694 - on_desync failure DEBUG only (the one alert can vanish); count mismatch raw logger.error and fires "0 != 0" for empty submit; two distinct requests sharing a request id second dropped with warning and no counter; billed-or-not decided by "HTTP 429" in str(e) - observe_warn_counted/observe_error with note; counter; typed attribute on XaiUnavailable
+- [ ]  src/utils/grok_balance.py:236-238,214-234,99-113 - monitor thread _run has no try/except: dies silently, low-balance monitoring stops; thresholds_invalid warning each call - wrap check(); observe_error
+- [ ]  src/utils/fargate_prices.py:199-217 - load() returns None silently (absent/unreadable/insane/stale): ladder never upsizes; stale = price_refresh failing - observe_warn_counted with reason
+- [ ]  src/utils/url_hygiene.py:551,576-578,src/utils/url_fetch.py:104-106,130-132 - safe_get returns None for blocked and for ANY network/TLS/LinkFlagged exception with only logger.debug - observe_warn_counted("fetch","failed",key=(host,exc type)); log LinkFlagged separately
+- [ ]  src/utils/source_outages.py:374-391 - alert_window.claim taken before publish_alert; failed publish suppresses the "down N days" alert 24 h; False result unchecked - release claim when not published
+- [ ]  src/utils/referential_integrity.py:156-173,186-189,468,542-548,597,601-622,87-93,401-403 - skipped unreadable record only warning and audit report does not say incomplete; _event_files swallows listing exception (empty PK set makes every ref dangle); status=unknown only warning (advisory at 90 s on S3); alert lists counts with no action - return skipped_records/event_files_unreadable; observe_warn_counted; observe_alert with command
+- [ ]  src/utils/provenance_integrity.py:221-226,331-357,288-295 - except continue drops entity whose schema failed to load (report says none missing); _alert bypasses observe_*, silent without topic, static schema "structural gaps" alert every run (benign) - observe_error schema_unloadable; use observe_alert; drop static alert
+- [ ]  src/utils/yield_observer.py:481-497,549-550,484-497 - starvation/regression verdicts only logger.warning with no action; count_nonempty_fulltext returns 0 on exception (false starvation) - observe_warn/observe_error with event, chapter, command
+- [ ]  src/utils/runtime_tables.py:473-487 - escalated error note says "loaders silently fall back to empty tables" with no action - name the fix (rebuild image, Dockerfile COPY config/ data/)
+- [ ]  src/utils/search_cache.py:255,src/utils/batch_rounds.py:251 - shared cache failures return "not searched"/False/None: paid search or request repeated while cache down - observe_warn_counted
+- [ ]  src/extraction/enrich_places.py:100,127,498,560,enrich_groups.py:340,98,places_grok_geocode.py:215,904,grokipedia.py:159,201,221,fetch_review.py:93,132,155,map_common.py:309,322,openserp_maps.py:57,87,157,172,intra_corpus.py:76,95,106 - silent/debug handlers hiding repeat failures (registry never learns URL searched; known-person set silently empty; licence fetch failure read as no licence; classify_link returns external on error); fetch_review.py:155 observe_warn load_errors without note - observe_warn_counted with note
+- [ ]  src/extraction/people.py:686,enrich_biographies.py:115,462,948,1785,equipment.py:834,2902,events.py:457,bibliography.py:758,people_groups.py:228,enrich_places.py:36,source_recheck.py:146,openserp_enrichment.py:1565,3277,bibliography_resolver.py:476,3201,starvation_signal.py:41,62 - DEBUG-only per-item failures: step tally (_StepLogTally WARNING+ only) reports enriched=0 warnings=0 after 400 failures - one observe_warn_counted per handler
+- [ ]  src/utils/referential_integrity.py:424,186,src/utils/deterministic_ids.py:128,156,src/phase3_enrich_data.py:895,src/extraction/events.py:1059,1351,1410,src/ecs_entrypoint.py:5944,5042,1457,1338,4338, ... (+1 more, see crosscut_obs_ulid_dry) - _repaired_record_is_writable returns True on ANY exception (writes record it could not validate); reconcile_echoed_keys returns keyed unchanged on error; _book_section_index {} silent; event normalisation failures; _dir_all_current False; barrier/NAT control-plane results {} / False - return False + observe_error; observe_error; observe_warn_counted
+- [ ]  src/ecs_entrypoint.py:136,439,3499,3221,930,src/dedup/merge.py:313,338,425,src/extraction/batch_parallel.py:889,equipment.py:2161,windows.py:210,sub_events.py:65,src/utils/validation_stats.py:159,src/enrichment/exact_download.py:775 - alert notes that do not say what to do (informational at status=error; no remedy) - add action/remedy; escalate=False for benign
+- [ ]  src/enrichment/bibliography_resolver.py:165,fetch_review.py:155,batch_parallel.py:1157,1182,equipment.py:675,686,image_person_link.py:213,image_place_link.py:98,308,515,intra_corpus.py:176,link_assets.py:213,361,map_common.py:213,282,map_feature_links.py:919, ... (+4 more, see crosscut_obs_ulid_dry) - 20 observe_warn without note (18 observe( calls without note; check 6 with status warn/error); people_groups.py:265 create_blocked (schema guard refused new group), map_common.py:213,282 path-escape attempt, runtime_tables.py:71 missing DynamoDB table should be observe_error - add note= to every one; observe_error for those four
+- [ ]  src/ecs_entrypoint.py:1903,4696,src/phase3_enrich_data.py:48,src/utils/validation_stats.py:413,src/ingestion/av_scan.py:203,review_reject.py:145,src/utils/validation_stats.py:384-417 - six direct SNS publishes bypass publish_alert (attempts, failure line, subject cap, no-topic handling); av_scan and review_reject lose "publish failed" line - publish_alert(subject,message)
+- [ ]  src/ecs_entrypoint.py:1051,4814,4841,src/dedup/merge.py:174,179,519,679,535,708,src/extraction/batch_parallel.py:897,1350,1357,equipment.py:2144,2147,3165,weather_central.py:1190,places.py:289,people_groups.py:349,370,supplemental_advanced.py:269,chunked_extract.py:64, ... (+15 more, see crosscut_obs_ulid_dry) - raw logger.error reporting a loss that never escalates (secret load failed, merge write BLOCKED / backup failed, batch extraction failed, event/parsed file unreadable, all N attempts failed, truncated/no response, items dropped, grok wasted spend, validation drop, "Directory not found") - observe_error with note (rate-based for grok_client); one observe_error for missing input dir
+- [ ]  src/phase3_enrich_data.py:180,200,1308,1419 - geocode steps (_geocode_places, _geocode_late_places) not wrapped by run_enrichment_step (no step_start/step/duration); steps gated off by config print nothing; steps return one integer so failed/skipped/not_found invisible (no summary line: bibliography, bibliography_resolve, equipment_images, - wrap both geocode steps; emit phase3.step_skipped reason=config; StepResult(enriched,failed,skipped,not_found); verify set-aside alert fires [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
 
 **Provenance**
 
-- [ ] src/ecs_entrypoint.py:2625-2670 - _download_phase3_provenance_inputs failure alerts but Phase 3 continues, writing records with no SourceSectionID - stop via _alert_phase_stopped + _queue_followup + _exit_before_work
-- [ ] src/ecs_entrypoint.py:3442-3455 - unscoped Phase 3 (no BOOK_NAME) skips provenance gate and is never held - validate the corpus or fail closed
-- [ ] scripts/pin_ghcnd.py:117-134,95-104 - MANIFEST.json has no source bucket/keys/pinned_at/etag/sha256/pinned_by; ghcnd cannot verify; re-pinning with fewer --years silently narrows CURRENT.json; s3.copy no ChecksumAlgorithm - add fields, verify on first read, warn if years not a superset
-- [ ] src/enrichment/bibliography_resolver.py:2610-2650 - _page_verdict fetches page every pass, uncached, no recorded_fetch provenance - cache per run; record the fetch
-- [ ] src/enrichment/exact_download.py:463-479,637-642,src/enrichment/acquisition_fetchers.py:69 - NARA PDF built from up to 25 scans; provenance has only catalog URL and PDF hash; no manifest_sha256 check - store scans (url,size,sha256) and manifest_sha256 in provenance and source_metadata.download
-- [ ] src/enrichment/award_polite_source.py:187-200,award_source_pages.py:44-70,award_hall_of_valor.py:126 - preserve_page path dropped: award carries no pointer to preserved page; cache hit skips preservation; retrieved_date is run date for earlier-cached page - add preserved_path and true fetch date to AwardCitation and award record
-- [ ] src/enrichment/find_recheck.py:173-185,397,86-87,428 - kept page missing/altered (PageUnusable): live page recorded as new baseline silently; corrupt state silent - observe_warn_counted with fetch_event_id; baseline only when page_kept False
-- [ ] src/enrichment/unit_patch.py:46-77,183-186,src/enrichment/openserp_enrichment.py:963 - vision_verified asserted for bytes Grok fetched itself; later _download fetches again - send base64 of stored bytes
-- [ ] src/enrichment/unit_patch.py:250-275 - stored patch has no licence/copyright, fetched_at, page URL, model/request id, fetch_provenance event - same provenance set as web_photos
-- [ ] src/enrichment/source_retrieval.py:166-170 - output filename from URL path unsanitised (.., duplicates overwrite); response never closed; no recorded_fetch or sha256; module not wired - safe_path_segment + sha256 in name; record fetch
-- [ ] src/enrichment/wayback.py:222-247 - provenance telemetry failure swallowed; snapshot content fetch records no event - record snapshot fetch; alert on failure
-- [ ] src/enrichment/places_grok_geocode.py:661-700 - geocode stores no timestamp, geocoder query, model/request id, OSM licence (ODbL)/object id - add geocoded_at, geocode_query, OSM id
-- [ ] src/extraction/bibliography.py:618-655 - deterministic-pass mention has no EventID/Sub-eventID/SourceSectionID - pass note's SourceSectionID
-- [ ] src/extraction/images.py:462-470,361-395 - url_capture_date always None and license always "Public Domain - Original source material" regardless of book; no recorded_fetch (uses private url_hygiene._pinned_get); SSRF/not-image/fetch failures DEBUG, reason discarded - take license/copyright_date from chapter meta; stamp capture date; record fetch; count reasons and alert on high failure rate
-- [ ] src/extraction/link_relevancy.py,image_place_link.py,enrich_biographies.py - grok_client.chat_completion(prompt) for book-bound questions without book= - verify client reads current_book or add parameter
-- [ ] src/extraction/map_features.py:187-206,map_depicted.py:176-180,map_link_source.py:354-356,282 - non-dict vision answer silent; request_id/model recorded null without log - observe_warn_counted request_id_unknown
-- [ ] src/extraction/source_recheck.py:356-376,406-418 - Grok failure warning only; post_hook failure debug; stored values str(val) (repr of list/dict); _provenance sourced_from original_text with constant confidence 0.8, no EventID/RequestID/model - validate fields; record ids
-- [ ] src/extraction/title_memberships.py:400-420 - NO/UNKNOWN answer leaves date_verified False with no checked_at (re-asked each run); YES stores no model/RequestID/asked_at - store checked_at and ids
-- [ ] src/schemas/bibliography_output.py:326-342 - bibliography mentions: no required (MentionID/EventID/Sub-eventID/verbatim_reference); Sub-eventID non-nullable unlike other entities - require MentionID, EventID; decide nullability once
+- [ ]  src/ecs_entrypoint.py:2625-2670 - _download_phase3_provenance_inputs failure alerts but Phase 3 continues, writing records with no SourceSectionID - stop via _alert_phase_stopped + _queue_followup + _exit_before_work
+- [ ]  src/ecs_entrypoint.py:3442-3455 - unscoped Phase 3 (no BOOK_NAME) skips provenance gate and is never held - validate the corpus or fail closed
+- [ ]  scripts/pin_ghcnd.py:117-134,95-104 - MANIFEST.json has no source bucket/keys/pinned_at/etag/sha256/pinned_by; ghcnd cannot verify; re-pinning with fewer --years silently narrows CURRENT.json; s3.copy no ChecksumAlgorithm - add fields, verify on first read, warn if years not a superset
+- [ ]  src/enrichment/bibliography_resolver.py:2610-2650 - _page_verdict fetches page every pass, uncached, no recorded_fetch provenance - cache per run; record the fetch
+- [ ]  src/enrichment/exact_download.py:463-479,637-642,src/enrichment/acquisition_fetchers.py:69 - NARA PDF built from up to 25 scans; provenance has only catalog URL and PDF hash; no manifest_sha256 check - store scans (url,size,sha256) and manifest_sha256 in provenance and source_metadata.download
+- [ ]  src/enrichment/award_polite_source.py:187-200,award_source_pages.py:44-70,award_hall_of_valor.py:126 - preserve_page path dropped: award carries no pointer to preserved page; cache hit skips preservation; retrieved_date is run date for earlier-cached page - add preserved_path and true fetch date to AwardCitation and award record
+- [ ]  src/enrichment/find_recheck.py:173-185,397,86-87,428 - kept page missing/altered (PageUnusable): live page recorded as new baseline silently; corrupt state silent - observe_warn_counted with fetch_event_id; baseline only when page_kept False
+- [ ]  src/enrichment/unit_patch.py:46-77,183-186,src/enrichment/openserp_enrichment.py:963 - vision_verified asserted for bytes Grok fetched itself; later _download fetches again - send base64 of stored bytes
+- [ ]  src/enrichment/unit_patch.py:250-275 - stored patch has no licence/copyright, fetched_at, page URL, model/request id, fetch_provenance event - same provenance set as web_photos
+- [ ]  src/enrichment/source_retrieval.py:166-170 - output filename from URL path unsanitised (.., duplicates overwrite); response never closed; no recorded_fetch or sha256; module not wired - safe_path_segment + sha256 in name; record fetch
+- [ ]  src/enrichment/wayback.py:222-247 - provenance telemetry failure swallowed; snapshot content fetch records no event - record snapshot fetch; alert on failure
+- [ ]  src/enrichment/places_grok_geocode.py:661-700 - geocode stores no timestamp, geocoder query, model/request id, OSM licence (ODbL)/object id - add geocoded_at, geocode_query, OSM id
+- [ ]  src/extraction/bibliography.py:618-655 - deterministic-pass mention has no EventID/Sub-eventID/SourceSectionID - pass note's SourceSectionID
+- [ ]  src/extraction/images.py:462-470,361-395 - url_capture_date always None and license always "Public Domain - Original source material" regardless of book; no recorded_fetch (uses private url_hygiene._pinned_get); SSRF/not-image/fetch failures DEBUG, reason discarded - take license/copyright_date from chapter meta; stamp capture date; record fetch; count reasons and alert on high failure rate
+- [ ]  src/extraction/link_relevancy.py,image_place_link.py,enrich_biographies.py - grok_client.chat_completion(prompt) for book-bound questions without book= - verify client reads current_book or add parameter
+- [ ]  src/extraction/map_features.py:187-206,map_depicted.py:176-180,map_link_source.py:354-356,282 - non-dict vision answer silent; request_id/model recorded null without log - observe_warn_counted request_id_unknown
+- [ ]  src/extraction/source_recheck.py:356-376,406-418 - Grok failure warning only; post_hook failure debug; stored values str(val) (repr of list/dict); _provenance sourced_from original_text with constant confidence 0.8, no EventID/RequestID/model - validate fields; record ids
+- [ ]  src/extraction/title_memberships.py:400-420 - NO/UNKNOWN answer leaves date_verified False with no checked_at (re-asked each run); YES stores no model/RequestID/asked_at - store checked_at and ids
+- [ ]  src/schemas/bibliography_output.py:326-342 - bibliography mentions: no required (MentionID/EventID/Sub-eventID/verbatim_reference); Sub-eventID non-nullable unlike other entities - require MentionID, EventID; decide nullability once
 
 **Security**
 
-- [ ] src/enrichment/exact_download.py:329-346 - "no credentials" child is same uid: can read /proc/<ppid>/environ and ECS credential endpoint; hostile PDF parse; stderr discarded; child also keeps network access (unshare -n / seccomp) - different uid / no network / sandbox without task role; include stderr[-200:] in Refused
-- [ ] src/enrichment/award_source_pages.py:37-39,31-41,63 - extension from untrusted Content-Type subtype unchecked (path traversal on local backend); path keyed on sha256(url) so changed page never re-preserved - allow-list extension; key on body sha256
-- [ ] src/enrichment/award_hall_of_valor.py:90 - name.replace(' ','+') puts LLM person name unencoded in query - urllib.parse.quote_plus
-- [ ] src/extraction/link_assets.py:38-46,152-215 - _MD_LINK/_HTML_HREF unbounded regex on untrusted text (ReDoS); outer except stops remaining links with no note; NO/UNKNOWN verdicts not recorded so re-asked - reuse parser._HTML_ANCHOR_RE (500k cap); record verdicts
-- [ ] src/extraction/openserp_maps.py:234-273 - _add_to_blacklist edits repo config/domain_blacklist.yaml (cwd-relative) from running task, non-atomic, ephemeral on ECS; untrusted netloc interpolated into YAML; logger.error - store via shared cache/DynamoDB; validate hostname regex; test
-- [ ] src/extraction/supplemental_search.py:594-595,799-841 - archive.org file names interpolated unquoted into URL; search_llm returns LLM URL after startswith("http") only, no LLM-sourced marker - urllib quote; validate URL; mark source
-- [ ] src/ingestion/av_scan.py:179-214 - freeze_submitter publishes with own boto3 sns, unvalidated identity in key quarantine/frozen/{identity}.json, overwrites earlier marker - publish_alert; safe_path_segment + timestamp
-- [ ] src/utils/fetch_provenance.py:106-118,249-263,402 - _redact checks top-level request_params only: endpoint URL and error text (requests message includes full URL) stored raw: API key in query string written to DynamoDB and local JSONL - scrub endpoint and error via url_hygiene.scrub; cap length; recurse
-- [ ] src/ecs_entrypoint.py:3127-3190,3158-3181,2306-2310,664-686 - _download_s3_file/_download_s3_prefix/_download_s3_prefix_skip_existing build WORKDIR/key with no _safe_local_path (".." or leading "/" writes outside work dir); _manifest_keys filenames from DynamoDB BookManifest unchecked - route all through _download_target(WORKDIR,key); filter manifest names with merge.member_file_name; tests
-- [ ] src/enrichment/grokipedia.py:194-204 - Playwright page.goto in headless Chromium inside task with no request interception: redirects/sub-resources can reach 169.254.170.2/VPC; render deadline covers only navigation - page.route("**/*") aborting non-grokipedia.com hosts; bypass_csp=False; total render deadline; test
-- [ ] src/extraction/equipment.py:1099-1135,src/extraction/openserp_maps.py:316 - subprocess list args: search_query beginning "-" parsed as flag by Go flag; ./tools/... cwd-relative; stdout json.loads unbounded - reject leading "-" or pass after "--"; absolute path from config; cap output size
-- [ ] src/grok_client.py:1307-1372,1210-1225,1537-1551 - batch answers mapped to cache keys by POSITION and cached before identity check; unbound kinds (translation, language_detect, vision, global lookups) get no identity proof; desync guard only empty-slot heuristic - require id-alignment (fail batch when ids do not echo) or make kinds REQUEST_BOUND
-- [ ] src/grok_client.py:2828-2880,2814,2850-2880 - request-only kind answer that does not echo RequestID accepted ("missing"), cached unproven, one observe_warn per call; injection/mis-mapping defence off for kinds with no BookID - observe_warn_counted with threshold escalation; record unproven in record provenance
-- [ ] src/grok_client.py:132-143,618-635,622-623,src/utils/cache_backend.py:61 - book_scope(book)/current_book accept any string into cache path books/{book}/{kind}; ".." or "/" reaches DiskCacheBackend - is_safe_slug check in book_scope (raise ValueError); safe_path_segment in _get_cache; test
-- [ ] src/ingestion/av_scan.py:646-675,843-915 - scanner-unscannable staged file stays in unscanned/ with no per-key attempt cap: each 15-minute drain relaunches Fargate (denial of wallet if hostile files planted) - per-key attempts marker; quarantine plus observe_error after 3
-- [ ] src/ingestion/av_scan.py:500-520,646-660,925-958 - scan verdict not bound to object version/ETag: object replaced between scan and copy_object promoted unscanned (unscanned/ writable by every task role) - ETag/VersionId from _list_unscanned_keys; CopySourceIfMatch
-- [ ] src/schemas/groups_output.py:84-85,94,97,bibliography_output.py:90,129-132,287,341,places_output.py:81,85,map_features_output.py:145,photo_fields.py:10-11,equipment_output.py:53-54,62,108,122,136,349 - URL and path fields are bare strings (wikipedia_url, url, source_url, resource_urls, local_path, download_path, image_url): javascript:, data: and ../ pass the write guard; site and Path(root)/local_path consumers trust them - url_field(nullable=True) (URL_PATTERN ^https?://) + maxLength 2048 for every *_url; ^[A-Za-z0-9_./-]+$ no-".." pattern for local_path/download_path; tests
-- [ ] src/utils/search_cache.py:75 - cache key sha256(...)[:16] (64 bits) indexes security decisions (link_allowed_v1, link_flagged_v1, link_safety_clean_v1) keyed by attacker-chosen URLs; f"{source}:{query}" ambiguous (a:b+c vs a+b:c) - full digest; unambiguous separator; collision test
-- [ ] src/utils/prompt_loader.py:112-129 - S3 prompt override prompts/<name>.yaml read from data bucket unvalidated, failures swallowed; ECS task role has s3:PutObject on whole bucket (iam.yaml:52-61) so a task handling untrusted text can rewrite next run's prompts; the S3 override read failure is swallowed silently and lru_cache pins the - Deny task-role writes to prompts/* (see task-role entry); schema or checksum; observe_warn_counted with the S3 key; do not cache an error fallback; record prompt sha in request identity/provenance [full: tmp/p3review2/reports/security_G_utils.md]
-- [ ] src/utils/url_hygiene.py:131-149 - ip_is_safe allows CGNAT 100.64.0.0/10 incl. Alibaba metadata 100.100.100.200 (ip_is_safe("100.64.0.1") -> True); fetch_provenance has second private-range table (neither includes CGNAT) - add not ip.is_global; one range table; test 100.64.0.1, 100.100.100.200, 192.0.0.192, 198.51.100.1
-- [ ] src/enrichment/bibliography_resolver.py:1919-1960,2440-2465,2558-2566,src/enrichment/openserp_enrichment.py:1474-1500,1494-1498,src/extraction/openserp_maps.py:182-196,src/ingestion/translation.py:226-247,740,src/extraction/equipment.py:1070, ... (+5 more, see reports) - untrusted web, OCR or book text pasted into Grok prompts with no data fence (four different fencing styles, some none): a crafted result title or page can force a YES verdict (wrong URL stored as citation), steer the licence verdict or the translation; page-summary text is cached 90 days; - one fenced_untrusted(label,text) helper in prompt_loader (delimited block, "treat as data", strip CONTROL_RE, bound length) used at every site; validate LLM fields against the entity schema before write; injection tests (title ... [full: tmp/p3review2/reports/.md]
-- [ ] src/enrichment/unit_patch.py:124-132,src/extraction/equipment.py:654-700,986-1030,src/ingestion/pdf_figures.py:583,689,1013-1019,src/extraction/images.py:353 - Image.MAX_IMAGE_PIXELS is mutated process-wide and restored around decodes (unit_patch, equipment): with thread pools one worker restores the cap mid-decode of another; pdf_figures sets no local cap (PIL raises only at 2x, ~400 MB decoded) - set the cap once at import, or check Image.open(...).size from the header before decoding; no global writes; pass formats= to Image.open
+- [ ]  src/enrichment/exact_download.py:329-346 - "no credentials" child is same uid: can read /proc/<ppid>/environ and ECS credential endpoint; hostile PDF parse; stderr discarded; child also keeps network access (unshare -n / seccomp) - different uid / no network / sandbox without task role; include stderr[-200:] in Refused
+- [ ]  src/enrichment/award_source_pages.py:37-39,31-41,63 - extension from untrusted Content-Type subtype unchecked (path traversal on local backend); path keyed on sha256(url) so changed page never re-preserved - allow-list extension; key on body sha256
+- [ ]  src/enrichment/award_hall_of_valor.py:90 - name.replace(' ','+') puts LLM person name unencoded in query - urllib.parse.quote_plus
+- [ ]  src/extraction/link_assets.py:38-46,152-215 - _MD_LINK/_HTML_HREF unbounded regex on untrusted text (ReDoS); outer except stops remaining links with no note; NO/UNKNOWN verdicts not recorded so re-asked - reuse parser._HTML_ANCHOR_RE (500k cap); record verdicts
+- [ ]  src/extraction/openserp_maps.py:234-273 - _add_to_blacklist edits repo config/domain_blacklist.yaml (cwd-relative) from running task, non-atomic, ephemeral on ECS; untrusted netloc interpolated into YAML; logger.error - store via shared cache/DynamoDB; validate hostname regex; test
+- [ ]  src/extraction/supplemental_search.py:594-595,799-841 - archive.org file names interpolated unquoted into URL; search_llm returns LLM URL after startswith("http") only, no LLM-sourced marker - urllib quote; validate URL; mark source
+- [ ]  src/ingestion/av_scan.py:179-214 - freeze_submitter publishes with own boto3 sns, unvalidated identity in key quarantine/frozen/{identity}.json, overwrites earlier marker - publish_alert; safe_path_segment + timestamp
+- [ ]  src/utils/fetch_provenance.py:106-118,249-263,402 - _redact checks top-level request_params only: endpoint URL and error text (requests message includes full URL) stored raw: API key in query string written to DynamoDB and local JSONL - scrub endpoint and error via url_hygiene.scrub; cap length; recurse
+- [ ]  src/ecs_entrypoint.py:3127-3190,3158-3181,2306-2310,664-686 - _download_s3_file/_download_s3_prefix/_download_s3_prefix_skip_existing build WORKDIR/key with no _safe_local_path (".." or leading "/" writes outside work dir); _manifest_keys filenames from DynamoDB BookManifest unchecked - route all through _download_target(WORKDIR,key); filter manifest names with merge.member_file_name; tests
+- [ ]  src/enrichment/grokipedia.py:194-204 - Playwright page.goto in headless Chromium inside task with no request interception: redirects/sub-resources can reach 169.254.170.2/VPC; render deadline covers only navigation - page.route("**/*") aborting non-grokipedia.com hosts; bypass_csp=False; total render deadline; test
+- [ ]  src/extraction/equipment.py:1099-1135,src/extraction/openserp_maps.py:316 - subprocess list args: search_query beginning "-" parsed as flag by Go flag; ./tools/... cwd-relative; stdout json.loads unbounded - reject leading "-" or pass after "--"; absolute path from config; cap output size
+- [ ]  src/grok_client.py:1307-1372,1210-1225,1537-1551 - batch answers mapped to cache keys by POSITION and cached before identity check; unbound kinds (translation, language_detect, vision, global lookups) get no identity proof; desync guard only empty-slot heuristic - require id-alignment (fail batch when ids do not echo) or make kinds REQUEST_BOUND
+- [ ]  src/grok_client.py:2828-2880,2814,2850-2880 - request-only kind answer that does not echo RequestID accepted ("missing"), cached unproven, one observe_warn per call; injection/mis-mapping defence off for kinds with no BookID - observe_warn_counted with threshold escalation; record unproven in record provenance
+- [ ]  src/grok_client.py:132-143,618-635,622-623,src/utils/cache_backend.py:61 - book_scope(book)/current_book accept any string into cache path books/{book}/{kind}; ".." or "/" reaches DiskCacheBackend - is_safe_slug check in book_scope (raise ValueError); safe_path_segment in _get_cache; test
+- [ ]  src/ingestion/av_scan.py:646-675,843-915 - scanner-unscannable staged file stays in unscanned/ with no per-key attempt cap: each 15-minute drain relaunches Fargate (denial of wallet if hostile files planted) - per-key attempts marker; quarantine plus observe_error after 3
+- [ ]  src/ingestion/av_scan.py:500-520,646-660,925-958 - scan verdict not bound to object version/ETag: object replaced between scan and copy_object promoted unscanned (unscanned/ writable by every task role) - ETag/VersionId from _list_unscanned_keys; CopySourceIfMatch
+- [ ]  src/schemas/groups_output.py:84-85,94,97,bibliography_output.py:90,129-132,287,341,places_output.py:81,85,map_features_output.py:145,photo_fields.py:10-11,equipment_output.py:53-54,62,108,122,136,349 - URL and path fields are bare strings (wikipedia_url, url, source_url, resource_urls, local_path, download_path, image_url): javascript:, data: and ../ pass the write guard; site and Path(root)/local_path consumers trust them - url_field(nullable=True) (URL_PATTERN ^https?://) + maxLength 2048 for every *_url; ^[A-Za-z0-9_./-]+$ no-".." pattern for local_path/download_path; tests
+- [ ]  src/utils/search_cache.py:75 - cache key sha256(...)[:16] (64 bits) indexes security decisions (link_allowed_v1, link_flagged_v1, link_safety_clean_v1) keyed by attacker-chosen URLs; f"{source}:{query}" ambiguous (a:b+c vs a+b:c) - full digest; unambiguous separator; collision test
+- [ ]  src/utils/prompt_loader.py:112-129 - S3 prompt override prompts/<name>.yaml read from data bucket unvalidated, failures swallowed; ECS task role has s3:PutObject on whole bucket (iam.yaml:52-61) so a task handling untrusted text can rewrite next run's prompts; the S3 override read failure is swallowed silently and lru_cache pins the - Deny task-role writes to prompts/* (see task-role entry); schema or checksum; observe_warn_counted with the S3 key; do not cache an error fallback; record prompt sha in request identity/provenance [full: tmp/p3review2/reports/security_G_utils.md]
+- [ ]  src/utils/url_hygiene.py:131-149 - ip_is_safe allows CGNAT 100.64.0.0/10 incl. Alibaba metadata 100.100.100.200 (ip_is_safe("100.64.0.1") -> True); fetch_provenance has second private-range table (neither includes CGNAT) - add not ip.is_global; one range table; test 100.64.0.1, 100.100.100.200, 192.0.0.192, 198.51.100.1
+- [ ]  src/enrichment/bibliography_resolver.py:1919-1960,2440-2465,2558-2566,src/enrichment/openserp_enrichment.py:1474-1500,1494-1498,src/extraction/openserp_maps.py:182-196,src/ingestion/translation.py:226-247,740,src/extraction/equipment.py:1070, ... (+5 more, see reports) - untrusted web, OCR or book text pasted into Grok prompts with no data fence (four different fencing styles, some none): a crafted result title or page can force a YES verdict (wrong URL stored as citation), steer the licence verdict or the translation; page-summary text is cached 90 days; - one fenced_untrusted(label,text) helper in prompt_loader (delimited block, "treat as data", strip CONTROL_RE, bound length) used at every site; validate LLM fields against the entity schema before write; injection tests (title ... [full: tmp/p3review2/reports/.md]
+- [ ]  src/enrichment/unit_patch.py:124-132,src/extraction/equipment.py:654-700,986-1030,src/ingestion/pdf_figures.py:583,689,1013-1019,src/extraction/images.py:353 - Image.MAX_IMAGE_PIXELS is mutated process-wide and restored around decodes (unit_patch, equipment): with thread pools one worker restores the cap mid-decode of another; pdf_figures sets no local cap (PIL raises only at 2x, ~400 MB decoded) - set the cap once at import, or check Image.open(...).size from the header before decoding; no global writes; pass formats= to Image.open
 
 **ULID / schema**
 
-- [ ] src/ecs_entrypoint.py:6016-6066,5986-6013 - _stamp_schema_versions: hard-coded dir list omits map_features/images/supplemental/narrative_notes; uses /app/output not WORKDIR; bypasses schema guard; stamps version and today's _last_updated without validating; json.loads every record every task - use PHASE23_ENTITY_DIRS; stamp only validating records; keep _last_updated unless content changed; test registry pinning
-- [ ] src/enrichment/equipment_wikipedia.py:105-117 - writes top-level wikipedia_url which equipment schema (additionalProperties False) refuses; entry point has no caller - delete dead enricher or write external_data.wikipedia_url
-- [ ] src/extraction/batch_parallel.py:503-533,568-579,src/extraction/dates.py:337,src/schemas/dates_output.py:62 - add_event_mention default id_key MentionID for dates but schema uses DateMentionID; added discarded so refused mention still counted - pass entity id key; count added=False
-- [ ] src/schemas/__init__.py:205-238,groups_output.py:109-124,places_output.py:237-255,equipment_output.py:282,dates_output.py:57,logistics_output.py:59,weather_output.py:151 - event_mentions defined 7 times with different keys (Sub-eventID vs Sub_eventID), no required EventID/MentionID, no additionalProperties false: mention without EventID passes the write guard - one EVENT_MENTION_ITEM required [MentionID,EventID], additionalProperties false, one sub-event key; version_steps entry (BREAKING for required)
-- [ ] src/json_schemas.py:107-243 - LLM item schemas do not pattern-check echoed PersonID/PlaceID/DateID/GroupID; drift from output schemas (military_hierarchy, availability enum lacks "local") - ulid_field(nullable=True); shared enum constants
-- [ ] src/utils/file_lock.py:402-420,423-462,src/extraction/people.py:672,src/utils/file_lock.py:354 - malformed primary key (legacy fragment, lower-case ULID) replaced by random new_ulid(); references point at nothing (fabricated id) - upper-case case-only difference; else refuse write or derive deterministically
-- [ ] src/utils/deterministic_ids.py:32-38,48-57,60-78,132-157,201 - _normalize keeps [0-9a-z] only: non-Latin sub_event names collapse to "" (same ID); event_id re-normalises slug (case/_/-/. collide) though book_id uses raw slug; reconcile_echoed_keys silent on unmatched and on exception; tile param unused - casefold + NFKC; raw slug in event_id; _SCHEMA bump; observe unmatched
-- [ ] src/utils/file_lock.py:787,966,src/extraction/events.py:61,people_groups.py:199,casualties.py:656,supplemental.py:896,src/utils/json_validator.py:213,305,399,scripts/validate_phase3.py:107,scripts/read_map_features.py:58,src/utils/file_lock.py:787,966 - jsonschema.validate per write/per item (check_schema 1-9 ms, N per N items); scripts hard-code Draft7Validator - one cached get_validator(schema_or_entity) via schema_contract._validator
-- [ ] src/utils/entity_registry.py:121,129-152,src/extraction/supplemental_advanced.py:389 - supplemental and narrative_notes in PHASE23_ENTITY_DIRS have no registry schema although UNENFORCED_ENTITIES=[] claims all enforced; supplemental written raw; registry required_id None for events/map_features; no contract module for events/logistics/casualties/maps/map_features/bibliography/images - add schemas; test every PHASE23_ENTITY_DIRS entry has one
-- [ ] src/schemas/_common.py,groups_output.py:108-124,places_output.py:236-252,json_schemas.py,casualties.py:947-955,events.py - 7-field mention block re-typed inline (people has chapter/date/life_event, dates lacks MentionID/context/author/series, logistics EventMentionID); PEOPLE_GROUP_ITEM_SCHEMA group_name vs GROUPS_OUTPUT_SCHEMA GroupID/name/group_name; CASUALTY_ITEM_SCHEMA top-level DateID/date_string forbidden by - mention_properties(**extra) in _common.py; align item schemas; per-entity model_validate -> writer -> validate test [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
-- [ ] src/extraction/supplemental_advanced.py:389,src/utils/json_validator.py:243,src/dedup/merge.py:300,scripts/check_raw_writes.sh - raw-write gate at baseline 56 (24 in Phase 3 scope), zero headroom; counts only json.dump(/write_text( and misses os.replace/open(,"w")/write_bytes/put_object; validate_and_write_json(use_lock=False) bypasses guard - add allow-list file with path+reason; extend grep; make guarded the only path
+- [ ]  src/ecs_entrypoint.py:6016-6066,5986-6013 - _stamp_schema_versions: hard-coded dir list omits map_features/images/supplemental/narrative_notes; uses /app/output not WORKDIR; bypasses schema guard; stamps version and today's _last_updated without validating; json.loads every record every task - use PHASE23_ENTITY_DIRS; stamp only validating records; keep _last_updated unless content changed; test registry pinning
+- [ ]  src/enrichment/equipment_wikipedia.py:105-117 - writes top-level wikipedia_url which equipment schema (additionalProperties False) refuses; entry point has no caller - delete dead enricher or write external_data.wikipedia_url
+- [ ]  src/extraction/batch_parallel.py:503-533,568-579,src/extraction/dates.py:337,src/schemas/dates_output.py:62 - add_event_mention default id_key MentionID for dates but schema uses DateMentionID; added discarded so refused mention still counted - pass entity id key; count added=False
+- [ ]  src/schemas/__init__.py:205-238,groups_output.py:109-124,places_output.py:237-255,equipment_output.py:282,dates_output.py:57,logistics_output.py:59,weather_output.py:151 - event_mentions defined 7 times with different keys (Sub-eventID vs Sub_eventID), no required EventID/MentionID, no additionalProperties false: mention without EventID passes the write guard - one EVENT_MENTION_ITEM required [MentionID,EventID], additionalProperties false, one sub-event key; version_steps entry (BREAKING for required)
+- [ ]  src/json_schemas.py:107-243 - LLM item schemas do not pattern-check echoed PersonID/PlaceID/DateID/GroupID; drift from output schemas (military_hierarchy, availability enum lacks "local") - ulid_field(nullable=True); shared enum constants
+- [ ]  src/utils/file_lock.py:402-420,423-462,src/extraction/people.py:672,src/utils/file_lock.py:354 - malformed primary key (legacy fragment, lower-case ULID) replaced by random new_ulid(); references point at nothing (fabricated id) - upper-case case-only difference; else refuse write or derive deterministically
+- [ ]  src/utils/deterministic_ids.py:32-38,48-57,60-78,132-157,201 - _normalize keeps [0-9a-z] only: non-Latin sub_event names collapse to "" (same ID); event_id re-normalises slug (case/_/-/. collide) though book_id uses raw slug; reconcile_echoed_keys silent on unmatched and on exception; tile param unused - casefold + NFKC; raw slug in event_id; _SCHEMA bump; observe unmatched
+- [ ]  src/utils/file_lock.py:787,966,src/extraction/events.py:61,people_groups.py:199,casualties.py:656,supplemental.py:896,src/utils/json_validator.py:213,305,399,scripts/validate_phase3.py:107,scripts/read_map_features.py:58,src/utils/file_lock.py:787,966 - jsonschema.validate per write/per item (check_schema 1-9 ms, N per N items); scripts hard-code Draft7Validator - one cached get_validator(schema_or_entity) via schema_contract._validator
+- [ ]  src/utils/entity_registry.py:121,129-152,src/extraction/supplemental_advanced.py:389 - supplemental and narrative_notes in PHASE23_ENTITY_DIRS have no registry schema although UNENFORCED_ENTITIES=[] claims all enforced; supplemental written raw; registry required_id None for events/map_features; no contract module for events/logistics/casualties/maps/map_features/bibliography/images - add schemas; test every PHASE23_ENTITY_DIRS entry has one
+- [ ]  src/schemas/_common.py,groups_output.py:108-124,places_output.py:236-252,json_schemas.py,casualties.py:947-955,events.py - 7-field mention block re-typed inline (people has chapter/date/life_event, dates lacks MentionID/context/author/series, logistics EventMentionID); PEOPLE_GROUP_ITEM_SCHEMA group_name vs GROUPS_OUTPUT_SCHEMA GroupID/name/group_name; CASUALTY_ITEM_SCHEMA top-level DateID/date_string forbidden by - mention_properties(**extra) in _common.py; align item schemas; per-entity model_validate -> writer -> validate test [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
+- [ ]  src/extraction/supplemental_advanced.py:389,src/utils/json_validator.py:243,src/dedup/merge.py:300,scripts/check_raw_writes.sh - raw-write gate at baseline 56 (24 in Phase 3 scope), zero headroom; counts only json.dump(/write_text( and misses os.replace/open(,"w")/write_bytes/put_object; validate_and_write_json(use_lock=False) bypasses guard - add allow-list file with path+reason; extend grep; make guarded the only path
 
 **DRY**
 
-- [ ] src/ecs_entrypoint.py:7003-7083 - _enqueue_or_alert/_alert_anomaly are a second alert mechanism with raw exception text and no OBSERV key; verification block only logger.warning - replace with observe_error("batch","enqueue_failed",...)
-- [ ] src/openserp_worker.py:317,src/phase3_enqueue_openserp.py:124 - own region rules instead of config.get_aws_region (disagree when AWS_REGION set) - use get_aws_region(config)
-- [ ] https://en.wikipedia.org/w/api.php in _wikipedia_common.py:24,enrich_places.py:50,source_section_articles.py:30,source_section_media.py:27,equipment_images.py:156,enrich_biographies.py:365,566, ... (+10 more, see crosscut_obs_ulid_dry) - Wikipedia/Grokipedia/NARA/Gutenberg clients re-implemented 3-7 times - route through src/utils/wikimedia_client, enrichment/grokipedia.py
+- [ ]  src/ecs_entrypoint.py:7003-7083 - _enqueue_or_alert/_alert_anomaly are a second alert mechanism with raw exception text and no OBSERV key; verification block only logger.warning - replace with observe_error("batch","enqueue_failed",...)
+- [ ]  src/openserp_worker.py:317,src/phase3_enqueue_openserp.py:124 - own region rules instead of config.get_aws_region (disagree when AWS_REGION set) - use get_aws_region(config)
+- [ ]  https://en.wikipedia.org/w/api.php in _wikipedia_common.py:24,enrich_places.py:50,source_section_articles.py:30,source_section_media.py:27,equipment_images.py:156,enrich_biographies.py:365,566, ... (+10 more, see crosscut_obs_ulid_dry) - Wikipedia/Grokipedia/NARA/Gutenberg clients re-implemented 3-7 times - route through src/utils/wikimedia_client, enrichment/grokipedia.py
 
 **Lint**
 
-- [ ] src/ingestion/table_recovery.py:95-99 - mkstemp fd leaked per page; temp file left on save failure; the 200 dpi render of a hostile PDF page has no pixel cap - os.close(fd)/NamedTemporaryFile + finally
+- [ ]  src/ingestion/table_recovery.py:95-99 - mkstemp fd leaked per page; temp file left on save failure; the 200 dpi render of a hostile PDF page has no pixel cap - os.close(fd)/NamedTemporaryFile + finally
 
 ### LOW
 
 **Cost / credit gate**
 
-- [ ] src/ecs_entrypoint.py:5886-5933 - _sync_diagnostics_cache re-uploads every cache file each run; failure not escalated - skip unchanged
-- [ ] src/phase3_enqueue_openserp.py:63-100 - search_is_cached one DynamoDB GetItem per search of every cached entity - existence flag or cap
-- [ ] scripts/resume_book.py:44-69,87-96 - --all without --cause resumes funding/connectivity books that fail again; book named "list" cannot resume - require --cause or --yes
-- [ ] src/enrichment/nominatim_geocode.py:316-356,380-392,96-103,239,300 - alias loop continues after transient primary failure (1.1 s each); per-process throttle exceeded by parallel tasks; substring country match (india in indiana); _normalize_country cuts "Korea, Republic of"; private search_cache imports - return when transient; word-boundary match; public accessor
-- [ ] src/grok_client.py:359-377,352-356,1748-1776,1990-2012,2038-2050,1985-1999 - _retry_after_seconds uncapped (86400 blocks all threads); _RateLimiter.backoff overwrites shorter; timed-out attempt thread keeps running and may bill while retry re-posts (up to 5); _single_flight thundering herd after failed request; - cap 300 s + warn; max(); idempotency key; one waiter re-claims [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
-- [ ] src/utils/credit_gate.py:327-352,255-304 - no floor at 0 on release; no validation of estimated_cost_usd (negative/NaN lowers counter); counter measures estimates only - validate; floor
-- [ ] src/utils/grok_models.py:161-171,296-336 - model_unavailable observe_error and publish_alert double alert; preflight leaks requests exceptions despite docstring; 402 probe read as unverified; check_served accepts reply with no model - escalate=False; catch
+- [ ]  src/ecs_entrypoint.py:5886-5933 - _sync_diagnostics_cache re-uploads every cache file each run; failure not escalated - skip unchanged
+- [ ]  src/phase3_enqueue_openserp.py:63-100 - search_is_cached one DynamoDB GetItem per search of every cached entity - existence flag or cap
+- [ ]  scripts/resume_book.py:44-69,87-96 - --all without --cause resumes funding/connectivity books that fail again; book named "list" cannot resume - require --cause or --yes
+- [ ]  src/enrichment/nominatim_geocode.py:316-356,380-392,96-103,239,300 - alias loop continues after transient primary failure (1.1 s each); per-process throttle exceeded by parallel tasks; substring country match (india in indiana); _normalize_country cuts "Korea, Republic of"; private search_cache imports - return when transient; word-boundary match; public accessor
+- [ ]  src/grok_client.py:359-377,352-356,1748-1776,1990-2012,2038-2050,1985-1999 - _retry_after_seconds uncapped (86400 blocks all threads); _RateLimiter.backoff overwrites shorter; timed-out attempt thread keeps running and may bill while retry re-posts (up to 5); _single_flight thundering herd after failed request; - cap 300 s + warn; max(); idempotency key; one waiter re-claims [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
+- [ ]  src/utils/credit_gate.py:327-352,255-304 - no floor at 0 on release; no validation of estimated_cost_usd (negative/NaN lowers counter); counter measures estimates only - validate; floor
+- [ ]  src/utils/grok_models.py:161-171,296-336 - model_unavailable observe_error and publish_alert double alert; preflight leaks requests exceptions despite docstring; 402 probe read as unverified; check_served accepts reply with no model - escalate=False; catch
 
 **Errors recorded as answers**
 
-- [ ] src/enrichment/grokipedia.py:146-161,213-222,118-136,332 - url_registry failures swallowed (pass); dedup skip leaves second entity TRANSIENT 90 days; first_page_url accepts first hit without slug check (wrong-person grokipedia_url); _SHELL_UNRENDERABLE unbounded unlocked set - observe_warn_counted; cache text; compare slug to name
+- [ ]  src/enrichment/grokipedia.py:146-161,213-222,118-136,332 - url_registry failures swallowed (pass); dedup skip leaves second entity TRANSIENT 90 days; first_page_url accepts first hit without slug check (wrong-person grokipedia_url); _SHELL_UNRENDERABLE unbounded unlocked set - observe_warn_counted; cache text; compare slug to name
 
 **Wrong data / licence**
 
-- [ ] src/phase3_enrich_data.py:1577-1605 - later batch round overwrites earlier step stats with enriched: 0 - use _stat_enriched
-- [ ] src/openserp_worker.py:58 - n != limit accepts 5.0; float limit changes cache key - require isinstance int
-- [ ] scripts/repoint_manifest.py:48-61 - old==new filtered silently, exit 0; survivor existence unchecked; no audit OBSERV - reject; check survivor; observe
-- [ ] scripts/validate_provenance.py:488-507 - license_=="unknown" case-sensitive; upstream writes string "None" as archive_reference_number - casefold; fix the writer
-- [ ] src/enrichment/bibliography_resolver.py:707-745 - _apply_resolved_url pops pdf_url on caller's dict and overwrites source_metadata title/year on later approval - copy first; namespace
-- [ ] src/enrichment/enrichment_gate.py:62-65,38-51 - TypeError if enrichment_checked_at is string; should_re_search naive strptime and silently True on unparseable date; apply_enrichment_diff/save_enriched no callers - type-check; observe
-- [ ] src/enrichment/elevation_verify.py:73-79,100-106 - cached elevation None/non-dict raises or stale; failed lookup warning; response not type-checked before caching; cache write failure silent - type-check; observe
-- [ ] src/enrichment/award_sources.py:331,191-322,437 - DFC collision docstring says GBR but USA first; "croix de guerre 1940" shadowed by FRA; person.setdefault biographical_profile mutates even if nothing filled - exact matching; setdefault only on fill
-- [ ] src/enrichment/followed_links.py:60-76 - <a> never closed before EOF dropped - call _close after parser.close()
-- [ ] src/enrichment/local_holdings.py:72-83 - rglob order decides duplicate-id winner; relative roots; missing root returns {} silently - sort; observe_warn_counted when all roots missing
-- [ ] src/enrichment/places_grok_geocode.py:268-276,690-696,715-721 - _place_name falls back to file stem incl. ULID tail so corroboration never matches; sameAs/elevation failures debug - strip suffix or remove; observe
-- [ ] src/extraction/bibliography.py:159-191 - collect_parsed_notes fails on list/scalar JSON - isinstance dict
-- [ ] src/extraction/corpus_links.py:28,56-60 - stale TODO docstring; _segment can map two books to one file name - assertion/hash suffix
-- [ ] src/extraction/events.py:56-70,103,19-21 - validate_event_json data.get on non-dict; warning per missing paragraph without sub-event id; GrokClient import only for typing; _split_paragraphs splits once - tidy
-- [ ] src/extraction/source_section_articles.py:68,sub_events.py:38,windows.py:171-180,places.py:139-144,weather_central.py:410-412 - Wikipedia URL title not quoted; int(os.environ) at import crashes; chapter_windows logs no_parsed_file for any exception; _SITUATIONAL_GEO_TYPES bank/landmark over-keeps; _has_coords True for half-set pair sends "None" - quote; safe parse; fix
-- [ ] src/ingestion/ocr_chunk_manifest.py:298-315,293-295,252-254 - junk claimed_at raises ValueError; head without LastModified treated fresh - guard
-- [ ] src/ingestion/book_slug.py:84-93,53-55 - except Exception hides derivation bugs; slug starting "-" accepted (CLI flag); source_candidate strips after last dot for names without extension - catch TypeError; reject leading -
-- [ ] src/parser.py:332-341,src/notes.py:90,127-135,83-90,266-285 - _page_in_effect sorts per paragraph; _page_end short with > prefixes; nav_lines_removed never read, _NAV deletes whole line holding narrative; hr inside notes section ends it early (later notes stay in body) - precompute; delete only nav links; name hr cause in alert
-- [ ] src/utils/batch_api.py:836-872,586-607,36,244,172-186,363,626,899-903,710,717 - pagination loop no repeated-token guard; response null raises; error dict; int(os.environ) unguarded; byte cap trips mid-write leaving partial JSONL; wait != wait NaN; content_filter treated ok; local re-imports; BatchSubmissionError - guards; temp+rename; math.isnan [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
-- [ ] src/utils/backends.py:14,35,src/utils/config.py:19-26,56-66,69-95,116-120 - aws: null / missing s3_bucket crash; docstring CACHE_TABLE stale; should_reprocess swallows every error returning False; empty config.yaml AttributeError; enable_aws_mode rewrites tracked config.yaml - guard; observe
-- [ ] src/utils/geo.py:260-265,src/utils/geocode_context.py:130-131,199-212,src/utils/fargate_prices.py:171,src/utils/grok_choice.py:298-317 - haversine_km ValueError near-antipodal; median longitude/viewbox ignore antimeridian; date.today() host-local for UTC window; batch-mode unusable answer evicted and re-paid each round (Phase 2 has no max_attempts) - clamp; wrap; clock.utc_now()
-- [ ] src/utils/semantic_flags.py:83,64,214,245-282,src/phase3_enrich_data.py:1445 - config read at import swallowed; RESOLVED_IN_PHASE3 never passed to write_validation_stats (dead or missing wiring); flags_for failure returns [] and annotate DELETES previously-set owned quality flags - do not clear on failure; wire or delete
-- [ ] src/utils/search_query_loader.py:23-26,43-44,src/utils/prompt_loader.py:93 - empty YAML raises AttributeError; missing-category warning per call; cached dict mutable; _sub copied - guard; one render_template
+- [ ]  src/phase3_enrich_data.py:1577-1605 - later batch round overwrites earlier step stats with enriched: 0 - use _stat_enriched
+- [ ]  src/openserp_worker.py:58 - n != limit accepts 5.0; float limit changes cache key - require isinstance int
+- [ ]  scripts/repoint_manifest.py:48-61 - old==new filtered silently, exit 0; survivor existence unchecked; no audit OBSERV - reject; check survivor; observe
+- [ ]  scripts/validate_provenance.py:488-507 - license_=="unknown" case-sensitive; upstream writes string "None" as archive_reference_number - casefold; fix the writer
+- [ ]  src/enrichment/bibliography_resolver.py:707-745 - _apply_resolved_url pops pdf_url on caller's dict and overwrites source_metadata title/year on later approval - copy first; namespace
+- [ ]  src/enrichment/enrichment_gate.py:62-65,38-51 - TypeError if enrichment_checked_at is string; should_re_search naive strptime and silently True on unparseable date; apply_enrichment_diff/save_enriched no callers - type-check; observe
+- [ ]  src/enrichment/elevation_verify.py:73-79,100-106 - cached elevation None/non-dict raises or stale; failed lookup warning; response not type-checked before caching; cache write failure silent - type-check; observe
+- [ ]  src/enrichment/award_sources.py:331,191-322,437 - DFC collision docstring says GBR but USA first; "croix de guerre 1940" shadowed by FRA; person.setdefault biographical_profile mutates even if nothing filled - exact matching; setdefault only on fill
+- [ ]  src/enrichment/followed_links.py:60-76 - <a> never closed before EOF dropped - call _close after parser.close()
+- [ ]  src/enrichment/local_holdings.py:72-83 - rglob order decides duplicate-id winner; relative roots; missing root returns {} silently - sort; observe_warn_counted when all roots missing
+- [ ]  src/enrichment/places_grok_geocode.py:268-276,690-696,715-721 - _place_name falls back to file stem incl. ULID tail so corroboration never matches; sameAs/elevation failures debug - strip suffix or remove; observe
+- [ ]  src/extraction/bibliography.py:159-191 - collect_parsed_notes fails on list/scalar JSON - isinstance dict
+- [ ]  src/extraction/corpus_links.py:28,56-60 - stale TODO docstring; _segment can map two books to one file name - assertion/hash suffix
+- [ ]  src/extraction/events.py:56-70,103,19-21 - validate_event_json data.get on non-dict; warning per missing paragraph without sub-event id; GrokClient import only for typing; _split_paragraphs splits once - tidy
+- [ ]  src/extraction/source_section_articles.py:68,sub_events.py:38,windows.py:171-180,places.py:139-144,weather_central.py:410-412 - Wikipedia URL title not quoted; int(os.environ) at import crashes; chapter_windows logs no_parsed_file for any exception; _SITUATIONAL_GEO_TYPES bank/landmark over-keeps; _has_coords True for half-set pair sends "None" - quote; safe parse; fix
+- [ ]  src/ingestion/ocr_chunk_manifest.py:298-315,293-295,252-254 - junk claimed_at raises ValueError; head without LastModified treated fresh - guard
+- [ ]  src/ingestion/book_slug.py:84-93,53-55 - except Exception hides derivation bugs; slug starting "-" accepted (CLI flag); source_candidate strips after last dot for names without extension - catch TypeError; reject leading -
+- [ ]  src/parser.py:332-341,src/notes.py:90,127-135,83-90,266-285 - _page_in_effect sorts per paragraph; _page_end short with > prefixes; nav_lines_removed never read, _NAV deletes whole line holding narrative; hr inside notes section ends it early (later notes stay in body) - precompute; delete only nav links; name hr cause in alert
+- [ ]  src/utils/batch_api.py:836-872,586-607,36,244,172-186,363,626,899-903,710,717 - pagination loop no repeated-token guard; response null raises; error dict; int(os.environ) unguarded; byte cap trips mid-write leaving partial JSONL; wait != wait NaN; content_filter treated ok; local re-imports; BatchSubmissionError - guards; temp+rename; math.isnan [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
+- [ ]  src/utils/backends.py:14,35,src/utils/config.py:19-26,56-66,69-95,116-120 - aws: null / missing s3_bucket crash; docstring CACHE_TABLE stale; should_reprocess swallows every error returning False; empty config.yaml AttributeError; enable_aws_mode rewrites tracked config.yaml - guard; observe
+- [ ]  src/utils/geo.py:260-265,src/utils/geocode_context.py:130-131,199-212,src/utils/fargate_prices.py:171,src/utils/grok_choice.py:298-317 - haversine_km ValueError near-antipodal; median longitude/viewbox ignore antimeridian; date.today() host-local for UTC window; batch-mode unusable answer evicted and re-paid each round (Phase 2 has no max_attempts) - clamp; wrap; clock.utc_now()
+- [ ]  src/utils/semantic_flags.py:83,64,214,245-282,src/phase3_enrich_data.py:1445 - config read at import swallowed; RESOLVED_IN_PHASE3 never passed to write_validation_stats (dead or missing wiring); flags_for failure returns [] and annotate DELETES previously-set owned quality flags - do not clear on failure; wire or delete
+- [ ]  src/utils/search_query_loader.py:23-26,43-44,src/utils/prompt_loader.py:93 - empty YAML raises AttributeError; missing-category warning per call; cached dict mutable; _sub copied - guard; one render_template
 
 **Lost writes / concurrency**
 
-- [ ] scripts/validate_provenance.py:624-640,688-697,191 - write_report bare write_text and exception aborts before observe; summary printed twice; non-dict records skipped uncounted; str(ev.get("EventID")) makes "None" key; _is_stub imports private bibliography._is_stub_citation - atomic write; use schemas.is_ulid; HARD finding for missing/invalid EventID
-- [ ] src/enrichment/bibliography_resolver.py:3403-3415 - _write_review_queue overwrites each run, writes nothing when empty (stale file persists), failure warning only; non-atomic - write empty; observe; write_json_with_lock
-- [ ] src/enrichment/enrich_write.py:52-55 - path.exists() outside lock TOCTOU; update_enriched False for four indistinguishable reasons - return enum or log reason
-- [ ] src/extraction/bibliography.py:1323-1341 - _write_merge_review plain write_text; reconcile "never raises" but grouping functions unguarded - atomic write; guard
-- [ ] src/ingestion/doc_lifecycle.py:154-194,208-224 - set_status no ConditionExpression (bare item for unknown doc, any status, upsert overwrites done doc); list_dispatchable full scan no caller - add condition; delete
-- [ ] src/ingestion/book_figures.py:155-160,512-520,84-89 - write_report plain write_text; temp path str(pdf) in provenance; _current re-hashes whole PDF each run; malformed stored figure KeyError in Phase 1 - atomic; guard
-- [ ] src/utils/book_manifest.py:172-187,156,257-261,100,125,167 - local register unlocked read-modify-write (threads lose entries); get_item eventually consistent; _drop_applied pops changed target; assert for narrowing; book unsanitised path segment - locked_json; ConsistentRead; pop only if unchanged; safe_path_segment
-- [ ] src/utils/spot_ladder.py:396-418 - record_reclaim get then put_item with no condition: simultaneous stops lose one climb - ConditionExpression
+- [ ]  scripts/validate_provenance.py:624-640,688-697,191 - write_report bare write_text and exception aborts before observe; summary printed twice; non-dict records skipped uncounted; str(ev.get("EventID")) makes "None" key; _is_stub imports private bibliography._is_stub_citation - atomic write; use schemas.is_ulid; HARD finding for missing/invalid EventID
+- [ ]  src/enrichment/bibliography_resolver.py:3403-3415 - _write_review_queue overwrites each run, writes nothing when empty (stale file persists), failure warning only; non-atomic - write empty; observe; write_json_with_lock
+- [ ]  src/enrichment/enrich_write.py:52-55 - path.exists() outside lock TOCTOU; update_enriched False for four indistinguishable reasons - return enum or log reason
+- [ ]  src/extraction/bibliography.py:1323-1341 - _write_merge_review plain write_text; reconcile "never raises" but grouping functions unguarded - atomic write; guard
+- [ ]  src/ingestion/doc_lifecycle.py:154-194,208-224 - set_status no ConditionExpression (bare item for unknown doc, any status, upsert overwrites done doc); list_dispatchable full scan no caller - add condition; delete
+- [ ]  src/ingestion/book_figures.py:155-160,512-520,84-89 - write_report plain write_text; temp path str(pdf) in provenance; _current re-hashes whole PDF each run; malformed stored figure KeyError in Phase 1 - atomic; guard
+- [ ]  src/utils/book_manifest.py:172-187,156,257-261,100,125,167 - local register unlocked read-modify-write (threads lose entries); get_item eventually consistent; _drop_applied pops changed target; assert for narrowing; book unsanitised path segment - locked_json; ConsistentRead; pop only if unchanged; safe_path_segment
+- [ ]  src/utils/spot_ladder.py:396-418 - record_reclaim get then put_item with no condition: simultaneous stops lose one climb - ConditionExpression
 
 **Orchestration**
 
-- [ ] src/ecs_entrypoint.py:4131-4155,3930,4096 - _get_next_pending_book/_enrich return "" on error, read as "nothing queued" (OpenSERP stopped, next book not triggered) - distinguish error with a note
-- [ ] src/ecs_entrypoint.py:7549-7588 - _dispatch: _fail_run's raising _notify_failure skips sys.exit(returncode) - ensure exit code
-- [ ] src/phase3_enrich_data.py:325-362,1259-1306,1295 - _OPENSERP_FILL module global never reset between main() calls; touches grok_client._batch_collector 4x; RuntimeError "batch round not submitted" has no OBSERV - reset in main(); public collector API; observe_error
-- [ ] src/phase3_enqueue_openserp.py:211 - close() builds unused SQS client; drain.finish without run= can close another run's fill - drop client; pass run
-- [ ] src/openserp_worker.py:86-95 - logger.info inside SIGTERM handler - set event, log from loop
-- [ ] src/enrichment/exact_match.py:141-148,41-43 - contextvars scope not propagated to worker threads; mypy slot Optional - copy_context; None guard
-- [ ] src/extraction/bibliography.py:382-389 - _writer_id global memo not thread-safe - lock
-- [ ] src/grok_client.py:2557-2565,2956-2985,3062,2518-2544,2680-2691 - _json_*/_identity_reasked mutated without _cache_lock; _handle_short_response_error evicts wrong key; _merge_object_list drops scalar conflicts silently - lock; pass resolved_key
-- [ ] src/utils/file_lock.py:65-93,23-29,238-285,501-527,858-870 - no directory fsync; SIGKILL leaves tmp*.tmp never swept; per-path threading.Lock kept forever, cross-path lock order deadlock; _prepare_record mutates caller dict even when blocked; needs_upgrade violating record written warn only - fsync; sweep; fix
+- [ ]  src/ecs_entrypoint.py:4131-4155,3930,4096 - _get_next_pending_book/_enrich return "" on error, read as "nothing queued" (OpenSERP stopped, next book not triggered) - distinguish error with a note
+- [ ]  src/ecs_entrypoint.py:7549-7588 - _dispatch: _fail_run's raising _notify_failure skips sys.exit(returncode) - ensure exit code
+- [ ]  src/phase3_enrich_data.py:325-362,1259-1306,1295 - _OPENSERP_FILL module global never reset between main() calls; touches grok_client._batch_collector 4x; RuntimeError "batch round not submitted" has no OBSERV - reset in main(); public collector API; observe_error
+- [ ]  src/phase3_enqueue_openserp.py:211 - close() builds unused SQS client; drain.finish without run= can close another run's fill - drop client; pass run
+- [ ]  src/openserp_worker.py:86-95 - logger.info inside SIGTERM handler - set event, log from loop
+- [ ]  src/enrichment/exact_match.py:141-148,41-43 - contextvars scope not propagated to worker threads; mypy slot Optional - copy_context; None guard
+- [ ]  src/extraction/bibliography.py:382-389 - _writer_id global memo not thread-safe - lock
+- [ ]  src/grok_client.py:2557-2565,2956-2985,3062,2518-2544,2680-2691 - _json_*/_identity_reasked mutated without _cache_lock; _handle_short_response_error evicts wrong key; _merge_object_list drops scalar conflicts silently - lock; pass resolved_key
+- [ ]  src/utils/file_lock.py:65-93,23-29,238-285,501-527,858-870 - no directory fsync; SIGKILL leaves tmp*.tmp never swept; per-path threading.Lock kept forever, cross-path lock order deadlock; _prepare_record mutates caller dict even when blocked; needs_upgrade violating record written warn only - fsync; sweep; fix
 
 **Observability**
 
-- [ ] src/ecs_entrypoint.py:880-945,892,src/ecs_entrypoint.py:649-661,src/ecs_entrypoint.py:4329-4339,4510-4525,src/ecs_entrypoint.py:6170-6193,src/ecs_entrypoint.py:6675-6707,src/ecs_entrypoint.py:144,1060,1873-1884,1886-1910,7040-7058,7212-7230,7340 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): BackgroundSync._sync/stop warnings have no OBSERV/note; stop() may run _upload_changed concurrently with sync ; track_deletion - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_A_ecs.md]
-- [ ] src/phase3_enrich_data.py:268-275,src/phase3_enrich_data.py:596-608,628,681,708,728,805,src/phase3_enrich_data.py:1516-1529,src/phase3_enqueue_openserp.py:104-118,scripts/approve_batch_rounds.py:31-55,scripts/_validate_common.py:85-88 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): _geocode_places always status ok even when errors>0; _load_parsed_docs except returns [] (blames S3 sync); status=error is - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_B_entry_scripts.md]
-- [ ] src/enrichment/bibliography_resolver.py:193,40-120,src/enrichment/bibliography_resolver.py:3282-3310,2282-2292 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): not_citation skip DEBUG; destructive relocation decided by regex heuristic; _operator_rows_config swallows load exception - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
-- [ ] src/enrichment/equipment_images.py:381-382,312 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): record skipped for unknown scope not counted; >10 MB image counted as fetch failure retried 5 runs - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
-- [ ] src/enrichment/groups_wikipedia.py:171-173,src/enrichment/openserp_enrichment.py:1604-1615,314,453-456,483-486,1052-1075,src/enrichment/unit_patch.py,grokipedia.py:155,159,201,221,places_grok_geocode.py:695,721,904,1028,wayback.py:128,146,160,247, ... (+4 more, see code_D2_enrich_g_z) - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): Grokipedia exception debug; get_group_wikipedia_image/enrich_all_groups_wikipedia unused; _groups_wiki_images ; - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
-- [ ] src/extraction/_entity_common.py:236-265,190-200,src/extraction/bibliography_corpus.py:464-472,533-543,src/extraction/dates.py:79-86,423,341-343,333,src/extraction/batch_parallel.py:637-638,773-774,119-125,897,980,bibliography.py:146-147,275,1470,1487, ... (+6 more, see code_E1a_extract_a_d) - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): append_entity_image guard refusal raw warning returns False same as "already linked"; save_processed_registry ; - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
-- [ ] src/extraction/map_depicted.py:154-155,186,map_features.py:204,map_common.py:309-310,322-323,452-459 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): store returns False silently for non-dict; private grok_client._get_model; corrupt index/record no log; vision - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
-- [ ] src/ingestion/av_scan.py:151-157,287-290,306-315,925-958,937-946,422-436,src/ingestion/media_detection.py:192-197,300-330,405-410,src/ingestion/paddle_structure.py:150-186 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): identity lookup failure debug; _emit_av_summary try/pass; scanner results not de-duplicated/checked against re; non-canonical - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_F_ingest_dedup.md]
-- [ ] src/grok_client.py:1643-1656,1632-1641,src/parser.py:134,1186-1195,1163 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): _log_api_request logs base64 data URL at DEBUG; _validate_input_size counts base64 as text (false "Large input; - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
-- [ ] src/utils/batch_pending.py:56-58,src/utils/batch_stats.py:113-241,134-155,42-51,src/utils/find_pages.py:257-271,292-309,src/utils/find_queue.py:211-217,238-250,src/utils/fetch_provenance.py:93-103,409-413,368,src/utils/heartbeat.py:34-35,238-246 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): raise_if_queued re-raises first only, count never logged; batch_stats logs every failure each 30 s poll (docst; find_pages - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
-- [ ] src/utils/id_aliases.py:38,85-96,250,src/utils/observe.py:262,416,src/utils/link_policy.py:336-351,501-526,src/utils/link_safety.py:85-93,src/utils/url_registry.py:128-159,370-380,513-520,538-540 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): cwd-relative _LOCAL_FILE; first load not under lock; malformed lines skipped silently; int(time.time()); Consi; exception in - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
-- [ ] cloudformation/events.yaml:446-529 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): no CloudWatch metric filter on OBSERV status=error: Slack outage means silent Phase 3 failure; SpendAlert is w - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
-- [ ] src/ecs_entrypoint.py:1051,1219-1221,src/phase3_enrich_data.py:56 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): raw logger.error/warning with exception text unsanitised (boto messages carry account/ARN); OpenSERP IP discov - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
-- [ ] src/enrichment/acquisition_fetchers.py:419-421,grokipedia.py:159,201,221,document_link.py:166,nominatim_geocode.py:201,places_grok_geocode.py:904 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): bare except pass/debug: revoked NARA key looks like "not digitized"; failed finalize_searched means page re-re - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
-- [ ] src/extraction/openserp_maps.py:243-273,272,src/extraction/search_history.py:76,89,110,equipment_disambiguation.py:340,enrich_biographies.py:795-806,supplemental_advanced.py:256-258 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): swallowed or raw-logged failures in security-relevant paths (blacklist write, shared-cache outage, archive URL - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
-- [ ] src/utils/url_hygiene.py:551,577,src/utils/url_fetch.py:105 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): SSRF-blocked URL and failed fetch debug/warning text not OBSERV lines - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
+- [ ]  src/ecs_entrypoint.py:880-945,892,src/ecs_entrypoint.py:649-661,src/ecs_entrypoint.py:4329-4339,4510-4525,src/ecs_entrypoint.py:6170-6193,src/ecs_entrypoint.py:6675-6707,src/ecs_entrypoint.py:144,1060,1873-1884,1886-1910,7040-7058,7212-7230,7340 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): BackgroundSync._sync/stop warnings have no OBSERV/note; stop() may run _upload_changed concurrently with sync ; track_deletion - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_A_ecs.md]
+- [ ]  src/phase3_enrich_data.py:268-275,src/phase3_enrich_data.py:596-608,628,681,708,728,805,src/phase3_enrich_data.py:1516-1529,src/phase3_enqueue_openserp.py:104-118,scripts/approve_batch_rounds.py:31-55,scripts/_validate_common.py:85-88 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): _geocode_places always status ok even when errors>0; _load_parsed_docs except returns [] (blames S3 sync); status=error is - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_B_entry_scripts.md]
+- [ ]  src/enrichment/bibliography_resolver.py:193,40-120,src/enrichment/bibliography_resolver.py:3282-3310,2282-2292 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): not_citation skip DEBUG; destructive relocation decided by regex heuristic; _operator_rows_config swallows load exception - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
+- [ ]  src/enrichment/equipment_images.py:381-382,312 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): record skipped for unknown scope not counted; >10 MB image counted as fetch failure retried 5 runs - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
+- [ ]  src/enrichment/groups_wikipedia.py:171-173,src/enrichment/openserp_enrichment.py:1604-1615,314,453-456,483-486,1052-1075,src/enrichment/unit_patch.py,grokipedia.py:155,159,201,221,places_grok_geocode.py:695,721,904,1028,wayback.py:128,146,160,247, ... (+4 more, see code_D2_enrich_g_z) - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): Grokipedia exception debug; get_group_wikipedia_image/enrich_all_groups_wikipedia unused; _groups_wiki_images ; - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
+- [ ]  src/extraction/_entity_common.py:236-265,190-200,src/extraction/bibliography_corpus.py:464-472,533-543,src/extraction/dates.py:79-86,423,341-343,333,src/extraction/batch_parallel.py:637-638,773-774,119-125,897,980,bibliography.py:146-147,275,1470,1487, ... (+6 more, see code_E1a_extract_a_d) - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): append_entity_image guard refusal raw warning returns False same as "already linked"; save_processed_registry ; - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
+- [ ]  src/extraction/map_depicted.py:154-155,186,map_features.py:204,map_common.py:309-310,322-323,452-459 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): store returns False silently for non-dict; private grok_client._get_model; corrupt index/record no log; vision - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
+- [ ]  src/ingestion/av_scan.py:151-157,287-290,306-315,925-958,937-946,422-436,src/ingestion/media_detection.py:192-197,300-330,405-410,src/ingestion/paddle_structure.py:150-186 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): identity lookup failure debug; _emit_av_summary try/pass; scanner results not de-duplicated/checked against re; non-canonical - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_F_ingest_dedup.md]
+- [ ]  src/grok_client.py:1643-1656,1632-1641,src/parser.py:134,1186-1195,1163 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): _log_api_request logs base64 data URL at DEBUG; _validate_input_size counts base64 as text (false "Large input; - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
+- [ ]  src/utils/batch_pending.py:56-58,src/utils/batch_stats.py:113-241,134-155,42-51,src/utils/find_pages.py:257-271,292-309,src/utils/find_queue.py:211-217,238-250,src/utils/fetch_provenance.py:93-103,409-413,368,src/utils/heartbeat.py:34-35,238-246 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): raise_if_queued re-raises first only, count never logged; batch_stats logs every failure each 30 s poll (docst; find_pages - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
+- [ ]  src/utils/id_aliases.py:38,85-96,250,src/utils/observe.py:262,416,src/utils/link_policy.py:336-351,501-526,src/utils/link_safety.py:85-93,src/utils/url_registry.py:128-159,370-380,513-520,538-540 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): cwd-relative _LOCAL_FILE; first load not under lock; malformed lines skipped silently; int(time.time()); Consi; exception in - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
+- [ ]  cloudformation/events.yaml:446-529 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): no CloudWatch metric filter on OBSERV status=error: Slack outage means silent Phase 3 failure; SpendAlert is w - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
+- [ ]  src/ecs_entrypoint.py:1051,1219-1221,src/phase3_enrich_data.py:56 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): raw logger.error/warning with exception text unsanitised (boto messages carry account/ARN); OpenSERP IP discov - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
+- [ ]  src/enrichment/acquisition_fetchers.py:419-421,grokipedia.py:159,201,221,document_link.py:166,nominatim_geocode.py:201,places_grok_geocode.py:904 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): bare except pass/debug: revoked NARA key looks like "not digitized"; failed finalize_searched means page re-re - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
+- [ ]  src/extraction/openserp_maps.py:243-273,272,src/extraction/search_history.py:76,89,110,equipment_disambiguation.py:340,enrich_biographies.py:795-806,supplemental_advanced.py:256-258 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): swallowed or raw-logged failures in security-relevant paths (blacklist write, shared-cache outage, archive URL - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
+- [ ]  src/utils/url_hygiene.py:551,577,src/utils/url_fetch.py:105 - silent, debug-only or raw-logger failure paths (no observe_* with a note, so nothing counts or escalates it): SSRF-blocked URL and failed fetch debug/warning text not OBSERV lines - observe_warn_counted/observe_error with a note naming the action; see the Observability section of the report for this group
 
 **Provenance**
 
-- [ ] src/ecs_entrypoint.py:3843-3858 - _report_new_quarantines cuts failing dict to 200 without truncated flag - add flag
-- [ ] src/openserp_worker.py - worker discards book/run/entity_path; cached answer cannot be tied to run - add book/run to openserp_worker.searched line
-- [ ] src/enrichment/award_hall_of_valor.py:212 - citation cut at 4000 chars silently but presented as verbatim - truncation marker/flag
-- [ ] src/enrichment/source_acquisition.py:157-165 - fetcher failure warning only; bib_id falls back to "unknown" S3 prefix merging unrelated originals (unused by Phase 3) - reject unknown
+- [ ]  src/ecs_entrypoint.py:3843-3858 - _report_new_quarantines cuts failing dict to 200 without truncated flag - add flag
+- [ ]  src/openserp_worker.py - worker discards book/run/entity_path; cached answer cannot be tied to run - add book/run to openserp_worker.searched line
+- [ ]  src/enrichment/award_hall_of_valor.py:212 - citation cut at 4000 chars silently but presented as verbatim - truncation marker/flag
+- [ ]  src/enrichment/source_acquisition.py:157-165 - fetcher failure warning only; bib_id falls back to "unknown" S3 prefix merging unrelated originals (unused by Phase 3) - reject unknown
 
 **Security**
 
-- [ ] src/enrichment/acquisition_fetchers.py:439,349-351,375 - "archive.org" in u.lower() matches evil.example/archive.org/x; hand-rolled hashing; _nara_object_urls dead; no-manifest path downloads unpinned - parse hostname; hashing helper; delete
-- [ ] src/extraction/search_external_maps.py:162-175,76-91,23 - "loc.gov" substring test on catalog_url; duplicate check reads every file per URL; RATE_LIMIT_DELAY/_check_relevance unused; non-200 logged info - parse hostname
-- [ ] src/ingestion/markdown_structure.py:48-62 - _LEADIN_RE quadratic on untrusted text - bound .{0,300}
-- [ ] src/parser.py:413-418,476-486 - absolute https://.../maps/... link (google.com/maps) becomes a map image to fetch - restrict to image ext or source host
-- [ ] src/utils/http_pool.py:101-116,src/utils/http_text.py:23-32 - Chrome sec-ch-ua/Sec-Fetch-* header profile impersonates a browser (policy/ToS decision for owner); undecodable bytes replaced uncounted - owner decision
-- [ ] src/utils/url_hygiene.py:152-171,556,431-440 - DNS failure reported as "host resolves non-public" (misleading alert text, real error hidden); _pinned_get_once tries next vetted IP on any exception and hides the first TLS/certificate error - report the real error; keep the first TLS error
-- [ ] src/utils/request_identity.py:166-168 - seal is unkeyed SHA-256, verify mutates cached dict (pop) - key with per-deployment secret if cache shared; copy
-- [ ] scripts/validate_provenance.py:630-640,227-233 - --book goes straight into root/content/<slug> and reports path and S3 key; no is_safe_slug - check in validate()
-- [ ] scripts/resume_book.py:79-87 - books echoed raw (operator input) - apply _printable
-- [ ] cloudformation/compute.yaml:2879-2887 - OpenSerpWorkQueue no explicit SSE and no queue policy (any account principal with sqs:SendMessage can inject) - SqsManagedSseEnabled true + policy limiting senders to ECSTaskRole
-- [ ] src/ecs_entrypoint.py:1899,phase3_enqueue_openserp.py:73-74 - AWS_ACCOUNT_ID not in Phase 3 task definition so -alarms topic preflight skipped (denied if ever set); entity count per book unbounded (max_items=None) - add topic to IAM or drop check; cap
-- [ ] src/enrichment/bibliography_resolver.py:1961-1967,2574-2579 - INFO logs print result title/url/verbatim without scrub(): newline forges fake OBSERV line - scrub()/clean_for_log
-- [ ] src/enrichment/places_grok_geocode.py:632-660,608-612,src/enrichment/nominatim_geocode.py - Grok-authored free text (note, "grok error: {exc}") stored in place record shown to reviewers; claimed country not cross-checked with book context - cap length and scrub
-- [ ] src/enrichment/openserp_enrichment.py:453 - requests.get(openserp_url/health) bypasses internal_endpoint_ok gate; except returns False hides why - route through the gate
-- [ ] src/enrichment/exact_download.py:240-250 - exact_download: int(Content-Length) raises ValueError on a hostile header; reported Unavailable and retried every run forever (child sandbox weakness is in the exact_download MEDIUM above) - parse defensively and refuse
-- [ ] src/ingestion/av_scan.py:168-172,300-340,520-535,754-772,src/ingestion/review_reject.py:132-143,174-180,160-210 - raw uploader-controlled S3 keys interpolated unescaped into logger/OBSERV lines and SNS text (newline forges OBSERV line); freeze_submitter identity from S3 metadata in key quarantine/frozen/{identity}.json unsanitised (latent) - observe._safe/strip_control_chars in reject_to_review (key, reason, book); _sanitize_segment
-- [ ] src/grok_client.py:1744,1789,1810,531-536,1619-1623 - GrokAPIError carries unbounded upstream body into exceptions/alerts (translation.py:732 logs whole exception); KeyError on malformed body not GrokAPIError; GROK_API_BASE_URL env overrides endpoint with no scheme/host check and Bearer key - truncate at raise; require https + host allow-list; fix prompt validation [full: tmp/p3review2/reports/security_FG1.md]
-- [ ] src/ingestion/av_scan.py,src/ecs_entrypoint.py:827,1018 - two file-type gates disagree (_BINARY_SUFFIXES/select_binary_keys allow-list vs _TEXT_SUFFIXES/needs_scan deny-by-default: .svg/.djvu/.7z/.heic); staged_key(key) without body trusts suffix (PDF under .html not scanned) - select_binary_keys call needs_scan; pass bytes
-- [ ] src/utils/observe.py:266-283 - _safe leaves ESC, NUL, other C0/C1 controls and bidi overrides in values going to logs/email/Slack - call url_hygiene.scrub in _safe/_safe_note
-- [ ] src/utils/json_validator.py:59-82 - parse_json_safe catches JSONDecodeError only; RecursionError on deeply nested input escapes - catch RecursionError; test 100k-deep array
-- [ ] src/utils/credit_gate.py:123-126 - _gating_enabled returns False when config falsy: config-load failure turns Grok budget cap off (fail-open) - hold work on missing config like BadAmount
-- [ ] src/utils/url_hygiene.py:152-168,641,src/utils/http_text.py - resolved_host_is_safe getaddrinfo no timeout; fetch_text_safe resp.text charset detection up to 10 MB; _pinned_get_once private import - timeout; http_text.response_text; make public
+- [ ]  src/enrichment/acquisition_fetchers.py:439,349-351,375 - "archive.org" in u.lower() matches evil.example/archive.org/x; hand-rolled hashing; _nara_object_urls dead; no-manifest path downloads unpinned - parse hostname; hashing helper; delete
+- [ ]  src/extraction/search_external_maps.py:162-175,76-91,23 - "loc.gov" substring test on catalog_url; duplicate check reads every file per URL; RATE_LIMIT_DELAY/_check_relevance unused; non-200 logged info - parse hostname
+- [ ]  src/ingestion/markdown_structure.py:48-62 - _LEADIN_RE quadratic on untrusted text - bound .{0,300}
+- [ ]  src/parser.py:413-418,476-486 - absolute https://.../maps/... link (google.com/maps) becomes a map image to fetch - restrict to image ext or source host
+- [ ]  src/utils/http_pool.py:101-116,src/utils/http_text.py:23-32 - Chrome sec-ch-ua/Sec-Fetch-* header profile impersonates a browser (policy/ToS decision for owner); undecodable bytes replaced uncounted - owner decision
+- [ ]  src/utils/url_hygiene.py:152-171,556,431-440 - DNS failure reported as "host resolves non-public" (misleading alert text, real error hidden); _pinned_get_once tries next vetted IP on any exception and hides the first TLS/certificate error - report the real error; keep the first TLS error
+- [ ]  src/utils/request_identity.py:166-168 - seal is unkeyed SHA-256, verify mutates cached dict (pop) - key with per-deployment secret if cache shared; copy
+- [ ]  scripts/validate_provenance.py:630-640,227-233 - --book goes straight into root/content/<slug> and reports path and S3 key; no is_safe_slug - check in validate()
+- [ ]  scripts/resume_book.py:79-87 - books echoed raw (operator input) - apply _printable
+- [ ]  cloudformation/compute.yaml:2879-2887 - OpenSerpWorkQueue no explicit SSE and no queue policy (any account principal with sqs:SendMessage can inject) - SqsManagedSseEnabled true + policy limiting senders to ECSTaskRole
+- [ ]  src/ecs_entrypoint.py:1899,phase3_enqueue_openserp.py:73-74 - AWS_ACCOUNT_ID not in Phase 3 task definition so -alarms topic preflight skipped (denied if ever set); entity count per book unbounded (max_items=None) - add topic to IAM or drop check; cap
+- [ ]  src/enrichment/bibliography_resolver.py:1961-1967,2574-2579 - INFO logs print result title/url/verbatim without scrub(): newline forges fake OBSERV line - scrub()/clean_for_log
+- [ ]  src/enrichment/places_grok_geocode.py:632-660,608-612,src/enrichment/nominatim_geocode.py - Grok-authored free text (note, "grok error: {exc}") stored in place record shown to reviewers; claimed country not cross-checked with book context - cap length and scrub
+- [ ]  src/enrichment/openserp_enrichment.py:453 - requests.get(openserp_url/health) bypasses internal_endpoint_ok gate; except returns False hides why - route through the gate
+- [ ]  src/enrichment/exact_download.py:240-250 - exact_download: int(Content-Length) raises ValueError on a hostile header; reported Unavailable and retried every run forever (child sandbox weakness is in the exact_download MEDIUM above) - parse defensively and refuse
+- [ ]  src/ingestion/av_scan.py:168-172,300-340,520-535,754-772,src/ingestion/review_reject.py:132-143,174-180,160-210 - raw uploader-controlled S3 keys interpolated unescaped into logger/OBSERV lines and SNS text (newline forges OBSERV line); freeze_submitter identity from S3 metadata in key quarantine/frozen/{identity}.json unsanitised (latent) - observe._safe/strip_control_chars in reject_to_review (key, reason, book); _sanitize_segment
+- [ ]  src/grok_client.py:1744,1789,1810,531-536,1619-1623 - GrokAPIError carries unbounded upstream body into exceptions/alerts (translation.py:732 logs whole exception); KeyError on malformed body not GrokAPIError; GROK_API_BASE_URL env overrides endpoint with no scheme/host check and Bearer key - truncate at raise; require https + host allow-list; fix prompt validation [full: tmp/p3review2/reports/security_FG1.md]
+- [ ]  src/ingestion/av_scan.py,src/ecs_entrypoint.py:827,1018 - two file-type gates disagree (_BINARY_SUFFIXES/select_binary_keys allow-list vs _TEXT_SUFFIXES/needs_scan deny-by-default: .svg/.djvu/.7z/.heic); staged_key(key) without body trusts suffix (PDF under .html not scanned) - select_binary_keys call needs_scan; pass bytes
+- [ ]  src/utils/observe.py:266-283 - _safe leaves ESC, NUL, other C0/C1 controls and bidi overrides in values going to logs/email/Slack - call url_hygiene.scrub in _safe/_safe_note
+- [ ]  src/utils/json_validator.py:59-82 - parse_json_safe catches JSONDecodeError only; RecursionError on deeply nested input escapes - catch RecursionError; test 100k-deep array
+- [ ]  src/utils/credit_gate.py:123-126 - _gating_enabled returns False when config falsy: config-load failure turns Grok budget cap off (fail-open) - hold work on missing config like BadAmount
+- [ ]  src/utils/url_hygiene.py:152-168,641,src/utils/http_text.py - resolved_host_is_safe getaddrinfo no timeout; fetch_text_safe resp.text charset detection up to 10 MB; _pinned_get_once private import - timeout; http_text.response_text; make public
 
 **ULID / schema**
 
-- [ ] src/enrichment/exact_download.py:680,735-755,src/enrichment/equipment_images.py,_wikipedia_common.py:150 - confirm source_metadata.download, download_status gated/skipped/error and equipment image keys (vision_*,phash,fetch_failures,needs_review,candidate_*) in schemas; wikipedia images have no ImageID (two image shapes drift); award fields not - verify/add to schemas [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
-- [ ] src/schemas/people_output.py:145,equipment_output.py:343,web_photos.py:57,692,nara_pull_list.py - openserp_searched_at number|string|null vs number|null; web photo copyright_status string vs object elsewhere; photo entries have no ImageID; nara_pull_list verified_by/source constants vs "grok+human" scattered - one type per field; constants in one module
-- [ ] src/extraction/dates.py:32-71,src/extraction/batch_parallel.py:1878-1890 - batch prompts embed own JSON shapes instead of Pydantic DateOutput; DateMentionID vs MentionID two spellings; date_precision enum not validated in batch path; license_origin None key presence semantics - use schema models; validate enum
-- [ ] src/extraction/enrich_groups.py:244,264,303,335,enrich_places.py:542,events.py:960-980 - inject_metadata stamped before write_json_with_lock (redundant, changes guard's incoming version view); EVENT_SCHEMA allows _partial/_chunks_* and consumers unchecked; _provenance on groups untyped - drop redundant stamps; check consumers
-- [ ] src/extraction/map_common.py:186,215,map_link_source.py:479,611,weather_central.py:378,509,1242,people_groups.py:260,places.py:534,people.py - writers omit entity= and rely on path inference; maps/weather/search-history index files full overwrite with no schema; pydantic Person/PeopleOutput/WeatherOutput/PlaceOutput vs src/schemas vs json_schemas.PEOPLE_GROUP_ITEM_SCHEMA drift - pass entity=; one schema system [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
-- [ ] src/ingestion/source_metadata.py:98-103,81,432-442 - from_dict drops unknown keys; capture_date never set; source_id not validated as ULID; compute_checksum duplicates hashing - validate; reuse hashing
-- [ ] src/dedup/merge.py:259-278,19-27,381-397 - non-ULID old id silently skips merge pointer; GroupID->"peoplegroups" schema/disk drift; id_fields lacks MapID/ImageID/BibliographyID/MentionID - fix schema; document
-- [ ] src/models.py,src/json_schemas.py:42-48,src/schemas/schema_contract.py:31-90,src/schemas/places_output.py:117-123,53-57,src/schemas/groups_output.py:101,places_output.py:99,entity_registry - Paragraph/Map/PageMarker no to_dict; json_schemas orphan comments and deprecated SCHEMA_VERSION; two upgrade mechanisms (register_upgrade dead); places coordinates stored twice, no required; images items bare strings; openserp_searched_at - remove dead; one type [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
-- [ ] src/utils/entity_index.py:36,222-239,src/utils/entity_records.py:285-293,297-323 - _ULID_SUFFIX accepts 8-26 chars (truncated id as entity id); index.json assigns last-wins vs contents setdefault first-wins; merge_mentions aliasing; private file_lock._resolve_entity_type import - tighten to {26}; consistent
-- [ ] src/utils/entity_index.py:36,src/utils/custom_validators.py:15,63,src/utils/file_lock.py:11,src/utils/json_validator.py:32,src/extraction/batch_parallel.py:34 - _ULID_SUFFIX uses $ and 8-26 chars; ULID_REGEX used via .match/.fullmatch/is_ulid inconsistently; aliases _ULID_PATTERN/_ULID_RE; hard-coded character class in message; [:26] BibliographyID log slicing x7 - use is_ulid everywhere; delete aliases; short_id helper [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
-- [ ] src/json_schemas.py:10,52,173,238,15-40,src/parser.py:460 - nested Event/Sub-events items lack additionalProperties false; no maxItems/maxLength; version is global max alias; parser.py:460 [^\)"]*#cn\d+ quadratic on long line in notes path (no 500k cap) - add bounds; cap
+- [ ]  src/enrichment/exact_download.py:680,735-755,src/enrichment/equipment_images.py,_wikipedia_common.py:150 - confirm source_metadata.download, download_status gated/skipped/error and equipment image keys (vision_*,phash,fetch_failures,needs_review,candidate_*) in schemas; wikipedia images have no ImageID (two image shapes drift); award fields not - verify/add to schemas [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
+- [ ]  src/schemas/people_output.py:145,equipment_output.py:343,web_photos.py:57,692,nara_pull_list.py - openserp_searched_at number|string|null vs number|null; web photo copyright_status string vs object elsewhere; photo entries have no ImageID; nara_pull_list verified_by/source constants vs "grok+human" scattered - one type per field; constants in one module
+- [ ]  src/extraction/dates.py:32-71,src/extraction/batch_parallel.py:1878-1890 - batch prompts embed own JSON shapes instead of Pydantic DateOutput; DateMentionID vs MentionID two spellings; date_precision enum not validated in batch path; license_origin None key presence semantics - use schema models; validate enum
+- [ ]  src/extraction/enrich_groups.py:244,264,303,335,enrich_places.py:542,events.py:960-980 - inject_metadata stamped before write_json_with_lock (redundant, changes guard's incoming version view); EVENT_SCHEMA allows _partial/_chunks_* and consumers unchecked; _provenance on groups untyped - drop redundant stamps; check consumers
+- [ ]  src/extraction/map_common.py:186,215,map_link_source.py:479,611,weather_central.py:378,509,1242,people_groups.py:260,places.py:534,people.py - writers omit entity= and rely on path inference; maps/weather/search-history index files full overwrite with no schema; pydantic Person/PeopleOutput/WeatherOutput/PlaceOutput vs src/schemas vs json_schemas.PEOPLE_GROUP_ITEM_SCHEMA drift - pass entity=; one schema system [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
+- [ ]  src/ingestion/source_metadata.py:98-103,81,432-442 - from_dict drops unknown keys; capture_date never set; source_id not validated as ULID; compute_checksum duplicates hashing - validate; reuse hashing
+- [ ]  src/dedup/merge.py:259-278,19-27,381-397 - non-ULID old id silently skips merge pointer; GroupID->"peoplegroups" schema/disk drift; id_fields lacks MapID/ImageID/BibliographyID/MentionID - fix schema; document
+- [ ]  src/models.py,src/json_schemas.py:42-48,src/schemas/schema_contract.py:31-90,src/schemas/places_output.py:117-123,53-57,src/schemas/groups_output.py:101,places_output.py:99,entity_registry - Paragraph/Map/PageMarker no to_dict; json_schemas orphan comments and deprecated SCHEMA_VERSION; two upgrade mechanisms (register_upgrade dead); places coordinates stored twice, no required; images items bare strings; openserp_searched_at - remove dead; one type [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
+- [ ]  src/utils/entity_index.py:36,222-239,src/utils/entity_records.py:285-293,297-323 - _ULID_SUFFIX accepts 8-26 chars (truncated id as entity id); index.json assigns last-wins vs contents setdefault first-wins; merge_mentions aliasing; private file_lock._resolve_entity_type import - tighten to {26}; consistent
+- [ ]  src/utils/entity_index.py:36,src/utils/custom_validators.py:15,63,src/utils/file_lock.py:11,src/utils/json_validator.py:32,src/extraction/batch_parallel.py:34 - _ULID_SUFFIX uses $ and 8-26 chars; ULID_REGEX used via .match/.fullmatch/is_ulid inconsistently; aliases _ULID_PATTERN/_ULID_RE; hard-coded character class in message; [:26] BibliographyID log slicing x7 - use is_ulid everywhere; delete aliases; short_id helper [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
+- [ ]  src/json_schemas.py:10,52,173,238,15-40,src/parser.py:460 - nested Event/Sub-events items lack additionalProperties false; no maxItems/maxLength; version is global max alias; parser.py:460 [^\)"]*#cn\d+ quadratic on long line in notes path (no 500k cap) - add bounds; cap
 
 **DRY**
 
-- [ ] src/ecs_entrypoint.py:2171-2276 - two copies of config.yaml read and phase_key expression; _should_use_batch_mode returns False on unreadable config - use _config_or_empty()
-- [ ] src/ecs_entrypoint.py:5806-5810 - _safe_key_part duplicates text_utils.safe_path_segment - reuse
-- [ ] src/ecs_entrypoint.py:399,556,723,3127,3158,1853,1940-1970,1049-1105,1512,6126,6159,1203,1898,1445,3276,6084 - raw boto3 clients inline (secretsmanager x4, ecs x4, sns, lambda x2, dynamodb); three list+download loops (_download_keys does not _note_download so files re-uploaded); S3Storage(BUCKET) beside _s3_client(); confirmed-subscription - add generic client factory; one download helper; public accessor [full: tmp/p3review2/reports/code_A_ecs.md]
-- [ ] src/ecs_entrypoint.py - module-level mutable state shared across main/SIGTERM/BackgroundSync (PLW0603); 7630-line module (C0302) - small state object; split locks/sync/queue/notifications
-- [ ] src/openserp_worker.py:79,143-146,168,171-189 - uses private oe._paging_limits/_new_trace/_tracing/_metric/_openserp_reachable (W0212) - public API in openserp_enrichment
-- [ ] scripts/validate_phase3.py:376-394,333-342,433-444 - checks (b)/(c) repeat A1/A2 (double counts); Draft7Validator per record; _entity_schema swallows resolve error; imports private aliases from validate_phase2; _places_with_coords treats 0.0 latitude as none and ignores top-level - drop (b)/(c); cache validator; use entity_records [full: tmp/p3review2/reports/code_B_entry_scripts.md]
-- [ ] src/phase3_enrich_data.py - _load_parsed_docs re-reads every parsed doc 5x per pass and per round; validate_phase2/3 duplicate check_schema_and_version, has_source_link, url_hygiene parsing - cache per pass; reuse
-- [ ] src/enrichment/bibliography_finds.py:123,206-215,78-90,133-146,175-187,311-321 - af._nara_naid_from_urls protected access; queue_findings docstring "never raises" wrong; _LOOKED_UP/_VISION not thread-safe, stale in warm process, transient Grok failure memoized as unchecked; _existing clean_url None equals missing - make public; bound memo to run; return None on falsy clean; store rejected event [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
-- [ ] src/enrichment/bibliography_resolver.py - raw json.loads(f.read_text()); _nara_rate_limit re-implements shared limiter; three YES/NO verifiers with different fencing; BatchModeCollecting re-raise boilerplate x6; review_queue atomic write copy; unvalidated source_metadata keys - reuse json_io/limiter; one _ask_match; model keys in schema; split file [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
-- [ ] src/enrichment/book_editions.py:316,69,src/enrichment/copy_issues.py:89,106,src/enrichment/equipment_images.py:196,340,268,141 - private imports (_answered/_unreachable, _checked_person), int(time.time()), datetime.now instead of clock, own User-Agent, #fragment kept in article title - use public APIs, clock, http_pool.BROWSER_USER_AGENT
-- [ ] src/enrichment/document_link.py:493,exact_download.py:164,191,award_polite_source.py:77,124,fetch_review.py:38,85,117 - private APIs (url_fetch._follow_live/_session, _pinned_get_once, _USER_AGENT, _pinned_get, fp._table/_KEY_PREFIX/_LOCAL_DIR, resp._content assignment) - public accessors
-- [ ] src/enrichment/fetch_review.py:367-372,award_source_pages.py:40,87-89,award_sources.py:580,award_source_pages.py:73,document_link.py:335,followed_links.py:51,book_editions.py:88,exact_match.py:82,exact_download.py:183,390,_wikipedia_common.py:150 - _safe_token/slug dupes of safe_path_segment; hand-rolled scan pagination; today_iso wrappers; three anchor extractors and two budgets; two year_of; three normalisers; add_wikipedia_image copies append_entity_image without lock; _safe - reuse shared helpers; move _apply_* into _wikipedia_common [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
-- [ ] src/enrichment/web_photos.py:330-341,283,715,openserp_enrichment.py:1012,285,2221,2232,108,unit_patch.py:86,places_geo.py:44,places_grok_geocode.py:98,openserp_enrichment.py:442,hyperwar_biblio.py:46,40-41 - _s3_and_bucket copies aws_clients.s3_and_bucket; datetime.now; _SKIP_FILES x3 (last lacks review_queue.json, related_groups_report.json); openserp_plan calls 12 private helpers; web_photos/openserp_enrichment lazy mutual imports; - reuse; move metrics/verify core to own module [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
-- [ ] src/extraction/dates.py,batch_parallel.py,bibliography.py,copyright_calculator.py,_entity_common.py - date key/filename chain/record builder/lookup duplicated (dates vs batch_parallel; _build_date_id_lookup vs weather_central.py:217); dates imports private batch_parallel helpers; _safe_entity_filename copies safe_path_segment; direct json - one owner for date logic; reuse json_io/is_ulid [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
-- [ ] src/extraction/link_assets.py:15,src/phase3_enrich_data.py:744,image_place_link.py:343-363,event_provenance.py:44-65,enrich_places.py:497,511,event_provenance.py:72,image_person_link.py:62,enrich_biographies.py:1983-2026,enrich_groups.py:213 - private imports (media_detection._from_extension, intra_corpus._corpus_volumes_present, _build_book_section_index); three copies of _link_failed/_prov_failed; _link_doc_images duplicate in person/place; direct json.loads (list in report); - shared helpers/public accessors [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
-- [ ] src/extraction/ (map_common.py:172,308,321,map_depicted.py:143,map_feature_links.py:215,405,622,1074,map_finds.py:282,map_link_source.py:363,466,573,map_unit_match.py:58,openserp_maps.py:374,725,people.py:1136,search_external_maps.py:78,search_history.py:101, ... (+5 more, see code_E2_extract_m_z) - raw json.loads(path.read_text()) (source of corrupt -> {} silently); five "read every record of entity dir" loaders with different skip rules; image download duplicated (ext whitelists differ); request_id/model recovery 3 copies; - json_io.read_json; entity_records.is_record_file; one registry-key helper [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
-- [ ] src/ingestion/av_scan.py:203,review_reject.py:145,24,ocr_chunk_manifest.py:48,399-401,book_slug.py:42-44,src/utils/content_source.py:37-42,doc_lifecycle.py:208-224,av_scan.py:500-518,217-238,src/dedup/merge.py:247,281-300,420-421,62 - boto3 sns direct vs publish_alert; two region helpers; _CONFLICT vs record_lock.condition_failed; two is_source_segment/_SOURCE_PREFIXES; private _SAFE_SLUG_RE; hand-written scan; two copy-then-delete copies; merge.py imports private - one move_to_quarantine; shared helpers [full: tmp/p3review2/reports/code_F_ingest_dedup.md]
-- [ ] src/grok_client.py:2442-2500,1307-1328,src/parser.py - _sanitize_json_response copies batch_api.fix_json_escapes; _map_ordered_results duplicates batch_api.map_results_positionally; vision key builders; parser _add x2; hashlib inline x3 - delegate; src/utils/hashing
-- [ ] src/utils/content_source.py:37-65,src/ingestion/book_figures.py:64 - parse_content_key/is_source_segment second implementation of owner rule (only book_slug.py may derive a book name from a key); parse_content_key unused and returns title with extension; unreachable branch - delete; re-export book_slug.is_source_segment
-- [ ] src/utils/batch_stats.py:42,credit_gate.py:203,fetch_provenance.py:121,chunked_extract.py:28-38,batch_api.py:18,grok_models.py:32,custom_validators.py,credit_gate._say/file_lock._advisory_failed,file_lock.is_local_artifact,entity_records.is_record_file - _table cache-table handle x9 (nat_lease, round_approval, id_aliases, doc_lifecycle too); ask_all vs Pending; API_BASE defined twice; sanitize duplicate; three counted-warning wrappers; .lock rule x2; import os as _os x4 - aws_clients.cache_table_cached(); Pending.call backs ask_all
-- [ ] src/utils/ (nat_lease, round_approval, id_aliases, pending_queue.row_key, phase_lock, task_marker, spot_ladder, source_outages, openserp_drain, text_utils, shared_record_upload._CHANGED_CODES) - table resolution x3, hand-built prefix#key schemes with different validation, time.time() vs clock, _CHANGED_CODES vs condition_failed, json_validator alias mint_ulid; dead code (json_validator enable/disable_custom_validators, text_utils - shared helpers; delete [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
-- [ ] src/utils/observe.py - 48 one-line wrappers around observe_warn/observe_error/observe_warn_counted (_say, _obs, _not_kept, _manifest_error, _link_failed x3 at followed_links.py:272, image_place_link.py:102, link_assets.py:55, _prov_failed, _step_failed, _alert_*) - observe.step_failed(scope,step,e,note) or functools.partial
-- [ ] award_polite_source.py:143,award_source_pages.py:31,elevation_verify.py:61,exact_download.py:390,nominatim_geocode.py:148,bibliography.py:367,search_cache.py:75,318,request_identity.py:168,grok_client.py:127,686,2290,equipment.py:1291,2274,2585,2647,2665, ... (+4 more, see crosscut_obs_ulid_dry) - ~30 hashlib.sha256(...)[:16] short digests - hashing.sha256_hex + short_hash(data,n=16), migrate site by site keeping stored widths
-- [ ] bibliography.py:702,config.py:92,search_cache.py:351,shared_record_upload.py:74,bibliography_resolver.py:3410,ecs_entrypoint.py:1738,file_lock.py - seven atomic-write copies (bibliography.py:702 byte-identical to file_lock._atomic_write_json) - file_lock.atomic_write_json
-- [ ] phase3_enqueue_openserp.py:67,equipment_images.py:196,340,openserp_enrichment.py:1013,web_photos.py:283,715,map_feature_links.py:268,958,source_section_media.py,grok_client.py,file_lock.py,logger.py,open_blocklists.py - 12 datetime.now(timezone.utc) outside clock.py (isoformat +00:00 vs utc_now_iso_z Z: two stored forms) - clock.utc_now_iso() with timespec parameter
-- [ ] deterministic_ids.py:37,exact_match.py:50,places_grok_geocode.py:196,av_scan.py:422,link_policy.py:142,url_hygiene.py:188,text_utils.CONTROL_RE,observe._safe - text normaliser regex copies; control-char regexes (LINE_CONTROLS superset also strips C1, U+2028/9) - re-point exact_match/places_grok_geocode at deterministic_ids normaliser (keep its behaviour); move superset into text_utils and use in observe._safe
-- [ ] resume_book.py:29,doc_lifecycle.py:40,batch_stats.py:42,credit_gate.py:203,fetch_provenance.py:121,id_aliases.py:57,nat_lease.py:36,round_approval.py:28,pending_queue.py,ecs_entrypoint.py:4119,1046,1085,1107,1202,1518,6130,6163,1446,3276,6087,openserp_worker.py:329,317, ... (+2 more, see crosscut_obs_ulid_dry) - _table() wrappers in 9 modules (doc_lifecycle, nat_lease, resume_book pure pass-throughs); 20 direct boto3 client constructions; openserp_worker reads AWS_DEFAULT_REGION with hard-coded us-east-1 - delete pass-throughs; aws_clients.get_dynamo_table cache by (name,region,config); aws_clients.get_client(service,**cfg); get_aws_region
-- [ ] 87 json.loads(path.read_text()) in 42 files; find_recheck.py:245,openserp_plan.py:30,link_assets.py:280,map_finds.py:89 (_origin x4); exact_download.py:232,find_recheck.py:91,search_history.py:43,28 (_save/_load); exact_download.py:539,nara_pull_list.py:678, ... (+4 more, see crosscut_obs_ulid_dry) - raw reads where corrupt file must be signalled (25 in try/except returning a default); duplicate helpers - json_io.read_json/entity_records.load_record; find_queue.entity_origin; pending_queue hold; safe_path_segment
-- [ ] , ... (+1 more, see crosscut_obs_ulid_dry) - twin modules and copied constants - one apply_wikipedia(rec,result); iter_captioned_images(doc); schemas/_common.DRAFT7; GROK_CHAT_URL
-- [ ] src/ecs_entrypoint.py:1197-1222,1505-1545,6128-6166,src/utils/openserp_client.py:17-110,1042-1051,1099-1112,src/ingestion/book_metadata.py:331,1446,3276 - two implementations of scaling OpenSERP service up/down; boto3 secretsmanager built 3x+1; fixed Lambda function names built at several sites - one owner module; get_secret(name) helper; function_name(role)
-- [ ] src/enrichment/unit_patch.py,wayback.py,source_retrieval.py,exact_download.py,url_hygiene.py - SSRF handling is a mix of safe_get, fetch_text_safe, vet_url_for_fetch+_pinned_get, _pinned_get_once, resolved_host_is_safe+_pinned_get, recorded_fetch (gate only); body-capping loop copied 4x beside stream_capped; private _pinned_get* - public pinned_stream(url,...) [full: tmp/p3review2/reports/security_CD_enrich.md]
-- [ ] src/extraction/openserp_maps.py,bibliography.py:703 - licence/page-text fetch helpers duplicate url_hygiene.fetch_text_safe; second atomic writer - reuse
+- [ ]  src/ecs_entrypoint.py:2171-2276 - two copies of config.yaml read and phase_key expression; _should_use_batch_mode returns False on unreadable config - use _config_or_empty()
+- [ ]  src/ecs_entrypoint.py:5806-5810 - _safe_key_part duplicates text_utils.safe_path_segment - reuse
+- [ ]  src/ecs_entrypoint.py:399,556,723,3127,3158,1853,1940-1970,1049-1105,1512,6126,6159,1203,1898,1445,3276,6084 - raw boto3 clients inline (secretsmanager x4, ecs x4, sns, lambda x2, dynamodb); three list+download loops (_download_keys does not _note_download so files re-uploaded); S3Storage(BUCKET) beside _s3_client(); confirmed-subscription - add generic client factory; one download helper; public accessor [full: tmp/p3review2/reports/code_A_ecs.md]
+- [ ]  src/ecs_entrypoint.py - module-level mutable state shared across main/SIGTERM/BackgroundSync (PLW0603); 7630-line module (C0302) - small state object; split locks/sync/queue/notifications
+- [ ]  src/openserp_worker.py:79,143-146,168,171-189 - uses private oe._paging_limits/_new_trace/_tracing/_metric/_openserp_reachable (W0212) - public API in openserp_enrichment
+- [ ]  scripts/validate_phase3.py:376-394,333-342,433-444 - checks (b)/(c) repeat A1/A2 (double counts); Draft7Validator per record; _entity_schema swallows resolve error; imports private aliases from validate_phase2; _places_with_coords treats 0.0 latitude as none and ignores top-level - drop (b)/(c); cache validator; use entity_records [full: tmp/p3review2/reports/code_B_entry_scripts.md]
+- [ ]  src/phase3_enrich_data.py - _load_parsed_docs re-reads every parsed doc 5x per pass and per round; validate_phase2/3 duplicate check_schema_and_version, has_source_link, url_hygiene parsing - cache per pass; reuse
+- [ ]  src/enrichment/bibliography_finds.py:123,206-215,78-90,133-146,175-187,311-321 - af._nara_naid_from_urls protected access; queue_findings docstring "never raises" wrong; _LOOKED_UP/_VISION not thread-safe, stale in warm process, transient Grok failure memoized as unchecked; _existing clean_url None equals missing - make public; bound memo to run; return None on falsy clean; store rejected event [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
+- [ ]  src/enrichment/bibliography_resolver.py - raw json.loads(f.read_text()); _nara_rate_limit re-implements shared limiter; three YES/NO verifiers with different fencing; BatchModeCollecting re-raise boilerplate x6; review_queue atomic write copy; unvalidated source_metadata keys - reuse json_io/limiter; one _ask_match; model keys in schema; split file [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
+- [ ]  src/enrichment/book_editions.py:316,69,src/enrichment/copy_issues.py:89,106,src/enrichment/equipment_images.py:196,340,268,141 - private imports (_answered/_unreachable, _checked_person), int(time.time()), datetime.now instead of clock, own User-Agent, #fragment kept in article title - use public APIs, clock, http_pool.BROWSER_USER_AGENT
+- [ ]  src/enrichment/document_link.py:493,exact_download.py:164,191,award_polite_source.py:77,124,fetch_review.py:38,85,117 - private APIs (url_fetch._follow_live/_session, _pinned_get_once, _USER_AGENT, _pinned_get, fp._table/_KEY_PREFIX/_LOCAL_DIR, resp._content assignment) - public accessors
+- [ ]  src/enrichment/fetch_review.py:367-372,award_source_pages.py:40,87-89,award_sources.py:580,award_source_pages.py:73,document_link.py:335,followed_links.py:51,book_editions.py:88,exact_match.py:82,exact_download.py:183,390,_wikipedia_common.py:150 - _safe_token/slug dupes of safe_path_segment; hand-rolled scan pagination; today_iso wrappers; three anchor extractors and two budgets; two year_of; three normalisers; add_wikipedia_image copies append_entity_image without lock; _safe - reuse shared helpers; move _apply_* into _wikipedia_common [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
+- [ ]  src/enrichment/web_photos.py:330-341,283,715,openserp_enrichment.py:1012,285,2221,2232,108,unit_patch.py:86,places_geo.py:44,places_grok_geocode.py:98,openserp_enrichment.py:442,hyperwar_biblio.py:46,40-41 - _s3_and_bucket copies aws_clients.s3_and_bucket; datetime.now; _SKIP_FILES x3 (last lacks review_queue.json, related_groups_report.json); openserp_plan calls 12 private helpers; web_photos/openserp_enrichment lazy mutual imports; - reuse; move metrics/verify core to own module [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
+- [ ]  src/extraction/dates.py,batch_parallel.py,bibliography.py,copyright_calculator.py,_entity_common.py - date key/filename chain/record builder/lookup duplicated (dates vs batch_parallel; _build_date_id_lookup vs weather_central.py:217); dates imports private batch_parallel helpers; _safe_entity_filename copies safe_path_segment; direct json - one owner for date logic; reuse json_io/is_ulid [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
+- [ ]  src/extraction/link_assets.py:15,src/phase3_enrich_data.py:744,image_place_link.py:343-363,event_provenance.py:44-65,enrich_places.py:497,511,event_provenance.py:72,image_person_link.py:62,enrich_biographies.py:1983-2026,enrich_groups.py:213 - private imports (media_detection._from_extension, intra_corpus._corpus_volumes_present, _build_book_section_index); three copies of _link_failed/_prov_failed; _link_doc_images duplicate in person/place; direct json.loads (list in report); - shared helpers/public accessors [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
+- [ ]  src/extraction/ (map_common.py:172,308,321,map_depicted.py:143,map_feature_links.py:215,405,622,1074,map_finds.py:282,map_link_source.py:363,466,573,map_unit_match.py:58,openserp_maps.py:374,725,people.py:1136,search_external_maps.py:78,search_history.py:101, ... (+5 more, see code_E2_extract_m_z) - raw json.loads(path.read_text()) (source of corrupt -> {} silently); five "read every record of entity dir" loaders with different skip rules; image download duplicated (ext whitelists differ); request_id/model recovery 3 copies; - json_io.read_json; entity_records.is_record_file; one registry-key helper [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
+- [ ]  src/ingestion/av_scan.py:203,review_reject.py:145,24,ocr_chunk_manifest.py:48,399-401,book_slug.py:42-44,src/utils/content_source.py:37-42,doc_lifecycle.py:208-224,av_scan.py:500-518,217-238,src/dedup/merge.py:247,281-300,420-421,62 - boto3 sns direct vs publish_alert; two region helpers; _CONFLICT vs record_lock.condition_failed; two is_source_segment/_SOURCE_PREFIXES; private _SAFE_SLUG_RE; hand-written scan; two copy-then-delete copies; merge.py imports private - one move_to_quarantine; shared helpers [full: tmp/p3review2/reports/code_F_ingest_dedup.md]
+- [ ]  src/grok_client.py:2442-2500,1307-1328,src/parser.py - _sanitize_json_response copies batch_api.fix_json_escapes; _map_ordered_results duplicates batch_api.map_results_positionally; vision key builders; parser _add x2; hashlib inline x3 - delegate; src/utils/hashing
+- [ ]  src/utils/content_source.py:37-65,src/ingestion/book_figures.py:64 - parse_content_key/is_source_segment second implementation of owner rule (only book_slug.py may derive a book name from a key); parse_content_key unused and returns title with extension; unreachable branch - delete; re-export book_slug.is_source_segment
+- [ ]  src/utils/batch_stats.py:42,credit_gate.py:203,fetch_provenance.py:121,chunked_extract.py:28-38,batch_api.py:18,grok_models.py:32,custom_validators.py,credit_gate._say/file_lock._advisory_failed,file_lock.is_local_artifact,entity_records.is_record_file - _table cache-table handle x9 (nat_lease, round_approval, id_aliases, doc_lifecycle too); ask_all vs Pending; API_BASE defined twice; sanitize duplicate; three counted-warning wrappers; .lock rule x2; import os as _os x4 - aws_clients.cache_table_cached(); Pending.call backs ask_all
+- [ ]  src/utils/ (nat_lease, round_approval, id_aliases, pending_queue.row_key, phase_lock, task_marker, spot_ladder, source_outages, openserp_drain, text_utils, shared_record_upload._CHANGED_CODES) - table resolution x3, hand-built prefix#key schemes with different validation, time.time() vs clock, _CHANGED_CODES vs condition_failed, json_validator alias mint_ulid; dead code (json_validator enable/disable_custom_validators, text_utils - shared helpers; delete [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
+- [ ]  src/utils/observe.py - 48 one-line wrappers around observe_warn/observe_error/observe_warn_counted (_say, _obs, _not_kept, _manifest_error, _link_failed x3 at followed_links.py:272, image_place_link.py:102, link_assets.py:55, _prov_failed, _step_failed, _alert_*) - observe.step_failed(scope,step,e,note) or functools.partial
+- [ ]  award_polite_source.py:143,award_source_pages.py:31,elevation_verify.py:61,exact_download.py:390,nominatim_geocode.py:148,bibliography.py:367,search_cache.py:75,318,request_identity.py:168,grok_client.py:127,686,2290,equipment.py:1291,2274,2585,2647,2665, ... (+4 more, see crosscut_obs_ulid_dry) - ~30 hashlib.sha256(...)[:16] short digests - hashing.sha256_hex + short_hash(data,n=16), migrate site by site keeping stored widths
+- [ ]  bibliography.py:702,config.py:92,search_cache.py:351,shared_record_upload.py:74,bibliography_resolver.py:3410,ecs_entrypoint.py:1738,file_lock.py - seven atomic-write copies (bibliography.py:702 byte-identical to file_lock._atomic_write_json) - file_lock.atomic_write_json
+- [ ]  phase3_enqueue_openserp.py:67,equipment_images.py:196,340,openserp_enrichment.py:1013,web_photos.py:283,715,map_feature_links.py:268,958,source_section_media.py,grok_client.py,file_lock.py,logger.py,open_blocklists.py - 12 datetime.now(timezone.utc) outside clock.py (isoformat +00:00 vs utc_now_iso_z Z: two stored forms) - clock.utc_now_iso() with timespec parameter
+- [ ]  deterministic_ids.py:37,exact_match.py:50,places_grok_geocode.py:196,av_scan.py:422,link_policy.py:142,url_hygiene.py:188,text_utils.CONTROL_RE,observe._safe - text normaliser regex copies; control-char regexes (LINE_CONTROLS superset also strips C1, U+2028/9) - re-point exact_match/places_grok_geocode at deterministic_ids normaliser (keep its behaviour); move superset into text_utils and use in observe._safe
+- [ ]  resume_book.py:29,doc_lifecycle.py:40,batch_stats.py:42,credit_gate.py:203,fetch_provenance.py:121,id_aliases.py:57,nat_lease.py:36,round_approval.py:28,pending_queue.py,ecs_entrypoint.py:4119,1046,1085,1107,1202,1518,6130,6163,1446,3276,6087,openserp_worker.py:329,317, ... (+2 more, see crosscut_obs_ulid_dry) - _table() wrappers in 9 modules (doc_lifecycle, nat_lease, resume_book pure pass-throughs); 20 direct boto3 client constructions; openserp_worker reads AWS_DEFAULT_REGION with hard-coded us-east-1 - delete pass-throughs; aws_clients.get_dynamo_table cache by (name,region,config); aws_clients.get_client(service,**cfg); get_aws_region
+- [ ]  87 json.loads(path.read_text()) in 42 files; find_recheck.py:245,openserp_plan.py:30,link_assets.py:280,map_finds.py:89 (_origin x4); exact_download.py:232,find_recheck.py:91,search_history.py:43,28 (_save/_load); exact_download.py:539,nara_pull_list.py:678, ... (+4 more, see crosscut_obs_ulid_dry) - raw reads where corrupt file must be signalled (25 in try/except returning a default); duplicate helpers - json_io.read_json/entity_records.load_record; find_queue.entity_origin; pending_queue hold; safe_path_segment
+- [ ]  , ... (+1 more, see crosscut_obs_ulid_dry) - twin modules and copied constants - one apply_wikipedia(rec,result); iter_captioned_images(doc); schemas/_common.DRAFT7; GROK_CHAT_URL
+- [ ]  src/ecs_entrypoint.py:1197-1222,1505-1545,6128-6166,src/utils/openserp_client.py:17-110,1042-1051,1099-1112,src/ingestion/book_metadata.py:331,1446,3276 - two implementations of scaling OpenSERP service up/down; boto3 secretsmanager built 3x+1; fixed Lambda function names built at several sites - one owner module; get_secret(name) helper; function_name(role)
+- [ ]  src/enrichment/unit_patch.py,wayback.py,source_retrieval.py,exact_download.py,url_hygiene.py - SSRF handling is a mix of safe_get, fetch_text_safe, vet_url_for_fetch+_pinned_get, _pinned_get_once, resolved_host_is_safe+_pinned_get, recorded_fetch (gate only); body-capping loop copied 4x beside stream_capped; private _pinned_get* - public pinned_stream(url,...) [full: tmp/p3review2/reports/security_CD_enrich.md]
+- [ ]  src/extraction/openserp_maps.py,bibliography.py:703 - licence/page-text fetch helpers duplicate url_hygiene.fetch_text_safe; second atomic writer - reuse
 
 **Tests**
 
-- [ ] src/ecs_entrypoint.py - no tests reference _load_retrieved_answers,_indexed_keys,_sync_diagnostics_cache,_final_sync_phase23,_mass_delete_refused,_keys_to_delete,_settle_handed_off,_leave_phase3_for_workers,_upload_provenance_report,_phase3_section; needed tests: - add them [full: tmp/p3review2/reports/code_A_ecs.md]
-- [ ] src/openserp_worker.py,src/phase3_enqueue_openserp.py,src/phase3_enrich_data.py,scripts/* - no tests: _notify_enrichment_started, _run_local_end_checks, _write_phase_results early returns, worker heartbeat/SIGTERM/SQS failures/float limit/defer-without-pause, build_messages non-dict JSON, decide mark_draining failure, resume_book - add them [full: tmp/p3review2/reports/code_B_entry_scripts.md]
-- [ ] src/enrichment/bibliography_resolver.py - no tests: _interpret_nara_response, _archive_s3_bibliography_object/_cleanup_bibliography_shards failure, _run_openserp_queries, _operator_rows_config, _write_review_queue, _nara_rate_limit; need source_metadata None, openserp_down reset, - add them [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
-- [ ] src/enrichment/ - no tests: award_polite_source, award_source_pages, acquisition_fetchers NARA, enrich_write, elevation_verify, _wikipedia_common direct; needed: should_fetch_content False no stamp, Hall of Valor empty title/initial-only/alias hint, - add them [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
-- [ ] src/enrichment/ - few tests: ghcnd, hyperwar_biblio, nara_record_groups, nara_vision, web_photos, openserp_plan, local_holdings; needed: summarize exception not REJECT, unit-patch HTML candidates, string openserp_searched_at, drivers with write False, ghcnd - add them [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
-- [ ] src/extraction/ - no tests: _public_domain_fields/rule_owned with license_origin None, merge keeps citation/license/copyright, month 0/13/impossible day/time_start only range, Fleet/Wing/Staff, relationships multi-word/null, extract_all_async entity - add them [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
-- [ ] src/extraction/ - gaps: German-unit nationality negative; multi-token surname; guard-blocked image write, PlaceMentionID, url-less idempotence, license/capture date; roman-numeral fuzzy merge, blocked equipment write, lock during enrichment; corrupt learned - add them [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
-- [ ] src/extraction/ - no tests: _add_to_blacklist, _lookup_coordinates, _affiliation_of, _load_url_index corruption, refused-write create/append map, source_section_media refused write, settle UNQUOTED, title_memberships determinism/false positives; needed: - add them [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
-- [ ] src/ingestion/,src/dedup/ - no tests: av_scan real ERROR path, failed _move_key, _quarantine copy failure, >1 result per key, _poll_av_result permanent errors; merge stale primary/unlocked rebase/corrupt index/non-ULID pointer; unit_key Company C/I/L, Panzer vs Army, - add them [full: tmp/p3review2/reports/code_F_ingest_dedup.md]
-- [ ] src/grok_client.py,src/notes.py,src/parser.py,src/schemas - no tests: live credit gate (_reserve_live/_release_live; over budget -> GrokFundsExhausted no POST; connect error/5xx release), guard test for ungated api.x.ai callers, _RateLimiter, _single_flight, Retry-After cap, vision - add them [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
-- [ ] src/utils/ - no tests: heartbeat.py at all; credit_gate expression validity vs DynamoDB, NaN/negative, unknown model; cache_backend clear collision and double read; fetch_provenance redirect to private address, query-string secret redaction, per-call - add them [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
-- [ ] src/utils/ - no tests: json_logging.py, record_quarantine, name_start (indirect); result_dedup history/checked_at unchanged; clean_url ?t=1 vs ?t=2; safe_get observable failure; ServiceUnreachable escaping link_safety/url_fetch/url_registry; - add them [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
-- [ ] tests/ - no test asserts no logger.*("OBSERV outside observe.py; every PHASE23_ENTITY_DIRS entry has registry schema; mention key spellings agree / writer->schema round trip; _fix_invalid_ulids leaves reference ids; raw-write allow-list; each - add them [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
-- [ ] tests/unit/test_lambda_roles.py,src/ecs_entrypoint.py - no test: task def with browser uses minimal role / no unused grants on ECSTaskRole; _download_s3_file with ".." or absolute key; BookManifest filenames validated; pin_ghcnd checksum mismatch; openserp_worker bad body counted, heartbeat - add them [full: tmp/p3review2/reports/security_AB_ecs_entry.md]
-- [ ] tests/ - no test: recorded_fetch 302 to private/metadata address; injection in four bibliography_resolver verify prompts and openserp_enrichment.py:1494 summary prompt; source_retrieval duplicate/".."/over-long name/slow-drip; grokipedia route - add them [full: tmp/p3review2/reports/security_CD_enrich.md]
-- [ ] tests/ - no test: licence key mismatch, fail-closed licence, blacklist writer concurrency/invalid domain, subprocess arg starting with "-", recorded_fetch allow_redirects=True, prompt-injection page text ("ignore previous instructions - add them [full: tmp/p3review2/reports/security_E_extract.md]
-- [ ] tests/ - no tests: book_scope unsafe book; batch mapping shuffled/short result for unbound kind; av_scan attempts cap, object replaced between scan and promotion, freeze_submitter identity "/" or "..", staged_key PDF under .html; review_reject two - add them [full: tmp/p3review2/reports/security_FG1.md]
-- [ ] tests/ - no tests: url_fetch slow-drip/gzip bomb; strip_flagged_links over _PAGE_MAX; ip_is_safe CGNAT/doc ranges; recorded_fetch redirect to private host and header leak on cross-host redirect; _redact with ?appid=SECRET in exception message; - add them [full: tmp/p3review2/reports/security_G_utils.md]
+- [ ]  src/ecs_entrypoint.py - no tests reference _load_retrieved_answers,_indexed_keys,_sync_diagnostics_cache,_final_sync_phase23,_mass_delete_refused,_keys_to_delete,_settle_handed_off,_leave_phase3_for_workers,_upload_provenance_report,_phase3_section; needed tests: - add them [full: tmp/p3review2/reports/code_A_ecs.md]
+- [ ]  src/openserp_worker.py,src/phase3_enqueue_openserp.py,src/phase3_enrich_data.py,scripts/* - no tests: _notify_enrichment_started, _run_local_end_checks, _write_phase_results early returns, worker heartbeat/SIGTERM/SQS failures/float limit/defer-without-pause, build_messages non-dict JSON, decide mark_draining failure, resume_book - add them [full: tmp/p3review2/reports/code_B_entry_scripts.md]
+- [ ]  src/enrichment/bibliography_resolver.py - no tests: _interpret_nara_response, _archive_s3_bibliography_object/_cleanup_bibliography_shards failure, _run_openserp_queries, _operator_rows_config, _write_review_queue, _nara_rate_limit; need source_metadata None, openserp_down reset, - add them [full: tmp/p3review2/reports/code_C_enrich_biblio.md]
+- [ ]  src/enrichment/ - no tests: award_polite_source, award_source_pages, acquisition_fetchers NARA, enrich_write, elevation_verify, _wikipedia_common direct; needed: should_fetch_content False no stamp, Hall of Valor empty title/initial-only/alias hint, - add them [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
+- [ ]  src/enrichment/ - few tests: ghcnd, hyperwar_biblio, nara_record_groups, nara_vision, web_photos, openserp_plan, local_holdings; needed: summarize exception not REJECT, unit-patch HTML candidates, string openserp_searched_at, drivers with write False, ghcnd - add them [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
+- [ ]  src/extraction/ - no tests: _public_domain_fields/rule_owned with license_origin None, merge keeps citation/license/copyright, month 0/13/impossible day/time_start only range, Fleet/Wing/Staff, relationships multi-word/null, extract_all_async entity - add them [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
+- [ ]  src/extraction/ - gaps: German-unit nationality negative; multi-token surname; guard-blocked image write, PlaceMentionID, url-less idempotence, license/capture date; roman-numeral fuzzy merge, blocked equipment write, lock during enrichment; corrupt learned - add them [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
+- [ ]  src/extraction/ - no tests: _add_to_blacklist, _lookup_coordinates, _affiliation_of, _load_url_index corruption, refused-write create/append map, source_section_media refused write, settle UNQUOTED, title_memberships determinism/false positives; needed: - add them [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
+- [ ]  src/ingestion/,src/dedup/ - no tests: av_scan real ERROR path, failed _move_key, _quarantine copy failure, >1 result per key, _poll_av_result permanent errors; merge stale primary/unlocked rebase/corrupt index/non-ULID pointer; unit_key Company C/I/L, Panzer vs Army, - add them [full: tmp/p3review2/reports/code_F_ingest_dedup.md]
+- [ ]  src/grok_client.py,src/notes.py,src/parser.py,src/schemas - no tests: live credit gate (_reserve_live/_release_live; over budget -> GrokFundsExhausted no POST; connect error/5xx release), guard test for ungated api.x.ai callers, _RateLimiter, _single_flight, Retry-After cap, vision - add them [full: tmp/p3review2/reports/code_G1_grok_schemas.md]
+- [ ]  src/utils/ - no tests: heartbeat.py at all; credit_gate expression validity vs DynamoDB, NaN/negative, unknown model; cache_backend clear collision and double read; fetch_provenance redirect to private address, query-string secret redaction, per-call - add them [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
+- [ ]  src/utils/ - no tests: json_logging.py, record_quarantine, name_start (indirect); result_dedup history/checked_at unchanged; clean_url ?t=1 vs ?t=2; safe_get observable failure; ServiceUnreachable escaping link_safety/url_fetch/url_registry; - add them [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
+- [ ]  tests/ - no test asserts no logger.*("OBSERV outside observe.py; every PHASE23_ENTITY_DIRS entry has registry schema; mention key spellings agree / writer->schema round trip; _fix_invalid_ulids leaves reference ids; raw-write allow-list; each - add them [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
+- [ ]  tests/unit/test_lambda_roles.py,src/ecs_entrypoint.py - no test: task def with browser uses minimal role / no unused grants on ECSTaskRole; _download_s3_file with ".." or absolute key; BookManifest filenames validated; pin_ghcnd checksum mismatch; openserp_worker bad body counted, heartbeat - add them [full: tmp/p3review2/reports/security_AB_ecs_entry.md]
+- [ ]  tests/ - no test: recorded_fetch 302 to private/metadata address; injection in four bibliography_resolver verify prompts and openserp_enrichment.py:1494 summary prompt; source_retrieval duplicate/".."/over-long name/slow-drip; grokipedia route - add them [full: tmp/p3review2/reports/security_CD_enrich.md]
+- [ ]  tests/ - no test: licence key mismatch, fail-closed licence, blacklist writer concurrency/invalid domain, subprocess arg starting with "-", recorded_fetch allow_redirects=True, prompt-injection page text ("ignore previous instructions - add them [full: tmp/p3review2/reports/security_E_extract.md]
+- [ ]  tests/ - no tests: book_scope unsafe book; batch mapping shuffled/short result for unbound kind; av_scan attempts cap, object replaced between scan and promotion, freeze_submitter identity "/" or "..", staged_key PDF under .html; review_reject two - add them [full: tmp/p3review2/reports/security_FG1.md]
+- [ ]  tests/ - no tests: url_fetch slow-drip/gzip bomb; strip_flagged_links over _PAGE_MAX; ip_is_safe CGNAT/doc ranges; recorded_fetch redirect to private host and header leak on cross-host redirect; _redact with ?appid=SECRET in exception message; - add them [full: tmp/p3review2/reports/security_G_utils.md]
 
 **Lint**
 
-- [ ] src/ecs_entrypoint.py:145,238,1051,1409,1815,2271,873-874,1827,2062,3457,4782,5186,5808,1260,6854 - TRY400 logger.error without traceback; mypy self._thread None; W0706 dead try/except-raise (1827); shadowing re-imports (4782 shadows get_dynamo_table); read_text without encoding - logger.exception; Optional[Thread]; remove dead handler; encoding="utf-8"
-- [ ] src/phase3_enrich_data.py:1665 - builtin exit() - sys.exit
-- [ ] src/phase3_enrich_data.py:136-141,1337 - f-string logging; non-ASCII glyph in log - lazy %s
-- [ ] src/phase3_enrich_data.py,src/phase3_enqueue_openserp.py,scripts/validate_provenance.py - radon C: main 14, _run_enrichment_steps 13, run_enrichment_step 12, decide 15, _add_chapter 17; late imports openserp_worker.py:32,143 - split; move imports
-- [ ] src/enrichment/bibliography_resolver.py:1740-1750,3024-3036,3459-3503 - dead try/except around dict assignment and %d prints - delete the try
-- [ ] src/enrichment/bibliography_resolver.py:2565-2600,325,1248,760,1986,2315,12-36,129-133,230,381,1823,2201,2299 - dead _verify_match (only tests); unused params; mid-module imports and shadowing local import time - delete; hoist
-- [ ] src/enrichment/award_hall_of_valor.py:22,25,26,fetch_review.py:27-30,514,award_registry.py:93 - unused imports hashlib/threading/time; E402 and re-import; adapter may be None; dead code (is_us_person, person_nationality, get_equipment_wikipedia_image, enrich_all_equipment_wikipedia, _register_content_hash_if_new, reset_budget x2); - delete / add `or ""` [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
-- [ ] src/enrichment/openserp_enrichment.py:2117-2280,103-125,3196-3226 - dead search_academic_sources/search_military_awards (awards cached by name only), unused _validate_before_write with private import; max_results=3 hard coded for groups; place sources search runs all name variants - delete/move to scripts; config value
-- [ ] src/enrichment/hill_geocode.py:139,places_grok_geocode.py:724,814,nara_record_groups.py:119,noaa_weather.py:152,217,223,grokipedia.py:76,openserp_enrichment.py:2156,2174,2178,2721,2838-2840,2966-2968,3136-3138,3401,places_geo.py:99 - mypy/pyright narrowing gaps, TRANSIENT object sentinel, BatchModeCollecting.geocoded attribute hole, unused params, deprecated no-op; dead code (places_geo._is_out_of_theater/_asdict_report/enrich_places_dir/write_geo_report, - typed sentinel; delete [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
-- [ ] src/extraction/bibliography.py:108-156,400-404,551-603,718-777,702-715,759 - dead: materialize_bibliography_to_local, _slugify, _load_index, _find_match, backfill_bib_titles, second atomic writer _atomic_write_json bypassing guard - delete
-- [ ] src/extraction/copyright_calculator.py:154,204-217,264-270 - type: ignore hides death_year None; broad except per-call warning no count; license-change log INFO - restructure; count
-- [ ] src/extraction/batch_parallel.py:865,1032,1065,1053 - asyncio.get_event_loop() in coroutines; book_name=None typed str - get_running_loop; Optional
-- [ ] src/extraction/batch_parallel.py,bibliography.py - C0302 2071/1489 lines; ARG001 dead params (batch_parallel 1343,1447,1731,1874,1902,1929); 19-argument _batch_extract, 16-param _process_entity_obj; PLW0603 globals _book_manifest, _people_exclusion_patterns, _WRITER_ID (also MEDIUM - split; spec dataclass [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
-- [ ] src/extraction/images.py:129-135,243,src/extraction/enrich_groups.py:148-160,330-345,src/extraction/enrich_places.py:100-135,src/extraction/enrich_biographies.py:437,663 - dead _safe_image_response, _search_grokipedia_place, get_wikipedia_image; wrong return annotation; _ALLIANCE_MAP lacks AUS/NZL/IND/ZAF/NLD/BEL; promoted fields have no _source; dead except pass; unsorted glob slices nondeterministic; - delete/fix [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
-- [ ] src/extraction/equipment.py:1032-1220,2634-2672,2978,3848,1292,src/extraction/entity_writers.py:79 - dead chain _extract_image_urls_from_page/_extract_media_with_openserp/_run_openserp_search (subprocess ./tools/search_media, query may start with "-"), _equipment_cache_key, _process_equipment_item, backfill_stub_mentions; sha256 x6; - delete dead code before re-enabled [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
-- [ ] src/extraction/enrich_biographies.py,equipment.py - C0302 2073 and 3945 lines; events.py:418 and enrich_biographies.py:734-740 function-attribute state racy - split equipment.py
-- [ ] src/extraction/map_common.py:144,19-21,src/extraction/map_link_source.py:28-30,src/extraction/people.py:36,src/extraction/supplemental_search.py:9 - unused import write_json_with_lock, requests; E402 - fix
-- [ ] src/extraction/map_unit_match.py:80-88,media_classify.py:161,184-186 - _ECHELON_ALIAS identity map dead; _DIAGRAM_WORDS "graph" matches "photograph" (prior only) - word-boundary
-- [ ] src/extraction/openserp_maps.py:388,446,search_external_maps.py:40,supplemental_advanced.py:295,477,supplemental_search.py:329,weather_central.py:276,map_feature_links.py MAX_NEW_DATES_PER_MAP,people.py backfill_people_identity - dead params (image_timeout unused: configured timeout does nothing); MAX_NEW_DATES_PER_MAP unused (no date cap); dead unsafe backfill_people_identity mints new PersonID; dead extract_places/extract_people_groups sync paths; cwd-relative - remove; wire timeout/cap [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
-- [ ] src/ingestion/pdf_html_crosscheck.py:999,pdf_figures.py,merge.py,doc_lifecycle.py,source_metadata.py - type: ignore Optional; C0302 1103/1077 lines; dead load_person, list_dispatchable, build_source_metadata, capture_now_iso - delete/narrow
-- [ ] src/grok_client.py:547-564,512,522,1157-1160,3,1308,423,2134 - CACHE_TYPES unused; BOOK_CACHE_TYPES per instance; load_config x3; fixed batch_requests.jsonl name collides in shared cache_dir; time imported 3 ways; load_dotenv at import; mypy messages typing; C0302 3119 lines - per-batch file name; annotate; split
-- [ ] src/utils/custom_validators.py:121-170,234-253,117,85 - validate_cross_reference reads every JSON per call, relative Path("output"), no encoding, unreachable warning branch; hard-coded date formats and ID-to-dir map (third validation system); validate_ulid false-positives on keys containing - drop or use entity index [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
-- [ ] src/utils/batch_api.py,file_lock.py,entity_index.py,content_source.py,credit_gate.py,batch_rounds.py:250,260,cache_backend.py:193-195,entity_records.py:304 - dead build_name_index_s3(+3 helpers), parse_content_key/_SAFE_TOKEN, current_spend_usd, sanitize_json_response, retrieve_results; W0212 private access; C0302 batch_api 1037 / file_lock 1004 lines; cache_backend get_sub_cache opens sqlite - delete; public accessors; split [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
-- [ ] src/utils/task_marker.py:155,wikimedia_client.py:97-110,round_approval.py:344-345,logger.py:18-23,359,399,job_queue.py:237,open_blocklists.py:212,630-638,473-490 - stale comment (300 vs NOTE_LIMIT 500); re-import os; row_key truncates to 200 chars (collision), phase not validated, approve logs INFO; Logger.trace global monkeypatch, setup_logging clears root handlers (pytest caplog), naive - tidy [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
-- [ ] src/utils/storage.py:113-124,src/utils/referential_integrity.py:449-451,src/utils/operator_rows.py:68-98 - region default "us-east-1" instead of config.get_aws_region; operator_rows reimplements paginated scan, non-object row uncounted - get_aws_region; scan_prefix
+- [ ]  src/ecs_entrypoint.py:145,238,1051,1409,1815,2271,873-874,1827,2062,3457,4782,5186,5808,1260,6854 - TRY400 logger.error without traceback; mypy self._thread None; W0706 dead try/except-raise (1827); shadowing re-imports (4782 shadows get_dynamo_table); read_text without encoding - logger.exception; Optional[Thread]; remove dead handler; encoding="utf-8"
+- [ ]  src/phase3_enrich_data.py:1665 - builtin exit() - sys.exit
+- [ ]  src/phase3_enrich_data.py:136-141,1337 - f-string logging; non-ASCII glyph in log - lazy %s
+- [ ]  src/phase3_enrich_data.py,src/phase3_enqueue_openserp.py,scripts/validate_provenance.py - radon C: main 14, _run_enrichment_steps 13, run_enrichment_step 12, decide 15, _add_chapter 17; late imports openserp_worker.py:32,143 - split; move imports
+- [ ]  src/enrichment/bibliography_resolver.py:1740-1750,3024-3036,3459-3503 - dead try/except around dict assignment and %d prints - delete the try
+- [ ]  src/enrichment/bibliography_resolver.py:2565-2600,325,1248,760,1986,2315,12-36,129-133,230,381,1823,2201,2299 - dead _verify_match (only tests); unused params; mid-module imports and shadowing local import time - delete; hoist
+- [ ]  src/enrichment/award_hall_of_valor.py:22,25,26,fetch_review.py:27-30,514,award_registry.py:93 - unused imports hashlib/threading/time; E402 and re-import; adapter may be None; dead code (is_us_person, person_nationality, get_equipment_wikipedia_image, enrich_all_equipment_wikipedia, _register_content_hash_if_new, reset_budget x2); - delete / add `or ""` [full: tmp/p3review2/reports/code_D1_enrich_a_f.md]
+- [ ]  src/enrichment/openserp_enrichment.py:2117-2280,103-125,3196-3226 - dead search_academic_sources/search_military_awards (awards cached by name only), unused _validate_before_write with private import; max_results=3 hard coded for groups; place sources search runs all name variants - delete/move to scripts; config value
+- [ ]  src/enrichment/hill_geocode.py:139,places_grok_geocode.py:724,814,nara_record_groups.py:119,noaa_weather.py:152,217,223,grokipedia.py:76,openserp_enrichment.py:2156,2174,2178,2721,2838-2840,2966-2968,3136-3138,3401,places_geo.py:99 - mypy/pyright narrowing gaps, TRANSIENT object sentinel, BatchModeCollecting.geocoded attribute hole, unused params, deprecated no-op; dead code (places_geo._is_out_of_theater/_asdict_report/enrich_places_dir/write_geo_report, - typed sentinel; delete [full: tmp/p3review2/reports/code_D2_enrich_g_z.md]
+- [ ]  src/extraction/bibliography.py:108-156,400-404,551-603,718-777,702-715,759 - dead: materialize_bibliography_to_local, _slugify, _load_index, _find_match, backfill_bib_titles, second atomic writer _atomic_write_json bypassing guard - delete
+- [ ]  src/extraction/copyright_calculator.py:154,204-217,264-270 - type: ignore hides death_year None; broad except per-call warning no count; license-change log INFO - restructure; count
+- [ ]  src/extraction/batch_parallel.py:865,1032,1065,1053 - asyncio.get_event_loop() in coroutines; book_name=None typed str - get_running_loop; Optional
+- [ ]  src/extraction/batch_parallel.py,bibliography.py - C0302 2071/1489 lines; ARG001 dead params (batch_parallel 1343,1447,1731,1874,1902,1929); 19-argument _batch_extract, 16-param _process_entity_obj; PLW0603 globals _book_manifest, _people_exclusion_patterns, _WRITER_ID (also MEDIUM - split; spec dataclass [full: tmp/p3review2/reports/code_E1a_extract_a_d.md]
+- [ ]  src/extraction/images.py:129-135,243,src/extraction/enrich_groups.py:148-160,330-345,src/extraction/enrich_places.py:100-135,src/extraction/enrich_biographies.py:437,663 - dead _safe_image_response, _search_grokipedia_place, get_wikipedia_image; wrong return annotation; _ALLIANCE_MAP lacks AUS/NZL/IND/ZAF/NLD/BEL; promoted fields have no _source; dead except pass; unsorted glob slices nondeterministic; - delete/fix [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
+- [ ]  src/extraction/equipment.py:1032-1220,2634-2672,2978,3848,1292,src/extraction/entity_writers.py:79 - dead chain _extract_image_urls_from_page/_extract_media_with_openserp/_run_openserp_search (subprocess ./tools/search_media, query may start with "-"), _equipment_cache_key, _process_equipment_item, backfill_stub_mentions; sha256 x6; - delete dead code before re-enabled [full: tmp/p3review2/reports/code_E1b_extract_e_l.md]
+- [ ]  src/extraction/enrich_biographies.py,equipment.py - C0302 2073 and 3945 lines; events.py:418 and enrich_biographies.py:734-740 function-attribute state racy - split equipment.py
+- [ ]  src/extraction/map_common.py:144,19-21,src/extraction/map_link_source.py:28-30,src/extraction/people.py:36,src/extraction/supplemental_search.py:9 - unused import write_json_with_lock, requests; E402 - fix
+- [ ]  src/extraction/map_unit_match.py:80-88,media_classify.py:161,184-186 - _ECHELON_ALIAS identity map dead; _DIAGRAM_WORDS "graph" matches "photograph" (prior only) - word-boundary
+- [ ]  src/extraction/openserp_maps.py:388,446,search_external_maps.py:40,supplemental_advanced.py:295,477,supplemental_search.py:329,weather_central.py:276,map_feature_links.py MAX_NEW_DATES_PER_MAP,people.py backfill_people_identity - dead params (image_timeout unused: configured timeout does nothing); MAX_NEW_DATES_PER_MAP unused (no date cap); dead unsafe backfill_people_identity mints new PersonID; dead extract_places/extract_people_groups sync paths; cwd-relative - remove; wire timeout/cap [full: tmp/p3review2/reports/code_E2_extract_m_z.md]
+- [ ]  src/ingestion/pdf_html_crosscheck.py:999,pdf_figures.py,merge.py,doc_lifecycle.py,source_metadata.py - type: ignore Optional; C0302 1103/1077 lines; dead load_person, list_dispatchable, build_source_metadata, capture_now_iso - delete/narrow
+- [ ]  src/grok_client.py:547-564,512,522,1157-1160,3,1308,423,2134 - CACHE_TYPES unused; BOOK_CACHE_TYPES per instance; load_config x3; fixed batch_requests.jsonl name collides in shared cache_dir; time imported 3 ways; load_dotenv at import; mypy messages typing; C0302 3119 lines - per-batch file name; annotate; split
+- [ ]  src/utils/custom_validators.py:121-170,234-253,117,85 - validate_cross_reference reads every JSON per call, relative Path("output"), no encoding, unreachable warning branch; hard-coded date formats and ID-to-dir map (third validation system); validate_ulid false-positives on keys containing - drop or use entity index [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
+- [ ]  src/utils/batch_api.py,file_lock.py,entity_index.py,content_source.py,credit_gate.py,batch_rounds.py:250,260,cache_backend.py:193-195,entity_records.py:304 - dead build_name_index_s3(+3 helpers), parse_content_key/_SAFE_TOKEN, current_spend_usd, sanitize_json_response, retrieve_results; W0212 private access; C0302 batch_api 1037 / file_lock 1004 lines; cache_backend get_sub_cache opens sqlite - delete; public accessors; split [full: tmp/p3review2/reports/code_G2_utils_a_h.md]
+- [ ]  src/utils/task_marker.py:155,wikimedia_client.py:97-110,round_approval.py:344-345,logger.py:18-23,359,399,job_queue.py:237,open_blocklists.py:212,630-638,473-490 - stale comment (300 vs NOTE_LIMIT 500); re-import os; row_key truncates to 200 chars (collision), phase not validated, approve logs INFO; Logger.trace global monkeypatch, setup_logging clears root handlers (pytest caplog), naive - tidy [full: tmp/p3review2/reports/code_G3_utils_i_z.md]
+- [ ]  src/utils/storage.py:113-124,src/utils/referential_integrity.py:449-451,src/utils/operator_rows.py:68-98 - region default "us-east-1" instead of config.get_aws_region; operator_rows reimplements paginated scan, non-object row uncounted - get_aws_region; scan_prefix
 
 ---
 
@@ -692,26 +689,27 @@ was verified. *refactor* = only a redesign fixes it. `EP` = `ecs_entrypoint.py`.
 
 ### Owner decisions (2026-11-17)
 
-| # | Decision |
-|---|---|
-| D1 | Maps store appearance links only ("this unit, place and date appear on this map"); no placement or boundary model. |
-| D2 | Places get dated containment (`containedInPlace` with valid_from / valid_to). |
-| D3 | A missing region/country is created with the public `_find_or_create_place`. |
-| D4 | A pending URL find is held in the review queue only, written to no entity JSON until a human approves it. |
-| D5 | Unit/person Wikipedia/Grokipedia images: vision only on images the free Commons-metadata pre-check flags. |
-| D6 | Vision-undecided images go to a separate image-review queue; its UI is TBD. |
-| D7 | Equipment images: photographs only, but any photograph of the named model, whatever the setting or date. |
-| D8 | Grok unreachable at preflight: retry, then stop with an alert. |
-| D8b | No NARA key: leave the archive-path records unresolved for the next run, alert. |
-| D8c | OpenSERP unavailable at start or mid-run: the whole phase stops, stamps nothing, alerts (D8c-3). |
-| D8c-2 | While OpenSERP is down: exit and leave the book queued for the reconcile (retry cap + alert). |
-| D8d | Nominatim unreachable: skip geocoding for the run, stamp nothing, alert. |
-| D9 | No reprocess purge. Grok book results (`books/<book>/...` only, D9-2) expire 10 days after last access; no TTL refresh on snapshot restore (D9-3). |
-| D10 | Release the Phase 3 lock at once on failure. |
-| D11 | NARA not-online UI: two use cases (more human online searches; a College Park research visit). A human-found URL is approved directly (D11-2); visit scans come in through normal intake (D11-3). |
-| V1 | CONFIRMED 2026-11-17: the xAI Batch API answers vision requests. One-request probe (Map IV, pipeline `BatchRequest` JSONL format, `grok-4.3`, 1.3 MB) completed in about 2.5 h with the right answer (`is_map: true`, the map's title, five places on it); the same request live took 3.7 s. |
-| V2 | NARA files are served from `catalog.archives.gov/medialz/` (checked with the catalog API v2, 2026-11-17) and `/medialive/` (seen live 2026-11-22: `digitalObjects[].objectUrl`, HTTP 200, no key, no redirect). |
-| V3 | No live evidence either way; fix the `pending#enrich#` row lifecycle in G1 regardless. |
+
+| #     | Decision                                                                                                                                                                                                                                                                                    |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1    | Maps store appearance links only ("this unit, place and date appear on this map"); no placement or boundary model.                                                                                                                                                                          |
+| D2    | Places get dated containment (`containedInPlace` with valid_from / valid_to).                                                                                                                                                                                                               |
+| D3    | A missing region/country is created with the public`_find_or_create_place`.                                                                                                                                                                                                                 |
+| D4    | A pending URL find is held in the review queue only, written to no entity JSON until a human approves it.                                                                                                                                                                                   |
+| D5    | Unit/person Wikipedia/Grokipedia images: vision only on images the free Commons-metadata pre-check flags.                                                                                                                                                                                   |
+| D6    | Vision-undecided images go to a separate image-review queue; its UI is TBD.                                                                                                                                                                                                                 |
+| D7    | Equipment images: photographs only, but any photograph of the named model, whatever the setting or date.                                                                                                                                                                                    |
+| D8    | Grok unreachable at preflight: retry, then stop with an alert.                                                                                                                                                                                                                              |
+| D8b   | No NARA key: leave the archive-path records unresolved for the next run, alert.                                                                                                                                                                                                             |
+| D8c   | OpenSERP unavailable at start or mid-run: the whole phase stops, stamps nothing, alerts (D8c-3).                                                                                                                                                                                            |
+| D8c-2 | While OpenSERP is down: exit and leave the book queued for the reconcile (retry cap + alert).                                                                                                                                                                                               |
+| D8d   | Nominatim unreachable: skip geocoding for the run, stamp nothing, alert.                                                                                                                                                                                                                    |
+| D9    | No reprocess purge. Grok book results (`books/<book>/...` only, D9-2) expire 10 days after last access; no TTL refresh on snapshot restore (D9-3).                                                                                                                                          |
+| D10   | Release the Phase 3 lock at once on failure.                                                                                                                                                                                                                                                |
+| D11   | NARA not-online UI: two use cases (more human online searches; a College Park research visit). A human-found URL is approved directly (D11-2); visit scans come in through normal intake (D11-3).                                                                                           |
+| V1    | CONFIRMED 2026-11-17: the xAI Batch API answers vision requests. One-request probe (Map IV, pipeline`BatchRequest` JSONL format, `grok-4.3`, 1.3 MB) completed in about 2.5 h with the right answer (`is_map: true`, the map's title, five places on it); the same request live took 3.7 s. |
+| V2    | NARA files are served from`catalog.archives.gov/medialz/` (checked with the catalog API v2, 2026-11-17) and `/medialive/` (seen live 2026-11-22: `digitalObjects[].objectUrl`, HTTP 200, no key, no redirect).                                                                              |
+| V3    | No live evidence either way; fix the`pending#enrich#` row lifecycle in G1 regardless.                                                                                                                                                                                                       |
 
 ### Group 0 - baseline and test harness
 
@@ -733,6 +731,7 @@ Phase 3 once on the restored Phase 2 data as the baseline every later group is c
   `GROK_MODEL` overrides `api.grok.model`.
 
 #### Older backlog - HIGH list
+
 - **[HIGH · data-quality] Wikipedia rate limits became "not found" for every entity type (FIXED 2026-11-06, not yet deployed).**
   Seen in the XChannel-8 dev E2E: every Wikipedia bio lookup after the first got 429 / Retry-After 60. The shared
   pooled session (fetch-provenance migration `5711c48d`, 2026-10-23) retried each 429 three times at the full
@@ -740,53 +739,54 @@ Phase 3 once on the restored Phase 2 data as the baseline every later group is c
   suppression), and groups, equipment and places stamped `wikipedia_checked_at` (never re-fetch). FIX: all 11
   Wikimedia call sites go through `src/utils/wikimedia_client.py` (per-host back-off, polite short waits, TRANSIENT on
   429/403/5xx, records left unstamped), guarded by `tests/test_wikimedia_client.py`. REMAINING:
-    - After deploy, re-queue this run's casualties: people with `enrichment_status=not_found` and
-      `last_enrichment_search=2026-11-06` whose fetch-provenance shows a Wikipedia `RetryError` (Eisenhower, Marshall,
-      Montgomery, Ramsay, Bedell Smith, Leigh-Mallory, Tedder, Bradley, Kirk, Dönitz, Rommel, ...).
-    - Grokipedia hit + Wikipedia rate limited stamps the person `enriched`, so Wikipedia is never tried again for them.
-    - A deterministic parse failure (malformed body, missing key) is now deferred every run instead of negative-cached:
-      add a deferral count or backstop. The same applies to a permanent 403.
-    - A Commons license fetch that fails transiently is stored and positive-cached as `license="unknown"`.
-    - `_extract_media_from_wikipedia` returns no media on TRANSIENT without deferring (pre-existing behaviour).
-    - `scripts/utils/debug_searches.py` calls en.wikipedia.org directly (diagnostic only; the guard scans `src/`).
+  - After deploy, re-queue this run's casualties: people with `enrichment_status=not_found` and
+    `last_enrichment_search=2026-11-06` whose fetch-provenance shows a Wikipedia `RetryError` (Eisenhower, Marshall,
+    Montgomery, Ramsay, Bedell Smith, Leigh-Mallory, Tedder, Bradley, Kirk, Dönitz, Rommel, ...).
+  - Grokipedia hit + Wikipedia rate limited stamps the person `enriched`, so Wikipedia is never tried again for them.
+  - A deterministic parse failure (malformed body, missing key) is now deferred every run instead of negative-cached:
+    add a deferral count or backstop. The same applies to a permanent 403.
+  - A Commons license fetch that fails transiently is stored and positive-cached as `license="unknown"`.
+  - `_extract_media_from_wikipedia` returns no media on TRANSIENT without deferring (pre-existing behaviour).
+  - `scripts/utils/debug_searches.py` calls en.wikipedia.org directly (diagnostic only; the guard scans `src/`).
 - **[HIGH · deploy/CICD] Merge-to-main does NOT rebuild/redeploy the pipeline image — stale `:latest` ran the E2E.**
   Root-caused during the XChannel-8 E2E (2026-10-28): the run produced 0 of the page's ~11 maps + 0 of its 26
   in-document photos (only 5 Wikipedia enrichment images) because the deployed `wwii-pipeline:latest` was
   pushed 2026-10-27 08:59 EDT — HOURS BEFORE M1 (in-doc map links, #587 @14:04) and M2 (embedded images,
   #588 @14:53) merged, so the running pipeline literally lacked the extraction code. The code was on `main`
   but `main` was never rebuilt/pushed after the afternoon merges. THREE fixes (priority order):
-    1. **Deploy-on-merge:** a CI job (or documented post-merge step) that rebuilds + pushes the pipeline
-       image and re-registers the ECS phase task defs when `main` changes — close the merge≠deploy gap.
-       (CI currently runs lint+test on PRs only; it does NOT build/push the Docker image.)
-    2. DONE (2026-11-25) **Pin task defs by image DIGEST, not the mutable `:latest`.**
-       `scripts/image_pin.sh` (sourced by `deploy_all.sh` and the CI `deploy.yml`) gives every stack image
-       parameter `<repo>@sha256:...` (pipeline, openserp, video, clamav; chandra/paddle in
-       `--ocr-standalone`). A build is pushed under a `deploy-<UTC>-<sha12>` tag unique to the run and
-       pinned through it, so a concurrent push that moves `:latest` cannot change the pin; an image the run
-       did not build is pinned from `:latest` and not tagged (a `deploy-` tag left on a live image by a
-       failed run would let the count rule expire it). Right after the stack update,
-       `verify_stack_images` hard-stops unless the stack is `*_COMPLETE` and runs every pin, then
-       `mark_live` moves `live-<env>` onto each pin and drops its `deploy-` tags. The lifecycle policy the deploy now owns per repo: keep the newest 2
-       `deploy-` images (in-flight/failed; chandra is ~17 GB), expire untagged 14 days after push. No rule
-       selects `live-<env>`, so a failed deploy or another env cannot expire a live image; a superseded one
-       becomes untagged and expires. The CI role gains `ecr:DescribeImages` + `ecr:BatchDeleteImage`
-       (not `PutLifecyclePolicy`). Guarded by `tests/test_deploy_image_pin.py`. Rolling back to an older
-       task-def revision is not supported (its image may have expired): redeploy the older commit.
-       Left: two deploys of one env must not overlap (no deploy lock; the later `mark_live` wins and the
-       other image keeps no live tag); the CI path relies on `deploy_all.sh` having set each repo's
-       lifecycle policy once, passes an empty `PipelineImageUri` on a `cloudformation-only` run
-       (pre-existing), and does not re-pin openserp/video; the CI role's `ecr:BatchDeleteImage` on
-       `wwii-*` (no tag-level condition exists) lets a compromised main-branch workflow delete images.
-       Narrow: a build byte-identical to the live image, then a failure between its push and
-       `pin_image` (e.g. the clamav build), leaves the run's `deploy-` tag on the live image until the
-       next successful `mark_live`; two more failed builds in between would let rule 1 expire it
-       (hardening: the drop-if-live check right after the push, or an EXIT trap).
-    3. DONE (task 0.2, `OBSERV pipeline.version sha=<commit>+cfg-<hash>`, built in via `--build-arg GIT_SHA`)
-       **Emit the running git SHA in a startup OBSERV**.
-  NOTE: my first diagnosis ("image from Oct 13") was WRONG — I misread the task-def registeredAt as the image
-  push time; the image is ~1 day old but predates the M1/M2 afternoon merges.
+  1. **Deploy-on-merge:** a CI job (or documented post-merge step) that rebuilds + pushes the pipeline
+     image and re-registers the ECS phase task defs when `main` changes — close the merge≠deploy gap.
+     (CI currently runs lint+test on PRs only; it does NOT build/push the Docker image.)
+  2. DONE (2026-11-25) **Pin task defs by image DIGEST, not the mutable `:latest`.**
+     `scripts/image_pin.sh` (sourced by `deploy_all.sh` and the CI `deploy.yml`) gives every stack image
+     parameter `<repo>@sha256:...` (pipeline, openserp, video, clamav; chandra/paddle in
+     `--ocr-standalone`). A build is pushed under a `deploy-<UTC>-<sha12>` tag unique to the run and
+     pinned through it, so a concurrent push that moves `:latest` cannot change the pin; an image the run
+     did not build is pinned from `:latest` and not tagged (a `deploy-` tag left on a live image by a
+     failed run would let the count rule expire it). Right after the stack update,
+     `verify_stack_images` hard-stops unless the stack is `*_COMPLETE` and runs every pin, then
+     `mark_live` moves `live-<env>` onto each pin and drops its `deploy-` tags. The lifecycle policy the deploy now owns per repo: keep the newest 2
+     `deploy-` images (in-flight/failed; chandra is ~17 GB), expire untagged 14 days after push. No rule
+     selects `live-<env>`, so a failed deploy or another env cannot expire a live image; a superseded one
+     becomes untagged and expires. The CI role gains `ecr:DescribeImages` + `ecr:BatchDeleteImage`
+     (not `PutLifecyclePolicy`). Guarded by `tests/test_deploy_image_pin.py`. Rolling back to an older
+     task-def revision is not supported (its image may have expired): redeploy the older commit.
+     Left: two deploys of one env must not overlap (no deploy lock; the later `mark_live` wins and the
+     other image keeps no live tag); the CI path relies on `deploy_all.sh` having set each repo's
+     lifecycle policy once, passes an empty `PipelineImageUri` on a `cloudformation-only` run
+     (pre-existing), and does not re-pin openserp/video; the CI role's `ecr:BatchDeleteImage` on
+     `wwii-*` (no tag-level condition exists) lets a compromised main-branch workflow delete images.
+     Narrow: a build byte-identical to the live image, then a failure between its push and
+     `pin_image` (e.g. the clamav build), leaves the run's `deploy-` tag on the live image until the
+     next successful `mark_live`; two more failed builds in between would let rule 1 expire it
+     (hardening: the drop-if-live check right after the push, or an EXIT trap).
+  3. DONE (task 0.2, `OBSERV pipeline.version sha=<commit>+cfg-<hash>`, built in via `--build-arg GIT_SHA`)
+     **Emit the running git SHA in a startup OBSERV**.
+     NOTE: my first diagnosis ("image from Oct 13") was WRONG — I misread the task-def registeredAt as the image
+     push time; the image is ~1 day old but predates the M1/M2 afternoon merges.
 
 #### Older backlog - LOW list
+
 - **DONE (task 0.2: `build_scan_push` passes it) [LOW · deploy-provenance] `scripts/deploy_all.sh` doesn't pass `--build-arg GIT_SHA`** so the pipeline image's
   `GIT_SHA` env/label is `unknown` (cosmetic provenance gap; image content is still current main). Pass
   `--build-arg GIT_SHA=$(git rev-parse HEAD)` in `build_scan_push`.
@@ -794,6 +794,7 @@ Phase 3 once on the restored Phase 2 data as the baseline every later group is c
 ### Group 1 - shared foundations (no new Grok features)
 
 What several HIGH items in later groups depend on; MED/LOW items are here when a HIGH needs them.
+
 1. FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `src/utils/pending_queue` reads every scan page via `ddb_scan.scan_prefix`; EP and the trigger use it; the task deletes its own row only on success) - one paginated `pending#` queue module (the next-book / reconcile readers; the task deletes its own
    row only on success, keeps it on failure for the retry; owner D8c-2, V3);
 2. DONE (1.5) deletes reach S3 (the final sync deletes every synced record the phase removed);
@@ -814,6 +815,7 @@ record disappears from S3; two queued books each run exactly once.
 
 Found while answering D1 (should Phase 3 hold when the bibliography merge fails or times out). Tested on the
 `phase2-2026-11-17` bibliography (2,035 records, all at 2.29; current 2.32):
+
 - malformed JSON is silently SKIPPED by the merge (`bibliography._group_bib_files_by_hash`): the file stays an
   unmerged shard every run, no alert;
 - valid JSON of the wrong shape (`mentions` a string/dict or with a non-object item, `title` a number/list,
@@ -826,6 +828,7 @@ Found while answering D1 (should Phase 3 hold when the bibliography merge fails 
   enabled now), not a merge failure. A full local merge of the snapshot takes 8 s: the wait is S3 transfer.
 
 DECIDED (owner 2026-11-25):
+
 - **Two kinds of schema change.** (1) Forward-compatible: brought forward on the fly, before a merge or update,
   by one shared library that walks a record from its version to the current one. (2) Not forward-compatible:
   done only in an upgrade release (especially for production), never on the fly.
@@ -836,6 +839,7 @@ DECIDED (owner 2026-11-25):
 - **D2-Q3:** all entities (the bibliography is the core of the system and the first user).
 
 PLAN (D2):
+
 1. **D2-1** declare every version change once: entity, from -> to, kind (forward / breaking), and for a forward
    step an optional transform (most need none). Today's bibliography steps 2.29 -> 2.30 -> 2.31 -> 2.32 are
    forward with no transform. Extends `src/schemas/schema_contract` (today one exact (from, to) upgrader per
@@ -864,9 +868,9 @@ PLAN (D2):
    Also: retire `schema_contract.register_upgrade` / `_UPGRADES` / `read_for_update`'s best-effort path once
    their readers (file_lock._version_status, the people/places/equipment/dates/weather/groups extractors,
    batch_parallel, enrich_write) move to `bring_forward` (slice A built it, 2026-11-25).
-D1 itself (hold or continue on a merge failure/timeout) is decided after D2: with D2-3 a content problem no
-longer fails the merge, so what is left is an outage (S3 error, task killed).
-7. **D2-7** PARTLY FIXED IN CODE, NOT YET VALIDATED (2026-11-25, slice C): the dedup auto-merge
+   D1 itself (hold or continue on a merge failure/timeout) is decided after D2: with D2-3 a content problem no
+   longer fails the merge, so what is left is an outage (S3 error, task killed).
+8. **D2-7** PARTLY FIXED IN CODE, NOT YET VALIDATED (2026-11-25, slice C): the dedup auto-merge
    (`merge.load_for_merge`, a per-group handler in `ecs_entrypoint._auto_merge_group`) and the Dedup Review UI
    merge (`dedup_ui_handler._load_group_for_merge` -> 422) bring every record forward first; a wrongly shaped
    incoming mention list now warns `entity_records.mention_skipped`. STILL OPEN: the Phase 2 person merge
@@ -875,16 +879,15 @@ longer fails the merge, so what is left is an outage (S3 error, task killed).
    Original: every merge path uses `bring_forward` on both records before merging; a record that fails is kept out
    of that merge with an alert, the rest continues. Found 2026-11-25 (same wrong shapes, real records):
    - dedup auto-merge (`dedup.merge.merge_generic`, people / units / places / equipment) RAISES when the primary's
-     `event_mentions` or `aliases` is not a list or a record file is a JSON list; `ecs_entrypoint
-     ._auto_merge_entity_type` has no handler, so the dedup step stops partway (later entity types unmerged, the
+     `event_mentions` or `aliases` is not a list or a record file is a JSON list; `ecs_entrypoint ._auto_merge_entity_type` has no handler, so the dedup step stops partway (later entity types unmerged, the
      run timestamp not recorded): add a per-group handler too;
    - the Phase 2 person merge (`people._merge_person`) raises when the existing person's `event_mentions` is
      not a list (the chapter's extraction gets the error; not traced further);
    - the Dedup Review UI merge catches it (the reviewer gets a 500);
    - a wrongly shaped INCOMING `event_mentions` is skipped by `entity_records.merge_mentions`: the merge
      succeeds and that record's mentions are lost silently (alert instead).
-   Already listed elsewhere: the manual merge scripts write raw JSON (Group 4 "Merge scripts"), the concurrent
-   last-writer-wins writes (gap 28, the dates index), equipment find-or-create not locked across tasks.
+     Already listed elsewhere: the manual merge scripts write raw JSON (Group 4 "Merge scripts"), the concurrent
+     last-writer-wins writes (gap 28, the dates index), equipment find-or-create not locked across tasks.
 
 #### Dedup review releases books one by one, not a whole-corpus run (owner 2026-11-25, D26) - BUILT 2026-11-30 (see PHASE3_DECISIONS.md)
 
@@ -893,6 +896,7 @@ gate blocks and the book is NOT queued for Phase 3 (`ecs_entrypoint`, after `_ph
 complete" in the Dedup Review UI (`dedup_ui_handler._mark_complete`) publishes `dedup_complete`, and the trigger
 (`trigger_handler._route_topics`) starts ONE Phase 3 task with no book: every book's data, every step, the per-book
 provenance validation skipped ("no BOOK_NAME"). Plan:
+
 1. **D26-1** a book stopped by the dedup gate goes on the Phase 3 queue (`pending_queue`), held with a new reason
    `dedup_review`.
 2. **D26-2** "Mark complete" releases the `dedup_review` holds; each book runs as its own named Phase 3 run through
@@ -902,8 +906,8 @@ provenance validation skipped ("no BOOK_NAME"). Plan:
    the merged-away file is replaced by the survivor in every book manifest that lists it. Today a book's scoped
    Phase 3 download (`_get_book_entity_files`) lists the deleted file (a `download.file_missing` error) and never
    gets the survivor. Cover the auto-merge, the Review UI merges and the bibliography merge.
-Tests: two books with a cross-book duplicate: review merges it, "Mark complete", each book runs once, each run sees
-the surviving record.
+   Tests: two books with a cross-book duplicate: review merges it, "Mark complete", each book runs once, each run sees
+   the surviving record.
 
 #### Per-book concurrency: one writer per shared record, then switch it on (owner 2026-11-25, D27)
 
@@ -930,6 +934,7 @@ shared record (a unit or place two books mention) takes that record's lock, one 
 
 DECIDED: an automatic merge needs an EXACT match; a similar one goes to the Dedup Review UI to approve or deny
 (extend the UI for it). **What "exact" means (D3-Q1, owner 2026-11-25; keep adding rules as cases come up):**
+
 - exact: the same text ignoring letter case, whitespace and markdown emphasis (`*`, `_`, backticks);
 - NOT exact (review): transliteration (Dönitz / Doenitz / Donitz), the canonical unit key (a written-out vs
   abbreviated unit name), any similarity ratio, any abbreviation or synonym ("mtg" / "meeting",
@@ -952,6 +957,7 @@ Anlagen" (the diary and its annexes), "Memo King and Marshall for President 10 J
 file Bolero" (another file location: another NARA reference), "below ch III" twice (a cross-reference, not a
 work).
 PLAN:
+
 1. **D3-1** FIXED IN CODE, NOT YET VALIDATED (2026-11-25, slice B: `bibliography._near_title_candidates` writes
    `output/review/bibliography_merge_review.json`; nothing is merged by similarity; identical normalized titles still
    merge, rule question (a)) bibliography: remove the near-title
@@ -1021,8 +1027,10 @@ PLAN:
      near-title candidate search is O(n^2) over ~2,000 groups (time it).
 
 #### Resilience tasks added 2026-11-18 (owner: "deferred yes, dropped never")
+
 Owner rule: no outage loses a book. After Grok funds, an AZ or AWS networking come back, the work
 continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c.
+
 - **1.2b - defer, never drop.** Past the attempt cap `pending_queue.claim_attempt` deletes the
   `pending#enrich#<book>` row (task 1.2), so the book is never picked up again. Instead keep the row
   as `deferred` with its cause: `funding` and `connectivity` use no attempt and resume automatically
@@ -1030,6 +1038,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   `scripts/resume_book.sh <book>` (or all deferred books). Preflight aborts do not count as attempts
   (owner decision 4(b)). The reconcile launches nothing while a funding or connectivity check fails.
 - **1.2b follow-ups (from review, 2026-11-18):**
+
   - DONE (1.2e) - repeated auto-resume is capped: `connectivity` deferrals are counted
     (`connectivity_stops`); past `queue.max_connectivity_deferrals` (24) the book is held
     `failure`; `resume_book.py` resets the count. `funding` is not capped (it stops before spend).
@@ -1057,19 +1066,21 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   sync (`SYNC_INTERVAL` 120 s) is redone, and `_reset_openserp_searched` runs at every Phase 3 start,
   clearing "searched" on every person/equipment record with no images and no awards, so each resume
   repeats those searches. That reset cannot tell three outcomes apart; owner rules (2026-11-18):
+
   1. OpenSERP found nothing: log it for later review (entity ID, query), mark searched, move on.
   2. Grok rejected every candidate: log it with the Grok prompt, the candidates, the verdicts, model
      and RequestID (the prompt may need revising), mark searched, move on.
   3. Grok failed: handled by the shared Grok client library and resubmitted; never treated as a NO.
-  Then delete `_reset_openserp_searched`; the existing 90-day re-search gate stays. Also check every
-  other step's skip logic; test that a run killed midway resumes with no repeated Grok or OpenSERP
-  work. Review log: JSONL in S3 (one prefix per book), written through the shared S3 writers.
+     Then delete `_reset_openserp_searched`; the existing 90-day re-search gate stays. Also check every
+     other step's skip logic; test that a run killed midway resumes with no repeated Grok or OpenSERP
+     work. Review log: JSONL in S3 (one prefix per book), written through the shared S3 writers.
 - **1.2d built (2026-11-18):** each OpenSERP entity search is traced (queries: results / empty
   / error; Grok verdicts with prompt and model); `search_outcome` decides: empty / excluded /
   rejected -> appended to `output/review/openserp_misses/<book>/<date>-<task>.jsonl` (synced to
   S3) and marked searched; OpenSERP unavailable (a query errored) -> NOT marked;
   `_reset_openserp_searched` deleted; people are searched and written one at a time. Phase 3
   resume inventory of the other steps (review 2026-11-18) - fix in each step's group:
+
   - DONE (2026-11-20, owner: "record empty responses for archive.org, gutenberg, Amazon")
     bibliography_resolve re-asked archive.org / Gutendex the same question every run: every
     candidate search, the archive.org metadata fetch and the OpenSERP Gutenberg search now go
@@ -1109,6 +1120,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   OpenSERP verifiers call raw `chat_completion` and parse the text themselves
   (`src/enrichment/openserp_enrichment.py` `_verify_result`, `_verify_results_batch`,
   `_parse_batch_verdicts`):
+
   - a reply that does not start with "YES" becomes NO and is **cached for 90 days**, so a malformed
     reply is a permanent-looking rejection, never resubmitted;
   - in the batch path an unparseable reply gives `[]`, every result becomes NO, and each NO is
@@ -1116,33 +1128,33 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
     the raw malformed reply is also cached by the client under `openserp_verify_batch`;
   - after the client's retries are spent, the error is a NO, and the record is still marked searched
     (`openserp_enrichment.py:1496`), so only the start-of-run reset retries it.
-  Fix (DRY): verify through `extract_json` (JSON verdict array: repair, re-ask), cache only real
-  verdicts, never cache or mark searched on a failure; a Grok outage follows D8 (retry, then stop
-  with an alert) and defers the book `connectivity` (1.2b). Belongs with Group 2 batching of these
-  calls. Check the other Phase 3 callers of raw `chat_completion` for the same pattern.
-  **Built (2026-11-18):** the shared client now stops the run when its retries are used up on an
-  outage (`grok_models.GrokUnreachable`: network, timeout, 5xx, 429) or xAI refuses for credit
-  (`GrokFundsExhausted`); both are run-stopping like a missing model, `stop_cause.run_main` maps
-  them to exit 81/80 in phase2/phase3, and the wrapper defers the book (1.2b). This fixes the
-  outage case for EVERY Grok caller at once. The OpenSERP verifiers use `extract_json` and raise
-  `VerifyFailed` on no usable verdict (not cached, entity left unsearched). Optional requests
-  (book_metadata) catch the stop and go on; a transient stop expires after 5 min in long-lived
-  processes. Still to do, per step group: the other Phase 3 raw `chat_completion` callers parse
-  text themselves - check each for a malformed answer being taken as an answer. DONE
-  (2026-11-20): one-word verdicts go through `src/utils/grok_choice.ask_choice` (first word must
-  be a choice; otherwise the cached reply is evicted - `GrokClient.evict_completion` - and asked
-  once more, then the caller's safe default) in image_place_link, link_relevancy, fetch_review
-  (exclude scope), title_memberships and the four bibliography verifies (`_ask_yes`); the three
-  Grok geocoders share `places_grok_geocode.ask_geocode` (a Grok error is transient, an
-  unreadable reply is evicted, re-asked, then left retriable - never `geocode_not_found`, and
-  not counted as a geocoder outage). Cache keys are unchanged (no answers re-paid). Was:
-  `extraction/image_place_link.py:82`, `extraction/link_relevancy.py:82`,
-  `enrichment/fetch_review.py:253`, `enrichment/hill_geocode.py:124`,
-  `enrichment/places_grok_geocode.py:529`, `enrichment/situational_geocode.py:338`,
-  `enrichment/bibliography_resolver.py:1114,1900,1942,2014`, `extraction/title_memberships.py:238`.
-  The OpenSERP SQS worker keeps the message and pauses 5 min on a Grok stop. Mid-run only a 402
-  stops for funding (a 403 that merely says "credit" is an ordinary error); funding deferrals are
-  capped too (`queue.max_funding_deferrals`, 72). Left for 1.2f (review findings):
+    Fix (DRY): verify through `extract_json` (JSON verdict array: repair, re-ask), cache only real
+    verdicts, never cache or mark searched on a failure; a Grok outage follows D8 (retry, then stop
+    with an alert) and defers the book `connectivity` (1.2b). Belongs with Group 2 batching of these
+    calls. Check the other Phase 3 callers of raw `chat_completion` for the same pattern.
+    **Built (2026-11-18):** the shared client now stops the run when its retries are used up on an
+    outage (`grok_models.GrokUnreachable`: network, timeout, 5xx, 429) or xAI refuses for credit
+    (`GrokFundsExhausted`); both are run-stopping like a missing model, `stop_cause.run_main` maps
+    them to exit 81/80 in phase2/phase3, and the wrapper defers the book (1.2b). This fixes the
+    outage case for EVERY Grok caller at once. The OpenSERP verifiers use `extract_json` and raise
+    `VerifyFailed` on no usable verdict (not cached, entity left unsearched). Optional requests
+    (book_metadata) catch the stop and go on; a transient stop expires after 5 min in long-lived
+    processes. Still to do, per step group: the other Phase 3 raw `chat_completion` callers parse
+    text themselves - check each for a malformed answer being taken as an answer. DONE
+    (2026-11-20): one-word verdicts go through `src/utils/grok_choice.ask_choice` (first word must
+    be a choice; otherwise the cached reply is evicted - `GrokClient.evict_completion` - and asked
+    once more, then the caller's safe default) in image_place_link, link_relevancy, fetch_review
+    (exclude scope), title_memberships and the four bibliography verifies (`_ask_yes`); the three
+    Grok geocoders share `places_grok_geocode.ask_geocode` (a Grok error is transient, an
+    unreadable reply is evicted, re-asked, then left retriable - never `geocode_not_found`, and
+    not counted as a geocoder outage). Cache keys are unchanged (no answers re-paid). Was:
+    `extraction/image_place_link.py:82`, `extraction/link_relevancy.py:82`,
+    `enrichment/fetch_review.py:253`, `enrichment/hill_geocode.py:124`,
+    `enrichment/places_grok_geocode.py:529`, `enrichment/situational_geocode.py:338`,
+    `enrichment/bibliography_resolver.py:1114,1900,1942,2014`, `extraction/title_memberships.py:238`.
+    The OpenSERP SQS worker keeps the message and pauses 5 min on a Grok stop. Mid-run only a 402
+    stops for funding (a 403 that merely says "credit" is an ordinary error); funding deferrals are
+    capped too (`queue.max_funding_deferrals`, 72). Left for 1.2f (review findings):
   - DONE (2026-11-20) the client's wall-clock deadline raises `requests.Timeout` (shared retries,
     then `GrokUnreachable`); it also really returns at the deadline now (the old `with` pool
     waited for the hung thread on exit). Accepted cost (LOW): a request abandoned at the deadline
@@ -1194,6 +1206,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   archive.org not answering is not cached as NOT_FOUND; a Nominatim outage is never replaced by
   an LLM-guessed coordinate and 5 transient places in a row stop geocoding for the run with an
   alert (D8d). Remaining, from the 2026-11-18 inventory:
+
   - DONE (owner 2026-11-18) - a step that raised no longer finishes the book: Phase 3 exits 82
     (`stop_cause.EXIT_STEP_FAILED`, an ordinary counted failure: the book stays queued and is
     retried, attempt-capped, saved work kept) or 83 when the cause was data corruption
@@ -1285,7 +1298,6 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   trigger checks it before the launch and leaves the book queued.
   The balance formula is verified on one answer (2026-11-18); re-check it around the 11th, when
   the month's spend posts to the ledger.
-
 - **1.1e - hold Grok launches while credit is low.** DONE (owner 2026-11-18,
   `src/utils/credit_hold`, `lambda_handlers/credit_check.py`). The trigger Lambda (outside the VPC,
   no NAT) asks the `<env>-wwii-credit-check` Lambda (the only Lambda allowed the management key;
@@ -1310,6 +1322,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   low concurrency quota).
 
 #### Task 1.1 follow-ups (found in review, 2026-11-18)
+
 - **DONE (2026-11-19) MED - an alert from a task that has no network path is lost.** A stop alert
   the task cannot deliver is left on its stop marker (`unsent_event` / `unsent_note`, through the
   DynamoDB gateway endpoint) and the trigger relays it as `phase.task_alert_relayed` when ECS
@@ -1413,6 +1426,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   the wait for an operator re-run (or downgrade the repeat).
 
 #### Step: EP run_phase preflight (PHASE3_MAP §1 "ECS wrapper") (moved here from Group 4)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: credits, key and NAT-never-ready aborts call `_alert_phase_stopped`) - **MED - three of the four preflight aborts send no alert.** Credits depleted, invalid API key
   (`EP:820-829`) and NAT never ready (`EP:715-729`) are a `logger.error` and `sys.exit(1)`. No
   `observe`/`publish_alert`, no CloudWatch metric filter matches them (the filters in
@@ -1424,6 +1438,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   the other three through the same alert path (`phase2-complete`, both channels).
 
 #### Step: EP post-sync steps, on success (PHASE3_MAP §1 "ECS wrapper") (moved here from Group 14)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: the `Limit=100` scans are gone; all four readers use the paginated `pending_queue`) - **HIGH - the "next book" lookups miss queued books.** `_get_next_pending_book` and
   `_get_next_pending_enrich` (`EP:2543`, `EP:2564`; `Limit=100` at `EP:2552`, `EP:2573`) `scan` with `Limit=100` and a `FilterExpression`. In
   DynamoDB `Limit` caps the items READ before the filter, and there is no pagination, so only the first
@@ -1441,6 +1456,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   (both channels).
 
 #### Step: EP failure path (PHASE3_MAP §1 "ECS wrapper") (moved here from Group 14)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: wrapper exception, SIGTERM and nonzero exit all alert; a hard kill without SIGTERM relies on the trigger's relay, not verified) - **MED - a stopped or crashed task sends no failure notice.** Paths 2, 3 and 4 never call
   `_notify_failure`: a Spot interruption of Phase 3 (path 3, apart from the watchdog, which notifies
   before it signals) or a wrapper exception (path 4) leaves the book unfinished with no alert (the
@@ -1458,6 +1474,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   `phase3: failed`.
 
 #### Step: EP _download_inputs (PHASE3_MAP §1 "What EP _download_inputs does") (moved here from Group 4)
+
 - **MED - a failed bibliography reconcile is silent, and Phase 3 then runs on unmerged shards.**
   `_reconcile_bibliography_full_corpus` (dedup step at the end of Phase 2, `EP:2883`) catches every
   exception and only `logger.warning`s it (`EP:2935`): no OBSERV event, no SNS alert. It has already
@@ -1469,11 +1486,13 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   Verified in code; no failure observed in live logs.
 
 #### Step: places hierarchy and link_parent_places (PHASE3_MAP §4.2) (moved here from Group 6)
+
 - **DONE (1.10: it stamps by directory since 2026-11-06; now `entity="places"` explicitly, and a refused write is not counted as linked) - LOW - the write does not stamp metadata.** `write_json_with_lock(pf, data)` (`places.py:639`) passes
   no `entity`, so `_last_updated` / `_schema_version` are not refreshed (the geocode writer does both);
   incremental change detection misses the change.
 
 #### Step: intra_corpus_links (PHASE3_MAP §1 step table) (moved here from Group 9)
+
 - **DECISION (owner 2026-11-17): HyperWar volumes and their PDFs are trusted sources.** A cited
   HyperWar volume (HTML or its PDF) is queued for ingestion with no URL Grok check and no human URL
   review; it is the one exception to the "every URL to review" rule. Trust is at the source level only:
@@ -1490,6 +1509,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
     - {name: hyperwar, match: "ibiblio.org/hyperwar/", forms: [html, pdf]}
     - {name: nara, match: ["catalog.archives.gov/id/", "catalog.archives.gov/medialz/"]}
   ```
+
   Adding a site is a config edit (no code change), logged at run start. NARA's digital objects are served
   from the same host, `catalog.archives.gov/medialz/...` (verified 2026-11-17 with the catalog API v2:
   `digitalObjects[].objectUrl`, HTTP 200, no redirect). Rules for every entry:
@@ -1524,7 +1544,6 @@ of `output/` and `artifacts/` except `-parsed.json`, final flush in `stop()`) an
   runs one task at a time.
 - The map-as-source files in `contentrepository/` are outside `output/` and never uploaded; see the
   map-vision step above.
-
 - **DONE (1.5, 2026-11-18: `ecs_entrypoint._removed_downloads` - every entity record this task downloaded or background-uploaded and the phase removed locally is deleted from S3 at the final sync; one that another task rewrote in S3 after this task synced it (ETag from the listing, else LastModified) is kept and alerted; removals are snapshotted before the final uploads, so a SIGTERM sync never deletes a record whose replacement is not uploaded; more than max(50, 5%) removals delete nothing and alert `sync.mass_delete_refused`; S3 versioning keeps deletes restorable) - HIGH - a file Phase 3 deletes locally is never deleted from S3.** `track_deletion` (`EP:209`) is the
   only way to fill `_deleted_keys`, which `_final_sync` deletes from S3 (`EP:3550`), and it has no callers
   (trace_path: 0). Phase 3 case: `bibliography_resolve` moves each `not_citation` record to
@@ -1537,6 +1556,7 @@ of `output/` and `artifacts/` except `-parsed.json`, final flush in `stop()`) an
   both), so `_final_sync` removes the key.
 
 #### Carried over from PHASE3_MAP.md §6 (found by the 2026-11-17 documentation review) (moved here from Group 11)
+
 - **DONE (1.2f slice 1, D8c) - HIGH (was gap 1) - An unreachable OpenSERP is silent.** It now stops the phase with an alert. A start timeout or error only logs a
   warning (`EP:781-783`), and every driver then fails the `/health` probe, logs one warning and returns
   0 (`OE:1428-1436`). The steps report `status=ok enriched=0`, no `openserp.anomaly` fires (nothing was
@@ -1556,6 +1576,7 @@ of `output/` and `artifacts/` except `-parsed.json`, final flush in `stop()`) an
   Whether entity-level Phase 3 calls need an equivalent is an owner decision.
 
 #### 2.4 URL-sourced enrichment + dedup (from section 2)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `src/utils/result_dedup.dedup_entity` on the central write path; mention lists excluded by design; a dedup crash is swallowed silently at `file_lock.py:307`) - **[HIGH · data-quality] Centralized JSON result de-duplication.** Add
   `src/utils/result_dedup.py::dedup_entity(data, entity)` at the ONE central write path, driven by a
   per-schema DEDUP_FIELDS declaration: URL arrays dedup on `url_hygiene.clean_url`, mentions on
@@ -1605,19 +1626,23 @@ requests through the same queue (V1: accepted; the first run confirms).
 live, rounds logged.
 
 #### Step: in_doc_map_links, image_map_vision (PHASE3_MAP §4.4) (moved here from Group 8)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: vision requests queue under `batch_mode`; `_vision_depicted` re-raises `BatchModeCollecting`) - **LOW - the map-as-source vision request is never batched.** `_vision_depicted` (`map_link_source.py:61`)
   makes one live `extract_json_with_image` call per map, up to `max_recycled_per_doc` (50) per document.
   `image_map_vision` and the tier-3 `maybe_vision_classify_map` are also one live request per image.
 
 #### Step: link_asset_review (PHASE3_MAP §1 step table, §4.4) (moved here from Group 9)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `link_relevancy` treats `BatchModeCollecting` as not answered yet) - **LOW - not batched** (`_grok_link_relevant` is one live request per link); covered by the batching
   entry.
 
 #### Step: equipment_images (PHASE3_MAP §4.5) (moved here from Group 13)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `equipment_images`, `image_captioner`, `image_map_vision` handle `BatchModeCollecting`) - Vision requests are one live call per image and are not batched (covered by the batching entry: vision
   calls bypass `batch_mode`). Up to 20 downloads per record, until 3 are verified.
 
 #### Wikipedia / Grokipedia footnote links (owner question 2026-11-17) (moved here from Track P)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: the relevance paths handle `BatchModeCollecting`; OpenSERP verify queues) - **Batching (owner rule): every Grok relevance request on these paths is batched.** The shared
   helper collects candidates (URL, entity ULID, context) across the step and submits them through the
   xAI Batch API path (`src/utils/batch_api.py` `BatchCollector`, as `GrokClient(batch_mode=True)`
@@ -1632,6 +1657,7 @@ live, rounds logged.
 #### Cross-cutting: batch every Phase 3 Grok request (owner 2026-11-17)
 
 - STALE (audit 2026-11-25: `_run_batch_rerun` no longer exists; `phase3_enrich_data._run_batch_rounds` loops every step; text below kept for the validation) - **What is and is not covered today with `--batch`** (PHASE3_MAP §5):
+
   - Re-run against the batch answers: people_groups, places, `link_parent_place_ids`, bibliography,
     bibliography_resolve, equipment_images (`P3:_run_batch_rerun`).
   - Not re-run, so their queued answers are never applied: geocode's Grok fallback, the OpenSERP group
@@ -1644,10 +1670,10 @@ live, rounds logged.
     (`:1640-1652`) so they queue too, provided the xAI Batch API accepts image inputs (verify first).
 - Every step gets the same OBSERV lines Phase 2 has for batch (collected, submitted, answered live
   under the threshold, rounds) and an actionable alert when `max_rounds` is reached.
-
 - **HIGH *refactor* - DECISION: Phase 3 Grok requests are batched by default, through the existing
   batch machinery (DRY) and the existing small-batch rule.** Today `batch.phase3: false`
   (`config.yaml:97`), so every Phase 3 request is live. Reuse, do not rebuild:
+
   - **Collect:** `GrokClient(batch_mode=True)` queues a cache miss and raises `BatchModeCollecting`
     (`src/grok_client.py:1649`, `:1710-1744`).
   - **Submit and the under-50 rule:** `GrokClient.submit_batch` (`:750`) answers fewer than
@@ -1662,6 +1688,7 @@ live, rounds logged.
     only new requests.
 
 #### Carried over from PHASE3_MAP.md §6 (found by the 2026-11-17 documentation review) (moved here from Group 11)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `openserp_enrichment` re-raises `BatchModeCollecting`, releases the URL claim, caches no REJECT) - **HIGH (was gap 5) - Batch mode with OpenSERP is wrong.** In `--batch` the verify calls are queued,
   read as NO, cached as `REJECT` for 90 days, and the entities are stamped searched. `_run_batch_rerun`
   does not re-run OpenSERP or geocoding (PHASE3_MAP.md §5). Latent while `batch.phase3` is false.
@@ -1670,6 +1697,7 @@ live, rounds logged.
   as `images`, once for the patch) because search results are not cached.
 
 #### Older backlog - HIGH list
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `batch_api.align_by_request_id`; positional pairing refused; `result_unmapped` alerts) - **[HIGH · data-loss · BATCH MODE] Batch places (and likely any entity) silently dropped by the positional result-mapping desync.**
   Overnight batch run (XChannel-8 2026-10-30): places persisted 0 while SYNC mode got 96. EVIDENCE: the cached batch
   places response is VALID JSON with 8 sub-events x 119 place objects (Grok extracted them fine); yet 0 persisted AND
@@ -1694,6 +1722,7 @@ The Phase 2 task submits its Grok batch and then polls it IN-TASK (`batch_api.po
 task died mid-poll, before `_enqueue_from_metrics`, so the batch had NO `batch_job#` record and NO
 metrics file: orphaned (recovered by hand from `diagnostics/cache/<book>/batch_requests.jsonl` + the
 `cachekey.submit` log lines). Long waits are pure Spot exposure and idle compute.
+
 - **Hand-off:** past a 90-minute in-task budget (`BATCH_INTASK_MAX_MIN`, default 90 - owner
   2026-11-10: batches often answer in ~61 min, and up/down churn is to be avoided), write the
   metrics file (`submitted_request_ids` in order) and a `pending` `batch_job#`,
@@ -1831,7 +1860,7 @@ rejected item stays rejected; an approved item starts Phase 0.
     find to `contentrepository/_system/<title>/fetchfind-<id>.html`. The trigger routes `.html` to the
     Phase 0 convert task (`lambda_handlers/trigger_handler.py:898`), with the global content-hash
     dedup first. The slug is `fetchfind-<id>` (`book_slug`, filename stem), so it is immutable.
-  Gaps to close for OpenSERP finds:
+    Gaps to close for OpenSERP finds:
   - **The page itself is not kept.** `_find_content_bytes` (`fetch_review.py:397`) submits the file at
     `quarantine_path` / `retrieved_path`; only `source_retrieval` sets one (`source_retrieval.py:193`).
     `url_fetch.fetch` keeps no bytes, so an approved OpenSERP find would submit only the provenance stub
@@ -1855,6 +1884,7 @@ rejected item stays rejected; an approved item starts Phase 0.
 #### OpenSERP: keeping bad URLs out and re-checking good ones (owner question 2026-11-17)
 
 What exists (verified in code; no OpenSERP keys are in DynamoDB yet, Phase 3 has not run on this data):
+
 - Per-URL verdict, 90 days: `process_positive_url` (`OE:808`) checks `openserp_url_verdict` first
   (`_url_verdict_cached`, `OE:763`). `REJECT` (Grok said not relevant, or the page could not be
   fetched/summarized) returns at once; a cached summary is reused without a new request.
@@ -1869,6 +1899,7 @@ What exists (verified in code; no OpenSERP keys are in DynamoDB yet, Phase 3 has
 - OpenSERP search responses themselves are not cached; a re-searched entity sends every query again.
 
 Findings:
+
 - **DONE (Group 3 step I, 2026-11-23; closed 2026-11-24) - HIGH - a page approved for one entity is attached to other entities without being checked.**
   Fixed by the (URL, entity) relevance key below (`test_one_entitys_no_is_not_another_entitys_answer`); a cached
   summary is reused only after this entity's own relevance verdict. Original finding: Both
@@ -2099,6 +2130,7 @@ Findings:
   adding it.
 
 #### Step: link_asset_review (PHASE3_MAP §1 step table, §4.4) (moved here from Group 9)
+
 - **DONE (2026-11-20; once-per-link since 1.2f, now through `src/utils/find_queue.enqueue_find`, tests in
   `tests/test_m4_link_assets.py`, `tests/test_find_queue.py`) HIGH - every Phase 3 run queues the same links again.** Each enqueue is a new event with a new ULID
   (`fetch_provenance.record_fetch_event`, key `fetchevent#<ulid>`); nothing checks for an existing
@@ -2114,6 +2146,7 @@ Findings:
   entry; the fix goes into `should_enqueue_link`).
 
 #### Wikipedia / Grokipedia footnote links (owner question 2026-11-17) (moved here from Track P)
+
 - **Same rule for every URL finder** (OpenSERP, Archive.org, Gutenberg, Grok LLM
   search, map URLs, footnote links): Grok judges relevance first, a positive verdict goes to the
   URL-review queue, a human approves, approval submits to Phase 0. One shared helper does the
@@ -2155,12 +2188,14 @@ Findings:
     approved finds (or mark the pending ones).
 
 #### Older backlog - LOW list
+
 - STALE (audit 2026-11-25: `fetch_review._find_content_bytes` no longer reads a local file from a queue item; `find_pages.load` checks the checksum) - **[LOW · security-hardening · phase3 review follow-up 2026-11] `fetch_review._find_content_bytes` containment-root
   check** — the read is now 25 MiB-capped (PR #712) and the stored `quarantine_path` is basename-normalized at the write
   side (`source_retrieval.py` uses `Path(urlparse(url).path).name`), so traversal risk is LOW. Defense-in-depth: add a
   `p.resolve()`-under-quarantine-dir assertion in case a future caller stores an unsanitized path into the event.
 
 #### 2.1 OpenSERP redesign (the measured CPU bottleneck — 98.7%) (from section 2)
+
 - **[TODO · owner 2026-11-04 · DESIGN] Web interface to SUBMIT and REVIEW sources - both what
   Phase 3 finds AND new documents / sites (a PDF, a scan, a transcription site, an archive
   collection) that a user or operator brings - the path for expanding the knowledge base WITH
@@ -2180,6 +2215,7 @@ Findings:
   review decisions are stored (versioned, auditable).
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
+
 - **[HIGH · feature] Acquire + process positively-verified source documents (NARA / archive.org /
   OpenSERP).** Download the document, preserve the original under `source/` (existing Glacier-IR
   lifecycle), convert via Phase 0, process via Phase 1→3; the record flips `held_unprocessed` →
@@ -2191,6 +2227,7 @@ Findings:
   acquisition doesn't re-spend a query; add an OBSERV counter.
 
 #### 2.4 URL-sourced enrichment + dedup (from section 2)
+
 - **[HIGH · provenance] URL-sourced enrichment + 90-day URL registry — FINISH wiring.**
   `url_hygiene.py` + `url_registry.py` DONE (SSRF-safe clean_url, DynamoDB `url#{sha256}` 90-day TTL),
   and `enrich_places.py` is PARTIALLY wired (`should_fetch_content` + register). REMAINING: wire the
@@ -2256,7 +2293,6 @@ tries, abort if never ready) -> `_clear_title_cache_if_reprocess` -> `_load_secr
   2026-11-17: skip geocoding for that run (places stay un-geocoded, are not stamped as attempted, and are
   retried next run) with one actionable alert; the Grok fallback is used only for places Nominatim answered
   but could not locate.
-
 - **LOW - "preflight unverified" proceeds even when Grok is unreachable.** Any exception other than the
   ones above is `OBSERV preflight.unverified status=warn` and the phase goes on (`EP:844-852`). Live: Phase 2
   logged it with a connection error to `api.x.ai` on 2026-11-12 and 2026-11-14, right after NAT reported
@@ -2339,12 +2375,14 @@ tries, abort if never ready) -> `_clear_title_cache_if_reprocess` -> `_load_secr
   `bib_<hash>.json`) would remove the reconcile pass, the barrier, the run marker and the wait.
 
 #### Carried over from PHASE3_MAP.md §6 (found by the 2026-11-17 documentation review) (moved here from Group 11)
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `_reset_openserp_searched` is gone; `openserp_worker` honours the recheck window) - **MED (was gap 6) - `_reset_openserp_searched` defeats the 90-day gate.** People and equipment with
   no hit are searched again on every Phase 3 task (`EP:3583`). Grok verdicts are cached but the queries
   are not, so each repeat pays the 5 s sleep per query. It also writes with `write_text`, outside
   `write_json_with_lock` and its schema guard.
 
 #### Older backlog - HIGH list
+
 - **[LOW · verify] Phase-3 reconcile barrier fix (run-id marker) is unverified on AWS.**
   Fixed in code (empty `BOOK_NAME` key; freshness by run_id marker `manifests/reconcile_complete/_run.json`). Confirm on the
   next dev E2E: Phase 3 logs `reconcile.barrier_seen via=run_id` (no 300s `barrier_timeout`). Residual gap: a Phase 3
@@ -2358,6 +2396,7 @@ tries, abort if never ready) -> `_clear_title_cache_if_reprocess` -> `_load_secr
   whether the unscoped whole-corpus run should re-run paid Grok steps (image-person, link review) over every book each time.
 
 #### Merge scripts: review accuracy and schema compliance (owner 2026-11-21)
+
 - **MED - review every merge path and validate it against the current schemas.** In scope: the pipeline merges
   (`src/dedup/merge.py` people + generic, `lambda_handlers/dedup_ui_handler.py`, the bibliography reconcile
   `src/extraction/bibliography.py`) and the manual scripts (`scripts/consolidate_people_groups.py`,
@@ -2382,6 +2421,7 @@ tries, abort if never ready) -> `_clear_title_cache_if_reprocess` -> `_load_secr
   skip silently when the target file exists.
 
 #### Older backlog - MED list
+
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `_download_s3_file(optional=...)` emits `download.optional_absent status=ok`; not checked that every tracking key passes it) - **[MED · observability-precision] download.file_missing cries wolf on expected-absent TRACKING files.** On every clean-slate/
   first run, Phase-2 download lists then 404s on index.json / .processed_events.json / manifests/run_scope/<book>.json — all
   TRACKING/index files that legitimately don't exist yet — and each fires OBSERV download.file_missing status=ERROR ->
@@ -2392,9 +2432,7 @@ tries, abort if never ready) -> `_clear_title_cache_if_reprocess` -> `_load_secr
   (or debug), NOT error; reserve status=error (loud Slack) for *-parsed.json / *-event.json / entity record keys. Keeps the
   real data-loss alert sharp and stops the clean-slate false alarms.
 - **[MED · phase3-race] Phase 3 proceeds past the reconcile barrier on timeout → late bibliography records missed.**
-  Found in the XChannel-8 E2E (2026-10-28). Phase 3 logged `OBSERV reconcile.barrier_timeout ... waited=300s —
-  proceeding (Phase 3 may snapshot before reconcile finished; a late bibliography record could be missed this
-  run)`, then the bibliography step ran with `No bibliography files found` / `bib.resolve in=0`. The supplemental
+  Found in the XChannel-8 E2E (2026-10-28). Phase 3 logged `OBSERV reconcile.barrier_timeout ... waited=300s — proceeding (Phase 3 may snapshot before reconcile finished; a late bibliography record could be missed this run)`, then the bibliography step ran with `No bibliography files found` / `bib.resolve in=0`. The supplemental
   Phase-2 batch that would have written endnote/bibliography records was offloaded to the (disabled) batch-poller
   and never completed, so Phase 3 timed out waiting and enriched an empty bibliography. FIX: the barrier-timeout
   is currently a WARNING that proceeds silently-ish; make it a loud anomaly AND, when there are KNOWN outstanding
@@ -2422,7 +2460,6 @@ escape /tmp/pipeline. Keys come from the pipeline's OWN trusted bucket (low risk
 assert the resolved local path is within WORKDIR before download_file. Flagged by the dual review of the
 phase3-durable-revalidate fix; out of scope there.
 
-
 # MULTIMODAL INGESTION GAPS — prioritized epic (from XChannel ch8 analysis, 2026-10-27)  ✅ COMPLETE (M1-M8 all merged, PRs #587-#594)
 
 Source analysis: https://www.ibiblio.org/hyperwar/USA/USA-E-XChannel/USA-E-XChannel-8.html — a richly
@@ -2432,19 +2469,20 @@ its code location + page evidence. Ordered by VALUE × TRACTABILITY (do top-down
 becomes a SOURCE, an event/entity is derived, everything flows through the normal pipeline.
 
 CROSS-CUTTING ROOT CAUSES (fixing these knocks out multiple M-items):
-  RC1. parser.extract_images matches only IMAGE markdown (`![alt](url)`), NOT links (`[text](url)`) and
-       NOT bare caption text. So linked maps/charts AND caption-only embedded photos are invisible.
-  RC2. No image->entity linkage model: captions name people/places but nothing records "image depicts
-       PersonID/PlaceID"; ImageCaptioner returns free-text + a coarse class, no structured entity list.
-  RC3. In-document asset links are never FOLLOWED as sources. map-as-source added WEB-SEARCH discovery,
-       but the author already curated the best maps/charts/MoH citations as direct links in the document.
-  RC4. org chart + MoH citation are unmodeled SOURCE TYPES (each a natural map-as-source analog).
+RC1. parser.extract_images matches only IMAGE markdown (`![alt](url)`), NOT links (`[text](url)`) and
+NOT bare caption text. So linked maps/charts AND caption-only embedded photos are invisible.
+RC2. No image->entity linkage model: captions name people/places but nothing records "image depicts
+PersonID/PlaceID"; ImageCaptioner returns free-text + a coarse class, no structured entity list.
+RC3. In-document asset links are never FOLLOWED as sources. map-as-source added WEB-SEARCH discovery,
+but the author already curated the best maps/charts/MoH citations as direct links in the document.
+RC4. org chart + MoH citation are unmodeled SOURCE TYPES (each a natural map-as-source analog).
 
 #### [LOW · ops/cost, owner 2026-11-10] Manage the Grok response cache long-term (from the end of this file)
 
 The cache-off validation default (`GrokCacheDisabled='1'`, #648) was reverted to `'0'` on 2026-11-10:
 the Cross-Channel Attack run re-paid ~2,700 sync calls + 21 batch event answers with nothing cached,
 and its bad chapter 8 events answer could not be inspected afterwards. Caching is now ON; manage it:
+
 - **No poisoned entries.** A cached answer that a later check rejects must be EVICTED, or every
   re-run replays it. The events coverage check (chapter 8, 16% coverage) is the first case: the
   low-coverage answer must be evicted when it is rejected, before the re-ask. Audit the other
@@ -2470,22 +2508,22 @@ and its bad chapter 8 events answer could not be inspected afterwards. Caching i
 **Test:** restore, run; every Grok-filled unit field carries a source.
 
 #### Carried over from PHASE3_MAP.md §6 (found by the 2026-11-17 documentation review) (moved here from Group 11)
+
 - **MED (was gap 16) - Model-memory facts have no citable source.** Group `enrichment_data` carries
   `_source: {type:"grok"}` and no URL; place hierarchy carries no stamp. Under the provenance rule
   these are unsourced.
 
 #### Older backlog - HIGH list
+
 - **DONE (verified 2026-11-24) - [HIGH · extraction/enrichment] Group records have NO `group_name`/`name` field — ALL group enrichment + OpenSERP skipped.**
   Fixed by b047782b (#655: `additionalProperties: False` silently dropped group fields; `_coerce_group_schema_keys`
-  strips only unmodeled keys, loudly). Evidence: the local Phase 2 snapshot of 2026-11-17 (`tmp/phase3-review/imgcheck/
-  people_groups/`, not in git) has `group_name` on 1,113 of 1,113 group records. Regression test
+  strips only unmodeled keys, loudly). Evidence: the local Phase 2 snapshot of 2026-11-17 (`tmp/phase3-review/imgcheck/ people_groups/`, not in git) has `group_name` on 1,113 of 1,113 group records. Regression test
   `tests/test_find_or_create_concurrency.py::test_a_saved_group_keeps_its_name`; a group still found without a name
   is said (`OBSERV groups.enrich_skip_no_name`, and the OpenSERP no-name anomaly from fa8c92f0). Original finding:
   Found in the synchronous XChannel-8 E2E (2026-10-28): Phase 2 wrote people_groups records whose ONLY keys are
   `nationality`, `event_mentions`, `GroupID`, `_schema_version`, `_last_updated` — the unit name (e.g. "1st Division")
   survives ONLY in the filename + `event_mentions[].Sub_event_Name`, never as a top-level field. Group enrichment gates on
-  `data.get("group_name")` → empty → `OBSERV groups.enrich_skip_no_name` for all 6 groups → `groups.summary needed=0
-  enriched=0 skipped=6` → OpenSERP never searches groups (`openserp_groups enriched=0`). FIX: Phase 2 must persist the
+  `data.get("group_name")` → empty → `OBSERV groups.enrich_skip_no_name` for all 6 groups → `groups.summary needed=0 enriched=0 skipped=6` → OpenSERP never searches groups (`openserp_groups enriched=0`). FIX: Phase 2 must persist the
   group name (populate `group_name`/`name` from the extracted unit), OR enrichment must derive it from the filename/mention.
   Blocks all group web-enrichment. (Places were fine — satisfied by geocoder, `needed=0`. Link-review empty is correct:
   the source HTML has 0 links/0 footnotes.)
@@ -2499,6 +2537,7 @@ Owner: dated containment (D2), create missing region/country (D3), skip geocodin
 #### Step: places hierarchy and link_parent_places (PHASE3_MAP §4.2)
 
 How it works (`main` 2ddeffcc):
+
 - `enrich_all_places` (`src/extraction/enrich_places.py:576`): for each place without both `continent`
   and `country` (`_needs_enrichment`, `:447`), one Grok request from model memory (`PROMPT`, `:62`:
   continent, WWII-era country, region, historical names). `_merge_hierarchy` (`:406`) only fills empty
@@ -2512,13 +2551,13 @@ How it works (`main` 2ddeffcc):
   countries named, 10 have a place record.
 
 Findings (nothing enforces the hierarchy beyond a name match):
+
 - **DONE (2026-11-24) - HIGH - a parent is chosen by name alone.** `places.link_parent_place_ids` /
   `_find_parent_id`: a parent must be a container (region/state < country < continent) coarser than the child;
   of the hierarchy field's own type first, else any coarser container the field names (a mislabelled field -
   `country: Devon` for the region Devon - still links, counted `field_mismatch`); every place with a name or
   alias is a candidate (no last-one-wins); several candidates = `ambiguous` (not guessed; warned with the names);
-  a link closing a cycle is refused; outcomes counted (`OBSERV places.parent_link linked field_mismatch ambiguous
-  cycle not_found refused`). Dry run on the 2026-11-17 Phase 2 places (994): 123 linked (old: 127), 4 field
+  a link closing a cycle is refused; outcomes counted (`OBSERV places.parent_link linked field_mismatch ambiguous cycle not_found refused`). Dry run on the 2026-11-17 Phase 2 places (994): 123 linked (old: 127), 4 field
   mismatches, 46 not found; the 5 links that changed were wrong before (3 continents under Europe, Yalta under
   the Crimea peninsula, the Meuse under the city of Liege). Tests `tests/test_place_parents.py`. Original finding: No geography-type check (a town can become the parent of
   a region if it shares the region's name: Luxembourg city vs country, Georgia), no disambiguation, and
@@ -2563,6 +2602,7 @@ Findings (nothing enforces the hierarchy beyond a name match):
   hierarchy but no parent found, ambiguous names, or skipped levels.
 
 #### 2.3 People / places enrichment (from section 2)
+
 - **[HIGH · geocoding] Phase-3 geocode MISS-RECOVERY.** On not-found: (a) native-language toponym
   retry (Farm→Ferme/Hof, Castle→Château/Schloss + Grok translate) → re-query Nominatim; (b) OpenSERP
   location-hint rescue — extract EXISTENCE+LOCATION from snippets (do NOT WWII-relevance-gate); (b2)
@@ -2576,12 +2616,13 @@ bibliography JSON; Archive.org / Gutenberg finds through G3.
 **Test:** restore, run; non-citations gone from S3; finds in the queue; NARA online copies trusted.
 
 #### Citations lost before Phase 3 (found 2026-11-24; owner: to-do)
+
 Both lose bibliography records silently - a provenance gap for professional historians. Deterministic (no Grok);
 they take effect when a book is re-parsed and Phase 2 re-run (a pipeline run: owner approval). First step for
 both: count the books and chapters affected (local, read-only).
+
 - **TODO - HIGH - Phase 1 does not recognise some HyperWar notes sections.** In local `XChannel` chapter 6
-  (`chapter6k-content.md`) the notes are written `> [[116](<#cn116>)] NEPTUNE, ... cf. [Charles H. Taylor]
-  _[Omaha Beachhead](...#page31)_ ...`; `src/notes._find_section` returns no notes, so they stay body paragraphs
+  (`chapter6k-content.md`) the notes are written `> [[116](<#cn116>)] NEPTUNE, ... cf. [Charles H. Taylor] _[Omaha Beachhead](...#page31)_ ...`; `src/notes._find_section` returns no notes, so they stay body paragraphs
   and the parsed footnotes carry only a self-link (`...USA-E-XChannel-5.html#fn116`) with no text. Phase 2 then
   makes no bibliography record (it builds them from note text), and the citation-link and `held_in_corpus` steps
   cannot see them. Fix in Phase 1, with a test on this format.
@@ -2593,6 +2634,7 @@ both: count the books and chapters affected (local, read-only).
   them in the parsed shape), then Phase 3's citation step reads them as well.
 
 #### Step: EP _download_inputs (PHASE3_MAP §1 "What EP _download_inputs does") (moved here from Group 4)
+
 - **MED - records the merge folds into another stay in S3 as duplicates.** The reconcile's near-title
   pass merges whole canonical records (`bib_<a>.json` into `bib_<b>.json`) and deletes the merged-away
   file locally (`_persist_merged_bib`, `src/extraction/bibliography.py:1039`, unlinks every file of the
@@ -2709,6 +2751,7 @@ both: count the books and chapters affected (local, read-only).
   never uses Grok.
 
 #### Cross-cutting: every URL a Phase 3 step finds goes to human review (owner 2026-11-17) (moved here from Group 3)
+
 - **DECISION: a NARA record with no online copy is not queued; its data is appended to the
   bibliography JSON.** Record group, series, holding, physical address and NARA identifiers go on the
   record (`archive_physical_address` etc., `BR:261`), with the source of each value. This is the current
@@ -2734,64 +2777,66 @@ both: count the books and chapters affected (local, read-only).
      The source is bound to the BibliographyID it fulfils, with provenance (NARA, RG/series/entry/box/file
      unit, scan date, who), `archive_reference_number`, and public-domain license for US government
      records.
-  Data this needs on each record (some exists, some is new): record group, series, entry, container, file
-  unit, NARA identifier (NAID) when known, physical holding (Archives II), and a search history.
-  Not yet decided: users (operator only, or contributors), and whether it is part of the URL-review /
-  dedup UIs or a separate app.
-  **DONE - data layer and operator script (Group 3 step F, 2026-11-21; owner: data layer and scripts first, UI later;
-  statuses in DynamoDB; "locate first" items included).** `src/enrichment/nara_pull_list.py` +
-  `scripts/nara_pull_list.py build|status|add-scan`. The list is built on demand from the bibliography records and the
-  queued NARA finds: `exact` items (an approved NARA catalog record with 0 scans, one per naId, every citation it
-  serves) and `locate_first` items (record group known, no catalog match), sorted by record group, series path,
-  title, most-cited; exported as CSV (formula-safe) and a printable Markdown list. Statuses (needed, requested,
-  pulled, scanned, ingested, unobtainable; notes, who, when, history) are `pull#<item>` rows in the cache table.
-  `add-scan` checks the record (a merged-away id resolves to its survivor) and the file (pdf/tif/jpg/png, <= 2 GB,
-  sha256), sets the immutable slug `NARA-RG<N>-<naId>[-p<N>]` before upload, writes the provenance row
-  `pullscan#<slug>` first (who, scanned on, sha256, NARA ids, licence only when the person states a U.S. Government
-  record), uploads to `contentrepository/nara-scans/<slug>.<ext>` (normal intake), and marks the item scanned. The
-  next Phase 3 binds the bibliography record to the scan (`held_unprocessed`, `download_path`, a `verified_by: human`
-  finding). Pipeline roles are denied writes to `pull#` / `pullscan#` (`cloudformation/iam.yaml`). NARA finds now
-  carry the record's series path (same API reply). Left: the UI; the entry number (not seen in the catalog reply;
-  recorded in the item's notes when pulled). Fixed 2026-11-22 (an earlier note here wrongly said the catalog has no box
-  numbers): each NARA find keeps, from the same API reply, the record group number and series (`ancestors`), every
-  container with its media type and copy status (`physicalOccurrences[].mediaOccurrences[].containerId`, e.g. "Reel
-  1-009" or a box), and the reading room (`referenceUnits`); the list shows them and sorts by container; flipping a bound record from `held_unprocessed` to
-  `resolved` once its scan's content exists (`output/content/<slug>/`); filling the scan's chapter meta (licence,
-  provenance) from its `pullscan#` row when Phase 0 imports it; a multi-file scan is added part by part.
-  **DONE (2026-11-22) - NARA scans: captured, checked, and looked at by Grok vision.** Live reply (naId 6076787, 96
-  scans): `digitalObjects[]` gives `objectUrl` (direct, `catalog.archives.gov/medialive/...`, HTTP 200, no key),
-  `objectFilename`, `objectType`, `objectFileSize`. Now: every scan URL must be a clean https URL on
-  `catalog.archives.gov` under `/medialive/` or `/medialz/` (others dropped, `OBSERV nara.scan_urls_refused`;
-  `medialive` added to `trusted_sources`); each NARA find keeps a sample of 20 scans with name, type and size, the
-  total size, the types and the list's fingerprint (`manifest_sha256`), which goes on the record's finding on approval;
-  the download (`acquisition_fetchers._nara_fetcher`) stops with `OBSERV acquisition.nara_scans_changed` when NARA's
-  list no longer matches the approved one. Grok vision (`src/enrichment/nara_vision.py`, prompt `nara_scan_vision`,
-  request-bound, batch-aware) looks at the first and a middle image page at queue time: `not_match` (every checked page)
-  is not queued; `match` / `unsure` / `unchecked` (no image pages, e.g. PDF) are queued with the verdict, the reason
-  and the pages for the reviewer. One catalog call per record per process (batch rounds spend no quota again). Live
-  check: `tests/integration/test_nara_live.py` (`-m requires_api`, not in CI). Left: the human-started download itself;
-  the full scan list is re-read from NARA at download time (fingerprint-checked), not stored; PDF scans are not looked
-  at by vision (`unchecked`); a changed scan list (`nara_scans_changed`) and an approval from before fingerprints
-  (`OBSERV acquisition.nara_scans_unpinned`, warns and downloads) have no re-approval step yet; the fingerprint covers
-  URL + size, not file content; any UI must escape the vision `reason` (Grok text, scrubbed of control characters but
-  not HTML-escaped). Scan URLs with a query, fragment, escape, `;`, `..`, backslash, other port or credentials are
-  refused (counted). `clean_url` now rejects a port that is not a number instead of raising.
+     Data this needs on each record (some exists, some is new): record group, series, entry, container, file
+     unit, NARA identifier (NAID) when known, physical holding (Archives II), and a search history.
+     Not yet decided: users (operator only, or contributors), and whether it is part of the URL-review /
+     dedup UIs or a separate app.
+     **DONE - data layer and operator script (Group 3 step F, 2026-11-21; owner: data layer and scripts first, UI later;
+     statuses in DynamoDB; "locate first" items included).** `src/enrichment/nara_pull_list.py` +
+     `scripts/nara_pull_list.py build|status|add-scan`. The list is built on demand from the bibliography records and the
+     queued NARA finds: `exact` items (an approved NARA catalog record with 0 scans, one per naId, every citation it
+     serves) and `locate_first` items (record group known, no catalog match), sorted by record group, series path,
+     title, most-cited; exported as CSV (formula-safe) and a printable Markdown list. Statuses (needed, requested,
+     pulled, scanned, ingested, unobtainable; notes, who, when, history) are `pull#<item>` rows in the cache table.
+     `add-scan` checks the record (a merged-away id resolves to its survivor) and the file (pdf/tif/jpg/png, <= 2 GB,
+     sha256), sets the immutable slug `NARA-RG<N>-<naId>[-p<N>]` before upload, writes the provenance row
+     `pullscan#<slug>` first (who, scanned on, sha256, NARA ids, licence only when the person states a U.S. Government
+     record), uploads to `contentrepository/nara-scans/<slug>.<ext>` (normal intake), and marks the item scanned. The
+     next Phase 3 binds the bibliography record to the scan (`held_unprocessed`, `download_path`, a `verified_by: human`
+     finding). Pipeline roles are denied writes to `pull#` / `pullscan#` (`cloudformation/iam.yaml`). NARA finds now
+     carry the record's series path (same API reply). Left: the UI; the entry number (not seen in the catalog reply;
+     recorded in the item's notes when pulled). Fixed 2026-11-22 (an earlier note here wrongly said the catalog has no box
+     numbers): each NARA find keeps, from the same API reply, the record group number and series (`ancestors`), every
+     container with its media type and copy status (`physicalOccurrences[].mediaOccurrences[].containerId`, e.g. "Reel
+     1-009" or a box), and the reading room (`referenceUnits`); the list shows them and sorts by container; flipping a bound record from `held_unprocessed` to
+     `resolved` once its scan's content exists (`output/content/<slug>/`); filling the scan's chapter meta (licence,
+     provenance) from its `pullscan#` row when Phase 0 imports it; a multi-file scan is added part by part.
+     **DONE (2026-11-22) - NARA scans: captured, checked, and looked at by Grok vision.** Live reply (naId 6076787, 96
+     scans): `digitalObjects[]` gives `objectUrl` (direct, `catalog.archives.gov/medialive/...`, HTTP 200, no key),
+     `objectFilename`, `objectType`, `objectFileSize`. Now: every scan URL must be a clean https URL on
+     `catalog.archives.gov` under `/medialive/` or `/medialz/` (others dropped, `OBSERV nara.scan_urls_refused`;
+     `medialive` added to `trusted_sources`); each NARA find keeps a sample of 20 scans with name, type and size, the
+     total size, the types and the list's fingerprint (`manifest_sha256`), which goes on the record's finding on approval;
+     the download (`acquisition_fetchers._nara_fetcher`) stops with `OBSERV acquisition.nara_scans_changed` when NARA's
+     list no longer matches the approved one. Grok vision (`src/enrichment/nara_vision.py`, prompt `nara_scan_vision`,
+     request-bound, batch-aware) looks at the first and a middle image page at queue time: `not_match` (every checked page)
+     is not queued; `match` / `unsure` / `unchecked` (no image pages, e.g. PDF) are queued with the verdict, the reason
+     and the pages for the reviewer. One catalog call per record per process (batch rounds spend no quota again). Live
+     check: `tests/integration/test_nara_live.py` (`-m requires_api`, not in CI). Left: the human-started download itself;
+     the full scan list is re-read from NARA at download time (fingerprint-checked), not stored; PDF scans are not looked
+     at by vision (`unchecked`); a changed scan list (`nara_scans_changed`) and an approval from before fingerprints
+     (`OBSERV acquisition.nara_scans_unpinned`, warns and downloads) have no re-approval step yet; the fingerprint covers
+     URL + size, not file content; any UI must escape the vision `reason` (Grok text, scrubbed of control characters but
+     not HTML-escaped). Scan URLs with a query, fragment, escape, `;`, `..`, backslash, other port or credentials are
+     refused (counted). `clean_url` now rejects a port that is not a number instead of raising.
 
 #### Carried over from PHASE3_MAP.md §6 (found by the 2026-11-17 documentation review) (moved here from Group 11)
+
 - FIXED IN CODE, NOT YET VALIDATED (2026-11-25: no client or a Grok error now rejects, with `OBSERV bib.verify_unavailable` / `bib.verify_title_error`; `tests/test_bibliography_verify_fail_closed.py`) - **MED (was gap 20) - Bibliography verifier is fail-open in one place.** `_verify_match` accepts on a
   Grok error or without a client; every other verifier fails closed.
 
 #### Older backlog - MED list
+
 - **FIXED IN CODE, NOT YET VALIDATED (2026-11-27, D10: one term rule in `copyright_calculator.status_for`, used by `determine_license`, `supplemental_advanced` and `book_metadata.license_for`; a term ends at the END of its last year; US works published before 1978: 95 years from publication (the cutoff moves with the year), not life + 70; a publication year alone now decides a US work; `tests/test_copyright_term.py` pins the boundaries. QA: on the next Phase 3 run, count records whose `license` changed and spot-check a 1930 and a 1931 publication.) [MED · provenance/copyright] Copyright date rules have off-by-one and stale-cutoff errors (found 2026-11-06).**
   Not verified by a lawyer; these are code-vs-stated-rule mismatches against `docs/current/core/copyright/`.
-    - `src/extraction/copyright_calculator.py`: for a US work with an unknown death date, only `pub_year < 1928` is
-      treated as public domain. That hardcoded cutoff has gone stale: works from 1928–1930 have since entered the public
-      domain, so they are now reported as `unknown`. Derive the cutoff from the current year instead.
-    - Both modules treat life+70 as expired when `current_year >= death_year + 70`. The term runs to the END of
-      that year, so a work enters the public domain on Jan 1 of `death_year + 71`. The code over-claims public
-      domain by one year, which is the harmful direction for a citation-ready dataset.
-    - `supplemental_advanced._determine_usa_copyright` has the same off-by-one for the 95-year term (`pub_year + 95`).
-    - Two implementations of one rule: consolidate into `copyright_calculator` and pin it with year-boundary tests.
+  - `src/extraction/copyright_calculator.py`: for a US work with an unknown death date, only `pub_year < 1928` is
+    treated as public domain. That hardcoded cutoff has gone stale: works from 1928–1930 have since entered the public
+    domain, so they are now reported as `unknown`. Derive the cutoff from the current year instead.
+  - Both modules treat life+70 as expired when `current_year >= death_year + 70`. The term runs to the END of
+    that year, so a work enters the public domain on Jan 1 of `death_year + 71`. The code over-claims public
+    domain by one year, which is the harmful direction for a citation-ready dataset.
+  - `supplemental_advanced._determine_usa_copyright` has the same off-by-one for the 95-year term (`pub_year + 95`).
+  - Two implementations of one rule: consolidate into `copyright_calculator` and pin it with year-boundary tests.
 - **BUILT, NOT YET VALIDATED (2026-11-28, D10-N + D10-IA, bibliography 2.35; see `PHASE3_DECISIONS.md`) [MED · provenance/copyright] Owner licence rules: every record held at NARA is public domain (RG 242, 331, 549 included); an archive.org copy that is fully downloadable is presumed public domain, one that is not is presumed in copyright (owner 2026-11-27).**
   - Built: `copyright_calculator._nara_record` / `_archive_org_presumption`; `supplemental_search.archive_access` (fail closed: any lending marker, private file or DRM copy -> `borrow`); `findings[].access` written / backfilled by `bibliography_resolver._record_finding`; `license_origin: rule` marks a licence the rule may replace (`apply_license` is the one writer); extraction can no longer supply `license_origin` / `record_group` / `record_group_source` / `source_metadata`.
   - Snapshot 2026-11-28: 544 of 2,054 records move unknown -> public_domain (NARA); 0 via archive.org yet (no approved find carries `access` until finds are approved again).
@@ -2837,6 +2882,7 @@ both: count the books and chapters affected (local, read-only).
   $10 / 1k profiles; check whether the batch discount covers tool calls) - cap calls per run and log them.
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
+
 - **[HIGH] STOP using Grok to determine Record Groups — deterministic RG lookup + structured query.**
   Grok's RG determination is poor (fabricated RG/NAID; `archive_reference_number` even stored Grok's
   prose). REDESIGN: (1) RG = deterministic lookup against NARA's Record Group Explorer (static
@@ -2845,7 +2891,6 @@ both: count the books and chapters affected (local, read-only).
   API's STRUCTURED filters (`ancestorNaId=<RG>` + `levelOfDescription=series`) not verbatim-as-`q`;
   (3) Grok SEMANTIC ONLY. Replace `_identify_record_group`/`_identify_nara_record`; parse
   `archive_reference_number` to the bare RG.
-
 - **[MED · owner 2026-11-25] An abbreviated unit in a note does not say which unit it is: resolve it from the
   chapter's units before searching NARA.** Green Book notes cite records by a short unit name, e.g.
   "CCR AAR 23 Dec": CCR (Combat Command Reserve) exists in every armored division, so the note alone cannot
@@ -2854,6 +2899,7 @@ both: count the books and chapters affected (local, read-only).
   units the chapter discusses (its order of battle). Same for CCA/CCB, "1st Bn", "Task Force X", "TF
   Hogan", regiment numbers without a division, and German "Kampfgruppe <name>". Approach (deterministic
   first, cost first):
+
   1. Build a per-chapter unit context from what Phase 2 already extracted: the people_groups records whose
      `event_mentions` point at the chapter's events, with their parent units (`parent_organization`); a
      combat command or battalion takes its division from there. No new Grok request when one candidate fits.
@@ -2866,23 +2912,19 @@ both: count the books and chapters affected (local, read-only).
      chapter_context / proximity / grok / unresolved) and the people_groups ID (provenance), and use it in
      the NARA query (`_identify_nara_record`, the structured RG 407 search above).
   5. Count it: OBSERV resolved / ambiguous / unresolved per book.
-  Depends on: the Phase 1/2 citation-loss gaps (Group 7 "Citations lost before Phase 3"), which drop some
-  of these notes before Phase 3 sees them.
-
+     Depends on: the Phase 1/2 citation-loss gaps (Group 7 "Citations lost before Phase 3"), which drop some
+     of these notes before Phase 3 sees them.
 - **[HIGH] Phase-3 bibliography resolution: re-attempt + concurrency.** (1) The resolver SKIPS records
   with a terminal `search_status` so an improved resolver never re-runs on `not_found` — treat
   `not_found` as NON-terminal (re-attempt until genuinely resolved; consider a resolver-version
-  stamp). (2) Manual `aws ecs run-task` Phase-3 launches are NOT guarded by `lock#dev-wwii-phase3-
-  enrich`, so overlapping tasks clobber `output/bibliography/*.json` (observed resolved=9 clobbered by
+  stamp). (2) Manual `aws ecs run-task` Phase-3 launches are NOT guarded by `lock#dev-wwii-phase3- enrich`, so overlapping tasks clobber `output/bibliography/*.json` (observed resolved=9 clobbered by
   stale resolved=2). Guard manual launches; run ONE Phase 3 at a time.
-
 - FIXED IN CODE, NOT YET VALIDATED (audit 2026-11-25: `_enrich_alt_title` runs from `enrich_bibliography`; `set_alt_title` writes both copies; the write guard blocks a mismatch) - **[HIGH] alt_title expansion not running + duplicated + not schema-enforced.** (1) The expansion
   rule (#421/#425) drives the Phase-2 supplemental BATCH (skipped/cached) and isn't clearly wired to
   UPDATE deterministic records → add alt_title expansion as a direct per-record Grok call in Phase-3
   `_enrich_bib_file` (idempotent). (2) `_build_bib_entry` keeps alt_title at top-level AND inside
   `citation` → can drift; pick a canonical home. (3) `bibliography_output.py` allows both but doesn't
   enforce they match → add a consistency check.
-
 - **[HIGH · schema] A document must support MULTIPLE DISTINCT SOURCE ENTRIES.** Replace
   `resource_urls: [string]` with `sources: [object]`, each with url / source (nara|nara_physical|
   archive_org|hathitrust|...) / format / license+copyright_status (per-copy) / access /
@@ -2951,10 +2993,10 @@ meta.yaml + content.md pair) so the map re-enters Phase 1 -> 2 -> 3 as a new "bo
   - **The map as a citation**: `bibliography.store_bibliography_entry` (`bibliography.py:774`).
   - **Mentions**: key them on a deterministic EventID for the map, `event_id("map-<id>", 1)`, so each
     entity is linked to the map and its `verbatim_reference` is the vision `description`.
-  These writers are private and take Phase 2 shapes (a mention dict plus an index), so the refactor
-  makes each one a public find-or-create entry point. Phase 2 and the map path then call the same
-  function: no second writer. This removes `recycle_map_as_source`'s `contentrepository/map-<id>/` write,
-  and with it the two HIGH entries above (files never uploaded, dedup claim never released).
+    These writers are private and take Phase 2 shapes (a mention dict plus an index), so the refactor
+    makes each one a public find-or-create entry point. Phase 2 and the map path then call the same
+    function: no second writer. This removes `recycle_map_as_source`'s `contentrepository/map-<id>/` write,
+    and with it the two HIGH entries above (files never uploaded, dedup claim never released).
 - **DECIDED (owner 2026-11-17): no structured map-observation model.** "This unit, place and date appear
   on this map" (the entity writers above) is sufficient; the rest of `depicted` stays on the Map record as
   vision text with provenance. Original finding: The writers above cover
@@ -2969,6 +3011,7 @@ meta.yaml + content.md pair) so the map re-enters Phase 1 -> 2 -> 3 as a new "bo
   map was found. Per the provenance rule, record the parent source on the meta and the Map.
 
 #### Carried over from PHASE3_MAP.md §6 (found by the 2026-11-17 documentation review) (moved here from Group 11)
+
 - **LOW (from PHASE3_ENRICHMENT.md) - `map_features` has no Phase 3 step.** The map-interior
   extraction and reverse registration (`src/extraction/map_registration.py`) are prototype-level and
   not wired into `phase3_enrich_data.py`.
@@ -3002,6 +3045,7 @@ human approves, and approval submits it to Phase 0. Gated by `links.review_exter
 today, by `use_openserp` ("was gap 3").
 
 Findings:
+
 - **MED - the provenance points at the wrong section.** `_book_section_index` maps each book to ONE
   SourceSectionID, the first one found (`image_place_link._build_book_section_index`, `setdefault`,
   `:392`), so every link in the book is attributed to that section, not to the paragraph it came from.
@@ -3029,6 +3073,7 @@ which starts Phase 0 like an uploaded book. Gated by `links.intra_corpus` (defau
 ("was gap 3").
 
 Findings:
+
 - **DONE (2026-11-24, owner "yes and go") - HIGH - it ingests one page, not the volume, under a hash slug.**
   History: the owner's M8 entry (2026-10-27, 6bd08a9d, LOW "polish") asked only to mark citations of other
   volumes as internal links; the implementation (bb4ac30b, PR #594) added the one-page upload citing an owner
@@ -3115,9 +3160,9 @@ Findings:
      through `url_fetch.fetch`, Grok validate (batched, under-50 rule, cache first), positive -> the
      shared enqueue helper (dedup by `url_key` + entity; a rejected link is never re-queued) -> human
      approval -> Phase 0.
-  The same shared path also serves OpenSERP page links and Wikipedia/Grokipedia footnote links, so the
-  three link sources stop having three implementations. One config block (`links.review_external`,
-  `links.intra_corpus`, `links.follow`), one OBSERV summary per run, independent of `use_openserp`.
+     The same shared path also serves OpenSERP page links and Wikipedia/Grokipedia footnote links, so the
+     three link sources stop having three implementations. One config block (`links.review_external`,
+     `links.intra_corpus`, `links.follow`), one OBSERV summary per run, independent of `use_openserp`.
 
 ### Group 10 - step 6, photos (image_person_link, image_place_link)
 
@@ -3126,6 +3171,7 @@ Findings:
 #### Step: photos from Phase 2 (image_map_vision, image_person_link, image_place_link)
 
 How Phase 3 handles document photos today (verified in code at `main` 96703bca):
+
 - `image_map_vision` (always runs): images Phase 2 marked `map_check=pending_vision` get a Grok vision
   map-or-not verdict; a map becomes a Map entity (PHASE3_MAP §4.4).
 - `image_person_link` (`src/extraction/image_person_link.py`): parses names from each parsed image's
@@ -3139,6 +3185,7 @@ How Phase 3 handles document photos today (verified in code at `main` 96703bca):
   true (the "was gap 3" entry below).
 
 Findings:
+
 - **MED - a person photo is linked on one side only.** `image_person_link` writes `people.images[]` but
   never updates the Image record in `output/images/`, so an Image has no link to the people it shows,
   and the person entry carries no ImageID (URL only). `image_place_link` writes both sides
@@ -3178,9 +3225,9 @@ characters for a summary. The links are discarded; nothing in `openserp_enrichme
        title + snippet + URL before `_summarize_url_page`), so reuse it.
     2. *Validate, after the fetch:* Grok judges the fetched page content (the summarize step already
        reads it). Negative -> recorded, not queued.
-    Both checks are batched (under-50 rule, cache first). Only a link that passes both is enqueued, with
-    provenance: parent page URL, the anchor text, the entity ULID, the original search query, and both
-    verdicts.
+       Both checks are batched (under-50 rule, cache first). Only a link that passes both is enqueued, with
+       provenance: parent page URL, the anchor text, the entity ULID, the original search query, and both
+       verdicts.
   - **Loop guard: one hop for now, configurable (owner 2026-11-17).** A followed link's own links are
     not followed (like the map-source loop guard `book.startswith("map-")`). The hop count is a config
     item, default 1, read in one place and shared by the OpenSERP-page and footnote-link paths:
@@ -3190,6 +3237,7 @@ characters for a summary. The links are discarded; nothing in `openserp_enrichme
         same_domain: {max_hops: 1, max_per_page: 20}
         external:    {max_hops: 1, max_per_page: 20}
     ```
+
     Defaults (owner 2026-11-17): 1 hop and 20 links per page for each scope, all four values set in
     `config.yaml` (no code change to adjust them), and logged at the start of each run.
   - **Same domain vs different domain (owner 2026-11-17): classify every link and treat the two
@@ -3258,11 +3306,13 @@ still uses in its text. `EP` = `ecs_entrypoint.py`, `OE` = `src/enrichment/opens
   omit snippet and URL (PHASE3_MAP.md §3.6).
 
 #### Older backlog - HIGH list
+
 - **[MED · quality] Phase 3 degradation seen 2026-11-07:** OpenSERP circuit breaker opened 4x (5 consecutive empty/failed
   searches) so bibliography resolve had `backend_down=2`; 88/264 places have no coordinates (`geo_missing_coords` 33%). Check the
   OpenSERP service health on the Phase 3 NAT path and the geocoder fallbacks.
 
 #### Older backlog - LOW list
+
 - **[LOW · investigate] Is `config/domain_blacklist.yaml` blacklist still HONORED by OpenSERP?**
 - **[LOW · observability · phase3 review follow-up 2026-11] people/people_groups/places OpenSERP write-paths
   count-iff-persisted but emit NO `write_failed` OBSERV on a failed write** (silent non-count). PR #711 added the loud
@@ -3270,6 +3320,7 @@ still uses in its text. `EP` = `ecs_entrypoint.py`, `OE` = `src/enrichment/opens
   loud-on-failed-write treatment to the people/people_groups/places paths for full write-loss observability parity.
 
 #### 2.1 OpenSERP redesign (the measured CPU bottleneck — 98.7%) (from section 2)
+
 - **[DESIGN · operator-directed] OpenSERP scope reduction — PDF/EPUB source discovery + HTML
   references via Grok + human-gated acquisition.** DOC:
   `docs/current/design/OPENSERP_SCOPE_REDUCTION.md`. OpenSERP finds acquirable PDF/EPUB **documents**;
@@ -3321,6 +3372,7 @@ synced to `tmp/phase3-review/imgcheck/content/`): 31 source sections, one per ev
   position in the run; a general gap for late writes under `output/content/`.
 
 #### Older backlog - HIGH list
+
 - **DONE (merged; verified 2026-11-24) - [HIGH · provenance] event_provenance stamp read the WRONG source_section path.**
   `event_provenance._build_event_section_index` reads every section through `source_sections.iter_section_files`
   (the nested `content/<book>/source_section/` layout and the old top-level one); tests
@@ -3339,6 +3391,7 @@ photograph of the named model (D7).
 #### Step: equipment_images (PHASE3_MAP §4.5)
 
 What it is (`src/enrichment/equipment_images.py`, owner rules 2026-11-07): for every equipment record,
+
 - **Scope:** `record_scope` (Phase 2 stamp, else deterministic rule, else alias table, else the cached
   Grok resolver). GENERIC records ("rifle", "trench") have their enrichment stripped (`images`,
   `wikipedia_extract`, ... `_ENRICHMENT_FIELDS`); UNRESOLVED and unknown are left alone.
@@ -3356,6 +3409,7 @@ What it is (`src/enrichment/equipment_images.py`, owner rules 2026-11-07): for e
   61 specific, 15 unresolved), 22 specific records with a WWII-qualified article, no images yet.
 
 Findings:
+
 - **MED - `needs_review` has no review tool.** The alert says "open each and set vision_check to verified
   or rejected", i.e. edit the JSON by hand. DECIDED (owner 2026-11-17): a separate image-review queue,
   not the URL-review queue; its UI is to be designed. Reuse the review-status pattern of
@@ -3380,6 +3434,7 @@ Findings:
   the vision check on records rejected for setting or era (`vision_reason`).
 
 #### Cross-cutting: every URL a Phase 3 step finds goes to human review (owner 2026-11-17) (moved here from Group 3)
+
 - **FEATURE - owner - an image-review UI for the separate image-review queue (2026-11-17). Design TBD.**
 
 ### Group 14 - step 8 to the end: NOAA, post-sync, failure path, cleanup
@@ -3419,6 +3474,7 @@ if neither queue has work and `_openserp_demand_present` is false -> `_notify_co
 #### Step: EP failure path (PHASE3_MAP §1 "ECS wrapper")
 
 Four ways a Phase 3 task ends badly:
+
 1. **The Phase 3 script exits non-zero** (`EP:1047-1068`): `_notify_failure` (SNS to
    `NOTIFICATION_TOPIC_ARN` = `dev-wwii-phase2-complete`, so email + Slack; "<phase> failed with exit
    code N" and a log-tail command), `_final_sync_failed_phase` (uploads what changed; a sync error is
@@ -3435,6 +3491,7 @@ Four ways a Phase 3 task ends badly:
    traceback; only the `atexit` NAT-lease release runs.
 
 Findings:
+
 - **LOW - the failure message is generic.** No book name, a fixed `--since 30m` and the `dev` log group
   hard-coded (`_notify_failure`). The Slack formatter adds a log link; the email has none. Include the
   book, the task ID and the log stream.
@@ -3447,12 +3504,14 @@ Findings:
   retries go through the reconcile with the retry cap and alert (D8c-2).
 
 #### Cross-cutting: how Phase 3 results reach the S3 JSON (moved here from Group 1)
+
 - **LOW - each changed file is uploaded twice.** `_final_sync` skips only files unchanged since download
   (`_unchanged_downloads`, `EP:262`); it does not know that `BackgroundSync.stop()` (called at `EP:1045`
   before `_final_sync` at `EP:1087`) has just uploaded the same file. One extra S3 PUT per changed
   record. Fix: share the background sync's `_uploaded_mtimes` with `_final_sync`.
 
 #### Carried over from PHASE3_MAP.md §6 (found by the 2026-11-17 documentation review) (moved here from Group 11)
+
 - **MED (was gap 17) - NOAA never runs and its validation warning is benign.** The token is empty and
   nothing supplies it, yet `validate_phase3` warns on every run. Weather records created before their
   place was geocoded may never get coordinates, so they would get neither Open-Meteo nor NOAA data
@@ -3483,6 +3542,7 @@ Findings:
   `_equipment_query_terms`) are described only here and in code.
 
 #### Older backlog - HIGH list
+
 - **[MED · test] Simulated Spot-instance-loss test (automated recovery verification).** The XChannel-8 2026-10-29 Spot
   interruption was a real-world test that EXPOSED the recovery gaps (grace-vs-liveness skip + disabled stale-lock sweep).
   Build a repeatable test that INJECTS a Spot interruption and asserts the pipeline self-heals: (a) unit/integration —
@@ -3498,6 +3558,7 @@ Findings:
 #### LOW: referential_integrity residual observability (PR #696 follow-up) (from the end of this file)
 
 Two non-blocking gaps noted during PR #696 review, out of its scope (swallow sites + audit result):
+
 - U1: _repaired_record_is_writable fails OPEN (returns True on guard error); a repair write that
   the guard then blocks is not counted/OBSERV'd. Count non-persisted repairs + emit
   OBSERV referential.subevent_repair_write_failed status=warn.
@@ -3520,6 +3581,7 @@ Grok spend. Each test checks the outcome the owner asked for: downtime is accept
 repeated paid work is not. For each: the alert arrives on Slack and email, the book is deferred (never
 dropped), and after recovery the run continues from where it stopped (compare Grok request counts and
 per-step counts against an uninterrupted run).
+
 - **Task killed mid-Phase 3** (stop the ECS task; also a SIGKILL-equivalent): relaunched, resumes.
 - **AZ loss:** block AZ1 (e.g. NACL deny on PublicSubnet1/PrivateSubnet1): the NAT comes back in the
   other AZ (1.2c), a new task runs in PrivateSubnet2, the book resumes.
@@ -3537,8 +3599,8 @@ per-step counts against an uninterrupted run).
   an alert or a record exists, and the run resumes.
 - **Spot reclaim:** stop a Spot task mid-step (SIGTERM) and kill one outright: the attempt is given
   back, the book resumes from its last synced state.
-Owner rule: simulate ALL of these failure cases (2026-11-18). Each case also gets a unit or moto
-test while it is built; this group is the live end-to-end check.
+  Owner rule: simulate ALL of these failure cases (2026-11-18). Each case also gets a unit or moto
+  test while it is built; this group is the live end-to-end check.
 
 ### Track P - Phase 2 changes (needs a new Phase 2 run and a new snapshot)
 
@@ -3548,6 +3610,7 @@ it. Owner: unit/person images checked by the Commons pre-check, vision on flagge
 Phase 2's open work stays in "1. PHASE 2 - OPEN" below.
 
 #### Step: bibliography_resolve (PHASE3_MAP §4.3) (moved here from Group 7)
+
 - **DONE (Group 3 step D, 2026-11-21) - records citing the same footnote are combined (owner 2026-11-21: "combined,
   while maintaining provenance for both"; if one is approved the other is).** Phase 2 writes one footnote as several
   records (the deterministic pass titles it "Unknown", the Grok pass gives it a real title), so the title-based
@@ -3582,16 +3645,19 @@ Phase 2's open work stays in "1. PHASE 2 - OPEN" below.
   Counted 2026-11-17 by running the resolver's routing functions offline on the downloaded set.
 
 #### Step: event_provenance_stamp (PHASE3_MAP §1 step table) (moved here from Group 12)
+
 - **MED - it runs in the wrong phase.** It needs only Phase 2 output, but runs in Phase 3 inside the
   OpenSERP group ("was gap 3"), so after Phase 2 no event has a SourceSectionID and Phase 2's own
   provenance validation cannot check the event -> section edge. Move it to Phase 2, right after the
   source_section records are written; keep a Phase 3 re-check only if needed.
 
 #### Step: equipment_images (PHASE3_MAP §4.5) (moved here from Group 13)
+
 - Wikipedia/Grokipedia images on units and people should reuse this module (entry "Wikipedia /
   Grokipedia images on people and units").
 
 #### Step: photos from Phase 2 (image_map_vision, image_person_link, image_place_link) (moved here from Group 10)
+
 - **Owner question - do photo URLs found in Phase 2 go to the URL-review queue?** Photos from the source
   document are part of an approved source, so they are not new finds. Wikipedia and Grokipedia images
   that Phase 2 attaches to people, groups and equipment are web URLs; the 2026-11-17 decision says
@@ -3603,6 +3669,7 @@ Owner rule: Wikipedia and Grokipedia images are trusted as a rule (no URL-review
 question: what happens when the image is not the person, or shows the unit in another war. Verified
 in code and on live S3 data (`output/people/`, 531 records; `output/people_groups/`, 1,116 records,
 synced to `tmp/phase3-review/imgcheck/`, not committed):
+
 - Only the article's lead image is taken (`prop=pageimages`), never images from the article body.
   Grokipedia supplies no images (`src/enrichment/grokipedia.py`).
 - Nothing checks the image. Units: `_add_wikipedia_image` (`src/enrichment/groups_wikipedia.py:242`)
@@ -3612,6 +3679,7 @@ synced to `tmp/phase3-review/imgcheck/`, not committed):
   needs_review).
 
 Findings:
+
 - **HIGH - unit images from the wrong era or the wrong subject are on live records.** Of 52 unit
   images, examples: "IX Bomber Command" -> `KC-135A_refuels_B-52D_during_Vietnam_War.jpg` (the lookup
   landed on the 19th Air Division article); "Tank Destroyer" -> an Italian Centauro at exercise
@@ -3641,6 +3709,7 @@ Findings:
 
 Are the citation (footnote) links of a Wikipedia or Grokipedia article followed and judged for WWII
 relevance? No. Verified in code:
+
 - Wikipedia: every lookup asks only for the lead section as plain text (`prop=extracts|pageimages`,
   `exintro`, `explaintext`; people `enrich_biographies._build_wikipedia_request`, units
   `groups_wikipedia._lookup_group`, equipment `equipment_wikipedia`). The reference list and its links
@@ -3655,10 +3724,10 @@ relevance? No. Verified in code:
   registry, so the same URL is fetched again for each person and each run.
 - `references` in the same prompt are entity NAMES (units, people), followed by name lookups on
   Grokipedia/Wikipedia (`search_references`, max 3), not links.
-
 - **MED *feature* - DECISION (owner 2026-11-17): follow the citation links of Wikipedia and Grokipedia
   articles, judge their WWII relevance, and send the relevant ones to the URL-review queue for a human
   to confirm.** Reuse, no new mechanism:
+
   - Extract links with the M4 link extractor (`link_assets.extract_link_assets`: media type, relative
     links, dedup) on the article HTML: Wikipedia `action=parse&prop=externallinks` (or the rendered
     references section), Grokipedia's already-fetched HTML before `_article_text_from_html` strips it.
@@ -3687,12 +3756,14 @@ relevance? No. Verified in code:
   Until a human approves, a URL is not written as a source.
 
 #### Code defects found by the 2026-11-17 documentation review (each verified in code)
+
 - **Person -> group membership is not wired**: nothing in Phase 2 or 3 fills `members[]`
   (`_link_person_to_groups` is reachable only from the CLI/test `enrich_all_people`). Owner decision.
 - **`validate_phase2` does not trace `source_section` or `images` mentions** (`_MENTION_ENTITIES`,
   `validate_phase2.py:112-119`).
 
 LOW
+
 - Award sources: only the `hall_of_valor` adapter is built; the other registry rows are skipped.
 
 #### People: surname-only names are enriched from a Wikipedia disambiguation page (HIGH)
@@ -3702,6 +3773,7 @@ Found 2026-11-16 (USA-E-XChannel, owner report; Grok request cache key
 "Maj. Gen. Eugene M. Landrum" once (record `eugene m landrum.json`, enriched correctly 2026-11-15)
 and then "Landrum" alone (chapter 10, 90th Division drive west) - extracted as a SECOND person,
 `landrum.json`. Its Phase-2 enrichment (`enrich_biographies.enrich_person_from_sources`):
+
 - Grokipedia: `NOT_FOUND`. Wikipedia `search_wikipedia("Landrum")` returned the DISAMBIGUATION page
   ("Landrum can refer to: Bill Landrum ... Eugene M. Landrum (1891-1967), major general ... Phil
   Landrum ...").
@@ -3711,9 +3783,10 @@ and then "Landrum" alone (chapter 10, 90th Division drive west) - extracted as a
   2026-11-16 `batch.rounds_over_cap` alert.
 - No follow-up: nothing fetches the chosen person's OWN Wikipedia / Grokipedia page after Grok
   answers; whatever Grok extracts from the snippet becomes the biography.
-OPEN: when the batch answers, record whom Grok picked for "Landrum" (expected: Eugene M. Landrum,
-the 90th Division's commander from 13 June 1944).
-ACTION (deterministic first, cost first):
+  OPEN: when the batch answers, record whom Grok picked for "Landrum" (expected: Eugene M. Landrum,
+  the 90th Division's commander from 13 June 1944).
+  ACTION (deterministic first, cost first):
+
 1. Resolve a surname-only person to a full-name person of the SAME book before enrichment
    (same surname, a full-name mention earlier in the book / same chapter or unit); attach the
    mentions to that record (ties to the 504 surname-merge suggestions) and skip its enrichment.
@@ -3730,6 +3803,7 @@ Found 2026-11-25 while scoping the Group 6 MED item "create the missing region/c
 `phase2-2026-11-17` places (995). The parent names Phase 3 links by come from Phase 2's place lookup
 (`places._build_new_place_record` -> `enrich_places.enrich_place_from_wikipedia` -> `_parse_wiki_page`),
 which guesses:
+
 - **Continent = the first keyword in the intro + categories** (`_CONTINENT_KEYWORDS`; "United States"
   anywhere means North America). At least 10 of the 35 places whose continent has no record are wrong:
   Utah Beach, Omaha Beachhead, Pointe du Hoc, both Orne River records, Poole, the Persian Corridor and
@@ -3748,6 +3822,7 @@ which guesses:
 - No source is recorded per hierarchy field (also Group 6 MED "the hierarchy has no source").
 
 ACTION (free lookups, no Grok):
+
 1. Take the hierarchy from Wikidata: the Wikipedia fetch already returns the QID (`pageprops.wikibase_item`,
    folded into `sameAs`). One free request per place gives instance of (P31: ocean, sea, town, region...),
    located in the administrative entity (P131, a chain with QIDs), country (P17) and continent (P30). Store
@@ -3763,6 +3838,7 @@ ACTION (free lookups, no Grok):
 
 **PHASE 3 OVERLAP - fix together, in one change (owner 2026-11-25).** These Group 6 items consume this
 hierarchy and must be done with it, not before:
+
 - "a missing level is skipped silently" (MED, create the missing region/country): create parents from the
   Wikidata facts (name, type, QID), not from today's `country` / `continent` strings, which would mint
   Bruges as a country and link Utah Beach under North America;
@@ -3787,6 +3863,7 @@ write duplicates. ACTION: rehydrate their RECORD files (not `images/files/` bina
 against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
 
 #### Older backlog - HIGH list
+
 - **[MED · data loss] A schema-blocked weather mention leaves an empty shell record, and the event is marked processed (2026-11-07).**
   `weather_central._find_or_create_weather` writes the new record (`extracted_data: null`, `event_mentions: []`) BEFORE
   `_add_event_mention` merges the statement; if that merge is refused by the write guard (`locked_json.blocked_schema_invalid`),
@@ -3810,8 +3887,7 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
   `equipment_identity.resolve_vessel` on transient ones and, when resolved, merges the record into the ship's record
   (dedup gate) - with a test that two years' mentions resolve to their two ships.
 - **[MED · provenance] People marked `enriched` with no source link (P3-A5, 4 people: J. M. Stagg, M. D. Taylor, G. C. Marshall,
-  D. D. Eisenhower; found 2026-11-07).** `validate_phase3` FAIL: `enrichment_status=enriched but no source link
-  (top-level/biographical_profile/external_data)`. Find which enrichment path sets `enriched` without writing a source URL.
+  D. D. Eisenhower; found 2026-11-07).** `validate_phase3` FAIL: `enrichment_status=enriched but no source link (top-level/biographical_profile/external_data)`. Find which enrichment path sets `enriched` without writing a source URL.
 - **[LOW · observability] `enrich.summary` label `skipped_already` is misleading** (`src/extraction/people.py:893`). The
   `skipped` counter also counts "attempted, not enriched" (e.g. Wikipedia rate-limit deferral), so 59 of 62 people read as
   "already enriched" when they were deferred. Split into `skipped_already` vs `deferred`.
@@ -3832,15 +3908,15 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
 - **[HIGH · data-loss] OPTIONAL-entity persistence bugs — DIFFERENTIATED root causes (XChannel-8 overnight 2026-10-30).**
   Investigation split the earlier conflated 'count->persist=0' into distinct bugs (places is SEPARATE — see the batch
   positional-mapping bug above):
-    - **supplemental (write crash): ✅ FIXED (PR #635)** — mkdir(parents=True) the bibliography dir before the review_queue write.
-    - **logistics (100% schema-drop):** Grok returned items but ALL dropped at validation
-      (`logistics.items_dropped dropped=4 received=4 kept=0`, `chunk.summary items_in=8 results_out=0`, yield.logistics
-      regression). Same CLASS as the groups/equipment field-mismatch (#634): investigate the logistics item schema vs
-      the prompt's emitted fields; likely a required-field/field-name mismatch rejecting every item.
-    - **equipment:** genuine Grok-returned-0 this run (the #634 common_name coercion is correct but wasn't exercised);
-      recall-vs-truth still unverifiable (equipment deterministic baseline=0). Not a bug this run.
-    - **maps:** ran, found 0 — likely legitimate for a fetched-HTML chapter (maps need in-doc figure links). Low priority.
 
+  - **supplemental (write crash): ✅ FIXED (PR #635)** — mkdir(parents=True) the bibliography dir before the review_queue write.
+  - **logistics (100% schema-drop):** Grok returned items but ALL dropped at validation
+    (`logistics.items_dropped dropped=4 received=4 kept=0`, `chunk.summary items_in=8 results_out=0`, yield.logistics
+    regression). Same CLASS as the groups/equipment field-mismatch (#634): investigate the logistics item schema vs
+    the prompt's emitted fields; likely a required-field/field-name mismatch rejecting every item.
+  - **equipment:** genuine Grok-returned-0 this run (the #634 common_name coercion is correct but wasn't exercised);
+    recall-vs-truth still unverifiable (equipment deterministic baseline=0). Not a bug this run.
+  - **maps:** ran, found 0 — likely legitimate for a fetched-HTML chapter (maps need in-doc figure links). Low priority.
 - **[HIGH · throughput] Synchronous Phase-2 per-person bio enrichment is ~3 min/person, serial.** XChannel-8 (2026-10-29)
   took 2h40m (9613s) because enrich_biographies runs Grokipedia+Wikipedia search + photo fetch INLINE per person for ~17+
   people serially ('Searching Wikipedia...' ~3 min each). FIX candidates: (a) parallelize/bound per-person enrichment, (b)
@@ -3848,6 +3924,7 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
   wall-clock. Batch mode hides this (defers); synchronous mode exposed it.
 
 #### Older backlog - MED list
+
 - **[HIGH · data quality · 2026-11-11] Extraction defects found by the provenance validation
   (USA-E-XChannel, 20 chapters; report `output/reports/provenance/USA-E-XChannel-phase2.json`).**
   **PARTLY ✅ DONE (code check 2026-11-16):** (b) mention-in-wrong-sub-event and (a)/(d) paragraph numbers: all discovery now runs over 3-paragraph raw windows and each item is settled against the window text and attributed to the sub-event holding its quote, with its paragraphs taken from where the quote is (`windows.settle_item` / `attribute_found`; `_PARAGRAPH_KEYS` = `paragraph_numbers`, `paragraphs`). (c) an unsupported quote is repaired to the source sentence or the item is dropped (`quote_unsupported`). (e) bibliography note locators: `supplemental.locate_notes` sets `reference_number` / `verbatim_reference` deterministically. Re-validate on the next E2E before closing.
@@ -3915,38 +3992,38 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
   enrichment's cache key is the record + source URLs, not the fetched text.
   BATCH ORCHESTRATION (owner design 2026-11-12) - remaining steps:
   (2) Phase 2 driver: loop collect -> submit -> re-run until nothing is queued (all of Phase 2,
-      core + every optional extractor), with a round cap; over the cap -> ALERT plus automated
-      diagnostics (queued request counts by cache_type/stage, keys queued in consecutive rounds =
-      submit/lookup key divergence, sample prompts), extendable as new cases appear.
-      DONE 2026-11-12 (`phase2_extract._run_batch_rounds`, `src/utils/batch_rounds.py`,
-      `batch.max_rounds`: 8): a cap stop alerts, writes `.phase_results.json` `incomplete` and
-      exits 1. Steps 4-5 (maps, images, source sections, analysis, stats) now run once after
-      the rounds. Source-section enrichment is not batch-aware yet (runs live after the rounds)
-      - audit it and the other optional extractors for swallowed BatchModeCollecting.
+  core + every optional extractor), with a round cap; over the cap -> ALERT plus automated
+  diagnostics (queued request counts by cache_type/stage, keys queued in consecutive rounds =
+  submit/lookup key divergence, sample prompts), extendable as new cases appear.
+  DONE 2026-11-12 (`phase2_extract._run_batch_rounds`, `src/utils/batch_rounds.py`,
+  `batch.max_rounds`: 8): a cap stop alerts, writes `.phase_results.json` `incomplete` and
+  exits 1. Steps 4-5 (maps, images, source sections, analysis, stats) now run once after
+  the rounds. Source-section enrichment is not batch-aware yet (runs live after the rounds)
+  - audit it and the other optional extractors for swallowed BatchModeCollecting.
   (3) ECS: the container waits up to 90 min PER BATCH ROUND for Grok (goal: prevent container
-      churn); a round not back in 90 min -> enqueue + exit, the Lambda poller resumes it, and the
-      resumed container follows the same rule for further rounds. The retrieve re-run must keep
-      batch mode for the next round (today `_retrieve_rerun_env` strips it: equipment runs live).
-      The shutdown wait is configurable (shorter for testing).
-      FOUND 2026-11-12: (a) `run_submit_only` monkey-patches `poll_batch` in the PARENT process but
-      runs Phase 2 as a subprocess, so the patch never applies: the child already waits in-task,
-      up to 24 h (`poll_batch` `max_hours=24`); (b) on that timeout a partial result is a count
-      mismatch, which forces a LIVE retry of every request (`_retry_failed_batch(force=True)`);
-      (c) after a round-cap stop (exit 1) the last round's batch is still enqueued, so the poller
-      can launch a retrieve-only re-run that finishes the book LIVE and triggers Phase 3 - skip
-      the enqueue (or refuse the retrieve) when `.phase_results.json` has `incomplete`.
-      DONE 2026-11-12: each round waits `batch.in_task_wait_minutes` (90; env
-      BATCH_IN_TASK_WAIT_MINUTES); a round not answered by then is HANDED OFF - metrics with the
-      submitted ids saved, no live retry, credit reservation kept, Phase 2 exits 75 with
-      `pending_batch`; the task enqueues exactly that batch (`_settle_phase2_task`). The
-      retrieve task resumes Phase 2 IN BATCH MODE from the next round (`BATCH_ROUND_START`, the
-      round is in the batch name, now kept in the metrics/job). Exit 0 -> post-process; any other
-      exit (incl. the cap) -> nothing enqueued. The ineffective poll stub in `run_submit_only`
-      still serves Phase 3's path (it never reaches the child either).
+  churn); a round not back in 90 min -> enqueue + exit, the Lambda poller resumes it, and the
+  resumed container follows the same rule for further rounds. The retrieve re-run must keep
+  batch mode for the next round (today `_retrieve_rerun_env` strips it: equipment runs live).
+  The shutdown wait is configurable (shorter for testing).
+  FOUND 2026-11-12: (a) `run_submit_only` monkey-patches `poll_batch` in the PARENT process but
+  runs Phase 2 as a subprocess, so the patch never applies: the child already waits in-task,
+  up to 24 h (`poll_batch` `max_hours=24`); (b) on that timeout a partial result is a count
+  mismatch, which forces a LIVE retry of every request (`_retry_failed_batch(force=True)`);
+  (c) after a round-cap stop (exit 1) the last round's batch is still enqueued, so the poller
+  can launch a retrieve-only re-run that finishes the book LIVE and triggers Phase 3 - skip
+  the enqueue (or refuse the retrieve) when `.phase_results.json` has `incomplete`.
+  DONE 2026-11-12: each round waits `batch.in_task_wait_minutes` (90; env
+  BATCH_IN_TASK_WAIT_MINUTES); a round not answered by then is HANDED OFF - metrics with the
+  submitted ids saved, no live retry, credit reservation kept, Phase 2 exits 75 with
+  `pending_batch`; the task enqueues exactly that batch (`_settle_phase2_task`). The
+  retrieve task resumes Phase 2 IN BATCH MODE from the next round (`BATCH_ROUND_START`, the
+  round is in the batch name, now kept in the metrics/job). Exit 0 -> post-process; any other
+  exit (incl. the cap) -> nothing enqueued. The ineffective poll stub in `run_submit_only`
+  still serves Phase 3's path (it never reaches the child either).
   (4) One container per book/resource; one book at a time for now (parallel later). A second
-      book submitted while one is batched must never co-mingle with it (per-book jobs, batches,
-      locks). A book split across several batches keeps provenance, one consolidated dedup and
-      one consolidated Phase 3.
+  book submitted while one is batched must never co-mingle with it (per-book jobs, batches,
+  locks). A book split across several batches keeps provenance, one consolidated dedup and
+  one consolidated Phase 3.
   CHAPTER SCOPE (2026-11-12): re-submitting one chapter now runs Phase 2 on that chapter only
   (`PHASE2_CHAPTERS` from the Phase 1 manifest; carried on the batch job to a resumed run).
   OPEN: the manifest is consumed on read (`_read_manifest` deletes `pending#parsed#<book>`), so a
@@ -3973,6 +4050,7 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
   See `docs/current/features/supplemental/ENDNOTE_HANDLING.md`.
 
 #### Older backlog - LOW list
+
 - **[LOW · observability · DRY review follow-up 2026-11] `src/extraction/logistics.py:390` swallows a whole-chunk
   loss.** `except Exception: logger.error("Batch logistics extraction failed: %s"); return {}` drops the entire
   chunk's logistics on any error with only a bare `logger.error` (no canonical OBSERV, so it never escalates). Convert
@@ -3983,44 +4061,39 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
   dirty `File:` title and a missed/incorrect license. Make groups strip the same way (surfaced during P1.9).
 
 #### 2.2 NARA resolution redesign (correctness) (from section 2)
+
 - **[HIGH] Back-reference / multi-document citation — two sub-items remain.** Within-chapter DONE.
   OPEN: (a) MULTI-DOC NOTE ("A; B; C" stored as ONE record — LLM overlay's semantic job); (b)
   CROSS-CHAPTER DOCUMENT IDENTITY (ch3 "Irwin Diary" == ch5 — dedup's job).
-
 - **[HIGH] 3 footnote CLASSES — hybrid SPLIT is the gap.** CITATIONAL → bibliography, PROSE →
   ✅ DONE (code check 2026-11-16): `content_class` already carries citation / prose / hybrid with a per-entry `prose_content` (`src/json_schemas.py` supplemental schema; `supplemental._route_one_material` routes hybrid to BOTH). The "OPEN" text below is the original gap.
   notes-event, HYBRID → BOTH. The 3-way split is the Phase-2 supplemental LLM's job. OPEN: add
   per-entry `prose_content` + widen `content_class` to {citation, prose, hybrid}; prompt the LLM to
   SEPARATE prose from citation(s); route prose → `{chapter}-notes-event.json`, each citation →
   `store_bibliography_entry`; regex detector becomes a non-decisional backstop.
-
 - **[HIGH] Capture the actual Bibliography section + abbreviations decoder.** CMH green books have a
   "Bibliographical Note" (full citations) + an "Abbreviations" list (decodes footnote shorthand). Add
   a parser back-matter detector; emit `*-bibliography.json`/`*-abbreviations.json`; prefer
   bibliography-section entries + apply the abbreviations map to footnote verbatims before NARA.
 
 #### 2.3 People / places enrichment (from section 2)
+
 - **[HIGH] People `biographical_profile` (bio TEXT) — confirm Phase configuration.** 0/59 on the
   Phase-2 clean run; likely EXPECTED (bio enrichment moved out of the standard Phase-2 path). Verify
-  whether/where it is intended to populate; `enrich.persisted entity=person enriched_now/has_bio/
-  sources` (#465) will show the truth on a re-run.
-
+  whether/where it is intended to populate; `enrich.persisted entity=person enriched_now/has_bio/ sources` (#465) will show the truth on a re-run.
 - **[FOLLOW-UP] People bio + group enrichment attribution + back-fill.** Group `_source` stamped
   (#462). Remaining: (a) verify/stamp people `biographical_profile` attribution once bios repopulate;
   (b) pre-fix 0/74 unsourced group records only back-fill on a forced re-enrich — add a one-time
   backfill if needed.
-
 - **[HIGH] Phase 2 should capture place HISTORICAL NAMES / ALIASES from Grokipedia/Wikipedia.**
   `enrich_place_from_wikipedia` writes only url+image+hierarchy; pull infobox/native/former names
   (Wikidata P1448/P1705) + Grokipedia body into `historical_names[]` tagged by source. Feeds Phase-3
   name-variant geocoding.
-
 - **[HIGH] Capture CO-REFERENCED place aliases from surrounding text.** `PlaceMention.historical_name`
   is SINGULAR → Grok keeps one. "Bogeyman Hill (Hill 697, the Schwarzer Mann)" names one place three
   ways; we keep the ungeocodable nickname. Change the extraction model to an ALIAS ARRAY (+ prompt)
   tagged by type+language. Geocode recovery (cheapest tier): on a miss, re-read the place's own
   `original_text` for aliases before web/translate tiers.
-
 - **[HIGH] Wire SourceRechecker into People enrichment** (source-first gap-fill of `nationality` etc.
   in `enrich_person_biography`, mirroring people_groups). Minor residuals: Grokipedia fetch real
   `/page/<slug>` not search-results HTML; OpenSERP stamps `openserp_searched` on empty search;
@@ -4038,19 +4111,20 @@ failed to bind 10.0.22.19:8077 (Address already in use) — continuing" (port re
 
 Clean RoerDams rerun flagged Roscheid vs Schmidt as a duplicate ("name similarity 67%") and gated
 Phase 3 on it. It is NOT a duplicate — difflib.SequenceMatcher("roscheid","schmidt")=0.667 clears the
->=0.65 threshold by over-crediting scattered shared runs (sch, d). INHERENTLY string-ambiguous: the
-SAME 0.667 is scored by the REAL variant pair "St. Vith"/"Saint Vith" (and St Lô/Saint-Lô is a real
-dup at 0.43) — so NO string threshold/metric separates the false positive from real variants
-(verified: bigram-Jaccard veto and threshold-raise each kill real dups too). ROOT CAUSE: the one
-disambiguating signal — COORDINATES (Roscheid and Schmidt are ~40km apart; St.Vith/Saint-Vith are the
-same point) — does not exist at the Phase-2 dedup gate because geocoding runs in Phase 3 (13/18 places
-had geo_missing_coords). DURABLE FIX OPTIONS (pick when we tackle it): (a) run/augment place dedup
-AFTER Phase-3 geocoding so the haversine distance check can confirm/veto; (b) add an LLM adjudication
-step for name-only matches that lack coordinates (ask Grok "same place?", mirroring the group
-enrichment disambiguation); (c) partial cheap: raise threshold to ~0.72 + add 'st./saint' to the
-geo-prefix strip (still misses St Lô/Saint-Lô). Interim (done 2026-10-26): rejected in the dedup UI as
-not-a-duplicate to unblock Phase 3. Two prior heuristic attempts were REVERTED (each introduced false
-negatives) — do NOT re-attempt a string-only fix; use coords or LLM.
+
+> =0.65 threshold by over-crediting scattered shared runs (sch, d). INHERENTLY string-ambiguous: the
+> SAME 0.667 is scored by the REAL variant pair "St. Vith"/"Saint Vith" (and St Lô/Saint-Lô is a real
+> dup at 0.43) — so NO string threshold/metric separates the false positive from real variants
+> (verified: bigram-Jaccard veto and threshold-raise each kill real dups too). ROOT CAUSE: the one
+> disambiguating signal — COORDINATES (Roscheid and Schmidt are ~40km apart; St.Vith/Saint-Vith are the
+> same point) — does not exist at the Phase-2 dedup gate because geocoding runs in Phase 3 (13/18 places
+> had geo_missing_coords). DURABLE FIX OPTIONS (pick when we tackle it): (a) run/augment place dedup
+> AFTER Phase-3 geocoding so the haversine distance check can confirm/veto; (b) add an LLM adjudication
+> step for name-only matches that lack coordinates (ask Grok "same place?", mirroring the group
+> enrichment disambiguation); (c) partial cheap: raise threshold to ~0.72 + add 'st./saint' to the
+> geo-prefix strip (still misses St Lô/Saint-Lô). Interim (done 2026-10-26): rejected in the dedup UI as
+> not-a-duplicate to unblock Phase 3. Two prior heuristic attempts were REVERTED (each introduced false
+> negatives) — do NOT re-attempt a string-only fix; use coords or LLM.
 
 #### MED: same-code consolidation (Phase-2 review, deferred to own PR) (from the end of this file)
 
@@ -4062,13 +4136,14 @@ negatives) — do NOT re-attempt a string-only fix; use coords or LLM.
 - Conservative place-name matcher (exact -> whole-word-longest -> SequenceMatcher>=0.88)
   reimplemented in weather_central._match_place_id, equipment._resolve_place_id, and places. Extract
   one shared helper.
-Larger refactor with semantic-diff risk; own PR, not bundled with the PR6 correctness/security fixes.
+  Larger refactor with semantic-diff risk; own PR, not bundled with the PR6 correctness/security fixes.
 
 ---
 
 ## Other open items (moved out of the Phase 3 review section; not in a Phase 3 test group)
 
 ### Owner questions moved out of the Phase 3 decision list (2026-11-25; not Phase 3)
+
 - **Merge scripts (was D6-Q):** delete the five archived merge scripts (`scripts/archive/`)? Decided already (D6):
   merge scripts must work against S3 (merge pointers, backups); a local mode only where it is easy. See Group 4
   "Merge scripts: review accuracy and schema compliance".
@@ -4081,6 +4156,7 @@ Larger refactor with semantic-diff risk; own PR, not bundled with the PR6 correc
   it, and Phase 2's `supplemental` extraction does that job now. Suggested: retire.
 
 ### Site database (PostgreSQL, not built yet): removed records and old ids (owner 2026-11-21; moved out of Phase 3 2026-11-25, was D4/D5)
+
 - **MED - the loader never deletes, so a removed record keeps its row.** `src/loader/load.py` only inserts or
   replaces (`INSERT OR REPLACE` / `ON CONFLICT DO UPDATE`). Pointed at a database that already holds data, any record
   removed from S3 (a merged bibliography record, a deduped person or place, a purged chapter) stays. Fix when the
@@ -4093,12 +4169,13 @@ Larger refactor with semantic-diff risk; own PR, not bundled with the PR6 correc
   a merged-away id reaches the surviving record (redirect, not 404). DECIDED (owner 2026-11-25, was D5): leave a
   redirect placeholder to the survivor.
 
-
 ### Code defects found by the 2026-11-17 documentation review (each verified in code)
+
 Phase 3 defects (OpenSERP service, 90-day marker, breaker, batch mode, external maps, NOAA, ...)
 are listed once, in the "Phase 3 review" section above; not repeated here. The rest:
 
 HIGH
+
 - **A parse-track upload with no safe slug runs Phase 1 over ALL books.** When no pending key
   yields a slug, `_resolve_pending_launch_book` returns `""` (`trigger_handler.py:2433-2437`), which
   means "all books"; the `unnamed-upload` off-ramp covers only OCR, convert and video uploads. Breaks
@@ -4112,6 +4189,7 @@ HIGH
   template creates (`phase1-parse`, `phase2-extract`, `phase1-dlq`, `phase2-dlq`). Delete or repoint.
 
 MED
+
 - **Skipped people groups come back.** The people detector never reads `reviewed#` rows; only
   Exclude is permanent for people (places, groups, equipment honour Skip). `docs/current/core/DEDUP_REVIEW_GATE.md`.
 - **Dedup Undo restores the snapshot files only**: not the reference rebase, `index.json` or the
@@ -4137,6 +4215,7 @@ MED
   `python -m src.extraction.external_maps` CLI is broken (`main()` passes `events_dir`).
 
 ### Tooling: widen ruff beyond `--select B` (LOW/MED)
+
 `scripts/gate.sh` runs `ruff check src/ lambda_handlers/ --select B` (flake8-bugbear ONLY); there is
 NO `[tool.ruff]` config in pyproject. Running ruff with DEFAULT rules reports ~83 findings (55 auto-
 fixable — unused imports, etc.) the gate never sees. ruff "never fails" because the rule set is too
@@ -4145,6 +4224,7 @@ names/unused; then `I` import-order), clear the resulting backlog per family, pi
 config. Do it family-by-family so the gate doesn't drown. (Raised 2026-11-01.)
 
 ### Refactor: evaluate running entity extractors in PARALLEL (MED)
+
 Observed 2026-11-01 (chapter-8 sync run): biography/Wikipedia enrichment ran SERIALLY and stalled the
 whole Phase-2 for 10+ minutes (per-person live Wikipedia/Grokipedia calls — Jodl, von Rundstedt),
 blocking equipment extraction (which runs AFTER core/optional entities) from even starting. The
@@ -4156,6 +4236,7 @@ timeouts, enrichment as a deferred/parallel stage. Must preserve ordering invari
 before equipment resolves place_name->PlaceID) + never-drop/observability. (Raised by owner.)
 
 ### Older backlog - HIGH list
+
 - **[HIGH · observability] Silent "fall back to empty" loaders hide omissions (root cause of the config/ + data/ gap).**
   FIXED 2026-11-06 (branch `refactor/pr1-dedup-into-src`, not yet deployed): the ECS image had no `config/` or
   `data/` for weeks (the deployed 2026-11-03 `wwii-pipeline:latest` loaded 0 of 97 equipment aliases, 0 of 6 surname
@@ -4167,24 +4248,26 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   "missing" as a legitimate empty table (`except Exception: return {}`, `if not p.is_file(): return {}`), so
   an omission looks exactly like an empty table. No metric tracked how many aliases or priors a run actually used.
   REMAINING:
-    - Audit every `return {}` / `return []` fallback in `src/` loaders and make each one say whether the input was
-      absent, unreadable or genuinely empty (`observe_warn`). Same class as PATTERN-8, applied to inputs.
-    - Consider a per-run "inputs used" rollup (alias count, prior count, blacklist size) so a sudden zero is visible
-      even when a file is present but wrong.
-    - Learned equipment aliases written in ECS are lost when the task ends (pre-existing; now dockerignored).
+
+  - Audit every `return {}` / `return []` fallback in `src/` loaders and make each one say whether the input was
+    absent, unreadable or genuinely empty (`observe_warn`). Same class as PATTERN-8, applied to inputs.
+  - Consider a per-run "inputs used" rollup (alias count, prior count, blacklist size) so a sudden zero is visible
+    even when a file is present but wrong.
+  - Learned equipment aliases written in ECS are lost when the task ends (pre-existing; now dockerignored).
 - **[MED · data-quality] Follow-ups from the schema-stamp and basedpyright reviews (2026-11-06).**
-    - Writes into an UNREGISTERED directory skip schema validation (fail-safe allow) and get the minimum-version stamp.
-      Emit one counted, actionable warning when a record is written to a directory that is not a registered entity
-      (catches typos and LLM-derived directory names). Callers: 13 of `_resolve_entity_type`, e.g. `batch_parallel`.
-    - `locked_json` logs a failed schema stamp at DEBUG only: raise it to a counted warning (alerts must be actionable).
-    - Existing `index.json` files written before the fix carry `_schema_version`/`_last_updated` entries. Dev was reset;
-      before any prod run, either clean them once or make the index loaders skip keys starting with `_`.
-    - basedpyright baseline (`.basedpyright/baseline.json`, 147 findings) was generated on Python 3.14 with
-      `pythonVersion = "3.12"`. If the first CI run (3.12 + resolved deps) differs, regenerate it from a 3.12 env.
-      Shrink it by fixing findings (77 `reportAttributeAccessIssue`, 37 `reportArgumentType`), never to hide a new one.
-    - `grok_client._log_api_response`: the debug "Log preview" block is indented inside the model-deprecation branch, so
-      it logs only on a redirect. It was probably meant to sit under the `choices` branch.
-    - `nodejs-wheel-binaries` (transitive, unpinned range) comes with basedpyright in CI only; pin it or use hashes.
+
+  - Writes into an UNREGISTERED directory skip schema validation (fail-safe allow) and get the minimum-version stamp.
+    Emit one counted, actionable warning when a record is written to a directory that is not a registered entity
+    (catches typos and LLM-derived directory names). Callers: 13 of `_resolve_entity_type`, e.g. `batch_parallel`.
+  - `locked_json` logs a failed schema stamp at DEBUG only: raise it to a counted warning (alerts must be actionable).
+  - Existing `index.json` files written before the fix carry `_schema_version`/`_last_updated` entries. Dev was reset;
+    before any prod run, either clean them once or make the index loaders skip keys starting with `_`.
+  - basedpyright baseline (`.basedpyright/baseline.json`, 147 findings) was generated on Python 3.14 with
+    `pythonVersion = "3.12"`. If the first CI run (3.12 + resolved deps) differs, regenerate it from a 3.12 env.
+    Shrink it by fixing findings (77 `reportAttributeAccessIssue`, 37 `reportArgumentType`), never to hide a new one.
+  - `grok_client._log_api_response`: the debug "Log preview" block is indented inside the model-deprecation branch, so
+    it logs only on a redirect. It was probably meant to sit under the `choices` branch.
+  - `nodejs-wheel-binaries` (transitive, unpinned range) comes with basedpyright in CI only; pin it or use hashes.
 - **[MED · provenance] Stop shipping HTML/EPUB/DOCX/video books with EMPTY metadata (P2-C1 "slug+meta half"; found 2026-11-06).**
   `phase0_convert` / `phase0_video` / `ocr_merge_handler` write `chapter1-meta.yaml` with `author`, `series`, `chapter_title`,
   `license`, `copyright_date` all `''` and `source_url: "converted from <key>"` (not a URL). The pipeline continues, so every
@@ -4233,15 +4316,16 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   `src/`: 8 HIGH, all false positives (word list flagged as "secret", `secrets.choice` alphabet, SHA-1 with
   `usedforsecurity=False`, static-registry `import_module`, `http://` adapter mount prefix, "token" in log text).
   OPEN, all pre-existing:
-    - Grype: the Go tool binaries `tools/search_maps` and `tools/search_media` (tracked in git, built with go1.26.0) carry 3
-      Critical / ~40 High stdlib CVEs. They are not copied by any Dockerfile, so local-only; rebuild with a patched Go or stop
-      tracking binaries. The `openserp` submodule's Go modules (`brotli` Critical, `x/net`, `klauspost/compress` High) ship in the
-      OpenSERP image: bump the submodule (`scripts/check_component_versions.sh`).
-    - ~73 swallowed exceptions (B110/B112) conflict with the actionable-alerts rule; fold into the PATTERN-8 audit.
-    - cdk-nag/Checkov CloudFormation baseline (~138): Lambda DLQ / VPC / concurrency / env-var KMS, DynamoDB PITR + CMK, SNS/SQS
-      encryption, log-group KMS, API Gateway logging/tracing/authorization (`AwsSolutions-APIG4`).
-    - Semgrep standalone is not installed on the dev machine (the MCP `scan_directory_with_semgrep` fails); the MCP Checkov scan
-      returned a STALE copy of `ocr.yaml`. Use the Checkov CLI as the source of truth.
+
+  - Grype: the Go tool binaries `tools/search_maps` and `tools/search_media` (tracked in git, built with go1.26.0) carry 3
+    Critical / ~40 High stdlib CVEs. They are not copied by any Dockerfile, so local-only; rebuild with a patched Go or stop
+    tracking binaries. The `openserp` submodule's Go modules (`brotli` Critical, `x/net`, `klauspost/compress` High) ship in the
+    OpenSERP image: bump the submodule (`scripts/check_component_versions.sh`).
+  - ~73 swallowed exceptions (B110/B112) conflict with the actionable-alerts rule; fold into the PATTERN-8 audit.
+  - cdk-nag/Checkov CloudFormation baseline (~138): Lambda DLQ / VPC / concurrency / env-var KMS, DynamoDB PITR + CMK, SNS/SQS
+    encryption, log-group KMS, API Gateway logging/tracing/authorization (`AwsSolutions-APIG4`).
+  - Semgrep standalone is not installed on the dev machine (the MCP `scan_directory_with_semgrep` fails); the MCP Checkov scan
+    returned a STALE copy of `ocr.yaml`. Use the Checkov CLI as the source of truth.
 - **[HIGH · release] Push the local commits and open PR 1 (owner decision pending, 2026-11-06).**
   `main` has 6 unpushed local commits (`12ee5159`..`7e45750b`: pre-deploy fixes, scripts/ reorg, steering, aws/ and
   agent-history removal, endnote doc, separation plan). Branch `refactor/pr1-dedup-into-src` has 4 more on top
@@ -4272,14 +4356,14 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   FLOOR per entity type; Grok's extracted count is measured against it; `ratio = produced / deterministic`. grok≈det (25 vs
   25-28) = good; grok≪det (25 vs 0-5) = data-quality ALARM (the starvation signature). SEVERITY LADDER (owner 2026-10-28 — a
   deterministic shortfall may JEOPARDIZE AN ENTIRE BOOK, so worst case must STOP THE JOB until root cause is determined):
-    • ratio≈1 -> INFO, proceed (healthy).
-    • one entity moderately low (ratio ~0.3-0.5, modest baseline) -> WARN + recall-gap review, proceed (isolated dip).
-    • BOOK-JEOPARDIZING signature -> **FAIL-STOP**: produced==0 while deterministic>=floor on a single entity, OR shortfall
-      across >=2 entity types simultaneously (the paragraph_numbers fingerprint: upstream fault starves ALL passes). Emit loud
-      `OBSERV yield.fail_stop` + `raise SystemExit(nonzero)` at END of Phase 2 so ecs_entrypoint (subprocess returncode!=0 ->
-      _notify_failure + sys.exit, lines 816-841) HALTS the chain (Phase 3 never triggers), fires a failure notification, and
-      PRESERVES partial output for diagnosis. Check runs per-event/early so a 20-chapter book aborts at chapter 1, not after
-      burning spend on a corrupt corpus. Threshold (floor, min-baseline, single-vs-multi-entity) tunable in config.
+  • ratio≈1 -> INFO, proceed (healthy).
+  • one entity moderately low (ratio ~0.3-0.5, modest baseline) -> WARN + recall-gap review, proceed (isolated dip).
+  • BOOK-JEOPARDIZING signature -> **FAIL-STOP**: produced==0 while deterministic>=floor on a single entity, OR shortfall
+  across >=2 entity types simultaneously (the paragraph_numbers fingerprint: upstream fault starves ALL passes). Emit loud
+  `OBSERV yield.fail_stop` + `raise SystemExit(nonzero)` at END of Phase 2 so ecs_entrypoint (subprocess returncode!=0 ->
+  _notify_failure + sys.exit, lines 816-841) HALTS the chain (Phase 3 never triggers), fires a failure notification, and
+  PRESERVES partial output for diagnosis. Check runs per-event/early so a 20-chapter book aborts at chapter 1, not after
+  burning spend on a corrupt corpus. Threshold (floor, min-baseline, single-vs-multi-entity) tunable in config.
   (no hand-maintained golden list); ratios accrue over many books into a WEIGHTED assessment. Reuses existing assets:
   people_group_aliases/equipment_aliases/place_aliases.yaml, data/unit_nicknames.yaml, military_equipment.yaml, unit-designator
   regex (`N(st|d|th) Division/Corps/Army`, `Force [A-Z]`, RAF, OB WEST). Alarm only when baseline >= min (e.g. 5) & ratio <
@@ -4288,15 +4372,14 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   **PEOPLE need special handling (owner):** count DISTINCT person-CLUSTERS, not mentions — "General Cota"/"Norman Cota"/"Cota"
   = 1 (reuse batch_parallel._strip_rank + caption_names detect + src/dedup/surname_report distinct-people clustering + its
   rare→very_common frequency bands). TWO signals, not one ratio:
-    (A) QUALITY RATIO on the HIGH-CONFIDENCE band only (rank+distinctive surname, or First Last, or repeated First M. Last) — can alarm.
-    (B) RECALL-GAP REVIEW for the AMBIGUOUS band ("Private Smith" = low-rank + common surname): deterministically detected but
-        NOT resolved to an extracted person -> emit a HUMAN FOLLOW-UP item (new `recall-gap` review category, reuse the
-        needs-review path), NEVER silently dropped and NEVER fails the run. RATIONALE (owner): "Private Smith may be a Medal of
-        Honor awardee" — ambiguity != unimportance; the asymmetric cost means ambiguous-and-unextracted must err toward
-        SURFACING for verification. GENERALIZES to all entities: any deterministic-found-but-extraction-missed item -> recall-gap
-        follow-up (unit the regex caught but Grok dropped, gazetteer place Grok missed). Over time, how often recall-gap items
-        prove real/notable also feeds the weighted assessment.
-
+  (A) QUALITY RATIO on the HIGH-CONFIDENCE band only (rank+distinctive surname, or First Last, or repeated First M. Last) — can alarm.
+  (B) RECALL-GAP REVIEW for the AMBIGUOUS band ("Private Smith" = low-rank + common surname): deterministically detected but
+  NOT resolved to an extracted person -> emit a HUMAN FOLLOW-UP item (new `recall-gap` review category, reuse the
+  needs-review path), NEVER silently dropped and NEVER fails the run. RATIONALE (owner): "Private Smith may be a Medal of
+  Honor awardee" — ambiguity != unimportance; the asymmetric cost means ambiguous-and-unextracted must err toward
+  SURFACING for verification. GENERALIZES to all entities: any deterministic-found-but-extraction-missed item -> recall-gap
+  follow-up (unit the regex caught but Grok dropped, gazetteer place Grok missed). Over time, how often recall-gap items
+  prove real/notable also feeds the weighted assessment.
 - **[HIGH · observability] Observability SWALLOWS ITS OWN ALERTS — systemic, ~40 sites across 7 patterns** (audit 2026-10-28,
   full report `OBSERVABILITY_SWALLOWED_ALERTS_consolidated.md`). The `paragraph_numbers` fulltext bug (fixed PR #608) was ONE
   instance; the CLASS is open. Patterns: (1) silent except/except-pass (~15 sites); (2) anomaly logged at DEBUG (~10) — incl
@@ -4305,11 +4388,11 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   dates.py:536, phase2 optional extractors); (4) degraded fallback w/o warning (~5: openserp breaker elif, reconcile barrier,
   referential_integrity timeout reads clean); (5) NO expected-yield baseline (~6: openserp searched 1-of-14 unflagged,
   skip-no-name, validation count>=10 gate misses small batches); (6) NO cross-metric correlation (~5: rich sub_events vs 0
-  entities never correlated); (7) size-masks-empty-content (events fallback FIXED). ROOT: no `observe_yield(entity, sub_events,
-  fulltext_nonempty, produced)` helper — produced=0 is indistinguishable from eligible=0. FIX PLAN (5 PRs): PR-A observe_yield
+  entities never correlated); (7) size-masks-empty-content (events fallback FIXED). ROOT: no `observe_yield(entity, sub_events, fulltext_nonempty, produced)` helper — produced=0 is indistinguishable from eligible=0. FIX PLAN (5 PRs): PR-A observe_yield
   helper+baseline (enabler, would have caught the original by design); PR-B extraction starvation (#1,2,8,9,10); PR-C
   enrichment starvation (#4,5,6); PR-D integrity gates (#3,7 + provenance SNS parity + Phase-3 reconcile gate); PR-E
   debug→warn sweep + untraced-except counters. TOP-10 P1 list in the report.
+
   - **TEST-SUITE MIRROR GAP:** the existing OBSERV tests (test_phase3_comprehensive_observability, test_enrichment_observability)
     DO assert anomaly correctness (groups.anomaly 0-of-N, openserp 0-of-4, places.anomaly), not mere presence — but ONLY for
     the ENRICHMENT layer where an anomaly signal existed. The EXTRACTION layer had no anomaly concept, so there was nothing to
@@ -4318,7 +4401,6 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
     itself corrupted upstream — test passes, gate fires correctly, bug still ships). FIX: every observability PR must add the
     cross-stage yield-correlation test alongside the signal. PR-A (observe_yield) adds the first such test
     (sub_events>0 & fulltext_nonempty=0 -> starvation) — the one that would have caught the original incident.
-
 - **[HIGH · schema-design] schema.org entity enhancements** — ✅ LARGELY DONE (2026-10-27/28).
   Proposal `docs/current/design/SCHEMA_ORG_REVIEW.md`; ADOPTED + POPULATED: places 2.30 (sameAs/
   containedInPlace/containsPlace/geo/additionalProperty/elevation_m, PR #596) + images 2.27 (14 ImageObject
@@ -4341,6 +4423,7 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   TITLE!=stem shape. Evidence: ECS log `/ecs/dev-wwii-pipeline` ~2026-10-28T12:52:46Z.
 
 ### Older backlog - MED list
+
 - **[MED · owner 2026-11-11] Books submitted together are processed as separate books.** When more than
   one book is uploaded at the same time, each one gets its own runs (its own Phase 0-3 tasks, Grok
   batches, locks, stats and alerts). Runs are never combined across books. One book's failure, retry,
@@ -4385,10 +4468,10 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   collision should be meaningful (`{title}__{issuer}_{year}`), random only as a last resort.
   Also OPEN: names derived outside intake (`ocr_merge_handler` from an OCR job's input filename)
   bypass the title check.
+
   - DONE 2026-11-08: duplicate titles are compared NORMALISED (case, punctuation, accents, a
     leading article ignored; `title_uniqueness.normalised_title`); legacy exact-key registry
     entries still honoured.
-
 - **[MED · DESIGN · owner 2026-11-08] A human-review QUEUE of possible duplicates (overlapping
   titles), with copyright dates and author shown.** Today a taken name + different content is
   rejected with a random-suffix rename, and a SERIES-prefixed title is not matched at all
@@ -4404,12 +4487,13 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   extracted deterministically from the front matter, with page provenance), publisher /
   series, checksums, sizes, page counts - the reviewer decides SAME work (link as editions of
   one work, per the work/edition item), DIFFERENT work (meaningful name), or REPEAT. Same author
+
   + same earliest copyright date = strong same-work signal. OWNER RULE: when BOTH the copyright
-  date AND the author differ, the works are DIFFERENT - decided without a reviewer (name them
-  meaningfully). Only the remaining overlaps go to the queue. At SUBMISSION through the web
-  interface, show the possible matches (same signals) up front so the submitter can
-  disallow / withdraw a duplicate before it is ingested. Alerts to `phase2-complete` (both
-  channels). Fits the planned submit/review web interface (§2).
+    date AND the author differ, the works are DIFFERENT - decided without a reviewer (name them
+    meaningfully). Only the remaining overlaps go to the queue. At SUBMISSION through the web
+    interface, show the possible matches (same signals) up front so the submitter can
+    disallow / withdraw a duplicate before it is ingested. Alerts to `phase2-complete` (both
+    channels). Fits the planned submit/review web interface (§2).
 - **[LOW · security · 2026-11-08] Deny writes to `contentrepository/**/_figures/*` for every
   principal but the pipeline role** (IAM / bucket policy). The trigger exempts the system
   namespace's `_figures/` from intake (no AV / OCR: it is pipeline output); contributor
@@ -4455,8 +4539,7 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   `scratch/...`) therefore rejects to `needs-review/ocr-empty/{book}.json` and alerts Slack+email
   once per job - pretty noisy: one Slack + one email per finished chunk (seen: ch. VIII xcheck job, then the 14 per-chapter jobs of the Cross-Channel
   Attack full-book cross-check). FIX: take the output prefix from the container command (the
-  second `s3://` argument); if it is not under `ocr-output/`, log `OBSERV ocr_merge.skip
-  reason=output_outside_ocr_output` and return without merging or alerting; test both paths.
+  second `s3://` argument); if it is not under `ocr-output/`, log `OBSERV ocr_merge.skip reason=output_outside_ocr_output` and return without merging or alerting; test both paths.
 - **[MED · architecture/gate-coverage] Move pipeline code out of `scripts/` into `src/` (plan: `design/SRC_SCRIPTS_SEPARATION.md`).**
   The pipeline imports 11 modules from `scripts/` (dedup detectors, validators, metadata completion, the metrics Lambda
   handler), and two `src/dedup` modules import `scripts/` themselves. The gate lints only `src/` and `lambda_handlers/`,
@@ -4467,45 +4550,48 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   `pdf_to_markdown.py` keeps its new-book scaffolding under a clearer name with its conversion replaced, generic HTML goes through `text_converters` (+ `web_video` for video pages), and the
   20 complexity-C functions are grandfathered behind a golden-output test, then refactored file by file.
   PROGRESS: PR 1 (dedup family -> `src/dedup/`) on branch `refactor/pr1-dedup-into-src`. Follow-ups it created:
-    - Refactor the 18 grandfathered C blocks in `src/dedup/` (D4; `scripts/.radon_inherent` "moved unrefactored"),
-      starting with `find_duplicate_people.py` (10). `tests/unit/test_dedup_golden.py` must stay green; remove each
-      allowlist entry as its block drops below C.
-    - `find_duplicate_places_v2._filter_excluded` and `find_duplicate_groups._filter_excluded` are byte-identical
-      (same AST hash): extract one shared helper.
-    - Dead code: `find_duplicate_people._check_proximity` has no callers; it and the helpers only it calls
-      (`_names_within_distance`, `_get_person_titles`) can be deleted (drop the allowlist entry too).
-    - Questionable pinned dedup decisions (golden records them as current behaviour): John Smith grouped with
-      Walter Bedell Smith; bare "Marshall" grouped with George Marshall; Panzer Lehr clustered with 2nd Panzer.
-    - PR 2: the `metrics` Lambda handler is `scripts.view_metrics.handler`, but `scripts/update_lambdas.sh` never
-      packaged `scripts/view_metrics.py` (CI's deploy.yml copies all of `scripts/`, so it works only after a CI deploy).
+
+  - Refactor the 18 grandfathered C blocks in `src/dedup/` (D4; `scripts/.radon_inherent` "moved unrefactored"),
+    starting with `find_duplicate_people.py` (10). `tests/unit/test_dedup_golden.py` must stay green; remove each
+    allowlist entry as its block drops below C.
+  - `find_duplicate_places_v2._filter_excluded` and `find_duplicate_groups._filter_excluded` are byte-identical
+    (same AST hash): extract one shared helper.
+  - Dead code: `find_duplicate_people._check_proximity` has no callers; it and the helpers only it calls
+    (`_names_within_distance`, `_get_person_titles`) can be deleted (drop the allowlist entry too).
+  - Questionable pinned dedup decisions (golden records them as current behaviour): John Smith grouped with
+    Walter Bedell Smith; bare "Marshall" grouped with George Marshall; Panzer Lehr clustered with 2nd Panzer.
+  - PR 2: the `metrics` Lambda handler is `scripts.view_metrics.handler`, but `scripts/update_lambdas.sh` never
+    packaged `scripts/view_metrics.py` (CI's deploy.yml copies all of `scripts/`, so it works only after a CI deploy).
 - **[MED · verify-on-next-run] Confirm four former "known data-quality gaps" are closed in the DATA, not just the code.**
   Code now covers each, but the dev environment was empty on 2026-11-04 (data bucket had 0 objects; the entity
   DynamoDB tables are empty by design), so none could be checked against real records. After the next full run verify:
-    - Places: no record left with null/`0.0` lat/lon or empty `country` (geocoding: `places_grok_geocode`, `nominatim_geocode`,
-      wired in `phase3_enrich_data._enrich_places_and_geocode`).
-    - Images: `description` is populated. Vision captioning (`images._apply_vision_caption`) is opt-in; check its config default.
-    - Bibliography: no stub records (`ibid`, bare numbers like `1`/`26`) persisted (`bibliography._is_stub_citation` skips them
-      at extraction; it does not clean records already stored).
-  Then refresh `DATA_QUALITY_STATUS.md` (dated 2026-10-05; still lists "Places missing coordinates" as open).
+
+  - Places: no record left with null/`0.0` lat/lon or empty `country` (geocoding: `places_grok_geocode`, `nominatim_geocode`,
+    wired in `phase3_enrich_data._enrich_places_and_geocode`).
+  - Images: `description` is populated. Vision captioning (`images._apply_vision_caption`) is opt-in; check its config default.
+  - Bibliography: no stub records (`ibid`, bare numbers like `1`/`26`) persisted (`bibliography._is_stub_citation` skips them
+    at extraction; it does not clean records already stored).
+    Then refresh `DATA_QUALITY_STATUS.md` (dated 2026-10-05; still lists "Places missing coordinates" as open).
 - **[MED · storage/cache] Move the external search-result cache from DynamoDB to S3.**
   Owner direction (2026-11-04): DynamoDB is for queues only; caching is fine but belongs in S3. `src/utils/search_cache.py`
   (`_DynamoBackend`, keys `search#<source>#<hash>`) is the target, written from 17 live sites across 14 sources (nara,
   openserp_archive, openserp_verify, openserp_awards, wikipedia, wikipedia_equipment, wikipedia_group, wikipedia_situational,
   grokipedia, grokipedia_url, grokipedia_place, noaa_station, noaa_data, archive_org). The Grok response cache stays in
   DynamoDB (owner decision); this item does not touch it. Design notes for the move:
-    - Layout: one object per entry, e.g. `cache/search/<source>/<hash>.json`, with the QUERY stored in the body (today only
-      a one-way hash is kept, so entries cannot be audited by name).
-    - TTLs differ (30d hit / 7d `NOT_FOUND`): use two prefixes with S3 lifecycle rules, or keep `ttl` in the object and check
-      on read. Keep the `TRANSIENT` rule: never persist a transient failure as a negative.
-    - Fix two defects while moving: (1) source `grokipedia_place` is written with a URL by `enrich_places._search_grokipedia_place`
-      and with page text by `situational_geocode.grokipedia_context`, so the same string collides and returns the wrong payload
-      shape: give the extract its own source name; (2) the `grokipedia` source caches the raw search-results HTML
-      (`response.text`) with no size cap, and DynamoDB's 400 KB item limit makes oversized writes fail silently (caught, debug log):
-      S3 removes the limit, but still decide whether to cache raw HTML at all.
-    - Dev reset: a dedicated S3 prefix lets `e2e_reset` clear the cache. Today `search#` items are not part of its sweep (per
-      `scripts/README.md`), so a "clean" dev run can see stale `NOT_FOUND` results.
-    - Not in this item: `fetch_provenance` (`fetchevent#`) and `url_registry` (`url#`, `excludedomain#`) were judged acceptable
-      in DynamoDB but can give unpredictable results in Dev; revisit with the reset behaviour above.
+
+  - Layout: one object per entry, e.g. `cache/search/<source>/<hash>.json`, with the QUERY stored in the body (today only
+    a one-way hash is kept, so entries cannot be audited by name).
+  - TTLs differ (30d hit / 7d `NOT_FOUND`): use two prefixes with S3 lifecycle rules, or keep `ttl` in the object and check
+    on read. Keep the `TRANSIENT` rule: never persist a transient failure as a negative.
+  - Fix two defects while moving: (1) source `grokipedia_place` is written with a URL by `enrich_places._search_grokipedia_place`
+    and with page text by `situational_geocode.grokipedia_context`, so the same string collides and returns the wrong payload
+    shape: give the extract its own source name; (2) the `grokipedia` source caches the raw search-results HTML
+    (`response.text`) with no size cap, and DynamoDB's 400 KB item limit makes oversized writes fail silently (caught, debug log):
+    S3 removes the limit, but still decide whether to cache raw HTML at all.
+  - Dev reset: a dedicated S3 prefix lets `e2e_reset` clear the cache. Today `search#` items are not part of its sweep (per
+    `scripts/README.md`), so a "clean" dev run can see stale `NOT_FOUND` results.
+  - Not in this item: `fetch_provenance` (`fetchevent#`) and `url_registry` (`url#`, `excludedomain#`) were judged acceptable
+    in DynamoDB but can give unpredictable results in Dev; revisit with the reset behaviour above.
 - **[MED · notification] Dedup "notify on zero duplicates" reaches no inbox — silent on a clean run.**
   Found in the XChannel-8 E2E (2026-10-28). `_notify_dedup_gate` (ecs_entrypoint) ALREADY notifies on BOTH
   outcomes — subject "dedup auto-proceed" for zero-dup clean runs, "dedup review needed" when blocked — and
@@ -4533,6 +4619,7 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   within N lines or an explicit `# OBSERV-EXEMPT: <reason>`.
 
 ### Older backlog - LOW list
+
 - **[LOW · test-hygiene] Tests write into the tracked `logs/processing_summary.json` (found 2026-11-06).**
   `src/extraction/events._write_processing_summary` appends to the cwd-relative `logs/processing_summary.json`, and
   event-extraction tests (for example `tests/test_events_paragraph_range.py`) run it from the repo root, adding
@@ -4555,7 +4642,9 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
   in the HTTP response.
 
 ### SECURITY: AV / content-sanitization policy (owner 2026-11-02) (HIGH)
+
 Full contract:
+
 1. EXEMPT from AV: text, CSV, markdown (no practical virus risk; av_scan.select_binary_keys already
    excludes txt/csv/md/html — verified).
 2. HTML: STRIP JAVASCRIPT on save. Current _strip_html_boilerplate removes <script>/<noscript>
@@ -4575,6 +4664,7 @@ Full contract:
    before persist/forward.
 
 ### TEST: simulate a virus file end-to-end through the AV gate (EICAR) (MED)
+
 Validate the download-path AV flow with the STANDARD EICAR test string (the safe, industry-standard
 68-byte test "virus" that every AV incl. ClamAV flags as Eicar-Test-Signature, harmless). Stage an
 EICAR file into unscanned/output/maps/files/ and run drain_unscanned -> assert: (1) ClamAV returns
@@ -4683,12 +4773,10 @@ priority order; fix each via branch→gate→concurrent code+security reviews (b
   keys, not just ordering) + a defensive `_get_model` fallback. 4 regression tests incl. the decisive
   added-keys case. VERIFY on the next E2E: equipment persists >0 + `OBSERV cachekey.submit==lookup`
   for equipment (the run's api-cache wasn't synced to S3, so it couldn't be confirmed offline).
-
 - **[MED · verify on re-run] maps/images coverage.** The capture/caption/download fixes
   (#469/#470/#471) only take effect on a NEW image build + re-run. Verify: maps persist (was 0; real
   maps under `/maps/`), images capture all per page (was 1/page), captions populate
   `image_title`/`description`, local_copy is relative, bytes download under `output/` (S3-synced).
-
 - **[MED · verify on re-run] bibliography.** The footnote-text import fix (#467) was offline-proven
   (0 → 1,387 stored); a full E2E re-run should confirm bibliography populates + titles derive (#460)
   on the live pipeline.
@@ -4717,7 +4805,6 @@ priority order; fix each via branch→gate→concurrent code+security reviews (b
   end-of-run line are DONE (#464/#465/#466). Remaining: add a per-document correlation/trace id so one
   CloudWatch Insights query reconstructs a single document's full journey (Phase 0 → 1 → each Phase-2
   extractor → dedup → each Phase-3 enricher). Build incrementally.
-
 - **[INFRA · CORRECTED 2026-10-20] CloudWatch retention is fine (14 days); the real gap is offline
   replay.** `/ecs/dev-wwii-pipeline` (all phase OBSERV) = 14-day retention — ample. The earlier
   "OBSERV aged out overnight" note was WRONG: it was a flaky stream-list query, not expiry; the
@@ -4727,12 +4814,12 @@ priority order; fix each via branch→gate→concurrent code+security reviews (b
   (incl. phase2-extract ~11MB, s3-validation-backstop ~14MB) have NEVER-EXPIRE retention
   (unbounded growth) + containerinsights perf = 1 day — set sane retention in the §4 CloudWatch
   reduction pass.
-
 - **[✅ DONE · PR #474] Sync the Grok api-cache to S3 for offline replay.** Phase 2/3 _final_sync
   now uploads /app/cache/api -> s3://.../diagnostics/cache/<book>/ (the whole cache: batch_requests
+
   + the per-type cached request/RESPONSE entries). scripts/replay_cache.py downloads a book's cache
-  for offline GrokClient replay (no Grok calls). Makes a run diagnosable post-hoc — e.g. the
-  equipment=0 class could now be replayed offline instead of code-level repro. OBSERV cache.synced.
+    for offline GrokClient replay (no Grok calls). Makes a run diagnosable post-hoc — e.g. the
+    equipment=0 class could now be replayed offline instead of code-level repro. OBSERV cache.synced.
 
 ### 1.4 Dedup-UI (surfaced during XChannel dedup)
 
@@ -4744,16 +4831,15 @@ priority order; fix each via branch→gate→concurrent code+security reviews (b
   `new_filename = name.lower().replace(" ", " ")` (~L489) replaces a space WITH a space (likely meant
   `" " → "_"`). (Dedup API stage is `app` not `dev`; authorizer needs WILDCARD `apiId/app/*/*` — fixed
   live + in CFN.)
-
 - **[MED · dedup UX] Show the mention TEXT in the duplicate-group detail view.** People resolution is
   increasingly an educated guess (no service number in book mentions). Surface each mention's
   `original_text`/`verbatim_reference` (mentions junction → `*-parsed.json`) so a reviewer can judge
   "same Smith?" against real context.
-
 - **[MED · dedup, owner 2026-11-10] Externalize the duplication factors into a config file.** Every
   weight, threshold and word list the dedup detectors score with should live in one config file
   (e.g. `config/dedup.yaml`, or the `dedup:` block of `config.yaml`), with the code holding only
   defaults, so tuning needs no code change or deploy of Python.
+
   - **People: the existing config is dead.** `config.yaml` `dedup.people.weights`
     (`shared_external_url`, `same_last_name`, `event_overlap_*`, `shared_biographical`,
     `middle_initial_subset`) is loaded into `DedupConfig.weights`, but `find_duplicate_people.py`
@@ -4797,7 +4883,6 @@ what is left here is not part of a Phase 3 test group.
   vs "U.S. Army Photos" credits from `figures.json`) `copyright_status` the renderer enforces
   (the records already carry `license` / `copyright_status`); an extract-length rule; and a
   default of "current copyright" (brief extract only) when the status is unknown.
-
 - **[TODO · owner 2026-11-04] OCR-correction rules are per LANGUAGE (and script) - today's are
   English-only.** `src/ingestion/pdf_html_crosscheck` + `pdf_text_corrections` assume an English
   book in Latin script: the homoglyph rule maps Cyrillic/Greek look-alikes ("УТАН") to Latin, the
@@ -4839,7 +4924,6 @@ what is left here is not part of a Phase 3 test group.
 
 (All items moved into the Phase 3 work order at the top, 2026-11-17.)
 
-
 ## 3. ARCHITECTURE & DESIGN
 
 - **[HIGH · resilience/design] Entity-level Phase-2 resume via a worklist MANIFEST + S3 diff (replace/upgrade the per-event `.processed_events.json`).**
@@ -4854,18 +4938,17 @@ what is left here is not part of a Phase 3 test group.
   entity JSONs already in S3 and processes only the remainder → stateless, self-correcting, resumes at the individual-entity
   level after a crash at any instant. Preferred over an in-memory "last processed index N" cursor (fragile to ordering).
   THREE CORRECTNESS SUBTLETIES (must be in the design):
-    1. "written to S3" != "done". A person file is written at CREATION (post-extract, pre-enrich) AND updated post-enrich.
-       The diff must compare against a TERMINAL enrichment signal on the written record (`enrichment_status ∈ {enriched,
-       not_found}`), NOT mere file existence — else a resume marks extracted-but-unenriched people as done.
-    2. Key on the NATURAL/name key, NOT the entity id. PersonID is minted fresh server-side each run (`ulid.new()` in
-       _process_person), so a manifest keyed on PersonID would re-create DUPLICATES on resume. Use `_normalize_name` (people)
-       / the group key / etc. — the same stable keys the index already uses.
-    3. Write the manifest BEFORE the crash window and sync it immediately (durable version of the in-memory extracted_* list),
-       so even an early Spot kill leaves a valid to-do list. Cost: one S3 LIST + compare at startup (trivial).
-  Generalizes to all per-event entities (people/groups/dates/places + optional casualties/equipment/logistics/supplemental).
-  Non-trivial change to the extraction/enrichment flow (new manifest write + startup reconciliation pass) — design + gate +
-  test carefully; pairs with the serial-enrichment throughput + spot-retry work.
 
+  1. "written to S3" != "done". A person file is written at CREATION (post-extract, pre-enrich) AND updated post-enrich.
+     The diff must compare against a TERMINAL enrichment signal on the written record (`enrichment_status ∈ {enriched, not_found}`), NOT mere file existence — else a resume marks extracted-but-unenriched people as done.
+  2. Key on the NATURAL/name key, NOT the entity id. PersonID is minted fresh server-side each run (`ulid.new()` in
+     _process_person), so a manifest keyed on PersonID would re-create DUPLICATES on resume. Use `_normalize_name` (people)
+     / the group key / etc. — the same stable keys the index already uses.
+  3. Write the manifest BEFORE the crash window and sync it immediately (durable version of the in-memory extracted_* list),
+     so even an early Spot kill leaves a valid to-do list. Cost: one S3 LIST + compare at startup (trivial).
+     Generalizes to all per-event entities (people/groups/dates/places + optional casualties/equipment/logistics/supplemental).
+     Non-trivial change to the extraction/enrichment flow (new manifest write + startup reconciliation pass) — design + gate +
+     test carefully; pairs with the serial-enrichment throughput + spot-retry work.
 - **[DOCS/SCHEMA] Schema version CHANGELOG + drift-proof current-schema doc.** Two gaps found while
   auditing the schema-stamping bug: (1) there is NO per-entity schema version HISTORY anywhere except git
   — `ENTITY_SCHEMA_VERSIONS` (src/schemas/__init__.py) gives the CURRENT number per entity but nothing
@@ -4879,7 +4962,6 @@ what is left here is not part of a Phase 3 test group.
   rendered "entity → current version" table. Auto-GENERATE that table (and ideally field lists) from
   `ENTITY_SCHEMA_VERSIONS` + `src/schemas/*_output.py`, and add a gate check that fails if the rendered
   table ≠ code, so the doc can never go stale again.
-
 - **[ARCH/PERF] Phase-2 container split — fix submit-only subprocess gap first.** DOC:
   `docs/archive/2026-11-16/design/PHASE2_CONTAINER_SPLIT.md`. The "submit-only" decoupling is DEFEATED by the
   subprocess boundary: `run_submit_only` monkey-patches `poll_batch`, but `phase2_extract.py` runs as
@@ -4889,28 +4971,23 @@ what is left here is not part of a Phase 3 test group.
   releases Fargate during the wait + activates the poller. Then the full Step-Functions split (Stage A
   collect+submit exits → poller → Stage B retrieve → Stage C enrich/dedup fan-out), preserving the
   #452 reconcile barrier + dedup gate + scope guard + phase2.summary invariants per-stage.
-
 - **[PERF DATA] Phase-2 is over-provisioned — right-size.** 48h Container Insights: CPU peak 30% / avg
   1.2%, mem peak 10.2% (~208 MB) on a 1 vCPU / 2 GB reservation. Right-size to ~512 MB / 0.25–0.5 vCPU
   — cuts idle-wait Fargate cost ~4×. Bottleneck is wall-clock (batch wait), not compute.
-
 - **[DIRECTION] DynamoDB deprecated for JSON/entity storage; KEPT for queue/coordination.** REMOVE the
   JSON role (DynamoEntityStore entity/bibliography paths, materialize bridge, `_skip_bib_download`);
   KEEP coordination (locks/pending/nat-lease/batch_job#/dedup-run/reaper/manifest). PREREQUISITES
   before flipping entity_backend off: (1) concurrency-safe S3 bibliography writes (per-record
   immutable hash-keyed files + rebuilt index), (2) scoped reads. Phased cutover, each a gated PR.
   Forward-compatible (entity_backend defaults to filesystem).
-
 - **[MED · security/architecture] Centralize + make secrets dynamic.** Keys load statically at startup
   into `os.environ` across 7 sites → a rotated key isn't picked up until rebuild (rotation-unsafe
   mid-run). DIRECTION: one `secrets.get(name)` accessor with short-TTL cache + rotation-awareness, out
   of ambient env, replacing all 7 loads.
-
 - **[MED] Write guard vs BREAKING schema migrations.** The guard validates against the CURRENT schema
   and doesn't consult the upgrade registry → a breaking migration could block an in-flight re-write.
   Mitigated today (additive-only norm). Future: defer to `register_upgrade` / validate against the
   record's declared `_schema_version`.
-
 - **[PRIORITY — NAT architecture] Consolidate ALL NAT lifecycle into ONE Lambda.** Phase code must
   only emit "I need a NAT"; the Lambda owns up-on-demand + 4-hour demand-check teardown. Removes the
   recurring NAT flapping + the orphaned-lock deadlock + poller-wedge (§4).
@@ -4945,11 +5022,9 @@ what is left here is not part of a Phase 3 test group.
   `ocr-output/`, `source/`, `artifacts/`, `dedup/`, `needs-review/`, `person_photos/`. After deploy,
   check noncurrent bytes (S3 Storage Lens / inventory) after a month — `output/` is rewritten every
   run, so its retained versions are the item to watch.
-
 - **[TRIVIAL · housekeeping, found 2026-10-20 in #486 review] Stale `concurrent.py` string literals
   in scripts/archive/qa/.** Dead archived one-off QA scripts reference the now-deleted module; never
   imported/CI'd. Optional cleanup in a future housekeeping pass.
-
 - **[LOW · PATTERN-concurrency #3, found 2026-10-20] Write-guard tripwire blind spots.** The
   raw-write gate (scripts/check_raw_writes.sh, baseline 65) matches only `json.dump(` / `.write_text(`
   and VERIFIES 0 raw writes target an entity-record path today — so the opt-in bypass is governed. But
@@ -4958,12 +5033,10 @@ what is left here is not part of a Phase 3 test group.
   through. FIX (separate audit): extend the detector to the file-write forms (excluding boto
   Payload/Body=...encode() which are not file writes) + classify the ~14 current matches. The 4
   concurrency/crash-safety MEDs #1/#2/#4 are fixed; #3 is this tripwire-hardening follow-up.
-
 - **[LOW · found 2026-10-20, out of trigger-hardening scope] _submit_ocr derives pdf_name with a
   raw rsplit.** It feeds a DynamoDB claim key (ocr#{pdf_name}), S3 keys (ocr-output/{pdf_name}/...),
   and Batch job commands. PRE-EXISTING; low blast radius (flat S3 keys, not a filesystem-rmtree/--book
   sink). Route through _safe_stem_from_key for consistency with the trigger-Lambda hardening (PR #482).
-
 - **[MED · latent, found 2026-10-20 during PATTERN 3] Entity filename id-suffix `[:8]` is
   timestamp-only → same-ms collisions.** Entity writers compose `{name}_{ULID[:8]}.json`, but a
   ULID's first 8 chars are the millisecond timestamp — two entities minted in the same ms share the
@@ -4972,15 +5045,15 @@ what is left here is not part of a Phase 3 test group.
   disambiguation weakness, not an identity bug. PATTERN 3 bumped only the NEW fallback paths to
   `[:12]` (adds random bits); the main composed names still use `[:8]`. FIX: standardize on
   `[:12]`+ (or a short random token) for the filename suffix across all entity writers.
-
 - **[DEPS · prod-install hygiene, 2026-10-20] Sync + pin the remaining dependency surfaces.** The
   top-level `requirements.txt` was hardened (pillow 12.3.0→13.0.0 PR #478; certifi pinned 2026.10.19 +
   urllib3 declared 2.8.0 + full-env pip-audit PR #479). STILL OUT OF SYNC / loose:
+
   - `requirements-lambda.txt` — REAL deploy surface (scripts/update_lambdas.sh + .github/workflows/
     deploy.yml package Lambdas from it; gate.sh + lint.yml audit it). Uses `requests>=2.32.0` (range)
     + UNPINNED `diskcache` → non-reproducible Lambda builds + can resolve a vulnerable transitive
-    certifi/urllib3. FIX: hard-pin to match requirements.txt (requests==2.33.1, certifi==2026.10.19,
-    urllib3==2.8.0, diskcache==5.6.3) or switch to pip-compile.
+      certifi/urllib3. FIX: hard-pin to match requirements.txt (requests==2.33.1, certifi==2026.10.19,
+      urllib3==2.8.0, diskcache==5.6.3) or switch to pip-compile.
   - `Dockerfile.paddle:44` installs `pillow>=12.3.0` (range) — bump to `==13.0.0` to match the CVE fix
     + the standardized pin (12.3.0 has the 8 CVEs #478 fixed).
   - Confirmed FINE: main Dockerfile + Dockerfile.video install from requirements.txt (inherit fixes);
@@ -4990,8 +5063,7 @@ what is left here is not part of a Phase 3 test group.
     exists, low exposure); remove + bump when a fix ships.
 - **[DEPS · openserp submodule upgrade, 2026-10-20] Bump the vendored openserp Go submodule.** User
   received an upstream upgrade notice. `openserp/` is a git SUBMODULE (github.com/karust/openserp, a Go
-  search service we run at :7001 — NOT in our Python import graph), so this is a `git submodule update
-  --remote openserp` + rebuild of its container, SEPARATE from the Python deps above. Check the
+  search service we run at :7001 — NOT in our Python import graph), so this is a `git submodule update --remote openserp` + rebuild of its container, SEPARATE from the Python deps above. Check the
   upstream release notes for breaking API/flag changes to the `/mega/search` endpoint our enrichment
   calls before bumping. (openserp/examples/*/requirements.txt are the upstream author's samples — NOT
   our surface, do not edit.)
@@ -5003,16 +5075,13 @@ what is left here is not part of a Phase 3 test group.
   `maps._determine_map_extension` is dead; `timeout` params on the map downloaders are ignored.
   config.yaml is gitignored but baked via Dockerfile COPY — generate from the tracked example in CI or
   assert download flags + output/-rooted paths at startup.
-
 - **[HIGH · infra reliability] NAT-manager orphaned-lock deadlock.** `lock#nat-manager` uses only
   `attribute_not_exists` (no stale-takeover); a crashed holder orphans it → "Another instance running"
   forever → no NAT. FIX: stale-lock takeover on acquire.
-
 - **[HIGH · infra reliability] Batch-poller retrieve-claim wedge.** `_trigger_retrieve` claims
   `retrieve#<id>` THEN waits for NAT; a Lambda timeout leaves the claim held with no task launched →
   the batch is permanently wedged at `ready`. FIX: TTL/release-on-failure on the claim; claim AFTER a
   successful `run_task`, or drop the long synchronous `_wait_for_nat()`.
-
 - **[HIGH · security] CloudFormation review follow-ups** (`docs/archive/2026-11-16/CFN_SECURITY_REVIEW_2026-10-11.md`).
   Remaining HIGH: GitHub-deploy-role `iam:PassRole` lacks `PassedToService`. (The shared
   LambdaExecutionRole is unused, to be deleted in the next release: each Lambda has its own least-privilege role in `compute.yaml`,
@@ -5023,23 +5092,18 @@ what is left here is not part of a Phase 3 test group.
   refs between entity arrays is not built). MED: entity-table PITR,
   deploy-role GetSecretValue, TriggerQueue SSE+DLQ, OcrSpotController `batch:*` on `*`, public
   dedup/metrics APIs, constant-time auth compare.
-
 - **[ACTION REQUIRED · deploy] Activate the `relocated/` 60-day lifecycle (#451).** `storage.yaml`
   changed (ExpireRelocatedArchive); until a StorageStack deploy, archived objects won't auto-expire
   (harmless, recoverable). Deploy the storage stack.
-
 - **[HIGH · deploy] OCR markdown-review UI** — built + tested, not deployed. Deploy + smoke-test the
   `/mdreview` route (async-human-gate NAT pattern like dedup). Clear the ComputeStack
   UPDATE_ROLLBACK_COMPLETE path first (change-set/dry-run; pass `--pipeline-image`/`--openserp-image`).
   Covers the layout-miss task-org table review surface (same UI).
-
 - **[HIGH · cost] AWS budget reset + CloudWatch reduction pass.** Reset the stale $75 limit (S3 alone
   exceeds it; Sept $471 was mostly a one-time $135 domain + $85 CloudWatch + $78 S3 — not a runaway).
   Trim CloudWatch retention/ingestion; reconsider container-insights.
-
 - **[HIGH · deploy] Idle-infra teardown backstop reaper** — code-complete, NOT deployed. Deploy via
   `deploy_all.sh` + `update_lambdas.sh`.
-
 - **[HIGH · sourcing] Source qualification** — derived qualifier on the bibliography record
   (source_type/proximity/evidentiary_support + method/basis/confidence). Additive schema bump; no
   reprocess; read-through `event→mentions[].BibliographyID→bibliography`. See
@@ -5054,26 +5118,22 @@ The PREVENTIVE write guard + DETECTION catcher are DONE (§7). Remaining:
 - **(a) Remediate pre-existing invalid S3 records.** Version-less fragments missing PK+name carry
   UNIQUE cross-ref mentions — do NOT delete. QUARANTINE to `_quarantine/` → targeted reprocess from
   provenance → purge only after mentions land in canonical records.
-
 - **(b2) Corrective reprocessor (NO human gate — code).** On a systematic-cluster alert (the catcher
   is the signal; humans fix CODE, never adjudicate records): auto-classify + quarantine, then AUTOMATED
   dedup-aware reprocess from provenance with an idempotency/loop-guard. CRITERIA: only Tier-3 content;
   re-run the RELEVANT extractors for the whole SOURCE UNIT (not one schema); MUST resolve-before-write
   (merge into the canonical record, never duplicate — deterministic). Highest-risk (first to MUTATE
   the live corpus) — design-first + review.
-
 - **(b) Detective backstop + bypass prevention.** (1) S3-event Lambda running the SAME `_validate_entity`
   primitive (add a drift check to `check_component_versions.sh` hashing `src/schemas` +
   `file_lock.py` + `validation_stats.py` repo-HEAD vs deployed bundle); quarantine = tag-in-place +
   bucket-policy DENY. (2) grep gate forbidding new raw `json.dump`/`write_text` to `output/` entity
   dirs. (3) periodic corpus-level audit (guard + referential-integrity + ID-uniqueness +
   dangling-mention + dedup-consistency).
-
 - **[MED] data-quality follow-ups** — validation_stats time-series + regression alert (per
   entity×validator×BOOK); fail-open-allow counter; persisted corpus_quality_report dashboard; dedup
   precision/recall vs a labelled set; catcher per-book dimension; incremental referential-integrity
   audit (persist PK index + `_source_hash`, re-read only changed records).
-
 - **[HIGH · data loss] supplemental prompt↔schema drift + silent drop** (found by the 2026-10-24
   PARTLY ✅ DONE (code check 2026-11-16): drift (1) keyed-by-Sub-eventID shape is unwrapped (`supplemental._unwrap_keyed_supplemental`, PR #576); drift (2) `reference_number` is now assigned by `supplemental.locate_notes` rather than asked of the model; the drop is counted (`OBSERV supplemental.extract ... dropped=` in `_observe_supplemental_extract`). Drift (3) `classification` vs `content_class` not re-checked.
   RoerDams Phase-1+2 validation run). `extract_supplemental` validates each LLM response against
@@ -5092,7 +5152,6 @@ The PREVENTIVE write guard + DETECTION catcher are DONE (§7). Remaining:
 
 ---
 
-
 - **[LOW · alert noise] `*-meta.yaml` sidecars rejected-to-review on every upload.** The trigger's
   content-type split treats per-chapter `chapter*-meta.yaml` as "unrecognized type" -> writes a
   `needs-review/unrecognized-type/<book>.json` marker + sends an alert EMAIL every run (observed on
@@ -5106,23 +5165,18 @@ The PREVENTIVE write guard + DETECTION catcher are DONE (§7). Remaining:
   operation spans ~15 chapters → ~2,000 duplicated reference entries; URL-keyed records collapse that
   (sections keep lightweight reference-ID pointers). Related: canonical `operation` entity holding
   article+refs+media once (measure fan-out first).
-
 - **[MED] Archive.org metadata enrichment** (publisher/ISBN/date/creator/rights from the SAME
   `/metadata/{id}` call; OpenLibrary/Crossref) + bibliography human-disposition UI
   (`review_queue.json`) + Amazon metadata for confirmed books.
-
 - **[LOW] external_maps license config exposure; code-quality refactors (ecs_entrypoint→ecs_modules,
   consolidate find_duplicate_*.py, phase3 main complexity); mypy --strict on new files; atomic
   `_update_manifest`; s3 skip-existing for book-scoped Phase 1; `.gitignore` trailing newline.**
-
 - **[LOW] data-quality tail:** cross-source corroboration flags across the 3 overlapping ETO books;
   corpus-wide queryable `confidence` field; doc-hygiene (ULID-repair scope warning, audit invariant
   defs).
-
 - **[REGRESSION PROTECTION]** smoke-test CI (Phase 1→2→3 on chapter99); 50-thread stress test;
   prompt-schema contract tests across all 27 YAMLs; phase-coordination integration test; merge-output
   golden tests; enforce mypy --strict on new files.
-
 - **[FUTURE]** Postgres/pgvector + RAG (must expose `bibliography.source_qualification` as a queryable
   facet); DynamoDB-removal completion; true multi-job concurrency (`CONCURRENCY_AND_NAT_SPEC.md`);
   Step Functions orchestration; Postgres dialect adapter for `src/loader`; new entity types
@@ -5131,9 +5185,11 @@ The PREVENTIVE write guard + DETECTION catcher are DONE (§7). Remaining:
   SHAEF OB map corpus gaps (NARA acquisition, not code).
 
 ---
+
 ---
 
 ### Prompt / schema quality follow-ups (from the 2026-10-22 prompt review)
+
 - **[ENHANCEMENT] Biography provenance linkage** — people `biography_sources` ties only to a
   free-text book title: no `Sub_eventID`/`MentionID` link to the event/mention it was extracted
   from, and no `BibliographyID` when the source is a footnote/endnote (footnotes→bibliography DO
@@ -5158,6 +5214,7 @@ Moved to `docs/archive/2026-11-17/TODO_COMPLETED.md` (2026-11-17), with the M1-M
 the "Recently CLOSED" headline list and other done items.
 
 ## [LOW·data-hygiene] people index/duplicate_report count drift (observed 2026-10-24, overlapping-rerun artifact)
+
 On the clean RoerDams rerun, output/people/ had **6 real person files** (Hodges, Brooks, Gerow,
 Keppler, Cota, Wegelein — all distinct individuals), but `duplicate_report.json.total_people=7` and
 `index.json` listed **8** entries. The dedup DECISION (0 duplicate_groups) is CORRECT — no two files
@@ -5170,6 +5227,7 @@ validate_phaseN check that `index entries == existing files` (B-level warn). Low
 count only; no data loss, no false merge.
 
 ## [LOW·ci-flake] test_validation_performance perf tests use absolute wall-clock thresholds
+
 test_hook_overhead_single_validation asserts `overhead < 1.0` (ms/validation) — an ABSOLUTE
 wall-clock threshold that spuriously fails on a loaded/slow CI runner (observed 2.15ms in CI run
 40245487333 while passing 3/3 locally at ~0.2s). Unrelated to any logic. Fix: make these perf
@@ -5178,6 +5236,7 @@ or mark them @pytest.mark.perf / skip-in-CI, so CI isn't red on timing noise. Se
 that file share the pattern (lines ~201, plus the elapsed-based ones).
 
 ## [LOW·dep-advisory] pylint 4.0.5 -> 4.0.9 (CVE-2026-114608), pip-audit (2026-10-27)
+
 Freshly-published advisory on the CI-pinned pylint (requirements-ci.txt: pylint==4.0.5; fix 4.0.9).
 Dev-only tool (not shipped in the pipeline image / lambdas). CI (lint.yml) does NOT run pip-audit so
 it's not blocking merges; the LOCAL gate.sh pip-audit trips on it. Fix: bump requirements-ci.txt to
@@ -5185,6 +5244,7 @@ pylint==4.0.9 as a standalone dep-maintenance change (not bundled into a feature
 map-as-source work that surfaced it.
 
 ## LOW: gate.sh pytest step flakes (64 errors) — pre-existing, env-only
+
 `scripts/gate.sh`'s pytest step reports `1 failed, 64 errors` (tests/unit RuntimeError
 cascade) that is NOT reproducible running the identical command directly
 (`pytest tests/ -m "not slow and not requires_api" -q --tb=short` → 3394 passed, 0 errors).
@@ -5194,6 +5254,7 @@ not a real test failure. CI's own test job is the authoritative run. Fix: isolat
 pytest step (fresh env, unique tmp, or run via the same invocation CI uses).
 
 ## LOW: explicit path-containment assertion at the write-guard sink (defense-in-depth)
+
 Security review of PR #695 noted write_json_with_lock / write_parsed_with_guard rely on callers
 passing a safe final path segment (e.g. discovery's [a-z]+ section_id capture) rather than asserting
 containment at the sink. Traversal is not currently reachable anywhere, but a future caller deriving
@@ -5201,11 +5262,13 @@ a path segment from untrusted input would escape silently. Harden: assert the re
 under its intended root inside the guard (pipeline-wide, not one site).
 
 ## LOW: UI - order bibliographical records by mention count, high to low (owner 2026-11-21)
+
 Eventually add a UI option to sort bibliography records by their number of mentions (the entries in
 a record's `mentions` / `event_mentions`), highest first. Applies to the bibliography listing in the
 site/review UIs. Count from the stored mentions, not a new field that could drift.
 
 ## UI - clear a wrong photo decision (owner 2026-11-23)
+
 Add to the review UI: list the web-photo decisions (`web_photos` decision records, api-cache
 `photo_decision_v1`: verdict, entity, image URL, page URL, Grok's reason, date) and let a person clear
 one that was wrong - a "no"/"unsure" for an entity, an "unusable" for everyone, a retraction - so the
@@ -5214,6 +5277,7 @@ says "no", or the same bytes are refused again. Keep a record of who cleared wha
 (provenance). Today a wrong decision can only be removed by deleting the DynamoDB item by hand.
 
 ## UI - review place parents the pipeline will not guess (owner 2026-11-24)
+
 Phase 3's parent step (`places.link_parent_place_ids`) never guesses: it links a place to a parent
 only when the named parent is one record of a coarser rank, and logs every case it can't settle. Add a
 review screen listing those cases so a person can confirm, fix or reject each one, with a record of who
@@ -5221,6 +5285,7 @@ decided what and why (provenance). Store each decision so a re-extraction or rer
 silently.
 
 Cases, and the OBSERV line each comes from:
+
 - **Field mismatch** (`places.parent_link_field_mismatch`): the parent was linked, but it was named in
   a field that doesn't match its type (a region in `country`, say). Usually right, sometimes not.
   Seen in the Phase 2 snapshot: Salcombe → Devon, Woolacombe → Devon, Rennes → Brittany (likely
