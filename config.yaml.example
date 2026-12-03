@@ -143,6 +143,9 @@ queue:
   max_funding_deferrals: 72            # funding stops (since the last resume) before the book is held
   source_outage_retry_hours: 24        # D37-5: a book whose NARA / archive.org / Gutenberg searches did not
                                        #   answer runs again after this, with no limit (3 days down alerts)
+  phase3_validation_retries: 1         # a book whose post-sync validation could not run (or failed with no
+                                       #   single record to blame) is retried this many times, then
+                                       #   quarantined; a failing RECORD is quarantined at once
 
 # Fargate Spot price ladder (src/utils/spot_ladder.py, owner 2026-11-18). Every task starts on Spot at
 # its task-definition size. Each reclaim of a book's task doubles vCPU and memory for its next launch,

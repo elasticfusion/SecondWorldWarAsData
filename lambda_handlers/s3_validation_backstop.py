@@ -23,6 +23,7 @@ from typing import Any, Dict
 from urllib.parse import unquote_plus
 
 import boto3
+from src.utils import record_quarantine
 from src.utils.aws_clients import get_aws_region, get_s3
 
 logger = logging.getLogger()
@@ -43,27 +44,12 @@ def _rel_key(key: str) -> str:
 
 
 def _already_quarantined(s3: Any, bucket: str, key: str) -> bool:
-    try:
-        tags = s3.get_object_tagging(Bucket=bucket, Key=key).get("TagSet", [])
-        return any(
-            t.get("Key") == "quarantine" and t.get("Value") == "true" for t in tags
-        )
-    except Exception:  # noqa: BLE001
-        return False
+    return record_quarantine.is_quarantined(s3, bucket, key)
 
 
 def _quarantine(s3: Any, bucket: str, key: str, reason: str) -> None:
     """Tag the object in place — NEVER move it (a move orphans the unique mentions it holds)."""
-    s3.put_object_tagging(
-        Bucket=bucket,
-        Key=key,
-        Tagging={
-            "TagSet": [
-                {"Key": "quarantine", "Value": "true"},
-                {"Key": "quarantine_reason", "Value": reason[:256]},
-            ]
-        },
-    )
+    record_quarantine.quarantine(s3, bucket, key, reason)
 
 
 def _alert(key: str, reason: str) -> None:

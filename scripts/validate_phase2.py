@@ -70,13 +70,15 @@ def _check_one_record(entity, f, validator, target_ver, rep) -> None:
     """A1 (version match) + A2 (schema/required/additionalProperties) for one record."""
     rec = _load(f)
     if rec is None:
-        rep.fail("A2", f"{entity}/{f.name}: unreadable JSON")
+        rep.fail("A2", f"{entity}/{f.name}: unreadable JSON", record=f)
         return
     if not isinstance(rec, dict):
         # A non-dict (e.g. a list-shaped sidecar that slipped past _SKIP_NAMES) is not a schema
         # record — fail cleanly rather than crashing the whole check on .get()/iter_errors.
         rep.fail(
-            "A2", f"{entity}/{f.name}: not a JSON object (got {type(rec).__name__})"
+            "A2",
+            f"{entity}/{f.name}: not a JSON object (got {type(rec).__name__})",
+            record=f,
         )
         return
     sv = str(rec.get("_schema_version", "")).strip()
@@ -84,14 +86,17 @@ def _check_one_record(entity, f, validator, target_ver, rep) -> None:
         rep.fail(
             "A1",
             f"{entity}/{f.name}: missing _schema_version (expected {target_ver!r})",
+            record=f,
         )
     elif target_ver and sv != target_ver:
         rep.fail(
-            "A1", f"{entity}/{f.name}: _schema_version={sv!r} != target {target_ver!r}"
+            "A1",
+            f"{entity}/{f.name}: _schema_version={sv!r} != target {target_ver!r}",
+            record=f,
         )
     for err in sorted(validator.iter_errors(rec), key=lambda x: list(x.path))[:3]:
         loc = "/".join(map(str, err.path)) or "(root)"
-        rep.fail("A2", f"{entity}/{f.name} @ {loc}: {err.message[:120]}")
+        rep.fail("A2", f"{entity}/{f.name} @ {loc}: {err.message[:120]}", record=f)
 
 
 # --- A3: source traceback ----------------------------------------------------------------------
@@ -119,6 +124,7 @@ def check_source_traceback(root: Path, rep: Report) -> None:
                 rep.fail(
                     "A3",
                     f"{e.name}/{f.name}: not a JSON object (got {type(rec).__name__})",
+                    record=f,
                 )
                 continue
             _check_record_mentions(e.name, f, rec, rep)
@@ -128,14 +134,18 @@ def _check_record_mentions(entity, f, rec, rep: Report) -> None:
     """A3 per-record: ≥1 event_mention, each a dict with an EventID (hard); original_text/book (warn)."""
     mentions = _iter_mentions(rec)
     if not mentions:
-        rep.fail("A3", f"{entity}/{f.name}: no event_mentions (orphan — no source)")
+        rep.fail(
+            "A3", f"{entity}/{f.name}: no event_mentions (orphan — no source)", record=f
+        )
         return
     for m in mentions:
         if not isinstance(m, dict):
-            rep.fail("A3", f"{entity}/{f.name}: non-dict event_mention element")
+            rep.fail(
+                "A3", f"{entity}/{f.name}: non-dict event_mention element", record=f
+            )
             continue
         if not str(m.get("EventID", "")).strip():
-            rep.fail("A3", f"{entity}/{f.name}: a mention has no EventID")
+            rep.fail("A3", f"{entity}/{f.name}: a mention has no EventID", record=f)
         if not str(m.get("original_text", "")).strip():
             rep.warn("A3", f"{entity}/{f.name}: a mention has empty original_text")
         if not str(m.get("book", "")).strip():
@@ -191,6 +201,7 @@ def _check_one_person_enrichment(f: Path, rec: Dict[str, Any], rep: Report) -> b
         rep.fail(
             "A4",
             f"people/{f.name}: enriched but no wikipedia_url/grokipedia_url (un-linkable)",
+            record=f,
         )
     if not sources:
         rep.warn(

@@ -99,6 +99,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
             "P3-A5",
             f"{entity}/{f.name}: enrichment_status=enriched but no source link "
             f"(top-level/biographical_profile/external_data) — un-attributable enrichment",
+            record=f,
         )
     # (b) schema + mandatory-field validity of the enriched record.
     if schema is not None:
@@ -110,6 +111,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
             rep.fail(
                 "P3-A5",
                 f"{entity}/{f.name} @ {loc}: enriched record schema-invalid: {err.message[:110]}",
+                record=f,
             )
     # (c) schema-version match.
     sv = str(rec.get("_schema_version", "")).strip()
@@ -117,6 +119,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
         rep.fail(
             "P3-A5",
             f"{entity}/{f.name}: enriched record _schema_version={sv!r} != target {target_ver!r}",
+            record=f,
         )
     # (d) traceability back to the original source event(s): >=1 event_mention with an EventID.
     mentions = _iter_mentions(rec)
@@ -124,6 +127,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
         rep.fail(
             "P3-A5",
             f"{entity}/{f.name}: enriched but no event_mentions — enrichment not traceable to source",
+            record=f,
         )
     elif not any(
         isinstance(m, dict) and str(m.get("EventID", "")).strip() for m in mentions
@@ -131,6 +135,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
         rep.fail(
             "P3-A5",
             f"{entity}/{f.name}: enriched but no event_mention carries an EventID (untraceable)",
+            record=f,
         )
 
 

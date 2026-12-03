@@ -410,6 +410,23 @@ Resources:
                       - archive
                   StringEquals:
                     s3:RequestObjectTag/archive: cold
+              - Sid: S3RecordQuarantineTagging
+                Effect: Allow
+                # The post-sync Phase 3 validation quarantines a failing record in place
+                # (src/utils/record_quarantine, owner 2026-12-03). Only quarantine=true (+ its
+                # reason) may be written: tagging replaces the whole tag set, so this cannot clear
+                # a quarantine tag (the value must be "true") or set any other tag.
+                Action:
+                  - s3:PutObjectTagging
+                Resource:
+                  - !Sub ${DataBucketArn}/output/*
+                Condition:
+                  ForAllValues:StringEquals:
+                    s3:RequestObjectTagKeys:
+                      - quarantine
+                      - quarantine_reason
+                  StringEquals:
+                    s3:RequestObjectTag/quarantine: "true"
               - Sid: DynamoDBAccess
                 Effect: Allow
                 Action:
