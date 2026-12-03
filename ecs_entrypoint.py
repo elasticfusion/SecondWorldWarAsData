@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, NoReturn, Optional, Union
+from typing import Any, Dict, List, NamedTuple, NoReturn, Optional, Union
 
 import boto3
 
@@ -3555,13 +3555,25 @@ def _phase3_gate_decision(dedup_ok: bool, provenance: tuple) -> tuple:
     return "block", reason, held_by + ["provenance"]
 
 
-def _phase3_durable_referential_fix() -> bool:
+class _PostSyncCheck(NamedTuple):
+    """The post-sync Phase 3 check: whether the local corpus was refreshed (the provenance gate
+    reuses it), and why the book must be quarantined ("" = it passed) with the FAIL lines.
+    """
+
+    refreshed: bool
+    quarantine: str = ""
+    failures: tuple = ()
+
+
+def _phase3_durable_referential_fix() -> _PostSyncCheck:
     """Post-_final_sync referential repair + validation for Phase 3, run against the AUTHORITATIVE,
     COMPLETE corpus (S3 when S3_BUCKET is set) AFTER the local->S3 sync — so (a) the stale-sub-event
     down-bind repair is DURABLE (nothing clobbers it, unlike the in-main() repair which the sync
     overwrote) and (b) validation audits the real state (the in-task validator saw a local tree
     lacking output/content -> false EventID danglers). Fail-safe: never raises into the pipeline.
-    Returns True when the local corpus was refreshed (the provenance gate then reuses it).
+    A validation that FAILS, or that could not run, quarantines the book (owner 2026-12-03: "A
+    fail should be quarantined so it can be reviewed for the reason for the failure"): see
+    ``_quarantine_phase3``.
     """
     _post_sync_referential_enforce("Phase 3 (post-sync)")
     refreshed = False
@@ -3590,35 +3602,143 @@ def _phase3_durable_referential_fix() -> bool:
 
         _refresh_validation_corpus(entities=TEXT_CITING_ENTITIES)
         refreshed = True
+        from scripts._validate_common import Report
         from scripts.validate_phase3 import run as _validate_phase3
 
-        rc = _validate_phase3(str(WORKDIR / "output"), strict_coverage=False)
+        report = Report()
+        rc = _validate_phase3(
+            str(WORKDIR / "output"), strict_coverage=False, report=report
+        )
         logger.info("Post-sync Phase-3 validation exit=%d (0=pass, 1=fail)", rc)
         if rc != 0:
+            # the quarantine sends the one alert (with the record of the FAIL lines)
             observe_error(
                 "phase3",
                 "validation_failed",
-                note=(
-                    "the post-sync Phase 3 validation found hard failures (the FAIL lines above "
-                    "'=== PHASE3 VALIDATION FAIL' in this task's log). Fix the records or the "
-                    "step that wrote them, then re-run Phase 3 for this book"
-                ),
+                escalate=False,
+                note="the book is quarantined: see needs-review/phase3-validation/",
                 exit_code=rc,
+                failures=len(report.failures),
                 book=os.environ.get("BOOK_NAME", ""),
+            )
+            return _PostSyncCheck(
+                refreshed,
+                f"the post-sync Phase 3 validation found {len(report.failures)} hard "
+                "failure(s)",
+                tuple(report.failures),
             )
     except Exception as e:  # noqa: BLE001 - validation must never crash teardown
         logger.warning("post-sync Phase-3 validation skipped: %s", e)
         observe_error(
             "phase3",
             "validation_not_run",
-            note=(
-                "the post-sync Phase 3 validation could not run, so this book's Phase 3 output "
-                "is unchecked. Run scripts/validate_phase3.py on the corpus, or re-run Phase 3"
-            ),
+            escalate=False,  # the quarantine sends the one alert
+            note="the book is quarantined: see needs-review/phase3-validation/",
             error=type(e).__name__,
             book=os.environ.get("BOOK_NAME", ""),
         )
-    return refreshed
+        return _PostSyncCheck(
+            refreshed,
+            f"the post-sync Phase 3 validation could not run ({type(e).__name__}), so the "
+            "output is unchecked",
+        )
+    return _PostSyncCheck(refreshed)
+
+
+QUARANTINE_CATEGORY = "phase3-validation"
+QUARANTINE_MAX_FAILURES = (
+    200  # FAIL lines kept in the review record (the count is always kept)
+)
+
+
+def _quarantine_phase3(check: _PostSyncCheck) -> None:
+    """A book whose post-sync validation failed (or could not run) is quarantined for review:
+    its Phase 3 row is held for the operator (never re-run or marked finished on its own), a
+    review record with the FAIL lines is written to needs-review/phase3-validation/<book>.json,
+    and ONE alert says where to look and how to release it. Never raises (a step that fails is
+    alerted, and the caller still off-ramps the doc)."""
+    from src.utils import pending_queue
+
+    book = os.environ.get("BOOK_NAME", "")
+    task = os.environ.get("ECS_TASK_ID", "")
+    held = _hold_quarantined(book, check.quarantine) if book else False
+    if book:
+        where = f"s3://{BUCKET}/needs-review/{QUARANTINE_CATEGORY}/{book}.json"
+        release = (
+            f"release the book with `{pending_queue.RESUME_COMMAND} {book}` (it re-runs "
+            "Phase 3), or delete its queue row to leave it as it is"
+        )
+    else:
+        # an unscoped run has no book row to hold or release
+        where = f"s3://{BUCKET}/needs-review/{QUARANTINE_CATEGORY}/task-{task or 'unknown'}.json"
+        release = "re-run Phase 3 once the records are fixed"
+    message = (
+        f"{book or f'Phase 3 task {task}'}: {check.quarantine}. The output is quarantined (not "
+        f"finished{', its queue row is held' if held else ''}). The FAIL lines are in {where} "
+        "and in this task's log under '=== PHASE3 VALIDATION FAIL'. The records checked are the "
+        "corpus's, so a failure may come from another book's records: review each, fix the "
+        f"records or the step that wrote them, then {release}."
+    )
+    try:
+        _write_quarantine_record(
+            check, book or f"task-{task or 'unknown'}", message, release
+        )
+    except Exception as e:  # noqa: BLE001 - alerted with the whole message instead
+        observe_error(
+            "phase3",
+            "quarantine_record_failed",
+            note=f"the review record could not be written ({type(e).__name__}). {message}",
+            book=book,
+        )
+
+
+def _hold_quarantined(book: str, reason: str) -> bool:
+    """Hold the book's Phase 3 row for the operator; False (alerted) when it cannot be held."""
+    from src.utils import pending_queue
+
+    try:
+        return pending_queue.hold_for_operator(
+            _cache_table(), book, pending_queue.VALIDATION_HOLD, reason
+        )
+    except Exception as e:  # noqa: BLE001 - alerted: the record and alert still go out
+        observe_error(
+            "phase3",
+            "quarantine_hold_failed",
+            note=f"the book's Phase 3 row could not be held, so the reconcile may run it again "
+            f"before review. Set its defer_cause to '{pending_queue.VALIDATION_HOLD}' in the "
+            "api-cache table, or delete the row",
+            book=book,
+            error=type(e).__name__,
+        )
+        return False
+
+
+def _write_quarantine_record(
+    check: _PostSyncCheck, name: str, message: str, release: str
+) -> None:
+    """The review record (needs-review/phase3-validation/<name>.json) and its one alert."""
+    from src.ingestion.review_reject import reject_to_review
+    from src.utils.clock import utc_now_iso
+
+    failures = list(check.failures)
+    reject_to_review(
+        _s3_client(),
+        BUCKET,
+        f"output/ (Phase 3 of {name})",
+        name,
+        check.quarantine,
+        category=QUARANTINE_CATEGORY,
+        alert_subject=f"WWII Pipeline: Phase 3 output quarantined ({name})"[:100],
+        alert_message=message,
+        extra={
+            "failure_count": len(failures),
+            "failures": failures[:QUARANTINE_MAX_FAILURES],
+            "truncated": len(failures) > QUARANTINE_MAX_FAILURES,
+            "task_id": os.environ.get("ECS_TASK_ID", ""),
+            "quarantined_at": utc_now_iso(),
+            "release": release,
+        },
+    )
 
 
 def _post_process(phase_script: str) -> None:
@@ -3753,19 +3873,30 @@ def _post_process_phase3(phase_script: str) -> None:
     # lacks output/content (events) -> false EventID danglers. Post-sync S3 is the authoritative,
     # complete corpus; repairing it now makes the fix durable and the audit truthful.
     try:
-        refreshed = _phase3_durable_referential_fix()
+        check = _phase3_durable_referential_fix()
+        if check.quarantine:
+            # FIRST: nothing after this (the provenance gate may raise) can leave the book
+            # queued and unheld
+            _quarantine_phase3(check)
+            _offramp_doc_needs_review(check.quarantine)
         _notify_url_review_pending()  # email the operator if URL finds await human review
         # After every merge (dedup auto-merge, bibliography reconcile, review-UI merges): the book
         # is "done" only if its provenance holds - in gate mode block, held for review instead.
         # the corpus the fix refreshed is reused; if its refresh failed, the gate refreshes itself
-        held = _phase_end_held(_provenance_gate("3", refresh=not refreshed), "Phase 3")
-        if held:
+        held = _phase_end_held(
+            _provenance_gate("3", refresh=not check.refreshed), "Phase 3"
+        )
+        if check.quarantine:
+            pass  # held for the operator above
+        elif held:
             _offramp_doc_needs_review("provenance validation failed after Phase 3")
         else:
             _advance_doc_lifecycle("3")  # doc# -> done (multi-doc; terminal)
-        # done either way: a provenance off-ramp goes to human review, not to an automatic
-        # rerun (nor to a rerun for its sources, D37-5)
-        _finish_own_enrich_row(wait_for_sources=not held)
+        if not check.quarantine:
+            # done either way: a provenance off-ramp goes to human review, not to an automatic
+            # rerun (nor to a rerun for its sources, D37-5). A quarantined book keeps its row,
+            # held for the operator.
+            _finish_own_enrich_row(wait_for_sources=not held)
     finally:
         # released even if the repair or the gate raises (D10; the enrich row then stays
         # queued for the reconcile), and before the next book is triggered: it needs the lock

@@ -2,7 +2,7 @@
 
 Verifies:
 - _estimate_batch_cost sums per-request cost using per-kind model routing.
-- submit_batch HOLDS (raises BatchSubmissionError) when the credit gate refuses,
+- submit_batch HOLDS (stops the run: GrokFundsExhausted / GrokGateMisconfigured) when the credit gate refuses,
   and does NOT call the low-level submit_batch.
 - A reservation is released if the low-level submission itself fails.
 """
@@ -15,7 +15,6 @@ os.environ.setdefault("GROK_API_KEY", "test-key")
 import pytest
 
 from src.grok_client import GrokClient
-from src.utils.batch_api import BatchSubmissionError
 
 pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
 
@@ -62,11 +61,15 @@ def test_submit_holds_when_gate_refuses(tmp_path):
     collector.write_jsonl = MagicMock(return_value=1)
     c._batch_collector = collector
 
+    from src.utils import grok_models
+
     with patch("src.utils.credit_gate.reserve", return_value=False):
         with patch("src.utils.batch_api.submit_batch") as low_submit:
-            with pytest.raises(BatchSubmissionError, match="Credit gate"):
+            # a held batch stops the run (deferred / held book), never a counted failure
+            with pytest.raises(grok_models.GrokFundsExhausted, match="credit gate"):
                 c.submit_batch(batch_name="test")
             low_submit.assert_not_called()  # must NOT submit held work
+    grok_models.clear_transient_stop()
 
 
 def test_submit_releases_reservation_on_submit_failure(tmp_path):

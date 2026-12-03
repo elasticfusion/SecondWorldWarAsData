@@ -8,7 +8,7 @@ and of the :class:`Report` accumulator (re-exported by ``validate_phase2``).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, List, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 
 class Report:
@@ -31,8 +31,14 @@ class Report:
 Check = Tuple[str, Callable[[Path, Report], None]]
 
 
-def run_checks(phase: str, output_root: str, checks: Sequence[Check]) -> int:
+def run_checks(
+    phase: str,
+    output_root: str,
+    checks: Sequence[Check],
+    report: Optional[Report] = None,
+) -> int:
     """Run ``checks`` (each ``fn(root, report)``) and print the summary; return the exit code.
+    ``report``: filled in for the caller (the post-sync quarantine keeps the FAIL lines).
 
     ``phase`` is ``"phase2"``/``"phase3"`` and names the OBSERV line and banner. Each check is
     dispatched fail-safe: an unexpected exception becomes a HARD failure (never a silent crash)
@@ -44,8 +50,10 @@ def run_checks(phase: str, output_root: str, checks: Sequence[Check]) -> int:
             f"OBSERV {phase}.validation result=FAIL - output root {root} does not exist. "
             "Pass --output-root <dir> pointing at the pipeline output/ tree."
         )
+        if report is not None:
+            report.fail("root", f"output root {root} does not exist")
         return 1
-    rep = Report()
+    rep = report if report is not None else Report()
     for label, fn in checks:
         try:
             fn(root, rep)

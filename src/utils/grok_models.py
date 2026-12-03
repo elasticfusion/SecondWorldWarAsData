@@ -62,8 +62,17 @@ class ServiceUnreachable(GrokUnreachable):
 
 
 class GrokFundsExhausted(GrokModelUnavailable):
-    """xAI refused for lack of credit (HTTP 402, or 403 naming credit). The phase exits
-    ``stop_cause.EXIT_FUNDING``; the book is deferred and resumes after a top-up."""
+    """xAI refused for lack of credit (HTTP 402, or 403 naming credit), or the credit gate held a
+    call over ``cost.budget_usd``. The phase exits ``stop_cause.EXIT_FUNDING``; the book is
+    deferred and resumes after a top-up (or a budget raise)."""
+
+
+class GrokGateMisconfigured(GrokFundsExhausted):
+    """Credit gating is on but ``cost.budget_usd`` is unset or unreadable: no Grok call may be
+    made, and waiting does not fix it. A kind of funding stop, so every handler of one (optional
+    steps that skip, the OCR merge's stop alert) handles it too; a phase run exits
+    ``stop_cause.EXIT_CONFIG`` instead of EXIT_FUNDING (``run_main`` catches it first) and the book
+    is held for the operator (``config``) until the budget is set and it is resumed."""
 
 
 TRANSIENT_STOP_SECONDS = 300
@@ -105,8 +114,13 @@ def stop_run(cls: type, where: str, detail: str) -> None:
             kind=cls.__name__,
             where=where,
             detail=detail[:200],
-            note="Grok calls are stopped for this process (funding or connectivity): top up at "
-            "https://console.x.ai or restore the network; the book resumes on its own",
+            note=(
+                "Grok calls are stopped for this process: set cost.budget_usd (credit gating "
+                "is on without a usable budget), then resume the book"
+                if cls is GrokGateMisconfigured
+                else "Grok calls are stopped for this process (funding or connectivity): top up "
+                "at https://console.x.ai or restore the network; the book resumes on its own"
+            ),
         )
     raise cls(f"{where}: {detail}")
 

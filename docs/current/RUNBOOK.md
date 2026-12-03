@@ -39,6 +39,22 @@ aws ecs list-tasks --cluster dev-wwii-pipeline --desired-status RUNNING --region
 
 ---
 
+## Review a quarantined Phase 3 book
+
+When the post-sync Phase 3 validation (`scripts/validate_phase3.py`, run by the ECS task after the
+final sync) finds hard failures, or cannot run, the book is quarantined (owner 2026-12-03):
+
+- its Phase 3 queue row is held (`defer_cause = validation`): the reconcile does not run it again and
+  reminds you daily;
+- the review record `s3://<bucket>/needs-review/phase3-validation/<book>.json` lists the FAIL lines
+  (first 200; `failure_count` has the total), the task id and the release command;
+- one alert ("Phase 3 output quarantined") is sent; the book is not marked finished.
+
+The validation checks the corpus's records, so a FAIL line may name another book's record. Fix the
+record or the step that wrote it, then release the book with `python3 scripts/resume_book.py <book>`
+(it re-runs Phase 3), or delete its `pending#enrich#<book>` row to leave the output as it is. Check
+locally first with `python -m scripts.validate_phase3 --output-root <dir>`.
+
 ## Breaking schema upgrade (release)
 
 A schema change that is not forward-compatible (a new required field, a renamed or removed field, a

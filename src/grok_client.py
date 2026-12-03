@@ -945,7 +945,7 @@ class GrokClient:
         est = self._estimate_request_cost(messages, model or self.model, is_batch=False)
         if not credit_gate.reserve(est, config=self._config):
             grok_models.stop_run(
-                grok_models.GrokFundsExhausted,
+                credit_gate.held_stop_class(self._config),
                 "credit_gate",
                 f"the credit gate held a live call (est ${est:.4f}): over cost.budget_usd, "
                 "no or an unreadable budget, or the spend counter unreachable - see the "
@@ -972,7 +972,6 @@ class GrokClient:
 
         from src.utils.batch_api import (
             BatchMetrics,
-            BatchSubmissionError,
         )
 
         # Write JSONL
@@ -993,10 +992,14 @@ class GrokClient:
         from src.utils import credit_gate
 
         if not credit_gate.reserve(est_cost, config=self._config):
-            raise BatchSubmissionError(
-                f"Credit gate: estimated batch cost ${est_cost:.4f} would exceed "
-                f"the remaining budget — holding {count} requests (not submitting). "
-                f"Top up credit / raise cost.budget_usd and resubmit."
+            # the same run stop as a held live call (never a plain error the phase would count
+            # as a failure and retry): over budget defers the book, no budget holds it
+            grok_models.stop_run(
+                credit_gate.held_stop_class(self._config),
+                "credit_gate",
+                f"the credit gate held a batch of {count} requests (est ${est_cost:.4f}): over "
+                "cost.budget_usd, no or an unreadable budget, or the spend counter unreachable "
+                "- see the credit_gate alert for which",
             )
 
         # Submit + poll + retrieve under ONE try: a failure in ANY post-reserve step must release

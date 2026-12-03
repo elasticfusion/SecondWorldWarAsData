@@ -9,6 +9,8 @@ access, so grep + read only. Handlers `dedup_ui_handler.py` / `urlreview_ui_hand
 `_ui_common.py` carry uncommitted edits from other work; the matrix reads the working copy as of this run.
 `UNCERTAIN` = granted although the code path may not run in that function.
 
+Verification: `scripts/lambda_api_audit.py` derives every AWS API call each function can make from the code (AST, import and call reachability from the handler) and checks it against the role; the result is `docs/current/LAMBDA_API_AUDIT.md`, enforced by `tests/unit/test_lambda_api_audit.py`. Action level only; the resource scope in the tables below is still read by hand.
+
 Shorthand: `T` = table `<env>-wwii-api-cache` (`CacheTableName`); `B` = the data bucket (`DataBucketName`); `phase2-complete` = the alert topic `<env>-wwii-phase2-complete` (`observe.publish_alert`
 and every `_notify` publish there). `*(region)` = Resource `*` with an `aws:RequestedRegion` condition.
 

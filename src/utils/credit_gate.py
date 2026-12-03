@@ -230,6 +230,28 @@ def current_spend_usd() -> float:
     return 0.0
 
 
+def misconfigured(config: Optional[Dict[str, Any]] = None) -> bool:
+    """True when gating is on but the budget is unset or unreadable (every call is held until the
+    operator sets it: waiting does not help). Never raises."""
+    if not _gating_enabled(config):
+        return False
+    try:
+        return _budget_usd(config) is None
+    except BadAmount:
+        return True
+
+
+def held_stop_class(config: Optional[Dict[str, Any]] = None) -> type:
+    """The run-stopping exception for a held call: ``GrokGateMisconfigured`` (held for the
+    operator) when there is no usable budget, else ``GrokFundsExhausted`` (over budget or the
+    counter unreachable: deferred, resumes on its own)."""
+    from src.utils import grok_models
+
+    if misconfigured(config):
+        return grok_models.GrokGateMisconfigured
+    return grok_models.GrokFundsExhausted
+
+
 def reserve(estimated_cost_usd: float, config: Optional[Dict[str, Any]] = None) -> bool:
     """Atomically reserve estimated cost against the budget before submitting.
 

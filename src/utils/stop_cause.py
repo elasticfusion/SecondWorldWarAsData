@@ -22,11 +22,15 @@ EXIT_CONNECTIVITY = 81
 # a retry cannot fix it, so the book is held for the operator and the alert says so loudly.
 EXIT_STEP_FAILED = 82
 EXIT_DATA_CORRUPT = 83
+# The run's configuration forbids Grok calls (credit gating on without a usable budget): held for
+# the operator, a retry cannot fix it
+EXIT_CONFIG = 84
 
 _CAUSE_BY_EXIT = {
     EXIT_FUNDING: "funding",
     EXIT_CONNECTIVITY: "connectivity",
     EXIT_DATA_CORRUPT: "failure",  # held for the operator (pending_queue MANUAL_RESUME)
+    EXIT_CONFIG: "config",  # held for the operator (pending_queue MANUAL_RESUME)
 }
 
 
@@ -64,11 +68,28 @@ def run_main(main: Callable[[], Any]) -> Any:
     """Run a phase script's ``main`` and turn a Grok stop into its exit code. Other exits and
     exceptions are unchanged (a model that is gone still stops the run with an error).
     """
-    from src.utils.grok_models import GrokFundsExhausted, GrokUnreachable
+    from src.utils.grok_models import (
+        GrokFundsExhausted,
+        GrokGateMisconfigured,
+        GrokUnreachable,
+    )
     from src.utils.observe import observe_error
 
     try:
         return main()
+    except GrokGateMisconfigured as e:
+        # escalate=False: credit_gate's no_budget/bad_budget alert and the run's failure notice
+        # already say it
+        observe_error(
+            "phase",
+            "stopped",
+            escalate=False,
+            cause="config",
+            detail=str(e)[:200],
+            note="credit gating is on without a usable budget: set cost.budget_usd (or "
+            "GROK_BUDGET_USD), then `python3 scripts/resume_book.py <book>`",
+        )
+        return EXIT_CONFIG
     except GrokFundsExhausted as e:
         # escalate=False: the exit code makes ecs_entrypoint._notify_failure publish the run's
         # "<phase> FAILED" alert, which names the funding stop and what to do
