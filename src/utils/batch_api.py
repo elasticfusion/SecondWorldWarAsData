@@ -15,8 +15,6 @@ from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
 
-API_BASE = "https://api.x.ai/v1"
-
 # the same budget as the live client's retries (grok_client._call_api_retrying)
 XAI_TRIES = 5
 POLL_TRIES = (
@@ -110,6 +108,10 @@ def xai_request(
     again (a second, billed batch); only a 429/503 (not processed) or a connect timeout (never
     sent) is retried. ``stop`` False: raise ``XaiUnavailable`` instead of stopping the process
     (a warm Lambda must not keep a process-wide Grok stop)."""
+    from src.utils.xai_host import api_root, require_https  # the one xAI host setting
+
+    url = f"{api_root()}{path}"
+    require_https(url, what)
     headers = {"Authorization": f"Bearer {api_key}", **kwargs.pop("headers", {})}
     retry_statuses = XAI_RETRY_STATUSES if idempotent else (429, 503)
     resp: Optional[requests.Response] = None
@@ -117,7 +119,7 @@ def xai_request(
         last = attempt == tries - 1
         try:
             resp = requests.request(
-                method, f"{API_BASE}{path}", headers=headers, timeout=timeout, **kwargs
+                method, url, headers=headers, timeout=timeout, **kwargs
             )
         except requests.HTTPError:
             raise

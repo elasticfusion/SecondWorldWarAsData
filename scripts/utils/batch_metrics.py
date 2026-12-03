@@ -18,9 +18,9 @@ SOURCES:
   * batch_job#     -> durations (completed_at - submitted_at), throughput, per-phase/book breakdown.
 
 USAGE:
-  python scripts/batch_metrics.py                 # human-readable + OBSERV line
-  python scripts/batch_metrics.py --json          # machine-readable
-  python scripts/batch_metrics.py --phase phase2  # filter duration stats to one phase
+  python scripts/utils/batch_metrics.py                 # human-readable + OBSERV line
+  python scripts/utils/batch_metrics.py --json          # machine-readable
+  python scripts/utils/batch_metrics.py --phase phase2  # filter duration stats to one phase
 
 Credentials: uses the same AWS creds the pipeline uses; Grok key from Secrets Manager
 (dev-wwii-pipeline/grok-api-key) or $GROK_API_KEY.
@@ -33,12 +33,15 @@ import json
 import logging
 import os
 import statistics
+import sys
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-logger = logging.getLogger("batch_metrics")
+# runs standalone (python scripts/utils/batch_metrics.py): src/ is importable from the repo root
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-API_BASE = "https://api.x.ai/v1"
+logger = logging.getLogger("batch_metrics")
 
 
 # ---------------------------------------------------------------------------
@@ -68,14 +71,20 @@ def list_batches(
     key: str, limit: int = 100, max_pages: int = 20
 ) -> List[Dict[str, Any]]:
     """Page through GET /v1/batches. Returns the raw batch objects."""
+    from src.utils.xai_host import api_root, require_https  # the one xAI host setting
+
+    root = api_root()
+    require_https(root, "the batch list")
     out: List[Dict[str, Any]] = []
     token: Optional[str] = None
     for _ in range(max_pages):
-        url = f"{API_BASE}/batches?limit={limit}"
+        url = f"{root}/batches?limit={limit}"
         if token:
             url += f"&pagination_token={token}"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310 - fixed host
+        auth = {"Authorization": f"Bearer {key}"}
+        req = urllib.request.Request(url, headers=auth)  # noqa: S310 - https only
+        answer = urllib.request.urlopen(req, timeout=30)  # noqa: S310 - https only
+        with answer as r:
             d = json.load(r)
         out.extend(d.get("batches", []))
         token = d.get("pagination_token")

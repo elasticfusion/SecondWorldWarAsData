@@ -52,7 +52,7 @@ class _Session:
         self.calls.append((url, headers["Authorization"]))
         if self.raise_on and self.raise_on in url:
             raise TimeoutError("slow")
-        return self.team if url == gb.API_KEY_URL else self.preview
+        return self.team if url == gb.api_key_url() else self.preview
 
 
 def test_the_live_balance_is_credit_minus_this_months_use():
@@ -60,7 +60,7 @@ def test_the_live_balance_is_credit_minus_this_months_use():
     assert gb.balance_usd("mgmt", "inference", s) == 62.31
     # the team comes from the inference key; the preview is read with the management key
     assert s.calls == [
-        (gb.API_KEY_URL, "Bearer inference"),
+        (gb.api_key_url(), "Bearer inference"),
         (gb.PREVIEW_URL.format(team=TEAM), "Bearer mgmt"),
     ]
 
@@ -69,7 +69,7 @@ def test_the_team_is_looked_up_once_per_process():
     s = _Session()
     gb.balance_usd("mgmt", "inference", s)
     gb.balance_usd("mgmt", "inference", s)
-    assert [u for u, _ in s.calls].count(gb.API_KEY_URL) == 1
+    assert [u for u, _ in s.calls].count(gb.api_key_url()) == 1
 
 
 @pytest.mark.parametrize(

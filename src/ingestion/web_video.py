@@ -195,7 +195,9 @@ class GrokTranscriber:  # pylint: disable=too-few-public-methods
         self.config = (
             config  # the credit gate's settings; None loads config.yaml when sending
         )
-        self.url = os.getenv("GROK_STT_URL", "https://api.x.ai/v1/stt")
+        from src.utils.xai_host import api_root  # the one xAI host setting
+
+        self.url = os.getenv("GROK_STT_URL") or f"{api_root(config)}/stt"
 
     def transcribe(self, media_path: str) -> List[TranscriptSegment]:
         """Transcribe a local audio/video file into timecoded segments."""

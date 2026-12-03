@@ -46,9 +46,11 @@ _XAI_URL_NAMES = (
     "GROK_API_BASE_URL",
     "GROK_STT_URL",
     "API_BASE",
+    "api_root",
 )
 _MAY_NAME_A_BILLED_PATH = {
     "src/grok_client.py": "the gate itself (GrokClient, one_shot_chat, billed_post)",
+    "src/utils/xai_host.py": "the default chat URL (a host setting, sends nothing)",
     "src/utils/batch_api.py": "the batch JSONL's per-request url; the batch is reserved in "
     "GrokClient.submit_batch before it is uploaded",
     "src/ingestion/web_video.py": "the speech-to-text URL, sent through grok_client.billed_post",
@@ -459,3 +461,191 @@ def test_the_model_list_is_never_asked_in_clear(monkeypatch):
         with pytest.raises(ValueError, match="non-https"):
             grok_models.preflight("k", {"grok-4.3"})
     get.assert_not_called()
+
+
+# --- one host for every xAI call -----------------------------------------------------------------
+
+_MAY_NAME_THE_XAI_HOST = {"src/utils/xai_host.py": "DEFAULT_CHAT_URL, the one default"}
+
+
+def test_no_module_but_the_gate_hard_codes_the_xai_inference_host():
+    import re
+
+    host = re.compile(r"//api\.x\.ai\b")
+    found = []
+    for path in _python_files():
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in _MAY_NAME_THE_XAI_HOST:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docs = {
+            ast.get_docstring(n, clean=False)
+            for n in ast.walk(tree)
+            if isinstance(
+                n, (ast.Module, ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef)
+            )
+        }
+        found += [
+            f"{rel}: {t[:60]!r}"
+            for t in _strings(tree)
+            if t not in docs and host.search(t)
+        ]
+    assert not found, (
+        "the xAI host is hard-coded, so an api.grok.base_url / GROK_API_BASE_URL override would "
+        f"split traffic across hosts; use grok_client.api_root(): {found}"
+    )
+
+
+@pytest.fixture
+def proxy(monkeypatch):
+    monkeypatch.setenv("GROK_API_BASE_URL", "https://proxy.example/v1/chat/completions")
+    return "https://proxy.example/v1"
+
+
+def test_batch_calls_follow_the_host_setting(proxy):
+    from src.utils import batch_api
+
+    ok = SimpleNamespace(
+        status_code=200, headers={}, text="", json=dict, raise_for_status=lambda: None
+    )
+    with mock.patch("requests.request", return_value=ok) as req:
+        batch_api.xai_request("GET", "/batches/b1", "k", what="poll", timeout=5)
+    assert req.call_args.args[1] == f"{proxy}/batches/b1"
+
+
+def test_a_batch_call_is_never_sent_in_clear(monkeypatch):
+    from src.utils import batch_api
+
+    monkeypatch.setenv("GROK_API_BASE_URL", "http://api.x.ai/v1/chat/completions")
+    with mock.patch("requests.request") as req:
+        with pytest.raises(ValueError, match="non-https"):
+            batch_api.xai_request("GET", "/batches/b1", "k", what="poll", timeout=5)
+    req.assert_not_called()
+
+
+def test_speech_to_text_and_the_key_lookup_follow_the_host_setting(proxy, monkeypatch):
+    from src.ingestion.web_video import GrokTranscriber
+    from src.utils import grok_balance
+
+    monkeypatch.setenv("GROK_API_KEY", "k")
+    monkeypatch.delenv("GROK_STT_URL", raising=False)
+    assert GrokTranscriber().url == f"{proxy}/stt"
+    assert grok_balance.api_key_url() == f"{proxy}/api-key"
+    monkeypatch.setenv("GROK_STT_URL", "https://stt.example/v1/stt")
+    assert (
+        GrokTranscriber().url == "https://stt.example/v1/stt"
+    )  # its own override still wins
+
+
+def test_an_unreadable_config_falls_back_to_the_default_host(monkeypatch, caplog):
+    import src.utils.config as cfg
+
+    monkeypatch.delenv("GROK_API_BASE_URL", raising=False)
+    from src.utils import xai_host
+
+    monkeypatch.setattr(xai_host, "_URL_CONFIG", {})
+    monkeypatch.setattr(cfg, "load_config", mock.Mock(side_effect=OSError("x")))
+    from src.utils.observe import reset_counted_warnings
+
+    reset_counted_warnings()
+    with caplog.at_level("WARNING"):
+        assert gc.api_root() == "https://api.x.ai/v1"
+    assert "grok.url_config_unreadable" in caplog.text
+
+
+def test_the_batch_list_script_follows_the_host_setting(proxy):
+    import json as _json
+
+    from scripts.utils import batch_metrics as bm
+
+    body = SimpleNamespace(read=lambda *a: _json.dumps({"batches": []}).encode())
+    seen = []
+
+    class _Resp:
+        def __enter__(self):
+            return body
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=30):
+        seen.append(req.full_url)
+        return _Resp()
+
+    with mock.patch("urllib.request.urlopen", urlopen):
+        bm.list_batches("k", max_pages=1)
+    assert seen and seen[0].startswith(f"{proxy}/batches")
+
+
+def test_the_host_comes_from_config_yaml_when_no_override(monkeypatch):
+    import src.utils.config as cfg
+    from src.utils import xai_host
+
+    monkeypatch.delenv("GROK_API_BASE_URL", raising=False)
+    monkeypatch.setattr(xai_host, "_URL_CONFIG", {})
+    custom = {"api": {"grok": {"base_url": "https://us.example/v1/chat/completions"}}}
+    load = mock.Mock(return_value=custom)
+    monkeypatch.setattr(cfg, "load_config", load)
+    assert xai_host.api_root() == "https://us.example/v1"
+    assert xai_host.api_root() == "https://us.example/v1"
+    assert load.call_count == 1  # read once per process
+
+
+def test_a_failed_config_read_is_not_cached(monkeypatch):
+    import src.utils.config as cfg
+    from src.utils import xai_host
+
+    monkeypatch.delenv("GROK_API_BASE_URL", raising=False)
+    monkeypatch.setattr(xai_host, "_URL_CONFIG", {})
+    load = mock.Mock(side_effect=OSError("x"))
+    monkeypatch.setattr(cfg, "load_config", load)
+    xai_host.api_root()
+    xai_host.api_root()
+    assert load.call_count == 2
+
+
+def test_the_key_lookup_is_never_sent_in_clear(monkeypatch):
+    from src.utils import grok_balance
+
+    monkeypatch.setenv("GROK_API_BASE_URL", "http://api.x.ai/v1/chat/completions")
+    with pytest.raises(ValueError, match="non-https"):
+        grok_balance.api_key_url()
+
+
+def test_the_batch_poller_path_does_not_import_grok_client():
+    """The light host module keeps pydantic/tenacity out of the batch poller Lambda's poll."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; from src.utils import batch_api, xai_host; xai_host.api_root({}); "
+        "print('src.grok_client' in sys.modules)"
+    )
+    out = subprocess.run(  # nosec B603 - fixed argv
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.stdout.strip() == "False", out.stderr
+
+
+def test_a_grok_client_never_sends_its_key_in_clear(monkeypatch, tmp_path):
+    monkeypatch.setenv("GROK_API_BASE_URL", "http://api.x.ai/v1/chat/completions")
+    with pytest.raises(ValueError, match="non-https"):
+        gc.GrokClient(cache_dir=tmp_path, api_key="k")
+
+
+def test_the_batch_list_script_runs_standalone():
+    import subprocess
+    import sys
+
+    out = subprocess.run(  # nosec B603 - fixed argv
+        [sys.executable, "scripts/utils/batch_metrics.py", "--help"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
