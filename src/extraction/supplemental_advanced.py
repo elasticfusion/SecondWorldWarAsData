@@ -317,6 +317,9 @@ def _enrich_copyright(
     if not config.get("determine_copyright", False):
         return False
 
+    from src.extraction.copyright_calculator import drop_inherited_licence
+
+    reset = drop_inherited_licence(material, material.get("BibliographyID") or "")
     author = _get_author_from_citation(citation)
 
     if author and not material.get("copyright_status"):
@@ -329,7 +332,7 @@ def _enrich_copyright(
         material["copyright_status"] = copyright_status
         return True
 
-    return False
+    return reset
 
 
 def _enrich_archive_url(material: dict, config: dict) -> bool:

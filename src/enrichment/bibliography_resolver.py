@@ -215,6 +215,9 @@ def resolve_bibliography_entry(
 
     _apply_result(entry, result, grok_client, cfg)
     _bookseller_if_nothing_found(entry, result, doc_type, nara_ok, grok_client, cfg)
+    _refresh_license(
+        entry
+    )  # the editions just found (Open Library) are facts for the licence
     return entry
 
 
@@ -2948,7 +2951,7 @@ def _process_bib_record(
     # "resolved" by a prior RG-IDENTIFY pass but with ZERO resource_urls has no digitized
     # copy yet — re-process it so the online sources (NARA catalog / OpenSERP / archive.org /
     # Gutenberg) get a chance to find one.
-    idle = _nothing_to_search(f, data, config or {})
+    idle = _idle_after_licence_check(f, data, config)
     if idle:  # "pending": its finds wait for a human (counted); "skipped": resolved
         return (idle, False, "")
 
@@ -2980,6 +2983,30 @@ def _process_bib_record(
     if status == "resolved":
         _observe_resolved(f, data)
     return (account_status, cached is not None, "")
+
+
+def _idle_after_licence_check(
+    f: Path, data: Dict[str, Any], config: Optional[Dict]
+) -> Optional[str]:
+    """Re-judge an inherited licence, then say whether there is nothing to search; an idle record
+    whose licence changed is saved here (nothing else would write it)."""
+    rejudged = _rejudge_inherited_licence(data)
+    idle = _nothing_to_search(f, data, config or {})
+    if idle and rejudged:
+        _write_bib(f, data, data.get("search_status") or "")
+    return idle
+
+
+def _rejudge_inherited_licence(data: Dict[str, Any]) -> bool:
+    """A licence copied from the citing HyperWar page (owner 2026-12-03: not inheritable) is reset
+    and the work judged on its own facts - for EVERY record, including one with nothing to search.
+    True when the record changed."""
+    from src.extraction.copyright_calculator import drop_inherited_licence
+
+    if not drop_inherited_licence(data, data.get("BibliographyID") or ""):
+        return False
+    _refresh_license(data)
+    return True
 
 
 def _write_bib(f: Path, data: Dict[str, Any], status: str = "") -> None:

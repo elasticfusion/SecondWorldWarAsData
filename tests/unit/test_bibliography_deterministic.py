@@ -140,9 +140,10 @@ def test_materialize_local_mode_noop(tmp_path, monkeypatch):
     assert bib.materialize_bibliography_to_local(tmp_path / "out") == 0
 
 
-def test_ibiblio_source_is_public_domain(tmp_path):
-    """Owner rule: anything derived from ibiblio/hyperwar (US Army CMH green books) is a
-    US Government work -> public domain, set deterministically at parse time."""
+def test_a_cited_work_does_not_inherit_the_hyperwar_pages_licence(tmp_path):
+    """Owner 2026-12-03: a bibliography licence is not inherited from the citing page. A HyperWar
+    volume is public domain; a commercial book its footnote cites is not. Each item is judged on
+    its own facts in Phase 3 (copyright_calculator), so the parse leaves it unknown."""
     out = tmp_path / "out"
     pf = _write_parsed(
         out,
@@ -163,8 +164,9 @@ def test_ibiblio_source_is_public_domain(tmp_path):
         src = ((d.get("mentions") or [{}])[0]).get("source_url", "")
         by_url[src] = d
     pub = next(d for u, d in by_url.items() if "ibiblio" in u)
-    assert pub["license"] == "public_domain"
-    assert (pub.get("copyright_status") or {}).get("status") == "public_domain"
+    assert pub["license"] == "unknown"
+    assert not pub.get("copyright_status")
+    assert pub.get("license_origin") is None
     assert pub.get("resource_urls") == []  # left empty for Phase 3 resolution
     other = next(d for u, d in by_url.items() if "example.com" in u)
     assert other["license"] == "unknown"  # left for Phase 3 resolution
