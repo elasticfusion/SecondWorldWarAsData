@@ -3557,12 +3557,18 @@ def _phase3_gate_decision(dedup_ok: bool, provenance: tuple) -> tuple:
 
 class _PostSyncCheck(NamedTuple):
     """The post-sync Phase 3 check: whether the local corpus was refreshed (the provenance gate
-    reuses it), and why the book must be quarantined ("" = it passed) with the FAIL lines.
-    """
+    reuses it); ``problem``: why the BOOK's output is not validated ("" = no book-level problem:
+    the validation could not run, or a failure names no single record); ``record_failures``: each
+    failing record's path under output/ (``people/x.json``, ``content/<book>/<ch>-event.json``)
+    -> its FAIL lines (each is quarantined); every FAIL line; ``validated``: the validation ran
+    (so the record quarantine is brought up to date: new failures tagged, passing records
+    released)."""
 
     refreshed: bool
-    quarantine: str = ""
+    problem: str = ""
+    record_failures: Optional[Dict[str, List[str]]] = None
     failures: tuple = ()
+    validated: bool = False
 
 
 def _phase3_durable_referential_fix() -> _PostSyncCheck:
@@ -3611,29 +3617,39 @@ def _phase3_durable_referential_fix() -> _PostSyncCheck:
         )
         logger.info("Post-sync Phase-3 validation exit=%d (0=pass, 1=fail)", rc)
         if rc != 0:
-            # the quarantine sends the one alert (with the record of the FAIL lines)
+            # the record quarantine / the book retry-or-quarantine send the alerts
             observe_error(
                 "phase3",
                 "validation_failed",
                 escalate=False,
-                note="the book is quarantined: see needs-review/phase3-validation/",
+                note="failing records are quarantined; a failure tied to no record retries the "
+                "book (see needs-review/)",
                 exit_code=rc,
                 failures=len(report.failures),
+                records=len(report.record_failures),
+                unattributed=len(report.unattributed),
                 book=os.environ.get("BOOK_NAME", ""),
+            )
+            problem = (
+                f"the post-sync Phase 3 validation found {len(report.unattributed)} hard "
+                "failure(s) that name no single record"
+                if report.unattributed
+                else ""
             )
             return _PostSyncCheck(
                 refreshed,
-                f"the post-sync Phase 3 validation found {len(report.failures)} hard "
-                "failure(s)",
+                problem,
+                dict(report.record_failures),
                 tuple(report.failures),
+                validated=True,
             )
     except Exception as e:  # noqa: BLE001 - validation must never crash teardown
         logger.warning("post-sync Phase-3 validation skipped: %s", e)
         observe_error(
             "phase3",
             "validation_not_run",
-            escalate=False,  # the quarantine sends the one alert
-            note="the book is quarantined: see needs-review/phase3-validation/",
+            escalate=False,  # the book retry-or-quarantine sends the alert
+            note="the book is retried (quarantined on a repeat): see needs-review/",
             error=type(e).__name__,
             book=os.environ.get("BOOK_NAME", ""),
         )
@@ -3642,7 +3658,7 @@ def _phase3_durable_referential_fix() -> _PostSyncCheck:
             f"the post-sync Phase 3 validation could not run ({type(e).__name__}), so the "
             "output is unchecked",
         )
-    return _PostSyncCheck(refreshed)
+    return _PostSyncCheck(refreshed, validated=True)
 
 
 QUARANTINE_CATEGORY = "phase3-validation"
@@ -3651,7 +3667,7 @@ QUARANTINE_MAX_FAILURES = (
 )
 
 
-def _quarantine_phase3(check: _PostSyncCheck) -> None:
+def _quarantine_phase3(check: _PostSyncCheck, repeated: bool = True) -> None:
     """A book whose post-sync validation failed (or could not run) is quarantined for review:
     its Phase 3 row is held for the operator (never re-run or marked finished on its own), a
     review record with the FAIL lines is written to needs-review/phase3-validation/<book>.json,
@@ -3661,7 +3677,7 @@ def _quarantine_phase3(check: _PostSyncCheck) -> None:
 
     book = os.environ.get("BOOK_NAME", "")
     task = os.environ.get("ECS_TASK_ID", "")
-    held = _hold_quarantined(book, check.quarantine) if book else False
+    held = _hold_quarantined(book, check.problem) if book else False
     if book:
         where = f"s3://{BUCKET}/needs-review/{QUARANTINE_CATEGORY}/{book}.json"
         release = (
@@ -3673,7 +3689,8 @@ def _quarantine_phase3(check: _PostSyncCheck) -> None:
         where = f"s3://{BUCKET}/needs-review/{QUARANTINE_CATEGORY}/task-{task or 'unknown'}.json"
         release = "re-run Phase 3 once the records are fixed"
     message = (
-        f"{book or f'Phase 3 task {task}'}: {check.quarantine}. The output is quarantined (not "
+        f"{book or f'Phase 3 task {task}'}: {check.problem}"
+        f"{', again after a retry' if repeated else ''}. The output is quarantined (not "
         f"finished{', its queue row is held' if held else ''}). The FAIL lines are in {where} "
         "and in this task's log under '=== PHASE3 VALIDATION FAIL'. The records checked are the "
         "corpus's, so a failure may come from another book's records: review each, fix the "
@@ -3726,7 +3743,7 @@ def _write_quarantine_record(
         BUCKET,
         f"output/ (Phase 3 of {name})",
         name,
-        check.quarantine,
+        check.problem,
         category=QUARANTINE_CATEGORY,
         alert_subject=f"WWII Pipeline: Phase 3 output quarantined ({name})"[:100],
         alert_message=message,
@@ -3739,6 +3756,175 @@ def _write_quarantine_record(
             "release": release,
         },
     )
+
+
+RECORD_QUARANTINE_CATEGORY = "phase3-records"
+
+
+def _quarantine_records(check: _PostSyncCheck) -> None:
+    """Bring the record quarantine up to date after a validation that ran (owner 2026-12-03:
+    "quarantine a record is OK"): every failing record's S3 object is tagged quarantine=true in
+    place (``src/utils/record_quarantine``: never moved), records quarantined for the first time
+    get a marker and ONE alert with a review record (needs-review/phase3-records/<book>.json), and
+    the marker of a record this run found passing is dropped (its tag went when it was rewritten:
+    the task role may only ADD the quarantine tag). The book itself goes on. Never raises.
+    """
+
+    failing = dict(check.record_failures or {})
+    book = os.environ.get("BOOK_NAME", "") or (
+        f"task-{os.environ.get('ECS_TASK_ID', '') or 'unknown'}"
+    )
+    try:
+        s3 = _s3_client()
+        untagged = _tag_failing_records(s3, failing)
+        new = _update_quarantine_markers(s3, failing)
+        if new or untagged:
+            _report_new_quarantines(s3, book, failing, new, untagged)
+        elif failing:
+            logger.info(
+                "OBSERV phase3.records_still_quarantined count=%d status=ok - already reported",
+                len(failing),
+            )
+    except Exception as e:  # noqa: BLE001 - alerted with what to do
+        observe_error(
+            "phase3",
+            "record_quarantine_failed",
+            note=f"the record quarantine could not be brought up to date ({type(e).__name__}); "
+            f"{len(failing)} record(s) failed the post-sync validation (the FAIL lines are in "
+            "this task's log under '=== PHASE3 VALIDATION FAIL'). Check the task role's S3 "
+            "access to output/ tags and needs-review/; the next Phase 3 run tries again",
+            book=book,
+            records=len(failing),
+        )
+
+
+def _update_quarantine_markers(s3, failing: Dict[str, List[str]]) -> List[str]:
+    """Mark the newly failing records; drop the marker of a record this run validated and found
+    passing (a record not in this run's corpus, e.g. another book's casualty file, keeps its
+    marker). Returns the new ones."""
+    from src.utils import record_quarantine as rq
+
+    already = {k[len("output/") :] for k in rq.known(s3, BUCKET)}
+    new = sorted(set(failing) - already)
+    for path in new:
+        rq.remember(s3, BUCKET, f"output/{path}", failing[path][0])
+    for path in sorted(already - set(failing)):
+        if (WORKDIR / "output" / path).is_file():
+            rq.forget(s3, BUCKET, f"output/{path}")
+    return new
+
+
+def _tag_failing_records(s3, failing: Dict[str, List[str]]) -> List[str]:
+    """Tag each failing record quarantined; the ones that could not be tagged (with why)."""
+    from src.utils import record_quarantine as rq
+
+    untagged = []
+    for path, lines in sorted(failing.items()):
+        try:
+            rq.quarantine(s3, BUCKET, f"output/{path}", lines[0])
+        except Exception as e:  # noqa: BLE001 - listed as untagged in the alert
+            untagged.append(f"{path} ({type(e).__name__})")
+    return untagged
+
+
+def _report_new_quarantines(
+    s3, book: str, failing: Dict[str, List[str]], new: List[str], untagged: List[str]
+) -> None:
+    """The review record (needs-review/phase3-records/<book>.json) and its one alert."""
+    from src.ingestion.review_reject import reject_to_review
+    from src.utils.clock import utc_now_iso
+
+    where = f"s3://{BUCKET}/needs-review/{RECORD_QUARANTINE_CATEGORY}/{book}.json"
+    reject_to_review(
+        s3,
+        BUCKET,
+        f"output/ (records failing Phase 3 validation, {book})",
+        book,
+        f"{len(new)} record(s) newly failed the post-sync Phase 3 validation",
+        category=RECORD_QUARANTINE_CATEGORY,
+        alert_subject=f"WWII Pipeline: {len(new)} record(s) quarantined ({book})"[:100],
+        alert_message=(
+            f"After {book}: {len(new)} record(s) newly failed the post-sync Phase 3 validation "
+            f"({len(failing)} failing in all) and are tagged quarantine=true in place"
+            + (f"; {len(untagged)} could NOT be tagged" if untagged else "")
+            + f". Each record and its FAIL lines are in {where}. Fix the record or the step "
+            "that wrote it: writing the fixed record drops its tag, and the next Phase 3 run "
+            "re-validates it (tagging it again if it still fails). The book itself went on."
+        ),
+        extra={
+            "new": new[:QUARANTINE_MAX_FAILURES],
+            "records": dict(list(sorted(failing.items()))[:QUARANTINE_MAX_FAILURES]),
+            "record_count": len(failing),
+            "untagged": untagged,
+            "task_id": os.environ.get("ECS_TASK_ID", ""),
+            "quarantined_at": utc_now_iso(),
+        },
+    )
+
+
+def _clear_validation_failures() -> None:
+    """The book's output validated: a past validation failure no longer counts toward the next
+    quarantine (the row may stay, e.g. waiting for its sources). Never raises."""
+    from src.utils import pending_queue
+
+    book = os.environ.get("BOOK_NAME", "")
+    if not book:
+        return
+    try:
+        pending_queue.clear_validation_failures(_cache_table(), book)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - a stale count only quarantines one retry earlier
+        observe_warn(
+            "phase3",
+            "validation_count_clear_failed",
+            note="the book's past validation-failure count was not cleared, so its next "
+            "book-level validation failure quarantines it without a retry; check the task "
+            "role's DynamoDB access",
+            book=book,
+            error=type(e).__name__,
+        )
+
+
+def _retry_or_quarantine_book(check: _PostSyncCheck) -> bool:
+    """A book-level validation problem (it could not run, or a failure names no record): the book
+    is retried - its queue row stays, so the reconcile runs it again - and a repeat quarantines it
+    (owner 2026-12-03: "A second retry failure of the book should quarantine it";
+    ``queue.phase3_validation_retries``, default 1). A book with no queue row (a manual or
+    unscoped run) is quarantined at once: nothing would retry it. True when quarantined. Never
+    raises.
+    """
+    from src.utils import pending_queue
+
+    book = os.environ.get("BOOK_NAME", "")
+    retries = pending_queue.validation_retries(_config_or_empty())
+    try:
+        failures = (
+            pending_queue.count_validation_failure(_cache_table(), book) if book else 0
+        )
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - counted as a repeat: never retry unchecked forever
+        failures = retries + 1
+        observe_warn(
+            "phase3",
+            "validation_count_failed",
+            note="the validation-failure count could not be kept, so the book is quarantined "
+            "now instead of retried; check the task role's DynamoDB access",
+            book=book,
+            error=type(e).__name__,
+        )
+    if book and 0 < failures <= retries:
+        observe_warn(
+            "phase3",
+            "validation_retry",
+            note=f"{check.problem}: the book is retried by the reconcile (failure {failures} "
+            f"of {retries + 1}); a repeat quarantines it",
+            book=book,
+        )
+        return False
+    _quarantine_phase3(check, repeated=failures > retries)
+    return True
 
 
 def _post_process(phase_script: str) -> None:
@@ -3874,11 +4060,13 @@ def _post_process_phase3(phase_script: str) -> None:
     # complete corpus; repairing it now makes the fix durable and the audit truthful.
     try:
         check = _phase3_durable_referential_fix()
-        if check.quarantine:
-            # FIRST: nothing after this (the provenance gate may raise) can leave the book
-            # queued and unheld
-            _quarantine_phase3(check)
-            _offramp_doc_needs_review(check.quarantine)
+        # FIRST: nothing after this (the provenance gate may raise) can skip them
+        if check.validated:
+            _quarantine_records(check)
+        if check.problem and _retry_or_quarantine_book(check):
+            _offramp_doc_needs_review(check.problem)
+        elif not check.problem:
+            _clear_validation_failures()
         _notify_url_review_pending()  # email the operator if URL finds await human review
         # After every merge (dedup auto-merge, bibliography reconcile, review-UI merges): the book
         # is "done" only if its provenance holds - in gate mode block, held for review instead.
@@ -3886,16 +4074,16 @@ def _post_process_phase3(phase_script: str) -> None:
         held = _phase_end_held(
             _provenance_gate("3", refresh=not check.refreshed), "Phase 3"
         )
-        if check.quarantine:
-            pass  # held for the operator above
+        if check.problem:
+            pass  # retried, or quarantined and held for the operator, above
         elif held:
             _offramp_doc_needs_review("provenance validation failed after Phase 3")
         else:
             _advance_doc_lifecycle("3")  # doc# -> done (multi-doc; terminal)
-        if not check.quarantine:
+        if not check.problem:
             # done either way: a provenance off-ramp goes to human review, not to an automatic
-            # rerun (nor to a rerun for its sources, D37-5). A quarantined book keeps its row,
-            # held for the operator.
+            # rerun (nor to a rerun for its sources, D37-5). A book with a validation problem
+            # keeps its row: retried, or held for the operator.
             _finish_own_enrich_row(wait_for_sources=not held)
     finally:
         # released even if the repair or the gate raises (D10; the enrich row then stays

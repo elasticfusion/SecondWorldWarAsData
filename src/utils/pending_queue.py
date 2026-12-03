@@ -458,6 +458,45 @@ def _hold(table: Any, book: str, cause: str, stops: int, reason: str) -> str:
     return "failure" if held else ""
 
 
+def count_validation_failure(table: Any, book: str) -> int:
+    """One more post-sync validation failure of ``book``'s Phase 3 output: the new count (0 when
+    the book has no row). The count is kept on the row, so it goes when the book finishes and a
+    resume (``resume``) starts it again."""
+    try:
+        resp = table.update_item(
+            Key={"cache_key": row_key("enrich", book)},
+            UpdateExpression="ADD validation_failures :one",
+            ConditionExpression="attribute_exists(cache_key)",
+            ExpressionAttributeValues={":one": 1},
+            ReturnValues="UPDATED_NEW",
+        )
+    except Exception as e:  # noqa: BLE001 - re-raised unless the book has no row
+        if _condition_failed(e):
+            return 0
+        raise
+    return int((resp.get("Attributes") or {}).get("validation_failures") or 0)
+
+
+def clear_validation_failures(table: Any, book: str) -> None:
+    """The book's output validated: drop its failure count (absent row or count is fine)."""
+    try:
+        table.update_item(
+            Key={"cache_key": row_key("enrich", book)},
+            UpdateExpression="REMOVE validation_failures",
+            ConditionExpression="attribute_exists(cache_key)",
+        )
+    except Exception as e:  # noqa: BLE001 - re-raised unless the book has no row
+        if not _condition_failed(e):
+            raise
+
+
+def validation_retries(config: Optional[dict] = None) -> int:
+    """``queue.phase3_validation_retries`` (default 1, owner 2026-12-03: a book whose output
+    fails its post-sync validation is retried once; the second failure quarantines it).
+    """
+    return _int_setting(config, "phase3_validation_retries", 1, minimum=0)
+
+
 def hold_for_operator(table: Any, book: str, cause: str, reason: str) -> bool:
     """Hold the book's Phase 3 row for the operator (``cause`` in MANUAL_RESUME): the reconcile
     skips it and reminds the operator daily; ``scripts/resume_book.py <book>`` releases it.
@@ -522,7 +561,7 @@ def resume(table: Any, book: str, cause: str = "") -> bool:
             Key={"cache_key": row_key("enrich", book)},
             UpdateExpression=(
                 "SET attempts = :zero REMOVE defer_cause, deferred_at, defer_reason, "
-                "connectivity_stops, funding_stops"
+                "connectivity_stops, funding_stops, validation_failures"
             ),
             ConditionExpression=cond,
             ExpressionAttributeValues=values,
@@ -549,33 +588,33 @@ def resume_cause(table: Any, cause: str, kind: str = "enrich") -> List[str]:
     return [b for b in books if b and resume(table, b, cause)]
 
 
+def _int_setting(
+    config: Optional[dict], key: str, default: int, minimum: int = 1
+) -> int:
+    """``queue.<key>`` as an int, or ``default`` when it is missing, not a number or below
+    ``minimum``."""
+    try:
+        value = int(((config or {}).get("queue") or {}).get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
 def max_connectivity_deferrals(config: Optional[dict] = None) -> int:
     """``queue.max_connectivity_deferrals`` (default 24)."""
-    try:
-        value = int(
-            ((config or {}).get("queue") or {}).get("max_connectivity_deferrals", 0)
-        )
-    except (TypeError, ValueError):
-        value = 0
-    return value if value > 0 else DEFAULT_MAX_CONNECTIVITY_DEFERRALS
+    return _int_setting(
+        config, "max_connectivity_deferrals", DEFAULT_MAX_CONNECTIVITY_DEFERRALS
+    )
 
 
 def max_funding_deferrals(config: Optional[dict] = None) -> int:
     """``queue.max_funding_deferrals`` (default 72)."""
-    try:
-        value = int(((config or {}).get("queue") or {}).get("max_funding_deferrals", 0))
-    except (TypeError, ValueError):
-        value = 0
-    return value if value > 0 else DEFAULT_MAX_FUNDING_DEFERRALS
+    return _int_setting(config, "max_funding_deferrals", DEFAULT_MAX_FUNDING_DEFERRALS)
 
 
 def defer_retry_minutes(config: Optional[dict] = None) -> int:
     """``queue.defer_retry_minutes`` (default 50)."""
-    try:
-        value = int(((config or {}).get("queue") or {}).get("defer_retry_minutes", 0))
-    except (TypeError, ValueError):
-        value = 0
-    return value if value > 0 else DEFAULT_DEFER_RETRY_MINUTES
+    return _int_setting(config, "defer_retry_minutes", DEFAULT_DEFER_RETRY_MINUTES)
 
 
 def source_outage_retry_hours(config: Optional[dict] = None) -> float:
@@ -598,9 +637,10 @@ def source_outage_retry_hours(config: Optional[dict] = None) -> float:
 
 
 def max_attempts(config: Optional[dict] = None) -> int:
-    """``queue.phase3_max_attempts`` (default 3)."""
-    try:
-        value = int(((config or {}).get("queue") or {}).get("phase3_max_attempts", 0))
-    except (TypeError, ValueError):
-        value = 0
-    return value if value > 0 else DEFAULT_MAX_ATTEMPTS
+    """``queue.phase3_max_attempts`` (default 3), at least one more than
+    ``phase3_validation_retries``: a book retried for its validation must get the run that
+    quarantines it, not be refused at the attempt cap first."""
+    return max(
+        _int_setting(config, "phase3_max_attempts", DEFAULT_MAX_ATTEMPTS),
+        validation_retries(config) + 1,
+    )

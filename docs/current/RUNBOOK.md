@@ -39,21 +39,33 @@ aws ecs list-tasks --cluster dev-wwii-pipeline --desired-status RUNNING --region
 
 ---
 
-## Review a quarantined Phase 3 book
+## Review quarantined Phase 3 output
 
-When the post-sync Phase 3 validation (`scripts/validate_phase3.py`, run by the ECS task after the
-final sync) finds hard failures, or cannot run, the book is quarantined (owner 2026-12-03):
+The ECS task runs `scripts/validate_phase3.py` on the post-sync corpus after Phase 3 (owner
+2026-12-03: quarantine what fails, retry a book once):
 
-- its Phase 3 queue row is held (`defer_cause = validation`): the reconcile does not run it again and
-  reminds you daily;
-- the review record `s3://<bucket>/needs-review/phase3-validation/<book>.json` lists the FAIL lines
-  (first 200; `failure_count` has the total), the task id and the release command;
-- one alert ("Phase 3 output quarantined") is sent; the book is not marked finished.
+- **A failing record** (a FAIL line that names `<entity>/<file>.json`) is quarantined in place: its
+  S3 object `output/<entity>/<file>.json` is tagged `quarantine=true` with the reason (never moved:
+  a move would orphan its mentions). A record quarantined for the first time gets a marker
+  (`needs-review/quarantined-records/output/<path>`) and is listed with its FAIL lines in
+  `s3://<bucket>/needs-review/phase3-records/<book>.json`, with one alert. The book itself goes on.
+  Every Phase 3 run re-validates the corpus at its end: a record that still fails is tagged again (a
+  sync re-upload drops the tag) without a new alert, and a record found passing loses its marker.
+  Fix the record or the step that wrote it: writing it drops the tag (the task role may only add
+  the tag, never remove it). The tag is advisory today: nothing reads it yet except the optional
+  read-deny for `QuarantineDenyRoleArns`, and between a re-upload and the end of the next validated
+  Phase 3 run a failing record is untagged.
+- **A book-level problem** (the validation could not run, or a FAIL line names no single record,
+  e.g. a dangling-reference count) retries the book: its queue row stays and the reconcile runs
+  it again. A repeat (`queue.phase3_validation_retries`, default 1) quarantines the book: its row
+  is held (`defer_cause = validation`, reminded daily), the FAIL lines go to
+  `needs-review/phase3-validation/<book>.json`, and one alert says how to release it with
+  `python3 scripts/resume_book.py <book>` (it re-runs Phase 3 and resets the count). A book with no
+  queue row (a manual run) is quarantined at once. `queue.phase3_max_attempts` is raised to at least
+  `phase3_validation_retries + 1`, so the attempt cap never refuses the run that decides.
 
-The validation checks the corpus's records, so a FAIL line may name another book's record. Fix the
-record or the step that wrote it, then release the book with `python3 scripts/resume_book.py <book>`
-(it re-runs Phase 3), or delete its `pending#enrich#<book>` row to leave the output as it is. Check
-locally first with `python -m scripts.validate_phase3 --output-root <dir>`.
+The validation checks the corpus's records, so a FAIL line may name another book's record. Check
+locally with `python -m scripts.validate_phase3 --output-root <dir>`.
 
 ## Breaking schema upgrade (release)
 

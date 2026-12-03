@@ -7,22 +7,46 @@ and of the :class:`Report` accumulator (re-exported by ``validate_phase2``).
 
 from __future__ import annotations
 
+
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 
 class Report:
-    """Accumulates A-level failures (hard) and B-level warnings (soft)."""
+    """Accumulates A-level failures (hard) and B-level warnings (soft). Each failure is also
+    attributed: to the one record file it is about (``record_failures``: the file's path under the
+    output root, e.g. ``people/x.json`` or ``content/<book>/<ch>-event.json`` -> lines) or to
+    nothing in particular (``unattributed``: a check that crashed, a corpus-wide count, a schema
+    that cannot be resolved)."""
 
     def __init__(self) -> None:
         self.failures: List[str] = []  # A - hard, non-zero exit
+        self.record_failures: Dict[str, List[str]] = {}
+        self.unattributed: List[str] = []
+        self.root: Optional[Path] = None  # set by run_checks
         self.warnings: List[str] = []  # B - soft
         # Number of entity record files run through the A1/A2 schema check. It is NOT the count
         # of every file the other checks read, so the summary names it ``schema_files_checked``.
         self.checks_run = 0
 
-    def fail(self, check: str, detail: str) -> None:
-        self.failures.append(f"[{check}] {detail}")
+    def fail(self, check: str, detail: str, record: Optional[Path] = None) -> None:
+        """A hard failure; ``record``: the record file it is about (None: no single record)."""
+        line = f"[{check}] {detail}"
+        self.failures.append(line)
+        rel = self._relative(record)
+        if rel:
+            self.record_failures.setdefault(rel, []).append(line)
+        else:
+            self.unattributed.append(line)
+
+    def _relative(self, record: Optional[Path]) -> str:
+        """``record``'s path under the output root ('' when there is none or it is outside)."""
+        if record is None or self.root is None:
+            return ""
+        try:
+            return Path(record).resolve().relative_to(self.root.resolve()).as_posix()
+        except ValueError:
+            return ""
 
     def warn(self, check: str, detail: str) -> None:
         self.warnings.append(f"[{check}] {detail}")
@@ -54,6 +78,7 @@ def run_checks(
             report.fail("root", f"output root {root} does not exist")
         return 1
     rep = report if report is not None else Report()
+    rep.root = root
     for label, fn in checks:
         try:
             fn(root, rep)

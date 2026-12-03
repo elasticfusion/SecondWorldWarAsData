@@ -17,9 +17,9 @@
   Grok vision, 2-5 calls per map, once). Takes effect when `refactor/phase3` is deployed to dev; then run
   Phase 3 on `USA-E-XChannel` (about 30 maps, 90-180 vision calls).
 
-- **Credit gating on in dev (owner 2026-12-03): set `cost.budget_usd` before the next Grok run.** With gating
-  on and no budget, every Grok submission is held and alerted (`src/utils/credit_gate`). The budget is a
-  cumulative ceiling on the `credit#spend` counter (dev's counter does not exist yet, so it starts at 0).
+- **Credit gating on in dev (owner 2026-12-03), `cost.budget_usd: 100`.** The budget is a cumulative
+  ceiling on the `credit#spend` counter (dev's counter does not exist yet, so it starts at $0). Over
+  budget, every Grok submission is held (funding) and alerted; raise the budget to resume.
 
 - **TODO (2026-12-03) [MED · dedup review] Reclassify a referenced record.** The Dedup Review "reclassify"
   (e.g. a person who is really a unit) refuses any record that events reference, which is nearly all of them.
@@ -28,17 +28,20 @@
   `additionalProperties: false`, so this needs a schema field + version bump), take an undo snapshot first.
   Code: `lambda_handlers/dedup_ui_handler.py` `_reclassify` / `_refuse_if_referenced`.
 
-- **TODO (2026-12-03) [MED · cost] Gate the xAI speech-to-text call.** `src/ingestion/web_video.py`
-  `GrokSttTranscriber._request` posts the video to `/v1/stt` without the credit gate, so it is the one
-  billed xAI call `cost.credit_gating` does not hold. Needs the STT price (per audio minute) in
-  `credit_gate.DEFAULT_PRICING` (or `api.grok.pricing`), an estimate from the media duration, and
-  `credit_gate.reserve` / `held_stop_class` before the POST (release on a non-200).
+- **TODO (2026-12-03, owner: "fix video transcription") [MED · cost] Gate the xAI speech-to-text
+  call.** `src/ingestion/web_video.py` `GrokSttTranscriber._request` posts the video to `/v1/stt`
+  without the credit gate, so it is the one billed xAI call `cost.credit_gating` does not hold. Needs
+  the STT price (per audio minute) in `credit_gate.DEFAULT_PRICING` (or `api.grok.pricing`), an
+  estimate from the media duration, and `credit_gate.reserve` / `held_stop_class` before the POST
+  (release on a non-200).
 
-- **TODO (2026-12-03) [LOW · review] Name the books behind a Phase 3 quarantine.** The post-sync
-  validation checks the corpus, so a quarantined book's FAIL lines can name other books' records
-  (`needs-review/phase3-validation/<book>.json`). Add the owning book(s) of each failing record
-  (from its event mentions / the book manifest) to the record, so the reviewer knows which book to
-  fix; and remove a book's stale record when a later run passes.
+- **TODO (2026-12-03, owner: "fix validation checks") [MED · data quality] The post-sync Phase 3
+  validation checks the whole corpus, not the book.** `scripts/validate_phase3.py` runs on every
+  downloaded record, so book A's run can quarantine (or, for a corpus-wide failure such as a dangling
+  count, retry and then hold) because of book B's records. Scope the checks to the book's own records
+  (the book manifest / the records whose event mentions carry its EventIDs), keep a corpus-wide audit
+  as a separate scheduled check, attribute the dangling-reference failures to their records, and
+  remove a book's stale needs-review record when a later run passes.
 
 - **TODO (2026-12-03) [LOW · Phase 2] Wikimedia User-Agent contact.** Wikimedia's policy asks for a
   User-Agent with a working contact. `src/utils/wikimedia_client.USER_AGENT` takes it from the env var
