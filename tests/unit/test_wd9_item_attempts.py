@@ -456,7 +456,7 @@ def test_summarize_error_held_after_limit_and_not_fetched(monkeypatch):
         _new_run()
         assert oe._summarize_url_page("http://a", "ctx", object()) == oe._SKIP_SENTINEL
     assert fetched == ["http://a"] * 3  # held: no fetch, no Grok call
-    ia.release("openserp_summarize", "http://a")
+    ia.release("openserp_summarize", oe._summarize_key("http://a"))
     _new_run()
     assert oe._summarize_url_page("http://a", "ctx", object()) == oe._RETRY_SENTINEL
     assert len(fetched) == 4

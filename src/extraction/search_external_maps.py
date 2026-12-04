@@ -610,9 +610,9 @@ _NOT_RELEVANT = (False, False, None, None, None)
 def _map_attempt_key(map_url: str) -> str:
     """The held-item key of a candidate: its scrubbed URL. Never a host key: an outage of a host
     (loc.gov, wikimedia) fails every page on it and must not hold every map there."""
-    from src.utils.url_hygiene import scrub
+    from src.utils.url_hygiene import clean_url, redact_url
 
-    return f"url:{scrub(map_url)}"
+    return f"url:{clean_url(map_url) or redact_url(map_url)}"
 
 
 def _verify_map_relevance(map_url: str, *args: Any, **kwargs: Any) -> tuple:

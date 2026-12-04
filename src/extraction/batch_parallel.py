@@ -218,6 +218,11 @@ _UNIT_ALTERNATIVES = (
     _UNIT_WORD + r"\s+" + _DESIGNATOR,
     # "Task Force Baum"
     r"(?:Task\s+Force|Army\s+Group)\s+\S+",
+    # named formations: "Panzer Group West", "Panzer Army Africa", "Afrika Korps", SHAEF/AEAF
+    r"Panzer\s+(?:Group|Army|Corps)\s+\S+",
+    r"(?:Deutsches\s+)?Afrika\s*Korps",
+    r"Supreme\s+Headquarters,?\s+Allied\s+Expeditionary\s+Forces?",
+    r"Allied\s+Expeditionary\s+(?:Air\s+)?Forces?",
     # the bare, unambiguous unit word ("Headquarters")
     r"(?:SHAEF\s+)?(?:Headquarters|HQ|Command|Group)",
     r"SHAEF",

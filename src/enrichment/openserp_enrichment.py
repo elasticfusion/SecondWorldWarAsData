@@ -1510,6 +1510,13 @@ def _grok_summarize_html(
 _SUMMARIZE_KIND = "openserp_summarize"  # item_attempts kind: the key is the page URL
 
 
+def _summarize_key(url: str) -> str:
+    """The held-item key of a page: its identity URL (no tracking or credential params)."""
+    from src.utils.url_hygiene import clean_url, redact_url
+
+    return clean_url(url) or redact_url(url)
+
+
 def _no_content_outcomes(url_fetch: Any) -> Dict[Any, Any]:
     """No content this run. SKIP = already searched (reuse the shared verdict); DEFERRED =
     in-progress elsewhere / domain cooldown; walled / rate-limited / transient with no archive are
@@ -1530,7 +1537,7 @@ def _fetch_for_summary(url: str) -> "tuple[Any, Any]":
     REJECT), or a fetch with no content (``_no_content_outcomes``)."""
     from src.utils import item_attempts, url_fetch
 
-    if item_attempts.is_held(_SUMMARIZE_KIND, url):
+    if item_attempts.is_held(_SUMMARIZE_KIND, _summarize_key(url)):
         return None, _SKIP_SENTINEL
     result = url_fetch.fetch(url)
     no_content = _no_content_outcomes(url_fetch)
@@ -1546,7 +1553,9 @@ def _summarize_failed(url: str, result: Any, e: Exception) -> Any:
     from src.utils import item_attempts, url_registry
 
     url_registry.release(result.url)
-    item_attempts.record_failure(_SUMMARIZE_KIND, url, f"{type(e).__name__}: {e}")
+    item_attempts.record_failure(
+        _SUMMARIZE_KIND, _summarize_key(url), f"{type(e).__name__}: {e}"
+    )
     observe_warn_counted(
         "openserp",
         "summarize_failed",
@@ -1606,7 +1615,7 @@ def _summarize_url_page(
         return _summarize_failed(url, result, e)
 
     if html:
-        item_attempts.record_success(_SUMMARIZE_KIND, url)
+        item_attempts.record_success(_SUMMARIZE_KIND, _summarize_key(url))
     _finalize_url(url, result, bool(summary), context)
     if summary and provenance is not None:
         provenance["page_html"] = (

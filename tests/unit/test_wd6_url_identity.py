@@ -283,3 +283,26 @@ def test_safe_get_refuses_exactly_when_fetch_refusal_does(monkeypatch, ips, exc)
     assert url_hygiene.fetch_refusal("https://a.example.org/?token=s3") != "ok"
     assert url_hygiene.safe_get("https://a.example.org/?token=s3") is None
     assert called == []
+
+
+def test_safe_browsing_never_sees_credential_params(monkeypatch):
+    from src.utils import link_safety, url_hygiene
+
+    seen = []
+
+    def flagged(url, seen_in=""):
+        seen.append(url)
+        raise link_safety.LinkFlagged("stop here")
+
+    monkeypatch.setattr(link_safety, "is_flagged", flagged)
+    try:
+        url_hygiene._pinned_get_once(
+            "https://example.org/a?token=SECRET&id=1",
+            "example.org",
+            ["93.184.216.34"],
+            timeout=5,
+            headers={},
+        )
+    except Exception:  # noqa: BLE001 - stopped at the Safe Browsing check on purpose
+        pass
+    assert seen and "SECRET" not in seen[0] and "id=1" in seen[0]

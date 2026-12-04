@@ -333,3 +333,19 @@ def test_repoint_is_one_pass_over_events(tmp_path, monkeypatch):
     assert json.loads(real(ev))["Event"]["Sub-events"][0]["dates"] == [
         hi for hi, _ in ids
     ]
+
+
+def test_named_formations_are_not_people():
+    from src.extraction.batch_parallel import _NOT_A_PERSON
+
+    for unit in (
+        "Panzer Group West",
+        "Panzer Army Africa",
+        "Afrika Korps",
+        "Deutsches Afrikakorps",
+        "Supreme Headquarters, Allied Expeditionary Force",
+        "Allied Expeditionary Air Force",
+    ):
+        assert _NOT_A_PERSON.match(unit), unit
+    for person in ("Erwin Rommel", "James Van Fleet", "Maj. Gen. Leonard F. Wing"):
+        assert not _NOT_A_PERSON.match(person), person

@@ -516,7 +516,10 @@ def _pinned_get_once(cleaned_url, host, vetted_ips, *, timeout, headers):
     from src.utils import link_safety
 
     # every pinned GET - each redirect hop included - is refused for a known-malicious URL
-    if link_safety.is_flagged(cleaned_url, seen_in=f"fetch ({host[:60]})"):
+    # checked on the identity URL: credential params (token, X-Amz-*) are never sent to Google
+    if link_safety.is_flagged(
+        clean_url(cleaned_url) or cleaned_url, seen_in=f"fetch ({host[:60]})"
+    ):
         raise link_safety.LinkFlagged("possibly malicious (Google Safe Browsing)")
     scheme = urlparse(cleaned_url).scheme
     parts = urlparse(cleaned_url)
