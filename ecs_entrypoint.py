@@ -1972,6 +1972,16 @@ def _topic_has_confirmed_sub(sns, topic_arn: str) -> bool:
         return True
 
 
+def _start_item_attempts_run(phase_name: str) -> None:
+    """Failures of held-item kinds (src/utils/item_attempts) count once per run. A run = one
+    book's phase work on one UTC day, so a submit task and its retrieve rounds share it (inherited
+    by the phase child through the environment)."""
+    os.environ[item_attempts.RUN_ID_ENV] = item_attempts.run_id_for(
+        phase_name, os.environ.get("BOOK_NAME", "")
+    )
+    item_attempts.reset_run_state()
+
+
 def _prepare_task(phase_script: str) -> None:
     """Everything a phase run needs before its process starts - ONE sequence for run_phase and
     run_submit_only: the work dir, NAT (+ VPC endpoints) up FIRST (``_load_secrets`` needs the
@@ -1983,9 +1993,7 @@ def _prepare_task(phase_script: str) -> None:
         phase_script
     )  # the trigger's lock for this launch: refreshed, freed exactly
     WORKDIR.mkdir(parents=True, exist_ok=True)
-    # a new phase run: failures of held-item kinds count once per run (inherited by the child)
-    os.environ["ITEM_ATTEMPTS_RUN_ID"] = item_attempts.new_run_id()
-    item_attempts.reset_run_state()
+    _start_item_attempts_run(phase_name)
     # structured logging context (entrypoint + BackgroundSync threads)
     os.environ["PIPELINE_PHASE"] = phase_name
     _ensure_nat_if_needed(phase_script)
@@ -7402,6 +7410,7 @@ def run_retrieve_only(phase_script: str, extra_args: list, batch_id: str) -> Non
     _current_phase_script = phase_script
 
     WORKDIR.mkdir(parents=True, exist_ok=True)
+    _start_item_attempts_run(Path(phase_script).stem)
     _load_secrets()
     _patch_config()
 

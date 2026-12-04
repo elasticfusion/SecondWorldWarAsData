@@ -294,7 +294,13 @@ def _index_changes(dates_dir: Path, records: List[Record]) -> int:
 
 def rebuild_index(dates_dir: Path) -> int:
     """Rewrite dates/index.json (current key -> filename) from the surviving files."""
-    index = {record_key(d): f.name for f, d in load_records(dates_dir)}
+    # the lowest DateID wins a key, the same rule find_groups uses for the survivor (so a group
+    # whose guarded write failed still indexes its survivor, never a duplicate)
+    index: Dict[str, str] = {}
+    for f, d in sorted(
+        load_records(dates_dir), key=lambda fd: str(fd[1].get("DateID"))
+    ):
+        index.setdefault(record_key(d), f.name)
     write_json_with_lock(dates_dir / "index.json", index)
     return len(index)
 

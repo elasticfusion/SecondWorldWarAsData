@@ -105,13 +105,42 @@ def test_new_run_id_counts_again_in_a_long_lived_process():
     assert ia.record_failure("k", "i", "a") == 2
 
 
-def test_entrypoint_sets_a_fresh_run_id_per_task():
-    from pathlib import Path
+def test_submit_and_retrieve_tasks_of_a_book_share_the_days_run(monkeypatch):
+    """A submit task and the retrieve rounds after it are ONE run (same id), so an item failing
+    in each round counts once, not once per round."""
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    import ecs_entrypoint as ee
 
-    src = (Path(__file__).parents[2] / "ecs_entrypoint.py").read_text()
-    assert "item_attempts.reset_run_state()" in src
-    assert 'os.environ["ITEM_ATTEMPTS_RUN_ID"] = item_attempts.new_run_id()' in src
-    assert ia.new_run_id() != ia.new_run_id()
+    monkeypatch.setenv("BOOK_NAME", "XChannel")
+    ee._start_item_attempts_run("phase2_extract")  # the submit task
+    first = os.environ[ia.RUN_ID_ENV]
+    assert ia.record_failure("k", "i", "a") == 1
+    ee._start_item_attempts_run("phase2_extract")  # a retrieve round, same day
+    assert os.environ[ia.RUN_ID_ENV] == first
+    assert ia.record_failure("k", "i", "a") == 1  # not counted again
+    assert ia.run_id_for("phase2_extract", "Other") != first
+
+
+def test_is_held_never_raises_on_a_storage_error(monkeypatch):
+    monkeypatch.setattr(
+        ia, "_read", lambda kind, key: (_ for _ in ()).throw(OSError("down"))
+    )
+    with patch.object(ia, "observe_warn_counted") as warn:
+        assert ia.is_held("k", "i") is False
+    assert warn.called
+
+
+def test_credentials_in_the_reason_are_redacted():
+    ia.record_failure("k", "i", "fetch failed for https://x.org/a?token=SECRET&id=1")
+    rec = _raw("k", "i")
+    assert "SECRET" not in rec["reason"] and "id=1" in rec["reason"]
+
+
+def test_held_item_keys_carry_no_secrets():
+    from src.extraction import search_external_maps as sem
+
+    key = sem._map_attempt_key("https://x.org/m.png?utm_source=a&token=SECRET&id=1")
+    assert "SECRET" not in key and "utm_source" not in key and "id=1" in key
 
 
 # 3. storage errors never replace the caller's exception

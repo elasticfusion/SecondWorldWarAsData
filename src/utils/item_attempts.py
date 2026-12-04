@@ -48,12 +48,13 @@ import threading
 from typing import Optional
 
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from src.utils.clock import utc_now_iso
 from src.utils.observe import observe_error, observe_warn_counted
-from src.utils.url_hygiene import scrub
+from src.utils.url_hygiene import redact_url, scrub
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,24 @@ _lock = threading.Lock()
 def new_run_id() -> str:
     """A fresh run id (ecs_entrypoint exports it as ``ITEM_ATTEMPTS_RUN_ID`` per phase run)."""
     return uuid.uuid4().hex
+
+
+def run_id_for(phase: str, book: str) -> str:
+    """The run id of one book's phase work on one UTC day. A submit task and the retrieve rounds
+    that follow it are ONE run (they share the id), so an item failing in each round counts once;
+    "failed runs" then means failed days, the conservative reading."""
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return f"{phase}:{book or '-'}:{day}"
+
+
+_URL_IN_TEXT = re.compile(r"https?://\S+")
+
+
+def _safe_text(text: object, cap: int) -> str:
+    """Untrusted text (an exception message, page or Grok text) for the shared record, the S3
+    marker and the alert: control characters scrubbed, credential params in any URL redacted.
+    """
+    return _URL_IN_TEXT.sub(lambda m: redact_url(m.group(0)), scrub(str(text)))[:cap]
 
 
 def _run_id() -> str:
@@ -202,7 +221,17 @@ def _hold_expired(rec: dict) -> bool:
 
 def is_held(kind: str, key: str) -> bool:
     """True when the item failed ``max_failed_runs`` runs and neither a person released it nor
-    ``hold_days`` passed. An expired hold is released here (count 0, marker removed)."""
+    ``hold_days`` passed. An expired hold is released here (count 0, marker removed). Never raises:
+    a storage error is a counted warning and the item is treated as not held (it is asked).
+    """
+    try:
+        return _is_held(kind, key)
+    except Exception as e:  # noqa: BLE001 - bookkeeping must not fail the item
+        _storage_warning("is_held", kind, e)
+        return False
+
+
+def _is_held(kind: str, key: str) -> bool:
     rec = _read(kind, key)
     if not rec.get("held"):
         return False
@@ -239,7 +268,9 @@ def _storage_warning(op: str, kind: str, error: BaseException) -> None:
 
 
 def _clean_details(details: Optional[dict]) -> dict:
-    return {scrub(k)[:50]: scrub(v)[:_DETAIL_MAX] for k, v in (details or {}).items()}
+    return {
+        scrub(k)[:50]: _safe_text(v, _DETAIL_MAX) for k, v in (details or {}).items()
+    }
 
 
 def _first_this_run(kind: str, key: str) -> bool:
@@ -276,8 +307,8 @@ def _record_failure(kind: str, key: str, reason: str, details: Optional[dict]) -
     count += 1
     rec = {
         "kind": kind,
-        "key": scrub(key)[:_KEY_MAX],
-        "reason": scrub(reason)[:_REASON_MAX],
+        "key": _safe_text(key, _KEY_MAX),
+        "reason": _safe_text(reason, _REASON_MAX),
         "details": _clean_details(details) or rec.get("details") or {},
         "count": count,
         "first_at": rec.get("first_at") or now,

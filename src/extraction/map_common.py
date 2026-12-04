@@ -382,7 +382,10 @@ def _directory_signature(entity_dir: Path, index_path: Path) -> Optional[tuple]:
             for entry in it:
                 if entry.name.endswith(".json") and entry.name != "index.json":
                     count += 1
-                    newest = max(newest, entry.stat().st_mtime_ns)
+                    try:
+                        newest = max(newest, entry.stat().st_mtime_ns)
+                    except FileNotFoundError:
+                        continue  # removed mid-scan (a merge): the count still changes
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size, count, newest)
