@@ -10,7 +10,7 @@ import logging
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 from src.extraction.map_common import base_map_record, external_map_fields
@@ -31,42 +31,103 @@ USER_AGENT = BROWSER_USER_AGENT
 logger = logging.getLogger(__name__)
 
 
-def _is_trusted_domain(domain: str) -> bool:
-    """Check if domain is trusted (.gov or .edu)."""
-    return domain.endswith(".gov") or domain.endswith(".edu")
+def _is_government_host(host: Optional[str]) -> bool:
+    """True for a real US-government host: its hostname's last label is ``gov`` (``nara.gov``,
+    ``www.loc.gov``). ``evilgov.com``, ``x.gov.evil.com`` and ``gov.evil.com`` are not. ``.edu``
+    is NOT trusted (owner 2026-12-04): a university site states its own terms."""
+    labels = (host or "").strip().lower().rstrip(".").split(".")
+    return len(labels) >= 2 and labels[-1] == "gov" and all(labels)
+
+
+Fetch = Callable[[str], Any]
+
+
+def _memo_fetch(page_timeout: int, headers: dict) -> Fetch:
+    """A fetcher that GETs each URL once per candidate: the page, a link that points at a path
+    also tried, and the footer check share one response (a ``None`` answer is kept too; a
+    ``VerificationUnavailable`` is not, and propagates)."""
+    seen: dict = {}
+
+    def fetch(link: str) -> Any:
+        if link not in seen:
+            seen[link] = fetch_or_unknown(
+                link, timeout=page_timeout, headers=headers, stage="license"
+            )
+        return seen[link]
+
+    return fetch
 
 
 def _find_license_link(
-    html: str, base_url: str, page_timeout: int, headers: dict
+    html: str,
+    base_url: str,
+    page_timeout: int,
+    headers: dict,
+    fetch: Optional[Fetch] = None,
 ) -> tuple[str, str]:
     """Find and fetch license page from HTML links. Returns (license_text, license_url)."""
-    import re
-
-    license_link_patterns = [
-        r'href=["\']([^"\']*(?:copyright|license|terms)[^"\']*)["\']',
-    ]
-
-    for pattern in license_link_patterns:
-        matches = re.findall(pattern, html, re.IGNORECASE)
-        if matches:
-            link = matches[0]
-            if not link.startswith("http"):
-                link = f"{base_url}/{link.lstrip('/')}"
-            # a transient failure raises VerificationUnavailable (UNKNOWN), never "no license"
-            response = fetch_or_unknown(
-                link, timeout=page_timeout, headers=headers, stage="license"
-            )
-            if response is not None:
-                logger.info(f"   📄 Found license page via link: {link}")
-                return response.text[:10000], link
-
+    fetch = fetch or _memo_fetch(page_timeout, headers)
+    matches = re.findall(_LICENSE_LINK, html, re.IGNORECASE)
+    if matches:
+        link = matches[0]
+        if not link.startswith("http"):
+            link = f"{base_url}/{link.lstrip('/')}"
+        if not _same_site(link, base_url):
+            # a hostile page can point at its own permissive "terms" page on another host
+            logger.info(f"   ⚠  Ignoring licence link to another host: {link[:120]}")
+            return "", ""
+        # a transient failure raises VerificationUnavailable (UNKNOWN), never "no license"
+        response = fetch(link)
+        if response is not None:
+            logger.info(f"   📄 Found license page via link: {link}")
+            return response.text[:10000], link
     return "", ""
 
 
+# Shared-hosting domains: many unrelated publishers live under one registrable domain, so one
+# page there cannot speak for the whole host. A licence link must not climb to such a parent, and
+# a verdict is cached per host + first two path segments (or not at all when there is no segment).
+SHARED_HOSTS = (
+    "blogspot.com", "github.io", "githubusercontent.com", "github.com", "gitlab.io",
+    "wordpress.com", "wixsite.com", "weebly.com", "sites.google.com", "googleusercontent.com",
+    "medium.com", "tumblr.com", "netlify.app", "vercel.app", "pages.dev",
+    "herokuapp.com", "web.app", "firebaseapp.com", "square.site", "webs.com",
+)  # fmt: skip
+
+
+def _is_shared_host(host: str) -> bool:
+    host = _site_key(host)
+    return any(host == d or host.endswith("." + d) for d in SHARED_HOSTS)
+
+
+def _same_site(link: str, base_url: str) -> bool:
+    """True when ``link`` is on the candidate's own host, or on a parent registrable domain of
+    it (``x.org`` for ``maps.x.org``). Never a parent that is a shared-hosting domain, and never
+    a single-label parent."""
+    link_host = _site_key(urlparse(link).hostname or "")
+    host = _site_key(urlparse(base_url).hostname or "")
+    if not link_host or not host:
+        return False
+    if link_host == host:
+        return True
+    return (
+        "." in link_host
+        and host.endswith("." + link_host)
+        and not _is_shared_host(link_host)
+    )
+
+
+_LICENSE_LINK = r'href=["\']([^"\']*(?:copyright|license|terms)[^"\']*)["\']'
+
+
 def _try_common_license_paths(
-    base_url: str, page_timeout: int, headers: dict
+    base_url: str,
+    page_timeout: int,
+    headers: dict,
+    fetch: Optional[Fetch] = None,
 ) -> tuple[str, str]:
     """Try common license page paths. Returns (license_text, license_url)."""
+    fetch = fetch or _memo_fetch(page_timeout, headers)
     license_paths = [
         "/terms",
         "/terms-of-use",
@@ -79,9 +140,7 @@ def _try_common_license_paths(
 
     for path in license_paths:
         # a 404 is a real "no such page"; a timeout / 429 / 5xx raises VerificationUnavailable
-        response = fetch_or_unknown(
-            f"{base_url}{path}", timeout=page_timeout, headers=headers, stage="license"
-        )
+        response = fetch(f"{base_url}{path}")
         if response is not None:
             logger.info(f"   📄 Found license page: {path}")
             return response.text[:10000], f"{base_url}{path}"
@@ -91,8 +150,6 @@ def _try_common_license_paths(
 
 def _extract_footer_license(html: str) -> str:
     """Extract license info from page footer/copyright sections."""
-    import re
-
     patterns = [
         r"(?i)<footer.*?>(.*?)</footer>",
         r"(?i)copyright.*?(?=<|$).{0,500}",
@@ -126,10 +183,32 @@ def _discard_license_answer(prompt: str, grok_client: GrokClient) -> None:
         logger.debug("Could not discard the licence answer: %s", e)
 
 
+def _verdict(
+    allowed: bool,
+    license_: Any,
+    reason: Any,
+    terms_url: Any,
+    asked_at: Optional[str] = None,
+) -> dict:
+    """One site verdict: what is cached per site and recorded on the map record. Every text is
+    hostile-page-derived (Grok echoes the page): bidi/format/control characters are removed and
+    the terms URL must pass ``clean_url`` (else None)."""
+    from src.utils.url_hygiene import clean_url, scrub
+
+    return {
+        "allowed": allowed,
+        "license": " ".join(scrub(license_ or "Unknown").split())[:100] or "Unknown",
+        "reason": " ".join(scrub(reason).split())[:300],
+        "terms_url": clean_url(scrub(terms_url).strip()) if terms_url else None,
+        "asked_at": asked_at or utc_today_iso(),
+    }
+
+
 def _analyze_license_with_grok(
     domain: str, url: str, license_text: str, grok_client: GrokClient
-) -> tuple[bool, str]:
-    """Analyze license terms with Grok. Returns (allowed, license_url)."""
+) -> dict:
+    """Analyze license terms with Grok. Returns the verdict (``_verdict``) for the terms page
+    ``url``; raises ``VerificationUnavailable`` for an answer that is not a real one."""
     from src.utils.prompt_loader import render_prompt
     from src.utils.url_hygiene import scrub
 
@@ -153,24 +232,26 @@ def _analyze_license_with_grok(
     logger.info(
         f"   📋 License: {result.get('license', 'Unknown')} - {result.get('reason', 'Unknown')}"
     )
-    if not allowed:  # only a real "not allowed" answer blacklists the domain
-        _add_to_blacklist(domain, url)
-        logger.warning(f"   🚫 Added {domain} to blacklist (license prohibits use)")
-    return allowed, url
+    if not allowed:
+        logger.warning(f"   🚫 {domain}: license prohibits use (cached as the verdict)")
+    return _verdict(allowed, result.get("license"), result.get("reason"), url)
 
 
 def _license_from_page_links(
-    url: str, base_url: str, page_timeout: int, headers: dict
+    url: str,
+    base_url: str,
+    page_timeout: int,
+    headers: dict,
+    fetch: Optional[Fetch] = None,
 ) -> tuple:
     """Try license page via links on the page. Returns (text, license_url) or ("", "").
     Raises ``VerificationUnavailable`` on a transient fetch failure."""
+    fetch = fetch or _memo_fetch(page_timeout, headers)
     # a transient failure raises VerificationUnavailable: never "no license found"
-    response = fetch_or_unknown(
-        url, timeout=page_timeout, headers=headers, stage="license"
-    )
+    response = fetch(url)
     if response is not None:
         text, found_url = _find_license_link(
-            response.text, base_url, page_timeout, headers
+            response.text, base_url, page_timeout, headers, fetch
         )
         if text:
             return text, found_url
@@ -179,18 +260,19 @@ def _license_from_page_links(
 
 class TermsUnreadable(Exception):
     """The terms page answered permanently (blocked host, 403/404): the terms cannot be read, so
-    the licence is NOT known to be free. A rejection (never "public domain") that does not
-    blacklist the domain and does not retry."""
+    the licence is NOT known to be free. A rejection (never "public domain") that is not cached
+    as the site's verdict and does not retry."""
 
 
-def _license_from_footer(url: str, page_timeout: int, headers: dict) -> tuple:
+def _license_from_footer(
+    url: str, page_timeout: int, headers: dict, fetch: Optional[Fetch] = None
+) -> tuple:
     """Check main page footer for license text. Returns (text, url), or ("", "") when the page
     answered but states no license. Raises ``VerificationUnavailable`` on a transient failure
     (timeout, 429, 5xx) and ``TermsUnreadable`` on a permanent one (blocked host, 4xx).
     """
-    response = fetch_or_unknown(
-        url, timeout=page_timeout, headers=headers, stage="license"
-    )
+    fetch = fetch or _memo_fetch(page_timeout, headers)
+    response = fetch(url)
     if response is None:
         raise TermsUnreadable(url)
     text = _extract_footer_license(response.text)
@@ -198,123 +280,170 @@ def _license_from_footer(url: str, page_timeout: int, headers: dict) -> tuple:
 
 
 def _find_license_text(url: str, page_timeout: int, headers: dict) -> tuple:
-    """Try to find license text from a URL. Returns (text, license_url)."""
+    """Try to find license text from a URL. Returns (text, license_url). Each URL is fetched
+    once (one shared ``_memo_fetch``)."""
     base_url = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+    fetch = _memo_fetch(page_timeout, headers)
 
     # Try license page via links on the page
-    text, found_url = _license_from_page_links(url, base_url, page_timeout, headers)
+    text, found_url = _license_from_page_links(
+        url, base_url, page_timeout, headers, fetch
+    )
     if text:
         return text, found_url
 
     # Try common paths
-    text, found_url = _try_common_license_paths(base_url, page_timeout, headers)
+    text, found_url = _try_common_license_paths(base_url, page_timeout, headers, fetch)
     if text:
         return text, found_url or url
 
     # Check main page footer
-    text, found_url = _license_from_footer(url, page_timeout, headers)
+    text, found_url = _license_from_footer(url, page_timeout, headers, fetch)
     if text:
         return text, found_url
 
     return "", url
 
 
-def _check_license_terms(
-    url: str, grok_client: GrokClient, page_timeout: int = 10
-) -> tuple[bool, str]:
-    """Check if website allows non-commercial use of images.
+_VERDICT_SOURCE = "license_verdict"  # search_cache source: one verdict per site
+VERDICT_TTL_DAYS = 90
 
-    Args:
-        url: URL to check
-        grok_client: Grok API client
-        page_timeout: Timeout for page download
 
-    Returns: (allowed, license_url) - True if non-commercial use allowed, False when the terms
-    forbid it. Returns False when the terms page is permanently unreadable (blocked host / 4xx).
-    Raises ``VerificationUnavailable`` when undecided (Grok error, transient fetch failure, answer without ``non_commercial_allowed``): never a rejection.
-    """
+def _site_key(host: str) -> str:
+    """The cache key of a site: its lower-case hostname without ``www.``."""
+    host = host.strip().lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def _verdict_key(url: str) -> Optional[str]:
+    """The cache key of the site a candidate URL is on. On a shared-hosting domain the first two
+    path segments are part of the key (``sites.google.com/site/<name>``, ``github.com/<user>/
+    <repo>``: a different publisher may live under each); with no segment there is no safe key,
+    so None: judged each time, never cached."""
+    host = _site_key(urlparse(url).hostname or "")
+    if not host or not _is_shared_host(host):
+        return host or None
+    segments = [s.lower() for s in urlparse(url).path.split("/") if s][:2]
+    return "/".join([host, *segments]) if segments else None
+
+
+def _cache_trouble(event: str, error: BaseException, note: str) -> None:
+    from src.utils.grok_models import GrokUnreachable
+    from src.utils.observe import observe_warn_counted
+
+    if isinstance(error, GrokUnreachable):
+        raise error  # a run stop is never swallowed
+    observe_warn_counted(
+        "openserp_maps", event, key=(type(error).__name__,), note=note,
+        error=type(error).__name__,
+    )  # fmt: skip
+
+
+def _cached_verdict(site: str) -> Optional[dict]:
+    """The site's cached verdict, or None (not judged yet, or the cache is unreadable: the
+    site is judged again, which costs one Grok call, not a wrong answer)."""
+    from src.utils import search_cache
+
     try:
-        domain = urlparse(url).netloc
+        raw = search_cache.get_cached(_VERDICT_SOURCE, site)
+        data = json.loads(raw) if raw and raw != "NOT_FOUND" else None
+        if isinstance(data, dict) and isinstance(data.get("allowed"), bool):
+            return _verdict(  # sanitised again: the cache may hold older, unscrubbed text
+                data["allowed"], data.get("license"), data.get("reason"),
+                data.get("terms_url"), str(data.get("asked_at") or "") or None,
+            )  # fmt: skip
+    except Exception as e:  # noqa: BLE001 - judged again
+        _cache_trouble(
+            "verdict_cache_unreadable", e,
+            "A cached licence verdict could not be read, so the site is judged again (one "
+            "Grok call per candidate). Check the search cache table / cache/search_cache dir",
+        )  # fmt: skip
+    return None
 
-        if _is_trusted_domain(domain):
-            logger.info(f"   ✅ Trusted domain ({domain}) - skipping license check")
-            return True, url
 
-        headers = {"User-Agent": USER_AGENT}
-        license_text, license_url = _find_license_text(url, page_timeout, headers)
+def _store_verdict(site: str, verdict: dict) -> None:
+    """Keep the site's verdict for VERDICT_TTL_DAYS, so it is judged once, not per candidate."""
+    from src.utils import search_cache
 
-        if not license_text or len(license_text) < 50:
-            logger.info(f"   ✅ No license found for {domain} - assuming public domain")
-            return True, url
+    try:
+        search_cache.cache_result(
+            _VERDICT_SOURCE, site, json.dumps(verdict), positive_days=VERDICT_TTL_DAYS
+        )
+    except Exception as e:  # noqa: BLE001 - judged again next time
+        _cache_trouble(
+            "verdict_cache_not_kept", e,
+            "A licence verdict could not be cached, so every candidate on this site is "
+            "judged again (Grok cost). Check the search cache table / cache/search_cache dir",
+        )  # fmt: skip
 
-        return _analyze_license_with_grok(domain, url, license_text, grok_client)
 
-    except (BatchModeCollecting, VerificationUnavailable):
-        raise  # queued for the batch / unknown: not an answer
+def _judge_site(
+    url: str, grok_client: GrokClient, page_timeout: int
+) -> tuple[dict, bool]:
+    """Fetch and judge the site's terms: (verdict, keep). ``keep`` is False for a verdict that
+    is not the site's answer (an unreadable terms page)."""
+    domain = urlparse(url).netloc
+    try:
+        license_text, license_url = _find_license_text(
+            url, page_timeout, {"User-Agent": USER_AGENT}
+        )
     except TermsUnreadable:
         logger.info(f"   🚫 Terms not readable for {url}: treated as rejected")
-        return False, url
+        return _verdict(False, "Unknown", "terms page could not be read", url), False
+    if not license_text or len(license_text) < 50:
+        logger.info(f"   ✅ No license found for {domain} - assuming public domain")
+        # owner rule: a terms page that loaded and states no licence is assumed public domain
+        reason = "terms page states no licence (owner rule 2026-12-04)"
+        return (
+            _verdict(
+                True,
+                "Public Domain (assumed: no licence stated)",
+                reason,
+                license_url or url,
+            ),
+            True,
+        )
+    return (
+        _analyze_license_with_grok(
+            domain, license_url or url, license_text, grok_client
+        ),
+        True,
+    )
+
+
+def _check_license_terms(
+    url: str, grok_client: GrokClient, page_timeout: int = 10
+) -> dict:
+    """The site's verdict on non-commercial use of its images: ``{"allowed", "license", "reason",
+    "terms_url", "asked_at"}``. A real ``.gov`` host is public domain; any other site is judged
+    once (cached per site for VERDICT_TTL_DAYS), so a "not allowed" is the cached verdict, not
+    a blacklist edit. Not allowed also when the terms page is permanently unreadable (not
+    cached). Raises ``VerificationUnavailable`` when undecided (Grok error, transient fetch
+    failure, answer without ``non_commercial_allowed``): never a rejection, never cached.
+    """
+    try:
+        host = urlparse(url).hostname or ""
+        if _is_government_host(host):
+            logger.info(f"   ✅ Government host ({host}) - skipping license check")
+            return _verdict(
+                True,
+                "Public Domain (US Government host)",
+                "US Government host (presumed)",
+                url,
+            )
+        site = _verdict_key(url)
+        cached = _cached_verdict(site) if site else None
+        if cached is not None:
+            logger.info(f"   ♻️  Cached license verdict for {site}")
+            return cached
+        verdict, keep = _judge_site(url, grok_client, page_timeout)
+        if keep and site:
+            _store_verdict(site, verdict)
+        return verdict
+    except (BatchModeCollecting, VerificationUnavailable):
+        raise  # queued for the batch / unknown: not an answer
     except Exception as e:
         raise VerificationUnavailable("license", f"{type(e).__name__}: {e}") from e
-
-
-_HOSTNAME = re.compile(
-    r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
-)
-
-
-def _add_to_blacklist(domain: str, url: str = "") -> None:
-    """Add domain to blacklist file with comment showing the URL. Both values come from a
-    hostile page's world: control characters are stripped and the domain must be a plain
-    hostname (a port is dropped), so neither can inject YAML lines."""
-    from src.utils.url_hygiene import scrub
-
-    domain = re.sub(r":\d+$", "", scrub(domain).strip().lower())
-    url = " ".join(scrub(url).split())
-    if not _HOSTNAME.match(domain):
-        logger.error(
-            f"   ❌ Not blacklisting {domain[:80]!r}: not a hostname; add the real domain to "
-            "config/domain_blacklist.yaml by hand if it should be blocked"
-        )
-        return
-    blacklist_file = Path("config/domain_blacklist.yaml")
-
-    try:
-        # Read entire file
-        if not blacklist_file.exists():
-            return
-
-        with open(blacklist_file) as f:
-            lines = f.readlines()
-
-        # Check if domain already exists
-        if any(f"- {domain}\n" in line for line in lines):
-            return  # Already blacklisted
-
-        # Find the blacklist section and insert before source_material_paths
-        insert_index = None
-        for i, line in enumerate(lines):
-            if line.startswith("source_material_paths:"):
-                insert_index = i
-                break
-
-        if insert_index is None:
-            # No source_material_paths, append to end
-            insert_index = len(lines)
-
-        # Insert domain and comment
-        lines.insert(insert_index, f"- {domain}\n")
-        if url:
-            lines.insert(insert_index + 1, f"# Blacklisted: {url} (license rejected)\n")
-
-        # Write back
-        with open(blacklist_file, "w") as f:
-            f.writelines(lines)
-
-        logger.info(f"   ✅ Added {domain} to domain_blacklist.yaml")
-
-    except Exception as e:
-        logger.error(f"   ❌ Failed to update blacklist: {e}")
 
 
 def search_with_openserp(
@@ -578,11 +707,12 @@ def _process_search_result(
     judged = _judge(result, place_name, date, event_context, grok_client, page_timeout, image_timeout, output_dir)  # fmt: skip
     if judged is None:
         return False, 0
-    depicted, request_id, approved_image_url = judged
+    depicted, request_id, approved_image_url, verdict = judged
     draft = _create_map_record(
         new_ulid(), result, place_data, place_name, date, None,
         event_id, event_name, sub_event_id, sub_event_name,
     )  # fmt: skip
+    _apply_license(draft, verdict)
     _apply_depicted(draft, depicted, grok_client, request_id, approved_image_url or url)
     downloaded_urls.add(url)
     if not (trusted and map_finds.is_trusted_host(approved_image_url or url, hosts)):
@@ -661,7 +791,8 @@ def _judge(
     output_dir: Path,
 ) -> Optional[tuple]:
     """Grok's validation of a web find (vision relevance, then the licence unless a government
-    map) and the duplicate check: (depicted, request_id, approved_image_url), or None (refused).
+    map) and the duplicate check: (depicted, request_id, approved_image_url, licence verdict or
+    None), or None (refused).
     """
     url = result["url"]
     logger.info(f"   🔍 Verifying: {result['title'][:60]}...")
@@ -681,17 +812,33 @@ def _judge(
     if not is_relevant:
         logger.info("   ⚠  Rejected by verification")
         return None
+    verdict = None  # a government map (Grok vision) is not licence-checked: licence stays Unknown
     if not is_government_map:
-        allowed, _ = _check_license_terms(
+        verdict = _check_license_terms(
             url=url, grok_client=grok_client, page_timeout=page_timeout
         )
-        if not allowed:
+        if not verdict["allowed"]:
             logger.info("   ⚠  Rejected by license check")
             return None
     if _check_duplicate_map(url, output_dir):
         logger.info("   ⚠  Already imported")
         return None
-    return depicted, request_id, approved_image_url
+    return depicted, request_id, approved_image_url, verdict
+
+
+def _apply_license(record: dict, verdict: Optional[dict]) -> None:
+    """Grok's licence answer for the site, kept on the record (licence type, the terms page it
+    read, the reason and when it was asked); no verdict leaves the licence Unknown."""
+    if not verdict:
+        return
+    verdict = _verdict(  # one sanitising path for everything written to a record
+        bool(verdict.get("allowed")), verdict.get("license"), verdict.get("reason"),
+        verdict.get("terms_url"), verdict.get("asked_at"),
+    )  # fmt: skip
+    record["license"] = verdict.get("license") or "Unknown"
+    record["license_url"] = verdict.get("terms_url")
+    record["license_reason"] = verdict.get("reason")
+    record["license_checked_at"] = verdict.get("asked_at")
 
 
 def _apply_depicted(

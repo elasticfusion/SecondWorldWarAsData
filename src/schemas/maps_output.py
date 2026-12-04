@@ -20,6 +20,11 @@ MAPS_OUTPUT_SCHEMA = {
         "map_title": make_nullable("string"),
         "map_type": make_nullable("string"),
         "description": make_nullable("string"),
+        # the site's licence verdict (Grok reads its terms page; openserp_maps._apply_license)
+        "license": make_nullable("string"),
+        "license_url": make_nullable("string"),
+        "license_reason": make_nullable("string"),
+        "license_checked_at": make_nullable("string"),
         "source_book": make_nullable("string"),
         "source_author": make_nullable("string"),
         "source_series": make_nullable("string"),

@@ -79,53 +79,622 @@ Second comprehensive review of the Phase 3 import closure (231 files, ~100k line
 **Errors recorded as answers**
 
 - [ ]  src/enrichment/bibliography_resolver.py:1737,1753-1802 - _openserp_down process-global set on any exception, never reset; disables OpenSERP for the process, later records tagged backend_down; bare warning - reset in resolve_bibliography_dir or timed circuit breaker; catch RequestException/OSError only; observe_error openserp_down with note
+
   > I don't complete understand this, but wouldn't grok sort out relevency?
   >
+  > **Answer (2026-12-03):** Grok can't help here, because this isn't about relevance. OpenSERP is
+  > the search engine we run ourselves to find online copies of a cited document. Grok judges
+  > the results only after OpenSERP returns them. The bug is a single on/off switch:
+  > `_openserp_down` is set the first time *any* error happens inside the OpenSERP search. That
+  > can be a 5-second network blip, OpenSERP scaling up from zero, or a bug in our own query
+  > code. Once set, it is never cleared. For the rest of that Phase 3 task, every remaining
+  > bibliography record skips OpenSERP and is tagged `backend_down`. Those records then get no
+  > online copy that run, and OpenSERP was never asked. The only trace is one plain warning.
+  > Fix: catch only network errors; switch it back on after a short cool-down, or count
+  > failures before giving up; and raise an actionable alert whe
+  >
+- [ ]
+
+  > Fix, but are we caching the queries in DynmoDB so we can retry, even in the event of an extended outage?
+  >
+  > **Answer (2026-12-03):** The DynamoDB search cache keeps answers: a hit, or a real "no
+  > results". It deliberately never caches a failure, so an outage is never stored. Retrying is
+  > done by the book, not by a query queue. When a citation's search fails, the citation is left
+  > unrecorded, so the book's next run asks again. Cached answers cost nothing on that run.
+  > The book is re-run by D37-5 (`src/utils/source_outages.py`, owner 2026-11-29):
+  >
+  > - If a source is still down when a Phase 3 run ends, the book is deferred (`source_outage`)
+  >   and runs again after 24 h, with no retry limit.
+  > - It alerts once the source has been down for 3 days.
+  >
+  > Today that covers NARA, archive.org and Gutenberg only, not OpenSERP, so a long OpenSERP
+  > outage is not retried. **Fix (doing now):** report OpenSERP failures through
+  > `service_outage`, as the other sources do, and add OpenSERP to `source_outages`, so an
+  > extended OpenSERP outage defers and re-runs the book like the others. The process-wide
+  > switch becomes a cool-down that turns OpenSERP back on.
+  >
+
+> OpenSerp, stop after 30 days.
+
 - [ ]  src/enrichment/_wikipedia_common.py:56-61,104,277,128,src/enrichment/equipment_wikipedia.py:36-45 - lookup_wikipedia_page returns None when url_registry says fetched <90d ago; cached_variant_search negative-caches and enrich_file stamps wikipedia_checked_at: entity permanently loses Wikipedia (also after crash between finalize_searched and record write) - return distinct recently-fetched outcome (TRANSIENT/cached result); finalize_searched only after record write
+
   > This seems like a mash up if multiple isues.  URL registry is storing incorrect data? it should be fixed.  Yes, record after write
   >
+  > **Answer (2026-12-03):** It is two issues. The registry's data is correct; the code that
+  > reads it is wrong.
+  >
+  > 1. **Misread registry (the main bug).** The registry correctly records "this Wikipedia
+  >    article URL was fetched on date X". `lookup_wikipedia_page` reads "fetched in the last 90
+  >    days" as "there is no article" and returns `None`, the value for a miss. The caller then
+  >    caches the entity as having no Wikipedia page and stamps `wikipedia_checked_at`. So when a
+  >    second entity shares the article, or the same entity is re-run, it permanently loses
+  >    Wikipedia, even though the article exists. Fix: on "recently fetched", return the
+  >    article we already have (cached result) or a distinct "already fetched" outcome. Never
+  >    return a miss.
+  > 2. **Write order.** The URL is marked searched (`finalize_searched`) before the entity
+  >    record is written. A crash between the two leaves the URL "searched" with nothing saved.
+  >    Fix (as you said): record the URL after the write.
+  >
 - [ ]  src/enrichment/openserp_enrichment.py:1564-1567,1718,1738-1743,1576 - transient Grok summarize error swallowed at debug, page treated as unsummarizable; process_positive_url caches 90-day URL-wide REJECT; every entity blocked - return retry sentinel, do not cache/finalize as irrelevant; observe_warn_counted
+
+  > fix
+  >
 - [ ]  src/extraction/batch_parallel.py:1416-1442,1250-1260,1428,1672 - exception escaping one entity task becomes string via _count, no alert, chapter counted processed; event file write result unchecked - observe_error phase2 entity_failed for non-dict results, mark chapter failed; check write_json_with_lock result
+
+  > fix
+  >
 - [ ]  src/extraction/enrich_biographies.py:193,214-246 - _as_text turns Grokipedia TRANSIENT into None; search_grokipedia never mark_transient; outage stamps person not_found for 90 days - propagate TRANSIENT into _mark_transient_miss
+
+  > Fix, don't we have a gneric grok exception handler?
+  >
+  > **Answer (2026-12-03):** We have one, but it doesn't cover this. Grokipedia is a website
+  > (grokipedia.com) fetched with plain HTTP. It isn't the xAI Grok API, so `GrokClient`'s
+  > error handling and run-stop logic never see it. For non-Grok web sources we also have a
+  > shared pattern: the `search_cache.TRANSIENT` sentinel with `mark_transient`, plus
+  > `service_outage.watch()`. `_grokipedia_query_scan` does return `TRANSIENT` on a 429/5xx.
+  > The bug is that `_as_text` (line ~193) turns that `TRANSIENT` into `None`, a miss. The
+  > timeout and other-exception branches of `search_grokipedia` also return `None`. The caller
+  > then stamps the person `not_found` for 90 days after an outage. Fix: pass `TRANSIENT` through
+  > to `_mark_transient_miss` on every one of those paths, using the existing shared mechanism.
+  >
+
+  > See response to openserp, aren't we caching the queries for retry?  Outages, even extended outages are always possible.
+  >
+  > **Answer (2026-12-03):** It works the same way: answers are cached, failures are not, and
+  > the retry comes from the record being left unrecorded. Here the bug is that an outage *is*
+  > recorded as an answer, `not_found` for 90 days. **Fix (doing now):** on every failure path,
+  > leave the person unrecorded so the next enrichment pass asks again, and report Grokipedia
+  > failures through `service_outage`. Because nothing is recorded, a long outage loses no data:
+  > each run tries again until Grokipedia answers.
+  >
+  > **Question for you:** Grokipedia is searched during people enrichment (Phase 2). The
+  > book-level automatic re-run (`source_outages`) exists only for Phase 3. Should a Phase 2
+  > book whose Grokipedia was down also be re-run automatically on a schedule? Without that, the
+  > people are re-asked only when the book next runs Phase 2.
+  >
 - [ ]  src/extraction/openserp_maps.py:609-650,753-803,229-231,802,src/extraction/search_external_maps.py:457-462,553-561,src/extraction/search_history.py:80-90 - Grok vision/licence error read as "rejected" (_verify_map_relevance, _check_license_terms (False,url) on any error); place marked searched 90 days; outage permanently drops maps - tri-state approved/rejected/unknown; VerificationUnavailable so place not marked searched; observe_warn_counted
+
+  > Why would a Grok vision/licence ever reject?
+  >
+  > **Answer (2026-12-03):** It rejects correctly in two cases.
+  >
+  > - **Vision check:** an OpenSERP image hit is often not a map of this place at this time. It
+  >   may be a photo, a modern tourist map, a map of a different town with the same name, or a
+  >   map of the wrong year.
+  > - **Licence check:** for a non-government map, Grok reads the site's terms and rejects when
+  >   they forbid reuse (for example "all rights reserved" or no non-commercial use).
+  >
+  > Those rejections are wanted. The bug is that a failure looks exactly like a rejection: a
+  > Grok error, a timeout, or a page whose terms couldn't be fetched all return "rejected". The
+  > place is then marked searched for 90 days, so an outage silently drops its maps.
+  >
+  > A related HIGH finding in the security section makes this worse:
+  >
+  > - `prompts/license_check.yaml` asks Grok for `non_commercial_allowed`, but
+  >   `_analyze_license_with_grok` reads `allowed`, which is never present.
+  > - So every licence answer reads as "not allowed", and the code also adds the site's domain
+  >   to the blacklist.
+  > - Every non-government map is probably being rejected on licence today, and each site it
+  >   came from is blacklisted.
+  >
+  > Fix:
+  >
+  > - Use three outcomes (approved / rejected / unknown).
+  > - On unknown, don't mark the place searched.
+  > - Read the field the prompt actually returns.
+  > - Undo the blacklist entries this caused.
+  >
+
+  > Fix
+  >
+  > **Question (2026-12-03):** `config/domain_blacklist.yaml` has 23 domains marked
+  > "(license rejected)". All of them were added automatically by the broken licence check
+  > (every answer read as "not allowed"), so none was really judged. Examples: britannica.com,
+  > omniatlas.com, geographicus.com, sanderusmaps.com. May I remove those 23 entries so the
+  > fixed check judges each site again? That costs one cheap Grok call per site the next time a
+  > map from it is found. The rest of the blacklist (ebay, pinterest, social media and so on) I
+  > leave alone. I'd also stop the code writing to that file at run time: in a container the
+  > change is lost when the task ends, and locally it changes a tracked config file. Instead,
+  > each site's verdict (with its reason and the terms URL) would be cached in the shared
+  > DynamoDB cache. OK?
+  >
 - [ ]  src/extraction/source_section.py:244-257,src/extraction/source_section_media.py:184-190,228,139,209 - wikipedia_checked_at/media_checked_at stamped before fetch and kept on transient miss; media write result ignored yet counted and register_image; random ImageID duplicates on re-run - stamp only when lookup answered; check write; deterministic ImageID
-- [ ]  src/extraction/supplemental_advanced.py:107-137,313-330 - Grok error in death-date lookup becomes "UNKNOWN" persisted as copyright_status copyright, never re-asked; plain-text LLM death date can set public_domain with no provenance - return None on error; do not write copyright_status unless answered; store basis_source {request_id,model,asked_at}; use extract_json; LLM-only date -> needs_review
+
+  > fix, are we validating JSON writes?
+  >
+  > **Answer (2026-12-03):** Yes, when the writer goes through `write_json_with_lock` with an
+  > `entity`. It validates the record against the entity's JSON schema first, refuses to write
+  > an invalid one, logs why, and returns `False` (`src/utils/file_lock.py`). Raw writes that
+  > bypass it are counted by the gate's raw-write check (baseline 56). The gap here is the
+  > caller: `source_section_media` ignores the `False`. A refused image record is still counted
+  > as written and registered (`register_image`), so the book's image index points at a file
+  > that doesn't exist. The fix checks the return value; validation itself is in place.
+  >
+
+  > Fix
+  >
+- [ ]  src/extraction/supplemental_advanced.py:107-137,313-330 - Grok error in death-date lookup becomes "UNKNOWN" persisted as copyright_status copyright, never re-asked; plain-text LLM death date can set public_domain with no provenance - return None on error; do not write copyright_status unless answered; store basis_source {request_id,model,asked_at}; use extract_json; LLM-only date
+
+  > Why isn't this a manadatory field and Grok requeryied?  Also can it be attemted to be deterministacally fixed with a call to Open LIbrary/Amazon?
+  >
+  > **Answer (2026-12-03):**
+  >
+  > - **Mandatory?** The author's death date only matters for some works, so it shouldn't be
+  >   required on every record. A US work published before 1978 is judged by its publication
+  >   year alone (95 years). The death date is needed only for life-plus-70 works: US works
+  >   from 1978 on, and most non-US works. The real rule should be: when the term rule needs a
+  >   death date and doesn't have one, the licence stays `unknown` and the record is re-asked.
+  >   Today it is never re-asked. `get_author_death_date` turns a Grok error into the string
+  >   `"UNKNOWN"`, which is stored as an answer. `_enrich_copyright` runs only when
+  >   `copyright_status` is empty, so once anything is written it never asks again. A
+  >   plain-text Grok date can also make a work public domain with no record of where the date
+  >   came from.
+  > - **Re-query:** yes. An error should leave the field empty, so the next run asks again. Only
+  >   a real answer ("unknown" from Grok, or a date) should be stored, with its request ID and
+  >   model.
+  > - **Open Library:** yes, and it is the better first source. Its author records
+  >   (`/authors/OL…A.json`) carry `birth_date` and `death_date`. We already match the cited
+  >   work in Open Library by title and author surname (`book_editions.from_open_library`), and
+  >   each matched work lists its author keys. So the death date can come from the author of the
+  >   work we matched: deterministic, free, and cited by URL. Grok becomes the fallback.
+  >   Wikidata (date of death, P570) is a second free deterministic source. Since the match is
+  >   by name, a date that would make a work public domain should still need either two sources
+  >   that agree or a person's confirmation, as with the Open Library edition rule.
+  > - **Amazon:** no. Its listings have no author death dates
+  >
+
+  > see this: https://grok.com/c/929f5176-e2b2-4476-aa6f-64c4b730d649?rid=6523be0c-160f-4ecd-8e5b-bad07345d518 write the rules according to it.  Any work published after 1978, should be considered copyrighted.  The usual exceptions of NARA, GPO, Period photos, etc.. apply.
+  >
+  > **Doing now (independent of the rules):** a Grok error no longer becomes `"UNKNOWN"`. The
+  > field is left empty so the next run asks again. `copyright_status` is written only from a
+  > real answer, which records where it came from.
+  >
+  > **Questions before I write the rules:**
+  >
+  > 1. **The link:** the Grok conversation needs a login, and I get an empty page. Please paste
+  >    the rules from it here, or export the conversation to a file in the repo.
+  >
+  >    > I shared the output as markdown
+  >    >
+  > 2. **"After 1978":** is the boundary "published on or after 1 Jan 1978"? That is the US
+  >    legal boundary, so a 1978 book is copyrighted.
+  >
+  >    > Correct
+  >    >
+  > 3. **Non-US works:** does "1978 or later = copyrighted" apply to every country? Example: a
+  >    1985 German book whose author died in 1940 would be public domain under life + 70.
+  >
+  >    > It would depend on if the german author copyrighted the mmaterial in the US.  A German author, writting a book in Germany, who copyrighted the book in Germany, would have German laws applied to it.
+  >    >
+  > 4. **Before 1978:** I'll keep the current rules. A US work is public domain 95 years after
+  >    publication (1930 and earlier, in 2026). A non-US work uses its author's life + the
+  >    country's term, so the death date is needed only for non-US works published before
+  >    1978. Correct?
+  >
+  >    Yes.  Does the US copyright office have an API to check on copyright status?
+  > 5. **"Period photos":** which photos count? My guess is photos taken 1939–1945 by US
+  >    military or government photographers (Signal Corps, Army Air Forces, Navy, Office of War
+  >    Information), which are US Government works. Does it also cover press or agency photos,
+  >    or enemy photos captured and now held at NARA?
+  >
+  >    > Your guess is correct.  Most were taken by government entities.
+  >    >
+  > 6. **"Etc.":** besides NARA records, GPO publications and period photos, which other
+  >    exceptions should the rule apply? For example: the CMH green books, other US
+  >    military-history office publications, Crown copyright (UK, expires after 50 years).
+  >
+  >    > I believe government documents from any government are public domain.
+  >    >
+  >
+  > **Follow-up (2026-12-04):**
+  >
+  > - **Q4, US Copyright Office API:** there's no official live API for checking a work's
+  >   status. There is bulk data:
+  >   - The Office publishes its registration records from 1 Jan 1978 on as downloadable
+  >     datasets (about 22 million records, copyright.gov "USCO datasets").
+  >   - For 1923–1977 books, NYPL transcribed the Catalog of Copyright Entries: registrations
+  >     plus every renewal, as XML/TSV on GitHub (NYPL/catalog_of_copyright_entries_project),
+  >     searchable at cce-search.nypl.org.
+  >
+  >   This changes the 1931–1963 rule. Those books are public domain unless renewed, and NYPL
+  >   counts only about 25% of 1923–1964 registrations as renewed. Today we presume every one
+  >   was renewed (copyrighted), so most of those books are probably marked copyrighted wrongly.
+  >   We can check deterministically against the downloaded data. Matching is by title, author
+  >   and year, so "no renewal found" can be a missed match.
+  >   **Question:** load the NYPL renewal data and use "no renewal found" to mark a 1931–1963
+  >   US book public domain? It could also be held for a person to confirm, as with the Open
+  >   Library rule. Until you decide, I'll presume renewed.
+  > - **Q3, foreign works:** understood: the law of the country where it was published and
+  >   copyrighted applies (a German book in Germany follows German law). One US point affects
+  >   us: since 1996 (the URAA), US copyright was *restored* for foreign works that were still
+  >   protected in their home country on 1 Jan 1996. That holds even without US registration.
+  >   So a 1940s German book still in copyright in Germany in 1996 is also in copyright in the
+  >   US, for 95 years from publication. **Question:** does the site judge copyright by US law
+  >   (we serve from the US), or only by the country of origin? I'd judge both and take the
+  >   stricter.
+  > - **Q6, government documents:** I'll record it as project policy: a work by any government
+  >   or its forces is treated as public domain. Legally that's true for US federal works.
+  >   Other governments often keep copyright: UK Crown copyright, for example, lasts 50 years
+  >   from publication. So most 1940s–60s British official works are public domain now anyway,
+  >   but not all. **Question:** keep the policy as written, or limit it to US federal works
+  >   plus governments whose term has run out (such as UK Crown works published 50+ years
+  >   ago)?
+  >
+  > **Design, from your steering:**
+  >
+  > - **Other countries** (German, French, Russian, Japanese, Australian works will come): the
+  >   rules will be a per-country table in config, giving each country's term and its
+  >   exceptions. A country is added by adding a row, not code. A work from a country with no
+  >   row gets `unknown` plus one alert naming the country. Today a missing country silently
+  >   defaults to the USA. That will stop.
+  > - **Copyrighted material is still processed.** The licence decides who may see the
+  >   material later, not whether we process it. Each record will carry a deterministic access
+  >   level from its `copyright_status` (`copyright` or `unknown` → restricted) for the
+  >   front-end.
+  >
 - [ ]  src/ingestion/translation.py:214-246,src/ingestion/translation.py:226-247,174-186,577,740 - translate_markdown accepts any chat answer (GrokClient.chat_completion never checks finish_reason/empty): empty/truncated/refusal replaces source chunk and is cached; document text is unfenced (see prompt-fencing entry); detect_language accepts any alphabetic first token - reject empty / <25% length / cut off; do not cache; surface finish_reason; observe_error
-- [ ]  src/utils/chunked_extract.py:64-69,90-92 - size-1 chunk that still truncates and any non-truncation exception drop item/chunk with logger.error only; returned dict looks complete so event stamped processed with data missing - observe_error with entity and size; return dropped count; caller refuses to stamp when non-zero
+
+  > When translating 100% of the document is to be covered, if we need to send it up in chunks, that is the answer.  Aren't we analyzing the document page by page?
+  >
+  > **Answer (2026-12-03):**
+  >
+  > - **Coverage:** we do cover 100% of the text. It is first split by page or by language
+  >   section (`normalize_pages_to_english` per page; `normalize_to_english` per section). Then
+  >   `translate_markdown` cuts each page or section into chunks of up to 12,000 characters at
+  >   paragraph breaks, so nothing is left out.
+  > - **The bug:** we don't check what comes back for each chunk. `chat_completion` returns any
+  >   text, and that text replaces the chunk and is cached. That includes an empty answer, one
+  >   cut off at the output limit (`finish_reason: length`), and a refusal ("I can't translate
+  >   this"). So part of a page can silently go missing from the English text, while the cache
+  >   keeps that bad answer for every later run.
+  > - **Fix:** check each chunk's answer: not empty, not cut off, and a plausible length for the
+  >   source. If it fails, retry it or split it smaller, never cache it, and alert if it still
+  >   fails.
+  >
+
+  > fix.
+  >
+
+  src/utils/chunked_extract.py:64-69,90-92 - size-1 chunk that still truncates and any non-truncation exception drop item/chunk with logger.error only; returned dict looks complete so event stamped processed with data missing - observe_error with entity and size; return dropped count; caller refuses to stamp when non-zero
+
+  > It's unclear what the issue is here.
+  >
+  > **Answer (2026-12-03):** Some extractors (casualties, logistics, weather) send a chapter's
+  > sub-events to Grok in groups. If Grok's answer is cut off, `extract_with_chunk_halving`
+  > splits the group in half and retries, down to one sub-event. That part is good. The issue
+  > is in two cases:
+  >
+  > - a single sub-event whose answer is still cut off;
+  > - any other error on a group (for example a malformed answer).
+  >
+  > In both cases that sub-event or group is skipped with only a log line. The function then
+  > returns the results it did get, which look complete. The caller stamps the event as
+  > processed for that entity type, so the skipped sub-events' casualties, logistics or weather
+  > are never extracted and never retried. Nothing shows the gap.
+  > Fix: count what was dropped and raise an actionable alert naming the entity type and size.
+  > Tell the caller, so it doesn't mark the event done while anything was dropped. Then the
+  > next run retries just those sub-events.
+  >
+
+  > Fix
+  >
+
+**Errors recorded as answers: status and open questions (2026-12-04)**
+
+> **Owner answers (2026-12-04):**
+>
+> - Hall of Valor: enable in dev config once fixed: yes.
+> - `.edu`: does not skip the licence check; but if no copyright is mentioned, assume public
+>   domain.
+> - Date-duplicate repair: yes.
+> - Retry limits: confirmed: OpenSERP stops after 30 days of outage; a single item goes to
+>   `needs-review` after N failed runs.
+> - Map blacklist: remove the 23 "(license rejected)" entries: yes.
+> - Grokipedia Phase 2 scheduled re-run: yes.
+> - Smaller items (breaker settings, 401/403 as outage, translation thresholds, re-ask old
+>   `"UNKNOWN"` death dates, `death_date_source` in the schema): confirmed.
+> - Foreign works: US protection of foreign works is fine, but only for signatories of the
+>   Berne Convention. Question: on a conflict, the shorter or the longer term?
+>
+> **Answer on the Berne term (2026-12-04):** It depends on which country's law is applied.
+> - **Berne itself:** each country protects foreign works under its own law. A country may
+>   choose to stop at the term of the country of origin, the "rule of the shorter term"
+>   (Art. 7(8)).
+> - **The US does not use that rule.** A foreign work protected in the US gets the full US
+>   term (95 years from publication for pre-1978 works), even when its home term is shorter.
+>   For 1940s works, the US test (URAA, 1996) is: was the work still in copyright in its home
+>   country on 1 Jan 1996?
+>   - Yes: it is in copyright in the US for 95 years from publication (the longer term).
+>   - No: it is public domain in the US.
+> - **The UK and EU do use the rule of the shorter term** for works from outside the EEA.
+>
+> **Proposal:** the site is served from the US, so use the US rule. A Berne (or WTO) country's
+> work is copyrighted in the US if it was still protected at home on 1 Jan 1996; otherwise it
+> is public domain in the US. A work from a non-member country gets `unknown` plus an alert.
+> All five countries you named are Berne members: Germany and France since 1887, Japan since
+> 1899, Australia since 1928, Russia since 1995 (the USSR was not, but restoration covers
+> Russian works).
+> **Waiting on you:** confirm "US rule", or say if visitors outside the US must be considered.
+
+Fixed in `87829c71`: every entry above except the copyright *term rules*. **Still open (not
+answered yet):**
+
+1. **Retry limits for things that never succeed.** Examples: a page Grok always refuses to
+   translate, a sub-event too big to extract, a map host that is gone, a prompt bug. Each is
+   re-asked on every run at Grok/web cost. You answered "OpenSerp, stop after 30 days". I read
+   that as: after OpenSERP has been down for 30 days in a row, stop re-running books for it
+   and send one alert. **Questions:**
+   - Is that the right reading?
+   - Should the same idea apply to single items: after N failed runs (say 3) an item moves to
+     `needs-review` with one alert and isn't re-asked until a person releases it? Book-level
+     validation already works this way (`queue.phase3_validation_retries`).
+2. **Grokipedia (Phase 2):** should a Phase 2 book whose Grokipedia was down be re-run on a
+   schedule, as Phase 3 books are for NARA/archive.org/Gutenberg/OpenSERP?
+3. **OpenSERP circuit breaker:** it opens after 3 failures in a row and retries after 5
+   minutes. OK? I'd also count a 401/403 from our own OpenSERP as an outage (it means
+   OpenSERP is misconfigured), not as "no results". OK?
+4. **Translation:**
+   - A section under 200 characters whose language can't be named takes its neighbour's
+     language.
+   - An answer under 25% of the source's length is rejected as too short.
+   - A deferred Phase 0 file makes the run exit 1, so the normal retry picks it up.
+
+   OK?
+5. **Old death-date records:** records whose death date was stored as `"UNKNOWN"` after a Grok
+   error can't be told apart from real unknowns. Clear `copyright_status` on every record with
+   `author_death_date == "UNKNOWN"` so they're asked again (one cheap Grok call each)? And may
+   I add `death_date_source` to the bibliography schema?
+6. **Map blacklist:** may I remove the 23 "(license rejected)" entries? See the question under
+   the map licence entry above.
 
 **Wrong data / licence**
 
 - [ ]  src/enrichment/award_hall_of_valor.py:111,129,215-223 - page with no parsable title accepted unverified; same surname + first initial attaches citation verified=True (wrong person) - require parsed page name and full match; [] + observe_warn_counted otherwise; verified only on full match
+
+  > Fix and enable in config so it can be tested.
+  >
+  > **Note (2026-12-04):** Today the switch is the environment variable
+  > `AWARD_CITATIONS_ENABLED`, not a config setting, and it's off. My plan: move it to a config
+  > key (`enrichment.award_citations: true` in dev's `config.yaml`; the example config stays
+  > off), and fix the matching. Before it can be on safely, one problem has to go: the code says
+  > its award-page storage writes aren't safe when people are enriched in parallel
+  > (`bio_enrichment_parallel`). I'll make those writes safe rather than turn the parallel
+  > enrichment off. Also, it only reaches people enriched after it is switched on; people
+  > already enriched would need a one-off backfill run (Grok + web cost, needs your OK).
+  > **Question:** OK to switch it on in dev's `config.yaml` once fixed?
 - [ ]  src/enrichment/openserp_enrichment.py:2588-2596,2720-2746 - _openserp_recently_searched does time.time()-searched_at with no type guard; people/equipment schemas allow string openserp_searched_at (people_output.py:145, equipment_output.py:343, types.py:112,206): TypeError aborts whole driver - float() with try; observe_warn_counted; make schema one number type in all entities
+
+  > What I read here is that an open search result, verified b grok, isn't isn't put into the human reviewable queue for Phase 0 processing.  Is that correct?
+  >
+  > **Answer (2026-12-04):** No, it's narrower than that. Review queues aren't involved. Each
+  > person or equipment record stores when OpenSERP last searched it (`openserp_searched_at`),
+  > so it isn't searched again for 90 days. The code subtracts that stored value from the
+  > current time. The people and equipment schemas allow it to be a string as well as a number.
+  > If any record holds it as a string, the subtraction raises a `TypeError`, and that stops
+  > the whole OpenSERP enrichment pass for every remaining record in the directory, not just
+  > that one. Fix: read the value defensively (a bad value counts as "not searched", with an
+  > alert) and make the schema a single number type in every entity.
 - [ ]  src/extraction/bibliography.py:931-1001,1140-1156 - _merge_bib_records keeps lowest ID (older "Unknown") record, drops citation author/publisher/date/type, license, copyright_status, license_origin, record_group, editions, copy_issues, source_qualification, held_in_corpus; citation.title stays "Unknown" - merge field by field, take whole citation/license/copyright block from furthest _resolution_rank; add _align_citation_title; test
+
+  > Fix
+  >
 - [ ]  src/extraction/date_resolution.py:62-66,79,105,129,191,src/extraction/dates.py:212-227,300 - month 0/13 raises IllegalMonthError; "1944-02-30" accepted as valid; one bad LLM date aborts date record; also latest applies time_start to end date of a range - validate month/day, return None "unresolved" + observe_warn_counted; use time_end only when date_end absent
+
+  > Can this be fixed deterministially?
+  >
+  > **Answer (2026-12-04):** Yes, fully. Checking a date is pure calendar arithmetic: month
+  > 1–12, and a day that exists in that month (Python's `calendar.monthrange` covers leap years).
+  > Today month 0 or 13 crashes the whole date record, and "1944-02-30" is accepted. With the
+  > fix, an impossible date is stored as unresolved, with the original text kept and an alert.
+  > It is never guessed and never sent back to Grok. The range bug is deterministic too: the end
+  > of a range will use the range's own end date, and fall back to the start's time only when
+  > there is no end date.
 - [ ]  src/extraction/batch_parallel.py:295-307,1894-1898,238-270 - Phase 2 date records never get resolved_earliest/latest, resolution_method, normalized_datetime; weather_central._resolve_date_link and casualties.py:927 link by that interval so links lost - call _stamp_resolved_interval in _make_date_record or share one record builder
+
+  > fix
+  >
+
 - [ ]  src/extraction/batch_parallel.py:273-292,src/extraction/dates.py:163-192,238 - two date index-key schemes share dates/index.json ("summer-1942" vs "1942-summer", autumn vs fall): duplicate DateIDs; date_end/time_end in neither key - one key function extended with date_end
+
+  > Can this be fixed deterministically?
+  >
+  > **Answer (2026-12-04):** Yes. Two pieces of code build the key for the dates index
+  > differently. So "summer 1942" can be stored as both `summer-1942` and `1942-summer`, and
+  > autumn and fall are treated as different, which gives one date two DateIDs. The fix is one
+  > shared key function: a fixed order, synonyms folded ("fall" → "autumn"), and the range end
+  > included. That stops new duplicates. Duplicates already stored need a one-off deterministic
+  > repair: find the DateIDs whose new keys are equal, keep one, and repoint the events'
+  > references. It writes data, so I'll ask before running it.
+
 - [ ]  src/extraction/batch_parallel.py:178-185,227-235,1996-2000,224 - _NOT_A_PERSON matches Fleet/Wing/Staff/Company anywhere: "James Van Fleet", "Maj. Gen. Leonard F. Wing" dropped, DEBUG only, auto_caught never read - match only whole-name designations; observe_warn_counted; list dropped names
+
+  > I've seen numerous instances of this in the dedup process.  Does switching from one type to another fix the JSON schema
+  >
+  > **Answer (2026-12-04):** It's a different problem from the one you see in dedup. A list of
+  > unit words (`_NOT_A_PERSON`: Fleet, Wing, Staff, Company, Task Force…) is matched anywhere in
+  > a person's name. So "James Van Fleet" and "Maj. Gen. Leonard F. Wing" are treated as units
+  > and silently dropped. They aren't moved to people_groups; no record is written at all. The
+  > only trace is a debug log line, and the `auto_caught` list it writes is never read. No type
+  > switch happens, so nothing changes in the JSON schema.
+  > What you see in dedup (a unit stored as a person, or the reverse) is the misclassification
+  > the "reclassify" TODO covers. Fixing this filter stops real people being lost. Moving a
+  > record that is the wrong type is the reclassify work, which needs the schema field and
+  > version bump described in that TODO.
 - [ ]  src/extraction/image_person_link.py:72-90,34-60 - surname fallback fires for multi-token captions ("John Bradley" -> "Omar Bradley"); duplicate same-name records counted as ambiguous - allow fallback only for single-token names; test
+
+  > fix
+  >
 - [ ]  src/extraction/equipment.py:1417-1433 - numeric-conflict guard ignores roman numerals: Panzer IV/V/VI, Tiger I/II, M4A1/M4A3 merge - compare roman-numeral and letter-suffix tokens; tests
+
+  > fix
+  >
 - [ ]  src/extraction/enrich_places.py:63-70,365-413 - continent/country from keyword substring tests and category prefix ("Geography of Normandy" -> country Normandy); _merge_hierarchy first-writer-wins so wrong Wikipedia value blocks Grok forever; no hierarchy provenance; Grok prompt sends bare name only|derive continent from country; reject non-country categories; per-field {source,source_url - model}; higher-trust overrides; send geocode_context
+
+  > How can Grok be blocked forever?
+  >
+  > **Answer (2026-12-04):** `_merge_hierarchy` fills `continent`, `country` and `region` only
+  > when they are empty. The first source to write a value wins, and later sources can't change
+  > it. The Wikipedia step runs before Grok and guesses these fields from keywords and category
+  > names. For example, the category "Geography of Normandy" gives country = "Normandy". Once
+  > that wrong value is stored, Grok's correct "France" is skipped, because the field isn't
+  > empty, on this run and every later one. Fix: keep each value's source; let a more trusted
+  > source replace a less trusted one; never take a category that isn't a real country.
 - [ ]  src/extraction/image_place_link.py:35-60,115-215,185-215 - new Place records minted from regex caption fragments after loose cues (up to 1000/run) then billed through geocoding; creation provenance discarded by _usable_place_mention; alias-only match makes duplicate place - require resolvable existing place; drop generic cues; summary alert of created names
+
+  > Geocoding is free, right?  I'm not following what the issue is.
+  >
+  > **Answer (2026-12-04):** Partly free. Places are geocoded in steps. Nominatim
+  > (OpenStreetMap) is first; it's free but limited to one request a second. A name it can't
+  > find goes to Grok's geocoder, which is billed. The issue isn't cost alone: the photo linker
+  > creates new Place records from words in a caption. For example, "HEDGEROW COUNTRY" or
+  > "TERRAIN NEAR THE" can become a "place" after only a loose cue word, up to 1,000 a run.
+  > Those fake places then:
+  > - pollute the places data and its search index;
+  > - fail Nominatim and go on to a billed Grok geocode;
+  > - lose the record of how they were created;
+  > - when only an alias matches, duplicate a place that already exists.
+  >
+  > Fix: link a photo only to a place that already exists; drop the generic cue words; send one
+  > summary alert listing any names that couldn't be linked.
 - [ ]  src/extraction/map_common.py:298-327,338-362 - link_map_entities stamps FIRST place/date/group sharing ANY sub-event as PlaceMentionID/place_name/DateMentionID/PeopleGroupID; re-reads three dirs per map - link only when exactly one candidate (count ambiguous) or use map_mentions/covered_places; one sub-event index per run
+
+  > SO it doesn'r read all map entites?  If so thats a huge issue.
+  >
+  > **Answer (2026-12-04):** It reads all of them; the problem is which one it picks. For each
+  > map, `_resolve_entity_for_subevents` goes through every place (and date and unit) and stops
+  > at the first one that shares any of the map's sub-events. A sub-event usually mentions
+  > several places, dates and units, so the map is linked to whichever comes first in the index,
+  > not the one it shows. So many maps may be linked to the wrong place, date or unit. It also
+  > re-reads all three directories for every map, which is slow. Fix: link only when exactly one
+  > candidate matches (count the rest as ambiguous), or use the map's own depicted places;
+  > build the sub-event index once per run.
 - [ ]  src/extraction/title_memberships.py:361-376,233-256,341 - state/party memberships from any "Washington"/"Georgia"/"Virginia"/"democratic" without title, iterate a set (hash-order), written implied_from_title True; \bca\b/ok/ma/pa; "virginia" in "west virginia"; governor/secretary rows have empty group - require title hit; state only from "from <State>"/"(ABBR)"; sorted tuple; drop ca/ok/ma/pa
+
+  > West Viginia Democrat is an issue?  So the person falls into 2 catgories, West Virginia citizen and member of the Democrat Party.  Do I understand the issue correctly?
+  >
+  > **Answer (2026-12-04):** Not quite. "West Virginia citizen + Democratic Party" would be
+  > right, if their title said so. The problems are in how the code reaches that.
+  > - **Virginia vs West Virginia.** It checks the states in a random order (Python set
+  >   order), and "virginia" also matches inside "west virginia". So the same West Virginian
+  >   can come out as Virginia on one run and West Virginia on the next.
+  > - **No title needed.** It searches the whole biography, not just the title. "Born in
+  >   Washington", "trained in Georgia" or "a democratic government" becomes a state or party
+  >   *membership*, marked as implied by the title.
+  > - **Short abbreviations.** "ca" (circa), "ok", "ma", "pa" match ordinary words and become
+  >   California, Oklahoma, Massachusetts and Pennsylvania.
+  >
+  > Fix: take a state or party only from a title, or from a clear form like "Senator from West
+  > Virginia" or "(D-WV)"; check longer names before shorter ones; drop the risky
+  > abbreviations.
 - [ ]  src/notes.py:208-216,255-263,176,208-216 - _find_section cuts to first hr/EOF but _parse_section stops at next heading: appendix/next section after notes with no hr deleted from body, not in a note, no alert - end cut at parse stop; keep remainder in body; alert on heading break; test
+
+  > I assume this is an HTML issue.  I want to understand the solution.
+  >
+  > **Answer (2026-12-04):** It's in our Markdown processing, after HTML has been converted
+  > (`src/notes.py`), not HTML itself. To pull a chapter's notes out, two pieces of code each
+  > decide where the notes section ends, and they disagree:
+  > - the cut (`_section_end`) runs to the next horizontal rule or the end of the text;
+  > - the reader (`_parse_section`) stops at the next heading.
+  >
+  > If the notes section is followed by another heading with no rule between them (an appendix,
+  > "Bibliographical Note"), the cut removes that following section from the body, but the
+  > reader never read it as notes. That text silently disappears from both, with no alert. Fix:
+  > make the cut stop where the reader stopped, so anything after the notes stays in the body;
+  > alert when a heading ended the notes; add a test with an appendix after the notes.
 - [ ]  src/utils/url_hygiene.py:36-53,254-272,549,563,src/utils/url_registry.py:97-98,455-482,503-520,src/utils/result_dedup.py:414-419,src/utils/url_fetch.py:162,179,206 - clean_url drops every query param outside a 16-name allowlist; result is registry key, result_dedup identity AND the URL fetched (and every redirect hop): viewtopic.php?t=1 and ?t=2 become one URL; one dead/searched verdict shared for 90 days/forever; two results merged (_safe_merge replaces url with longer); wrong page fetched and cited - identity via DENYLIST of tracking params (utm_*, fbclid, gclid, sid, sessionid, phpsessid, jsessionid, ref); fetch the original validated URL and redirect Location as given; test ?t=1 vs ?t=2
+
+  > fix
+  >
 - [ ]  src/utils/text_utils.py:204-223,src/extraction/people.py:1112,1297,people_groups.py:308,entity_writers.py:204 - normalize_name ASCII-folds with encode("ascii","ignore"): every Cyrillic/Greek/CJK/Arabic name becomes "" and is the index key with no empty-key guard (distinct people/groups merged/overwritten); disagrees with normalize_name_ascii (o vs oe); transliterate() lacks Cyrillic - one normaliser; NFKC-casefold fallback never ""; callers alert and skip empty key; tests Жуков/ジューコフ/Döllmann
+
+  > fix
+  >
 - [ ]  src/extraction/openserp_maps.py:127,135,prompts/license_check.yaml - licence verdict read from key `allowed` but prompt returns `non_commercial_allowed`: `allowed` always missing so every checked site is "not allowed" and _add_to_blacklist called (good sources blacklisted, repo-config write per check) - read non_commercial_allowed (one shared constant with prompt schema); test feeding the real schema example through _analyze_license_with_grok
+
+  > Fix
+  >
 - [ ]  src/extraction/openserp_maps.py:182-196,195,213,31,199-231,157-158,172-173,57,87,641,483-488,src/extraction/openserp_maps.py:157-158,172-173 - licence/copyright decision from attacker-controlled page text (10k chars) pasted raw into Grok prompt ({page_content}) with no fence; "no licence text found" and failed licence-page fetches return allowed=True (fail-open); any .gov/.edu host skips check; Grok licence result discarded (records Unknown, license_url None); up to 9 uncached fetches per candidate; _is_trusted_domain suffix match - fail closed (Unknown -> not allowed, flag review); require deterministic CC/PD allow-list match before accepting LLM "allowed"; fence page text; tri-state; record licence_type/url; cache per domain
+
+  > If no license is mentioned, then assume public domain.
+  >
+  > **Noted (2026-12-04):** That's how the code behaves now, and I'll keep it. The fix already
+  > committed (`87829c71`) separates two cases:
+  > - **No licence stated:** the terms page loads and says nothing about a licence, so it is
+  >   assumed public domain, as you say.
+  > - **Couldn't check:** the terms page couldn't be fetched (timeout, server error). This was
+  >   also treated as public domain; it is now "unknown", and the map is retried next run.
+  >
+  > Also done in that commit: the page text is fenced as untrusted, and the result is three-way
+  > (yes / no / unknown). Still to do from this entry: record the licence type and URL Grok
+  > returned (now thrown away), and cache the verdict per site.
+  >
+  > **Question:** any `.gov` or `.edu` host skips the licence check and is treated as allowed.
+  > `.gov` is fine (US Government). Many `.edu` sites host copyrighted material, though, such as
+  > university library scans of commercial maps. Should `.edu` go through the check like
+  > everyone else?
 
 **Lost writes / concurrency**
 
 - [ ]  src/ecs_entrypoint.py:5828-5883 - _final_sync_phase23 deletes merged losers from S3 even when a shared-record upload raised RecordLockTimeout (lock_failed) - skip deletes when lock_failed and observe_error they were deferred
+
+  > I'm wondering if deleting the losing merge is the correct path?  They should be saved by Bucket Version, but is the validation completed before the old version is deleted?  How do we fix bad merges?
+  >
 - [ ]  src/enrichment/bibliography_resolver.py:3098-3202,3138,3163,3147,3172 - _relocate_narrative_note unlinks local record/shards first, S3 archive/delete failure debug-only; note resurrects as bibliography zombie next sync - S3 first, then local unlink; observe_error relocate_s3_failed
+
+  > fix
+  >
 - [ ]  src/extraction/equipment_disambiguation.py:55-98,285-345 - _load_learned turns bad YAML into {} silently and _persist_learned rewrites file from it: all learned identities wiped; local file ephemeral on ECS, non-atomic; failures DEBUG; float(confidence null) raises; _write_suggestion local append lost - raise/observe_error and refuse to persist; atomic write + lock or move to DynamoDB/S3
+
+  > fix,  Do we need a generic mechanism to recover from bucket vversioning?
+  >
 - [ ]  src/extraction/map_link_source.py:460-483,448,src/extraction/map_link_source.py:448,474-483 - corrupt maps/index.json read as {} (or non-dict) and overwritten: all URL links lost, every map recreated with new MapID, paid vision repeated; warning only - read_json on_corrupt RAISE/ALERT or rebuild from maps/*.json; never save over unreadable index; persist_index(base=); check write
+
+  > How can a corrrupt JSON be created?  Isn't every JSON validated for both entity complaince and JSON validity?  Let's assume both are true, but the JSON validity fails, what happens then? If we retrieved the data from grok are we rsubmitting to grok?  Is the grok prompt cached along side the result to fix error conditions?
+  >
 - [ ]  src/extraction/weather_central.py:1242,1247-1252,448 - weather index.json saved once at the end as a full overwrite (people/places merge with persist_index(base=)): an exception in the loop or a concurrent chapter orphans created files, re-run duplicates them with new random WeatherIDs, keys fail forever ("in the index but missing") - persist_index(index_file,index,base=index_base); save the index in a finally or per created file; explicit entity=; deterministic WeatherID
+
+  > fix
+  >
 - [ ]  src/ingestion/av_scan.py:217-238,343-368 - _quarantine copy/delete failure only logger.warning: infected/unscannable upload stays at original key; copy_object cannot move >5 GB - observe_error with key and role fix; retry; use s3.copy multipart
+
+  > retry with bucket versioning?
+  >
 - [ ]  src/utils/referential_integrity.py:359-410,441-445,449-501,504-549,538-549,src/utils/storage.py:113-124 - repair_dangling_subevents rewrites shared records of ALL books with unconditional S3 put_object (no record_lock/If-Match, bypasses shared_record_upload), irreversibly nulls Sub-eventID judged against event files existing at that moment, and after 90 s timeout keeps running as orphan daemon thread - report only, or repair one book's own records via shared_record_upload.upload_record with complete event listing; cancel flag per record; join thread
+
+  > I don't understand this, is the outcome fixing the record?
+  >
 - [ ]  src/extraction/bibliography.py:702-715,775,755,710 - _atomic_write_json (byte-identical copy of file_lock's) rewrites a bibliography ENTITY record with no schema guard, no record lock, no _last_updated; failure debug-only (not counted by raw-write gate) - write_json_with_lock(Path(f),rec,entity="bibliography") and honour False; observe_error title_backfill_failed
+
+  > fix
+  >
 - [ ]  src/enrichment/enrich_groups.py:232-340,src/extraction/enrich_places.py:508-545,src/extraction/enrich_biographies.py:1229-1316,1548-1592,src/extraction/enrich_groups.py:232-340,src/extraction/image_map_vision.py:222-243,src/extraction/image_place_link.py:274-310, ... (+17 more, see reports) - record read (often loaded up front), then a Grok/network call of seconds to hours, then the whole record written back with write_json_with_lock from the stale snapshot (the lock covers only the write): concurrent writers across ECS tasks or threads lose updates (images, mentions, enrichment fields, a paid result); bibliography/people drivers also hold the snapshot in memory - do the final write inside locked_json (re-read, apply only the fields this step owns, save), as append_entity_image and _find_or_create_place do; load lazily per file; test two writers on one record
-- [ ]  src/utils/file_lock.py:798-882,824-831,969-973,686,src/extraction/map_common.py:186,215-216,src/extraction/map_link_source.py:479,611,src/extraction/images.py:855-866,src/extraction/equipment.py:1946-1971,3421,src/extraction/weather_central.py:378,509-515, ... (+17 more, see reports) - write_json_with_lock returns False for a schema-blocked record with only a raw logger.error; most of its 77 call sites ignore the result, so the record is silently lost while the caller indexes it, registers it in a manifest, counts it as written, or stamps the step done (dangling maps/images/equipment/weather references, orphaned downloads; merge infers "blocked" from mtime); only _guarded_save (locked_json) alerts - observe_error("write_json","update_refused",...) inside the block branch of _validate_entity; check the return at every listed call site (do not index/register/count on False; delete the downloaded file); S3Storage.write_json to ...
+
+  > fix
+  >
+- [ ]  src/utils/file_lock.py:798-882,824-831,969-973,686,src/extraction/map_common.py:186,215-216,src/extraction/map_link_source.py:479,611,src/extraction/images.py:855-866,src/extraction/equipment.py:1946-1971,3421,src/extraction/weather_central.py:378,509-515, ... (+17 more, see reports) - write_json_with_lock returns False for a schema-blocked record with only a raw logger.error; most of its 77 call sites ignore the result, so the record is silently lost while the caller indexes it, registers it in a manifest, counts it as written, or stamps the step done (dangling maps/images/equipment/weather references, orphaned downloads; merge infers "blocked" from mtime); only _guarded_save (locked_json) alerts - observe_error("write_json","update_refused",...) inside the block branch of _validate_entity; check the return at every listed call site (do not index/register/count on False; delete the downloaded file); S3Storage.write_json to
+
+  > fix
+  >
 
 **Orchestration**
 
@@ -1499,11 +2068,13 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   its content goes through the normal pipeline, where Grok classifies everything inside it (events,
   people, units, places, dates, equipment, casualties, maps vs images, charts, footnotes, bibliography),
   and the links inside it to non-HyperWar sites follow the review rule. To do:
+
   - Define "HyperWar" in config, not code: the `ibiblio.org/hyperwar/` path, not all of `ibiblio.org`
     (`config/domain_blacklist.yaml` already lists `source_material_paths`; reuse it). The current
     `link_relevancy_whitelist: ibiblio.org` is wider than the trust decision.
 - **DECISION (owner 2026-11-17): NARA records are trusted the same way, and the trusted list will grow.**
   One config list of trusted sources replaces the per-feature lists (DRY), e.g.:
+
   ```yaml
   trusted_sources:            # skip URL Grok check + human URL review; content still Grok-classified
     - {name: hyperwar, match: "ibiblio.org/hyperwar/", forms: [html, pdf]}
@@ -1513,6 +2084,7 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   Adding a site is a config edit (no code change), logged at run start. NARA's digital objects are served
   from the same host, `catalog.archives.gov/medialz/...` (verified 2026-11-17 with the catalog API v2:
   `digitalObjects[].objectUrl`, HTTP 200, no redirect). Rules for every entry:
+
   - Trust covers the source, not the match. A cited link to a trusted source is queued directly. A
     trusted record found by a SEARCH (NARA catalog search in `bibliography_resolve`) still needs the
     existing Grok check that it is the cited document (`BR` verified findings); once matched, its
@@ -3219,6 +3791,7 @@ characters for a summary. The links are discarded; nothing in `openserp_enrichme
     dedup). Drop navigation, same-page anchors, ads and social links (blacklist), and links already
     judged for this entity.
   - **Two Grok checks (owner 2026-11-17): pre-validate, then validate.**
+
     1. *Pre-validate, before any fetch:* Grok judges the link from the URL, its anchor text and the
        surrounding sentence, against the entity in WWII. Negative -> recorded for (URL, entity), not
        fetched. This is the same step OpenSERP already does for search results (`_verify_result` on
@@ -3231,6 +3804,7 @@ characters for a summary. The links are discarded; nothing in `openserp_enrichme
   - **Loop guard: one hop for now, configurable (owner 2026-11-17).** A followed link's own links are
     not followed (like the map-source loop guard `book.startswith("map-")`). The hop count is a config
     item, default 1, read in one place and shared by the OpenSERP-page and footnote-link paths:
+
     ```yaml
     links:
       follow:
@@ -3244,6 +3818,7 @@ characters for a summary. The links are discarded; nothing in `openserp_enrichme
     separately.** Compare the link's host with the parent page's host (reuse `url_registry._host_of`,
     which strips `www.`; a subdomain of the parent's host counts as the same domain, as in
     `link_relevancy._host_matches`).
+
     - *Same domain:* mostly site navigation, other pages of the same archive or collection. Drop
       navigation (menus, headers, footers, pagination, search, login) before Grok sees them; the parent
       page's provenance and license carry over as a starting point; fetches share the parent's
@@ -4000,41 +4575,41 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
   exits 1. Steps 4-5 (maps, images, source sections, analysis, stats) now run once after
   the rounds. Source-section enrichment is not batch-aware yet (runs live after the rounds)
   - audit it and the other optional extractors for swallowed BatchModeCollecting.
-  (3) ECS: the container waits up to 90 min PER BATCH ROUND for Grok (goal: prevent container
-  churn); a round not back in 90 min -> enqueue + exit, the Lambda poller resumes it, and the
-  resumed container follows the same rule for further rounds. The retrieve re-run must keep
-  batch mode for the next round (today `_retrieve_rerun_env` strips it: equipment runs live).
-  The shutdown wait is configurable (shorter for testing).
-  FOUND 2026-11-12: (a) `run_submit_only` monkey-patches `poll_batch` in the PARENT process but
-  runs Phase 2 as a subprocess, so the patch never applies: the child already waits in-task,
-  up to 24 h (`poll_batch` `max_hours=24`); (b) on that timeout a partial result is a count
-  mismatch, which forces a LIVE retry of every request (`_retry_failed_batch(force=True)`);
-  (c) after a round-cap stop (exit 1) the last round's batch is still enqueued, so the poller
-  can launch a retrieve-only re-run that finishes the book LIVE and triggers Phase 3 - skip
-  the enqueue (or refuse the retrieve) when `.phase_results.json` has `incomplete`.
-  DONE 2026-11-12: each round waits `batch.in_task_wait_minutes` (90; env
-  BATCH_IN_TASK_WAIT_MINUTES); a round not answered by then is HANDED OFF - metrics with the
-  submitted ids saved, no live retry, credit reservation kept, Phase 2 exits 75 with
-  `pending_batch`; the task enqueues exactly that batch (`_settle_phase2_task`). The
-  retrieve task resumes Phase 2 IN BATCH MODE from the next round (`BATCH_ROUND_START`, the
-  round is in the batch name, now kept in the metrics/job). Exit 0 -> post-process; any other
-  exit (incl. the cap) -> nothing enqueued. The ineffective poll stub in `run_submit_only`
-  still serves Phase 3's path (it never reaches the child either).
-  (4) One container per book/resource; one book at a time for now (parallel later). A second
-  book submitted while one is batched must never co-mingle with it (per-book jobs, batches,
-  locks). A book split across several batches keeps provenance, one consolidated dedup and
-  one consolidated Phase 3.
-  CHAPTER SCOPE (2026-11-12): re-submitting one chapter now runs Phase 2 on that chapter only
-  (`PHASE2_CHAPTERS` from the Phase 1 manifest; carried on the batch job to a resumed run).
-  OPEN: the manifest is consumed on read (`_read_manifest` deletes `pending#parsed#<book>`), so a
-  retry/reconcile after a task died before its first batch job falls back to the whole book (as
-  before) - persist the scope (e.g. a `scope#<book>` row) if one-chapter retries matter.
-  LOW (review): `_build_mention` falls back to a random Sub_eventID when a sub-event has none
-  (merge_mentions then cannot dedup across rounds); `enrich_groups._maybe_source_recheck`
-  swallows BatchModeCollecting (groups enrichment is not wired today).
-  OPEN (pre-existing, review 2026-11-12): person enrichment (Grokipedia/Wikipedia fetches) runs
-  synchronously inside the people index lock (`_batch_extract` -> `enrich_record`), so it blocks
-  the event loop and serializes sub-events / chapters. Move it after the index write.
+    (3) ECS: the container waits up to 90 min PER BATCH ROUND for Grok (goal: prevent container
+    churn); a round not back in 90 min -> enqueue + exit, the Lambda poller resumes it, and the
+    resumed container follows the same rule for further rounds. The retrieve re-run must keep
+    batch mode for the next round (today `_retrieve_rerun_env` strips it: equipment runs live).
+    The shutdown wait is configurable (shorter for testing).
+    FOUND 2026-11-12: (a) `run_submit_only` monkey-patches `poll_batch` in the PARENT process but
+    runs Phase 2 as a subprocess, so the patch never applies: the child already waits in-task,
+    up to 24 h (`poll_batch` `max_hours=24`); (b) on that timeout a partial result is a count
+    mismatch, which forces a LIVE retry of every request (`_retry_failed_batch(force=True)`);
+    (c) after a round-cap stop (exit 1) the last round's batch is still enqueued, so the poller
+    can launch a retrieve-only re-run that finishes the book LIVE and triggers Phase 3 - skip
+    the enqueue (or refuse the retrieve) when `.phase_results.json` has `incomplete`.
+    DONE 2026-11-12: each round waits `batch.in_task_wait_minutes` (90; env
+    BATCH_IN_TASK_WAIT_MINUTES); a round not answered by then is HANDED OFF - metrics with the
+    submitted ids saved, no live retry, credit reservation kept, Phase 2 exits 75 with
+    `pending_batch`; the task enqueues exactly that batch (`_settle_phase2_task`). The
+    retrieve task resumes Phase 2 IN BATCH MODE from the next round (`BATCH_ROUND_START`, the
+    round is in the batch name, now kept in the metrics/job). Exit 0 -> post-process; any other
+    exit (incl. the cap) -> nothing enqueued. The ineffective poll stub in `run_submit_only`
+    still serves Phase 3's path (it never reaches the child either).
+    (4) One container per book/resource; one book at a time for now (parallel later). A second
+    book submitted while one is batched must never co-mingle with it (per-book jobs, batches,
+    locks). A book split across several batches keeps provenance, one consolidated dedup and
+    one consolidated Phase 3.
+    CHAPTER SCOPE (2026-11-12): re-submitting one chapter now runs Phase 2 on that chapter only
+    (`PHASE2_CHAPTERS` from the Phase 1 manifest; carried on the batch job to a resumed run).
+    OPEN: the manifest is consumed on read (`_read_manifest` deletes `pending#parsed#<book>`), so a
+    retry/reconcile after a task died before its first batch job falls back to the whole book (as
+    before) - persist the scope (e.g. a `scope#<book>` row) if one-chapter retries matter.
+    LOW (review): `_build_mention` falls back to a random Sub_eventID when a sub-event has none
+    (merge_mentions then cannot dedup across rounds); `enrich_groups._maybe_source_recheck`
+    swallows BatchModeCollecting (groups enrichment is not wired today).
+    OPEN (pre-existing, review 2026-11-12): person enrichment (Grokipedia/Wikipedia fetches) runs
+    synchronously inside the people index lock (`_batch_extract` -> `enrich_record`), so it blocks
+    the event loop and serializes sub-events / chapters. Move it after the index write.
 - **[MED · entity-resolution] Resolve `people_groups` against the ETO Order of Battle (the authoritative unit spine).**
   Moved from the steering "known gaps" list (2026-11-04). Name-level resolution exists (`find_duplicate_groups`,
   `src/dedup/unit_key.py`, `data/unit_nicknames.yaml`), but nothing resolves groups TO the OOB: the OOB crosswalk

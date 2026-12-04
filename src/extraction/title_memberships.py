@@ -21,7 +21,9 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# Title/honorific -> (group name, group_kind). Legislative/executive/judiciary.
+# Title/honorific -> (group name, group_kind). "" = the group is filled from context
+# (governor -> "Government of <State>", secretary -> the department); a row is NEVER written
+# with an empty group.
 _TITLE_GROUPS = [
     (
         r"\brepresentative\b|\bcongress(?:wo)?man\b|\brep\.\b",
@@ -29,86 +31,92 @@ _TITLE_GROUPS = [
         "legislature",
     ),
     (r"\bsenator\b|\bsen\.\b", "Senate", "legislature"),
-    (r"\bgovernor\b|\bgov\.\b", "", "executive"),  # group filled from the state
+    (r"\bgovernor\b|\bgov\.\b", "", "executive"),
     (r"\bpresident\b", "Executive Office of the President", "executive"),
     (r"\bsecretary of (state|the treasury|war|defense|the navy)\b", "", "executive"),
     (r"\bjustice\b|\bchief justice\b", "Supreme Court", "judiciary"),
 ]
 
-_US_STATES = {
-    "alabama",
-    "alaska",
-    "arizona",
-    "arkansas",
-    "california",
-    "colorado",
-    "connecticut",
-    "delaware",
-    "florida",
-    "georgia",
-    "hawaii",
-    "idaho",
-    "illinois",
-    "indiana",
-    "iowa",
-    "kansas",
-    "kentucky",
-    "louisiana",
-    "maine",
-    "maryland",
-    "massachusetts",
-    "michigan",
-    "minnesota",
-    "mississippi",
-    "missouri",
-    "montana",
-    "nebraska",
-    "nevada",
-    "new hampshire",
-    "new jersey",
-    "new mexico",
-    "new york",
-    "north carolina",
-    "north dakota",
-    "ohio",
-    "oklahoma",
-    "oregon",
-    "pennsylvania",
-    "rhode island",
-    "south carolina",
-    "south dakota",
-    "tennessee",
-    "texas",
-    "utah",
-    "vermont",
-    "virginia",
-    "washington",
-    "west virginia",
-    "wisconsin",
-    "wyoming",
+_DEPARTMENTS = {
+    "state": "Department of State",
+    "the treasury": "Department of the Treasury",
+    "war": "Department of War",
+    "defense": "Department of Defense",
+    "the navy": "Department of the Navy",
 }
-_STATE_ABBR = {
-    "nj": "New Jersey",
-    "ny": "New York",
-    "ca": "California",
-    "tx": "Texas",
-    "pa": "Pennsylvania",
-    "ok": "Oklahoma",
-    "ma": "Massachusetts",
-}
+
+# USPS code -> state. Codes are matched ONLY inside "(D-XX)" / "(R-XX)", never as bare words
+# (ca/ok/ma/pa collide with ordinary words).
+_US_STATE_CODES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
+    "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan",
+    "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+    "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota",
+    "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania",
+    "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee",
+    "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}  # fmt: skip
+# Longest name first so "West Virginia" wins over "Virginia"; a fixed order, never a set.
+_US_STATES = sorted(set(_US_STATE_CODES.values()), key=lambda n: (-len(n), n))
+_STATE_ALT = "|".join(re.escape(n) for n in _US_STATES)
 
 _PARTIES = {
     "republican": "Republican Party",
     "democrat": "Democratic Party",
     "democratic": "Democratic Party",
 }
+_PARTY_BY_LETTER = {"D": "Democratic Party", "R": "Republican Party"}
+_PARTY_ALT = "republican|democratic|democrat"
+
+# Explicit forms only, applied to the title/alias text (never the biography prose).
+_FROM_STATE_RE = re.compile(rf"\b(?:from|of)\s+({_STATE_ALT})\b", re.IGNORECASE)
+_PARTY_CODE_RE = re.compile(r"\(([DR])-([A-Z]{2})\)")
+_PARTY_WORD_RE = re.compile(
+    rf"\b({_PARTY_ALT})\b(?=\s+(?:of|from)\s+(?:{_STATE_ALT})\b"
+    r"|\s+(?:senator|governor|representative|congress(?:wo)?man)\b|\s*\))",
+    re.IGNORECASE,
+)
 
 
-def _text_blob(person: Dict) -> str:
+def _title_text(person: Dict) -> str:
+    """Name + aliases only: the title/alias text. biographical_details is deliberately NOT
+    included ("born in Washington", "a democratic government" are not memberships)."""
     bp = person.get("biographical_profile") or {}
-    parts = [person.get("name", ""), bp.get("biographical_details", "") or ""]
+    parts = [person.get("name", "") or ""]
     parts += [str(a) for a in (bp.get("aliases") or [])]
-    return " ".join(parts).lower()
+    return " ".join(parts)
+
+
+def _find_state(text: str) -> Optional[tuple]:
+    """(state, matched text) from "(D-XX)"/"(R-XX)" or "from/of <State>", the earliest in the
+    text; None if no explicit form."""
+    found = []
+    m = _PARTY_CODE_RE.search(text)
+    if m and m.group(2) in _US_STATE_CODES:
+        found.append((m.start(), _US_STATE_CODES[m.group(2)], m.group(0)))
+    m2 = _FROM_STATE_RE.search(text)
+    if m2:
+        found.append((m2.start(), m2.group(1).title(), m2.group(0)))
+    if not found:
+        return None
+    _, state, matched = min(found)
+    return state, matched
+
+
+def _find_party(text: str) -> Optional[tuple]:
+    """(party group, matched text) from "(D-XX)", or a party word in an explicit form."""
+    m = _PARTY_CODE_RE.search(text)
+    if m:
+        return _PARTY_BY_LETTER[m.group(1)], m.group(0)
+    m2 = _PARTY_WORD_RE.search(text)
+    if m2:
+        return _PARTIES[m2.group(1).lower()], m2.group(1).lower()
+    return None
 
 
 def _source_year(person: Dict) -> Optional[str]:
@@ -120,18 +128,34 @@ def _source_year(person: Dict) -> Optional[str]:
     return None
 
 
+def _resolve_group(group: str, kind: str, matched: str, state: Optional[tuple]) -> str:
+    """The group for a title whose body comes from context; "" (skip) when it can't be named."""
+    if group:
+        return group
+    low = matched.lower()
+    if low.startswith("secretary of "):
+        return _DEPARTMENTS.get(low[len("secretary of ") :], "")
+    if state:
+        return f"Government of {state[0]}"
+    return ""
+
+
 def derive_title_memberships(person: Dict) -> List[Dict[str, Any]]:
     """Parse the person's title/aliases into civilian group memberships, each born
     date-unverified (implied_from_title=true). Returns a list of GroupAffiliation dicts.
-    Does NOT assert anything as fact — these must be temporally validated."""
-    blob = _text_blob(person)
+    Does NOT assert anything as fact - these must be temporally validated.
+
+    Only the name/aliases are read; state and party need an explicit form ("Senator from West
+    Virginia", "(D-WV)", "Democrat of Georgia"). A title whose body can't be named (a governor
+    with no state) is skipped with a counted, actionable warning - never written with an
+    empty group."""
+    text = _title_text(person)
+    blob = text.lower()
     as_of = _source_year(person)
     out: List[Dict[str, Any]] = []
 
     def add(group: str, kind: str, source_title: str):
-        if not group:
-            return
-        if any(a.get("group", "").lower() == group.lower() for a in out):
+        if not group or any(a.get("group", "").lower() == group.lower() for a in out):
             return
         out.append(
             {
@@ -144,27 +168,34 @@ def derive_title_memberships(person: Dict) -> List[Dict[str, Any]]:
             }
         )
 
-    # Title-based groups
+    state = _find_state(text)
     for pattern, group, kind in _TITLE_GROUPS:
         m = re.search(pattern, blob)
-        if m:
-            add(group, kind, m.group(0))
-    # State ("from New Jersey" / "(NJ)")
-    for st in _US_STATES:
-        if re.search(rf"\b{re.escape(st)}\b", blob):
-            add(st.title(), "state", st)
-            break
-    else:
-        for abbr, full in _STATE_ABBR.items():
-            if re.search(rf"\b{abbr}\b", blob):
-                add(full, "state", abbr)
-                break
-    # Party
-    for key, party in _PARTIES.items():
-        if re.search(rf"\b{key}\b", blob):
-            add(party, "party", key)
-            break
+        if not m:
+            continue
+        name = _resolve_group(group, kind, m.group(0), state)
+        if not name:
+            _warn_unnamed_title(m.group(0))
+        add(name, kind, m.group(0))
+    if state:
+        add(state[0], "state", state[1])
+    party = _find_party(text)
+    if party:
+        add(party[0], "party", party[1])
     return out
+
+
+def _warn_unnamed_title(title: str) -> None:
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "title_memberships",
+        "unnamed_title_group",
+        key=(title,),
+        note=f"title '{title}' implies a body that the name/aliases do not identify (no state), "
+        "so no membership was written; add an explicit 'of <State>' alias if it matters",
+        title=title,
+    )
 
 
 def enrich_title_memberships(person: Dict) -> int:

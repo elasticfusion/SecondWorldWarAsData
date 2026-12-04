@@ -30,7 +30,8 @@ logger = logging.getLogger(__name__)
 def _source_award_citations(person_data: Dict[str, Any]) -> None:
     """Fill authoritative award citations + provenance for people in an award
     context, routed by AWARDING POWER through the YAML source registry
-    (config/award_sources.yaml). Opt-in via AWARD_CITATIONS_ENABLED (default off;
+    (config/award_sources.yaml). Opt-in via config ``enrichment.award_citations``
+    (default false; env AWARD_CITATIONS_ENABLED=true/false overrides;
     makes polite network calls). Behaviour:
 
       * each award routes to the record system of the power that issued it
@@ -42,19 +43,8 @@ def _source_award_citations(person_data: Dict[str, Any]) -> None:
 
     Fail-safe: any error leaves awards unchanged.
     """
-    import os
-
-    if os.getenv("AWARD_CITATIONS_ENABLED", "false").lower() != "true":
+    if not _award_citations_enabled():
         return
-    # THREAD-SAFETY (PR #640): this runs inside the per-person bounded-parallel
-    # enrichment worker (bio_enrich_parallel.prefetch_enrichment). The award
-    # fetch/preserve below writes primary-source pages + error records to
-    # storage (local/S3) via _award_storage()/_persist_award_errors — that write
-    # path is NOT verified thread-safe under parallel workers. It is OFF by
-    # default (opt-in via AWARD_CITATIONS_ENABLED), so the default parallel path
-    # never hits it; if you enable it, either confirm the storage backend is
-    # concurrency-safe or set concurrency.bio_enrichment_parallel=false to force
-    # the serial path first. Do not enable both without that review.
     try:
         from src.enrichment.award_registry import make_selector
         from src.enrichment.award_sources import (
@@ -142,6 +132,70 @@ def _persist_one_award_attempt(persist_sourcing_errors, storage, pid, pname, awa
         persist_sourcing_errors(storage, pid, pname, award.get("award", ""), attempts)
 
 
+_AWARD_STORAGE_LOCK_PREFIX = "award_storage"
+
+
+class _SerializedStorage:
+    """Storage wrapper that serializes access per PATH, so the bounded-parallel enrichment workers
+    (bio_enrich_parallel) cannot interleave on one key. The shared keys are the content-addressed
+    preserved pages (``award_sources/<source>/<sha>.<ext>``: two persons citing one page) and the
+    day-keyed error records (``award_sourcing_errors/<person>/<award>-<date>.json``). ``exists``,
+    ``write_bytes`` and ``write_json`` each take the path's lock on their own, so two writes to one
+    path never interleave their bytes and ``exists`` never sees a half-written file. Any other
+    method (reads) passes through unlocked. ``exists`` then ``write_bytes`` (preserve_page) is NOT
+    one locked check-then-write: two writers may both see "absent" and both write the same
+    content-addressed page, a duplicate write with the same result. Different paths never contend.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def _locked(self, path: str):
+        from src.utils.file_lock import _get_file_lock
+
+        return _get_file_lock(Path(_AWARD_STORAGE_LOCK_PREFIX) / str(path))
+
+    def exists(self, path: str) -> bool:
+        with self._locked(path):
+            return self._inner.exists(path)
+
+    def write_bytes(self, path: str, data: bytes) -> None:
+        with self._locked(path):
+            self._inner.write_bytes(path, data)
+
+    def write_json(self, path: str, data) -> None:
+        with self._locked(path):
+            self._inner.write_json(path, data)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _award_citations_enabled() -> bool:
+    """Award-citation sourcing switch: env AWARD_CITATIONS_ENABLED (true/false) when set, else
+    config ``enrichment.award_citations`` (default false). Same env-over-config order as the
+    other operator switches (e.g. WINDOW_PARAGRAPHS)."""
+    import os
+
+    env = os.getenv("AWARD_CITATIONS_ENABLED", "").strip().lower()
+    if env:
+        return env == "true"
+    try:
+        from src.utils.config import load_config
+
+        return bool((load_config().get("enrichment") or {}).get("award_citations"))
+    except Exception as e:  # noqa: BLE001 - a missing config means the default: off
+        observe_warn_counted(
+            "enrich_biographies",
+            "award_config_unreadable",
+            key=(type(e).__name__,),
+            error=str(e),
+            note="config.yaml could not be read, so award-citation sourcing stays OFF. Fix the "
+            "config file, or set AWARD_CITATIONS_ENABLED=true to force it on",
+        )
+        return False
+
+
 def _award_storage():
     """Build the storage backend for award-page preservation (local/S3) from config.
     Returns None on any failure (preservation is best-effort, never fatal)."""
@@ -153,7 +207,7 @@ def _award_storage():
 
         config = load_config()
         base = Path(os.getenv("AWARD_PAGES_DIR", "output"))
-        return create_storage(config, base)
+        return _SerializedStorage(create_storage(config, base))
     except Exception as e:  # noqa: BLE001
         logger.debug("award page storage unavailable (%s); pages not preserved", e)
         return None
@@ -1416,7 +1470,7 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
     person_data["enrichment_status"] = "enriched"
     person_data["last_enrichment_search"] = utc_today_iso()
 
-    # Authoritative award citations (opt-in via AWARD_CITATIONS_ENABLED). Fail-safe.
+    # Authoritative award citations (opt-in via enrichment.award_citations). Fail-safe.
     _source_award_citations(person_data)
 
     # Title/alias-implied civilian memberships (date-unverified; opt-in Grok temporal
@@ -2001,6 +2055,10 @@ def enrich_all_people(
     logger.info(
         "Enrichment complete: %d/%d people enriched", enriched, len(person_files)
     )
+    if _award_citations_enabled():
+        from src.enrichment.award_hall_of_valor import log_run_summary
+
+        log_run_summary()  # the run's Hall of Valor match counts (one line, not per person)
 
     return enriched
 

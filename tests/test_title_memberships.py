@@ -15,7 +15,8 @@ def _rep():
     return {
         "name": "John Smith",
         "biographical_profile": {
-            "biographical_details": "Representative John Smith from New Jersey, a Republican."
+            # WD3: only the title/alias text is read (not biographical_details), explicit forms.
+            "aliases": ["Representative John Smith (R-NJ)"],
         },
         "event_mentions": [{"date": "1943-06"}],
     }

@@ -3,7 +3,7 @@
 import json
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 import requests
 
@@ -60,14 +60,121 @@ Return JSON with:
 CRITICAL: Only include facts you are confident about. Use null for unknown fields.
 Return ONLY valid JSON, no markdown."""
 
-_CONTINENT_KEYWORDS = {
-    "Europe": ["Europe", "European"],
-    "Asia": ["Asia", "Asian"],
-    "Africa": ["Africa", "African"],
-    "North America": ["North America", "United States", "Canada", "Mexico"],
-    "South America": ["South America"],
-    "Oceania": ["Oceania", "Pacific", "Australia"],
+# --- Recognised countries (WWII-era names included) -> continent. A place's hierarchy.country must
+# be one of these; a region/province read from a Wikipedia category ("Normandy") is never a country,
+# and the continent is derived from the country, never from keywords in page text. ---
+_COUNTRIES_BY_CONTINENT: Dict[str, str] = {
+    "Europe": (
+        "Albania, Austria, Belgium, Bulgaria, Czechoslovakia, Czech Republic, Slovakia, Denmark, "
+        "Estonia, Finland, France, Germany, Greece, Hungary, Iceland, Ireland, Italy, Latvia, "
+        "Lithuania, Luxembourg, Malta, Monaco, Netherlands, Norway, Poland, Portugal, Romania, "
+        "San Marino, Soviet Union, Russia, Ukraine, Belarus, Spain, Sweden, Switzerland, "
+        "United Kingdom, Yugoslavia, Serbia, Croatia, Slovenia, Bosnia and Herzegovina, "
+        "Montenegro, North Macedonia, Liechtenstein, Andorra, Vatican City, Cyprus, Moldova, "
+        "Prussia"
+    ),
+    "Asia": (
+        "China, Japan, India, Burma, Thailand, Vietnam, Laos, Cambodia, Malaysia, Singapore, "
+        "Indonesia, Philippines, Korea, North Korea, South Korea, Mongolia, Iran, Iraq, Israel, "
+        "Syria, Lebanon, Jordan, Saudi Arabia, Turkey, Afghanistan, Pakistan, Bangladesh, "
+        "Sri Lanka, Nepal, Bhutan, Taiwan, Brunei, Yemen, Kuwait, Oman, Qatar, Bahrain, "
+        "United Arab Emirates, Georgia, Armenia, Azerbaijan, Kazakhstan, Uzbekistan, "
+        "Turkmenistan, Kyrgyzstan, Tajikistan, East Timor, Palestine, Hong Kong, Macau, "
+        # WWII-era names: stored as the source gives them (the schema has no modern-country field)
+        "Dutch East Indies, Netherlands East Indies, French Indochina, Siam, Ceylon, Persia, "
+        "Malaya, Manchukuo, Manchuria, British India, Transjordan"
+    ),
+    "Africa": (
+        "Egypt, Libya, Tunisia, Algeria, Morocco, Sudan, Ethiopia, Eritrea, Somalia, Kenya, "
+        "Tanzania, Uganda, South Africa, Namibia, Mozambique, Madagascar, Angola, Nigeria, "
+        "Ghana, Senegal, Mali, Niger, Chad, Cameroon, Liberia, Sierra Leone, Gambia, Zambia, "
+        "Zimbabwe, Botswana, Congo, Democratic Republic of the Congo, Ivory Coast, Guinea, "
+        "Mauritania, Djibouti, Rwanda, Burundi, Malawi, Gabon, Togo, Benin, "
+        "Anglo-Egyptian Sudan, French West Africa, Belgian Congo, Rhodesia, Southern Rhodesia, "
+        "Northern Rhodesia"
+    ),
+    "North America": (
+        "United States, Canada, Mexico, Cuba, Guatemala, Honduras, Nicaragua, Costa Rica, "
+        "Panama, El Salvador, Belize, Haiti, Dominican Republic, Jamaica, Bahamas, "
+        "Trinidad and Tobago, Barbados, Greenland, Newfoundland"
+    ),
+    "South America": (
+        "Brazil, Argentina, Chile, Peru, Colombia, Venezuela, Ecuador, Bolivia, Paraguay, "
+        "Uruguay, Guyana, Suriname"
+    ),
+    "Oceania": (
+        "Australia, New Zealand, Papua New Guinea, Fiji, Solomon Islands, Vanuatu, Samoa, Tonga, "
+        "Kiribati, Nauru, Palau, Micronesia, Marshall Islands, Tuvalu, New Caledonia, Guam"
+    ),
 }
+
+COUNTRY_CONTINENT: Dict[str, str] = {
+    name.strip(): continent
+    for continent, names in _COUNTRIES_BY_CONTINENT.items()
+    for name in names.split(",")
+}
+CONTINENTS = frozenset(_COUNTRIES_BY_CONTINENT)
+
+# alias (lower case) -> canonical name
+_COUNTRY_ALIASES: Dict[str, str] = {
+    "usa": "United States",
+    "us": "United States",
+    "u.s.": "United States",
+    "united states of america": "United States",
+    "uk": "United Kingdom",
+    "great britain": "United Kingdom",
+    "britain": "United Kingdom",
+    "england": "United Kingdom",
+    "scotland": "United Kingdom",
+    "wales": "United Kingdom",
+    "northern ireland": "United Kingdom",
+    "ussr": "Soviet Union",
+    "russian federation": "Russia",
+    "the netherlands": "Netherlands",
+    "holland": "Netherlands",
+    "deutschland": "Germany",
+    "nazi germany": "Germany",
+    "german reich": "Germany",
+    "west germany": "Germany",
+    "east germany": "Germany",
+    "myanmar": "Burma",
+    "republic of china": "China",
+    "people's republic of china": "China",
+    "czechia": "Czech Republic",
+    "türkiye": "Turkey",
+    "turkiye": "Turkey",
+    "the philippines": "Philippines",
+    "the bahamas": "Bahamas",
+    "the gambia": "Gambia",
+    "dr congo": "Democratic Republic of the Congo",
+    "cote d'ivoire": "Ivory Coast",
+    "côte d'ivoire": "Ivory Coast",
+    # variants of the WWII-era names (the historical name itself is a table entry)
+    "the dutch east indies": "Dutch East Indies",
+    "east indies": "Dutch East Indies",
+    "indochina": "French Indochina",
+    "french indo-china": "French Indochina",
+    "british raj": "British India",
+    "anglo egyptian sudan": "Anglo-Egyptian Sudan",
+    "anglo-egyptian sudan": "Anglo-Egyptian Sudan",
+    "kingdom of prussia": "Prussia",
+}
+_COUNTRY_LOWER: Dict[str, str] = {n.lower(): n for n in COUNTRY_CONTINENT}
+
+
+def canonical_country(text: object) -> Optional[str]:
+    """The canonical country for ``text`` (exact name or alias, case-insensitive), else None.
+    No substring matching: "Normandy" or "Geography of France" is not a country."""
+    if not isinstance(text, str):
+        return None
+    key = " ".join(text.split()).lower()
+    return _COUNTRY_LOWER.get(key) or _COUNTRY_ALIASES.get(key)
+
+
+def continent_of(country: object) -> Optional[str]:
+    """The continent of a recognised country, else None."""
+    name = canonical_country(country)
+    return COUNTRY_CONTINENT.get(name) if name else None
 
 
 def _build_wiki_place_result(name: str, page_data: dict) -> dict:
@@ -283,7 +390,12 @@ def _apply_place_wikipedia(place: dict, wiki_data: dict) -> None:
     # no longer needs a second Wikipedia call for it.
     hierarchy = wiki_data.get("hierarchy")
     if hierarchy:
-        _merge_hierarchy(place, hierarchy)
+        _merge_hierarchy(
+            place,
+            hierarchy,
+            source="wikipedia_category",
+            ref=wiki_data["wikipedia_url"],
+        )
 
 
 _TRANSIENT = (
@@ -362,53 +474,124 @@ def _matching_place_page(name: str, search_html: str) -> Optional[str]:
     return None
 
 
+_COUNTRY_CATEGORY_PREFIXES = (
+    "Cities in ",
+    "Towns in ",
+    "Villages in ",
+    "Populated places in ",
+    "Geography of ",
+)
+
+# Who said it, weakest first. A higher-trust source replaces a lower-trust one; a value with no
+# recorded source (older records) ranks below all of them.
+SOURCE_TRUST = {"wikipedia_category": 1, "grok": 2, "geocoder": 3}
+_PROVENANCE_KEY = "field_provenance"
+_GROK_ASKED_KEY = (
+    "grok_asked_at"  # date Grok last gave a clean answer (inside field_provenance)
+)
+
+
 def _parse_wiki_page(page: dict) -> dict:
-    """Extract hierarchy from Wikipedia page extract and categories."""
-    extract = page.get("extract", "")
+    """Hierarchy from Wikipedia page categories: the country only when a category names a
+    recognised country, and the continent derived from that country (never from keywords).
+    """
     cats = [c.get("title", "") for c in page.get("categories", [])]
-    cat_text = " ".join(cats)
-    combined = f"{extract} {cat_text}"
-
-    result: dict = {}
-
-    # Detect continent
-    for continent, keywords in _CONTINENT_KEYWORDS.items():
-        if any(kw in combined for kw in keywords):
-            result["continent"] = continent
-            break
-
-    # Extract country from categories like "Category:Cities in France"
-    result["country"] = _extract_country_from_cats(cats)
-
-    return result if result.get("continent") or result.get("country") else {}
+    country = _extract_country_from_cats(cats)
+    if not country:
+        return {}
+    result = {"country": country}
+    continent = COUNTRY_CONTINENT.get(country)
+    if continent:
+        result["continent"] = continent
+    return result
 
 
 def _extract_country_from_cats(cats: list) -> Optional[str]:
-    """Extract country name from Wikipedia categories."""
+    """The recognised country named by a category such as "Cities in France". A region or
+    province ("Geography of Normandy") is not a country and is skipped."""
     for cat in cats:
-        title = cat.replace("Category:", "")
-        for prefix in (
-            "Cities in ",
-            "Towns in ",
-            "Villages in ",
-            "Populated places in ",
-            "Geography of ",
-        ):
-            if prefix in title:
-                return title.split(prefix, 1)[1].split(",")[0].strip()
+        title = cat.replace("Category:", "").strip()
+        for prefix in _COUNTRY_CATEGORY_PREFIXES:
+            if title.startswith(prefix):
+                country = canonical_country(title[len(prefix) :].split(",")[0])
+                if country:
+                    return country
     return None
 
 
-def _merge_hierarchy(data, enrichment):
-    """Merge hierarchy fields from enrichment into data. Returns True if changed."""
+def _provenance_entry(source: str, ref: Optional[str]) -> dict:
+    entry: Dict[str, Any] = {"source": source, "date": utc_today_iso()}
+    if isinstance(ref, str) and ref:
+        entry["model" if source == "grok" else "source_url"] = ref
+    return entry
+
+
+def _trust_of(prov: dict, field: str) -> int:
+    entry = prov.get(field)
+    source = entry.get("source") if isinstance(entry, dict) else None
+    return SOURCE_TRUST.get(str(source), 0) if source else 0
+
+
+def _set_hierarchy_field(
+    hierarchy: dict, prov: dict, field: str, value: str, source: str, ref: Optional[str]
+) -> bool:
+    """Set ``field`` with provenance when empty, or when ``source`` outranks the one that wrote the
+    current value (the same value from a higher-trust source only upgrades the provenance).
+    """
+    old = hierarchy.get(field)
+    held = _trust_of(prov, field)
+    # a value with no recorded source (older record) is never overwritten: it may be curated
+    if old and (held == 0 or SOURCE_TRUST[source] <= held):
+        return False
+    if old == value and prov.get(field, {}).get("source") == source:
+        return False
+    hierarchy[field] = value
+    prov[field] = _provenance_entry(source, ref)
+    return True
+
+
+def _clean_hierarchy_values(enrichment: dict, source: str) -> dict:
+    """The enrichment's {continent, country, region}: country recognised, continent derived."""
+    out: Dict[str, str] = {}
+    raw_country = enrichment.get("country")
+    if raw_country:
+        country = canonical_country(raw_country)
+        if country:
+            out["country"] = country
+            out["continent"] = COUNTRY_CONTINENT[country]
+        else:
+            observe_warn_counted(
+                "places",
+                "hierarchy_country_unrecognised",
+                key=(source,),
+                note="a source named a place country that is not a recognised country (a region, "
+                "or a name missing from COUNTRY_CONTINENT in enrich_places.py); it was not "
+                "stored. Add the country to the table if it is a real WWII-era country",
+                source=source,
+                value=str(raw_country)[:60],
+            )
+    if "continent" not in out and enrichment.get("continent") in CONTINENTS:
+        out["continent"] = enrichment["continent"]
+    region = enrichment.get("region")
+    if isinstance(region, str) and region.strip():
+        out["region"] = region.strip()
+    return out
+
+
+def _merge_hierarchy(data, enrichment, source="grok", ref=None):
+    """Merge hierarchy fields from ``enrichment`` into ``data`` with per-field provenance
+    (``hierarchy.field_provenance``). A higher-trust source replaces a lower-trust value
+    (see SOURCE_TRUST); it is not first-writer-wins. Returns True if changed."""
     hierarchy = data.get("hierarchy") or {}
+    if not isinstance(hierarchy, dict):
+        return False
+    prov = hierarchy.get(_PROVENANCE_KEY)
+    prov = prov if isinstance(prov, dict) else {}
     changed = False
-    for field in ("continent", "country", "region"):
-        val = enrichment.get(field)
-        if val and not hierarchy.get(field):
-            hierarchy[field] = val
-            changed = True
+    for field, val in _clean_hierarchy_values(enrichment, source).items():
+        changed |= _set_hierarchy_field(hierarchy, prov, field, val, source, ref)
     if changed:
+        hierarchy[_PROVENANCE_KEY] = prov
         data["hierarchy"] = hierarchy
     return changed
 
@@ -431,11 +614,11 @@ def _merge_historical_names(data, enrichment):
     return changed
 
 
-def _apply_enrichment(data, enrichment):
+def _apply_enrichment(data, enrichment, model=None):
     """Apply enrichment data to place record."""
     if not isinstance(enrichment, dict):
         return False
-    h = _merge_hierarchy(data, enrichment)
+    h = _merge_hierarchy(data, enrichment, source="grok", ref=model)
     n = _merge_historical_names(data, enrichment)
     return h or n
 
@@ -443,17 +626,84 @@ def _apply_enrichment(data, enrichment):
 def _needs_enrichment(data):
     """Check if place still needs hierarchy enrichment."""
     hierarchy = data.get("hierarchy") or {}
-    return not (hierarchy.get("continent") and hierarchy.get("country"))
+    if not (hierarchy.get("continent") and hierarchy.get("country")):
+        return True
+    # A country that only a Wikipedia category guessed is asked of Grok once, so the better source
+    # can replace it. Values with no recorded source (older records) are not re-asked (cost).
+    prov = hierarchy.get(_PROVENANCE_KEY)
+    prov = prov if isinstance(prov, dict) else {}
+    if prov.get(_GROK_ASKED_KEY):
+        return (
+            False  # Grok answered once (even "unknown"): a clean answer is not re-asked
+        )
+    return 0 < _trust_of(prov, "country") < SOURCE_TRUST["grok"]
 
 
-def _try_grok(name, grok_client):
+def _stamp_grok_asked(data: dict) -> None:
+    """Record that Grok answered the hierarchy question (a clean answer, even an empty one), so
+    ``_needs_enrichment`` does not ask again every run. A transient error is not an answer and is
+    never stamped."""
+    hierarchy = data.get("hierarchy")
+    if hierarchy is None:
+        hierarchy = data["hierarchy"] = {}
+    if not isinstance(hierarchy, dict):
+        return
+    prov = hierarchy.get(_PROVENANCE_KEY)
+    if not isinstance(prov, dict):
+        prov = hierarchy[_PROVENANCE_KEY] = {}
+    prov[_GROK_ASKED_KEY] = utc_today_iso()
+
+
+def _alias_names(place: dict) -> str:
+    aliases = place.get("aliases") or place.get("historical_names")
+    if not isinstance(aliases, list):
+        return ""
+    names = [a.get("name") if isinstance(a, dict) else a for a in aliases]
+    return ", ".join(str(n) for n in names if n)[:200]
+
+
+def _context_bits(place: dict) -> list:
+    """Context lines for the prompt: map area, aliases, the current (unverified) hierarchy."""
+    from src.utils import geocode_context
+
+    bits = []
+    area = geocode_context.from_record(place)
+    if area:
+        bits.append(f"Expected area: {geocode_context.describe(area)}")
+    if _alias_names(place):
+        bits.append(f"Also known as: {_alias_names(place)}")
+    h = place.get("hierarchy")
+    known = (
+        {k: h[k] for k in ("continent", "country", "region") if h.get(k)}
+        if isinstance(h, dict)
+        else {}
+    )
+    if known:
+        bits.append(f"Unverified earlier guess (may be wrong): {known}")
+    return bits
+
+
+def _grok_prompt(name: str, place: Optional[dict]) -> str:
+    """The place-enrichment prompt: the bare name plus whatever context the record carries (map
+    geocode_context, aliases, current hierarchy), so a common name resolves to the right place.
+    """
+    prompt = PROMPT.format(name=name)
+    bits = _context_bits(place) if isinstance(place, dict) else []
+    if not bits:
+        return prompt
+    return prompt.replace(
+        "\nReturn JSON with:", "\n" + "\n".join(bits) + "\n\nReturn JSON with:", 1
+    )
+
+
+def _try_grok(name, grok_client, place=None):
     """Try Grok enrichment. Returns a dict, or None for a clean no-result.
 
     Raises on a TRANSIENT error (so the caller does not cache it as a durable
     'not_found'); BatchModeCollecting propagates separately as usual."""
     try:
         return grok_client.extract_json(
-            prompt=PROMPT.format(name=name),
+            prompt=_grok_prompt(name, place),
             use_cache=True,
             cache_type="place_enrichment",
         )
@@ -554,13 +804,19 @@ def _enrich_place_data(data, name, grok_client):
     entity should be retried next run)."""
     errored = False
     try:
-        enrichment = _try_grok(name, grok_client)
+        enrichment = _try_grok(name, grok_client, data)
     except BatchModeCollecting:
         raise
     except Exception:  # noqa: BLE001 - transient; already logged in _try_grok
         enrichment = None
         errored = True
-    changed = _apply_enrichment(data, enrichment) if enrichment else False
+    else:
+        _stamp_grok_asked(data)
+    changed = (
+        _apply_enrichment(data, enrichment, getattr(grok_client, "model", None))
+        if enrichment
+        else False
+    )
     # Wikipedia hierarchy parsing MOVED TO PHASE 2 (enrich_place_from_wikipedia parses the
     # {country, continent, region} hierarchy from the SAME Wikipedia fetch that gets the
     # descriptive URL/image). Phase 3 no longer makes a second Wikipedia call — it keeps

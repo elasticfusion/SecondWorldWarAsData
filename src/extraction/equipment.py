@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import re
 import threading
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -1414,23 +1415,63 @@ def _fuzzy_match_equipment(
     return None
 
 
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10}
+_ROMAN_TOKEN = re.compile(r"(?<![\w.])([IVX]{1,4})(?!\w)")
+# a model suffix glued to the number: the "A1" of "M4A1", the "A3E8" of "M4A3E8"
+_MODEL_SUFFIX = re.compile(r"(?<![\w])[A-Za-z]{0,3}\d+((?:[A-Z]\d*)+)(?![\w])")
+# "Ausf. D" / "Ausf G": the German variant letter (the letter is upper-case in the sources)
+_AUSF_LETTER = re.compile(
+    r"\bAusf(?:\.|uhrung|ührung)?\s*([A-Z]\d?)(?![\w])", re.IGNORECASE
+)
+
+
+def _roman_numbers(name: str) -> set:
+    """Roman-numeral tokens of ``name`` as numbers ("Panzer IV" -> {4}). Only upper-case standalone
+    I/V/X words count (a lower-case word never matches)."""
+    found = set()
+    for m in _ROMAN_TOKEN.finditer(name or ""):
+        token = m.group(1)
+        if not token:
+            continue
+        total = 0
+        for ch, nxt in zip(token, token[1:] + " "):
+            value = _ROMAN_VALUES[ch]
+            total += -value if _ROMAN_VALUES.get(nxt, 0) > value else value
+        found.add(total)
+    return found
+
+
+def _variant_tokens(name: str) -> set:
+    """Model-suffix / Ausf. letter tokens of ``name`` ({"A1"} for "M4A1", {"ausf:D"} for "Ausf. D")."""
+    tokens = {m.group(1) for m in _MODEL_SUFFIX.finditer(name or "")}
+    tokens |= {f"ausf:{m.group(1).upper()}" for m in _AUSF_LETTER.finditer(name or "")}
+    return tokens
+
+
 def _equipment_numeric_conflict(a: str, b: str) -> bool:
-    """True if two equipment names carry DIFFERENT numeric tokens (calibers/designations), which
-    means they are distinct equipment and must NOT be fuzzy-merged despite a high string ratio.
+    """True if two equipment names carry DIFFERENT designations, which means they are distinct
+    equipment and must NOT be fuzzy-merged despite a high string ratio.
 
-    "105-mm howitzer" vs "155-mm howitzer" -> {105} != {155} -> CONFLICT (block merge).
-    "M4 Sherman"      vs "M4A1 Sherman"    -> {4} vs {4,1}; 4 is shared and neither is a pure
-      disjoint caliber set -> NO conflict (legitimate variant, allow merge).
-    Rule: extract integer runs from each name; if BOTH have numbers and the sets are DISJOINT
-    (no shared number), they conflict. If one has no numbers, or they share a number, no conflict.
+    Three independent checks, any one blocks the merge:
+    * integers: "105-mm howitzer" vs "155-mm howitzer" -> {105} vs {155}, disjoint -> CONFLICT.
+      "M4 Sherman" vs "M4 Sherman (75mm)" share 4 -> no conflict. If one name has no numbers,
+      or they share a number, there is no conflict.
+    * roman numerals, compared as numbers: "Panzer IV" vs "Panzer VI", "Tiger I" vs "Tiger II"
+      -> CONFLICT; "Panzer IV" vs "PzKpfw IV" -> same {4} -> no conflict.
+    * model suffixes when BOTH names carry one: "M4A1" vs "M4A3" (A1 vs A3), "Ausf. D" vs
+      "Ausf. G" -> CONFLICT. "M4" vs "M4A1" (one bare) stays a legitimate variant: allowed.
     """
-    import re as _re
-
-    na = set(_re.findall(r"\d+", a or ""))
-    nb = set(_re.findall(r"\d+", b or ""))
-    if not na or not nb:
-        return False
-    return na.isdisjoint(nb)
+    na = set(re.findall(r"\d+", a or ""))
+    nb = set(re.findall(r"\d+", b or ""))
+    if na and nb and na.isdisjoint(nb):
+        return True
+    return any(
+        x and y and x != y
+        for x, y in (
+            (_roman_numbers(a), _roman_numbers(b)),
+            (_variant_tokens(a), _variant_tokens(b)),
+        )
+    )
 
 
 def _find_matching_equipment(

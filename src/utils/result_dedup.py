@@ -4,7 +4,7 @@ ONE function (`dedup_entity`) run at the central write path collapses duplicate 
 entries uniformly for every entity type — so "don't repeat JSON results" behaves
 identically everywhere, instead of ~20 enrichers each half-doing it.
 
-Identity = the SOURCE URL (clean_url), NOT the claim text: the same fact from two
+Identity = the SOURCE URL (clean_url: every query param kept except tracking ones), NOT the claim text: the same fact from two
 different URLs is TWO entries (corroboration preserved — the Churchill case); the SAME
 URL re-returned collapses to one. Mentions dedup on MentionID; free-form entries on a
 canonical hash.

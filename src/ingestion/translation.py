@@ -23,12 +23,15 @@ and orchestration here are unit-testable with a fake client and no network.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
+import os
 import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+from src.utils import item_attempts
 from src.utils.observe import observe_error, observe_warn_counted
 from src.utils.prompt_loader import get_system_prompt, render_prompt
 
@@ -102,6 +105,9 @@ _KNOWN_LANGUAGES |= {
     "simplified chinese",
     "traditional chinese",
 }
+
+
+_ATTEMPT_KIND = "translation"
 
 
 class TranslationRejected(RuntimeError):
@@ -352,8 +358,42 @@ def translate_markdown(
             len(chunk),
             source_language,
         )
-        out.append(_translate_chunk(chunk, source_language, grok, system, use_cache, 0))
+        out.append(_translate_tracked(chunk, source_language, grok, system, use_cache))
     return "\n\n".join(out)
+
+
+def _chunk_attempt_key(chunk: str) -> str:
+    """The held-item key of a chunk: the book (``BOOK_NAME``) + the chunk's text hash."""
+    digest = hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
+    return f"{os.environ.get('BOOK_NAME', '') or 'unknown'}/{digest}"
+
+
+def _translate_tracked(
+    chunk: str, language: str, grok, system: str, use_cache: bool
+) -> str:
+    """``_translate_chunk`` with the bounded-retry rule: a chunk rejected in
+    ``item_attempts.max_failed_runs`` runs is held for review (no more Grok calls until a person
+    releases it) and still raises :class:`TranslationRejected`, so the document stays deferred.
+    """
+    key = _chunk_attempt_key(chunk)
+    if item_attempts.is_held(_ATTEMPT_KIND, key):
+        logger.info("Translation chunk %s is held for review: not asked again", key)
+        raise TranslationRejected(
+            f"{len(chunk)}-char {language} chunk is held for review (failed repeatedly); "
+            f"release it with: python -m src.utils.item_attempts release {_ATTEMPT_KIND} {key}"
+        )
+    try:
+        answer = _translate_chunk(chunk, language, grok, system, use_cache, 0)
+    except TranslationRejected as e:
+        item_attempts.record_failure(
+            _ATTEMPT_KIND,
+            key,
+            str(e),
+            details={"book": key.split("/", 1)[0], "language": language},
+        )
+        raise
+    item_attempts.record_success(_ATTEMPT_KIND, key)
+    return answer
 
 
 def _has_method(grok, name: str) -> bool:

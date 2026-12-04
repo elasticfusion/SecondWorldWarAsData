@@ -11,6 +11,9 @@ change — the emitted keys/values are identical to the former inline dicts.
 
 import json
 import logging
+import os
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -18,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 from src.utils.clock import utc_now_iso_z
 from src.utils.ids import new_ulid
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
 
 
 def base_map_record(
@@ -295,45 +298,182 @@ def _sub_event_ids(references: list) -> set:
     return out
 
 
-def _resolve_entity_for_subevents(
-    entity_dir: Path, sub_event_ids: set, id_field: str, name_field: str
-) -> tuple:
-    """Find the FIRST entity whose event_mentions share any of the map's sub-events. Returns
-    (entity_id, name) or (None, None). Generic over places/dates/people_groups (reuses the
-    index.json + event_mentions[].Sub_eventID matching pattern). Read-only."""
-    index_path = entity_dir / "index.json"
-    if not index_path.exists() or not sub_event_ids:
-        return None, None
+# (entity dir, id_field, name_field) -> (index signature, {Sub_eventID: {entity id: name}}).
+# Built once per directory per run, not once per map; rebuilt when the directory signature changes
+# (see _directory_signature). Entries are (signature, index, last checked, monotonic).
+_SUBEVENT_INDEX_CACHE: Dict[tuple, tuple] = {}
+_SUBEVENT_INDEX_LOCK = threading.Lock()
+
+
+def reset_subevent_index_cache() -> None:
+    """Forget the cached sub-event -> entity indexes (a new run, or a test)."""
+    with _SUBEVENT_INDEX_LOCK:
+        _SUBEVENT_INDEX_CACHE.clear()
+
+
+def _index_unreadable(entity_dir: Path, exc: Exception) -> None:
+    observe_warn_counted(
+        "maps",
+        "link_index_unreadable",
+        key=(entity_dir.name, type(exc).__name__),
+        note=f"the {entity_dir.name} index.json is unreadable, so maps get no {entity_dir.name} "
+        "link this run; repair or restore it and re-run the map link step",
+        directory=entity_dir.name,
+        error=type(exc).__name__,
+    )
+
+
+def _build_subevent_index(
+    entity_dir: Path, index_path: Path, id_field: str, name_field: str
+) -> Dict[str, Dict[str, Any]]:
+    """{Sub_eventID: {entity id: name}} over every entity the directory's index.json lists."""
     try:
         index = json.loads(index_path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 - a corrupt index yields no link, not a crash
-        return None, None
+        files = list(index.values())
+    except (OSError, ValueError, AttributeError) as e:
+        _index_unreadable(entity_dir, e)
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for fname in files:
+        rec = _read_entity(entity_dir, fname)
+        if not rec:
+            continue
+        ent_id = rec.get(id_field)
+        if not ent_id:
+            continue
+        for m in rec.get("event_mentions") or []:
+            sid = m.get("Sub_eventID") if isinstance(m, dict) else None
+            if sid:
+                out.setdefault(sid, {})[ent_id] = rec.get(name_field)
+    return out
+
+
+def _read_entity(entity_dir: Path, fname: Any) -> Optional[Dict[str, Any]]:
+    """One entity record named by an index value, or None (missing, refused or unreadable)."""
     from src.extraction.batch_parallel import _contained_entity_path
 
-    for fname in index.values():
-        # Containment + basename strip (parity with the map read-path hardening): a poisoned index
-        # value (traversal/absolute/symlink-escape) is refused, not followed. index values are
-        # pipeline-written basenames today; this is defense-in-depth consistency.
-        f = _contained_entity_path(entity_dir, Path(str(fname)).name)
-        if f is None or not f.exists():
-            continue
-        try:
-            rec = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            continue
-        for m in rec.get("event_mentions", []):
-            if m.get("Sub_eventID") in sub_event_ids:
-                return rec.get(id_field), rec.get(name_field)
-    return None, None
+    # Containment + basename strip: a poisoned index value (traversal/absolute/symlink-escape)
+    # is refused, not followed.
+    f = _contained_entity_path(entity_dir, Path(str(fname)).name)
+    if f is None or not f.exists():
+        return None
+    try:
+        rec = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        _index_unreadable(entity_dir, e)
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+# The directory signature (a stat of every entity file) is re-checked at most this often per
+# directory: new event_mentions written to an existing entity file during a long run are picked up
+# within this many seconds, while a batch of maps costs one scan, not one per map. The cache is
+# per process, so a new phase run (a new process) always starts empty.
+_SIGNATURE_RECHECK_SECONDS = 30.0
+
+
+def _directory_signature(entity_dir: Path, index_path: Path) -> Optional[tuple]:
+    """(index.json mtime/size, entity file count, max entity mtime): changes when an entity file
+    is added, removed or rewritten in place. None when there is no index.json."""
+    try:
+        st = index_path.stat()
+        newest, count = 0, 0
+        with os.scandir(entity_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".json") and entry.name != "index.json":
+                    count += 1
+                    newest = max(newest, entry.stat().st_mtime_ns)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, count, newest)
+
+
+def _subevent_index(
+    entity_dir: Path, id_field: str, name_field: str
+) -> Dict[str, Dict[str, Any]]:
+    """The cached sub-event -> entity index of one entity directory ({} when it has none)."""
+    index_path = entity_dir / "index.json"
+    key = (str(entity_dir), id_field, name_field)
+    with _SUBEVENT_INDEX_LOCK:
+        hit = _SUBEVENT_INDEX_CACHE.get(key)
+        if hit and time.monotonic() - hit[2] < _SIGNATURE_RECHECK_SECONDS:
+            return hit[1]
+    sig = _directory_signature(entity_dir, index_path)
+    if sig is None:
+        return {}
+    if hit and hit[0] == sig:
+        built = hit[1]
+    else:
+        built = _build_subevent_index(entity_dir, index_path, id_field, name_field)
+    with _SUBEVENT_INDEX_LOCK:
+        _SUBEVENT_INDEX_CACHE[key] = (sig, built, time.monotonic())
+    return built
+
+
+def _named_among(cands: Dict[str, Any], names: list) -> Dict[str, Any]:
+    """The candidates whose name is one of ``names`` (case-insensitive)."""
+    wanted = {str(n).strip().lower() for n in names if n}
+    return {
+        i: n
+        for i, n in cands.items()
+        if isinstance(n, str) and n.strip().lower() in wanted
+    }
+
+
+def _resolve_entity_for_subevents(
+    entity_dir: Path,
+    sub_event_ids: set,
+    id_field: str,
+    name_field: str,
+    prefer_names: Optional[list] = None,
+) -> tuple:
+    """The entity whose event_mentions share the map's sub-events: (entity_id, name), or
+    (None, None). Linked only when exactly ONE entity matches; several are ambiguous and counted
+    (never the first one found). ``prefer_names`` (the places/names the map itself depicts) narrows
+    several candidates to the one whose name is among them. Generic over places/dates/people_groups.
+    Read-only; the directory is indexed once per run (``_subevent_index``)."""
+    if not sub_event_ids:
+        return None, None
+    by_sub = _subevent_index(entity_dir, id_field, name_field)
+    cands: Dict[str, Any] = {}
+    for sid in sub_event_ids:
+        cands.update(by_sub.get(sid, {}))
+    if len(cands) > 1 and prefer_names:
+        cands = _named_among(cands, prefer_names)
+    if len(cands) > 1:
+        observe_warn_counted(
+            "maps",
+            "link_ambiguous",
+            key=(entity_dir.name,),
+            note=f"several {entity_dir.name} share this map's sub-events and the map names none "
+            "of them as depicted, so no link was stamped; link it by hand or read the map's "
+            "depicted places (map vision) and re-run the map link step",
+            directory=entity_dir.name,
+            candidates=len(cands),
+        )
+        return None, None
+    if not cands:
+        return None, None
+    ((ent_id, name),) = cands.items()
+    return ent_id, name
+
+
+def _depicted_places(record: Dict[str, Any]) -> list:
+    """The place names the map itself depicts (map vision ``depicted.places``), else []."""
+    depicted = record.get("depicted")
+    places = depicted.get("places") if isinstance(depicted, dict) else None
+    return [p for p in places if isinstance(p, str)] if isinstance(places, list) else []
 
 
 def link_map_entities(
     record: Dict[str, Any],
     output_root: Path,
 ) -> None:
-    """Step 5c-i — stamp Place/Date/Organization links onto a Map record from its reference-footprint
+    """Step 5c-i - stamp Place/Date/Organization links onto a Map record from its reference-footprint
     sub-events (deterministic, no Grok). Mutates `record` in place. Only fills a link that is
-    currently empty (idempotent on re-run). OBSERV maps.linked with the dimensions resolved.
+    currently empty (idempotent on re-run), and only when ONE entity matches the footprint (or the
+    map's own depicted places pick one); ambiguous matches are counted, not guessed. OBSERV
+    maps.linked with the dimensions resolved.
     """
     sids = _sub_event_ids(record.get("references") or [])
     if not sids:
@@ -341,7 +481,11 @@ def link_map_entities(
     linked = []
     if not record.get("PlaceMentionID"):
         pid, pname = _resolve_entity_for_subevents(
-            output_root / "places", sids, "PlaceID", "current_name"
+            output_root / "places",
+            sids,
+            "PlaceID",
+            "current_name",
+            prefer_names=_depicted_places(record),
         )
         if pid:
             record["PlaceMentionID"], record["place_name"] = pid, pname

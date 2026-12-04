@@ -296,7 +296,8 @@ def test_openserp_drivers_search_every_entity_then_raise_once(
 def test_a_queued_license_check_does_not_reject_the_map(monkeypatch):
     from src.extraction import openserp_maps as om
 
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
+    monkeypatch.setattr(om, "_cached_verdict", lambda site: None)
     monkeypatch.setattr(
         om, "_find_license_text", lambda *a, **k: ("t" * 200, "https://x.org/l")
     )

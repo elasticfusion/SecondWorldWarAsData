@@ -143,7 +143,9 @@ def find_or_create_date(mention: Dict[str, Any], dates_dir: Path) -> Path:
 
     m = _usable_date_mention(mention)
     dates_dir.mkdir(parents=True, exist_ok=True)
-    key = _normalize_date_key(m["date_start"], m.get("time_start"))
+    key = _normalize_date_key(
+        m["date_start"], m.get("time_start"), m.get("date_end"), m.get("time_end")
+    )
     with locked_json(dates_dir / "index.json") as (disk_index, save):
         existing = disk_index.get(key)
         if existing and (dates_dir / existing).exists():
@@ -188,7 +190,7 @@ def find_or_create_group(
     an unusable group or past the creation cap."""
     from src.extraction.people_groups import _save_group
     from src.utils.entity_records import load_json_index_keys
-    from src.utils.text_utils import normalize_name
+    from src.utils.text_utils import require_name_key
 
     if not isinstance(group, dict):
         raise ValueError("a group must be an object")
@@ -201,9 +203,10 @@ def find_or_create_group(
         if isinstance(m, dict)
     ]
     groups_dir.mkdir(parents=True, exist_ok=True)
-    known = normalize_name(record["group_name"]) in load_json_index_keys(
-        groups_dir / "index.json"
-    )
+    name_key = require_name_key(record["group_name"], "entity_writers", "group")
+    if not name_key:
+        raise ValueError("a group name needs at least one letter or digit")
+    known = name_key in load_json_index_keys(groups_dir / "index.json")
     _count_creation("people_groups", not known)
     if not known:
         _enrich_new_group(record)

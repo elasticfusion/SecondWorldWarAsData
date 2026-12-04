@@ -190,11 +190,21 @@ class G:
         return self.answer
 
 
+@pytest.fixture(autouse=True)
+def _verdict_cache(monkeypatch):
+    """The per-site verdict cache is a dict (never the real search cache)."""
+    store = {}
+    monkeypatch.setattr(om, "_cached_verdict", lambda site: store.get(site))
+    monkeypatch.setattr(
+        om, "_store_verdict", lambda site, v: store.__setitem__(site, v)
+    )
+    return store
+
+
 @pytest.fixture
 def blacklist(monkeypatch):
-    calls = []
-    monkeypatch.setattr(om, "_add_to_blacklist", lambda d, u="": calls.append(d))
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
+    calls = []  # the blacklist file is never written any more: stays empty
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
     monkeypatch.setattr(
         om, "_find_license_text", lambda *a, **k: ("t" * 200, "https://x.org/l")
     )
@@ -206,16 +216,18 @@ def _check(answer):
 
 
 def test_license_allowed_true_is_allowed(blacklist):
-    assert _check({"non_commercial_allowed": True, "license": "CC0"}) == (
-        True,
-        "https://x.org/m",
-    )
+    v = _check({"non_commercial_allowed": True, "license": "CC0"})
+    assert v["allowed"] is True and v["license"] == "CC0"
+    assert v["terms_url"] == "https://x.org/l"
     assert blacklist == []
 
 
-def test_license_allowed_false_is_rejected_and_blacklisted(blacklist):
-    assert _check({"non_commercial_allowed": False, "reason": "no"})[0] is False
-    assert blacklist == ["x.org"]
+def test_license_allowed_false_is_rejected_and_cached_not_blacklisted(
+    blacklist, _verdict_cache
+):
+    v = _check({"non_commercial_allowed": False, "reason": "no"})
+    assert v["allowed"] is False and v["reason"] == "no"
+    assert _verdict_cache["x.org"] == v and blacklist == []
 
 
 @pytest.mark.parametrize(
@@ -238,7 +250,7 @@ def test_license_grok_error_is_unknown_not_blacklisted(blacklist, exc):
 def test_unfetchable_terms_page_is_unknown(monkeypatch):
     import src.utils.url_hygiene as uh
 
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
     monkeypatch.setattr(uh, "safe_get", lambda *a, **k: None)
     with pytest.raises(VerificationUnavailable):
         om._check_license_terms("https://x.org/m", G({}))
@@ -251,12 +263,11 @@ def test_fetched_page_without_license_text_is_still_assumed_allowed(monkeypatch)
         status_code = 200
         text = "<html>hello</html>"
 
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
     monkeypatch.setattr(uh, "safe_get", lambda *a, **k: R())
-    assert om._check_license_terms("https://x.org/m", G({})) == (
-        True,
-        "https://x.org/m",
-    )
+    v = om._check_license_terms("https://x.org/m", G({}))
+    assert v["allowed"] is True and v["license"].startswith("Public Domain (assumed")
+    assert v["terms_url"] == "https://x.org/terms"
 
 
 def test_judge_lets_unknown_propagate_not_reject(monkeypatch):
@@ -343,11 +354,12 @@ def test_host_gate_classifies(monkeypatch):
     import src.utils.url_hygiene as uh
 
     monkeypatch.undo()  # drop the autouse stub: exercise the real gate offline
-    monkeypatch.setattr(uh, "resolved_host_is_safe", lambda h: ["1.2.3.4"])
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("1.2.3.4", 0))]
+    )
     assert sem._host_gate("https://x.org/") == "ok"
     assert sem._host_gate("ftp://x.org/") == "blocked"
     assert sem._host_gate("http://127.0.0.1/") == "blocked"
-    monkeypatch.setattr(uh, "resolved_host_is_safe", lambda h: None)
 
     def gai(code):
         def f(*a, **k):
@@ -368,24 +380,20 @@ def test_host_gate_classifies(monkeypatch):
 @pytest.mark.parametrize("code", [403, 404])
 def test_unreadable_terms_page_is_rejected_not_public_domain(monkeypatch, code):
     _serve(monkeypatch, Resp(code))
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
-    monkeypatch.setattr(om, "_add_to_blacklist", lambda *a: pytest.fail("blacklisted"))
-    assert om._check_license_terms("https://x.org/m", G({})) == (
-        False,
-        "https://x.org/m",
-    )
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
+    assert om._check_license_terms("https://x.org/m", G({}))["allowed"] is False
 
 
 def test_blocked_terms_host_is_rejected(monkeypatch):
     monkeypatch.setattr(sem, "_host_gate", lambda url: "blocked")
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
-    assert om._check_license_terms("https://x.org/m", G({}))[0] is False
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
+    assert om._check_license_terms("https://x.org/m", G({}))["allowed"] is False
 
 
 @pytest.mark.parametrize("code", [429, 503])
 def test_transient_terms_page_is_unknown(monkeypatch, code):
     _serve(monkeypatch, Resp(code))
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
     with pytest.raises(VerificationUnavailable):
         om._check_license_terms("https://x.org/m", G({}))
 
@@ -416,43 +424,6 @@ def test_license_prompt_template_marks_page_untrusted():
     t = load_prompt("license_check")
     assert "UNTRUSTED" in t["system_prompt"]
     assert "<<<PAGE" in t["prompt_template"] and "PAGE>>>" in t["prompt_template"]
-
-
-# --- blacklist injection (finding 4) ----------------------------------------------------------
-
-
-@pytest.fixture
-def bl_file(tmp_path, monkeypatch):
-    (tmp_path / "config").mkdir()
-    f = tmp_path / "config" / "domain_blacklist.yaml"
-    f.write_text("blacklist:\n- a.org\nsource_material_paths:\n- p\n")
-    monkeypatch.chdir(tmp_path)
-    return f
-
-
-def test_blacklist_strips_newlines_from_url_comment(bl_file):
-    om._add_to_blacklist("evil.org", "https://evil.org/\n- injected.com\r\nx: y")
-    lines = bl_file.read_text().splitlines()
-    assert "- evil.org" in lines and "- injected.com" not in lines
-    assert not any(ln.startswith("x:") for ln in lines)
-    import yaml
-
-    assert "injected.com" not in yaml.safe_load(bl_file.read_text())["blacklist"]
-
-
-@pytest.mark.parametrize(
-    "domain",
-    ["evil.org\n- injected.com", "a b.org", "x.org/../y", "", "-.org", "e\x00.org"],
-)
-def test_blacklist_refuses_a_non_hostname(bl_file, domain):
-    before = bl_file.read_text()
-    om._add_to_blacklist(domain, "https://x.org/")
-    assert bl_file.read_text() == before
-
-
-def test_blacklist_accepts_hostname_with_port_and_case(bl_file):
-    om._add_to_blacklist("Evil.Org:8080", "https://evil.org/")
-    assert "- evil.org\n" in bl_file.read_text()
 
 
 # --- licence page fetches: a transient failure is UNKNOWN, never "assume public domain" -------
@@ -511,20 +482,17 @@ def test_common_paths_404_is_a_real_absence_and_200_is_found(monkeypatch):
 
 
 def test_licence_page_timeout_never_assumes_public_domain(monkeypatch):
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
     _fetch(monkeypatch, _timeout)
     with pytest.raises(VerificationUnavailable):
         om._check_license_terms("https://x.org/m", object())
 
 
 def test_answered_pages_without_licence_text_still_assume_public_domain(monkeypatch):
-    monkeypatch.setattr(om, "_is_trusted_domain", lambda d: False)
+    monkeypatch.setattr(om, "_is_government_host", lambda d: False)
     _fetch(monkeypatch, lambda *a, **k: _Page(200, "<html>hello</html>"))
     monkeypatch.setattr(om, "_extract_footer_license", lambda h: "")
-    assert om._check_license_terms("https://x.org/m", object()) == (
-        True,
-        "https://x.org/m",
-    )
+    assert om._check_license_terms("https://x.org/m", object())["allowed"] is True
 
 
 class Evictable(G):
@@ -541,9 +509,6 @@ class Evictable(G):
     "bad", [{"license": "x"}, {"non_commercial_allowed": "yes"}, None]
 )
 def test_licence_answer_without_boolean_is_unknown_and_evicted(monkeypatch, bad):
-    monkeypatch.setattr(
-        om, "_add_to_blacklist", lambda *a, **k: pytest.fail("blacklisted")
-    )
     client = Evictable(bad)
     with pytest.raises(VerificationUnavailable):
         om._analyze_license_with_grok("x.org", "https://x.org/m", "t" * 200, client)
@@ -553,16 +518,13 @@ def test_licence_answer_without_boolean_is_unknown_and_evicted(monkeypatch, bad)
 
 
 def test_usable_licence_answer_is_not_evicted(monkeypatch):
-    monkeypatch.setattr(om, "_add_to_blacklist", lambda *a, **k: None)
     for answer, expected in (
         ({"non_commercial_allowed": True}, True),
         ({"non_commercial_allowed": False}, False),
     ):
         client = Evictable(answer)
-        assert (
-            om._analyze_license_with_grok("x.org", "https://x.org/m", "t", client)[0]
-            is expected
-        )
+        v = om._analyze_license_with_grok("x.org", "https://x.org/m", "t", client)
+        assert v["allowed"] is expected
         assert not client.discarded
 
 

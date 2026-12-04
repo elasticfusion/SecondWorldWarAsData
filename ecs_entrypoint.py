@@ -23,6 +23,7 @@ from src.utils.aws_clients import (
     is_s3_not_found,
 )
 from src.utils.file_lock import is_local_artifact
+from src.utils import item_attempts
 from src.utils.observe import (
     observe,
     observe_alert,
@@ -1982,6 +1983,9 @@ def _prepare_task(phase_script: str) -> None:
         phase_script
     )  # the trigger's lock for this launch: refreshed, freed exactly
     WORKDIR.mkdir(parents=True, exist_ok=True)
+    # a new phase run: failures of held-item kinds count once per run (inherited by the child)
+    os.environ["ITEM_ATTEMPTS_RUN_ID"] = item_attempts.new_run_id()
+    item_attempts.reset_run_state()
     # structured logging context (entrypoint + BackgroundSync threads)
     os.environ["PIPELINE_PHASE"] = phase_name
     _ensure_nat_if_needed(phase_script)
@@ -4194,6 +4198,7 @@ def _wait_for_sources(book: str) -> bool:
         now = time.time()
         since = source_outages.record(table, run, now)
         source_outages.alert_long_outages(table, since, book, now)
+        down = source_outages.hold_sources(table, since, book, now)  # not the stopped
         if not down:
             return False
         names = ", ".join(source_outages.SOURCES[s] for s in down)

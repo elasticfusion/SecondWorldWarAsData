@@ -1064,7 +1064,9 @@ def _in_copyright(entry: Dict) -> bool:
         return cc.certainly_protected(
             cc.parse_year(citation.get("publication_date")),
             cc.parse_year(citation.get("author_death_date")),
-            citation.get("publication_country") or "USA",
+            citation.get(
+                "publication_country"
+            ),  # no default: an unknown country decides nothing
         )
     except Exception as e:  # noqa: BLE001 - unknown: searched, like an unknown status
         logger.warning(
@@ -1929,7 +1931,8 @@ def _search_openserp_archive(
 
 def _openserp_fetch_results(session, openserp_url, query) -> Optional[list]:
     """One OpenSERP query: the result list on HTTP 200, [] (a genuine miss) on a permanent 4xx,
-    None on 429 / 5xx (OpenSERP did not answer). A connection /
+    None on 429 / 5xx / 401 / 403 (OpenSERP did not answer; 401/403 from OUR OpenSERP is a
+    misconfiguration, an outage and never "no results"). A connection /
     timeout / unreadable-body failure raises _OpenSerpTransportError (OpenSERP only)."""
     from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
 
@@ -1953,6 +1956,18 @@ def _openserp_fetch_results(session, openserp_url, query) -> Optional[list]:
         code = resp.status_code
         if code == 429 or code >= 500:
             return None  # OpenSERP / its engines did not answer: a failure, retried next run
+        if code in (401, 403):
+            observe_warn_counted(
+                "bib",
+                "openserp_auth_refused",
+                key=(code,),
+                note=f"our OpenSERP service answered HTTP {code} (refused the request): "
+                "treated as an outage, the citations are searched again on the next run. "
+                "Check the OpenSERP service's auth / access settings and the pipeline's "
+                "openserp_url",
+                http_status=code,
+            )
+            return None
         if code != 200:
             # a permanent 4xx (e.g. 400 for an odd query) is OpenSERP's answer for THIS query:
             # a genuine miss, not an outage (no breaker count, no service_outage)

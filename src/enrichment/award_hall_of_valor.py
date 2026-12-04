@@ -23,17 +23,50 @@ import hashlib
 import logging
 import re
 import threading
-import time
+from collections import Counter
 from html import unescape
 from pathlib import Path
 from typing import Any, List, Optional
+from urllib.parse import quote_plus
 
 from src.enrichment.award_sources import AwardCitation, today_iso
 from src.enrichment.award_polite_source import PoliteSource
+from src.utils.file_lock import _get_file_lock
+from src.utils.observe import observe_warn_counted
+from src.utils.text_utils import normalize_name
 
 logger = logging.getLogger(__name__)
 
 _BASE = "https://valor.militarytimes.com"
+
+# Run summary. A surname search returns many people who are not the one queried, so a rejected
+# page is the normal outcome, not an alert: it is counted here and reported once per run.
+_run_counts: Counter = Counter()
+_run_counts_lock = threading.Lock()
+
+
+def _count(event: str) -> None:
+    with _run_counts_lock:
+        _run_counts[event] += 1
+
+
+def run_summary(reset: bool = False) -> dict:
+    """{event: count} for this run (``name_not_verified`` = pages of a different person rejected).
+    The phase logs it once at its end; ``reset`` starts the next run."""
+    with _run_counts_lock:
+        out = dict(_run_counts)
+        if reset:
+            _run_counts.clear()
+    return out
+
+
+def log_run_summary(reset: bool = True) -> dict:
+    """Log the run summary at INFO (nothing when empty) and return it."""
+    out = run_summary(reset=reset)
+    if out:
+        logger.info("Hall of Valor run summary: %s", out)
+    return out
+
 
 # Normalize common award-name variants so an entity's award string matches the
 # site's award labels.
@@ -84,10 +117,16 @@ class HallOfValorSource(PoliteSource):
         self._extra_headers = extra_headers
 
     def _get(self, url: str) -> Optional[str]:
-        return self.polite_get(url, extra_headers=self._extra_headers)
+        # One fetch per URL at a time: the on-disk cache file is written non-atomically by
+        # PoliteSource, so a second worker thread asking for the same URL (e.g. a search page for a
+        # shared surname) could read a half-written cache file. Holding a per-URL lock makes the
+        # second caller wait and then hit the finished cache (also saves the duplicate request).
+        key = Path("hall_of_valor_url") / hashlib.sha256(url.encode()).hexdigest()
+        with _get_file_lock(key):
+            return self.polite_get(url, extra_headers=self._extra_headers)
 
     def _recipient_urls(self, name: str) -> List[str]:
-        html = self._get(f"{_BASE}/?s={name.replace(' ', '+')}")
+        html = self._get(f"{_BASE}/?s={quote_plus(name)}")
         if not html:
             return []
         urls = re.findall(
@@ -108,8 +147,27 @@ class HallOfValorSource(PoliteSource):
     ) -> List[AwardCitation]:
         """Build matching AwardCitations from one recipient page (name/award/WWII filtered)."""
         page_name = self._page_name(html)
-        if page_name and not _names_match(want_name, _norm(page_name)):
-            return []  # wrong recipient — do not attach
+        if not page_name:
+            _count("page_name_missing")
+            observe_warn_counted(
+                "award_hall_of_valor",
+                "page_name_missing",
+                key=("no_title",),
+                url=url,
+                note="A Hall of Valor recipient page has no parsable <title>, so the recipient "
+                "cannot be verified and no citation was attached. The page layout may have "
+                "changed: compare the page with _page_name() and fix the title pattern",
+            )
+            return []
+        if not _names_match(want_name, page_name):
+            _count("name_not_verified")
+            logger.debug(
+                "Hall of Valor page %s is %r, not a full-name match for %r: not attached",
+                url,
+                page_name,
+                want_name,
+            )
+            return []  # wrong/unverifiable recipient: do not attach
         results: List[AwardCitation] = []
         for award_name, citation in self._parse_awards(html):
             if want_award and _canonical_award(award_name) != want_award:
@@ -125,7 +183,8 @@ class HallOfValorSource(PoliteSource):
                     source_url=url,
                     retrieved_date=today_iso(),
                     award=_canonical_award(award_name),
-                    # Name matched the recipient page + (optional) award matched.
+                    # Full-name match with the recipient page (see _names_match) +
+                    # (optional) award matched.
                     verified=True,
                 )
             )
@@ -133,7 +192,7 @@ class HallOfValorSource(PoliteSource):
 
     def lookup(self, person_name: str, award_hint: str = "") -> List[AwardCitation]:
         want_award = _canonical_award(award_hint) if award_hint else ""
-        want_name = _norm(person_name)
+        want_name = person_name
         results: List[AwardCitation] = []
         for url in self._recipient_urls(person_name):
             html = self._get(url)
@@ -212,12 +271,55 @@ def _extract_citation(prose: str) -> str:
     return prose[begin:][:4000].strip()
 
 
-def _names_match(a: str, b: str) -> bool:
-    """Conservative name match between the queried name and the page name."""
-    if not a or not b:
-        return False
-    if a == b:
+_RANKS = frozenset(
+    "general lieutenant colonel major captain sergeant corporal private admiral commander "
+    "ensign seaman lt gen col maj capt sgt cpl pfc pvt adm cdr ltjg lt. gen. col. maj. capt. "
+    "brigadier field marshal first second staff master technical chief petty officer "
+    "warrant sergeant-major mr dr".split()
+)
+_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
+
+
+def _name_parts(name: str) -> Optional[tuple]:
+    """(first, middles, last, suffix) of a normalised name with leading ranks stripped, or
+    None when fewer than two name tokens remain (a single token cannot be a full name).
+    """
+    toks = normalize_name(name or "").split()
+    suffix = ""
+    if toks and toks[-1] in _SUFFIXES:
+        suffix = toks.pop()
+    while len(toks) > 2 and toks[0] in _RANKS:
+        toks.pop(0)
+    if len(toks) < 2:
+        return None
+    return toks[0], toks[1:-1], toks[-1], suffix
+
+
+def _middles_consistent(ma: list, mb: list) -> bool:
+    """Middle names agree when either side has none, or when each pair of middle tokens is equal
+    or one is the initial of the other. Differing middles (John A. Smith vs John B. Smith) are
+    different people."""
+    if not ma or not mb:
         return True
-    pa, pb = a.split(), b.split()
-    # last name equal + first initial equal
-    return bool(pa and pb and pa[-1] == pb[-1] and pa[0][:1] == pb[0][:1])
+    return all(
+        x == y or x[:1] == y[:1] and 1 in (len(x), len(y)) for x, y in zip(ma, mb)
+    )
+
+
+def _names_match(a: str, b: str) -> bool:
+    """FULL-name match between the queried name and the recipient page name.
+
+    Rule (normalised via normalize_name, leading ranks stripped): first name and surname must be
+    equal in FULL (an initial is never enough, so "A. Murphy" != "Audie Murphy"); middle names
+    must be consistent when both sides have one (equal, or one is the other's initial) and
+    are ignored when only one side has one; a Jr/Sr/III suffix must agree when both have one.
+    Same surname + same first initial is NOT a match: that attached another person's citation.
+    """
+    pa, pb = _name_parts(a), _name_parts(b)
+    if pa is None or pb is None:
+        return False
+    if pa[0] != pb[0] or pa[2] != pb[2]:
+        return False
+    if pa[3] and pb[3] and pa[3] != pb[3]:
+        return False
+    return _middles_consistent(pa[1], pb[1])

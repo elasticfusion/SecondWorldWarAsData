@@ -88,7 +88,7 @@ def test_openserp_in_source_outages():
     table.get_item.return_value = {}
     since = source_outages.record(table, {"down": ["openserp"], "answered": []}, 100.0)
     assert since == {"openserp": 100.0}
-    assert table.put_item.call_args.kwargs["Item"]["cache_key"] == (
+    assert table.update_item.call_args.kwargs["Key"]["cache_key"] == (
         "source_outage#openserp"
     )
     table.reset_mock()

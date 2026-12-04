@@ -28,29 +28,67 @@ logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = ("http", "https")
 
-# Query params that carry RESOURCE IDENTITY (not tracking) — these are KEPT; every
-# other query param is dropped. Rationale: for this corpus, document identity often
-# lives in the query (NARA Catalog ?q=, record viewers ?id=, scanned-page ?page=), so
-# a blind "drop everything after ?" would merge DISTINCT sources into one registry
-# key. We default to dropping the query but preserve this identity allowlist.
-_IDENTITY_PARAMS = {
-    "id",
-    "q",
-    "query",
-    "search",
-    "page",
-    "p",  # common page alias
-    "pg",  # common page alias
-    "docid",
-    "doc",
-    "recordid",
-    "naid",  # NARA archival identifier
-    "arcid",  # legacy NARA
-    "identifier",
-    "title",
-    "oldid",  # wikipedia revision identity
-    "v",  # some viewers/video identity
-}
+# Query params that are TRACKING / SESSION noise, never resource identity: they are dropped from
+# the identity (clean_url). EVERY other query param is kept, because the document often lives in
+# the query (viewtopic.php?t=1 vs ?t=2, NARA ?naid=, viewers ?page=) and dropping it would merge
+# distinct sources into one registry key / dedup identity / fetched page. Matched case-insensitively
+# by exact name, plus the ``utm_`` prefix. To stop one more tracker from splitting identities, add
+# its name here.
+_TRACKING_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "msclkid",
+        "yclid",
+        "igshid",
+        "mc_cid",
+        "mc_eid",
+        "sid",
+        "sessionid",
+        "phpsessid",
+        "jsessionid",
+        "ref",
+        "ref_src",
+        "_ga",
+        # cache busters: a random/timestamp value that changes every request and names nothing.
+        # Deliberately NOT "ts" / "t" / "v": those can be a content id (viewtopic.php?t=1).
+        "cb",
+        "_",
+    }
+)
+_TRACKING_PREFIXES = ("utm_",)
+
+# Query params that carry a CREDENTIAL (login token, signed-URL signature, session). They are
+# never part of a URL's identity (a registry key / DynamoDB item / log line must not hold a
+# secret, and a rotating token would split one page into many identities), their values are
+# redacted in every log line (``redact_url``), and a URL carrying one is never sent to a third
+# party (``has_secret_params``: no Wayback lookup). The live fetch still uses the original URL.
+_SECRET_PARAMS = frozenset(
+    {
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "api_key",
+        "apikey",
+        "key",
+        "sig",
+        "signature",
+        "expires",
+        "policy",
+        "key-pair-id",
+        "password",
+        "passwd",
+        "pwd",
+        "session",
+    }
+)
+_SECRET_PREFIXES = (
+    "x-amz-",
+)  # X-Amz-Algorithm/Credential/Signature/Security-Token/Date/...
+_REDACTED = "REDACTED"
 
 _MAX_URL_LEN = 2048
 
@@ -149,26 +187,61 @@ def ip_is_safe(ip) -> bool:
     )
 
 
-def resolved_host_is_safe(host: str):
-    """DNS-rebinding defense (the FETCHER's responsibility per clean_url's caveat):
-    resolve ``host`` and require EVERY resolved address to be public (ip_is_safe).
-    Returns the list of resolved IP strings if ALL are safe, else None (unsafe or
-    unresolvable). The caller should PIN the connection to one of these vetted IPs so a
-    rebind between check and connect cannot slip through."""
+HOST_OK, HOST_BLOCKED, HOST_TRANSIENT = "ok", "blocked", "transient"
+
+
+def resolve_host(host: str):
+    """``(ips, verdict)`` for ``host``: resolve it and require EVERY address to be public.
+    verdict ``ok`` (ips = the vetted list), ``blocked`` (resolves to a non-public address, or to
+    nothing: a permanent answer) or ``transient`` (DNS failed in a way that may pass later:
+    EAI_AGAIN or another OSError). ips is None unless ``ok``."""
     import socket
 
     try:
         infos = socket.getaddrinfo(host, None)
-    except Exception:  # noqa: BLE001 - unresolvable -> treat as unsafe/transient
-        return None
+    except socket.gaierror as e:
+        return None, (HOST_TRANSIENT if e.errno == socket.EAI_AGAIN else HOST_BLOCKED)
+    except Exception:  # noqa: BLE001 - unresolvable -> unsafe/transient
+        return None, HOST_TRANSIENT
     ips = []
     for info in infos:
         addr = str(info[4][0])
         ip = addr.split("%", 1)[0]  # strip IPv6 zone id
         if not ip_is_safe(ip):
-            return None
+            return None, HOST_BLOCKED
         ips.append(ip)
-    return ips or None
+    return (ips, HOST_OK) if ips else (None, HOST_BLOCKED)
+
+
+def resolved_host_is_safe(host: str):
+    """DNS-rebinding defense (the FETCHER's responsibility per clean_url's caveat):
+    resolve ``host`` and require EVERY resolved address to be public (ip_is_safe).
+    Returns the list of resolved IP strings if ALL are safe, else None (unsafe or
+    unresolvable). The caller should PIN the connection to one of these vetted IPs so a
+    rebind between check and connect cannot slip through. ``resolve_host`` says WHY."""
+    return resolve_host(host)[0]
+
+
+def _vet_fetch_target(url: str):
+    """``(target, host, ips, verdict)``: THE pre-request check, shared by ``fetch_refusal`` and
+    ``safe_get`` so they cannot diverge. ``target`` is the URL to request (``validated_fetch_url``:
+    as given, minus the fragment), ``host`` its lowercased host, ``ips`` the vetted public
+    addresses; ``verdict`` is ``ok`` / ``blocked`` / ``transient`` (``resolve_host``). A URL that
+    fails the scheme/host/credential rules is ``blocked`` with ``target`` None."""
+    target = validated_fetch_url(url)
+    if not target:
+        return None, "", None, HOST_BLOCKED
+    host = (urlparse(target).hostname or "").lower()
+    ips, verdict = resolve_host(host)
+    return target, host, ips, verdict
+
+
+def fetch_refusal(url: str) -> str:
+    """Why ``safe_get(url)`` would refuse ``url`` before any request: ``blocked`` (bad
+    scheme/host/credentials, or a host that is or resolves to a non-public address: a permanent
+    answer), ``transient`` (DNS to be asked again later) or ``ok``. ``safe_get`` runs this very
+    check (``_vet_fetch_target``), so the two agree by construction."""
+    return _vet_fetch_target(url)[3]
 
 
 def is_clean_url(url: str) -> bool:
@@ -256,9 +329,11 @@ def clean_url(url: str) -> Optional[str]:
     malformed, uses a disallowed scheme, targets an unsafe host, or is over-long.
 
     Normalization: lowercase scheme+host, drop a default port (80/443), strip the
-    fragment, DROP the query EXCEPT resource-identity params (id/q/page/... — kept so
-    distinct archival documents don't collapse), remaining identity params sorted.
-    Path case preserved (can be significant)."""
+    fragment, drop TRACKING and CREDENTIAL query params (``_TRACKING_PARAMS``, ``utm_*``,
+    ``_SECRET_PARAMS``, ``x-amz-*``) and keep every
+    other param, sorted so their order does not matter. This is the IDENTITY of a URL (registry
+    key, dedup key): do NOT fetch it, fetch ``validated_fetch_url``. Path case preserved.
+    """
     validated = _parse_and_validate_url(url)
     if validated is None:
         return None
@@ -282,17 +357,67 @@ def _normalize_netloc(scheme: str, p) -> str:
     return host
 
 
+def _is_tracking_param(name: str) -> bool:
+    n = name.lower()
+    return n in _TRACKING_PARAMS or n.startswith(_TRACKING_PREFIXES)
+
+
+def _is_secret_param(name: str) -> bool:
+    n = name.lower()
+    return n in _SECRET_PARAMS or n.startswith(_SECRET_PREFIXES)
+
+
+def has_secret_params(url: str) -> bool:
+    """True if ``url``'s query carries a credential-like param (see ``_SECRET_PARAMS``)."""
+    try:
+        query = urlparse(str(url)).query
+    except ValueError:
+        return False
+    return any(_is_secret_param(k) for k, _ in parse_qsl(query, keep_blank_values=True))
+
+
+def redact_url(url) -> str:
+    """``url`` safe for a log line / provenance row: the value of every credential-like query
+    param becomes ``REDACTED``. Never raises; a URL that will not parse is cut to 120 chars.
+    """
+    text = str(url)
+    try:
+        parts = urlparse(text)
+        if not parts.query or not has_secret_params(text):
+            return text
+        pairs = [
+            (k, _REDACTED if _is_secret_param(k) else v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        ]
+        return urlunparse(parts._replace(query=urlencode(pairs)))
+    except ValueError:
+        return text[:120]
+
+
 def _filter_identity_query(raw_query: str) -> str:
-    """Drop the query EXCEPT resource-identity params (id/q/page/...): tracking/session noise
-    collapses but distinct documents (NARA ?id=, catalog ?q=, viewer ?page=) stay distinct.
-    Kept params are lowercased + sorted for a stable dedup key."""
+    """Drop tracking/session params (``_is_tracking_param``) and credential params
+    (``_is_secret_param``) and keep the rest, sorted by
+    (name, value) for a stable key: ``?t=1`` and ``?t=2`` stay distinct, ``?b=2&a=1`` equals
+    ``?a=1&b=2``. Names are lowercased (as before) so case variants share a key."""
     return urlencode(
         sorted(
             (k.lower(), v)
             for k, v in parse_qsl(raw_query, keep_blank_values=True)
-            if k.lower() in _IDENTITY_PARAMS
+            if not (_is_tracking_param(k) or _is_secret_param(k))
         )
     )
+
+
+def validated_fetch_url(url: str) -> Optional[str]:
+    """The URL to actually REQUEST: ``url`` exactly as given (query, path params and all: a
+    server may need a session id or a tracking-looking param) minus the fragment, once it passes
+    every ``clean_url`` safety rule (scheme, host string, credentials, control chars, length).
+    None if refused. ``clean_url`` is the identity for keys; this is the address to fetch.
+    """
+    validated = _parse_and_validate_url(url)
+    if validated is None:
+        return None
+    return urlunparse(validated[1]._replace(fragment=""))
 
 
 # --- SSRF-safe FETCH layer -------------------------------------------------------
@@ -473,7 +598,9 @@ def vet_url_for_fetch(url: str, *, scope: str, params: Optional[dict] = None):
         )
     if clean_url(url) is None:
         logger.warning(
-            "OBSERV %s.fetch_blocked ssrf=1 url=%s status=warn", scope, str(url)[:120]
+            "OBSERV %s.fetch_blocked ssrf=1 url=%s status=warn",
+            scope,
+            redact_url(url)[:120],
         )
         return None
     host = (urlparse(url).hostname or "").lower()
@@ -509,7 +636,7 @@ def _record_pinned_fetch(cleaned_url, status, exc) -> None:
             outcome, summary = MISS, f"status={status}"
         record_fetch_event(
             provider=f"pinned:{(_up(cleaned_url).hostname or '')[:60]}",
-            endpoint=cleaned_url,
+            endpoint=redact_url(cleaned_url),
             kind=TEXTUAL,
             http_status=status,
             outcome=outcome,
@@ -535,25 +662,29 @@ def safe_get(url, *, timeout=None, headers=None, max_bytes=_SAFE_FETCH_MAX_BYTES
     ``.content``/``.text`` is already bounded to ``max_bytes``, or ``None`` if the URL
     is blocked (bad scheme/host, host resolves to a non-public IP) or the request fails.
 
+    WHICH URL IS REQUESTED: ``validated_fetch_url(url)``, i.e. ``url`` as given (every query
+    param, including a login token or signed-URL signature the server needs) minus the fragment.
+    NOT ``clean_url(url)``: that is the IDENTITY (registry/dedup key) and drops tracking and
+    credential params, so fetching it would lose the token and could serve a different page.
+    It is the same address ``url_fetch.fetch`` requests. Credential values are redacted in every
+    log line (``redact_url``).
+
     Guards (same discipline as images.fetch_image_bytes):
-      1. clean_url -> http(s) only, reject loopback/private/link-local/metadata host,
-         reject credentials-in-URL, normalize.
-      2. resolved_host_is_safe -> resolve the host, reject if ANY resolved IP is
-         non-public (DNS-rebinding defense).
-      3. allow_redirects=False -> a redirect could bounce a clean host to an internal
-         address, so redirects are refused (surfaced as the 3xx response, not followed).
-      4. streamed read with a hard byte cap (defends against decompression/size abuse).
+      1. ``_vet_fetch_target`` (the check ``fetch_refusal`` reports on): http(s) only, no
+         credentials-in-URL, reject loopback/private/link-local/metadata host, resolve the host
+         and reject if ANY resolved IP is non-public (DNS-rebinding defense).
+      2. the connection is pinned to a vetted IP and allow_redirects=False: a redirect could
+         bounce a clean host to an internal address, so redirects are refused (surfaced as the
+         3xx response, not followed).
+      3. streamed read with a hard byte cap (defends against decompression/size abuse).
 
     Callers that only need HTML text should prefer ``fetch_text_safe``.
     """
-    cleaned = clean_url(url)
-    if not cleaned:
-        logger.debug("safe_get blocked (scheme/host): %s", url)
-        return None
-    host = (urlparse(cleaned).hostname or "").lower()
-    vetted = resolved_host_is_safe(host)
-    if vetted is None:
-        logger.warning("safe_get blocked (host resolves non-public): %s", host)
+    target, host, vetted, verdict = _vet_fetch_target(url)
+    if verdict != HOST_OK or not target:
+        logger.warning(
+            "safe_get blocked (%s): %s", verdict, redact_url(target or url)[:120]
+        )
         return None
     req_headers = {"User-Agent": _SAFE_FETCH_UA}
     if headers:
@@ -561,20 +692,20 @@ def safe_get(url, *, timeout=None, headers=None, max_bytes=_SAFE_FETCH_MAX_BYTES
     eff_timeout = timeout or _SAFE_FETCH_TIMEOUT
     try:
         resp = _pinned_get(
-            cleaned,
+            target,
             host,
             vetted,
             timeout=eff_timeout,
             headers=req_headers,
         )
-        body = _read_capped_body(resp, max_bytes, cleaned)
+        body = _read_capped_body(resp, max_bytes, target)
         if body is None:
             resp.close()
             return None  # a failed fetch, like any other (the warning above says why)
         resp._content = body  # noqa: SLF001 - cap the body
         return resp
     except Exception as exc:  # noqa: BLE001 - any network failure -> None (fail-closed)
-        logger.debug("safe_get failed for %s: %s", cleaned, exc)
+        logger.debug("safe_get failed for %s: %s", redact_url(target), exc)
         return None
 
 
@@ -633,7 +764,7 @@ def _read_capped_body(resp, max_bytes, cleaned) -> Optional[bytes]:
         why,
         max_bytes,
         body_deadline_s(max_bytes),
-        cleaned,
+        redact_url(cleaned),
     )
     return body if why == "too_large" else None
 

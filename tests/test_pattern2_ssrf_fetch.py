@@ -141,7 +141,7 @@ def test_safe_get_pins_connection_to_vetted_ip(monkeypatch):
     Assert the URL handed to the transport uses the vetted IP as host + sends the real Host header.
     """
     monkeypatch.setattr(
-        "src.utils.url_hygiene.resolved_host_is_safe", lambda host: ["93.184.216.34"]
+        "src.utils.url_hygiene.resolve_host", lambda host: (["93.184.216.34"], "ok")
     )
     captured = {}
 

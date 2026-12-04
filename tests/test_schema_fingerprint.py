@@ -44,9 +44,9 @@ EXPECTED = {
     "weather": ("2.27", "ad11511d112a6be9"),
     "logistics": ("2.26", "3fd83ff254b3e0c1"),
     "casualties": ("2.28", "1cb30604ba96e5d1"),
-    "maps": ("2.30", "4e04f3afd8600c54"),
+    "maps": ("2.31", "023864e632415652"),
     "map_features": ("2.26", "d5a52e34dc40b7fe"),
-    "bibliography": ("2.37", "e6a59bd4a098a61a"),
+    "bibliography": ("2.38", "4ee9c54eb16b8cac"),
     "images": ("2.30", "0c249f6e6b940a55"),
     "source_section": ("2.27", "3cbc15acff5a162b"),
 }
