@@ -1044,6 +1044,11 @@ def extract_logistics_from_event(
 
     _observe_logistics_yield(event, event_data, sub_events, extracted_count)
     _rebuild_index(logistics_dir)
+    # the answered chunks are saved above; a dropped chunk raises so the caller does not mark the
+    # event processed for logistics (the next run retries it)
+    from src.utils.chunked_extract import raise_if_dropped
+
+    raise_if_dropped(batch_results, "logistics", event_file.name)
     return logistics_dir if extracted_count > 0 else None
 
 
@@ -1069,7 +1074,9 @@ def _ask_logistics(
     found = _batch_extract_logistics(
         wev["Event"]["Sub-events"], grok_client, chunk_size=1
     )
-    return windows.attribute_found(found, wev, real, "logistics")
+    from src.utils.chunked_extract import carry_dropped
+
+    return carry_dropped(found, windows.attribute_found(found, wev, real, "logistics"))
 
 
 def _observe_logistics_yield(event, event_data, sub_events, extracted_count) -> None:

@@ -83,16 +83,17 @@ def test_equipment_images_are_deduplicated_on_a_rerun():
 # --- shared lookup --------------------------------------------------------------------------------
 
 
-def _lookup(monkeypatch, data, accept):
+def _lookup(monkeypatch, data, accept, title="T"):
     monkeypatch.setattr(WC, "wikimedia_json_or_transient", lambda *a, **k: data)
-    return wc.lookup_wikipedia_page("T", subject="equipment", accept_page=accept)
+    return wc.lookup_wikipedia_page(title, subject="equipment", accept_page=accept)
 
 
 def test_lookup_returns_first_accepted_page_and_skips_missing(monkeypatch):
     data = {"query": {"pages": {"-1": {"missing": ""}, "5": {"title": "T"}}}}
     got = _lookup(monkeypatch, data, lambda page, title: {"title": page["title"]})
     assert got == {"title": "T"}
-    assert _lookup(monkeypatch, data, lambda page, title: None) is None
+    # a different article URL: the first accepted result is kept per article, not per test
+    assert _lookup(monkeypatch, data, lambda page, title: None, title="U") is None
 
 
 @pytest.mark.parametrize("answer", [TRANSIENT, None])
@@ -128,8 +129,14 @@ def test_url_registry_errors_are_observed_not_swallowed(monkeypatch):
     monkeypatch.setattr("src.utils.url_registry.should_fetch_content", boom)
     monkeypatch.setattr("src.utils.url_registry.finalize_searched", boom)
     data = {"query": {"pages": {"5": {"title": "T"}}}}
-    assert _lookup(monkeypatch, data, lambda p, t: wc.page_result(p, t, lambda f: None))
-    assert calls.count(("wikipedia", "url_registry_failed")) == 2
+    got = _lookup(monkeypatch, data, lambda p, t: wc.page_result(p, t, lambda f: None))
+    assert got
+    assert (
+        "wikipedia",
+        "url_registry_failed",
+    ) not in calls  # lookup no longer reads it
+    assert wc.record_article_searched(got) is False  # finalize_searched raised
+    assert calls.count(("wikipedia", "url_registry_failed")) == 1
 
 
 def test_enrich_files_runs_each_file_and_sleeps_after_lookups(tmp_path, monkeypatch):

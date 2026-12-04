@@ -236,24 +236,45 @@ def derive_summary_and_operation(
     return True
 
 
+def _merge_articles(record: Dict[str, Any], articles: list) -> None:
+    """Append ``articles`` to ``record['reference_articles']``, skipping a (source, url) already there."""
+    existing = list(record.get("reference_articles") or [])
+    seen = {(a.get("source"), a.get("url")) for a in existing if isinstance(a, dict)}
+    existing += [a for a in articles if (a.get("source"), a.get("url")) not in seen]
+    record["reference_articles"] = existing
+
+
 def fetch_section_articles(record: Dict[str, Any]) -> bool:
     """When an operation is present, fetch Grokipedia + Wikipedia articles as additive
-    reference material (text + inline references). Gated on wikipedia_checked_at (stamped even
-    on a miss, so it is never re-fetched). Mutates the record IN PLACE; returns True if it ran
-    the fetch step (whether or not articles were found)."""
+    reference material (text + inline references). Gated on wikipedia_checked_at, which is stamped
+    ONLY when the lookup answered (articles found, or a genuine miss, or no operation to look up):
+    a transient failure leaves it unstamped so the next run retries (deferred, never dropped).
+    Mutates the record IN PLACE; returns True if the record changed."""
     if record.get("wikipedia_checked_at"):
         return False
     operation = record.get("operation")
-    # Stamp the gate marker up front so a miss (or no-operation) is never re-attempted.
-    record["wikipedia_checked_at"] = utc_today_iso()
-    if not operation:
-        return True
-    from src.extraction.source_section_articles import fetch_reference_articles
+    if operation:
+        from src.extraction.source_section_articles import (
+            fetch_reference_articles_status,
+        )
 
-    articles = fetch_reference_articles(operation)
-    if articles:
-        existing = record.get("reference_articles") or []
-        record["reference_articles"] = existing + articles
+        articles, transient = fetch_reference_articles_status(operation)
+        if transient:
+            from src.utils.observe import observe_warn_counted
+
+            observe_warn_counted(
+                "source_section",
+                "articles_deferred",
+                key=(str(record.get("SourceSectionID")),),
+                section=record.get("SourceSectionID"),
+                note="Wikipedia/Grokipedia could not answer; the section is NOT marked checked "
+                "and is retried next run. If it repeats every run, check the outage alerts "
+                "from src.utils.wikimedia_client",
+            )
+            return False
+        if articles:
+            _merge_articles(record, articles)
+    record["wikipedia_checked_at"] = utc_today_iso()
     return True
 
 

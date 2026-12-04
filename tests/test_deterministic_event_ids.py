@@ -145,3 +145,16 @@ def test_apply_deterministic_ids_idempotent_across_reruns():
         r1["Event"]["Sub-events"][0]["Sub-eventID"]
         == r2["Event"]["Sub-events"][0]["Sub-eventID"]
     )
+
+
+def test_image_id_is_a_deterministic_valid_ulid_per_section_and_url():
+    import re
+
+    from src.utils.deterministic_ids import image_id
+
+    a = image_id("S1", "http://x/a.png")
+    assert re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}", a)
+    assert a == image_id("S1", "http://x/a.png")
+    assert a != image_id("S2", "http://x/a.png")
+    assert a != image_id("S1", "http://x/b.png")
+    assert image_id(None, "u") == image_id("", "u")

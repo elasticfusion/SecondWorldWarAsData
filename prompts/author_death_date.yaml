@@ -10,11 +10,10 @@ prompt_template: |
   {schema}
 
 schema: |
-  {"death_date": "1995-03-15", "confidence": "high"}
+  {"death_date": "1995-03-15", "unknown": false}
 
 rules:
   - Use ISO 8601 format (YYYY-MM-DD)
-  - If only year known, use YYYY-01-01
-  - "confidence values: high, medium, low"
-  - "If unknown or still alive, return {\"death_date\": null, \"confidence\": null}"
+  - If only the year is known, return just YYYY
+  - "If the death date is unknown, or the author is still alive, return {\"death_date\": null, \"unknown\": true}"
   - Do NOT guess — only return verified information

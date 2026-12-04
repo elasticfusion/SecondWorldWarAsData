@@ -219,6 +219,10 @@ def process_video(key: str) -> str:
             )
             return ""
 
+        # Detect the transcript's language NOW, before the paid roster/vision work: an
+        # undetectable transcript defers the video (raises) while little has been spent.
+        detected = _detect_transcript(segments)
+
         # 4) roster (9c) — transcript-derived + optional IMDB/Wikipedia by title
         from src.ingestion.video_roster import build_roster, WikipediaAppearanceLookup
 
@@ -243,8 +247,8 @@ def process_video(key: str) -> str:
         # 7) render markdown w/ resolved names + roles + provenance -> chapter structure
         # Normalize to English FIRST, at the segment level, so timecodes + speaker
         # labels are never sent to the translator (only the spoken text is).
-        # Fail-safe: English/disabled/error leaves segments unchanged.
-        _translate_segments(segments)
+        # English/disabled leaves segments unchanged; a failed translation aborts (deferred).
+        _translate_segments(segments, detected)
         asset = VideoAsset(
             asset_id=book,
             source_url=f"s3://{BUCKET}/{key}",
@@ -259,8 +263,8 @@ def process_video(key: str) -> str:
     except Exception as exc:  # noqa: BLE001 - alert on ANY failure (never silent)
         _alert(
             "video-processing-failed",
-            f"Video {key} ({book}) failed processing: {exc}. Source retained at "
-            f"s3://{BUCKET}/{key} for re-processing.",
+            f"Video {key} ({book}) failed processing: {exc}. Nothing was written; source "
+            f"retained at s3://{BUCKET}/{key} and retried on the next run.",
         )
         logger.error("Video processing failed for %s: %s", key, exc)
         _observe(
@@ -383,40 +387,61 @@ def _vision_analyzer():
     return GrokVisionAnalyzer()
 
 
-def _translate_segments(segments) -> None:
-    """Normalize transcript segment text to English IN PLACE, preserving each
-    segment's timecode + speaker. Detects language once on the joined transcript
-    (one cheap call); if English/disabled/error, leaves segments unchanged
-    (fail-safe). Only the spoken text is sent to Grok — never timecodes/speakers."""
-    try:
-        from src.ingestion.translation import (
-            translation_enabled,
-            detect_language,
-            is_english,
-            translate_markdown,
-        )
+_DETECT = object()  # "not detected yet" (None means: nothing to translate)
 
-        if not translation_enabled():
-            return
-        joined = "\n\n".join((getattr(s, "text", "") or "").strip() for s in segments)
-        if not joined.strip():
-            return
-        from src.grok_client import GrokClient
-        from src.utils.config import load_config, get_paths
 
-        grok = GrokClient(get_paths(load_config())["api_cache"])
-        language = detect_language(joined, grok)
-        if is_english(language):
-            return
-        for seg in segments:
-            txt = (getattr(seg, "text", "") or "").strip()
-            if txt:
-                seg.text = translate_markdown(txt, language, grok)
-        logger.info(
-            "Translated %d video transcript segments from %s", len(segments), language
-        )
-    except Exception as e:  # noqa: BLE001 - fail-safe: keep original transcript
-        logger.warning("Video transcript translation skipped: %s", e)
+def _detect_transcript(segments):
+    """``(grok, language)`` when the transcript needs translating, else None (translation
+    disabled, empty, or English). Detects once on the joined transcript (one cheap call), so
+    ``process_video`` can defer an undetectable transcript BEFORE the paid vision work.
+    ``LanguageUndetected`` propagates (already alerted by the translation module)."""
+    from src.ingestion.translation import (
+        translation_enabled,
+        detect_language,
+        is_english,
+    )
+
+    if not translation_enabled():
+        return None
+    joined = "\n\n".join((getattr(s, "text", "") or "").strip() for s in segments)
+    if not joined.strip():
+        return None
+    from src.grok_client import GrokClient
+    from src.utils.config import load_config, get_paths
+
+    grok = GrokClient(get_paths(load_config())["api_cache"])
+    language = detect_language(joined, grok)
+    return None if is_english(language) else (grok, language)
+
+
+def _translate_segments(segments, detected=_DETECT) -> None:
+    """Normalize transcript segment text to English IN PLACE, preserving each segment's
+    timecode + speaker. ``detected`` is :func:`_detect_transcript`'s result when the caller has
+    already run it (``process_video`` does, early); otherwise it is run here. English/disabled
+    leaves segments unchanged. Only the spoken text is sent to Grok - never timecodes/speakers.
+
+    A FAILED translation raises (``TranslationRejected`` / ``LanguageUndetected``, already
+    alerted by the translation module): the foreign transcript must not be rendered and
+    promoted as if it were English. ``process_video`` alerts, writes nothing and leaves the
+    source in S3 for the next run. Segments are replaced only when ALL translated.
+    """
+    from src.ingestion.translation import translate_markdown
+
+    if detected is _DETECT:
+        detected = _detect_transcript(segments)
+    if detected is None:
+        return
+    grok, language = detected
+    translated = {}
+    for i, seg in enumerate(segments):
+        txt = (getattr(seg, "text", "") or "").strip()
+        if txt:
+            translated[i] = translate_markdown(txt, language, grok)
+    for i, text in translated.items():
+        segments[i].text = text
+    logger.info(
+        "Translated %d video transcript segments from %s", len(segments), language
+    )
 
 
 def _alert(kind: str, message: str) -> None:

@@ -26,7 +26,7 @@ def test_search_iterates_non_nara_repositories():
             r.json.return_value = {"results": []}
         return r
 
-    br._openserp_down = False
+    br._openserp_open_until = 0.0
     with (
         patch(
             "src.enrichment.bibliography_resolver.get_session",
@@ -238,7 +238,7 @@ def test_openserp_verify_budget_caps_grok_calls():
         }
         return r
 
-    br._openserp_down = False
+    br._openserp_open_until = 0.0
     with (
         patch(
             "src.enrichment.bibliography_resolver.get_session",

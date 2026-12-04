@@ -1563,7 +1563,18 @@ def _summarize_url_page(
         )  # the CLAIMED key (fetch claims the cleaned input URL)
         raise
     except Exception as e:  # noqa: BLE001 - best-effort; never block enrichment
-        logger.debug("URL summarize failed for %s: %s", url, e)
+        # a summarize error is an outage, not an answer: the page is NOT finalized as irrelevant
+        # (that would stand as a 90-day URL-wide REJECT); the claim is given back, retried later
+        url_registry.release(result.url)
+        observe_warn_counted(
+            "openserp",
+            "summarize_failed",
+            key=(type(e).__name__,),
+            note="a page summary failed (Grok error); the page is not stamped or rejected and is "
+            "retried later. Check the xAI status page / Grok API key and credit if this repeats",
+            err=type(e).__name__,
+        )
+        return _RETRY_SENTINEL
 
     _finalize_url(url, result, bool(summary), context)
     if summary and provenance is not None:

@@ -885,9 +885,22 @@ def _batch_extract_weather(
             _count_failure(failures)
             raise
 
-    return extract_with_chunk_halving(
+    found = extract_with_chunk_halving(
         chunks, _extract_weather_chunk, "weather", merge=extend_lists
     )
+    _count_dropped(found, failures)
+    return found
+
+
+def _count_dropped(found: Any, failures: Optional[dict]) -> None:
+    """A chunk lost to a failure the chunk function did not count (e.g. a prompt-render error)
+    counts as a failed call, so the caller raises and does not mark the event processed.
+    Never lowers a count the chunk function already made (max, not overwrite: those calls are
+    usually the same chunks, so adding would double-count).
+    """
+    dropped = getattr(found, "dropped", 0)
+    if dropped and failures is not None:
+        failures["calls"] = max(failures.get("calls", 0), dropped)
 
 
 def _count_failure(failures: Optional[dict]) -> None:

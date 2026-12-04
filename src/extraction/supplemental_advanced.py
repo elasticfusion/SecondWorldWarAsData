@@ -18,7 +18,7 @@ import requests
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now, utc_now_iso
-from src.utils.observe import observe_error
+from src.utils.observe import observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -104,8 +104,80 @@ def extract_isbn(citation: Dict[str, Any], grok_client: Any) -> Optional[str]:
         return None
 
 
+_DEATH_UNKNOWN = (
+    "UNKNOWN"  # Grok's real answer "not known / still alive" (NOT a failed lookup)
+)
+_DEATH_YEAR_PATTERN = re.compile(r"^\d{4}$")
+
+
+def _death_date_from_answer(answer: Any) -> Optional[str]:
+    """The death date a parsed answer carries: a date, "UNKNOWN" (Grok really answered null/unknown),
+    or None (an unusable answer: not a JSON object, or a value that is not YYYY[-MM-DD]).
+    """
+    if not isinstance(answer, dict):
+        return None
+    value = answer.get("death_date")
+    if value is None and ("death_date" in answer or answer.get("unknown") is True):
+        return _DEATH_UNKNOWN
+    if isinstance(value, str):
+        value = value.strip()
+        if (
+            value.upper() == _DEATH_UNKNOWN
+        ):  # the literal string is the real unknown too
+            return _DEATH_UNKNOWN
+        if _DATE_PATTERN.match(value) or _DEATH_YEAR_PATTERN.match(value):
+            return value
+    return None
+
+
+_DEATH_PROMPT_TEMPERATURE = 0.1  # extract_json's default: the request key to discard
+
+
+def _discard_unusable_answer(author: str, prompt: str, grok_client: Any) -> None:
+    """Evict the cached answer of this request. extract_json caches any JSON that parses, so an
+    unusable one (wrong keys, "1995-03") would otherwise be read back, and fail, on every run
+    without Grok ever being asked again. extract_json shares chat_completion's cache key
+    (prompt, temperature, model, system prompt), which is what discard_cached_completion drops.
+    """
+    discard = getattr(type(grok_client), "discard_cached_completion", None)
+    if discard is None:
+        return
+    try:
+        grok_client.discard_cached_completion(
+            prompt,
+            temperature=_DEATH_PROMPT_TEMPERATURE,
+            cache_type="supplemental_advanced",
+        )
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - eviction is best effort; the lookup is already a miss
+        logger.debug("Could not discard the death date answer for %s: %s", author, e)
+
+
+def _alert_death_date_failed(author: str, reason: str) -> None:
+    """One counted alert per failure TYPE (an outage over thousands of authors is one alert, then
+    every 25th), the author is a field."""
+    observe_warn_counted(
+        "supplemental_advanced",
+        "death_date_lookup_failed",
+        key=("death_date_lookup_failed", reason),
+        note=(
+            "Grok death-date lookup errored or answered unusably; copyright_status left "
+            "empty and will be re-asked on the next run. If it repeats for many authors, "
+            "check Grok availability/credits (reason names the error type)."
+        ),
+        reason=reason,
+        author=author,
+    )
+
+
 def get_author_death_date(author: str, grok_client: Any) -> Optional[str]:
-    """Get author's death date using LLM."""
+    """Get author's death date using LLM.
+
+    Returns a date (YYYY-MM-DD or YYYY), "UNKNOWN" when Grok really answered unknown/alive, and None
+    when there is NO answer (Grok error or an unusable reply, or no author). None is never a verdict:
+    the caller must leave the field empty so the next run asks again. A failed lookup alerts here
+    (counted per error type); an unusable answer is also evicted from the cache."""
     if not author:
         return None
 
@@ -114,27 +186,22 @@ def get_author_death_date(author: str, grok_client: Any) -> Optional[str]:
     prompt = _rp("author_death_date", author=author)
 
     try:
-        response = grok_client.chat_completion(
+        answer = grok_client.extract_json(
             prompt=prompt, cache_type="supplemental_advanced", use_cache=True
         )
-        death_date = response.strip()
-
-        if death_date == "UNKNOWN":
-            return "UNKNOWN"
-
-        # Validate date format
-        if _DATE_PATTERN.match(death_date):
-            logger.debug("Found death date for %s: %s", author, death_date)
-            return death_date
-
-        logger.debug("Invalid death date format: %s", death_date)
-        return "UNKNOWN"
-
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:
-        logger.debug("Death date lookup error: %s", e)
-        return "UNKNOWN"
+        logger.debug("Death date lookup error for %s: %s", author, e)
+        _alert_death_date_failed(author, type(e).__name__)
+        return None
+
+    death_date = _death_date_from_answer(answer)
+    if death_date is None:
+        logger.debug("Unusable death date answer for %s: %r", author, answer)
+        _discard_unusable_answer(author, prompt, grok_client)
+        _alert_death_date_failed(author, "unusable_answer")
+    return death_date
 
 
 def _extract_pub_year(pub_date: str) -> Optional[int]:
@@ -310,6 +377,41 @@ def _enrich_isbn(
     return False
 
 
+def _death_date_provenance(grok_client: Any, answer_date: str) -> Dict[str, Any]:
+    """Where a death date came from (it is an LLM answer, not a record): deterministic provenance."""
+    model = None
+    try:
+        model = grok_client._get_model("supplemental_advanced")
+    except Exception:  # a client without a model map: the source is still recorded
+        model = getattr(grok_client, "model", None)
+    return {
+        "source": "grok",
+        "model": model,
+        "cache_type": "supplemental_advanced",
+        "death_date": answer_date,
+        "asked_at": utc_now_iso(),
+    }
+
+
+def _write_copyright_status(
+    material: dict, citation: dict, author: str, grok_client: Any
+) -> bool:
+    """Look up the author's death date and write copyright_status. A failed lookup writes NOTHING
+    (deferred, never dropped: the field stays empty so the next run asks again) and alerts.
+    """
+    death_date = get_author_death_date(author, grok_client)
+    if death_date is None:
+        return False  # alerted by get_author_death_date
+    jurisdiction = citation.get("publication_country", "USA")
+    copyright_status = determine_copyright_status(citation, death_date, jurisdiction)
+    if death_date != _DEATH_UNKNOWN:
+        copyright_status["death_date_source"] = _death_date_provenance(
+            grok_client, death_date
+        )
+    material["copyright_status"] = copyright_status
+    return True
+
+
 def _enrich_copyright(
     material: dict, citation: dict, config: dict, grok_client: Any
 ) -> bool:
@@ -323,14 +425,8 @@ def _enrich_copyright(
     author = _get_author_from_citation(citation)
 
     if author and not material.get("copyright_status"):
-        death_date = get_author_death_date(author, grok_client)
-        jurisdiction = citation.get("publication_country", "USA")
-
-        copyright_status = determine_copyright_status(
-            citation, death_date, jurisdiction
-        )
-        material["copyright_status"] = copyright_status
-        return True
+        wrote = _write_copyright_status(material, citation, author, grok_client)
+        return wrote or reset
 
     return reset
 

@@ -195,11 +195,27 @@ def _as_text(result) -> Optional[str]:
     return result if isinstance(result, str) and result else None
 
 
+def _grokipedia_outcome(person_name: str, result, reason: str = "unavailable"):
+    """The article text or None for a fetch outcome. ``search_cache.TRANSIENT`` (429 / 5xx /
+    timeout / transport error) is an OUTAGE, not an answer: report it (service_outage) and mark the
+    person's lookup deferred so the caller leaves them unstamped (no ``not_found``) and the next
+    pass re-asks. Grokipedia is a website fetched over HTTP, not the xAI API."""
+    from src.utils import service_outage
+    from src.utils.search_cache import TRANSIENT
+
+    if result is TRANSIENT:
+        _mark_transient_miss(person_name, f"grokipedia:{reason}")
+        service_outage.failed("grokipedia", "search", reason)
+        return None
+    service_outage.ok("grokipedia")
+    return _as_text(result)
+
+
 def _from_grokipedia_cache(person_name: str, cached: str, timeout: int):
-    """(handled, text) for a cached value. Article text is served directly; a legacy SEARCH
+    """(handled, result) for a cached value. Article text is served directly; a legacy SEARCH
     page HTML value (its first 5000 chars are <head>/script, so it never yielded a bio) has
-    its matched slug re-derived and the article fetched. Unmatched legacy HTML is not handled
-    (the caller runs the live search)."""
+    its matched slug re-derived and the article fetched (``result`` may then be TRANSIENT).
+    Unmatched legacy HTML is not handled (the caller runs the live search)."""
     if cached == "NOT_FOUND":
         return True, None
     if not _is_search_page_html(cached):
@@ -207,7 +223,7 @@ def _from_grokipedia_cache(person_name: str, cached: str, timeout: int):
     last_name, first_initial = _name_match_tokens(person_name)
     slug = _match_grokipedia_page(cached, last_name.lower(), first_initial.lower())
     if slug:
-        return True, _as_text(_grokipedia_article(person_name, slug, timeout))
+        return True, _grokipedia_article(person_name, slug, timeout)
     return False, None
 
 
@@ -215,34 +231,43 @@ def search_grokipedia(
     person_name: str, timeout: int = 30, max_retries: int = 2
 ) -> Optional[str]:
     """Search Grokipedia for a person and return the matched ARTICLE TEXT (not the search page).
-    Genuine misses are negative-cached; transient failures (429 / 5xx / network) are not.
+    Genuine misses are negative-cached; transient failures (429 / 5xx / timeout / network) are
+    not: they are reported as a ``grokipedia`` outage and the person's lookup is marked deferred
+    (still returns None, but the caller does not stamp ``not_found``).
     """
     from src.utils.search_cache import get_cached
 
     cached = get_cached("grokipedia", person_name)
     if cached:
-        handled, text = _from_grokipedia_cache(person_name, cached, timeout)
+        handled, result = _from_grokipedia_cache(person_name, cached, timeout)
         if handled:
-            return text
+            return _grokipedia_outcome(person_name, result, "article")
 
+    reason = "error"
     for attempt in range(max_retries):
         try:
-            return _as_text(_grokipedia_query_scan(person_name, timeout))
+            result = _grokipedia_query_scan(person_name, timeout)
+            return _grokipedia_outcome(person_name, result, "http_status")
         except requests.Timeout as e:
-            if attempt < max_retries - 1:
-                logger.debug(
-                    "Grokipedia timeout for %s, retrying (%d/%d)...",
-                    person_name,
-                    attempt + 2,
-                    max_retries,
-                )
-            else:
-                logger.debug("Grokipedia timeout for %s: %s", person_name, e)
-        except Exception as e:
+            reason = "timeout"
+            logger.debug(
+                "Grokipedia timeout for %s (%d/%d): %s",
+                person_name,
+                attempt + 1,
+                max_retries,
+                e,
+            )
+        except (
+            requests.RequestException,
+            OSError,
+        ) as e:  # network/transport: an outage, not a miss. A code bug (TypeError...) propagates
+            reason = f"error:{type(e).__name__}"
             logger.debug("Grokipedia search failed for %s: %s", person_name, e)
-            return None
+            break
 
-    return None
+    from src.utils.search_cache import TRANSIENT
+
+    return _grokipedia_outcome(person_name, TRANSIENT, reason)
 
 
 def _grokipedia_query_scan(person_name: str, timeout: int):

@@ -455,8 +455,10 @@ def _publish(s3, book: str, plan: "_ChunkPlan", parts: list) -> str:
     manifest = plan.manifest
     # Narrative track: normalize to English before promote-to-parse. Chandra emits
     # physical-page separators, so detect/translate PER PAGE (a scanned roll can
-    # mix languages). Fail-safe: English/disabled/error -> unchanged. (The OOB
-    # fork above translates in phase0_ingest, so it is intentionally skipped here.)
+    # mix languages). English/disabled -> unchanged. A FAILED translation RAISES: the publish
+    # aborts, nothing is written, the merge claim is released and the book is retried on the next
+    # run (foreign text is never promoted). (The OOB fork above translates in phase0_ingest, so
+    # it is intentionally skipped here.)
     from src.ingestion.translation import normalize_markdown_to_english
 
     keys = ocr_promote.promote(

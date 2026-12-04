@@ -10,7 +10,7 @@ import re
 import threading
 import weakref
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.extraction import sub_events as per_sub_event
 from src.extraction import windows as _windows
@@ -1335,6 +1335,38 @@ async def process_chapters_parallel(
     return results
 
 
+class EntityTasksFailed(Exception):
+    """An entity task (or the event-file write) of a chapter failed: the chapter is not processed
+    and is retried on the next run."""
+
+
+def _entity_failures(
+    results: Sequence[Any], key_map: Dict[int, str], event_file: Path
+) -> List[str]:
+    """Alert once per entity task that did not return a result dict; return their names.
+    ANY other outcome is a failure, including a BaseException such as asyncio.CancelledError
+    (stored by gather(return_exceptions=True)): the chapter must be retried, not reported done.
+    Run-stops (GrokModelUnavailable) were re-raised by the caller already, and BatchModeCollecting
+    is the expected queued outcome of a batch COLLECT pass."""
+    failed: List[str] = []
+    for idx, res in enumerate(results):
+        if isinstance(res, (dict, BatchModeCollecting)):
+            continue
+        entity = key_map[idx]
+        failed.append(entity)
+        observe_error(
+            "phase2",
+            "entity_failed",
+            note=f"the {entity} extraction of {event_file.name} raised; the chapter is not marked "
+            "done and is retried: re-run Phase 2 for the book",
+            entity=entity,
+            error=type(res).__name__,
+            reason=_failure_reason(res),
+            event_file=event_file.name,
+        )
+    return failed
+
+
 async def extract_all_async(
     event_file: Path,
     parsed_file: Path,
@@ -1425,9 +1457,24 @@ async def extract_all_async(
                 existing = set(se.get(se_key, []))
                 se[se_key] = list(existing | set(new_ids))
 
-    write_json_with_lock(event_file, event_data)
+    saved = write_json_with_lock(event_file, event_data)
+    if not saved:
+        observe_error(
+            "phase2",
+            "event_write_refused",
+            note="the schema guard refused the event file write, so the entity links were not "
+            f"saved; fix the event file's schema and re-run Phase 2: {event_file.name}",
+            event_file=event_file.name,
+        )
     # the completed entity types' links are saved: now stop if a model is gone
     raise_if_unavailable(results)
+    failed = _entity_failures(results, key_map, event_file)
+    if not saved:
+        failed.append("event_file_write")
+    if failed:
+        raise EntityTasksFailed(
+            f"{event_file.name}: {', '.join(failed)} failed; the chapter is not marked done"
+        )
 
     def _count(res):
         if isinstance(res, dict):

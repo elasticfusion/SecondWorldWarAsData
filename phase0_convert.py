@@ -314,11 +314,29 @@ def convert_key(key: str) -> str:
     if not markdown:
         return ""
 
-    # Normalize to English before promote-to-parse (fail-safe: English/disabled/
-    # error -> unchanged). A converted doc is one document -> per-document detect.
+    # Normalize to English before promote-to-parse (English/disabled -> unchanged). A converted
+    # doc is one document -> per-document detect. A FAILED translation (already alerted by the
+    # translation module) must not promote the foreign text: nothing is written, "" is returned
+    # (exit 1, the task is retried on the next run) and the source stays where it is.
     from src.ingestion.translation import normalize_markdown_to_english
 
-    markdown = normalize_markdown_to_english(markdown, per_page=False)
+    try:
+        markdown = normalize_markdown_to_english(markdown, per_page=False)
+    except (
+        Exception
+    ) as exc:  # noqa: BLE001 - deferred below, never promoted untranslated
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "phase0",
+            "translation_deferred",
+            note="the document could not be translated to English, so it was NOT promoted; "
+            "it is retried on the next run (see the translation alert for the cause)",
+            book=book,
+            key=key,
+            detail=str(exc)[:160],
+        )
+        return ""
     return _write_chapter_structure(s3, key, book, markdown)
 
 

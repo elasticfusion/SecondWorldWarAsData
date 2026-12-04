@@ -107,8 +107,10 @@ def extract_casualties(
     # Process results for each sub-event
     # HIGH#7b: batch_results is keyed by the LLM-ECHOED Sub-eventID; reconcile to the KNOWN ids so a
     # mangled echoed key does not silently drop a sub-event's casualties.
+    from src.utils.chunked_extract import raise_if_dropped
     from src.utils.deterministic_ids import reconcile_echoed_keys
 
+    asked = batch_results
     batch_results = reconcile_echoed_keys(
         [se.get("Sub-eventID") for se in sub_events], batch_results, "casualties"
     )
@@ -145,6 +147,9 @@ def extract_casualties(
     # greppable line (status=ok here; the point-of-loss drops above fire status=error separately).
     _observe_casualties_rollup(event_id, len(sub_events), len(casualties))
 
+    # the answered chunks are saved above; a dropped chunk raises so the caller does not mark the
+    # event processed for casualties (the next run retries it)
+    raise_if_dropped(asked, "casualties", event_file.name)
     return casualties
 
 
@@ -184,7 +189,9 @@ def _ask_casualties(
         groups_index,
         chunk_size=1,
     )
-    return windows.attribute_found(found, wev, real, "casualties")
+    from src.utils.chunked_extract import carry_dropped
+
+    return carry_dropped(found, windows.attribute_found(found, wev, real, "casualties"))
 
 
 def _save_new(casualties: List[Dict[str, Any]], casualties_dir: Path) -> None:

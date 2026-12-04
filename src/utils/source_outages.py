@@ -1,6 +1,6 @@
 """D37-5 (owner 2026-11-29): a book whose sources were down is run again later, with no limit.
 
-When NARA, archive.org or Gutenberg (Gutendex) does not answer, the citations it was for are not
+When NARA, archive.org, Gutenberg (Gutendex) or OpenSERP does not answer, the citations it was for are not
 recorded as "not found" (``service_outage``): they are searched again on the book's next run. That
 next run is now scheduled: the finished Phase 3 run's book is deferred ``source_outage``
 (``pending_queue``) instead of leaving the queue, and the reconcile runs it again after
@@ -26,11 +26,17 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 # service_outage names of the sources a citation is searched in
-SOURCES = {"nara": "NARA", "archive_org": "archive.org", "gutendex": "Gutenberg"}
+SOURCES = {
+    "nara": "NARA",
+    "archive_org": "archive.org",
+    "gutendex": "Gutenberg",
+    "openserp": "OpenSERP",
+}
 # how to stop searching a source that is gone for good (the alert says it); NARA has none
 _SWITCH = {
     "archive_org": "set supplemental_material.search_archive_org: false in config",
     "gutendex": "set supplemental_material.search_gutenberg: false in config",
+    "openserp": "set supplemental_material.use_openserp: false in config",
 }
 PREFIX = "source_outage#"
 ALERT_AFTER_S = 3 * 86400
