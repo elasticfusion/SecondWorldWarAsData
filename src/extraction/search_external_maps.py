@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.observe import observe_warn_counted
+from src.utils.url_hygiene import HOST_BLOCKED, HOST_OK, HOST_TRANSIENT, fetch_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -103,32 +104,14 @@ class VerificationUnavailable(Exception):
         self.reason = reason
 
 
-_GATE_OK, _GATE_BLOCKED, _GATE_TRANSIENT = "ok", "blocked", "transient"
+_GATE_OK, _GATE_BLOCKED, _GATE_TRANSIENT = HOST_OK, HOST_BLOCKED, HOST_TRANSIENT
 
 
 def _host_gate(url: str) -> str:
-    """Why ``safe_get`` would refuse ``url`` before any request: ``blocked`` (bad scheme, or a host
-    that is / resolves to a non-public address: a permanent answer), ``transient`` (DNS asked
-    again later, EAI_AGAIN) or ``ok``. ``safe_get`` itself returns None for all of these and for a
-    network failure alike."""
-    import socket
-    from urllib.parse import urlparse
-
-    from src.utils.url_hygiene import clean_url, resolved_host_is_safe
-
-    cleaned = clean_url(url)
-    if not cleaned:
-        return _GATE_BLOCKED
-    host = (urlparse(cleaned).hostname or "").lower()
-    if resolved_host_is_safe(host) is not None:
-        return _GATE_OK
-    try:
-        socket.getaddrinfo(host, None)
-    except socket.gaierror as e:
-        return _GATE_TRANSIENT if e.errno == socket.EAI_AGAIN else _GATE_BLOCKED
-    except OSError:
-        return _GATE_TRANSIENT
-    return _GATE_BLOCKED  # resolves, but to a non-public address
+    """Why ``safe_get`` would refuse ``url`` before any request (``blocked`` / ``transient`` /
+    ``ok``): the shared ``url_hygiene.fetch_refusal`` check. ``safe_get`` itself returns None for
+    all of these and for a network failure alike."""
+    return fetch_refusal(url)
 
 
 def fetch_or_unknown(url: str, *, timeout: int, headers: dict, stage: str):
@@ -542,7 +525,7 @@ def _verify_single_image(
     return True, is_government, img_url, depicted, rid
 
 
-def _verify_map_relevance(
+def _verify_map_relevance_once(
     map_url: str,
     map_title: str,
     map_description: str,
@@ -618,3 +601,40 @@ def _verify_map_relevance(
     except Exception as e:
         # an error is not a rejection: the caller skips the candidate and retries the place
         raise VerificationUnavailable("vision", f"{type(e).__name__}: {e}") from e
+
+
+_MAP_VERIFY_KIND = "map_verify"
+_NOT_RELEVANT = (False, False, None, None, None)
+
+
+def _map_attempt_key(map_url: str) -> str:
+    """The held-item key of a candidate: its scrubbed URL. Never a host key: an outage of a host
+    (loc.gov, wikimedia) fails every page on it and must not hold every map there."""
+    from src.utils.url_hygiene import scrub
+
+    return f"url:{scrub(map_url)}"
+
+
+def _verify_map_relevance(map_url: str, *args: Any, **kwargs: Any) -> tuple:
+    """``_verify_map_relevance_once`` with the bounded-retry rule: a URL whose verification stayed
+    UNKNOWN (``VerificationUnavailable``, at any stage) for ``item_attempts.max_failed_runs`` runs
+    is held for review and treated as REJECTED for this place (the place gets marked searched, no
+    more page / vision calls) until a person releases it or ``item_attempts.hold_days`` pass. A
+    whole-service outage is a Grok stop (BaseException) and is never counted."""
+    from src.utils import item_attempts
+
+    key = _map_attempt_key(map_url)
+    if item_attempts.is_held(_MAP_VERIFY_KIND, key):
+        logger.info("   ⚠ %s is held for review: treated as rejected", key[:80])
+        return _NOT_RELEVANT
+    try:
+        result = _verify_map_relevance_once(map_url, *args, **kwargs)
+    except VerificationUnavailable as e:
+        item_attempts.record_failure(
+            _MAP_VERIFY_KIND, key, str(e), details={"stage": e.stage}
+        )
+        if item_attempts.is_held(_MAP_VERIFY_KIND, key):
+            return _NOT_RELEVANT
+        raise
+    item_attempts.record_success(_MAP_VERIFY_KIND, key)
+    return result

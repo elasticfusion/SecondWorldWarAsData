@@ -50,7 +50,7 @@ def test_malformed_time_falls_back_to_day_bounds():
 
 def test_autumn_and_fall_share_dedup_key():
     assert _normalize_date_key("autumn-1944") == _normalize_date_key("fall-1944")
-    assert _normalize_date_key("fall-1944") == "1944-fall"
+    assert _normalize_date_key("fall-1944") == "1944-autumn"
 
 
 def test_normalized_datetime_only_for_exact_iso():

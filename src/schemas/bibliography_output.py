@@ -222,6 +222,19 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                 "author_death_date": make_nullable("string"),
                 "determination_basis": make_nullable("string"),
                 "jurisdiction": make_nullable("string"),
+                # where the author's death date came from: Open Library (url of the author
+                # record) or Grok (model); "asked_at" says when
+                "death_date_source": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "source": enum_field(["open_library", "grok"], nullable=True),
+                        "url": make_nullable("string"),
+                        "model": make_nullable("string"),
+                        "cache_type": make_nullable("string"),
+                        "death_date": make_nullable("string"),
+                        "asked_at": make_nullable("string"),
+                    },
+                },
             },
         },
         "source_qualification": {

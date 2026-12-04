@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -180,7 +181,10 @@ class PoliteSource:
             return None
         text = resp.text
         try:
-            key.write_text(text, encoding="utf-8")
+            # atomic (temp + replace): a parallel reader never sees a half-written cache file
+            tmp = key.with_name(f"{key.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, key)
         except Exception as e:  # noqa: BLE001 - cache best-effort
             logger.debug("cache write skipped for %s: %s", url, e)
 

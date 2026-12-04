@@ -130,6 +130,7 @@ concurrency:
 
 enrichment:
   re_search_after_days: 180            # Re-search less frequently
+  award_citations: false               # Hall of Valor etc. award citations (env AWARD_CITATIONS_ENABLED overrides)
 
 extraction:
   window_paragraphs: 3                 # people/groups/places/equipment discovery: paragraphs per request (env WINDOW_PARAGRAPHS)
@@ -139,11 +140,20 @@ extraction:
 # the hourly reconcile. A book is never dropped (owner 2026-11-18): past phase3_max_attempts it is
 # deferred "failure" and held until `python3 scripts/resume_book.py <book>`. A stop for Grok funds or
 # connectivity uses no attempt and holds EVERY book; the reconcile retries after defer_retry_minutes.
+# An item that fails this many runs in a row (a page Grok always refuses, a dead map host...) goes to
+# needs-review/held-items/ with one alert and is not re-asked until released:
+#   python -m src.utils.item_attempts release <kind> <key>   (src/utils/item_attempts.py)
+item_attempts:
+  max_failed_runs: 3
+  hold_days: 30                        # a held item is released automatically after this
+
 queue:
   phase3_max_attempts: 3
   defer_retry_minutes: 50              # under the hourly reconcile, so its next run retries
   max_connectivity_deferrals: 24       # connectivity stops (since the last resume) before the book is held
   max_funding_deferrals: 72            # funding stops (since the last resume) before the book is held
+  source_outage_stop_days:             # stop holding books for a source down this long (one alert); unset = never
+    openserp: 30
   source_outage_retry_hours: 24        # D37-5: a book whose NARA / archive.org / Gutenberg searches did not
                                        #   answer runs again after this, with no limit (3 days down alerts)
   phase3_validation_retries: 1         # a book whose post-sync validation could not run (or failed with no

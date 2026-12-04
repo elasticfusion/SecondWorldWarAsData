@@ -23,7 +23,7 @@ from src.json_schemas import PEOPLE_GROUP_ITEM_SCHEMA
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import observe_error, observe_warn
-from src.utils.text_utils import normalize_name
+from src.utils.text_utils import require_name_key
 from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
@@ -305,7 +305,11 @@ def _save_group(
 
     from src.utils.file_lock import locked_json
 
-    normalized = normalize_name(group_name)
+    normalized = require_name_key(str(group_name), "people_groups", "group")
+    if (
+        not normalized
+    ):  # alerted; "" would collide every unkeyable group onto one record
+        return None
     with locked_json(index_file) as (index, save_index):
         existing_filename = index.get(normalized)
         if existing_filename and (groups_dir / existing_filename).exists():

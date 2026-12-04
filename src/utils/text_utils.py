@@ -170,6 +170,24 @@ _EUROPEAN_TRANSLITERATIONS = {
     "Ω": "O",
 }
 
+
+# Cyrillic -> Latin, ICAO Doc 9303 / GOST 7.79-2000 (system B, ASCII digraphs, no diacritics).
+# Russian/Ukrainian/Belarusian/Serbian/Bulgarian/Macedonian letters; the soft/hard signs are
+# dropped (ICAO practice). Example: Жуков -> Zhukov, Ярославль -> Yaroslavl.
+_CYRILLIC_LOWER = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
+    "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+    "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "iu",
+    "я": "ia", "є": "ie", "і": "i", "ї": "i", "ґ": "g", "ў": "u", "ј": "j", "љ": "lj",
+    "њ": "nj", "ћ": "c", "ђ": "dj", "џ": "dz", "ѕ": "dz", "ѣ": "e", "ѳ": "f", "ѵ": "i",
+}  # fmt: skip
+_CYRILLIC_TRANSLITERATIONS = {
+    **_CYRILLIC_LOWER,
+    **{k.upper(): v.capitalize() for k, v in _CYRILLIC_LOWER.items()},
+}
+_EUROPEAN_TRANSLITERATIONS.update(_CYRILLIC_TRANSLITERATIONS)
+
 # Build regex pattern for transliteration (longest match first)
 _TRANSLIT_PATTERN = re.compile(
     "|".join(
@@ -180,63 +198,97 @@ _TRANSLIT_PATTERN = re.compile(
 
 @lru_cache(maxsize=2000)
 def transliterate(text: str) -> str:
-    """Transliterate European characters to ASCII equivalents.
+    """Transliterate European characters (Latin, Greek, Cyrillic) to ASCII equivalents.
 
-    Uses language-aware mappings (e.g., German ö→oe, not just o).
-    Falls back to Unicode NFKD decomposition for unmapped characters.
-
-    Args:
-        text: Text with European characters
-
-    Returns:
-        ASCII transliteration
+    Uses language-aware mappings (e.g., German ö→oe, not just o; Cyrillic per ICAO/GOST).
+    Falls back to Unicode NFKD decomposition for unmapped characters; characters with no
+    ASCII form (CJK, Arabic...) are dropped here - use ``normalize_name_ascii`` for a
+    never-empty key.
     """
-    # Apply explicit transliterations first
     result = _TRANSLIT_PATTERN.sub(
         lambda m: _EUROPEAN_TRANSLITERATIONS[m.group()], text
     )
-    # Fall back to Unicode decomposition for remaining diacritics
     result = unicodedata.normalize("NFKD", result)
     return result.encode("ascii", "ignore").decode("ascii")
 
 
+def _has_non_latin_letter(text: str) -> bool:
+    """True if ``text`` has an alphabetic character outside the Latin script (Cyrillic, Greek,
+    CJK, Arabic...). Such text cannot be ASCII-folded without losing it.
+
+    Two things are NOT non-Latin, so Latin names keep the key they always had: modifier letters
+    (category Lm: the transliteration marks in Muʿammar, ʿAziz, Hawaiʻi, which the ASCII fold
+    drops) and compatibility forms of Latin (fullwidth ＪＯＨＮ, which NFKC folds to JOHN).
+    """
+    return any(
+        ch.isalpha()
+        and unicodedata.category(ch) != "Lm"
+        and not unicodedata.name(ch, "LATIN").startswith("LATIN")
+        for ch in unicodedata.normalize("NFKC", text)
+    )
+
+
+def _unicode_key(name: str) -> str:
+    """Script-preserving key (NFKC + casefold, same punctuation strip as the Latin key)."""
+    key = unicodedata.normalize("NFKC", name).casefold()
+    return re.sub(r"\s+", " ", re.sub(r"[,.'\u2019]", "", key)).strip()
+
+
+def _finish_key(key: str) -> str:
+    """ "" unless the key holds at least one letter/digit (an all-punctuation name is no key)."""
+    return key if any(ch.isalnum() for ch in key) else ""
+
+
 @lru_cache(maxsize=1000)
 def normalize_name(name: str) -> str:
-    """Normalize person or group name for index matching.
+    """Normalize person or group name for index keys (THE name-key rule).
 
-    Collapses common variations that should map to the same entity:
-    - Case folding
-    - Punctuation removal (commas, periods)
-    - Unicode → ASCII (handles accents, umlauts)
-    - Whitespace normalization
+    - Latin text: case-fold, NFKD ASCII-fold (ö -> o, Döllmann -> dollmann), strip , . '
+      and collapse whitespace. Identical to the historical key, so existing Latin index keys
+      and filenames do not change. (Umlaut rule: the INDEX key folds ö -> o; the cross-language
+      MATCH key ``normalize_name_ascii`` uses ö -> oe. Both are pinned by tests; changing
+      either re-keys data.)
+    - Non-Latin text (Cyrillic, Greek, CJK, Arabic...): NFKC + casefold, script preserved
+      (Жуков -> жуков), never the empty string.
+    - Returns "" ONLY when the name has no letter or digit at all; callers MUST treat that as
+      "no key" and skip + alert (see ``require_name_key``).
     """
-    import re
-    import unicodedata
-
-    name = name.strip().lower()
-    # ASCII-fold (Döllmann → dollmann, Côte → cote)
-    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
-    # Remove punctuation that causes false splits
-    name = name.replace(",", "").replace(".", "").replace("'", "")
-    # Collapse whitespace
-    name = re.sub(r"\s+", " ", name).strip()
-    return name
+    if _has_non_latin_letter(name):
+        return _finish_key(_unicode_key(name))
+    key = unicodedata.normalize("NFKD", name.strip().lower())
+    key = key.encode("ascii", "ignore").decode()
+    key = key.replace(",", "").replace(".", "").replace("'", "")
+    return _finish_key(re.sub(r"\s+", " ", key).strip())
 
 
 @lru_cache(maxsize=1000)
 def normalize_name_ascii(name: str) -> str:
-    """Normalize name to lowercase ASCII for cross-language matching.
+    """Normalize name to lowercase ASCII for cross-language matching (Dönitz ↔ Doenitz;
+    Жуков ↔ Zhukov). Text with no ASCII form (CJK, Arabic) falls back to the Unicode key
+    instead of "" so distinct names never collapse together."""
+    key = transliterate(name).strip().lower()
+    if _finish_key(key):
+        return key
+    return _finish_key(_unicode_key(name))
 
-    Combines transliteration with lowercasing for matching names across
-    different European language spellings (e.g., Dönitz ↔ Doenitz ↔ Donitz).
 
-    Args:
-        name: Person or group name in any European language
-
-    Returns:
-        Normalized ASCII lowercase name
+def require_name_key(name: str, scope: str, what: str) -> str:
+    """``normalize_name(name)``, or "" after an actionable alert when no key can be built
+    (the caller must then skip the record rather than index it under ""). Shared guard.
     """
-    return transliterate(name).strip().lower()
+    key = normalize_name(name or "")
+    if not key:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            scope,
+            "empty_name_key",
+            key=(what,),
+            note=f"a {what} name has no letters or digits so it cannot be indexed and was "
+            "skipped; fix the extraction that produced the name (it is blank or punctuation)",
+            what=what,
+        )
+    return key
 
 
 @lru_cache(maxsize=500)

@@ -32,60 +32,74 @@ from src.utils.observe import observe_warn  # noqa: E402
 
 
 def _build_people_index(people_dir: Path) -> Tuple[Dict[str, Path], Dict[str, Path]]:
-    """(full-name -> file, surname -> file) indexes over existing people records. Surname maps only
-    when UNAMBIGUOUS (a surname shared by >1 person is dropped to avoid mislinking). Fail-safe.
+    """(full-name -> file, surname -> file) indexes over existing people records. A key maps only
+    when UNAMBIGUOUS: shared by >1 DISTINCT person (different PersonID) it is dropped to avoid
+    mislinking. Several records of ONE person (same PersonID, e.g. merged duplicates) are not
+    ambiguous. Fail-safe.
     """
+    full_ids: Dict[str, set] = {}
+    surname_ids: Dict[str, set] = {}
     full: Dict[str, Path] = {}
-    surname_counts: Dict[str, int] = {}
     surname: Dict[str, Path] = {}
     try:
         for pf in sorted(people_dir.glob("*.json")):
-            norm = _read_person_norm_name(pf)
+            norm, ident = _read_person_norm_name(pf)
             if not norm:
                 continue
-            full.setdefault(norm, pf)
+            ident = ident or pf.name  # no PersonID: the file is its own identity
             last = norm.split()[-1]
-            surname_counts[last] = surname_counts.get(last, 0) + 1
-            surname[last] = pf
+            for ids, idx, key in ((full_ids, full, norm), (surname_ids, surname, last)):
+                ids.setdefault(key, set()).add(ident)
+                idx.setdefault(key, pf)
     except Exception as e:  # noqa: BLE001
-        logger.debug("people index build skipped: %s", e)
-    # Drop ambiguous surnames (>1 person shares it).
-    surname = {k: v for k, v in surname.items() if surname_counts.get(k, 0) == 1}
+        observe_warn(
+            "image_person",
+            "people_index_failed",
+            note="the people directory could not be indexed so no photo was linked to a "
+            "person; check the directory and re-run the image-person step",
+            err=type(e).__name__,
+            detail=str(e)[:120],
+        )
+        return {}, {}
+    full = {k: v for k, v in full.items() if len(full_ids[k]) == 1}
+    surname = {k: v for k, v in surname.items() if len(surname_ids[k]) == 1}
     return full, surname
 
 
-def _read_person_norm_name(pf: Path) -> str:
-    """Normalized name from a person record file, or "" (skip index/report/non-dict/no-name)."""
+def _read_person_norm_name(pf: Path) -> Tuple[str, str]:
+    """(normalized name, PersonID or "") from a person record file, or ("", "") (skip
+    index/report/non-dict/no-name)."""
     if pf.name in ("index.json", "duplicate_report.json"):
-        return ""
+        return "", ""
     try:
         rec = json.loads(pf.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
-        return ""
+        return "", ""
     name = rec.get("name") if isinstance(rec, dict) else None
     if not isinstance(name, str) or not name.strip():
-        return ""
+        return "", ""
     norm = normalize_name(name)
-    return norm if (norm and norm.split()) else ""
+    if not (norm and norm.split()):
+        return "", ""
+    pid = rec.get("PersonID")
+    return norm, pid if isinstance(pid, str) else ""
 
 
 def _resolve_person_file(
     name: str, full: Dict[str, Path], surname: Dict[str, Path]
 ) -> Optional[Path]:
-    """Resolve a caption name to an existing person file: exact normalized full-name match first,
-    then an UNAMBIGUOUS surname match (caption "Bradley" -> record "Omar Bradley"). None if no
-    confident match."""
+    """Resolve a caption name to an existing person file: exact normalized full-name match first;
+    the UNAMBIGUOUS surname fallback applies ONLY to a bare one-token caption ("Bradley" ->
+    "Omar Bradley"). A multi-token caption must match the full name ("John Bradley" never
+    resolves to "Omar Bradley"). None if no confident match."""
     norm = normalize_name(name)
     if not norm:
         return None
     if norm in full:
         return full[norm]
     toks = norm.split()
-    last = toks[-1] if toks else ""
-    # Only use surname fallback for a bare surname (1 token) or when the last token resolves
-    # unambiguously; never for an ambiguous surname.
-    if last and last in surname:
-        return surname[last]
+    if len(toks) == 1:
+        return surname.get(toks[0])
     return None
 
 

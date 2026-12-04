@@ -140,6 +140,13 @@ def mock_config():
 
 
 @pytest.fixture(autouse=True)
+def _no_award_citations_by_default(monkeypatch):
+    """Award-citation sourcing makes polite web calls; a developer's config may switch it on
+    (enrichment.award_citations). Tests opt in explicitly."""
+    monkeypatch.setenv("AWARD_CITATIONS_ENABLED", "false")
+
+
+@pytest.fixture(autouse=True)
 def _never_the_real_spend_counter(monkeypatch):
     """No test reserves against the REAL credit-gate counter (credit#spend in the cache table): a
     developer's config may turn gating on and their default AWS profile reaches the real table.

@@ -54,9 +54,9 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "weather": "2.27",
     "logistics": "2.26",
     "casualties": "2.28",
-    "maps": "2.30",  # 2.28 found_trust (D17); 2.29 features_provenance (D23)
+    "maps": "2.31",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict
     "map_features": "2.26",
-    "bibliography": "2.37",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7)
+    "bibliography": "2.38",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source
     "images": "2.30",
     "source_section": "2.27",
 }

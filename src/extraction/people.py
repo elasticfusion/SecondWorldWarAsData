@@ -27,7 +27,7 @@ from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import observe_error
 from src.utils.prompt_loader import get_system_prompt
-from src.utils.text_utils import normalize_name
+from src.utils.text_utils import normalize_name, require_name_key
 from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
@@ -1109,7 +1109,11 @@ def _process_person(
     # hallucinated/colliding LLM id would otherwise become a cross-reference target.)
     person_id = new_ulid()
     _mint_person_ids(person, person_id)
-    name_key = normalize_name(name)
+    name_key = require_name_key(name, "people", "person")
+    if (
+        not name_key
+    ):  # alerted; never index a person under "" (would merge distinct people)
+        return False, False
 
     # Check in-memory index for existing person
     existing_filename = index.get(name_key)
@@ -1294,7 +1298,8 @@ def _already_enriched_on_disk_view(person: dict, people_dir: Path, index: dict) 
     name = person.get("name")
     if not name:
         return False
-    existing_filename = index.get(normalize_name(name))
+    name_key = normalize_name(name)
+    existing_filename = index.get(name_key) if name_key else None
     if not existing_filename:
         return False
     person_file = people_dir / existing_filename

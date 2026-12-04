@@ -46,9 +46,10 @@ _TERRAIN_CUES = (
     "view of the",
     "panorama",
 )
-# "AERIAL VIEW OF <PLACE>" / "TERRAIN ON <PLACE>" / "...OVER <PLACE>" — capture the place tail.
+# "AERIAL VIEW OF <PLACE>" / "TERRAIN ON <PLACE>" - capture the place tail. Loose words such as
+# "over", "near", "at" and "view of" are NOT cues: they precede ordinary prose, not place names.
 _PLACE_TAIL = re.compile(
-    r"\b(?:aerial\s+view\s+of|aerial\s+of|view\s+of|terrain\s+(?:on|at|near)|over|near|at)\s+(.+)",
+    r"\b(?:aerial\s+view\s+of|aerial\s+of|terrain\s+(?:on|at|near))\s+(.+)",
     re.IGNORECASE,
 )
 
@@ -182,45 +183,19 @@ def _split_place_tail(tail: str) -> List[str]:
     return out
 
 
-def _resolve_or_create_place(
-    place_name: str,
-    places_dir: Path,
-    name_to_id: Dict[str, str],
-    index: Dict[str, str],
+def _resolve_existing_place(
+    place_name: str, places_dir: Path, index: Dict[str, str]
 ) -> Optional[Path]:
-    """Resolve a described place to its file: an existing place when the name/alias is already
-    indexed, otherwise ROUTE THE DESCRIBED PLACE TO THE PLACE PIPELINE (mint a new PlaceID via the
-    canonical ``_find_or_create_place``) so a place we can describe is never dropped (owner steer).
-    Returns the place file, or None on failure. Fail-safe."""
-    try:
-        key = place_name.lower().strip()
-        if not key:
-            return None
-        from src.extraction.entity_writers import find_or_create_place
-
-        known = key in name_to_id or key in index
-        # an unknown place goes through the shared place writer with a provenance-marked
-        # mention (task 1.8: the one writer Phase 2 uses too)
-        mention = (
-            {}
-            if known
-            else {"geography_type": "other", "source": "document:image-caption"}
-        )
-        pf = find_or_create_place(place_name, places_dir, mention)
-        index[key] = (
-            pf.name
-        )  # the next photo of this place in the run finds it as known
-        if not known:
-            logger.info("OBSERV image_place.created place=%s", place_name)
-        return pf
-    except Exception as e:  # noqa: BLE001
-        _link_failed(
-            "create_place",
-            e,
-            "the place for an image caption was not created, so those images stay unlinked; "
-            "check the places directory (permissions/space) and re-run the image-place step",
-        )
+    """The file of the EXISTING place this name or alias resolves to (``index``: lowercase name or
+    alias -> place file name), else None. A photo is only ever linked to a place that already
+    exists; this step never mints a place (a caption fragment is not evidence of one).
+    """
+    key = place_name.lower().strip()
+    fname = index.get(key) if key else None
+    if not isinstance(fname, str) or not fname:
         return None
+    pf = places_dir / fname
+    return pf if pf.is_file() else None
 
 
 def _read_place_id(place_file: Path) -> Optional[str]:
@@ -341,7 +316,9 @@ def link_images_to_places(
     grok_client: Any = None,
 ) -> Dict[str, int]:
     """For each parsed doc's captioned images, classify terrain/aerial and link the depicted place
-    (resolving to an existing PlaceID or creating one). Returns a summary. Fail-safe; OBSERV.
+    (resolving to an EXISTING place by name or alias; a place is never created here). Returns a
+    summary. Caption names that resolve to no place are reported in one alert per run. Fail-safe;
+    OBSERV.
     """
     summary = {
         "images": 0,
@@ -349,39 +326,70 @@ def link_images_to_places(
         "places": 0,
         "linked": 0,
         "skipped": 0,
-        "created": 0,
+        "unlinked": 0,
     }
     from src.extraction._entity_common import load_json_index
-    from src.extraction.places import _build_place_name_index
+    from src.extraction.places import _build_place_name_index, _record_names
 
-    name_to_id, _ = _build_place_name_index(places_dir)
+    _, file_data = _build_place_name_index(places_dir)
     index = _safe_load_index(places_dir, lambda d: load_json_index(d / "index.json"))
+    for pf, rec in file_data.items():  # an alias counts as the place it names
+        for alias in _record_names(rec):
+            index.setdefault(alias, pf.name)
     # CRITICAL provenance: map book -> SourceSectionID ULID so every link is ULID-attributed.
     book_to_section = _build_book_section_index(places_dir.parent)
     pending = Pending()
+    unresolved: Dict[str, None] = (
+        {}
+    )  # ordered set of caption names with no existing place
     for doc in parsed_docs:
         if isinstance(doc, dict):
             _link_doc_images(
                 doc,
                 places_dir,
-                name_to_id,
                 index,
                 book_to_section,
                 grok_client,
                 summary,
                 pending,
+                unresolved,
             )
     logger.info(
-        "OBSERV image_place.summary images=%d terrain=%d places=%d created=%d linked=%d skipped=%d",
+        "OBSERV image_place.summary images=%d terrain=%d places=%d linked=%d skipped=%d "
+        "unlinked=%d",
         summary["images"],
         summary["terrain"],
         summary["places"],
-        summary["created"],
         summary["linked"],
         summary["skipped"],
+        summary["unlinked"],
     )
+    _report_unlinked(unresolved, summary["unlinked"])
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return summary
+
+
+MAX_REPORTED_NAMES = 20
+
+
+def _report_unlinked(unresolved: Dict[str, None], count: int) -> None:
+    """One alert per run listing (bounded) the caption names that matched no existing place."""
+    if not unresolved:
+        return
+    names = list(unresolved)[:MAX_REPORTED_NAMES]
+    observe_warn_counted(
+        "image_place",
+        "caption_place_not_found",
+        key=("run",),
+        every=1,
+        note="these caption place names match no existing place (by name or alias), so their "
+        "photos are not linked; no place is created here. If a name is a real place, add it "
+        "(or an alias on the place it is) in the place pipeline and re-run the image-place step",
+        unlinked=count,
+        distinct=len(unresolved),
+        names="; ".join(n[:60] for n in names),
+        truncated=len(unresolved) > len(names),
+    )
 
 
 def _safe_load_index(places_dir: Path, loader) -> Dict[str, str]:
@@ -433,12 +441,12 @@ def _build_book_section_index(out: Path) -> Dict[str, str]:
 def _link_doc_images(
     doc: Dict[str, Any],
     places_dir: Path,
-    name_to_id: Dict[str, str],
     index: Dict[str, str],
     book_to_section: Dict[str, str],
     grok_client: Any,
     summary: Dict[str, int],
     pending: Pending,
+    unresolved: Dict[str, None],
 ) -> None:
     """Classify + link one parsed doc's terrain/aerial images (mutates ``summary``). Fail-safe.
     An image whose terrain verdict was QUEUED for the batch is noted in ``pending`` (neither
@@ -460,10 +468,10 @@ def _link_doc_images(
             book,
             section_id,
             places_dir,
-            name_to_id,
             index,
             grok_client,
             summary,
+            unresolved,
         )
 
 
@@ -473,12 +481,12 @@ def _link_one_image(
     book: str,
     section_id: Optional[str],
     places_dir: Path,
-    name_to_id: Dict[str, str],
     index: Dict[str, str],
     grok_client: Any,
     summary: Dict[str, int],
+    unresolved: Dict[str, None],
 ) -> None:
-    """Classify terrain/aerial, resolve/create the place(s), and link the image. Fail-safe."""
+    """Classify terrain/aerial, resolve the existing place(s), and link the image. Fail-safe."""
     try:
         is_terrain, _method = classify_terrain_aerial(
             caption, url, grok_client=grok_client
@@ -496,13 +504,12 @@ def _link_one_image(
             return
         for name in names:
             summary["places"] += 1
-            before = set(index.values())
-            pf = _resolve_or_create_place(name, places_dir, name_to_id, index)
+            pf = _resolve_existing_place(name, places_dir, index)
             if pf is None:
                 summary["skipped"] += 1
+                summary["unlinked"] += 1
+                unresolved.setdefault(name, None)
                 continue
-            if set(index.values()) - before:
-                summary["created"] += 1
             if _append_place_image(pf, url, caption, book, section_id):
                 summary["linked"] += 1
                 # Tier-1: also set contentLocation (the depicted PlaceID) on the image record.

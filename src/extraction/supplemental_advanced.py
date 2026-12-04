@@ -218,83 +218,76 @@ def _is_us_government_work(publisher: str) -> bool:
     return us_government_publisher(publisher)
 
 
-def _check_death_plus_70(
-    author_death_date: Optional[str], current_year: int
+# the death-date sources whose date rests on a NAME match (see calculator.status_for_sourced)
+_NAME_MATCHED_SOURCES = frozenset({"open_library", "grok"})
+
+
+def _determine_by_term(
+    pub_year: Optional[int],
+    author_death_date: Optional[str],
+    country: Optional[str],
+    current_year: int,
+    published: bool = True,
+    name_matched: bool = False,
 ) -> tuple[str, str]:
-    """Life + 70 (UK / EU): the one term rule (copyright_calculator.status_for). Returns (status,
-    basis); an unknown death date is presumed in copyright, as before."""
+    """The one term rule (copyright_calculator.status_for_sourced). Returns (status, basis)."""
     from src.extraction.copyright_calculator import (
-        UNKNOWN,
         parse_death_year,
-        status_for,
+        status_for_sourced,
     )
 
-    status, basis, _ = status_for(
-        None, parse_death_year(author_death_date), "GBR", current_year
+    status, basis, _ = status_for_sourced(
+        pub_year,
+        parse_death_year(author_death_date),
+        country,
+        current_year,
+        published,
+        name_matched,
     )
-    return (
-        ("copyright", "Author death date unknown")
-        if status == UNKNOWN
-        else (status, basis)
-    )
-
-
-def _determine_usa_copyright(
-    pub_year: Optional[int], author_death_date: Optional[str], current_year: int
-) -> tuple[str, str]:
-    """United States: the one term rule (copyright_calculator.status_for). Returns (status, basis);
-    a post-1977 work with no death date is presumed in copyright, as before."""
-    from src.extraction.copyright_calculator import (
-        UNKNOWN,
-        parse_death_year,
-        status_for,
-    )
-
-    if not pub_year:
-        return "unknown", ""
-    status, basis, _ = status_for(
-        pub_year, parse_death_year(author_death_date), "USA", current_year
-    )
-    return (
-        ("copyright", "Author death date unknown")
-        if status == UNKNOWN
-        else (status, basis)
-    )
+    return status, basis
 
 
 def determine_copyright_status(
     citation: Dict[str, Any],
     author_death_date: Optional[str],
-    jurisdiction: str = "USA",
+    jurisdiction: Optional[str] = None,
+    death_date_source: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Determine copyright status based on publication date and author death date."""
-    current_year = utc_now().year
+    """Determine copyright status from the publication date, author death date and country (the
+    one rule: copyright_calculator). ``jurisdiction`` defaults to the citation's
+    publication_country; none is unknown, never the USA. ``death_date_source`` names where the
+    death date came from (a name-matched source cannot decide public domain alone)."""
+    from src.extraction import copyright_calculator as cc
 
+    jurisdiction = jurisdiction or citation.get("publication_country")
     status = {
         "status": "unknown",
         "author_death_date": author_death_date,
         "determination_basis": "",
-        "jurisdiction": jurisdiction,
+        "jurisdiction": cc.country_code(jurisdiction) or jurisdiction,
     }
-
-    pub_year = _extract_pub_year(citation.get("publication_date", ""))
-
-    # US Government works
-    if _is_us_government_work(citation.get("publisher") or ""):
-        status["status"] = "public_domain"
-        status["determination_basis"] = "US Government work"
+    exception = cc.citation_exception(citation)
+    if exception:
+        status["status"], status["determination_basis"] = (
+            cc.PUBLIC_DOMAIN,
+            exception,
+        )
         return status
-
-    # Jurisdiction-specific rules
-    if jurisdiction == "USA":
-        status["status"], status["determination_basis"] = _determine_usa_copyright(
-            pub_year, author_death_date, current_year
-        )
-    elif jurisdiction in ["EU", "GBR"]:
-        status["status"], status["determination_basis"] = _check_death_plus_70(
-            author_death_date, current_year
-        )
-
+    source = (death_date_source or {}).get("source")
+    status["status"], status["determination_basis"] = _determine_by_term(
+        _extract_pub_year(citation.get("publication_date", "")),
+        author_death_date,
+        jurisdiction,
+        utc_now().year,
+        # the enricher's citations name the kind as "type" (a book, an article)
+        cc.published_work(
+            {
+                **citation,
+                "document_type": citation.get("document_type") or citation.get("type"),
+            }
+        ),
+        source in _NAME_MATCHED_SOURCES,
+    )
     return status
 
 
@@ -393,21 +386,43 @@ def _death_date_provenance(grok_client: Any, answer_date: str) -> Dict[str, Any]
     }
 
 
+def _open_library_death_source(entry: dict) -> Optional[Dict[str, Any]]:
+    """The author's death date from Open Library (deterministic, free): a source dict or None."""
+    from src.enrichment.book_editions import author_death_date
+
+    try:
+        found = author_death_date(entry)
+    except Exception as e:  # noqa: BLE001 - Grok is the fallback; the failure is said
+        observe_warn_counted(
+            "supplemental_advanced",
+            "open_library_death_date_failed",
+            key=("open_library_death_date_failed", type(e).__name__),
+            note="the Open Library author lookup raised; Grok is asked instead. Check "
+            "src.enrichment.book_editions.author_death_date",
+            reason=type(e).__name__,
+        )
+        return None
+    return {**found, "asked_at": utc_now_iso()} if found else None
+
+
 def _write_copyright_status(
     material: dict, citation: dict, author: str, grok_client: Any
 ) -> bool:
-    """Look up the author's death date and write copyright_status. A failed lookup writes NOTHING
-    (deferred, never dropped: the field stays empty so the next run asks again) and alerts.
+    """Look up the author's death date (Open Library first, Grok only when it has none) and write
+    copyright_status with its death_date_source. A failed lookup writes NOTHING (deferred, never
+    dropped: the field stays empty so the next run asks again) and alerts.
     """
-    death_date = get_author_death_date(author, grok_client)
+    source = _open_library_death_source({**material, "citation": citation})
+    death_date = source["death_date"] if source else None
     if death_date is None:
-        return False  # alerted by get_author_death_date
-    jurisdiction = citation.get("publication_country", "USA")
-    copyright_status = determine_copyright_status(citation, death_date, jurisdiction)
-    if death_date != _DEATH_UNKNOWN:
-        copyright_status["death_date_source"] = _death_date_provenance(
-            grok_client, death_date
-        )
+        death_date = get_author_death_date(author, grok_client)
+        if death_date is None:
+            return False  # alerted by get_author_death_date
+        source = _death_date_provenance(grok_client, death_date)
+    copyright_status = determine_copyright_status(
+        citation, death_date, citation.get("publication_country"), source
+    )
+    copyright_status["death_date_source"] = source
     material["copyright_status"] = copyright_status
     return True
 
@@ -419,9 +434,14 @@ def _enrich_copyright(
     if not config.get("determine_copyright", False):
         return False
 
-    from src.extraction.copyright_calculator import drop_inherited_licence
+    from src.extraction.copyright_calculator import (
+        drop_inherited_licence,
+        drop_unsourced_unknown_death,
+    )
 
-    reset = drop_inherited_licence(material, material.get("BibliographyID") or "")
+    record_id = material.get("BibliographyID") or ""
+    reset = drop_inherited_licence(material, record_id)
+    reset = drop_unsourced_unknown_death(material, record_id) or reset
     author = _get_author_from_citation(citation)
 
     if author and not material.get("copyright_status"):

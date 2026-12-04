@@ -918,6 +918,7 @@ def _merge_bib_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     base["mentions"] = merged_mentions
     _note_merged_from(base, records)
     _align_alt_title(base)
+    _align_citation_title(base)
     return base
 
 
@@ -965,10 +966,89 @@ def _merge_titles(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
         set_alt_title(base, rec["alt_title"])  # both copies: the guard rejects a drift
 
 
+# the licence determination: written together by one decision, so taken together
+_LICENCE_FIELDS = ("license", "license_notes", "license_origin", "copyright_status")
+# decided together: how the record's group was found goes with the group
+_GROUP_FIELDS = ("record_group", "record_group_source")
+# a nested block taken from one record (the furthest along), the other's filling what it lacks
+_BLOCK_FIELDS = ("source_qualification", "held_in_corpus")
+
+
+def _blank(value: Any) -> bool:
+    """No information: absent, empty or the "Unknown" placeholder."""
+    return value in (None, "", [], {}, "Unknown")
+
+
+def _union_by(mine: Any, theirs: Any, identity) -> List[Any]:
+    """``mine`` then each of ``theirs`` whose identity is not held yet (order kept)."""
+    out = list(mine) if isinstance(mine, list) else []
+    seen = {identity(x) for x in out}
+    for item in theirs if isinstance(theirs, list) else []:
+        if identity(item) not in seen:
+            out.append(item)
+            seen.add(identity(item))
+    return out
+
+
+def _item_identity(item: Any) -> str:
+    return json.dumps(item, sort_keys=True, default=str)
+
+
+def _merge_blocks(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
+    """Field by field, never dropping what only one record holds: the citation block, the licence
+    block (license, license_notes, license_origin, copyright_status), the record group and the
+    nested blocks come from the record furthest along in resolution (the base on a tie), the
+    other filling what it lacks; editions and copy_issues are unions."""
+    ahead, behind = (
+        (rec, base) if _resolution_rank(rec) > _resolution_rank(base) else (base, rec)
+    )
+    _merge_nested(base, "citation", ahead.get("citation"), behind.get("citation"))
+    for group in (_LICENCE_FIELDS, _GROUP_FIELDS):
+        src = ahead if any(ahead.get(k) for k in group) else behind
+        # every key of the group from ONE record: a key it lacks is dropped, never kept
+        # from the other record's (different) determination
+        for k in group:
+            if src.get(k) is None:
+                base.pop(k, None)
+            else:
+                base[k] = src[k]
+    for key in _BLOCK_FIELDS:
+        _merge_nested(base, key, ahead.get(key), behind.get(key))
+    for key in ("editions", "copy_issues"):
+        union = _union_by(ahead.get(key), behind.get(key), _item_identity)
+        if union:
+            base[key] = union
+
+
+def _fill_blanks(one: Dict[str, Any], two: Dict[str, Any]) -> Dict[str, Any]:
+    """``one`` with each blank field filled from ``two`` (a field is never dropped)."""
+    out = dict(one)
+    out.update({k: v for k, v in two.items() if _blank(out.get(k)) and not _blank(v)})
+    return out
+
+
+def _merge_nested(base: Dict[str, Any], key: str, one: Any, two: Any) -> None:
+    """A nested block: ``one`` (furthest along) wins, ``two`` fills the fields it lacks."""
+    if isinstance(one, dict) and isinstance(two, dict):
+        base[key] = _fill_blanks(one, two)
+    elif one is not None or two is not None:
+        base[key] = one if one is not None else two
+
+
+def _align_citation_title(rec: Dict[str, Any]) -> None:
+    """The citation's title is the record's real title, never "Unknown" beside a real one."""
+    citation = rec.get("citation")
+    if not isinstance(citation, dict) or _blank(rec.get("title")):
+        return
+    if _blank(citation.get("title")):
+        rec["citation"] = {**citation, "title": rec["title"]}
+
+
 def _merge_bib_fields(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
     """Prefer the most-enriched base fields from ``rec``: a real title, an archive reference,
     every copy, and the furthest resolution state."""
     _merge_titles(base, rec)
+    _merge_blocks(base, rec)
     if not base.get("archive_reference_number") and rec.get("archive_reference_number"):
         base["archive_reference_number"] = rec["archive_reference_number"]
     _merge_copies(base, rec)

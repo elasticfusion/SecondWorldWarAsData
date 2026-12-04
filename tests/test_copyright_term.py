@@ -38,12 +38,14 @@ def test_the_cutoff_moves_with_the_current_year():
 
 
 def test_life_plus_70_ends_at_the_end_of_its_last_year():
-    # 1955 + 70 = 2025: protected to the end of 2025 (the old rule said public domain in 2025)
-    assert cc.status_for(None, 1955, "GBR", 2025)[0] == cc.COPYRIGHT
-    assert cc.status_for(None, 1955, "GBR", 2026)[0] == cc.PUBLIC_DOMAIN
-    # a US work published after 1977, its author dying later: life + 70 (1980, death 1990)
-    assert cc.status_for(1980, 1990, "USA", 2060)[0] == cc.COPYRIGHT
-    assert cc.status_for(1980, 1990, "USA", 2061)[0] == cc.PUBLIC_DOMAIN
+    # an UNPUBLISHED record: death 1955 + 70 = 2025, protected to the end of 2025
+    assert cc.status_for(1940, 1955, "GBR", 2025, published=False)[0] == cc.COPYRIGHT
+    assert (
+        cc.status_for(1940, 1955, "GBR", 2026, published=False)[0] == cc.PUBLIC_DOMAIN
+    )
+    # CHANGED 2026-12-04: a work published on or after 1 Jan 1978 is in copyright whatever the
+    # author's death (it was life + 70: 1980, death 1990 -> public domain from 2061)
+    assert cc.status_for(1980, 1990, "USA", 2061)[0] == cc.COPYRIGHT
 
 
 def test_a_us_wartime_book_follows_its_publication_not_its_authors_death():
@@ -61,8 +63,15 @@ def test_a_us_wartime_book_follows_its_publication_not_its_authors_death():
             "USA",
             "Publication year unknown (a US work's term depends on it)",
         ),
-        (1990, None, "USA", "Author death date unknown"),
-        (None, None, "GBR", "Author death date unknown"),
+        (
+            None,
+            None,
+            "GBR",
+            "Publication year unknown (a foreign published work is not judged from a death "
+            "year alone)",
+        ),
+        (1950, None, "GBR", "Author death date unknown"),
+        (1950, 1960, None, "Publication country unknown"),
     ],
 )
 def test_what_cannot_be_decided_is_unknown(pub, death, country, why):
@@ -71,26 +80,39 @@ def test_what_cannot_be_decided_is_unknown(pub, death, country, why):
 
 def test_the_license_needs_only_a_publication_year_for_a_us_work():
     """It used to be decided only when an author death date was known - for a PUBLISHED work."""
-    book = {"document_type": "book"}
+    book = {"document_type": "book", "publication_country": "USA"}
     old = {"citation": {**book, "publication_date": "1925"}}
     assert cc.determine_license(old)[0] == cc.PUBLIC_DOMAIN
     assert (
         cc.determine_license({"citation": {**book, "publication_date": "1944"}})[0]
         == cc.COPYRIGHT
     )
-    with_publisher = {"publisher": "Harper & Brothers", "publication_date": "1944"}
+    with_publisher = {
+        "publisher": "Harper & Brothers",
+        "publication_date": "1944",
+        "publication_country": "USA",
+    }
     assert cc.determine_license({"citation": with_publisher})[0] == cc.COPYRIGHT
     assert cc.determine_license({"citation": {}})[0] == cc.UNKNOWN
 
 
 def test_an_archival_records_date_is_not_a_publication_date():
-    """A 1944 memo is a document of 1944, not a 1944 publication (210 snapshot records were
-    labelled 'copyright' this way before this was caught)."""
-    for doc_type in (None, "memo", "after action report", "letter"):
+    """A 1944 memo is a document of 1944, not a 1944 publication: it never starts the 95-year term.
+    CHANGED 2026-12-04 (owner rule 7): a record type is judged as UNPUBLISHED - 1944 + 120 years
+    from creation when no death date is known (it was unknown); a citation of no known type still
+    decides nothing."""
+    assert (
+        cc.determine_license(
+            {"citation": {"document_type": None, "publication_date": "1944-06-06"}}
+        )[0]
+        == cc.UNKNOWN
+    )
+    for doc_type in ("memo", "after action report", "letter"):
         rec = {
             "citation": {"document_type": doc_type, "publication_date": "1944-06-06"}
         }
-        assert cc.determine_license(rec)[0] == cc.UNKNOWN, doc_type
+        status, notes = cc.determine_license(rec)
+        assert status == cc.COPYRIGHT and "created 1944 + 120" in notes, doc_type
     # its date still stops the life term when the author died before it
     rec = {
         "citation": {
@@ -111,15 +133,18 @@ def test_a_government_publisher_is_public_domain_whatever_the_year():
 
 
 def test_the_advanced_enricher_uses_the_same_rule():
-    assert sa._determine_usa_copyright(1930, None, 2026)[0] == "public_domain"
-    assert sa._determine_usa_copyright(1931, None, 2026)[0] == "copyright"
-    assert sa._check_death_plus_70("1955-04-18", 2025)[0] == "copyright"
-    assert sa._check_death_plus_70("1955-04-18", 2026)[0] == "public_domain"
-    assert sa._check_death_plus_70(None, 2026) == (
-        "copyright",
-        "Author death date unknown",
-    )
-    assert sa._determine_usa_copyright(None, None, 2026) == ("unknown", "")
+    """CHANGED 2026-12-04: the enricher's own helpers (_determine_usa_copyright,
+    _check_death_plus_70, "unknown death = presumed in copyright") are gone: one rule.
+    """
+    assert sa._determine_by_term(1930, None, "USA", 2026)[0] == "public_domain"
+    assert sa._determine_by_term(1931, None, "USA", 2026)[0] == "copyright"
+    assert sa._determine_by_term(None, None, "USA", 2026)[0] == "unknown"
+    assert sa._determine_by_term(1990, None, "GBR", 2026)[0] == "copyright"
+    assert sa._determine_by_term(1950, None, "GBR", 2026)[0] == "unknown"
+    cit = {"publication_date": "1950", "document_type": "book"}
+    got = sa.determine_copyright_status(cit, "1955-04-18", "GBR")
+    assert got["status"] == "copyright" and got["jurisdiction"] == "GBR"
+    assert sa.determine_copyright_status(cit, "1955", None)["status"] == "unknown"
 
 
 def test_title_page_metadata_uses_the_same_rule(monkeypatch):
@@ -194,10 +219,10 @@ def test_only_a_certainly_protected_work_skips_gutenberg():
     """1931-1963 US works needed renewal; many were never renewed and are on Gutenberg."""
     assert not cc.certainly_protected(1944, None, "USA")
     assert cc.certainly_protected(1970, None, "USA")
-    assert cc.certainly_protected(None, 2001, "GBR")
+    assert cc.certainly_protected(1985, 2001, "GBR")
     from src.enrichment import bibliography_resolver as br
 
-    book = {"document_type": "book"}
+    book = {"document_type": "book", "publication_country": "USA"}
     assert not br._in_copyright({"citation": {**book, "publication_date": "1944"}})
     assert br._in_copyright({"citation": {**book, "publication_date": "1970"}})
 
@@ -267,7 +292,6 @@ def test_only_a_gutenberg_host_is_a_gutenberg_copy(url, pd):
 @pytest.mark.parametrize(
     "publisher",
     [
-        "Her Majesty's Stationery Office",
         "Salvation Army Press",
         "Government of India Press",
         "Armyworm Books",
@@ -302,6 +326,8 @@ def test_only_a_gutenberg_host_is_a_gutenberg_copy(url, pd):
 def test_a_government_word_alone_is_not_the_us_government(publisher):
     assert not cc.us_government_publisher(publisher)
     rec = {"citation": {"publisher": publisher, "publication_date": "2020"}}
+    if cc.citation_exception(rec["citation"]) == cc.GOVERNMENT_POLICY:
+        return  # CHANGED 2026-12-04: a foreign government's imprint is public domain by policy
     assert cc.determine_license(rec)[0] != cc.PUBLIC_DOMAIN
 
 
@@ -783,7 +809,11 @@ def test_extraction_cannot_supply_the_facts_that_decide_a_licence(caplog):
     from src.extraction import supplemental
 
     material = {
-        "citation": {"document_type": "book", "publication_date": "1950"},
+        "citation": {
+            "document_type": "book",
+            "publication_date": "1950",
+            "publication_country": "USA",
+        },
         "license_origin": "rule",
         "record_group": 331,
         "record_group_source": "cited",
@@ -839,7 +869,13 @@ def test_a_scanners_licence_is_never_replaced_by_the_rule():
 def test_phase2_marks_its_licence_as_the_rules():
     from src.extraction import supplemental
 
-    material = {"citation": {"document_type": "book", "publication_date": "1950"}}
+    material = {
+        "citation": {
+            "document_type": "book",
+            "publication_date": "1950",
+            "publication_country": "USA",
+        }
+    }
     supplemental._apply_license(material)
     assert material["license"] == cc.COPYRIGHT
     assert material["license_origin"] == cc.RULE_BASIS

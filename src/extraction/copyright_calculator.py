@@ -11,10 +11,16 @@ Callers: ``determine_license`` (the bibliography resolver, Phase 2 supplemental 
   work can have: no notice or no renewal ends it earlier, which this rule does not assume). The
   cutoff therefore moves with the current year (in 2026, works published in 1930 or earlier are
   public domain); it was a fixed "before 1928".
-* Otherwise (a US work published 1978 or later, or another country): the author's life + the
-  country's term (``COPYRIGHT_DURATION``, 70 by default).
-* Not known (no publication year for a US pre-1978 work and no death year, a country whose term is
-  not in ``COPYRIGHT_DURATION``, or a date that does not read as a year - ``parse_year``): ``unknown``.
+* A work published on or after 1 Jan 1978 is in copyright, whatever its country (owner 2026-12-04).
+* A FOREIGN work published before 1978 (US law applies to every work: the site is served from the US):
+  protected in the US only when its country is a Berne (or WTO) member AND the work was still
+  protected at home on 1 Jan 1996 (URAA, 17 U.S.C. 104A); then 95 years from publication, else public
+  domain. The countries, their membership and their 1996 home term are DATA:
+  ``config/copyright_jurisdictions.yaml`` (a new country is a new row, no code change). A missing or
+  unlisted country, or a non-member, is ``unknown`` plus one counted alert naming it.
+* An UNPUBLISHED archival record: author's life + 70; no death date: 120 years from creation.
+* Exceptions (public domain): see ``citation_exception`` / ``_public_domain_fact``.
+* Not known (see the notes of each case): ``unknown``, never public domain.
 
 Not legal advice: a government work (17 U.S.C. 105), works made for hire, unpublished works and
 other national rules are decided elsewhere or by a person (docs/current/core/copyright/).
@@ -22,9 +28,12 @@ other national rules are decided elsewhere or by a person (docs/current/core/cop
 
 import logging
 import re
-from typing import Any, Optional, Tuple
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
 
 from src.utils.clock import utc_now
+from src.utils.observe import observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -105,14 +114,88 @@ _PRIVATE_PUBLISHING = re.compile(
     r"\bpublished by\b|\bdistributed by\b|\bcopyright\b|©|\(c\)", re.IGNORECASE
 )
 
-# Copyright duration by country (years after the author's death)
-COPYRIGHT_DURATION = {
-    "USA": 70,
-    "CAN": 70,
-    "GBR": 70,
-    "FRA": 70,  # Economic rights; moral rights are perpetual
-    "DEU": 70,
-}
+JURISDICTIONS_FILE = (
+    Path(__file__).resolve().parents[2] / "config" / "copyright_jurisdictions.yaml"
+)
+JURISDICTIONS_TABLE = "config/copyright_jurisdictions.yaml"
+US_PUBLICATION_RULE_YEAR = 1978  # published on or after 1 Jan 1978: in copyright
+URAA_YEAR = (
+    1996  # a foreign work must have been protected at home on 1 Jan of this year
+)
+UNPUBLISHED_LIFE_TERM = 70
+UNPUBLISHED_CREATION_TERM = 120
+RENEWAL_ERA = (
+    1931,
+    1963,
+)  # US works needing renewal: presumed renewed (NYPL data not checked)
+
+
+def _norm_country(text: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+
+
+@lru_cache(maxsize=1)
+def _jurisdictions() -> Tuple[Dict[str, dict], Dict[str, str]]:
+    """({ISO alpha-3: row}, {normalised code / name / alias: code}) from the jurisdictions file.
+    Empty (and ONE error) when the file is missing or unusable: every country is then unknown.
+    """
+    import yaml
+
+    try:
+        doc = yaml.safe_load(JURISDICTIONS_FILE.read_text(encoding="utf-8")) or {}
+        rows = {
+            str(k).upper(): v
+            for k, v in (doc.get("countries") or {}).items()
+            if isinstance(v, dict)
+        }
+    except Exception as e:  # noqa: BLE001 - said once; no country is then decided
+        observe_error(
+            "copyright_calculator",
+            "jurisdictions_unusable",
+            note=f"restore {JURISDICTIONS_TABLE} (a YAML mapping 'countries'); no foreign work is "
+            "judged until it loads",
+            err=type(e).__name__,
+        )
+        return {}, {}
+    index: Dict[str, str] = {}
+    for code, row in rows.items():
+        names = [code, row.get("name"), *(row.get("aliases") or [])]
+        for name in names:
+            if name:
+                index.setdefault(_norm_country(name), code)
+    return rows, index
+
+
+def country_code(country: Any) -> Optional[str]:
+    """The table's ISO alpha-3 key for a citation's country text (code, name or alias), or None.
+    No alert: ``_resolve_country`` alerts."""
+    return _jurisdictions()[1].get(_norm_country(country))
+
+
+def _resolve_country(country: Any) -> Tuple[Optional[str], str]:
+    """(code, "") for a listed country, else (None, why) after ONE counted alert per country."""
+    if not str(country or "").strip():
+        observe_warn_counted(
+            "copyright_calculator",
+            "country_missing",
+            key=("missing",),
+            note="a citation has no publication_country, so its copyright is unknown (the old "
+            "default to USA is gone): fill the country on the citation (extraction/enrichment)",
+        )
+        return None, "Publication country unknown"
+    code = country_code(country)
+    if code is None:
+        shown = str(country).strip()[:40]
+        observe_warn_counted(
+            "copyright_calculator",
+            "country_not_in_table",
+            key=("country", _norm_country(country)[:40]),
+            note=f"country {shown!r} has no row in {JURISDICTIONS_TABLE}: add one (name, "
+            "berne_member_since, wto, home_term_1996); its works stay unknown until then",
+            country=shown,
+        )
+        return None, f"No copyright rule for country {shown}"
+    return code, ""
 
 
 def parse_death_year(death_date: Optional[str]) -> Optional[int]:
@@ -130,28 +213,14 @@ def term_end_year(
     country: Optional[str],
     published: bool = True,
 ) -> Tuple[Optional[int], str]:
-    """(the LAST year of protection, the rule that gave it), or (None, why it is not known). Not
-    decided: a country without a known term (some are longer than 70 years); a US work with no
-    publication year (it may be a pre-1978 work on the longer 95-year term); a death year before
-    the date (a posthumous work, or a wrong date: other rules apply). ``published`` False: the
-    date is a document's own date (an archival record), not a publication - it never starts the
-    95-year term, but a death before it still stops the life term."""
-    country = country or "USA"
-    if (
-        published
-        and country == "USA"
-        and pub_year
-        and pub_year <= US_LAST_PUBLICATION_TERM_YEAR
-    ):
-        return (
-            pub_year + US_PUBLISHED_TERM,
-            f"published {pub_year} + {US_PUBLISHED_TERM} years",
-        )
-    why = _life_term_undecided(pub_year, death_year, country, published)
-    if why:
-        return None, why
-    duration = COPYRIGHT_DURATION[country]
-    return death_year + duration, f"author death {death_year} + {duration} years"  # type: ignore[operator]
+    """(the LAST year of protection, the rule that gave it), or (None, why it is not known or why
+    there is no end to speak of). Kept for callers that only need a term end."""
+    status, notes, first_pd = status_for(
+        pub_year, death_year, country, now_year=utc_now().year, published=published
+    )
+    if first_pd is None:
+        return None, notes
+    return first_pd - 1, notes
 
 
 def parse_year(text: Any) -> Optional[int]:
@@ -175,7 +244,7 @@ def _nara_record(material: dict, citation: dict) -> str:
     "RG n" its reference names); one inferred from the citation's words by the record-group patterns
     counts only when extraction classified the citation as a record (``RECORD_TYPES``): a book title
     with "Corps" in it is not a NARA record. The basis says which (cited / pattern)."""
-    if _published_work(citation):
+    if published_work(citation):
         return ""
     from src.enrichment import nara_record_groups
 
@@ -217,16 +286,133 @@ def _citation_words(material: dict, citation: dict) -> str:
     return str(text or citation.get("title") or "")
 
 
+# A government body or armed force as publisher or author, ANY country (owner policy 2026-12-04:
+# "government documents from any government are public domain" - project policy, not law).
+# The body name must BE the field or START it (a word inside a company name is not a body), from a
+# closed list of government nouns.
+_MINISTRY_OF = (
+    r"(?:defen[cs]e|war|information|foreign affairs|external affairs|the interior|home security"
+    r"|home affairs|air|aircraft production|supply|shipping|war transport|economic warfare|food"
+    r"|labou?r|health|agriculture|finance|justice|education|national defen[cs]e|the navy|marine"
+    r"|national security|colonies|propaganda|public information|the army|the air force)"
+)
+_GOVERNMENT_BODY_START = re.compile(
+    r"(?:the\s+)?(?:"
+    rf"ministry of {_MINISTRY_OF}\b|air ministry\b|war office\b|admiralty\b|foreign office\b"
+    r"|cabinet office\b|war department\b|navy department\b"
+    r"|minist[eè]re\b|\w*ministerium\b|ministerio\b|ministero\b|ministerie\b"
+    r"|oberkommando\b|generalstab\b|general staff\b|wehrmacht\b"
+    r"|headquarters,?\s+(?:[\w.\-]+\s+){0,4}(?:army|army group|air force|navy|corps|division|fleet)\b"
+    r"|department of (?:state|defen[cs]e|war|the (?:army|navy|air force))\b"
+    r"|government (?:printing|publishing) office\b|(?:queen|king)'s printer\b"
+    r"|(?-i:(?:OKW|OKH|OKL|OKM)\b)"
+    r")",
+    re.IGNORECASE,
+)
+# Her / His Majesty's Stationery Office (HMSO) was the Crown's printer until its 1996 privatisation;
+# "The Stationery Office" (TSO) since is a commercial publisher
+_STATIONERY_OFFICE = re.compile(
+    r"(?:the\s+|(?:her|his)\s+majesty'?s\s+)?stationery office\b|hmso\b", re.IGNORECASE
+)
+STATIONERY_OFFICE_PRIVATISED = 1996
+# a commercial or private name: never a government body, whatever it starts with
+_COMMERCIAL_BODY = re.compile(
+    r"\b(?:ltd|limited|inc|incorporated|corp|corporation|llc|gmbh|records|network|press|"
+    r"productions?|music|publishing|publishers|books|foundation|association|society|institute|"
+    r"university|museum|council|league|club)\b",
+    re.IGNORECASE,
+)
+GOVERNMENT_POLICY = (
+    "Government document: public domain by project policy (owner: documents of any government "
+    "or its armed forces are treated as public domain; a policy, not a statement of law)"
+)
+PHOTO_TYPES = frozenset({"photograph", "photo", "photographs", "image"})
+PHOTO_YEARS = (1939, 1945)
+US_PHOTOGRAPHER = re.compile(
+    r"\bsignal corps\b|\barmy air forces?\b|(?-i:\bAAF\b)|\b(?:u\.?\s?s\.?|united states) "
+    r"(?:army|navy|marine corps|coast guard)\b|\boffice of war information\b|(?-i:\bOWI\b)"
+    r"|\bofficial (?:u\.?\s?s\.? )?(?:army|navy|marine|coast guard)\b",
+    re.IGNORECASE,
+)
+
+
+def _names(citation: dict, *fields: str) -> str:
+    """The text of the named citation fields (strings or lists of strings), joined."""
+    parts = []
+    for f in fields:
+        v = citation.get(f)
+        parts.extend(v if isinstance(v, list) else [v])
+    return " ; ".join(p for p in parts if isinstance(p, str))
+
+
+def _government_body(field: str, pub_year: Optional[int]) -> bool:
+    """One publisher / author string IS (or starts with) a government body, and no commercial or
+    private name is part of it. The Stationery Office counts only before its 1996 privatisation.
+    """
+    field = field.strip()
+    if not field or _COMMERCIAL_BODY.search(field):
+        return False
+    if _STATIONERY_OFFICE.match(field):
+        return bool(pub_year and pub_year < STATIONERY_OFFICE_PRIVATISED)
+    return bool(_GOVERNMENT_BODY_START.match(field))
+
+
+def _government_document(citation: dict) -> bool:
+    """A government author or publisher (see ``_government_body``). The extractor's
+    document_type "government_document" is a claim, not evidence: it adds nothing without a
+    government author / publisher (or a NARA record, decided before this)."""
+    publisher = str(citation.get("publisher") or "")
+    if SHARED_IMPRINT.search(publisher) or _PRIVATE_PUBLISHING.search(publisher):
+        publisher = ""  # a private reprint or co-publication: a person decides
+    year = parse_year(citation.get("publication_date"))
+    fields = [publisher, *_names(citation, "author").split(" ; ")]
+    return any(_government_body(f, year) for f in fields)
+
+
+def _us_wartime_photo(citation: dict) -> bool:
+    """A 1939-1945 photograph whose record names a US military / government photographer (author,
+    photographer, credit or publisher; never the title: "U.S. Army troops on Omaha" says what the
+    picture shows, not who took it)."""
+    doc_type = str(citation.get("document_type") or "").strip().lower()
+    year = parse_year(citation.get("publication_date"))
+    if (
+        doc_type not in PHOTO_TYPES
+        or not year
+        or not PHOTO_YEARS[0] <= year <= PHOTO_YEARS[1]
+    ):
+        return False
+    return bool(
+        US_PHOTOGRAPHER.search(
+            _names(citation, "author", "photographer", "credit", "publisher")
+        )
+    )
+
+
+def citation_exception(citation: dict) -> str:
+    """Why the citation is public domain whatever its dates (project policy), or "": a US
+    Government publisher; a 1939-1945 photo by a US military/government photographer when the
+    record shows it; a document of any government or its armed forces."""
+    if us_government_publisher(citation.get("publisher")):
+        return "US Government publication"
+    if _us_wartime_photo(citation):
+        return (
+            "Wartime photograph (1939-1945) by a US military/government photographer: a US "
+            "Government work (17 U.S.C. 105)"
+        )
+    return GOVERNMENT_POLICY if _government_document(citation) else ""
+
+
 def _public_domain_fact(material: dict, citation: dict) -> str:
     """Why the material is public domain by a fact about it, or "": a U.S. Government publisher (a
     government word alone is not one), a copy whose host is Project Gutenberg's, a record held at
-    the National Archives (owner 2026-11-27)."""
+    the National Archives (owner 2026-11-27), then the project-policy exceptions
+    (``citation_exception``)."""
     if us_government_publisher(citation.get("publisher")):
         return "US Government publication"
     urls = material.get("resource_urls") or []
     if any(_on_gutenberg(url) for url in urls if isinstance(url, str)):
         return "Project Gutenberg"
-    return _nara_record(material, citation)
+    return _nara_record(material, citation) or citation_exception(citation)
 
 
 # The licence the deterministic footnote pass used to copy from a HyperWar page onto EVERY work the
@@ -265,6 +451,29 @@ def drop_inherited_licence(material: dict, record_id: str = "") -> bool:
     logger.info(
         "OBSERV license.inherited_reset id=%s - a licence copied from the citing HyperWar page was "
         "reset; the cited work is judged on its own facts",
+        scrub(str(record_id))[:40],
+    )
+    return True
+
+
+def drop_unsourced_unknown_death(material: dict, record_id: str = "") -> bool:
+    """Clear a ``copyright_status`` written with author_death_date "UNKNOWN" and NO
+    ``death_date_source``: before 2026-12-04 a Grok error was stored as that "answer", and it cannot
+    be told from a real unknown, so the death date is asked again. A real unknown now carries its
+    source, so it is not asked twice. True when cleared."""
+    status = material.get("copyright_status")
+    if not (
+        isinstance(status, dict)
+        and str(status.get("author_death_date") or "").upper() == "UNKNOWN"
+        and not status.get("death_date_source")
+    ):
+        return False
+    material["copyright_status"] = None
+    from src.utils.url_hygiene import scrub
+
+    logger.info(
+        "OBSERV license.unknown_death_reasked id=%s - a copyright_status with an unsourced "
+        "UNKNOWN death date was cleared; the lookup runs again",
         scrub(str(record_id))[:40],
     )
     return True
@@ -413,24 +622,22 @@ def _archive_org_presumption(material: dict) -> Optional[Tuple[str, str]]:
 
 def _by_term(citation: dict) -> Tuple[str, str]:
     """The term rule. A date is a publication year only for a PUBLISHED work (a book or an article,
-    or one with a publisher): an archival record's date is the document's own (a 1944 memo is not a
-    1944 publication), so it never starts the 95-year term."""
-    published = _published_work(citation)
-    if not (
-        citation.get("author_death_date")
-        or (published and citation.get("publication_date"))
-    ):
-        return ("unknown", "Insufficient information for copyright determination")
+    or one with a publisher). An archival record's date is the document's own creation date (a 1944
+    memo is not a 1944 publication): it never starts the 95-year term, the record is judged as
+    unpublished (life + 70, else 120 years from creation). A citation that is neither a published
+    work nor a known record type decides nothing."""
+    published = published_work(citation)
+    date, death = citation.get("publication_date"), citation.get("author_death_date")
+    insufficient = ("unknown", "Insufficient information for copyright determination")
+    if not (death or date) or not (published or _record_type(citation)):
+        return insufficient
     _, license_status, notes = calculate_copyright_expiration(
-        citation.get("author_death_date"),
-        citation.get("publication_country"),
-        citation.get("publication_date"),
-        published=published,
+        death, citation.get("publication_country"), date, published=published
     )
     return (license_status, notes)
 
 
-def _published_work(citation: dict) -> bool:
+def published_work(citation: dict) -> bool:
     doc_type = str(citation.get("document_type") or "").strip().lower()
     return doc_type in PUBLISHED_TYPES or bool(
         str(citation.get("publisher") or "").strip()
@@ -479,23 +686,145 @@ def certainly_protected(
     1931-1963 needed its copyright renewed, and many never were (they are public domain, often on
     Project Gutenberg), so the 95-year term is only a presumption for them."""
     status, _, _ = status_for(pub_year, death_year, country)
-    renewal_era = (country or "USA") == "USA" and pub_year and pub_year <= 1963
+    renewal_era = (
+        country_code(country) == "USA"
+        and pub_year
+        and RENEWAL_ERA[0] <= pub_year <= RENEWAL_ERA[1]
+    )
     return status == COPYRIGHT and not renewal_era
 
 
-def _life_term_undecided(
-    pub_year: Optional[int], death_year: Optional[int], country: str, published: bool
-) -> str:
-    """Why the life term cannot be applied ("" when it can)."""
-    if country not in COPYRIGHT_DURATION:
-        return f"No copyright term known for {str(country)[:40]}"
-    if country == "USA" and not (published and pub_year):
-        return "Publication year unknown (a US work's term depends on it)"
-    if not death_year:
-        return "Author death date unknown"
-    if pub_year and death_year < pub_year:
-        return "Author died before the work's date (a posthumous work: not decided)"
-    return ""
+def _ended(end: int, now_year: int, rule: str) -> Tuple[str, str, Optional[int]]:
+    """(status, notes, first public-domain year) of a term whose last protected year is ``end``."""
+    if now_year > end:
+        return (
+            PUBLIC_DOMAIN,
+            f"Copyright ended with {end} ({rule}); public domain from {end + 1}",
+            end + 1,
+        )
+    return COPYRIGHT, f"Copyright runs to the end of {end} ({rule})", end + 1
+
+
+def _us_pre_1978(
+    pub_year: Optional[int], now_year: int
+) -> Tuple[str, str, Optional[int]]:
+    if not pub_year:
+        return (
+            UNKNOWN,
+            "Publication year unknown (a US work's term depends on it)",
+            None,
+        )
+    rule = f"published {pub_year} + {US_PUBLISHED_TERM} years"
+    status, notes, first = _ended(pub_year + US_PUBLISHED_TERM, now_year, rule)
+    if status == COPYRIGHT and RENEWAL_ERA[0] <= pub_year <= RENEWAL_ERA[1]:
+        notes += (
+            "; 1931-1963 works are presumed renewed (the NYPL renewal records are not "
+            "checked), so the work may be public domain"
+        )
+    return status, notes, first
+
+
+def _protected_at_home_1996(
+    row: dict, pub_year: Optional[int], death_year: Optional[int]
+) -> Tuple[Optional[bool], str]:
+    """(was the work still protected at home on 1 Jan 1996, why / how), None when not decidable."""
+    term = row.get("home_term_1996") or {}
+    years, basis = term.get("years"), term.get("basis")
+    if basis == "life" and type(years) is int:
+        if not death_year:
+            return None, "Author death date unknown"
+        if pub_year and death_year < pub_year:
+            return (
+                None,
+                "Author died before the work's date (a posthumous work: not decided)",
+            )
+        return death_year + years >= URAA_YEAR, f"author death {death_year} + {years}"
+    if basis == "publication" and type(years) is int:
+        if not pub_year:
+            return None, "Publication year unknown"
+        return pub_year + years >= URAA_YEAR, f"published {pub_year} + {years}"
+    return None, "No usable home term in the jurisdictions table"
+
+
+def _member(row: dict) -> bool:
+    """A Berne or WTO member on 1 Jan 1996: either year is before 1996 (WTO years start in 1995)."""
+    return any(
+        type(row.get(k)) is int and row[k] < URAA_YEAR
+        for k in ("berne_member_since", "wto")
+    )
+
+
+def _foreign_pre_1978(
+    code: str, pub_year: Optional[int], death_year: Optional[int], now_year: int
+) -> Tuple[str, str, Optional[int]]:
+    """A foreign work published before 1978: URAA restoration (see the module docstring)."""
+    row = _jurisdictions()[0][code]
+    name = row.get("name") or code
+    if not pub_year:
+        return (
+            UNKNOWN,
+            "Publication year unknown (a foreign published work is not judged from a death "
+            "year alone)",
+            None,
+        )
+    if not _member(row):
+        observe_warn_counted(
+            "copyright_calculator",
+            "country_not_member",
+            key=("country", code),
+            note=f"{name} is listed in {JURISDICTIONS_TABLE} without a Berne/WTO membership: "
+            "confirm its status and set berne_member_since or wto; its works stay unknown",
+            country=code,
+        )
+        return UNKNOWN, f"{name} is not a known Berne or WTO member: not decided", None
+    protected, how = _protected_at_home_1996(row, pub_year, death_year)
+    if protected is None:
+        return UNKNOWN, how, None
+    if not protected:
+        return (
+            PUBLIC_DOMAIN,
+            f"{name} work not protected at home on 1 Jan {URAA_YEAR} ({how}): not restored in "
+            "the US (URAA)",
+            None,
+        )
+    if not pub_year:
+        return (
+            UNKNOWN,
+            "Publication year unknown (the restored US term depends on it)",
+            None,
+        )
+    return _ended(
+        pub_year + US_PUBLISHED_TERM,
+        now_year,
+        f"{name} work protected at home on 1 Jan {URAA_YEAR} ({how}), restored in the US: "
+        f"published {pub_year} + {US_PUBLISHED_TERM} years",
+    )
+
+
+def _unpublished(
+    date_year: Optional[int], death_year: Optional[int], now_year: int
+) -> Tuple[str, str, Optional[int]]:
+    """An unpublished archival record: life + 70, else 120 years from creation (the date)."""
+    if death_year:
+        if date_year and death_year < date_year:
+            return (
+                UNKNOWN,
+                "Author died before the work's date (a posthumous work: not decided)",
+                None,
+            )
+        return _ended(
+            death_year + UNPUBLISHED_LIFE_TERM,
+            now_year,
+            f"unpublished: author death {death_year} + {UNPUBLISHED_LIFE_TERM} years",
+        )
+    if date_year:
+        return _ended(
+            date_year + UNPUBLISHED_CREATION_TERM,
+            now_year,
+            f"unpublished, author death unknown: created {date_year} + "
+            f"{UNPUBLISHED_CREATION_TERM} years",
+        )
+    return UNKNOWN, "Author death date and creation year unknown", None
 
 
 def status_for(
@@ -505,18 +834,59 @@ def status_for(
     now_year: Optional[int] = None,
     published: bool = True,
 ) -> Tuple[str, str, Optional[int]]:
-    """(public_domain | copyright | unknown, notes, the first public-domain year or None)."""
+    """(public_domain | copyright | unknown, notes, the first public-domain year or None).
+    ``country`` None / empty / unlisted is unknown (+ a counted alert), never the USA.
+    ``published`` False: ``pub_year`` is a document's own date (creation), see ``_unpublished``.
+    """
     now_year = now_year or utc_now().year
-    end, rule = term_end_year(pub_year, death_year, country, published)
-    if end is None:
-        return UNKNOWN, rule, None
-    if now_year > end:
+    if not published:
+        return _unpublished(pub_year, death_year, now_year)
+    if pub_year and pub_year >= US_PUBLICATION_RULE_YEAR:
         return (
-            PUBLIC_DOMAIN,
-            f"Copyright ended with {end} ({rule}); public domain from {end + 1}",
-            end + 1,
+            COPYRIGHT,
+            f"Published {pub_year}: on or after 1 Jan {US_PUBLICATION_RULE_YEAR}, in copyright "
+            "(owner rule 2026-12-04)",
+            None,
         )
-    return COPYRIGHT, f"Copyright runs to the end of {end} ({rule})", end + 1
+    if pub_year and now_year > pub_year + US_PUBLISHED_TERM:
+        # the longest term any work has in the US (URAA restoration included), whatever the country
+        return _ended(
+            pub_year + US_PUBLISHED_TERM,
+            now_year,
+            f"published {pub_year} + {US_PUBLISHED_TERM} years, the longest US term",
+        )
+    code, why = _resolve_country(country)
+    if code is None:
+        return UNKNOWN, why, None
+    if code == "USA":
+        return _us_pre_1978(pub_year, now_year)
+    return _foreign_pre_1978(code, pub_year, death_year, now_year)
+
+
+def status_for_sourced(
+    pub_year: Optional[int],
+    death_year: Optional[int],
+    country: Optional[str],
+    now_year: Optional[int] = None,
+    published: bool = True,
+    name_matched: bool = False,
+) -> Tuple[str, str, Optional[int]]:
+    """``status_for``, except that a public-domain verdict resting ONLY on a death date from a
+    single name-matched source (Open Library, Grok: a wrong namesake is possible) stays unknown
+    with a note for a person to confirm - the Open Library edition rule's caution
+    (``_open_library_facts``): such a date may decide "in copyright", never "public domain".
+    """
+    got = status_for(pub_year, death_year, country, now_year, published)
+    if got[0] != PUBLIC_DOMAIN or not (name_matched and death_year):
+        return got
+    if status_for(pub_year, None, country, now_year, published)[0] == PUBLIC_DOMAIN:
+        return got  # public domain without the death date too
+    return (
+        UNKNOWN,
+        f"{got[1]}; not decided, because the death date {death_year} comes from one source "
+        "matched by name. A person confirms the author and the date",
+        None,
+    )
 
 
 def us_publication_term_ended(pub_year: int, now_year: Optional[int] = None) -> bool:
@@ -536,7 +906,7 @@ def calculate_copyright_expiration(
     status, notes, first_pd = status_for(
         _year(publication_date),
         _year(author_death_date),
-        publication_country or "USA",
+        publication_country,
         now_year,
         published,
     )

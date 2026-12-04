@@ -72,7 +72,9 @@ def test_gutenberg_is_skipped_for_a_work_in_copyright(monkeypatch):
     entry = {
         "citation": {
             "author_death_date": "2001-01-01",
+            "publication_date": "1985",  # on or after 1978: in copyright (owner 2026-12-04)
             "publication_country": "GBR",
+            "document_type": "book",
             "title": "T",
         }
     }

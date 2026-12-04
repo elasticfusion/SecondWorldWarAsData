@@ -124,20 +124,13 @@ def test_a_group_is_created_then_merged_into(tmp_path):
     assert len([f for f in groups.glob("*.json") if f.name != "index.json"]) == 1
 
 
-def test_the_photo_place_step_uses_the_shared_writer(tmp_path, monkeypatch):
+def test_the_photo_place_step_never_creates_a_place(tmp_path):
     from src.extraction import image_place_link as ipl
 
-    calls = []
-    real = ew.find_or_create_place
-    monkeypatch.setattr(
-        ew, "find_or_create_place", lambda *a, **k: calls.append(a) or real(*a, **k)
-    )
-    index: dict = {}
-    pf = ipl._resolve_or_create_place("St. Vith", tmp_path / "places", {}, index)
-    assert (
-        pf is not None and calls and calls[0][2]["source"] == "document:image-caption"
-    )
-    assert index["st. vith"] == pf.name  # known for the next photo in the run
+    places = tmp_path / "places"
+    places.mkdir()
+    assert ipl._resolve_existing_place("St. Vith", places, {}) is None
+    assert list(places.glob("*.json")) == []
 
 
 @pytest.fixture(autouse=True)

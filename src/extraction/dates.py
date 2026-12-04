@@ -159,37 +159,53 @@ def create_date_prompt(
     return prompt
 
 
+_APPROX_WORDS = (
+    "early",
+    "mid",
+    "late",
+    "spring",
+    "summer",
+    "fall",
+    "autumn",
+    "winter",
+)
+_SEASON_SYNONYM = {"fall": "autumn"}  # fall == autumn -> one key
+
+
+def _fold_date_part(text: Optional[str]) -> str:
+    """One date string -> its sortable form: ``<date>-<precision>`` (``early-1942-02`` ->
+    ``1942-02-early``, ``summer-1942`` / ``1942-summer`` -> ``1942-summer``; fall folded to
+    autumn). Plain ISO is returned unchanged."""
+    text = (text or "").strip().lower()
+    for word in _APPROX_WORDS:
+        if text.startswith(word + "-"):
+            rest = text[len(word) + 1 :]
+        elif text.endswith("-" + word):
+            rest = text[: -(len(word) + 1)]
+        else:
+            continue
+        return f"{rest}-{_SEASON_SYNONYM.get(word, word)}"
+    return text
+
+
 @lru_cache(maxsize=5000)
-def _normalize_date_key(date_start: str, time_start: Optional[str] = None) -> str:
-    """Create normalized key for date lookup (sortable format)."""
-    # Convert approximate dates to sortable format
-    # early-1942-02 → 1942-02-early
-    # summer-1942 → 1942-summer
-    prefixes = (
-        "early-",
-        "mid-",
-        "late-",
-        "spring-",
-        "summer-",
-        "fall-",
-        "autumn-",
-        "winter-",
-    )
-
-    for prefix in prefixes:
-        if date_start.startswith(prefix):
-            precision = prefix.rstrip("-")  # early, mid, late, summer, etc.
-            if precision == "autumn":
-                precision = "fall"  # autumn == fall -> one key (semantic dedup)
-            date_part = date_start[len(prefix) :]  # 1942-02 or 1942
-            date_key = f"{date_part}-{precision}"
-            break
-    else:
-        date_key = date_start
-
-    if time_start:
-        return f"{date_key}T{time_start}"
-    return date_key
+def _normalize_date_key(
+    date_start: str,
+    time_start: Optional[str] = None,
+    date_end: Optional[str] = None,
+    time_end: Optional[str] = None,
+) -> str:
+    """THE date index key, used by Phase 2 and the per-sub-event extractor alike: fixed order
+    ``<start>[..<end>][T<time_start>[-<time_end>]]``, season synonyms folded (fall -> autumn),
+    and the range end included (1944-06-01..1944-06-05 is not the 06-01 record)."""
+    key = _fold_date_part(date_start)
+    if date_end:
+        key += ".." + _fold_date_part(date_end)
+    if time_start or time_end:
+        key += f"T{time_start or ''}"
+        if time_end:
+            key += f"-{time_end}"
+    return key
 
 
 _EXACT_ISO = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
@@ -227,6 +243,30 @@ def _stamp_resolved_interval(date_data: Dict[str, Any]) -> None:
     date_data["resolution_method"] = method
 
 
+def make_date_record(
+    obj: Dict[str, Any], date_id: Optional[str] = None
+) -> Dict[str, Any]:
+    """THE date-record builder (extraction and Phase 2): the source-stated fields verbatim, the
+    exact-ISO normalized_datetime, and the deterministic resolved interval (weather/casualty links
+    match on it). ``date_id`` adds DateID + an empty event_mentions."""
+    record: Dict[str, Any] = {
+        "date_start": obj.get("date_start") or obj.get("date", ""),
+        "date_end": obj.get("date_end"),
+        "time_start": obj.get("time_start"),
+        "time_end": obj.get("time_end"),
+        "time_precision": obj.get("time_precision"),
+        "date_precision": obj.get("date_precision"),
+        "time_source": obj.get("time_source"),
+        "original_text": obj.get("original_text", ""),
+        "normalized_datetime": _build_normalized_datetime(obj),
+    }
+    if date_id:
+        record = {"DateID": date_id, **record, "event_mentions": []}
+    # source-stated date -> sortable ISO interval; never guesses, vague -> wide
+    _stamp_resolved_interval(record)
+    return record
+
+
 def _find_or_create_date(
     mention: Dict[str, Any], dates_dir: Path, index: Dict[str, str]
 ) -> Path:
@@ -235,7 +275,9 @@ def _find_or_create_date(
     time_start = mention.get("time_start")
 
     # Create lookup key
-    date_key = _normalize_date_key(date_start, time_start)
+    date_key = _normalize_date_key(
+        date_start, time_start, mention.get("date_end"), mention.get("time_end")
+    )
 
     # Check index
     if date_key in index:
@@ -282,22 +324,7 @@ def _find_or_create_date(
         date_file = dates_dir / filename
 
     # Initialize date file
-    date_data = {
-        "DateID": date_id,
-        "date_start": mention.get("date_start"),
-        "date_end": mention.get("date_end"),
-        "time_start": mention.get("time_start"),
-        "time_end": mention.get("time_end"),
-        "time_precision": mention.get("time_precision"),
-        "date_precision": mention.get("date_precision"),
-        "time_source": mention.get("time_source"),
-        "original_text": mention.get("original_text", ""),
-        "normalized_datetime": _build_normalized_datetime(mention),
-        "event_mentions": [],
-    }
-    # Deterministic resolution: expand the SOURCE-stated date into a sortable ISO interval
-    # (never guesses; vague -> wide interval). date_start/original_text stay verbatim.
-    _stamp_resolved_interval(date_data)
+    date_data = make_date_record(mention, date_id)
 
     write_json_with_lock(date_file, date_data)
 

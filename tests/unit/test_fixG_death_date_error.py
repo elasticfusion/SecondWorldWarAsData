@@ -62,12 +62,13 @@ def test_error_writes_no_status_and_alerts(warns):
     assert kw["note"] and kw["author"] == "A. Writer"
 
 
-def test_real_unknown_is_written_without_source(warns):
+def test_real_unknown_is_written_with_its_source(warns):
     mat = {}
     client = Client({"death_date": None, "unknown": True})
     assert sa._enrich_copyright(mat, CITATION, CONFIG, client)
     assert mat["copyright_status"]["author_death_date"] == "UNKNOWN"
-    assert "death_date_source" not in mat["copyright_status"]
+    # CHANGED 2026-12-04: a real unknown carries its source, so it is not taken for an old error
+    assert mat["copyright_status"]["death_date_source"]["source"] == "grok"
     assert not warns
 
 

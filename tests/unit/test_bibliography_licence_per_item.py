@@ -19,7 +19,11 @@ _OLD_BASIS = "US Government work hosted on ibiblio hyperwar (CMH green books)."
 def _inherited(**over):
     rec = {
         "BibliographyID": "01ABC",
-        "citation": {"title": "Dark December", "author": "Merriam, Robert E."},
+        "citation": {
+            "title": "Dark December",
+            "author": "Merriam, Robert E.",
+            "publication_country": "USA",
+        },
         "license": "public_domain",
         "license_notes": _OLD_NOTES,
         "license_origin": None,
@@ -75,7 +79,7 @@ def test_a_judged_licence_is_never_reset():
 
 def test_the_earliest_open_library_edition_shows_an_undated_book_in_copyright(caplog):
     rec = {
-        "citation": {"title": "x", "author": "y"},
+        "citation": {"title": "x", "author": "y", "publication_country": "USA"},
         "editions": [_ol(1960), _ol(1947, key="OL2M")],
     }
     with caplog.at_level("INFO"):
@@ -119,6 +123,7 @@ def test_the_citations_own_year_wins_over_open_library():
             "author": "y",
             "publication_date": "1950",
             "document_type": "book",
+            "publication_country": "USA",
         },
         "editions": [_ol(1901)],  # a different, earlier edition: not what was cited
     }
@@ -184,7 +189,11 @@ def test_the_resolver_judges_the_licence_after_the_editions_are_found(monkeypatc
     from src.enrichment import bibliography_resolver as br
 
     rec = {
-        "citation": {"title": "Dark December", "author": "Merriam"},
+        "citation": {
+            "title": "Dark December",
+            "author": "Merriam",
+            "publication_country": "USA",
+        },
         "license": "unknown",
     }
     monkeypatch.setattr(br, "_held_here", lambda e, c: False)

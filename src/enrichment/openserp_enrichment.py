@@ -1507,6 +1507,57 @@ def _grok_summarize_html(
     return summary
 
 
+_SUMMARIZE_KIND = "openserp_summarize"  # item_attempts kind: the key is the page URL
+
+
+def _no_content_outcomes(url_fetch: Any) -> Dict[Any, Any]:
+    """No content this run. SKIP = already searched (reuse the shared verdict); DEFERRED =
+    in-progress elsewhere / domain cooldown; walled / rate-limited / transient with no archive are
+    RETRYABLE in url_fetch (task 1.2f). None of these is a negative: the caller must not cache
+    REJECT. Only DEAD (confirmed gone, no archive) is a real negative."""
+    return {
+        url_fetch.SKIP: _SKIP_SENTINEL,
+        url_fetch.DEFERRED: _SKIP_SENTINEL,
+        url_fetch.BLOCKED_NO_ARCHIVE: _RETRY_SENTINEL,
+        url_fetch.RATE_LIMITED: _RETRY_SENTINEL,
+        url_fetch.DEAD: None,
+    }
+
+
+def _fetch_for_summary(url: str) -> "tuple[Any, Any]":
+    """(fetch result, None) to summarize, or (None, outcome) when there is nothing to summarize this
+    run: held for review after ``max_failed_runs`` failed runs (alerted once; skipped, NOT a 90-day
+    REJECT), or a fetch with no content (``_no_content_outcomes``)."""
+    from src.utils import item_attempts, url_fetch
+
+    if item_attempts.is_held(_SUMMARIZE_KIND, url):
+        return None, _SKIP_SENTINEL
+    result = url_fetch.fetch(url)
+    no_content = _no_content_outcomes(url_fetch)
+    if result.source in no_content:
+        return None, no_content[result.source]
+    return result, None
+
+
+def _summarize_failed(url: str, result: Any, e: Exception) -> Any:
+    """A summarize error is an outage, not an answer: the page is NOT finalized as irrelevant (that
+    would stand as a 90-day URL-wide REJECT); the claim is given back and it is retried later,
+    counted toward the item's attempt limit."""
+    from src.utils import item_attempts, url_registry
+
+    url_registry.release(result.url)
+    item_attempts.record_failure(_SUMMARIZE_KIND, url, f"{type(e).__name__}: {e}")
+    observe_warn_counted(
+        "openserp",
+        "summarize_failed",
+        key=(type(e).__name__,),
+        note="a page summary failed (Grok error); the page is not stamped or rejected and is "
+        "retried later. Check the xAI status page / Grok API key and credit if this repeats",
+        err=type(e).__name__,
+    )
+    return _RETRY_SENTINEL
+
+
 def _summarize_url_page(
     url: str,
     context: str,
@@ -1531,22 +1582,11 @@ def _summarize_url_page(
     # SSRF-safe per-hop redirects + DNS-rebinding, per-domain politeness, and
     # live->Wayback fallback. Replaces the ad-hoc _fetch_url_content + bespoke
     # search_cache (URL_SOURCED_ENRICHMENT_DESIGN.md).
-    from src.utils import url_fetch, url_registry
+    from src.utils import item_attempts, url_registry
 
-    result = url_fetch.fetch(url)
-    # No content this run. SKIP = already searched (reuse the shared verdict); DEFERRED =
-    # in-progress elsewhere / domain cooldown; walled / rate-limited / transient with no archive
-    # are RETRYABLE in url_fetch (task 1.2f). None of these is a negative: the caller must not
-    # cache REJECT. Only DEAD (confirmed gone, no archive) is a real negative.
-    no_content = {
-        url_fetch.SKIP: _SKIP_SENTINEL,
-        url_fetch.DEFERRED: _SKIP_SENTINEL,
-        url_fetch.BLOCKED_NO_ARCHIVE: _RETRY_SENTINEL,
-        url_fetch.RATE_LIMITED: _RETRY_SENTINEL,
-        url_fetch.DEAD: None,
-    }
-    if result.source in no_content:
-        return no_content[result.source]
+    result, outcome = _fetch_for_summary(url)
+    if result is None:
+        return outcome
     html = result.content
     summary: Optional[str] = None
     try:
@@ -1563,19 +1603,10 @@ def _summarize_url_page(
         )  # the CLAIMED key (fetch claims the cleaned input URL)
         raise
     except Exception as e:  # noqa: BLE001 - best-effort; never block enrichment
-        # a summarize error is an outage, not an answer: the page is NOT finalized as irrelevant
-        # (that would stand as a 90-day URL-wide REJECT); the claim is given back, retried later
-        url_registry.release(result.url)
-        observe_warn_counted(
-            "openserp",
-            "summarize_failed",
-            key=(type(e).__name__,),
-            note="a page summary failed (Grok error); the page is not stamped or rejected and is "
-            "retried later. Check the xAI status page / Grok API key and credit if this repeats",
-            err=type(e).__name__,
-        )
-        return _RETRY_SENTINEL
+        return _summarize_failed(url, result, e)
 
+    if html:
+        item_attempts.record_success(_SUMMARIZE_KIND, url)
     _finalize_url(url, result, bool(summary), context)
     if summary and provenance is not None:
         provenance["page_html"] = (
@@ -2603,7 +2634,20 @@ def _openserp_recently_searched(data: Dict) -> bool:
         return False
     import time as _time
 
-    searched_at = data.get("openserp_searched_at", 0)
+    try:
+        searched_at = float(data.get("openserp_searched_at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        # a bad stamp must not abort the whole driver: the record counts as NOT searched
+        observe_warn_counted(
+            "openserp",
+            "searched_at_unreadable",
+            key=(type(data.get("openserp_searched_at")).__name__,),
+            note="A record's openserp_searched_at is not a number, so it is searched again "
+            "(the stamp is rewritten as a number). If this repeats, find the writer of the bad "
+            "value (people/equipment output)",
+            value=str(data.get("openserp_searched_at"))[:40],
+        )
+        return False
     return bool(searched_at and (_time.time() - searched_at) < 90 * 86400)
 
 

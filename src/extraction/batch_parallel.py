@@ -27,7 +27,7 @@ from src.utils.entity_records import (
     entity_target_for,
     is_record_file,
 )
-from src.utils.file_lock import locked_json, write_json_with_lock
+from src.utils.file_lock import write_json_with_lock
 from src.utils.grok_models import GrokModelUnavailable, raise_if_unavailable
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, read_json
@@ -175,12 +175,60 @@ def _strip_rank(name: str) -> str:
     return result.strip() or name
 
 
+# A unit/staff designation is matched ONLY as the WHOLE name (a number/ordinal/letter designator
+# plus a unit word, or the name IS the unit phrase). A unit word inside a personal name is a
+# surname ("James Van Fleet", "Maj. Gen. Leonard F. Wing") and must never drop the person.
+_UNIT_WORD = (
+    r"(?:Corps|Army(?:\s+Group)?|Division|Regiment|Battalion|Brigade|Group|Command|HQ|"
+    r"Headquarters|Section|Staff|Squadron|Company|Platoon|Fleet|Wing|Task\s+Force|"
+    r"Air\s+Force|Air\s+Fleet)"
+)
+_DESIGNATOR = (
+    r"(?:\d+(?:st|nd|rd|th|d)?|[IVXLC]{1,5}|[A-Z]|"
+    r"(?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth|Eleventh|Twelfth|"
+    r"Fifteenth|Twentieth))"
+)
+_RANK_WORD = (
+    r"(?!(?:Lt|Sgt|Cpl|Pvt|Pfc|Capt|Maj|Col|Gen|Cmdr|Lieutenant|Sergeant|Corporal|Private|"
+    r"Captain|Major|Colonel|General)\b)"
+)
+# one filler word between designator and unit word: a plain word or a dotted national
+# abbreviation ("U.S.", "US", "U.S.A.") - "Third U.S. Army", "1st U.S. Infantry Division"
+_FILLER = r"(?:U\.?S\.?A?\.?|[A-Za-z\-]+)"
+_NATIONALITY = (
+    r"(?:U\.?S\.?A?\.?|German|British|American|Allied|Soviet|Canadian|Free\s+French|French|"
+    r"Polish)"
+)
+_UNIT_ALTERNATIVES = (
+    # staff/section codes: G-3, S-2 ...
+    r"(?:G-[1-4]|S-[1-4]|J-[1-6]|A-[1-4])",
+    # "3rd Fleet", "9th Wing", "VII Corps", "Eighth Air Force Staff", "12th Army Group HQ"
+    r"(?:(?:HQ|Headquarters),?\s+)?"
+    + _DESIGNATOR
+    + r"\s+"
+    + _RANK_WORD
+    + r"(?:"
+    + _FILLER
+    + r"\s+){0,2}?"
+    + _UNIT_WORD
+    + r"(?:\s+(?:Headquarters|HQ|Staff))?(?:\s+"
+    + _DESIGNATOR
+    + r")?(?:\s+[GSJA]-\d)?",
+    # "Company B", "Army Group B"
+    _UNIT_WORD + r"\s+" + _DESIGNATOR,
+    # "Task Force Baum"
+    r"(?:Task\s+Force|Army\s+Group)\s+\S+",
+    # the bare, unambiguous unit word ("Headquarters")
+    r"(?:SHAEF\s+)?(?:Headquarters|HQ|Command|Group)",
+    r"SHAEF",
+    r"(?:Corps|Army|Division|Regiment|Battalion|Brigade|Squadron|Platoon)",
+)
 _NOT_A_PERSON = re.compile(
-    r"(?:G-[1-4]|S-[1-4]|J-[1-6]|A-[1-4]"
-    r"|\bCorps\b|\bArmy\b|\bDivision\b|\bRegiment\b|\bBattalion\b"
-    r"|\bBrigade\b|\bGroup\b|\bCommand\b|\bHQ\b|\bHeadquarters\b"
-    r"|\bSection\b|\bStaff\b|\bSquadron\b|\bCompany\b|\bPlatoon\b"
-    r"|\bFleet\b|\bWing\b|\bTask\s+Force\b)",
+    r"^(?:the\s+)?(?:"
+    + _NATIONALITY
+    + r"\s+)?(?:"
+    + "|".join(_UNIT_ALTERNATIVES)
+    + r")$",
     re.IGNORECASE,
 )
 
@@ -210,27 +258,21 @@ def _load_people_exclusions(people_dir: Path) -> None:
         )
 
 
-def _add_people_exclusion(name: str) -> None:
-    """Add a name to the persistent exclusion list (logged for manual pattern creation)."""
-    if not _people_exclusions_file:
-        return
-    with locked_json(_people_exclusions_file) as (data, save):
-        if not isinstance(data, dict) or not data:
-            data = {"patterns": [], "auto_caught": []}
-        caught = data.setdefault("auto_caught", [])
-        if name not in caught:
-            caught.append(name)
-            save(data)
-    logger.debug("Excluded non-person: %s", name)
-
-
 def _is_not_a_person(name: str) -> bool:
     """Return True if name looks like an organization, not a person."""
     for pat in _people_exclusion_patterns:
         if pat.search(name):
             return True
-    if _NOT_A_PERSON.search(name):
-        _add_people_exclusion(name)
+    if _NOT_A_PERSON.match(name.strip()):
+        observe_warn_counted(
+            "people",
+            "dropped_unit_designation",
+            key=("whole_name_unit",),
+            note="this whole name looks like a unit/staff designation and was NOT stored as a "
+            "person. If it is a real person, report the name so the whole-name pattern "
+            "(_NOT_A_PERSON in batch_parallel.py) is tightened and re-run Phase 2",
+            name=name[:80],
+        )
         return True
     return False
 
@@ -286,25 +328,20 @@ def _make_date_key(obj: dict) -> str:
                 "OBSERV dates.filter dropped=garbage_year year=%d key=%s", year, key
             )
             return ""
-    time_start = obj.get("time_start")
-    if time_start:
-        return f"{key}T{time_start}"
-    return key
+    from src.extraction.dates import _normalize_date_key
+
+    return _normalize_date_key(
+        key, obj.get("time_start"), obj.get("date_end"), obj.get("time_end")
+    )
 
 
 def _make_date_record(obj: dict) -> dict:
-    """Create spec-compliant date record from LLM output."""
-    return {
-        "date_start": obj.get("date_start") or obj.get("date", ""),
-        "date_end": obj.get("date_end"),
-        "time_start": obj.get("time_start"),
-        "time_end": obj.get("time_end"),
-        "time_precision": obj.get("time_precision"),
-        "date_precision": obj.get("date_precision"),
-        "time_source": obj.get("time_source"),
-        "original_text": obj.get("original_text", ""),
-        "normalized_datetime": None,
-    }
+    """Date record from LLM output: the SAME builder the per-sub-event extractor uses (resolved
+    interval stamped, so weather/casualty links by interval work for Phase 2 dates too).
+    """
+    from src.extraction.dates import make_date_record
+
+    return make_date_record(obj)
 
 
 def _make_date_filename(key: str, entity_id: str) -> str:
@@ -322,6 +359,7 @@ def _make_date_filename(key: str, entity_id: str) -> str:
         .replace("fall", "FA")
         .replace("autumn", "AU")
         .replace("winter", "WI")
+        .replace("..", "_")  # a range end
     )
     if time_part:
         safe += f"_{time_part.replace(':', '')}"

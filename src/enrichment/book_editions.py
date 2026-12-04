@@ -188,6 +188,78 @@ def from_open_library(entry: Dict[str, Any]) -> int:
     return added
 
 
+_AUTHOR_KEY = re.compile(r"/authors/OL[0-9]{1,12}A", re.ASCII)
+_UNSURE_DATE = re.compile(
+    r"[?]|\b(?:c|ca|circa|fl|about|approx|before|after|bc|b\.c)\b\.?", re.I
+)
+
+
+def author_death_date(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The death date of the cited work's author from Open Library's author record, or None:
+    {"source": "open_library", "url": the author record, "death_date": "YYYY"}. Deterministic and
+    free: the same title + surname match as ``from_open_library``, then the matched work's author
+    keys; an author counts only when its name carries the citation's surname. Cached like every
+    Open Library call; an outage is said and not cached (``_ol_get``). The date is a match by name:
+    the caller must not let it alone decide public domain (copyright_calculator.status_for_sourced).
+    """
+    if os.environ.get("OPEN_LIBRARY_LOOKUPS", "1") == "0":
+        return None  # switched off (tests)
+    citation = entry.get("citation") or {}
+    title = _norm_title(citation.get("title") or citation.get("alt_title") or "")
+    surname = _surname(citation.get("author"))
+    if len(title) < 4 or not surname:
+        return None
+    for work in _matching_works(title, surname)[:_MAX_WORKS]:
+        for key in _work_author_keys(work):
+            found = _author_death(key, surname)
+            if found:
+                return found
+    return None
+
+
+def _work_author_keys(work: str) -> List[str]:
+    from src.utils.search_cache import cached_answer
+
+    data = cached_answer(
+        "open_library_work_v1", work, lambda: _ol_get(f"{work}.json", {}, "work")
+    )
+    authors = data.get("authors") if isinstance(data, dict) else None
+    keys = []
+    for a in authors if isinstance(authors, list) else []:
+        ref = a.get("author") if isinstance(a, dict) else None
+        key = str(ref.get("key") or "") if isinstance(ref, dict) else ""
+        if _AUTHOR_KEY.fullmatch(key):
+            keys.append(key)
+    return keys[:5]
+
+
+def _author_death(key: str, surname: str) -> Optional[Dict[str, Any]]:
+    from src.utils.search_cache import cached_answer
+
+    data = cached_answer(
+        "open_library_author_v1", key, lambda: _ol_get(f"{key}.json", {}, "author")
+    )
+    if not isinstance(data, dict):
+        return None
+    names = " ".join(str(data.get(f) or "") for f in ("name", "personal_name"))
+    if surname not in _norm_title(names).split():
+        return None
+    year = _death_year(data.get("death_date"))
+    if not year:
+        return None
+    return {"source": "open_library", "url": f"{OL_BASE}{key}.json", "death_date": year}
+
+
+def _death_year(value: Any) -> Optional[str]:
+    """The year of an Open Library death date ("1 January 1960", "1960"), or None unless it holds
+    exactly one plain year (not "ca. 1960", "1960?", a range)."""
+    text = str(value or "")
+    years = _YEAR.findall(text)
+    if len(years) != 1 or _UNSURE_DATE.search(text):
+        return None
+    return years[0]
+
+
 def _norm_title(text: str) -> str:
     text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode()
     text = re.sub(r"[^a-z0-9 ]+", " ", text.lower())
