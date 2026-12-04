@@ -216,3 +216,14 @@ def map_feature_id(map_id: str, kind: str, label: object, tile: object = "") -> 
             ]
         )
     )
+
+
+def image_id(source_section_id: Optional[str], url: str) -> str:
+    """Deterministic ``ImageID`` (ULID) of one image of one source section: the same image URL for
+    the same section is the same image on every run, so a re-run reuses the record instead of
+    duplicating it."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(["sectionimage", _SCHEMA, str(source_section_id or ""), str(url)])
+    )

@@ -23,7 +23,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from src.ingestion.oob_markdown.run import run_oob_markdown_file
 from src.ingestion.pdf_pipeline import (
@@ -364,7 +364,11 @@ def _convert_text_documents(content_root: Path, logger) -> Tuple[int, int]:
 
 
 def _translate_converted_markdown(
-    content_root: Path, config: dict, cache_dir: Path, logger
+    content_root: Path,
+    config: dict,
+    cache_dir: Path,
+    logger,
+    deferred: Optional[List[Path]] = None,
 ) -> tuple:
     """Detect language + translate converted markdown to English, **per page**.
 
@@ -381,7 +385,10 @@ def _translate_converted_markdown(
       overwrite ``<stem>.md`` with the reassembled English, and write a
       ``<stem>.lang.json`` sidecar (per-page languages + translator).
 
-    Files with an existing ``.orig.md`` are skipped (idempotent re-runs).
+    Files with an existing ``.orig.md`` are skipped (idempotent re-runs). A file whose translation
+    FAILED is left untouched (no ``.orig.md``, so the next run retries it) and appended to
+    ``deferred``: the caller must not parse it, or untranslated text would enter the English-only
+    stack.
     Returns ``(files_translated, files_passthrough)`` counts.
     """
     from src.grok_client import GrokClient  # pylint: disable=import-outside-toplevel
@@ -412,15 +419,7 @@ def _translate_converted_markdown(
             )
         except Exception as exc:  # noqa: BLE001 - surface, never swallow, the failure
             errors += 1
-            logger.error("Phase 0 translate FAILED for %s: %s", md_path.name, exc)
-            _observe(
-                logger,
-                "phase0_ingest.translate",
-                loud=True,
-                decision="error",
-                file=md_path.name,
-                detail=str(exc)[:120],
-            )
+            _translate_failed(md_path, exc, deferred, logger)
             continue
         if not result.translated:
             passthrough += 1
@@ -445,6 +444,42 @@ def _translate_converted_markdown(
         errors,
     )
     return translated, passthrough
+
+
+def _translate_failed(md_path: Path, exc: Exception, deferred, logger) -> None:
+    """One file's translation failed: log loudly and queue it as deferred (see
+    :func:`_without_deferred`)."""
+    if deferred is not None:
+        deferred.append(md_path)
+    logger.error("Phase 0 translate FAILED for %s: %s", md_path.name, exc)
+    _observe(
+        logger,
+        "phase0_ingest.translate",
+        loud=True,
+        decision="error",
+        file=md_path.name,
+        detail=str(exc)[:120],
+    )
+
+
+def _without_deferred(sources: List[Path], deferred: List[Path]) -> List[Path]:
+    """``sources`` minus the files whose translation failed, with ONE actionable alert naming
+    them: they are left as they are (no ``.orig.md``) and retried on the next run, never parsed
+    untranslated ("deferred yes, dropped never")."""
+    if not deferred:
+        return sources
+    held = {p.resolve() for p in deferred}
+    from src.utils.observe import observe_error
+
+    observe_error(
+        "phase0_ingest",
+        "translation_deferred",
+        note=f"{len(held)} file(s) could not be translated to English and were NOT parsed: "
+        "they stay untranslated and are retried on the next run (see the translation "
+        "alert for the cause).",
+        files=", ".join(sorted(p.name for p in deferred))[:300],
+    )
+    return [p for p in sources if p.resolve() not in held]
 
 
 def _write_lang_sidecar(md_path: Path, result) -> None:
@@ -742,15 +777,18 @@ def main() -> None:
         )
         _convert_text_documents(content_root, logger)
 
+    deferred: List[Path] = []
     if _translate_enabled(config):
         logger.info(
             "[phase0 pre-step] Language detection + translation ENABLED "
             "(non-English markdown -> English via Grok; original kept)"
         )
-        _translate_converted_markdown(content_root, config, paths["api_cache"], logger)
+        _translate_converted_markdown(
+            content_root, config, paths["api_cache"], logger, deferred=deferred
+        )
 
     logger.info("[phase0 step 1/2] Scanning for OOB markdown under %s", content_root)
-    sources = discover_oob_markdown(content_root)
+    sources = _without_deferred(discover_oob_markdown(content_root), deferred)
     logger.info("Found %d OOB markdown file(s)", len(sources))
 
     logger.info("[phase0 step 2/2] Parsing %d file(s)", len(sources))
@@ -761,7 +799,8 @@ def main() -> None:
     _reconcile_cross_file(output_root, logger)
 
     logger.info(
-        "Phase 0 complete: %d file(s), %d row(s), %d flagged for review",
+        "Phase 0 %s: %d file(s), %d row(s), %d flagged for review",
+        "INCOMPLETE (files deferred)" if deferred else "complete",
         len(sources),
         totals["rows"],
         totals["review"],
@@ -776,6 +815,19 @@ def main() -> None:
             total_merged,
             total_created,
         )
+    _exit_if_deferred(deferred, logger)
+
+
+def _exit_if_deferred(deferred: List[Path], logger) -> None:
+    """Exit 1 (the code an ordinary failure gives, so the queue/alerting retries the run) when
+    any file's translation was deferred. Called AFTER the other files were processed."""
+    if deferred:
+        logger.error(
+            "Phase 0 exiting 1: %d file(s) deferred (untranslated, not parsed); the run is "
+            "retried and picks them up again",
+            len(deferred),
+        )
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

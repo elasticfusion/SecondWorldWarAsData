@@ -1984,6 +1984,67 @@ class GrokClient:
 
         return content
 
+    def chat_completion_with_finish(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.1,
+        use_cache: bool = True,
+        cache_type: str = "default",
+        accept: Optional[Callable[[str], bool]] = None,
+    ) -> Tuple[str, Optional[str]]:
+        """Like :meth:`chat_completion`, but also returns the API's ``finish_reason`` and caches
+        ONLY an answer that was not cut off (``finish_reason != "length"``) and that ``accept``
+        (when given) approves, so a truncated or rejected answer is never persisted.
+
+        Returns ``(content, finish_reason)``; ``finish_reason`` is ``"cached"`` for a cache hit
+        and ``None`` in batch mode (the batch path queues / retrieves exactly as
+        ``chat_completion`` does, and does not expose it).
+        """
+        if self.batch_mode:
+            return (
+                self.chat_completion(
+                    prompt, system_prompt, temperature, use_cache, cache_type
+                ),
+                None,
+            )
+        use_cache = use_cache and not _cache_globally_disabled()
+        self._validate_prompt(prompt, system_prompt)
+        cache = self._get_cache(cache_type)
+        model_used = self._get_model(cache_type)
+        cache_key = self._make_cache_key(
+            prompt, temperature, model_used, system_prompt or ""
+        )
+        if use_cache and cache_key in cache:
+            return self._handle_cache_hit(cache, cache_key, cache_type), "cached"
+        with self._cache_lock:
+            self._cache_misses += 1
+        self._log_api_call(cache_type, cache_key, temperature, prompt)
+        response = self._call_api(
+            self._build_messages(prompt, system_prompt), temperature, model_used
+        )
+        choice = response["choices"][0]
+        content = self._sanitize_completion_content(choice["message"]["content"])
+        finish = choice.get("finish_reason")
+        if use_cache and finish != "length" and (accept is None or accept(content)):
+            cache[cache_key] = content
+        return content, finish
+
+    def discard_cached_completion(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.1,
+        cache_type: str = "default",
+    ) -> bool:
+        """Remove the cached answer of this exact request (a caller found it unusable, so a
+        later run must ask again). True when an entry was removed."""
+        cache = self._get_cache(cache_type)
+        key = self._make_cache_key(
+            prompt, temperature, self._get_model(cache_type), system_prompt or ""
+        )
+        return cache.pop(key, None) is not None
+
     @staticmethod
     def _build_messages(prompt: str, system_prompt: Optional[str]) -> list:
         """Build the chat messages array (optional system prompt + user prompt)."""

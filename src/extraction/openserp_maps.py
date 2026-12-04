@@ -7,13 +7,18 @@ instead of asking Grok to search (which causes hallucinations).
 
 import json
 import logging
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 from src.extraction.map_common import base_map_record, external_map_fields
-from src.extraction.search_external_maps import _verify_map_relevance
+from src.extraction.search_external_maps import (
+    VerificationUnavailable,
+    _verify_map_relevance,
+    fetch_or_unknown,
+)
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_today_iso
@@ -47,15 +52,13 @@ def _find_license_link(
             link = matches[0]
             if not link.startswith("http"):
                 link = f"{base_url}/{link.lstrip('/')}"
-            try:
-                from src.utils.url_hygiene import safe_get
-
-                response = safe_get(link, timeout=page_timeout, headers=headers)
-                if response is not None and response.status_code == 200:
-                    logger.info(f"   📄 Found license page via link: {link}")
-                    return response.text[:10000], link
-            except Exception:  # nosec B112
-                continue
+            # a transient failure raises VerificationUnavailable (UNKNOWN), never "no license"
+            response = fetch_or_unknown(
+                link, timeout=page_timeout, headers=headers, stage="license"
+            )
+            if response is not None:
+                logger.info(f"   📄 Found license page via link: {link}")
+                return response.text[:10000], link
 
     return "", ""
 
@@ -75,17 +78,13 @@ def _try_common_license_paths(
     ]
 
     for path in license_paths:
-        try:
-            from src.utils.url_hygiene import safe_get
-
-            response = safe_get(
-                f"{base_url}{path}", timeout=page_timeout, headers=headers
-            )
-            if response is not None and response.status_code == 200:
-                logger.info(f"   📄 Found license page: {path}")
-                return response.text[:10000], f"{base_url}{path}"
-        except Exception:  # nosec B112
-            continue
+        # a 404 is a real "no such page"; a timeout / 429 / 5xx raises VerificationUnavailable
+        response = fetch_or_unknown(
+            f"{base_url}{path}", timeout=page_timeout, headers=headers, stage="license"
+        )
+        if response is not None:
+            logger.info(f"   📄 Found license page: {path}")
+            return response.text[:10000], f"{base_url}{path}"
 
     return "", ""
 
@@ -112,66 +111,90 @@ def _extract_footer_license(html: str) -> str:
     return license_text
 
 
+def _discard_license_answer(prompt: str, grok_client: GrokClient) -> None:
+    """Evict the cached unusable licence answer (extract_json caches any JSON that parses; same
+    request key as supplemental_advanced._discard_unusable_answer), so the next run asks again.
+    """
+    discard = getattr(type(grok_client), "discard_cached_completion", None)
+    if discard is None:
+        return
+    try:
+        grok_client.discard_cached_completion(
+            prompt, temperature=0.0, cache_type="license_check"
+        )
+    except Exception as e:  # noqa: BLE001 - best effort; the check is already UNKNOWN
+        logger.debug("Could not discard the licence answer: %s", e)
+
+
 def _analyze_license_with_grok(
     domain: str, url: str, license_text: str, grok_client: GrokClient
 ) -> tuple[bool, str]:
     """Analyze license terms with Grok. Returns (allowed, license_url)."""
     from src.utils.prompt_loader import render_prompt
+    from src.utils.url_hygiene import scrub
 
-    prompt = render_prompt("license_check", url=url, page_content=license_text)
+    # the page cannot close its own fence (prompts/license_check.yaml: <<<PAGE ... PAGE>>>)
+    fenced = scrub(license_text).replace("PAGE>>>", "PAGE> >>")
+    prompt = render_prompt("license_check", url=scrub(url), page_content=fenced)
 
     result = grok_client.extract_json(
         prompt=prompt, cache_type="license_check", temperature=0.0
     )
 
-    if isinstance(result, dict):
-        allowed = result.get("allowed", False)
-        reason = result.get("reason", "Unknown")
-        license_type = result.get("license_type", "Unknown")
-
-        logger.info(f"   📋 License: {license_type} - {reason}")
-
-        if not allowed:
-            _add_to_blacklist(domain, url)
-            logger.warning(f"   🚫 Added {domain} to blacklist (license prohibits use)")
-
-        return allowed, url
-
-    return False, url
+    # prompts/license_check.yaml answers {"license", "non_commercial_allowed", ...}
+    allowed = result.get("non_commercial_allowed") if isinstance(result, dict) else None
+    if not isinstance(allowed, bool):
+        _discard_license_answer(
+            prompt, grok_client
+        )  # else the bad answer repeats every run
+        raise VerificationUnavailable(
+            "license", "the answer has no boolean non_commercial_allowed"
+        )
+    logger.info(
+        f"   📋 License: {result.get('license', 'Unknown')} - {result.get('reason', 'Unknown')}"
+    )
+    if not allowed:  # only a real "not allowed" answer blacklists the domain
+        _add_to_blacklist(domain, url)
+        logger.warning(f"   🚫 Added {domain} to blacklist (license prohibits use)")
+    return allowed, url
 
 
 def _license_from_page_links(
     url: str, base_url: str, page_timeout: int, headers: dict
 ) -> tuple:
-    """Try license page via links on the page. Returns (text, license_url) or ("", "")."""
-    try:
-        from src.utils.url_hygiene import safe_get
-
-        response = safe_get(url, timeout=page_timeout, headers=headers)
-        if response is not None and response.status_code == 200:
-            text, found_url = _find_license_link(
-                response.text, base_url, page_timeout, headers
-            )
-            if text:
-                return text, found_url
-    except Exception:  # nosec B110
-        pass
+    """Try license page via links on the page. Returns (text, license_url) or ("", "").
+    Raises ``VerificationUnavailable`` on a transient fetch failure."""
+    # a transient failure raises VerificationUnavailable: never "no license found"
+    response = fetch_or_unknown(
+        url, timeout=page_timeout, headers=headers, stage="license"
+    )
+    if response is not None:
+        text, found_url = _find_license_link(
+            response.text, base_url, page_timeout, headers
+        )
+        if text:
+            return text, found_url
     return "", ""
+
+
+class TermsUnreadable(Exception):
+    """The terms page answered permanently (blocked host, 403/404): the terms cannot be read, so
+    the licence is NOT known to be free. A rejection (never "public domain") that does not
+    blacklist the domain and does not retry."""
 
 
 def _license_from_footer(url: str, page_timeout: int, headers: dict) -> tuple:
-    """Check main page footer for license text. Returns (text, url) or ("", "")."""
-    try:
-        from src.utils.url_hygiene import safe_get
-
-        response = safe_get(url, timeout=page_timeout, headers=headers)
-        if response is not None and response.status_code == 200:
-            text = _extract_footer_license(response.text)
-            if text:
-                return text, url
-    except Exception:  # nosec B110
-        pass
-    return "", ""
+    """Check main page footer for license text. Returns (text, url), or ("", "") when the page
+    answered but states no license. Raises ``VerificationUnavailable`` on a transient failure
+    (timeout, 429, 5xx) and ``TermsUnreadable`` on a permanent one (blocked host, 4xx).
+    """
+    response = fetch_or_unknown(
+        url, timeout=page_timeout, headers=headers, stage="license"
+    )
+    if response is None:
+        raise TermsUnreadable(url)
+    text = _extract_footer_license(response.text)
+    return (text, url) if text else ("", "")
 
 
 def _find_license_text(url: str, page_timeout: int, headers: dict) -> tuple:
@@ -206,7 +229,9 @@ def _check_license_terms(
         grok_client: Grok API client
         page_timeout: Timeout for page download
 
-    Returns: (allowed, license_url) - True if non-commercial use allowed, and URL of license page
+    Returns: (allowed, license_url) - True if non-commercial use allowed, False when the terms
+    forbid it. Returns False when the terms page is permanently unreadable (blocked host / 4xx).
+    Raises ``VerificationUnavailable`` when undecided (Grok error, transient fetch failure, answer without ``non_commercial_allowed``): never a rejection.
     """
     try:
         domain = urlparse(url).netloc
@@ -224,15 +249,34 @@ def _check_license_terms(
 
         return _analyze_license_with_grok(domain, url, license_text, grok_client)
 
-    except BatchModeCollecting:
-        raise  # queued for the batch: not an answer, not a failure
-    except Exception as e:
-        logger.warning(f"   ⚠️  License check failed: {e}")
+    except (BatchModeCollecting, VerificationUnavailable):
+        raise  # queued for the batch / unknown: not an answer
+    except TermsUnreadable:
+        logger.info(f"   🚫 Terms not readable for {url}: treated as rejected")
         return False, url
+    except Exception as e:
+        raise VerificationUnavailable("license", f"{type(e).__name__}: {e}") from e
+
+
+_HOSTNAME = re.compile(
+    r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
 
 
 def _add_to_blacklist(domain: str, url: str = "") -> None:
-    """Add domain to blacklist file with comment showing the URL."""
+    """Add domain to blacklist file with comment showing the URL. Both values come from a
+    hostile page's world: control characters are stripped and the domain must be a plain
+    hostname (a port is dropped), so neither can inject YAML lines."""
+    from src.utils.url_hygiene import scrub
+
+    domain = re.sub(r":\d+$", "", scrub(domain).strip().lower())
+    url = " ".join(scrub(url).split())
+    if not _HOSTNAME.match(domain):
+        logger.error(
+            f"   ❌ Not blacklisting {domain[:80]!r}: not a hostname; add the real domain to "
+            "config/domain_blacklist.yaml by hand if it should be blocked"
+        )
+        return
     blacklist_file = Path("config/domain_blacklist.yaml")
 
     try:
@@ -705,6 +749,77 @@ def _event_fields(place_data: dict) -> tuple:
     )
 
 
+def _unverified(url: str, err: VerificationUnavailable) -> None:
+    """A candidate's verdict is UNKNOWN (an error, not a rejection): an actionable alert; the
+    candidate is skipped and its place is left unmarked so the next run asks again."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "openserp_maps",
+        "verification_unavailable",
+        key=(err.stage, err.reason[:60]),
+        note="Grok (vision/license) or a terms page did not answer, so a map was skipped "
+        "UNJUDGED (not rejected) and its place will be searched again next run; check "
+        "https://status.x.ai, the Grok key/credit and the map host if this repeats",
+        stage=err.stage,
+        reason=err.reason[:120],
+        url=url[:120],
+    )
+
+
+def _process_results(
+    results: list,
+    place_name: str,
+    place_data: dict,
+    date: Optional[str],
+    event_context: str,
+    grok_client: GrokClient,
+    page_timeout: int,
+    image_timeout: int,
+    image_storage_path: Optional[str],
+    output_dir: Path,
+    downloaded_urls: set,
+    event_ids: tuple,
+    trusted_hosts: Optional[Sequence[str]],
+) -> tuple:
+    """Judge a place's search results: (imported, skipped_downloaded, leave_unmarked) - unmarked
+    when a find a person must see could not be stored or any verdict was unknown."""
+    from src.utils.find_queue import FindNotStored
+
+    imported = skipped_downloaded = 0
+    unverified = False
+    for result in results:
+        try:
+            event_id, event_name, sub_event_id, sub_event_name = event_ids
+            was_imported, skipped = _process_search_result(
+                result,
+                place_name,
+                place_data,
+                date,
+                event_context,
+                grok_client,
+                page_timeout,
+                image_timeout,
+                image_storage_path,
+                output_dir,
+                downloaded_urls,
+                event_id=event_id,
+                event_name=event_name,
+                sub_event_id=sub_event_id,
+                sub_event_name=sub_event_name,
+                trusted_hosts=trusted_hosts,
+            )
+        except FindNotStored:
+            return imported, skipped_downloaded, True
+        except VerificationUnavailable as e:
+            _unverified(result.get("url", ""), e)
+            unverified = True
+            continue
+        imported += 1 if was_imported else 0
+        skipped_downloaded += skipped
+    return imported, skipped_downloaded, unverified
+
+
 def _process_place_file(
     place_file: Path,
     idx: int,
@@ -766,37 +881,25 @@ def _process_place_file(
 
     logger.info(f"   ✓ Found {len(results)} potential map(s) from OpenSERP")
 
-    from src.utils.find_queue import FindNotStored
-
-    imported = 0
-    skipped_downloaded = 0
-    for result in results:
-        try:
-            was_imported, skipped = _process_search_result(
-                result,
-                place_name,
-                place_data,
-                date,
-                event_context,
-                grok_client,
-                page_timeout,
-                image_timeout,
-                image_storage_path,
-                output_dir,
-                downloaded_urls,
-                event_id,
-                event_name,
-                sub_event_id,
-                sub_event_name,
-                trusted_hosts,
-            )
-        except FindNotStored:
-            # a find a person must see could not be stored: the place is searched again next run
-            # (said by find_queue)
-            return imported, 0, skipped_downloaded
-        if was_imported:
-            imported += 1
-        skipped_downloaded += skipped
+    imported, skipped_downloaded, unmarked = _process_results(
+        results,
+        place_name,
+        place_data,
+        date,
+        event_context,
+        grok_client,
+        page_timeout,
+        image_timeout,
+        image_storage_path,
+        output_dir,
+        downloaded_urls,
+        (event_id, event_name, sub_event_id, sub_event_name),
+        trusted_hosts,
+    )
+    if unmarked:
+        # a find a person must see could not be stored, or a verdict was unknown (Grok / terms
+        # page down): the place is searched again next run (said by find_queue / _unverified)
+        return imported, 0, skipped_downloaded
 
     # marked only now (task 1.2f): a run killed while processing the results searches again
     history.mark_searched(place_name)

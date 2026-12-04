@@ -490,26 +490,6 @@
                 }
             }
         ],
-        "./src/extraction/source_section_articles.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 35,
-                    "endColumn": 45,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./src/extraction/source_section_media.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 30,
-                    "endColumn": 40,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./src/extraction/weather_central.py": [
             {
                 "code": "reportArgumentType",

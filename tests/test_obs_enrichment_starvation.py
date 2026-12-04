@@ -157,7 +157,7 @@ def test_openserp_disabled_tags_entry_backend_down(monkeypatch):
     """When OpenSERP was disabled for the run, _search_openserp_archive returns None AND tags the
     entry so the resulting miss is recorded as a transient outage, not an authoritative absence.
     """
-    monkeypatch.setattr(br, "_openserp_down", True)
+    monkeypatch.setattr(br, "_openserp_open_until", float("inf"))
     entry: dict = {}
     result = br._search_openserp_archive(
         "some ref", "http://localhost:7001", None, entry

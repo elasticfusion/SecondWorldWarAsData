@@ -72,7 +72,7 @@ def test_one_late_failure_or_a_missing_key_is_not_an_outage():
     run = service_outage.this_run()
     assert run["down"] == [] and run["unconfigured"] == ["nara"]
     assert source_outages.down_sources(run) == []
-    assert source_outages.down_sources({"down": ["dynamodb", "openserp"]}) == []
+    assert source_outages.down_sources({"down": ["dynamodb", "grok"]}) == []
     service_outage.reset()
     assert service_outage.this_run() == {
         "failed": [],
@@ -218,7 +218,7 @@ def test_a_book_whose_sources_were_down_stays_queued_to_run_again(
 
 def test_a_book_whose_sources_answered_leaves_the_queue(tmp_path, monkeypatch, table):
     row, given = _finished(
-        tmp_path, monkeypatch, table, {"down": ["openserp"], "answered": ["gutendex"]}
+        tmp_path, monkeypatch, table, {"down": ["grok"], "answered": ["gutendex"]}
     )
     assert row is None and not given.called
 

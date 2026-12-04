@@ -13,12 +13,16 @@ import functools
 import html
 import json
 import logging
+import math
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import requests
 
 from src.enrichment.local_holdings import build_holdings_index, find_local_holding
 from src.utils.aws_clients import data_bucket, get_s3
@@ -1737,7 +1741,115 @@ def _collect_verified_candidates(
     return out
 
 
-_openserp_down = False
+# Circuit breaker for OpenSERP transport failures (not a permanent flag): after
+# _OPENSERP_BREAKER_THRESHOLD failures in a row OpenSERP is skipped for _openserp_cooldown_s(),
+# then tried again; any answer closes it.
+_OPENSERP_BREAKER_THRESHOLD = 3
+_openserp_failures = 0
+_openserp_open_until = 0.0  # time.monotonic() deadline while the breaker is open
+
+
+_OPENSERP_COOLDOWN_DEFAULT_S = 300.0
+_OPENSERP_COOLDOWN_MAX_S = (
+    3600.0  # inf / a huge value must not keep the breaker open for ever
+)
+_openserp_lock = threading.Lock()  # Phase 3 searches run in threads
+
+
+class _OpenSerpTransportError(Exception):
+    """An OpenSERP HTTP call failed (connection, timeout, bad body). Raised only around the
+    OpenSERP calls, so a Grok error in the verification never counts against OpenSERP.
+    """
+
+
+def _openserp_cooldown_s() -> float:
+    """OPENSERP_BREAKER_COOLDOWN_S clamped to [1, 3600]; unparseable / NaN -> the default, said."""
+    raw = os.environ.get("OPENSERP_BREAKER_COOLDOWN_S", "")
+    if not raw:
+        return _OPENSERP_COOLDOWN_DEFAULT_S
+    try:
+        value = float(raw)
+        if math.isnan(value):
+            raise ValueError("nan")
+    except ValueError:
+        observe_warn_counted(
+            "bib",
+            "openserp_cooldown_invalid",
+            key=(raw[:40],),
+            note=(
+                f"OPENSERP_BREAKER_COOLDOWN_S={raw[:40]!r} is not a number; using "
+                f"{_OPENSERP_COOLDOWN_DEFAULT_S:.0f}s. Fix or unset the variable in the task "
+                "definition"
+            ),
+        )
+        return _OPENSERP_COOLDOWN_DEFAULT_S
+    return min(_OPENSERP_COOLDOWN_MAX_S, max(1.0, value))
+
+
+def _openserp_breaker_open() -> bool:
+    return time.monotonic() < _openserp_open_until
+
+
+def _openserp_answered() -> None:
+    """OpenSERP answered: close the breaker and restart the failure streak."""
+    global _openserp_failures, _openserp_open_until
+    from src.utils import service_outage
+
+    with _openserp_lock:
+        _openserp_failures = 0
+        _openserp_open_until = 0.0
+    service_outage.ok("openserp")
+
+
+def _openserp_count_failure() -> Optional[float]:
+    """Count one failure under the lock. Returns the cool-down (s) iff THIS failure opened the
+    breaker (exactly one caller does); a failure while it is already open (an in-flight search
+    of another thread) is not counted."""
+    global _openserp_failures, _openserp_open_until
+    with _openserp_lock:
+        if _openserp_breaker_open():
+            return None
+        _openserp_failures += 1
+        if _openserp_failures < _OPENSERP_BREAKER_THRESHOLD:
+            return None
+        cooldown = _openserp_cooldown_s()
+        _openserp_open_until = time.monotonic() + cooldown
+        _openserp_failures = 0  # after the cool-down one more failure counts afresh
+        return cooldown
+
+
+def _openserp_transport_failed(reason: str, entry: Optional[Dict]) -> None:
+    """One OpenSERP transport failure: an outage (not an answer; retried next run), and one
+    actionable alert when the breaker opens."""
+    from src.utils import service_outage
+    from src.utils.observe import observe_error
+
+    service_outage.failed("openserp", "archive_search", reason)
+    _mark_backend_down(entry)
+    cooldown = _openserp_count_failure()
+    if cooldown is not None:
+        observe_error(
+            "bib",
+            "openserp_breaker_open",
+            note=(
+                f"OpenSERP failed {_OPENSERP_BREAKER_THRESHOLD} times in a row; skipped for "
+                f"{cooldown:.0f}s, the affected citations are retried next run. Check the "
+                "OpenSERP ECS service and its /health"
+            ),
+            error_type=reason,
+            cooldown_s=int(cooldown),
+        )
+
+
+def _openserp_skipped_while_open(entry: Optional[Dict]) -> None:
+    """A search skipped because the breaker is open: not evidence of absence. Tag the entry and
+    report it into the current service_outage watch scope (service_outage has no note-only call;
+    ``failed`` also keeps the service "down" for the end-of-run deferral, which is true).
+    """
+    from src.utils import service_outage
+
+    _mark_backend_down(entry)
+    service_outage.failed("openserp", "breaker_open", "skipped")
 
 
 def _mark_backend_down(entry: Optional[Dict]) -> None:
@@ -1757,21 +1869,18 @@ def _search_openserp_archive(
     ref: str, openserp_url: str, grok_client: Any = None, entry: Dict = None
 ) -> Optional[str]:
     """Search OpenSERP for digitized copies of archive documents."""
-    global _openserp_down
-    if _openserp_down:
-        # OpenSERP was disabled earlier this run (transient outage). A None here is NOT evidence
-        # that no copy exists — tag the entry so a resulting not_found is recorded as
-        # `backend_down`, never as an authoritative "no copy exists" absence.
-        _mark_backend_down(entry)
-        return None
-
     from src.utils.search_cache import cache_result, get_cached, scraped_ttl_days
 
-    cached = get_cached("openserp_archive", ref)
+    cached = get_cached("openserp_archive", ref)  # a cached answer needs no OpenSERP
     if cached == "NOT_FOUND":
         return None
     if cached:
         return cached
+
+    if _openserp_breaker_open():
+        # transport outage: a None here is NOT evidence that no copy exists (`backend_down`)
+        _openserp_skipped_while_open(entry)
+        return None
 
     saw_200 = False  # bound before the try so a future non-returning except can't leave it unbound
     try:
@@ -1792,16 +1901,17 @@ def _search_openserp_archive(
         url, saw_200 = _run_openserp_queries(
             session, openserp_url, queries, ref, grok_client, entry
         )
+        if saw_200:
+            _openserp_answered()
         if url:
             cache_result("openserp_archive", ref, url)
             logger.info("Found online copy: %s", url)
             return url
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
-    except Exception as e:
-        logger.warning("OpenSERP unreachable, disabling for this run: %s", e)
-        _openserp_down = True
-        _mark_backend_down(entry)
+    except _OpenSerpTransportError as e:
+        # an OpenSERP transport failure only; a bug in our code or a Grok error is not one
+        _openserp_transport_failed(str(e), entry)
         return None
 
     # Only negative-cache a GENUINE miss (at least one query returned 200 with no usable result).
@@ -1811,28 +1921,19 @@ def _search_openserp_archive(
         # a scraped engine: an empty 200 may be throttling, so a shorter window than the APIs
         cache_result("openserp_archive", ref, None, negative_days=scraped_ttl_days())
     else:
-        logger.info(
-            "OBSERV bib.openserp_all_transient ref=%s (no 200, not negative-cached)",
-            str(ref)[:60],
-        )
+        # every query non-200 (e.g. 5xx): OpenSERP did not answer. Not negative-cached, no
+        # streak reset; counts as a transport failure
+        _openserp_transport_failed("http_non_200", entry)
     return None
 
 
-def _run_openserp_queries(session, openserp_url, queries, ref, grok_client, entry):
-    """Run the OpenSERP query templates (budgeted Grok-verify). Returns (first_verified_url_or_None,
-    saw_200) where saw_200 is True iff at least one query actually returned HTTP 200 (so the caller
-    can distinguish a genuine miss from an all-transient outage). Extracted to keep
-    _search_openserp_archive below the C gate."""
-    import time
+def _openserp_fetch_results(session, openserp_url, query) -> Optional[list]:
+    """One OpenSERP query: the result list on HTTP 200, [] (a genuine miss) on a permanent 4xx,
+    None on 429 / 5xx (OpenSERP did not answer). A connection /
+    timeout / unreadable-body failure raises _OpenSerpTransportError (OpenSERP only)."""
+    from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
 
-    verify_budget = 5
-    saw_200 = False
-    for query in queries:
-        if verify_budget <= 0:
-            break
-        time.sleep(5)
-        from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
-
+    try:
         resp = recorded_fetch(
             "openserp",
             f"{openserp_url}/mega/search",
@@ -1849,10 +1950,38 @@ def _run_openserp_queries(session, openserp_url, queries, ref, grok_client, entr
             timeout=15,
             result_summary_fn=lambda r: f"status={r.status_code}",
         )
-        if resp.status_code != 200:
+        code = resp.status_code
+        if code == 429 or code >= 500:
+            return None  # OpenSERP / its engines did not answer: a failure, retried next run
+        if code != 200:
+            # a permanent 4xx (e.g. 400 for an odd query) is OpenSERP's answer for THIS query:
+            # a genuine miss, not an outage (no breaker count, no service_outage)
+            logger.info(
+                "OpenSERP answered %d for %r: a miss for this query", code, query[:60]
+            )
+            return []
+        return resp.json().get("results", [])
+    except (requests.RequestException, OSError, ValueError) as e:
+        raise _OpenSerpTransportError(type(e).__name__) from e
+
+
+def _run_openserp_queries(session, openserp_url, queries, ref, grok_client, entry):
+    """Run the OpenSERP query templates (budgeted Grok-verify). Returns (first_verified_url_or_None,
+    saw_200) where saw_200 is True iff at least one query actually returned HTTP 200 (so the caller
+    can distinguish a genuine miss from an all-transient outage). Extracted to keep
+    _search_openserp_archive below the C gate."""
+    import time
+
+    verify_budget = 5
+    saw_200 = False
+    for query in queries:
+        if verify_budget <= 0:
+            break
+        time.sleep(5)
+        results = _openserp_fetch_results(session, openserp_url, query)
+        if results is None:
             continue
         saw_200 = True
-        results = resp.json().get("results", [])
         url, verify_budget = _verify_openserp_results(
             query, results, ref, grok_client, entry, verify_budget
         )

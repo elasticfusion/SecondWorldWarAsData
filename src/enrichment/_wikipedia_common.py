@@ -36,6 +36,42 @@ def _wiki_url(title: str) -> str:
     return f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
 
 
+def _article_cache_ns(subject: str) -> str:
+    return f"wikipedia_article_{subject}"
+
+
+def _cached_article(subject: str, title: str) -> Optional[dict]:
+    """The accepted result stored for this article URL by an earlier lookup, or None."""
+    from src.utils.search_cache import get_cached
+
+    cached = get_cached(_article_cache_ns(subject), _wiki_url(title))
+    if not cached or cached == "NOT_FOUND":
+        return None
+    try:
+        out = json.loads(cached)
+    except ValueError:
+        return None  # unreadable entry: fetch again
+    return out if isinstance(out, dict) else None
+
+
+def _remember_article(subject: str, title: str, result: dict) -> None:
+    """Keep the accepted result under the article URL, so a later entity that shares the article
+    (or a re-run) is answered from it while url_registry says the URL was fetched <90 days ago.
+    """
+    from src.utils.search_cache import cache_result
+
+    from src.utils.url_registry import RETENTION_DAYS
+
+    # kept for the registry's own window (not the 30-day default): the registry skips the fetch for
+    # that long, so the result it relies on must outlive it
+    cache_result(
+        _article_cache_ns(subject),
+        _wiki_url(title),
+        json.dumps(result),
+        positive_days=RETENTION_DAYS,
+    )
+
+
 def lookup_wikipedia_page(
     title: str,
     *,
@@ -45,32 +81,23 @@ def lookup_wikipedia_page(
     """Direct Wikipedia lookup of ``title`` for an ``subject`` kind (``equipment`` / ``group``).
 
     ``accept_page(page_data, title)`` applies the entity rules and returns the result dict or None.
-    Returns the first accepted result, None (a genuine miss, or the article URL was fetched <90 days
-    ago), or ``TRANSIENT`` (rate limit / block / 5xx / network / an unparseable answer: not a miss, so
-    the caller must not negative-cache it). A url_registry or lookup failure is observed.
+    Returns the first accepted result, None (a genuine miss), or ``TRANSIENT`` (rate limit / block /
+    5xx / network / an unparseable answer: not a miss, so the caller must not negative-cache it
+    nor stamp the record checked). An article fetched <90 days ago is answered from the result kept
+    for it; when url_registry says "recent" but no result was kept (an entry from before results
+    were kept, or an entity write that did not land) the article is fetched for real: the registry
+    is only an optimisation and must never turn into a deferral. A url_registry or lookup failure
+    is observed.
     """
     from src.utils.observe import observe_warn_counted
     from src.utils.search_cache import TRANSIENT
     from src.utils.wikimedia_client import wikimedia_json_or_transient
 
-    # URL-keyed dedup (not entity-keyed): skip if this article URL was fetched <90d ago.
-    try:
-        from src.utils import url_registry
-
-        if not url_registry.should_fetch_content(_wiki_url(title)):
-            return None
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - registry is an optimisation; observe, then look up
-        observe_warn_counted(
-            "wikipedia",
-            "url_registry_failed",
-            key=(subject, "should_fetch_content", type(e).__name__),
-            subject=subject,
-            error=type(e).__name__,
-            note="url_registry.should_fetch_content failed, so the 90-day article dedup is "
-            "skipped and the article is fetched again; check the url registry table/credentials",
-        )
+    kept = _cached_article(subject, title)
+    if kept is not None:
+        return kept
+    # URL-keyed dedup is served by the kept result above. url_registry saying "recent" with no kept
+    # result is NOT consulted: it falls through to a real fetch (the registry is an optimisation).
     try:
         data = wikimedia_json_or_transient(
             "wikipedia",
@@ -86,6 +113,7 @@ def lookup_wikipedia_page(
                 continue
             result = accept_page(page_data, title)
             if result is not None:
+                _remember_article(subject, title, result)
                 return result
     except (
         Exception
@@ -111,40 +139,54 @@ def page_result(
 
     Wikipedia appends tracking params (``?utm_source=...``) to image URLs; query and fragment are
     stripped so the Commons ``File:`` title is valid for the licence lookup (the image URL kept in
-    the result is unchanged). The article is recorded in url_registry as searched; a registry
-    failure is observed.
+    the result is unchanged). It does NOT touch url_registry: the article is recorded as searched
+    by :func:`record_article_searched` only after the caller has written the entity record.
     """
-    from src.utils.observe import observe_warn_counted
-
     img_url = page_data.get("original", {}).get("source", "")
     license_info = None
     if img_url:
         clean_url = img_url.split("?", 1)[0].split("#", 1)[0]
         license_info = fetch_license(clean_url.rsplit("/", 1)[-1])
     resolved = _wiki_url(page_data.get("title", title))
-    try:
-        from src.utils import url_registry
-
-        url_registry.finalize_searched(
-            resolved, relevant=True, context="wikipedia", source="wikipedia"
-        )
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - provenance bookkeeping; observe, keep the result
-        observe_warn_counted(
-            "wikipedia",
-            "url_registry_failed",
-            key=("page_result", "finalize_searched", type(e).__name__),
-            error=type(e).__name__,
-            note="url_registry.finalize_searched failed, so this article is not recorded as "
-            "searched and may be fetched again within 90 days; check the url registry table",
-        )
     return {
         "extract": page_data.get("extract", ""),
         "wikipedia_url": resolved,
         "image": img_url,
         "license": license_info or "unknown",
     }
+
+
+def record_article_searched(result: dict) -> bool:
+    """Record the article of an accepted ``result`` in url_registry as searched (90-day dedup).
+
+    Call it only AFTER the entity record carrying the result was written: "searched" must imply the
+    data landed. Returns True when recorded; a failure is observed and returns False (the article
+    is then simply fetched again within 90 days).
+    """
+    from src.utils.observe import observe_warn_counted
+
+    url = result.get("wikipedia_url")
+    try:
+        from src.utils import url_registry
+
+        if url and url_registry.finalize_searched(
+            url, relevant=True, context="wikipedia", source="wikipedia"
+        ):
+            return True
+        failure = "returned_none"
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - provenance bookkeeping; observe, keep the record
+        failure = type(e).__name__
+    observe_warn_counted(
+        "wikipedia",
+        "url_registry_failed",
+        key=("record_article_searched", failure),
+        error=failure,
+        note="url_registry.finalize_searched failed, so this article is not recorded as "
+        "searched and may be fetched again within 90 days; check the url registry table",
+    )
+    return False
 
 
 def add_wikipedia_image(rec: dict, result: dict) -> None:
@@ -180,7 +222,6 @@ def enrich_file(
     sleeps for the rate limit). Gates: corrupt record (alerted by ``load_record``), already enriched
     or checked, missing or short name. A transient lookup is not stamped (looked up again next run).
     """
-    from src.enrichment.enrich_write import update_enriched
     from src.utils.entity_records import load_record
     from src.utils.wikimedia_client import lookup_was_transient
 
@@ -196,13 +237,43 @@ def enrich_file(
     result = search(name)
     if lookup_was_transient(namespace, name, result):
         return True, False  # unknown, not a miss: do NOT stamp wikipedia_checked_at
-    update_enriched(f, entity, lambda rec: apply(rec, result))
-    if result:
-        logger.info(
-            "  ✓ Wikipedia enriched %s: %s → %s", label, name, result["wikipedia_url"]
+    return _write_and_record(f, scope, entity, apply, result, name, label)
+
+
+def _write_and_record(
+    f: Path,
+    scope: str,
+    entity: str,
+    apply: Callable[[dict, Optional[dict]], dict],
+    result: Optional[dict],
+    name: str,
+    label: str,
+) -> Tuple[bool, bool]:
+    """Write the entity record, THEN record the article as searched (only if it landed).
+    Returns ``(did_lookup, enriched)``."""
+    from src.enrichment.enrich_write import update_enriched
+
+    written = update_enriched(f, entity, lambda rec: apply(rec, result))
+    if not result:
+        return True, False
+    if not written:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            scope,
+            "enrichment_not_written",
+            key=(f.name,),
+            file=f.name,
+            note="the Wikipedia result was found but the record was not written (future-schema "
+            "record, vanished file, or refused by the write guard); it is retried next run. "
+            "See the preceding schema/write-guard alert",
         )
-        return True, True
-    return True, False
+        return True, False
+    record_article_searched(result)  # only after the record landed
+    logger.info(
+        "  ✓ Wikipedia enriched %s: %s → %s", label, name, result["wikipedia_url"]
+    )
+    return True, True
 
 
 def enrich_files(

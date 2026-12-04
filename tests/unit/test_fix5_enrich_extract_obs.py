@@ -675,18 +675,17 @@ def test_nominatim_shared_cache_write_failure_is_counted(caplog):
     assert _lines(caplog, "geocode.shared_cache_write_failed")
 
 
-def test_external_maps_failures_are_counted(caplog):
+def test_external_maps_page_outage_is_unknown_not_a_rejection():
+    import pytest
+
     from src.extraction import search_external_maps as sem
 
     with (
-        caplog.at_level(logging.INFO),
-        mock.patch(
-            "src.utils.url_hygiene.fetch_text_safe", side_effect=RuntimeError("x")
-        ),
+        mock.patch.object(sem, "_host_gate", return_value="ok"),
+        mock.patch("src.utils.url_hygiene.safe_get", side_effect=RuntimeError("x")),
+        pytest.raises(sem.VerificationUnavailable),
     ):
-        assert sem._download_page("http://x", 5) is None
-    line = _lines(caplog, "external_maps.step_failed")[0]
-    assert "op=page_download" in line
+        sem._download_page("http://x", 5)
 
 
 def test_a_blocked_new_person_is_not_indexed_or_counted(tmp_path, monkeypatch):
