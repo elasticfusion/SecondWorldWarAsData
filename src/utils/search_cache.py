@@ -161,19 +161,12 @@ def bump_counter(
     cannot be kept (callers then behave as before)."""
 
     try:
-        backend, key = _get_backend(), _make_key(f"counter#{namespace}", ident)
-        today = utc_today_iso()
-        count, last = 0, ""
-        try:
-            count_s, _, last = str(backend.get(key) or "0|").partition("|")
-            count = int(count_s)
-        except ValueError:
-            count, last = 0, ""
-        if once_per_day and last == today:
-            return count
-        count += 1
-        backend.put(key, f"{count}|{today}", ttl_days=ttl_days)
-        return count
+        return _get_backend().bump(
+            _make_key(f"counter#{namespace}", ident),
+            ttl_days,
+            once_per_day,
+            utc_today_iso(),
+        )
     except Exception as e:  # noqa: BLE001 - not counted
         _reraise_stop(e)
         _not_kept(
@@ -197,6 +190,11 @@ def cached_answer(
     recorded too, so the source is not asked the same thing again. An answer given while a
     service was down (``service_outage`` saw a failure during ``fetch``) is NOT recorded: it is
     asked again next run. The answer must be JSON-serializable (tuples come back as lists).
+
+    Contract for ``fetch``: an empty answer is recorded as "the source has nothing", so a fetcher
+    that hit an error must NOT return empty quietly. It reports the failure with
+    ``service_outage.failed`` / ``dynamodb_failed`` (the answer is then not recorded) or returns
+    ``TRANSIENT`` (the caller gets ``None``; nothing is recorded).
     """
     from src.utils import service_outage
 
@@ -216,6 +214,8 @@ def cached_answer(
         )
     with service_outage.watch() as outages:
         answer = fetch()
+    if answer is TRANSIENT:
+        return None  # the fetcher says it errored: not an answer, asked again next run
     if outages:
         return answer  # an outage is never recorded as an answer
     try:
@@ -298,6 +298,102 @@ class _DynamoBackend:
         except Exception as e:  # noqa: BLE001 - not cached: searched again next time
             service_outage.dynamodb_failed("search_cache_put", e)
 
+    def _update(self, key: str, expr: str, cond: str, values: dict) -> Optional[int]:
+        """One conditional ``update_item``: the new count, or None when the condition failed."""
+        from src.utils.record_lock import condition_failed
+
+        try:
+            resp = self._table.update_item(
+                Key={"cache_key": key},
+                UpdateExpression=expr,
+                ConditionExpression=cond,
+                ExpressionAttributeNames={"#c": "count", "#d": "last_day", "#t": "ttl"},
+                ExpressionAttributeValues=values,
+                ReturnValues="UPDATED_NEW",
+            )
+        except Exception as e:  # noqa: BLE001
+            if condition_failed(e):
+                return None
+            raise
+        return int(resp["Attributes"]["count"])
+
+    @staticmethod
+    def _legacy_count(item: dict) -> tuple:
+        """(count, day) of a counter written before the numeric attributes (``response`` =
+        ``"<n>|<day>"``), else (0, "")."""
+        count_s, _, day = str(item.get("response") or "").partition("|")
+        try:
+            return int(count_s), day
+        except ValueError:
+            return 0, ""
+
+    def bump(self, key: str, ttl_days: float, once_per_day: bool, today: str) -> int:
+        """Atomic counter in the numeric ``count`` + ``last_day`` attributes of the key's item.
+        The common path is ONE conditional ``update_item ADD`` (live item, and for
+        ``once_per_day`` not yet counted today: concurrent tasks never lose a count). When the
+        condition fails the item is read once and either (a) it was already counted today and the
+        stored count is returned, or (b) it is absent, expired, or a legacy ``"<n>|<day>"``
+        counter, and a second conditional ``SET count = seed + 1`` starts it (seeded from the
+        legacy count, so an old counter does not restart at 0). A DynamoDB failure is counted as
+        an outage and raised (the caller reports it)."""
+        from src.utils import service_outage
+
+        now = int(time.time())
+        values = {
+            ":one": 1,
+            ":today": today,
+            ":ttl": int(now + ttl_days * 86400),
+            ":now": now,
+        }
+        add_cond = "attribute_exists(#c) AND #t >= :now"
+        if once_per_day:
+            add_cond += " AND (attribute_not_exists(#d) OR #d <> :today)"
+        try:
+            count: Optional[int] = None
+            for _ in range(
+                3
+            ):  # a lost race re-reads; contention beyond that is not expected
+                count = self._update(
+                    key, "ADD #c :one SET #d = :today, #t = :ttl", add_cond, values
+                )
+                if count is None:
+                    count = self._start_or_current(
+                        key, values, once_per_day, today, now
+                    )
+                if count is not None:
+                    break
+            if count is None:
+                raise RuntimeError("search_cache counter update lost three races")
+            service_outage.ok("dynamodb")
+            return count
+        except Exception as e:  # noqa: BLE001
+            service_outage.dynamodb_failed("search_cache_bump", e)
+            raise
+
+    def _start_or_current(
+        self, key: str, values: dict, once_per_day: bool, today: str, now: int
+    ) -> Optional[int]:
+        """The ADD condition failed: return the stored count (already counted today), start the
+        counter (absent / expired / legacy, seeded), or None when another task changed the item
+        meanwhile (the caller retries the ADD)."""
+        item = self._table.get_item(Key={"cache_key": key}).get("Item") or {}
+        live = int(item.get("ttl", 0) or 0) >= now
+        seed, day = (0, "")
+        if live and "count" in item:
+            if not (once_per_day and item.get("last_day") == today):
+                return None
+            return int(item["count"])
+        if live:
+            seed, day = self._legacy_count(item)
+            if once_per_day and day == today:
+                return seed
+        return self._update(
+            key,
+            "SET #c = :seed + :one, #d = :today, #t = :ttl",
+            "attribute_not_exists(#c) OR #t < :now",
+            {**values, ":seed": seed},
+        )
+
 
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_#.-]")
 
@@ -358,3 +454,21 @@ class _LocalBackend:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+
+    def bump(self, key: str, ttl_days: float, once_per_day: bool, today: str) -> int:
+        """Counter ``"<count>|<day>"`` read-modify-written under the entry's file lock (threads
+        and processes), see ``_DynamoBackend.bump``."""
+        from src.utils.file_lock import _exclusive
+
+        with _exclusive(self._path(key)):
+            count, last = 0, ""
+            try:
+                count_s, _, last = str(self.get(key) or "0|").partition("|")
+                count = int(count_s)
+            except ValueError:
+                count, last = 0, ""
+            if once_per_day and last == today:
+                return count
+            count += 1
+            self.put(key, f"{count}|{today}", ttl_days=ttl_days)
+            return count

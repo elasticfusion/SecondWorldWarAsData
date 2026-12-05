@@ -377,6 +377,7 @@ def test_a_run_stop_is_never_swallowed_by_the_search_cache():
 
     backend = mock.MagicMock()
     backend.get.side_effect = grok_models.ServiceUnreachable("dynamodb down")
+    backend.bump.side_effect = grok_models.ServiceUnreachable("dynamodb down")
     with mock.patch.object(search_cache, "_get_backend", return_value=backend):
         with pytest.raises(grok_models.ServiceUnreachable):
             search_cache.cached_answer("archive_org", "q", lambda: {"x": 1})

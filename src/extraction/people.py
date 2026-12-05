@@ -1101,6 +1101,7 @@ def _validate_person_or_alert(record: dict, where: str, file: str) -> bool:
             "model, then re-run Phase 2 people for the book",
             where=where,
             file=file,
+            person_id=str(record.get("PersonID") or ""),
             err=f"{type(e).__name__}: {str(e)[:300]}",
             book=current_book.get() or "",
         )

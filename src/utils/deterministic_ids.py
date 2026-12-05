@@ -46,6 +46,14 @@ def _ulid_from_key(key: str) -> str:
     return str(ulid.from_bytes(digest))
 
 
+def equipment_stub_id(name: Optional[str]) -> Optional[str]:
+    """Deterministic EquipmentID of a related-equipment stub, from the normalised name; ``None``
+    when the name has no letters or digits (the caller mints a random id). The ``v1`` here is part
+    of the stored identity of existing stubs and is independent of ``_SCHEMA``."""
+    norm = _normalize(name)
+    return _ulid_from_key(f"equipment-stub|v1|{norm}") if norm else None
+
+
 def event_id(book: Optional[str], chapter: Optional[str], section: str = "full") -> str:
     """Deterministic ``EventID`` for one source section.
 

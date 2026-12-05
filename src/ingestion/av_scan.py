@@ -851,6 +851,34 @@ def _disposition_staged(r, outcome, s3_client, bucket: str, region: str) -> None
     )
 
 
+def _move_infected(s3_client, bucket: str, src: str, dest: str, signature: str) -> bool:
+    """Move an infected upload to quarantine/. On failure ONE observe_error (from
+    ``_move_object``) says the file is INFECTED and still in unscanned/, and what to do.
+    """
+    if not _ensure_prefix(s3_client, bucket, dest):
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "av",
+            "quarantine_move_failed",
+            key=src,
+            dest=dest,
+            note=f"INFECTED file ({signature}) is still in unscanned/ (never processed, never "
+            f"promoted): the quarantine/ folder is not writable. Check the AV task role's "
+            f"s3:PutObject on {dest.rsplit('/', 1)[0]}/; the next drain retries.",
+        )
+        return False
+    return _move_object(
+        s3_client,
+        bucket,
+        src,
+        dest,
+        reason=f"INFECTED ({signature}): still in unscanned/, never processed or promoted",
+        retry_hint="the next drain retries; until it succeeds the file stays blocked in "
+        "unscanned/. Delete it by hand if the move keeps failing.",
+    )
+
+
 def _infected(r, outcome, s3_client, bucket: str, region: str, prod: str) -> None:
     """A binary the pipeline fetched from the web (``FETCHED_PREFIXES``) is deleted; anything
     else (an upload, or derived from one) is quarantined, rejected to review and its submitter
@@ -864,19 +892,20 @@ def _infected(r, outcome, s3_client, bucket: str, region: str, prod: str) -> Non
     # Capture submitter identity BEFORE _move_key copy-DELETES the source key (a head_object on
     # the deleted key would always return "" and permanently blind freeze_submitter).
     identity = _submitter_identity(s3_client, bucket, r.key)
-    if not _move_key(s3_client, bucket, r.key, dest):
-        # The file is still in unscanned/ (the move helper alerted once; the next drain retries
-        # the move). No review marker/quarantine claim, but the submitter is frozen NOW: a move
-        # that keeps failing must not leave the sender of an infected file unfrozen. The freeze
-        # is once per key (freeze_submitter skips a key it already recorded), so the retried
-        # drains do not re-alert.
+    signature = r.signature or r.detail or "unknown"
+    if not _move_infected(s3_client, bucket, r.key, dest, signature):
+        # The file is still in unscanned/ (never promoted, never processed): the one alert said
+        # it is infected and what to do; the next drain retries the move. No quarantine claim
+        # and no review marker. The submitter is frozen NOW (once per key: freeze_submitter
+        # skips a key it already recorded) so a move that keeps failing cannot leave the sender
+        # of an infected file unfrozen.
         outcome.quarantined_keys.append(r.key)
         freeze_submitter(
             s3_client,
             bucket,
             identity,
             key=r.key,
-            signature=r.signature or "unknown",
+            signature=signature,
             region=region,
         )
         return

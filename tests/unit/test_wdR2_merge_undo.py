@@ -220,11 +220,13 @@ def test_record_merge_writes_atomically_and_failure_keeps_the_loser(tmp_path, se
     loser, winner = ent / "l.json", ent / "w.json"
     loser.write_text("{}")
     with mock.patch("src.utils.file_lock._atomic_write_json") as aw:
-        with mock.patch.object(M, "_atomic_write_bytes") as ab:
+        with mock.patch("src.utils.file_lock.atomic_write_bytes") as ab:
             assert M._record_merge(loser, winner, b'{"k": 1}', "L", "W")
     assert aw.call_args.args[0].name == "l.json.merge.json"
     assert ab.call_args.args[0].name == "w.json.pre-merge.l.json"
-    with mock.patch.object(M, "_atomic_write_bytes", side_effect=OSError("full")):
+    with mock.patch(
+        "src.utils.file_lock.atomic_write_bytes", side_effect=OSError("full")
+    ):
         assert M._record_merge(loser, winner, b'{"k": 1}', "L", "W") is False
     assert [e for e, _ in seen] == ["merge_record_failed"]
 

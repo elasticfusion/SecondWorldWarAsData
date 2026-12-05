@@ -3432,6 +3432,21 @@ def _load_event_data(event_file: Path) -> Optional[Dict[str, Any]]:
     return event_data
 
 
+def _rebuild_index_alerted(output_dir: Path) -> None:
+    """Rebuild equipment/index.json; a failure is alerted (never raised) so the chapter's other
+    work finishes."""
+    try:
+        generate_equipment_index(output_dir)
+    except Exception as e:  # noqa: BLE001
+        observe_error(
+            "equipment",
+            "index_generation_failed",
+            note="equipment/index.json was NOT rebuilt, so new records are missing from it; "
+            "fix the error named here and re-run Phase 2 equipment (or rebuild the index)",
+            error=f"{type(e).__name__}: {e}",
+        )
+
+
 def _finalize_extraction(
     output_dir: Path,
     modified_files: List[Path],
@@ -3440,16 +3455,7 @@ def _finalize_extraction(
 ) -> None:
     """Generate index and mark event as processed."""
     if modified_files:
-        try:
-            generate_equipment_index(output_dir)
-        except Exception as e:
-            observe_error(
-                "equipment",
-                "index_generation_failed",
-                note="equipment/index.json was NOT rebuilt, so new records are missing from it; "
-                "fix the error named here and re-run Phase 2 equipment (or rebuild the index)",
-                error=f"{type(e).__name__}: {e}",
-            )
+        _rebuild_index_alerted(output_dir)
 
     processed[str(event_file)] = True
     save_processed_registry(output_dir, "equipment", {str(event_file): True})
@@ -3647,6 +3653,68 @@ def _stub_mention(
     return mention
 
 
+def _stub_equipment_id(name: str) -> str:
+    """EquipmentID of a NEW related-equipment stub: deterministic from the normalised name, so two
+    ECS tasks that both create a stub for the same piece write the SAME file, which the shared-record
+    upload merges (``shared_record_upload``) instead of keeping two records. Used only for stubs
+    created from now on; existing records keep the id they have. A name with no letters or digits
+    gets a random ULID."""
+    from src.utils.deterministic_ids import equipment_stub_id
+
+    return equipment_stub_id(name) or new_ulid()
+
+
+def _write_stub(
+    name: str,
+    record: Dict[str, Any],
+    equipment_index: Dict[str, Path],
+    output_dir: Path,
+) -> Optional[str]:
+    """Write the stub file, register it in the index and ``_CREATED_THIS_RUN``; the caller holds
+    ``_FIND_OR_CREATE_LOCK``. A file already there (an earlier run or task, same deterministic id)
+    is never overwritten: its id is returned and it is registered."""
+    from src.extraction.batch_parallel import (
+        _contained_entity_path,
+        _safe_entity_filename,
+    )
+    from src.utils.file_lock import write_json_with_lock
+
+    equipment_id = record["EquipmentID"]
+    # Path-traversal guard (name is LLM-derived): harden + contain; fall back to the ULID.
+    safe_name = name.replace(" ", "_").replace("/", "_")[:120]
+    _eqname = _safe_entity_filename(
+        f"{safe_name}_{equipment_id[-8:]}.json", f"equipment_{equipment_id[-12:]}"
+    )
+    eq_file = _contained_entity_path(output_dir, _eqname)
+    if eq_file is None:
+        eq_file = output_dir / f"equipment_{equipment_id[-12:]}.json"
+    if eq_file.exists():
+        present = read_json(eq_file, default=None, on_corrupt=ALERT, scope="equipment")
+        if isinstance(present, dict) and present.get("EquipmentID"):
+            equipment_index[name] = _CREATED_THIS_RUN[name] = eq_file
+            return str(present["EquipmentID"])
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "equipment",
+            "stub_file_unreadable",
+            note=(
+                f"stub file {eq_file} exists but is unreadable or has no EquipmentID; it was NOT "
+                "overwritten and no stub was created. Repair or remove the file, then re-run."
+            ),
+            equipment=name,
+            path=str(eq_file),
+        )
+        return None
+    if not write_json_with_lock(eq_file, record, entity="equipment"):
+        # refused by the write guard (alerted there): no record, so no index entry and no
+        # EquipmentID for the link to point at; it falls back to the name only
+        return None
+    equipment_index[name] = _CREATED_THIS_RUN[name] = eq_file
+    logger.info("  ＋ Auto-created related equipment record: %s", name)
+    return equipment_id
+
+
 def _autocreate_minimal_equipment(
     name: str,
     equipment_index: Dict[str, Path],
@@ -3660,7 +3728,14 @@ def _autocreate_minimal_equipment(
     identity (e.g. 'M26 Pershing') it is enriched on creation (Grokipedia/Wikipedia text;
     images come from Phase 3). Registers it in the index. Returns the EquipmentID."""
     try:
-        equipment_id = new_ulid()
+        with (
+            _FIND_OR_CREATE_LOCK
+        ):  # another chapter thread may have created it meanwhile
+            _see_created_this_run(equipment_index, output_dir)
+            known_id = _resolve_support_equipment_id(name, equipment_index)
+        if known_id:
+            return known_id
+        equipment_id = _stub_equipment_id(name)
         record: Dict[str, Any] = {
             "EquipmentID": equipment_id,
             "common_name": name,
@@ -3668,30 +3743,11 @@ def _autocreate_minimal_equipment(
             # the mention that names it: a stub is traceable to its source like any record
             "event_mentions": [mention] if mention else [],
         }
-        # Enrich the stub on identity (no Sub_eventID -> no date context).
+        # Enrich the stub on identity (no Sub_eventID -> no date context). Outside the lock: the
+        # encyclopedia calls take long and must not hold up the other chapters.
         _enrich_on_identity(record, grok_client)
-        # Path-traversal guard (name is LLM-derived): harden + contain; fall back to the ULID.
-        from src.extraction.batch_parallel import (
-            _contained_entity_path,
-            _safe_entity_filename,
-        )
-
-        safe_name = name.replace(" ", "_").replace("/", "_")[:120]
-        _eqname = _safe_entity_filename(
-            f"{safe_name}_{equipment_id[-8:]}.json", f"equipment_{equipment_id[-12:]}"
-        )
-        eq_file = _contained_entity_path(output_dir, _eqname)
-        if eq_file is None:
-            eq_file = output_dir / f"equipment_{equipment_id[-12:]}.json"
-        from src.utils.file_lock import write_json_with_lock
-
-        if not write_json_with_lock(eq_file, record, entity="equipment"):
-            # refused by the write guard (alerted there): no record, so no index entry and no
-            # EquipmentID for the link to point at; it falls back to the name only
-            return None
-        equipment_index[name] = eq_file
-        logger.info("  ＋ Auto-created related equipment record: %s", name)
-        return equipment_id
+        with _FIND_OR_CREATE_LOCK:
+            return _write_stub(name, record, equipment_index, output_dir)
     except BatchModeCollecting:
         raise  # batch collect pass: the stub's enrichment is queued; it is created next round
     except Exception as e:  # noqa: BLE001 - best-effort; link falls back to name-only
@@ -4003,7 +4059,7 @@ def extract_equipment_from_event(
     # same sub-event is one mention: entity_records.merge_mentions).
     if failures:
         if modified_files:
-            generate_equipment_index(output_dir)
+            _rebuild_index_alerted(output_dir)
     else:
         _finalize_extraction(output_dir, modified_files, event_file, processed)
     _observe_equipment_items_dropped(len(equipment_list), len(modified_files))

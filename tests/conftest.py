@@ -193,6 +193,16 @@ def _fresh_corrupt_ledger():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_quarantine_alerts():
+    """shared_record_upload alerts a quarantined copy once per process: each test starts clean."""
+    from src.utils import shared_record_upload
+
+    shared_record_upload._ALERTED.clear()
+    yield
+    shared_record_upload._ALERTED.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_exit_report_of_unknown_finds(monkeypatch):
     """An UNKNOWN find state arms an interpreter-exit alert (find_queue._arm_exit_report); in the
     test process that would fire after pytest has closed its log streams. A test of the arming

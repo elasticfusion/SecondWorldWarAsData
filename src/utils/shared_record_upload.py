@@ -12,21 +12,28 @@ task's local copy and uploaded whole, so the later upload used to win. Now:
      result uploaded. The task's own file is not touched (the phase may be editing it); its ETag is
      dropped, so its next upload merges again.
 
+A copy that cannot be merged safely (two different entities on one file name, a copy that is not a
+JSON object or too big, a ``_schema_version`` the merge refuses) never replaces the stored one: the
+stored record is the data worth keeping, so the local copy is held under ``needs-review/`` (outcome
+"quarantined", alerted) for the operator.
+
 Every upload is conditional on the ETag it read (``If-Match``; ``If-None-Match`` for a new record),
 so a lock that expired mid-write, or a writer that does not take the lock, is caught and the merge
 is redone (up to ``ATTEMPTS`` times). Every other key is a plain upload.
 """
 
+import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from src.utils.aws_clients import is_s3_not_found
-from src.utils.observe import observe, observe_error
-from src.utils.record_lock import RecordLockTimeout, record_lock
+from src.utils.observe import observe, observe_error, observe_warn_counted
+from src.utils.record_lock import LEASE_MAX_S, RecordLockTimeout, record_lock
 from src.utils.record_merge import merge_records
 
 logger = logging.getLogger(__name__)
@@ -35,6 +42,7 @@ SHARED_RECORD_DIRS = frozenset(
     {"people", "people_groups", "places", "equipment", "bibliography"}
 )
 ATTEMPTS = 3
+QUARANTINE_PREFIX = "needs-review/conflicting-shared-records/"
 MAX_MERGE_BYTES = (
     50_000_000  # both copies together: more is not merged (alerted), memory-bound
 )
@@ -122,69 +130,104 @@ def _put(s3: Any, bucket: str, key: str, body: bytes, stored_etag: Optional[str]
         raise
 
 
-def _different_entities(stored: Dict[str, Any], ours: Dict[str, Any], key: str) -> bool:
+class NotMergeable(Exception):
+    """The stored and the local copy must not be merged or one replace the other (``reason`` is the
+    alert event, ``note`` says what to do). The local copy is held aside; the stored one stays.
+    """
+
+    def __init__(self, reason: str, note: str):
+        super().__init__(reason)
+        self.reason, self.note = reason, note
+
+
+def _check_same_entity(stored: Dict[str, Any], ours: Dict[str, Any]) -> None:
     for f in PRIMARY_IDS:
         if stored.get(f) and ours.get(f) and stored[f] != ours[f]:
-            observe_error(
-                "record_lock",
+            raise NotMergeable(
                 "key_collision",
-                note=f"two different records share this file name ({f} differs), so this task's "
-                "record replaced the stored one. Restore the stored version from the S3 version "
-                "history of this key and give one of the records its own file name",
-                record=key,
+                f"two different records share this file name ({f} differs), so this task's "
+                "record was NOT uploaded over the stored one and is held under "
+                f"{QUARANTINE_PREFIX}. Give one of the two records its own file name, then "
+                "re-upload the held copy",
             )
-            return True
-    return False
+
+
+def _load_pair(
+    stored_raw: bytes, ours_raw: bytes
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    stored = ours = None
+    if len(stored_raw) + len(ours_raw) <= MAX_MERGE_BYTES:
+        stored, ours = _load(stored_raw), _load(ours_raw)
+    if ours is None or stored is None:
+        raise NotMergeable(
+            "not_mergeable",
+            "the stored or the local copy of a shared record is not a JSON object (or both are "
+            "too big to merge), so they were not merged; the stored copy was kept and the local "
+            f"one is held under {QUARANTINE_PREFIX}. Check the held copy and merge it by hand",
+        )
+    return stored, ours
+
+
+def _merge_or_refuse(
+    base: Optional[Dict[str, Any]], stored: Dict[str, Any], ours: Dict[str, Any]
+):
+    try:
+        return merge_records(base, stored, ours)
+    except RecursionError:
+        raise NotMergeable(
+            "not_mergeable",
+            "a shared record is nested too deeply to merge; the stored copy was kept and the "
+            f"local one is held under {QUARANTINE_PREFIX}. Check the held copy",
+        ) from None
+    except (
+        ValueError
+    ) as e:  # the merge refuses (e.g. a _schema_version rule): never guess
+        raise NotMergeable(
+            "merge_refused",
+            f"the merge refused these two copies ({str(e)[:200]}); the stored copy was kept and "
+            f"the local one is held under {QUARANTINE_PREFIX}. Bring the held copy to the stored "
+            "record's schema version and re-upload it",
+        ) from e
 
 
 def _merged_body(
     s3: Any, bucket: str, key: str, ours_raw: bytes, base_root: Path
-) -> Optional[bytes]:
-    """The three-way merge as JSON bytes: b"" when the stored copy already holds everything; None
-    when it cannot be merged (said here: the caller then replaces the stored copy, as before).
-    """
+) -> bytes:
+    """The three-way merge as JSON bytes: b"" when the stored copy already holds everything.
+    Raises ``NotMergeable`` when the copies must not be merged."""
     stored_raw = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
-    if len(stored_raw) + len(ours_raw) > MAX_MERGE_BYTES:
-        stored = ours = None
-    else:
-        stored, ours = _load(stored_raw), _load(ours_raw)
-    if ours is None or stored is None:
-        observe_error(
-            "record_lock",
-            "not_mergeable",
-            note="the stored or the local copy of a shared record is not a JSON object, so they "
-            "were not merged and the local copy replaced the stored one. Restore the stored "
-            "version from the S3 version history of this key if it was the good one",
-            record=key,
-        )
-        return None
-    if _different_entities(stored, ours, key):
-        return None
+    stored, ours = _load_pair(stored_raw, ours_raw)
+    _check_same_entity(stored, ours)
     base_file = base_path(base_root, key)
     base = _load(base_file.read_bytes()) if base_file.exists() else None
-    try:
-        merged, conflicts = merge_records(base, stored, ours)
-    except RecursionError:
-        observe_error(
-            "record_lock",
-            "not_mergeable",
-            note="a shared record is nested too deeply to merge, so the local copy replaced the "
-            "stored one. Restore the stored version from the S3 version history of this key",
-            record=key,
-        )
-        return None
+    merged, conflicts = _merge_or_refuse(base, stored, ours)
     if conflicts:
-        observe(
+        observe_warn_counted(
             "record_lock",
             "conflict",
+            key=(key.split("/")[1] if "/" in key else key,),
+            note="both tasks changed the same fields of a shared record differently and this "
+            "task's value was kept, so the other task's value was discarded: compare the S3 "
+            "version history of this key and restore the wrong field if the other task's was "
+            "right",
             record=key,
             fields=len(conflicts),
             first=";".join(conflicts[:5]),
-            note="both tasks changed these fields differently; this task's value was kept",
         )
     if merged == stored:
         return b""
     return json.dumps(merged, indent=2, ensure_ascii=False).encode("utf-8")
+
+
+def _quarantine_local(s3: Any, bucket: str, key: str, ours_raw: bytes) -> str:
+    """Hold this task's copy under a distinct key (content-addressed: the same copy is one object)
+    and return that key. Raises the S3 error (the upload is then retried; nothing is lost).
+    """
+    held = f"{QUARANTINE_PREFIX}{key}.{hashlib.sha256(ours_raw).hexdigest()[:16]}"
+    s3.put_object(
+        Bucket=bucket, Key=held, Body=ours_raw, ContentType="application/json"
+    )
+    return held
 
 
 def _unchanged_since_upload(
@@ -199,17 +242,48 @@ def _unchanged_since_upload(
     )
 
 
+_ALERTED: set = set()  # (key, sha256 of our bytes) already alerted by this process
+_ALERTED_LOCK = threading.Lock()
+
+
+def _alert_quarantine(
+    refusal: NotMergeable, key: str, ours_raw: bytes, held: str
+) -> None:
+    """An error alert the first time this process quarantines these bytes for ``key``; the
+    sync repeats (the base snapshot is unchanged, so every sync re-merges) are only counted.
+    """
+    marker = (key, hashlib.sha256(ours_raw).hexdigest())
+    with _ALERTED_LOCK:
+        first = marker not in _ALERTED
+        _ALERTED.add(marker)
+    if first:
+        observe_error(
+            "record_lock", refusal.reason, note=refusal.note, record=key, held=held
+        )
+    else:
+        observe_warn_counted(
+            "record_lock",
+            "quarantine_repeat",
+            key=(key, refusal.reason),
+            note=f"{key} is still quarantined (held copy {held}); resolve it as in the "
+            "first alert. This repeat is only counted",
+            record=key,
+        )
+
+
 def _merge_upload(
     s3: Any, bucket: str, key: str, ours_raw: bytes, stored_etag: str, base_root: Path
 ) -> Optional[str]:
     """The stored copy changed since this task's: merge, upload. The outcome, or None (retry)."""
-    body = _merged_body(s3, bucket, key, ours_raw, base_root)
+    try:
+        body = _merged_body(s3, bucket, key, ours_raw, base_root)
+    except NotMergeable as refusal:
+        held = _quarantine_local(s3, bucket, key, ours_raw)
+        _alert_quarantine(refusal, key, ours_raw, held)
+        return "quarantined"
     if body == b"":
         return "unchanged"
-    new = _put(s3, bucket, key, body if body is not None else ours_raw, stored_etag)
-    if new is None:
-        return None
-    return "merged" if body is not None else "replaced"
+    return "merged" if _put(s3, bucket, key, body, stored_etag) else None
 
 
 def _attempt(
@@ -228,12 +302,28 @@ def _attempt(
         snapshot_base(base_root, key, ours_raw)
         return "uploaded"
     outcome = _merge_upload(s3, bucket, key, ours_raw, stored_etag, base_root)
+    if outcome == "quarantined":
+        return outcome  # nothing was uploaded: the base copy stays what it was
     if outcome:
         etags.pop(
             key, None
         )  # our file lacks the other task's changes: the next upload merges
         snapshot_base(base_root, key, ours_raw)
     return outcome
+
+
+LEASE_BASE_S = 60.0
+LEASE_PER_MB_S = 6.0  # a 50 MB record (the merge cap) gets 360 s
+
+
+def lease_for(local: Path) -> int:
+    """The record lock's lease, scaled to the record's size: a slow merge of a large record must
+    not outlive its lock (another task would then write over it)."""
+    try:
+        mb = local.stat().st_size / 1_000_000
+    except OSError:
+        mb = 0.0
+    return int(min(LEASE_MAX_S, LEASE_BASE_S + LEASE_PER_MB_S * mb))
 
 
 def upload_record(
@@ -249,11 +339,12 @@ def upload_record(
     """Upload ``local`` to ``key`` under the record's lock. ``etags`` maps key -> the ETag this
     task last downloaded or uploaded (kept up to date here); ``base_root`` holds each record's
     base copy. Returns "uploaded", "merged" (another task's change was kept), "unchanged" (the
-    stored copy already held everything) or "replaced" (it could not be merged: alerted). Raises
+    stored copy already held everything) or "quarantined" (it could not be merged: the stored copy
+    is kept, this task's copy is held under ``QUARANTINE_PREFIX``, alerted). Raises
     ``RecordLockTimeout`` (alerted), ``RecordConflict`` (alerted) or the S3 / table error.
     """
     started = time.monotonic()
-    with record_lock(table, key, wait_s):
+    with record_lock(table, key, wait_s, lease_s=lease_for(local)):
         for _ in range(ATTEMPTS):
             outcome = _attempt(s3, bucket, local, key, etags, base_root)
             if outcome:

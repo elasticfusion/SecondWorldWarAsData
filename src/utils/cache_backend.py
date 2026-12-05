@@ -91,8 +91,9 @@ class DynamoCacheBackend:
             "ExpressionAttributeNames": {"#r": "response"},
         }
         if self.prefix:
+            # "#" boundary, as clear(): prefix "a" must not load the sibling prefix "ab"
             kwargs["FilterExpression"] = "begins_with(cache_key, :prefix)"
-            kwargs["ExpressionAttributeValues"] = {":prefix": self.prefix}
+            kwargs["ExpressionAttributeValues"] = {":prefix": self._pk("")}
         while True:
             resp = self._table.scan(**kwargs)
             for item in resp.get("Items", []):
@@ -170,8 +171,10 @@ class DynamoCacheBackend:
         """Delete all items with this prefix. Use with caution."""
         scan_kwargs: dict = {}  # type: ignore[type-arg]
         if self.prefix:
+            # "#" boundary: prefix "a" must not delete the sibling prefix "ab" (keys are
+            # f"{prefix}#{key}", see _pk)
             scan_kwargs["FilterExpression"] = "begins_with(cache_key, :prefix)"
-            scan_kwargs["ExpressionAttributeValues"] = {":prefix": self.prefix}
+            scan_kwargs["ExpressionAttributeValues"] = {":prefix": self._pk("")}
         with self._table.batch_writer() as batch:
             while True:
                 resp = self._table.scan(**scan_kwargs)
@@ -180,7 +183,7 @@ class DynamoCacheBackend:
                 if "LastEvaluatedKey" not in resp:
                     break
                 scan_kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
-        prefix = self._pk("")
+        prefix = self._pk("")  # "<prefix>#": the same boundary as the scan above
         for pk in [k for k in self._local if not self.prefix or k.startswith(prefix)]:
             del self._local[pk]
 

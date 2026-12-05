@@ -15,6 +15,7 @@ phase0_convert (media-type mismatch) so every off-ramp is identical and auditabl
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -39,6 +40,17 @@ _CORE_MARKER_KEYS = frozenset(
         "disposition",
     }
 )
+# Categories whose marker is the book's CURRENT state (one per book, deleted when resolved, read
+# by name: clear_metadata_gap, the Phase 3 quarantine alerts). Every other category records an
+# EVENT: two rejects of one book (or of unnamed uploads, which all share "unknown") must not
+# overwrite each other's evidence, so its marker name carries a hash of the rejected key.
+METADATA_CATEGORY = "metadata"
+QUARANTINE_CATEGORY = "phase3-validation"
+RECORD_QUARANTINE_CATEGORY = "phase3-records"
+_STATE_CATEGORIES = frozenset(
+    {METADATA_CATEGORY, QUARANTINE_CATEGORY, RECORD_QUARANTINE_CATEGORY}
+)
+_MARKER_HASH_LEN = 10
 _SNS_SUBJECT_MAX = (
     100  # SNS rejects a longer Subject, which would silently lose the alert
 )
@@ -75,6 +87,16 @@ def _sanitize_segment(value: str, fallback: str) -> str:
     return v
 
 
+def marker_name(category: str, safe_book: str, key: str) -> str:
+    """The marker's file name (without ``.json``): ``<book>`` for a state category with a real
+    book name, else ``<book>-<hash of key>`` so distinct rejects never share a marker.
+    """
+    if category in _STATE_CATEGORIES and safe_book != "unknown":
+        return safe_book
+    digest = hashlib.sha256((key or "").encode("utf-8")).hexdigest()[:_MARKER_HASH_LEN]
+    return f"{safe_book}-{digest}"
+
+
 def reject_to_review(
     s3_client,
     bucket: str,
@@ -95,7 +117,8 @@ def reject_to_review(
     situation needs different action (e.g. mark_metadata_gap) must say what to DO. ``extra`` adds
     fields to the marker body.
 
-    Writes ``needs-review/{category}/{book}.json`` (NOT under contentrepository/,
+    Writes ``needs-review/{category}/{book}-{hash of key}.json`` (``{book}.json`` for the
+    state categories, see ``marker_name``) (NOT under contentrepository/,
     so it never triggers parse) and publishes an operator alert to the
     phase2-complete SNS topic (email + Slack). Best-effort: marker/alert failures
     are logged, not raised — rejecting must never itself crash the handler.
@@ -109,7 +132,7 @@ def reject_to_review(
     region = region or get_aws_region()
     safe_book = _sanitize_segment(book, "unknown")
     safe_category = _sanitize_segment(category, "intake")
-    marker_key = f"needs-review/{safe_category}/{safe_book}.json"
+    marker_key = f"needs-review/{safe_category}/{marker_name(safe_category, safe_book, key)}.json"
     body = json.dumps(
         {
             "source_key": key,
@@ -271,7 +294,11 @@ def clear_metadata_gap(s3_client, bucket: str, book: str) -> None:
     re-drive after the metadata was filled, or a better OCR of the title page): an open marker
     for a resolved gap would send a person to fix what is already fixed. Bucket versioning keeps
     the old marker. Fail-safe: never raises into the caller's import."""
-    marker_key = f"needs-review/metadata/{_sanitize_segment(book, 'unknown')}.json"
+    safe_book = _sanitize_segment(book, "unknown")
+    marker_key = (
+        f"needs-review/{METADATA_CATEGORY}/"
+        f"{marker_name(METADATA_CATEGORY, safe_book, '')}.json"
+    )
     try:
         s3_client.head_object(Bucket=bucket, Key=marker_key)
     except (

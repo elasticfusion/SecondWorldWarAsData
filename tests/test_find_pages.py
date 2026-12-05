@@ -281,3 +281,13 @@ def test_a_queue_item_cannot_name_a_local_file(monkeypatch, tmp_path):
     find = {"fetch_event_id": "e3", "endpoint": URL, "quarantine_path": str(secret)}
     out, puts = _submit(monkeypatch, find)
     assert puts == []  # refused: the file is never read or published
+
+
+@pytest.fixture(autouse=True)
+def _finds_are_still_affirmed_at_upload(monkeypatch):
+    """batch_submit re-reads each find's status before its upload; these stub finds live in no
+    store, so the re-read says they are still affirmed (tests of the re-read: test_lwmXD_*).
+    """
+    from src.enrichment import fetch_review
+
+    monkeypatch.setattr(fetch_review, "_read_status", lambda fid: "affirmed")

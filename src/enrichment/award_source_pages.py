@@ -12,10 +12,14 @@ Layout:  award_sources/<source_id>/<sha256-16>.<ext>
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import re
 from typing import Optional
 
 from src.utils.clock import utc_today_iso
+from src.utils.observe import observe_warn_counted
+from src.utils.text_utils import safe_path_segment
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +81,21 @@ def today_iso() -> str:
 ERRORS_PREFIX = "award_sourcing_errors"
 
 
+def _stable_error_keys(errored: list) -> list:
+    """Sorted unique (source, error type) pairs of the errored attempts, normalised (the error
+    type is the text before the first ``:``, lower-cased, digits removed)."""
+    keys = set()
+    for a in errored:
+        err = str(a.get("error_type") or a.get("error") or "").split(":", 1)[0]
+        keys.add(
+            (
+                str(a.get("source") or "").strip().lower(),
+                re.sub(r"\d+", "", err).strip().lower(),
+            )
+        )
+    return sorted(keys)
+
+
 def _build_sourcing_error_record(
     person_id: str,
     person_name: str,
@@ -84,11 +103,15 @@ def _build_sourcing_error_record(
     errored: list,
 ) -> tuple[str, dict]:
     """Build the (path, record) for a set of errored sourcing attempts."""
-    slug = "".join(
-        c if c.isalnum() or c in "-_" else "_" for c in (award_name or "award")
-    )[:40]
-    pid = person_id or "unknown"
-    path = f"{ERRORS_PREFIX}/{pid}/{slug}-{today_iso()}.json"
+    slug = safe_path_segment(award_name, "award", 40)
+    pid = safe_path_segment(person_id, "unknown")
+    # the suffix tells two different failure KINDS of the same (person, award, day) apart. It
+    # hashes only the stable (source, error type) pairs: the error text can carry a timestamp or
+    # elapsed time, which would give one file per run.
+    digest = hashlib.sha256(
+        json.dumps(_stable_error_keys(errored), sort_keys=True).encode("utf-8")
+    ).hexdigest()[:8]
+    path = f"{ERRORS_PREFIX}/{pid}/{slug}-{today_iso()}-{digest}.json"
     record = {
         "person_id": person_id,
         "person_name": person_name,
@@ -110,10 +133,10 @@ def persist_sourcing_errors(
     """Persist failed sourcing attempts to storage (S3/local) as a durable record for
     later RETRY and/or UI intervention. Only writes when at least one attempt errored.
 
-    One JSON file per (person, award, day):
-        award_sourcing_errors/<person_id>/<award-slug>-<date>.json
+    One JSON file per (person, award, day, distinct error set):
+        award_sourcing_errors/<person_id>/<award-slug>-<date>-<source/error-type-hash>.json
     containing the person/award identity + the error attempts (source, error-with-URL,
-    attempted_date). Idempotent per day. Fail-safe: never raises.
+    attempted_date). Idempotent for the same errors. Fail-safe: never raises.
     """
     if storage is None or not attempts:
         return None
@@ -124,13 +147,19 @@ def persist_sourcing_errors(
         person_id, person_name, award_name, errored
     )
     try:
-        import json
-
         storage.write_bytes(
             path, json.dumps(record, indent=2, ensure_ascii=False).encode("utf-8")
         )
         logger.info("Persisted %d award-sourcing error(s) -> %s", len(errored), path)
         return path
     except Exception as e:  # noqa: BLE001 - durable log is best-effort, never fatal
-        logger.warning("Failed to persist award-sourcing errors: %s", e)
+        observe_warn_counted(
+            "award_sources",
+            "persist_errors_failed",
+            key=(type(e).__name__,),
+            note="the award-sourcing error record was not saved, so the retry list lacks this "
+            "award; check storage permissions/space and re-run the award enrichment",
+            path=path,
+            error=str(e)[:200],
+        )
         return None

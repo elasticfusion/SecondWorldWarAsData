@@ -215,26 +215,45 @@ def _read_place_id(place_file: Path) -> Optional[str]:
         return None
 
 
-def _find_image_record_by_url(images_dir: Path, url: str) -> Optional[Path]:
-    """The images/*.json record file whose url matches, or None. Fail-safe."""
+_IMAGE_URL_INDEX: Dict[str, Any] = {}
+
+
+def _build_image_url_index(images_dir: Path) -> Dict[str, Path]:
+    """url -> images/*.json record file, built in ONE pass over the directory. Records are read in
+    sorted filename order and the first record of a url wins, so the choice is the same every run.
+    An unreadable record is alerted and skipped."""
     import json as _json
 
+    index: Dict[str, Path] = {}
+    for imf in sorted(images_dir.glob("*.json")):
+        if imf.name == "index.json":
+            continue
+        try:
+            rec = _json.loads(imf.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            _link_failed(
+                "read_image_record",
+                e,
+                "an image record could not be read while linking, so it can be skipped; "
+                "repair or remove the unreadable file in images/",
+            )
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("url"), str) and rec["url"]:
+            index.setdefault(rec["url"], imf)
+    return index
+
+
+def _find_image_record_by_url(images_dir: Path, url: str) -> Optional[Path]:
+    """The images/*.json record file whose url matches, or None. Fail-safe. The url index is built
+    once per directory and rebuilt only when the directory changed (O(n) per run, not per name).
+    """
     try:
-        for imf in images_dir.glob("*.json"):
-            if imf.name == "index.json":
-                continue
-            try:
-                rec = _json.loads(imf.read_text(encoding="utf-8"))
-            except Exception as e:  # noqa: BLE001
-                _link_failed(
-                    "read_image_record",
-                    e,
-                    "an image record could not be read while linking, so it can be skipped; "
-                    "repair or remove the unreadable file in images/",
-                )
-                continue
-            if isinstance(rec, dict) and (rec.get("url") or "") == url:
-                return imf
+        stamp = images_dir.stat().st_mtime_ns
+        cached = _IMAGE_URL_INDEX.get(str(images_dir))
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, _build_image_url_index(images_dir))
+            _IMAGE_URL_INDEX[str(images_dir)] = cached
+        return cached[1].get(url)
     except Exception as e:  # noqa: BLE001
         _link_failed(
             "scan_images",
@@ -243,7 +262,23 @@ def _find_image_record_by_url(images_dir: Path, url: str) -> Optional[Path]:
             "images directory and re-run the image-place step",
         )
         return None
-    return None
+
+
+def _warn_second_place(imf: Path, kept: str, ignored: str) -> None:
+    """Alert when an image already has a DIFFERENT place than the one now offered (same = quiet)."""
+    if kept == ignored:
+        return
+    observe_warn_counted(
+        "image_place",
+        "two_candidate_places",
+        key=("two_candidate_places",),
+        note="image has two candidate places, kept the first and ignored the second; check "
+        "which place the image depicts and fix contentLocation on the image record by hand "
+        "if the kept one is wrong",
+        image=imf.stem,
+        kept=kept,
+        ignored=ignored,
+    )
 
 
 def _set_image_content_location(
@@ -270,8 +305,12 @@ def _set_image_content_location(
             if not isinstance(rec, dict) or not rec:
                 return False
             existing = rec.get("contentLocation")
-            if isinstance(existing, dict) and existing.get("PlaceID") == place_id:
-                return False  # idempotent
+            if isinstance(existing, dict) and existing.get("PlaceID"):
+                # STABLE CHOICE: the first place recorded is kept (the same place = idempotent).
+                # A caption naming several places must not flip the location between runs; there
+                # is no evidence ranking here, so a new place is never strictly better.
+                _warn_second_place(imf, existing["PlaceID"], place_id)
+                return False
             rec["contentLocation"] = {"PlaceID": place_id, "name": place_name}
             if not save(rec):
                 return False
@@ -284,7 +323,12 @@ def _set_image_content_location(
         )
         return True
     except Exception as e:  # noqa: BLE001
-        observe_warn("image_place", "error", reason=str(e)[:120])
+        _link_failed(
+            "set_content_location",
+            e,
+            "an image's depicted place was not recorded; check the image record and re-run "
+            "the image-place step",
+        )
         return False
 
 
@@ -541,4 +585,9 @@ def _link_one_image(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - linking must never crash the pipeline
-        observe_warn("image_place", "error", reason=str(e)[:120])
+        _link_failed(
+            "link_image",
+            e,
+            "an image was not linked to its place; check the caption and place records and "
+            "re-run the image-place step",
+        )

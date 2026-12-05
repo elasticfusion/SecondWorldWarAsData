@@ -1074,29 +1074,52 @@ answered yet):**
 
 **Lost writes / concurrency**
 
-- [ ]  src/phase3_enrich_data.py:1187-1191 - .phase_results.json (control file) written with bare write_text; SIGTERM mid-write loses errored_sources/corrupt_records/service_outages - temp + os.replace or write_json_with_lock
-- [ ]  src/enrichment/bibliography_resolver.py:3229-3280,3239,3277,3118 - re-reads file with raw json.loads outside try; concurrent delete/bad JSON aborts run loop - use data in hand or json_io.read_json
-- [ ]  src/enrichment/award_source_pages.py:103-136 - one error file per (person,award,day) overwritten; person_id unsanitised in key; failure warning only - safe_path_segment; observe_warn_counted
-- [ ]  src/enrichment/fetch_review.py:168-186,188-207 - set_review_status get_item+put_item of only {cache_key,response} drops other attributes (TTL), no condition, any transition allowed; local JSONL rewrite non-atomic - update_item SET response with ConditionExpression on previous review_status
-- [ ]  src/extraction/batch_parallel.py:930-952 - index full overwrite under in-process lock only; result ignored (guard refusal leaves unindexed entities) - persist_index(index_file,index,base=snapshot); alert on False
-- [ ]  src/extraction/image_place_link.py:243-310,513 - _set_image_content_location scans every image per name (O(n^2)), flips contentLocation between places each run, unlocked; observe_warn without note - stable choice; locked_json
-- [ ]  src/extraction/equipment.py:3174-3190,3383-3430,2019-2045 - index generation failure raw warning; _autocreate_minimal_equipment outside lock and not in _CREATED_THIS_RUN (duplicate stubs); process-local locks so two ECS tasks duplicate records - lock; cross-task dedup
-- [ ]  src/extraction/entity_writers.py:55-76,134-160 - _count_creation counts attempt not creation; observe_error (SNS) runs while holding dates index lock - count on success; alert outside lock
-- [ ]  src/extraction/map_finds.py:233-246,275-289 - refused approved-map write only warning, retried every run; unreadable records skipped so find may import twice - observe_error
-- [ ]  src/extraction/people.py:1118-1178,956-1000 - network enrichment (~3 min/person) inside locked_json(person_file); Person(**merged) failure inside lock aborts with no alert - enrich a copy, then lock/merge/save
-- [ ]  src/extraction/map_features.py:105-112,src/extraction/map_common.py:255-285,src/extraction/openserp_maps.py:433 - out.write_bytes(body) non-atomic (truncated image read as map); download_map_image duplicated in openserp _download_map_image - atomic write; one helper
-- [ ]  src/ingestion/av_scan.py:686-710 - _infected ignores _move_key result: reports dest quarantined, reject/freeze every 15-min drain while file sits in unscanned/ - observe_error once, skip reject/freeze until move succeeds
-- [ ]  src/dedup/merge.py:509-553,696-701 - after merge update_event_refs rewrites primary on disk but next secondary merged from stale in-memory primary, reverting rebased ids - re-read primary after update_event_refs
-- [ ]  src/dedup/merge.py:292-300,281 - update_index raw non-atomic write, crashes on corrupt index after primary written; merge_generic never updates index - read_json + write_json_with_lock; observe_error
-- [ ]  src/ingestion/review_reject.py:109,266 - one marker per (category, book): second reject overwrites first (lost evidence); unnamed books share unknown - include key hash or timestamp in marker name
-- [ ]  src/utils/cache_backend.py:169-185 - clear() begins_with(cache_key,prefix) without "#" boundary deletes sibling prefixes; local drop disagrees; no caller today - filter prefix + "#"
-- [ ]  src/utils/artifact_store.py:81-99 - master and manifest non-atomic; same-name artifact overwritten silently; safe_path_segment may merge ids; missing provenance stores {}; plain warning - temp+replace; refuse differing overwrite; require provenance; observe_warn_counted
-- [ ]  src/utils/record_lock.py:56-122,36-40 - fixed 60 s lock with no heartbeat or lost signal (slow 50 MB merge outlives it); release_failed INFO; RECORD_LOCK_WAIT_SECONDS=nan loops forever - observe_warn when conditional delete fails; validate nan
-- [ ]  src/utils/record_merge.py:178-191,75-90,116 - _schema_version conflict resolved "ours": stale task downgrades stored version; duplicate identities fallback not re-checked so identical list items collapse silently - take greater schema version; recheck
-- [ ]  src/utils/search_cache.py:155-186,217-248 - bump_counter read-modify-write (lost counts, once_per_day double); cached_answer records empty answer 90 days when fetcher swallowed an error without service_outage.failed - update_item ADD with condition; enforce contract
-- [ ]  src/utils/storage.py:132-138,49-59,113-124 - S3Storage.exists treats every ClientError as missing; write_json returns None silently when schema guard blocks; LocalStorage.write_json non-atomic - is_s3_not_found; return bool; atomic
-- [ ]  src/extraction/equipment_disambiguation.py:339-340 - append to shared JSONL from parallel threads/tasks with no lock; failure debug - locked append; observe_warn_counted
-- [ ]  src/utils/shared_record_upload.py:126-148,133-148 - key_collision (names from LLM text, attacker-steerable) replaces stored record; not_mergeable (non-object or >50 MB) replaces stored with local: hostile record forces clobber; field conflicts are logged at INFO only so the other task's change is silently discarded; record_merge _schema_version - refuse upload, quarantine local under new name, alert; keep stored copy on not_mergeable [full: tmp/p3review2/reports/security_G_utils.md]
+- [x]  src/phase3_enrich_data.py:1187-1191 - .phase_results.json (control file) written with bare write_text; SIGTERM mid-write loses errored_sources/corrupt_records/service_outages - temp + os.replace or write_json_with_lock
+- [x]  src/enrichment/bibliography_resolver.py:3229-3280,3239,3277,3118 - re-reads file with raw json.loads outside try; concurrent delete/bad JSON aborts run loop - use data in hand or json_io.read_json
+- [x]  src/enrichment/award_source_pages.py:103-136 - one error file per (person,award,day) overwritten; person_id unsanitised in key; failure warning only - safe_path_segment; observe_warn_counted
+- [x]  src/enrichment/fetch_review.py:168-186,188-207 - set_review_status get_item+put_item of only {cache_key,response} drops other attributes (TTL), no condition, any transition allowed; local JSONL rewrite non-atomic - update_item SET response with ConditionExpression on previous review_status
+- [x]  src/extraction/batch_parallel.py:930-952 - index full overwrite under in-process lock only; result ignored (guard refusal leaves unindexed entities) - persist_index(index_file,index,base=snapshot); alert on False
+- [x]  src/extraction/image_place_link.py:243-310,513 - _set_image_content_location scans every image per name (O(n^2)), flips contentLocation between places each run, unlocked; observe_warn without note - stable choice; locked_json
+- [x]  src/extraction/equipment.py:3174-3190,3383-3430,2019-2045 - index generation failure raw warning; _autocreate_minimal_equipment outside lock and not in _CREATED_THIS_RUN (duplicate stubs); process-local locks so two ECS tasks duplicate records - lock; cross-task dedup
+- [x]  src/extraction/entity_writers.py:55-76,134-160 - _count_creation counts attempt not creation; observe_error (SNS) runs while holding dates index lock - count on success; alert outside lock
+- [x]  src/extraction/map_finds.py:233-246,275-289 - refused approved-map write only warning, retried every run; unreadable records skipped so find may import twice - observe_error
+- [x]  src/extraction/people.py:1118-1178,956-1000 - network enrichment (~3 min/person) inside locked_json(person_file); Person(**merged) failure inside lock aborts with no alert - enrich a copy, then lock/merge/save
+- [x]  src/extraction/map_features.py:105-112,src/extraction/map_common.py:255-285,src/extraction/openserp_maps.py:433 - out.write_bytes(body) non-atomic (truncated image read as map); download_map_image duplicated in openserp _download_map_image - atomic write; one helper
+- [x]  src/ingestion/av_scan.py:686-710 - _infected ignores _move_key result: reports dest quarantined, reject/freeze every 15-min drain while file sits in unscanned/ - observe_error once, skip reject/freeze until move succeeds
+- [x]  src/dedup/merge.py:509-553,696-701 - after merge update_event_refs rewrites primary on disk but next secondary merged from stale in-memory primary, reverting rebased ids - re-read primary after update_event_refs
+- [x]  src/dedup/merge.py:292-300,281 - update_index raw non-atomic write, crashes on corrupt index after primary written; merge_generic never updates index - read_json + write_json_with_lock; observe_error
+- [x]  src/ingestion/review_reject.py:109,266 - one marker per (category, book): second reject overwrites first (lost evidence); unnamed books share unknown - include key hash or timestamp in marker name
+- [x]  src/utils/cache_backend.py:169-185 - clear() begins_with(cache_key,prefix) without "#" boundary deletes sibling prefixes; local drop disagrees; no caller today - filter prefix + "#"
+- [x]  src/utils/artifact_store.py:81-99 - master and manifest non-atomic; same-name artifact overwritten silently; safe_path_segment may merge ids; missing provenance stores {}; plain warning - temp+replace; refuse differing overwrite; require provenance; observe_warn_counted
+- [x]  src/utils/record_lock.py:56-122,36-40 - fixed 60 s lock with no heartbeat or lost signal (slow 50 MB merge outlives it); release_failed INFO; RECORD_LOCK_WAIT_SECONDS=nan loops forever - observe_warn when conditional delete fails; validate nan
+- [x]  src/utils/record_merge.py:178-191,75-90,116 - _schema_version conflict resolved "ours": stale task downgrades stored version; duplicate identities fallback not re-checked so identical list items collapse silently - take greater schema version; recheck
+- [x]  src/utils/search_cache.py:155-186,217-248 - bump_counter read-modify-write (lost counts, once_per_day double); cached_answer records empty answer 90 days when fetcher swallowed an error without service_outage.failed - update_item ADD with condition; enforce contract
+- [x]  src/utils/storage.py:132-138,49-59,113-124 - S3Storage.exists treats every ClientError as missing; write_json returns None silently when schema guard blocks; LocalStorage.write_json non-atomic - is_s3_not_found; return bool; atomic
+- [x]  src/extraction/equipment_disambiguation.py:339-340 - append to shared JSONL from parallel threads/tasks with no lock; failure debug - locked append; observe_warn_counted
+- [x]  src/utils/shared_record_upload.py:126-148,133-148 - key_collision (names from LLM text, attacker-steerable) replaces stored record; not_mergeable (non-object or >50 MB) replaces stored with local: hostile record forces clobber; field conflicts are logged at INFO only so the other task's change is silently discarded; record_merge _schema_version - refuse upload, quarantine local under new name, alert; keep stored copy on not_mergeable [full: tmp/p3review2/reports/security_G_utils.md]
+
+
+**Lost writes / concurrency (MEDIUM): status and notes (2026-12-05)** - all items fixed in code (tests
+`tests/unit/test_lwm*_*.py`); not yet validated on a run. Notes:
+- Already fixed by earlier rounds (pinned by tests): batch_parallel index (`persist_index(base=)`),
+  storage.py (is_s3_not_found, bool return, atomic local write), people.py enrichment outside the
+  lock, equipment_disambiguation locked append, map_finds refused write (observe_error).
+- record_lock: lease scales with record size (`shared_record_upload.lease_for`, 60-600 s); the
+  forged-row ceiling is fixed (`LEASE_MAX_S`), a lost lock is alerted at release. No heartbeat.
+- shared_record_upload: a key collision / unmergeable record no longer replaces the stored copy:
+  ours is held under `needs-review/conflicting-shared-records/` (one alert per copy). Operator: IAM
+  for that prefix.
+- search_cache counters are DynamoDB `ADD` (one write per bump); old `n|date` counters are seeded
+  on first bump.
+- fetch_review: status changes are conditional `update_item` with a transition table; a find
+  rejected after its page was uploaded is alerted once with the S3 key (delete it by hand).
+- equipment stubs get a deterministic EquipmentID (`deterministic_ids.equipment_stub_id`); existing
+  records keep theirs.
+- review markers of event-style categories carry a key hash (no overwrite); state categories
+  (metadata, phase3-validation, phase3-records) keep `<book>.json`.
+- artifact_store keeps every distinct original (`original/<sha8>-<name>`), manifest `history`.
+- dedup now rebases `images` (contentLocation.PlaceID) after a place merge.
+- av_scan: a failed quarantine move of an infected file still freezes the submitter (kept: safer).
 
 **Orchestration**
 

@@ -84,10 +84,14 @@ def _identity_fn(
     else:
         key = _id_key(lists)
         fn = _by_key(key) if key else _content
-    for lst in lists:
-        if len({fn(i) for i in lst}) != len(lst):  # two items alike: not an identity
-            return _content if fn is not _content else None
-    return fn
+    if _distinct(fn, lists):
+        return fn
+    # two items alike: not an identity; the content is one only if it is unique too
+    return _content if fn is not _content and _distinct(_content, lists) else None
+
+
+def _distinct(fn: Callable[[Any], Any], lists: List[List[Dict[str, Any]]]) -> bool:
+    return all(len({fn(i) for i in lst}) == len(lst) for lst in lists)
 
 
 def _merge_stored_items(bm, sm, om, path: str, st: "Stats") -> List[Any]:
@@ -106,13 +110,39 @@ def _added_items(bm, sm, om) -> List[Any]:
     return [o for i, o in om.items() if i not in sm and not (i in bm and o == bm[i])]
 
 
+def _keep_all(stored: List[Any], ours: List[Any]) -> List[Any]:
+    """Every stored item plus ours that are not stored, counting repeats: two identical items
+    in ours stay two."""
+    out = list(stored)
+    have: Dict[str, int] = {}
+    for i in stored:
+        have[_content(i)] = have.get(_content(i), 0) + 1
+    for i in ours:
+        c = _content(i)
+        if have.get(c, 0) > 0:
+            have[c] -= 1  # matched by a stored item
+        else:
+            out.append(i)
+    return out
+
+
+def _version_key(v: Any) -> Optional[Tuple[int, ...]]:
+    """``2.10`` -> (2, 10): compared by number, not by text. None when it is not a version."""
+    if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+        return None
+    try:
+        return tuple(int(p) for p in str(v).strip().split("."))
+    except ValueError:
+        return None
+
+
 def _merge_objects(
     base: Any, stored: List[Any], ours: List[Any], path: str, st: "Stats"
 ):
     b = base if isinstance(base, list) else []
     fn = _identity_fn(path, [b, stored, ours])
     if fn is None:  # items that cannot be told apart: keep every one of them
-        return [*stored, *(i for i in ours if i not in stored)]
+        return _keep_all(stored, ours)
     bm, om, sm = ({fn(i): i for i in lst} for lst in (b, ours, stored))
     return _merge_stored_items(bm, sm, om, path, st) + _added_items(bm, sm, om)
 
@@ -175,6 +205,16 @@ def _merge_dicts(
     return out
 
 
+def _newer_version(path: str, stored: Any, ours: Any) -> Any:
+    """The greater ``_schema_version`` (never downgrade the stored one), else ``_NO``."""
+    if not path.endswith("/_schema_version"):
+        return _NO
+    sk, ok = _version_key(stored), _version_key(ours)
+    if sk is None or ok is None:
+        return _NO
+    return stored if sk > ok else ours
+
+
 def _merge_value(base: Any, stored: Any, ours: Any, path: str, st: "Stats") -> Any:
     """Both sides changed a value that is not an object or a list."""
     if (
@@ -183,6 +223,9 @@ def _merge_value(base: Any, stored: Any, ours: Any, path: str, st: "Stats") -> A
         and isinstance(ours, str)
     ):
         return max(stored, ours)
+    newer = _newer_version(path, stored, ours)
+    if newer is not _NO:
+        return newer
     if base is _NO and (_empty(stored) or _empty(ours)):
         return (
             stored if _empty(ours) else ours
@@ -204,6 +247,12 @@ def merge3(
     base: Any, stored: Any, ours: Any, path: str = "", st: Optional["Stats"] = None
 ) -> Any:
     """The merged value (see the module doc). None of the inputs is changed."""
+    if path.endswith("/_schema_version") and stored != ours:
+        newer = _newer_version(
+            path, stored, ours
+        )  # never downgrade, whoever changed it
+        if newer is not _NO:
+            return newer
     if ours == base:
         return stored
     if stored == base or ours == stored:
@@ -217,4 +266,13 @@ def merge_records(
     """(merged record, the paths both tasks changed differently)."""
     st = Stats()
     merged = merge3(base if isinstance(base, dict) else {}, stored, ours, "", st)
+    # the whole-record shortcuts (only ours changed) skip the per-key rule: never downgrade
+    if isinstance(merged, dict) and "_schema_version" in stored | ours:
+        newer = _newer_version(
+            "/_schema_version",
+            stored.get("_schema_version"),
+            ours.get("_schema_version"),
+        )
+        if newer is not _NO:
+            merged["_schema_version"] = newer
     return merged, st.conflicts

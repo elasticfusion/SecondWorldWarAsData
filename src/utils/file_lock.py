@@ -93,6 +93,31 @@ def _atomic_write_json(filepath: Path, data: Any) -> None:
         raise
 
 
+def atomic_write_bytes(filepath: Path, payload: bytes) -> None:
+    """Crash-atomic byte write (temp file in the same dir, fsync, os.replace): a reader sees the
+    whole file or the previous one, never a truncated image. Raises OSError on failure.
+    """
+    import os as _os
+    import tempfile as _tf
+
+    try:  # keep the replaced file's mode (mkstemp makes 0600); a new file gets 0644
+        mode = _os.stat(filepath).st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    tfd, tname = _tf.mkstemp(dir=_os.path.dirname(str(filepath)) or ".", suffix=".tmp")
+    try:
+        with _os.fdopen(tfd, "wb") as tf:
+            tf.write(payload)
+            tf.flush()
+            _os.fsync(tf.fileno())
+        _os.chmod(tname, mode)
+        _os.replace(tname, filepath)
+    except BaseException:
+        if _os.path.exists(tname):
+            _os.unlink(tname)
+        raise
+
+
 def _guarded_save(filepath: Path, new_data: Any) -> bool:
     """Shared save() body for locked_json: run the SAME central write-guard as write_json_with_lock
     (_validate_entity blocks a schema-invalid record), then stamp metadata at the record's REAL

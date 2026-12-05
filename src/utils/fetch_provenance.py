@@ -162,11 +162,16 @@ def _persist(record: Dict[str, Any], once: bool = False) -> bool:
         provider = str(record.get("provider") or "unknown").replace("/", "_")
         _LOCAL_DIR.mkdir(parents=True, exist_ok=True)
         path = _LOCAL_DIR / f"{provider}.jsonl"
-        if once and record["fetch_event_id"] in _local_ids(path):
-            return False
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
-        _local_ids(path).add(record["fetch_event_id"])
+        from src.utils.file_lock import _exclusive
+
+        # the SAME lock fetch_review.set_review_status rewrites this file under: an append
+        # between its read and os.replace would land on the old inode and be lost
+        with _exclusive(path):
+            if once and record["fetch_event_id"] in _local_ids(path):
+                return False
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+            _local_ids(path).add(record["fetch_event_id"])
         return True
     except Exception as e:  # noqa: BLE001 - recording must never block a fetch
         if condition_failed(e):

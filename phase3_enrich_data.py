@@ -7,7 +7,6 @@ by searching external sources and merging additional data.
 """
 
 import argparse
-import json
 import logging
 import os
 import time
@@ -1238,9 +1237,19 @@ def _service_outages() -> dict:
 def _write_phase_results(output_dir: Path, payload: dict) -> None:
     """The one writer of ``.phase_results.json`` (the entrypoint reads it: notification, and for a
     run that stops early ``pending_batch`` / ``incomplete``)."""
-    (output_dir / ".phase_results.json").write_text(
-        json.dumps(payload), encoding="utf-8"
-    )
+    from src.utils.file_lock import write_json_with_lock
+
+    # crash-atomic (temp + fsync + os.replace): a SIGTERM mid-write must not lose the run's
+    # errored_sources / corrupt_records / service_outages. A dotfile is a control file, not an
+    # entity record: the schema guard does not apply and nothing is stamped into it.
+    if not write_json_with_lock(output_dir / ".phase_results.json", payload):
+        observe_error(
+            "phase3",
+            "phase_results_not_written",
+            note=".phase_results.json was refused by the write guard; the entrypoint will not see "
+            "this run's results - check the guard alert above and re-run the phase",
+            output_dir=str(output_dir),
+        )
 
 
 def _stat_enriched(source_stats: dict, name: str) -> int:

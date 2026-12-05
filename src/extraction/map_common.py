@@ -288,12 +288,18 @@ def classify_map_type(title: str, context: str = "") -> Optional[str]:
     return None
 
 
-def download_map_image(url: str, map_id: str, files_dir: Path) -> tuple:
+def download_map_image(
+    url: str,
+    map_id: str,
+    files_dir: Path,
+    allowed_exts: Optional[tuple] = None,
+) -> tuple:
     """SSRF-safe download of a map image to ``files_dir/{map_id}.{ext}`` (reuses the central
-    images.fetch_image_bytes gate). Returns (local_image_path|None, file_format|None). Fail-safe:
-    a blocked/non-image/failed download returns (None, None) with a loud OBSERV — never raises.
+    images.fetch_image_bytes gate; the file is written atomically, so a crash never leaves a
+    truncated image). ``allowed_exts``: when given, any other extension is saved as ``jpg``.
+    Returns (local_image_path|None, file_format|None). Fail-safe: a blocked/non-image/failed
+    download or write returns (None, None) with a loud OBSERV, never raises.
     """
-    from src.extraction.batch_parallel import _contained_entity_path
     from src.extraction.images import fetch_image_bytes
 
     try:
@@ -316,13 +322,35 @@ def download_map_image(url: str, map_id: str, files_dir: Path) -> tuple:
         )
         return None, None
     ext = (ext or "jpg").lstrip(".")
-    files_dir.mkdir(parents=True, exist_ok=True)
-    out = _contained_entity_path(files_dir, f"{map_id}.{ext}")
-    if out is None:
-        observe_warn("maps", "download_path_unsafe", map_id=map_id)
-        return None, None
-    out.write_bytes(body)
-    return str(out), ext
+    if allowed_exts is not None and ext not in allowed_exts:
+        ext = "jpg"
+    out = _save_image(url, map_id, files_dir, ext, body)
+    return (str(out), ext) if out else (None, None)
+
+
+def _save_image(url: str, map_id: str, files_dir: Path, ext: str, body: bytes):
+    """Write the image atomically inside ``files_dir``; the path, or None (alerted)."""
+    from src.extraction.batch_parallel import _contained_entity_path
+    from src.utils.file_lock import atomic_write_bytes
+
+    try:
+        files_dir.mkdir(parents=True, exist_ok=True)
+        out = _contained_entity_path(files_dir, f"{map_id}.{ext}")
+        if out is None:
+            observe_warn("maps", "download_path_unsafe", map_id=map_id)
+            return None
+        atomic_write_bytes(out, body)
+        return out
+    except OSError as e:
+        observe_warn(
+            "maps",
+            "download_write_failed",
+            url=(url or "")[:120],
+            map_id=map_id,
+            error=type(e).__name__,
+            note="the map image could not be saved; check disk space and permissions, then re-run",
+        )
+        return None
 
 
 def _sub_event_ids(references: list) -> set:

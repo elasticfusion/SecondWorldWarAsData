@@ -20,6 +20,7 @@ class _S3:
 
 def test_find_without_kept_page_is_refused_with_counted_warning(monkeypatch):
     monkeypatch.setattr(find_pages, "load", lambda params: None)
+    monkeypatch.setattr(FR, "_read_status", lambda fid: "affirmed")
     s3 = _S3()
     warned, marked = [], []
     monkeypatch.setattr(FR, "list_affirmed", lambda: [{"fetch_event_id": "e1"}])
@@ -37,6 +38,7 @@ def test_find_without_kept_page_is_refused_with_counted_warning(monkeypatch):
 
 def test_batch_failure_is_escalated_not_just_logged(monkeypatch):
     monkeypatch.setattr(find_pages, "load", lambda params: b"<html>x</html>")
+    monkeypatch.setattr(FR, "_read_status", lambda fid: "affirmed")
 
     class Bad:
         def put_object(self, **kw):

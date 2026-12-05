@@ -240,24 +240,6 @@ def read_pre_merge(path: Path) -> Optional[bytes]:
         return None
 
 
-def _atomic_write_bytes(path: Path, payload: bytes) -> None:
-    """Crash-atomic byte-exact write (temp file in the same dir, fsync, os.replace): the pre-merge
-    copy must be the winner's exact bytes. (file_lock has only the JSON variant,
-    ``_atomic_write_json``.)"""
-    import tempfile
-
-    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
 def _record_merge(
     loser: Path,
     winner: Path,
@@ -268,14 +250,14 @@ def _record_merge(
     """Write the undo material of one merge next to the loser's backup (see the module docstring
     for the scheme). True when written; False (alerted) means the caller must NOT delete the loser.
     """
-    from src.utils.file_lock import _atomic_write_json
+    from src.utils.file_lock import _atomic_write_json, atomic_write_bytes
 
     entity = loser.parent.name
     try:
         backup_dir = loser.parent.parent.parent / "dedup" / "backups" / entity
         backup_dir.mkdir(parents=True, exist_ok=True)
         if winner_pre is not None:
-            _atomic_write_bytes(
+            atomic_write_bytes(
                 backup_dir / f"{winner.name}.pre-merge.{loser.name}", winner_pre
             )
         record = {
@@ -552,6 +534,8 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
         # D23: a map's features and the places' map_mentions name units, places and dates
         "places",
         "map_features",
+        # an image's contentLocation.PlaceID: a merged-away place must not stay on the image
+        "images",
     ):
         entity_dir = output_root / subdir
         if not entity_dir.exists():
@@ -613,6 +597,49 @@ def _replace_id_in_obj(obj, old_id: str, new_id: str, id_fields: set) -> bool:
     elif isinstance(obj, list):
         return _replace_id_in_list(obj, old_id, new_id, id_fields)
     return False
+
+
+def _reread_primary(path: Path, current: Dict) -> Dict:
+    """The primary as it is on disk now (``update_event_refs`` may have rebased ids inside it).
+    ``current`` is kept, with an alert, when the file cannot be read back."""
+    from src.utils.json_io import ALERT, read_json
+
+    fresh = read_json(
+        path,
+        default=None,
+        on_corrupt=ALERT,
+        scope="dedup",
+        note="the primary was just written and cannot be read back; restore it from its "
+        "last S3 version and re-run dedup",
+    )
+    if isinstance(fresh, dict):
+        return fresh
+    observe_error(
+        "dedup",
+        "primary_reread_failed",
+        file=path.name,
+        entity=path.parent.name,
+        note="the merged primary could not be re-read after the ref rebase, so the next "
+        "secondary merges into the in-memory copy and may revert rebased ids; re-run dedup "
+        "after checking the file",
+    )
+    return current
+
+
+def _refresh_generic_primary(
+    path: Path, primary_data: Dict, primary_mentions: List, aliases: List
+) -> None:
+    """Reload ``primary_data`` / ``primary_mentions`` / ``aliases`` IN PLACE (callers share
+    them) from the primary on disk after the ref rebase."""
+    fresh = _reread_primary(path, primary_data)
+    if fresh is primary_data:
+        return
+    primary_data.clear()
+    primary_data.update(fresh)
+    primary_mentions[:] = primary_data.get("event_mentions") or []
+    aliases[:] = primary_data.get("aliases") or []
+    primary_data["event_mentions"] = primary_mentions
+    primary_data["aliases"] = aliases
 
 
 def _merge_one_person_secondary(
@@ -698,6 +725,9 @@ def _merge_one_person_secondary(
 
     if secondary_id and primary_id:
         update_event_refs(output_root, secondary_id, primary_id, "people")
+        # update_event_refs scans the people dir, so it may have rewritten the primary on disk
+        # (rebased ids); the next secondary must merge into THAT, not the stale in-memory copy
+        candidate = _reread_primary(winner_file, candidate)
     return candidate, True
 
 
@@ -847,7 +877,11 @@ def _merge_one_secondary(
     # sub-event arrays under the on-disk ref key — the two §1.0d CRITICAL bugs lived here.
     old_id = _record_id(secondary, entity_dir.name, id_field)
     new_id = _record_id(primary_data, entity_dir.name, id_field)
+    # the secondary's name must resolve to the survivor (people already did this; generic never)
+    if not _index_secondary_name(entity_dir, p, secondary, primary_file, name_fields):
+        return False  # alerted; the secondary stays and the next dedup run retries
     _rebase_refs_for_merge(entity_dir, old_id, new_id, id_field)
+    _refresh_generic_primary(primary_file, primary_data, primary_mentions, aliases)
 
     # #30: only destroy the secondary if its backup succeeded — otherwise the delete is
     # undo-impossible. The merged primary is already persisted, so on backup failure we keep the
@@ -869,6 +903,16 @@ def _merge_one_secondary(
     _notify_deletion(f)
     _note_manifest_move(entity_dir.name, f.name, primary_file.name)
     return True
+
+
+def _index_secondary_name(
+    entity_dir: Path, p: Dict, secondary: Dict, primary_file: Path, name_fields: tuple
+) -> bool:
+    """Point the secondary's name at the survivor in the entity index (False when alerted)."""
+    name = p.get("name") or next(
+        (secondary.get(n) for n in name_fields if secondary.get(n)), None
+    )
+    return index_updated(entity_dir / "index.json", name, primary_file.name)
 
 
 def _absorb_secondary_fields(
