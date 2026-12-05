@@ -13,6 +13,8 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.record_delta import persist_delta, snapshot
+
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.ncei.noaa.gov/cdo-web/api/v2"
@@ -353,6 +355,7 @@ def _enrich_weather_file(f, token, skip_years: frozenset = frozenset()) -> bool:
     if loaded is None:
         return False
     data, lat, lon, date = loaded
+    before = snapshot(data)
     if date[:4] in skip_years:
         return False  # the pinned copy owns this year
     station = find_nearest_station(lat, lon, date, token)
@@ -362,14 +365,11 @@ def _enrich_weather_file(f, token, skip_years: frozenset = frozenset()) -> bool:
     if not obs:
         return False
     data["noaa_observed"] = obs
-    # Route through the central write-guard (schema + mandatory-field validation + validation_stats
-    # alert on a block) instead of a raw write that bypassed all of it.
-    # Guard validates against the schema resolved from the file PATH (output/weather/); the
-    # entity arg here only version-stamps metadata. f lives under output/weather/, so they agree.
-    from src.utils.file_lock import write_json_with_lock
-
-    if not write_json_with_lock(f, data, entity="weather"):
-        logger.warning("  NOAA enrichment write BLOCKED by schema guard: %s", f.name)
+    # Only noaa_observed goes onto the record as it is now, under the file lock (the station and
+    # observation lookups took seconds; a whole-record write would undo a concurrent writer's
+    # update). The guard validates against the schema resolved from the file PATH
+    # (output/weather/); a refusal is alerted by the writer and the file counts as not enriched.
+    if not persist_delta(f, before, data, "noaa_weather"):
         return False
     logger.info("  NOAA enriched: %s (%s)", f.name, station.get("id"))
     return True

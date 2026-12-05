@@ -306,18 +306,14 @@ def _wanted(weather_dir: Path, pin: PinnedCopy, max_items: int) -> Dict[int, lis
 
 
 def _stamp(f: Path, data: dict, obs: dict) -> bool:
-    from src.utils.file_lock import write_json_with_lock
+    """Stamp ``noaa_observed`` onto the weather record. ``data`` is the copy ``_wanted`` read
+    earlier (possibly minutes ago), so only the one field goes onto the record as it is NOW, under
+    the file lock; a whole-record write would undo a concurrent writer's update. False (not
+    counted as enriched) when the record is gone or the schema guard refused it (alerted by the
+    writer)."""
+    from src.utils.record_delta import persist_delta
 
-    data["noaa_observed"] = obs
-    if not write_json_with_lock(f, data, entity="weather"):
-        observe_warn(
-            "ghcnd",
-            "write_blocked",
-            note="the schema guard blocked the weather write; see validation_stats",
-            file=f.name,
-        )
-        return False
-    return True
+    return persist_delta(f, data, {**data, "noaa_observed": obs}, "ghcnd")
 
 
 def enrich_weather_pinned(

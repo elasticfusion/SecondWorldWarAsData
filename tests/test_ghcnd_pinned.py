@@ -155,13 +155,13 @@ def _weather_file(tmp_path, name, date, lat, lon, observed=None):
 def stamped(monkeypatch):
     out = {}
 
-    def fake_write(f, data, entity=None):
-        out[f.name] = data["noaa_observed"]
+    def fake_write(f, before, after, scope):
+        out[f.name] = after["noaa_observed"]
         return True
 
-    import src.utils.file_lock as fl
+    import src.utils.record_delta as rd
 
-    monkeypatch.setattr(fl, "write_json_with_lock", fake_write)
+    monkeypatch.setattr(rd, "persist_delta", fake_write)
     monkeypatch.setattr(
         "src.utils.entity_records.load_record",
         lambda f, *_a, **_k: json.loads(f.read_text()),

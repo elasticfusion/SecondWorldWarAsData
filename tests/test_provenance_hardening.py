@@ -6,6 +6,14 @@ from src.extraction import event_provenance as EP
 from src.utils import provenance_integrity as PI
 
 
+def _raw_stamp(event_file, sid):
+    """Stand-in for the guarded locked writer (exercised separately): stamp the file raw."""
+    data = json.loads(event_file.read_text(encoding="utf-8"))
+    EP._apply_sid(data["Event"], sid)
+    event_file.write_text(json.dumps(data), encoding="utf-8")
+    return True
+
+
 def _write(p, obj):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(obj), encoding="utf-8")
@@ -40,9 +48,7 @@ def test_stamp_resolves_and_writes_sourcesectionid(tmp_path, monkeypatch):
     out = tmp_path
     ev, eid, sid = _seed_section_and_event(out)
     # bypass the central schema guard in the unit test (exercised separately); write raw.
-    monkeypatch.setattr(
-        EP, "_write_event", lambda f, d: f.write_text(json.dumps(d), encoding="utf-8")
-    )
+    monkeypatch.setattr(EP, "_write_event", _raw_stamp)
     n = EP.stamp_event_source_sections(out)
     assert n == 1
     data = json.loads(ev.read_text())
@@ -154,9 +160,7 @@ def test_stamp_emits_observ(tmp_path, monkeypatch, caplog):
 
     out = tmp_path
     _seed_section_and_event(out)
-    monkeypatch.setattr(
-        EP, "_write_event", lambda f, d: f.write_text(json.dumps(d), encoding="utf-8")
-    )
+    monkeypatch.setattr(EP, "_write_event", _raw_stamp)
     with caplog.at_level(logging.INFO, logger=EP.__name__):
         EP.stamp_event_source_sections(out)
     assert "OBSERV event_provenance.stamp" in caplog.text
@@ -209,9 +213,7 @@ def test_stamp_resolves_nested_source_section(tmp_path, monkeypatch):
         },
     )
     assert EP._build_event_section_index(out) == {eid: sid}
-    monkeypatch.setattr(
-        EP, "_write_event", lambda f, d: f.write_text(json.dumps(d), encoding="utf-8")
-    )
+    monkeypatch.setattr(EP, "_write_event", _raw_stamp)
     assert EP.stamp_event_source_sections(out) == 1
     data = json.loads(ev.read_text())
     assert data["Event"]["SourceSectionID"] == sid
@@ -237,9 +239,7 @@ def test_a_notes_event_is_stamped_too(tmp_path, monkeypatch):
             }
         },
     )
-    monkeypatch.setattr(
-        EP, "_write_event", lambda f, d: f.write_text(json.dumps(d), encoding="utf-8")
-    )
+    monkeypatch.setattr(EP, "_write_event", _raw_stamp)
     assert EP.stamp_event_source_sections(out) == 1
     data = json.loads(ev.read_text())
     assert data["Event"]["SourceSectionID"] == sid

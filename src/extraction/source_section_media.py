@@ -206,6 +206,7 @@ def _write_one_image(
         register_image(_section_book(record), f"{img_id}.json")
         return None
     local_copy = None
+    _fmt = None
     _w = _h = _mime = None
     if download:
         local_copy, _fmt, _w, _h, _mime = _download_image(
@@ -225,6 +226,7 @@ def _write_one_image(
     if not write_json_with_lock(path, rec, entity="images"):
         from src.utils.observe import observe_error
 
+        _remove_orphan_download(images_dir / "files", img_id, local_copy, _fmt)
         observe_error(
             "source_section",
             "media_write_refused",
@@ -238,6 +240,29 @@ def _write_one_image(
         return False
     register_image(_section_book(record), f"{img_id}.json")
     return True
+
+
+def _remove_orphan_download(
+    files_dir: Path, img_id: str, local_copy: Optional[str], fmt: Optional[str]
+) -> None:
+    """Delete the file this call just downloaded when its record was refused: no record points at
+    it, so it would be an orphan nothing ever cleans up."""
+    if not local_copy or not fmt:
+        return
+    try:
+        (files_dir / f"{img_id}.{fmt}").unlink(missing_ok=True)
+    except OSError as e:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "source_section",
+            "orphan_image_not_removed",
+            key=(type(e).__name__,),
+            note="a downloaded image whose record was refused could not be deleted; remove the "
+            "file named from the images files directory",
+            image=img_id,
+            err=type(e).__name__,
+        )
 
 
 def _write_article_images(

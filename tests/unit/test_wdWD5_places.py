@@ -142,10 +142,10 @@ def test_enrich_place_end_to_end_writes_provenance(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         ep,
-        "write_json_with_lock",
-        lambda p, d, **k: p.write_text(json.dumps(d)) or True,
+        "persist_delta",
+        lambda p, base, mine, scope, entity=None: p.write_text(json.dumps(mine))
+        or True,
     )
-    monkeypatch.setattr(ep, "inject_metadata", lambda d, entity: None)
     f = tmp_path / "p.json"
     f.write_text(json.dumps({"current_name": "Caen"}))
     g = _Grok({"country": "France", "continent": "Europe", "region": "Normandy"})
@@ -204,10 +204,10 @@ def test_grok_unknown_answer_is_not_asked_again(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         ep,
-        "write_json_with_lock",
-        lambda p, d, **k: p.write_text(json.dumps(d)) or True,
+        "persist_delta",
+        lambda p, base, mine, scope, entity=None: p.write_text(json.dumps(mine))
+        or True,
     )
-    monkeypatch.setattr(ep, "inject_metadata", lambda d, entity: None)
     f = tmp_path / "p.json"
     f.write_text(
         json.dumps(

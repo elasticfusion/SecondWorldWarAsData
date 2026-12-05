@@ -243,9 +243,12 @@ def test_changed_record_is_written(monkeypatch, tmp_path):
     monkeypatch.setattr(asrc, "enrich_person_awards", lambda *a: 0)
     written = {}
     monkeypatch.setattr(
-        fl,
-        "write_json_with_lock",
-        lambda f, d, **k: written.update(d=json.loads(json.dumps(d))) or True,
+        eb,
+        "persist_delta",
+        lambda f, base, mine, scope, entity=None: written.update(
+            d=json.loads(json.dumps(mine))
+        )
+        or True,
     )
     from src.utils import wikimedia_client as wc
 

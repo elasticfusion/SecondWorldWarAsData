@@ -119,6 +119,55 @@ def load_json_index(index_file: Path, entity_type: Optional[str] = None) -> dict
         ) from e
 
 
+class IndexWriteVerifyFailed(EntityFileCorrupt):
+    """An index write was refused, or what is on disk after it does not hold the written entries.
+    A caller must not carry on as if the entities were indexed: the book is held."""
+
+
+def _verify_index_on_disk(index_file: Path, delta: dict) -> Optional[str]:
+    """Read ``index_file`` back; return why it does not hold every ``delta`` entry (None = valid)."""
+    try:
+        on_disk = json.loads(index_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:  # JSON and UTF-8 decode errors are ValueErrors
+        return f"it cannot be read back ({type(e).__name__})"
+    if not isinstance(on_disk, dict):
+        return f"it is not a JSON object (it is a {type(on_disk).__name__})"
+    # what json wrote is what must read back: tuples become lists, non-str keys become str
+    expected = json.loads(json.dumps(delta))
+    bad = [k for k, v in expected.items() if k not in on_disk or on_disk[k] != v]
+    if bad:
+        return f"{len(bad)} written entries are missing or differ (first: {bad[0]!r})"
+    return None
+
+
+def _index_write_failed(index_file: Path, why: str) -> IndexWriteVerifyFailed:
+    from src.utils.observe import observe_error
+
+    observe_error(
+        "index",
+        "write_verify_failed",
+        file=index_file.name,
+        entity=index_file.parent.name,
+        why=why,
+        note=f"{index_file.parent.name}/{index_file.name} failed its read-back check after a "
+        f"write ({why}), so the book is held rather than continue with an index that does not "
+        "match the records. Restore the index from its last S3 version "
+        "(output/<entity>/index.json is versioned) or rebuild it from the records, then resume "
+        "the book",
+    )
+    return IndexWriteVerifyFailed(index_file, why)
+
+
+def _merge_delta(disk_index: dict, delta: dict) -> bool:
+    """Set the ``delta`` entries on ``disk_index`` in place; True when any differed."""
+    changed = False
+    for k, v in delta.items():
+        if disk_index.get(k) != v:
+            disk_index[k] = v
+            changed = True
+    return changed
+
+
 def persist_index(index_file: Path, index: dict, base: Optional[dict] = None) -> None:
     """Merge what this caller added or changed into the authoritative on-disk index under the file
     lock - never a full overwrite (which would clobber a concurrent writer's entries). The ONE
@@ -128,7 +177,12 @@ def persist_index(index_file: Path, index: dict, base: Optional[dict] = None) ->
     ``load_json_index``): only the keys ADDED or whose value CHANGED since then are written, so a
     dedup rename/delete made on disk while the caller worked (Grok calls take minutes) is not
     undone by the stale entries the caller still holds. Without ``base`` every entry is written
-    (a caller that built the whole index itself)."""
+    (a caller that built the whole index itself).
+
+    After every write the file is read back under the same lock and must parse, be an object and
+    hold every written entry; otherwise (or when the save is refused) ``observe_error`` fires and
+    ``IndexWriteVerifyFailed`` (an ``EntityFileCorrupt``: the book is held) is raised.
+    """
     from src.utils.file_lock import locked_json
 
     delta = (
@@ -137,13 +191,18 @@ def persist_index(index_file: Path, index: dict, base: Optional[dict] = None) ->
         else {k: v for k, v in index.items() if k not in base or base[k] != v}
     )
     with locked_json(index_file) as (disk_index, save):
-        changed = False
-        for k, v in delta.items():
-            if disk_index.get(k) != v:
-                disk_index[k] = v
-                changed = True
-        if changed:
-            save(disk_index)
+        if not isinstance(disk_index, dict):
+            raise _index_write_failed(
+                index_file,
+                f"the index on disk is a {type(disk_index).__name__}, not a JSON object",
+            )
+        if not _merge_delta(disk_index, delta):
+            return
+        if not save(disk_index):
+            raise _index_write_failed(index_file, "the write guard refused the save")
+        why = _verify_index_on_disk(index_file, delta)
+        if why:
+            raise _index_write_failed(index_file, why)
 
 
 PROCESSED_REGISTRY = ".processed_events.json"

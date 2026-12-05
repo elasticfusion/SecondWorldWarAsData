@@ -77,7 +77,7 @@ def test_guard_never_invents_an_empty_reference_id(tmp_path):
             entity="images",
         )
     assert written is False and not (idir / "i.json").exists()
-    assert warn.call_args.kwargs["field"] == "EventID"
+    assert any(c.kwargs.get("field") == "EventID" for c in warn.call_args_list)
 
 
 def test_guard_fills_an_empty_mention_id(tmp_path):

@@ -253,8 +253,6 @@ def _set_image_content_location(
     image record (out/images/*.json) whose url matches. Deterministic (PlaceID read from the resolved
     place file, not guessed). Idempotent + fail-safe; True iff written."""
     try:
-        import json as _json
-
         images_dir = out / "images"
         if not images_dir.exists():
             return False
@@ -264,21 +262,23 @@ def _set_image_content_location(
         imf = _find_image_record_by_url(images_dir, url)
         if imf is None:
             return False
-        rec = _json.loads(imf.read_text(encoding="utf-8"))
-        existing = rec.get("contentLocation")
-        if isinstance(existing, dict) and existing.get("PlaceID") == place_id:
-            return False  # idempotent
-        rec["contentLocation"] = {"PlaceID": place_id, "name": place_name}
-        from src.utils.file_lock import write_json_with_lock
+        from src.utils.file_lock import locked_json
 
-        if write_json_with_lock(imf, rec, entity="images"):
-            logger.info(
-                "OBSERV image_place.content_location image=%s place=%s",
-                imf.stem,
-                place_id,
-            )
-            return True
-        return False
+        # read, check and write under one lock: a concurrent writer of this image record
+        # (another linker, the vision step) keeps its fields. A refusal is alerted by the guard.
+        with locked_json(imf) as (rec, save):
+            if not isinstance(rec, dict) or not rec:
+                return False
+            existing = rec.get("contentLocation")
+            if isinstance(existing, dict) and existing.get("PlaceID") == place_id:
+                return False  # idempotent
+            rec["contentLocation"] = {"PlaceID": place_id, "name": place_name}
+            if not save(rec):
+                return False
+        logger.info(
+            "OBSERV image_place.content_location image=%s place=%s", imf.stem, place_id
+        )
+        return True
     except Exception as e:  # noqa: BLE001
         observe_warn("image_place", "error", reason=str(e)[:120])
         return False

@@ -519,17 +519,26 @@ def _find_or_create_place(
         return places_dir / index[place_key]
 
     index_file = places_dir / "index.json"
+    # Cheap check against the AUTHORITATIVE on-disk index before paying for the lookups below.
+    known = _indexed_place_file(index_file, place_key, index)
+    if known:
+        return places_dir / known
+
+    # The Grokipedia/Wikipedia lookups take seconds each: they run with NO lock held, so a place
+    # creation never makes every other creation wait. The record is discarded if another writer
+    # wins the race (re-checked under the lock below).
+    place_data = _build_new_place_record(place_name, mention)
+
     with locked_json(index_file) as (disk_index, save):
-        # Re-check under the lock against the AUTHORITATIVE on-disk index — a concurrent
-        # writer may have created this place since our snapshot was taken.
+        # Re-check under the lock: a concurrent writer may have created this place while we
+        # built the record.
         existing = disk_index.get(place_key)
         if existing and not str(place_key).startswith("_"):
             index[place_key] = existing  # refresh the caller's snapshot
             return places_dir / existing
 
-        # Still absent under the lock -> we are the creator. Build + persist the record,
-        # then register it in the locked index before releasing (so the next waiter sees it).
-        place_data = _build_new_place_record(place_name, mention)
+        # Still absent under the lock -> we are the creator. Persist the record, then register
+        # it in the locked index before releasing (so the next waiter sees it).
         filename = _new_place_filename(place_name, place_data["PlaceID"], places_dir)
         if not write_json_with_lock(places_dir / filename, place_data):
             # the schema guard refused the record: never index a file that does not exist
@@ -538,10 +547,27 @@ def _find_or_create_place(
             )
 
         disk_index[place_key] = filename
-        save(disk_index)
+        if not save(disk_index):
+            # refused (alerted by locked_json): the record exists but is not indexed, so do not
+            # hand it out as found/created
+            raise RuntimeError(
+                f"place index entry for {place_name!r} ({filename}) was refused by its schema"
+            )
         index[place_key] = filename
         logger.debug("  Created new place: %s", filename)
         return places_dir / filename
+
+
+def _indexed_place_file(
+    index_file: Path, place_key: str, index: Dict[str, str]
+) -> Optional[str]:
+    """The on-disk index's file for ``place_key`` (the caller's snapshot is refreshed with it), or
+    None. An unreadable index raises (``load_json_index``): never read as empty."""
+    existing = load_json_index(index_file, "places").get(place_key)
+    if existing and not str(place_key).startswith("_"):
+        index[place_key] = existing
+        return str(existing)
+    return None
 
 
 def _build_place_name_index(

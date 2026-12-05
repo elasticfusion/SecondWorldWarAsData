@@ -816,6 +816,29 @@ def register_image(book: str, filename: str) -> None:
         )
 
 
+def _remove_orphan_download(
+    local_copy: Optional[str], storage_dir: Path, image_id: str
+) -> None:
+    """Delete the image file downloaded for a record that was refused (nothing points at it)."""
+    if not local_copy:
+        return
+    from src.utils.observe import observe_error
+
+    target = storage_dir / Path(local_copy).name
+    try:
+        target.unlink(missing_ok=True)
+    except OSError as e:
+        observe_error(
+            "images",
+            "orphan_download_not_removed",
+            note="an image file was downloaded for a record the schema guard refused and could "
+            "not be deleted; remove the file named so it does not linger without a record",
+            image_id=image_id,
+            file=target.name,
+            err=type(e).__name__,
+        )
+
+
 def _extract_one_image(
     img,
     event_data,
@@ -854,7 +877,11 @@ def _extract_one_image(
     out_file = images_dir / f"{record['ImageID']}.json"
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(out_file, record, entity="images")
+    if not write_json_with_lock(out_file, record, entity="images"):
+        # refused by the schema guard (alerted there): not indexed, registered or counted, and the
+        # file this run downloaded for it is an orphan with no record, so it is removed
+        _remove_orphan_download(local_copy, storage_dir, record["ImageID"])
+        return 0, 0, 0
     index[record["ImageID"]] = out_file.name
     register_image(book, out_file.name)
     if url:

@@ -1,12 +1,26 @@
 """Shared merge logic for dedup — used by both ECS scripts and Lambda.
 
 Handles people merge, generic entity merge, event ref updates, and index updates.
+
+Undo material of every merge (written before the loser is deleted; the ECS final sync uploads
+the directory to S3 as ``dedup/backups/<entity>/<file>``, where old versions are kept forever):
+
+  dedup/backups/<entity>/<loser_file>                          the loser, as it was
+  dedup/backups/<entity>/<winner_file>.pre-merge.<loser_file>  the winner just before this merge
+  dedup/backups/<entity>/<loser_file>.merge.json               {entity, loser_file, loser_id,
+      winner_file, winner_id, winner_pre_merge_file, merged_at (UTC ISO), source:
+      "pipeline-dedup", book (BOOK_NAME or "")}
+
+A same-name re-backup is a new S3 version. A winner that took several losers has one
+``.pre-merge.<loser_file>`` per loser (each is the winner before THAT merge).
 """
 
 import copy
 import json
 import logging
+import os
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -166,21 +180,14 @@ def _write_entity_guarded(filepath: Path, data: Dict) -> bool:
     """
     from src.utils.file_lock import write_json_with_lock
 
-    before = filepath.exists()
-    before_mtime = filepath.stat().st_mtime if before else None
-    write_json_with_lock(filepath, data, entity=filepath.parent.name)
-    # Detect a block: file unchanged (not created, or mtime unchanged).
-    if not filepath.exists():
-        logger.error(
-            "Merge write BLOCKED (schema-invalid) — not persisted: %s", filepath.name
-        )
-        return False
-    if before and filepath.stat().st_mtime == before_mtime:
-        logger.error(
-            "Merge write BLOCKED (schema-invalid) — kept prior: %s", filepath.name
-        )
-        return False
-    return True
+    # False = the schema guard refused (it alerts once, centrally: observe_error
+    # write_json/update_refused); the prior file, if any, is untouched
+    if write_json_with_lock(filepath, data, entity=filepath.parent.name):
+        return True
+    logger.error(
+        "Merge write refused by the schema guard - kept prior: %s", filepath.name
+    )
+    return False
 
 
 def _backup_before_delete(filepath: Path) -> bool:
@@ -208,6 +215,112 @@ def _backup_before_delete(filepath: Path) -> bool:
             note="backup failed — NOT deleting (delete would be undo-impossible)",
         )
         return False
+
+
+def read_pre_merge(path: Path) -> Optional[bytes]:
+    """The winner's bytes as they are NOW (call before the merged write), None if unreadable. Read
+    under the file's lock, so a writer that is mid-update is waited for, not read half-way.
+    """
+    from src.utils.file_lock import _exclusive
+    from src.utils.observe import observe_warn_counted
+
+    try:
+        with _exclusive(path):
+            return path.read_bytes()
+    except OSError as e:
+        observe_warn_counted(
+            "dedup",
+            "pre_merge_unreadable",
+            key=(path.parent.name, type(e).__name__),
+            note="the winner could not be read before the merge, so this merge has no pre-merge "
+            "copy and an undo can only strip the loser's contribution; check the disk",
+            entity=path.parent.name,
+            file=path.name,
+        )
+        return None
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Crash-atomic byte-exact write (temp file in the same dir, fsync, os.replace): the pre-merge
+    copy must be the winner's exact bytes. (file_lock has only the JSON variant,
+    ``_atomic_write_json``.)"""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _record_merge(
+    loser: Path,
+    winner: Path,
+    winner_pre: Optional[bytes],
+    loser_id: str,
+    winner_id: str,
+) -> bool:
+    """Write the undo material of one merge next to the loser's backup (see the module docstring
+    for the scheme). True when written; False (alerted) means the caller must NOT delete the loser.
+    """
+    from src.utils.file_lock import _atomic_write_json
+
+    entity = loser.parent.name
+    try:
+        backup_dir = loser.parent.parent.parent / "dedup" / "backups" / entity
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        if winner_pre is not None:
+            _atomic_write_bytes(
+                backup_dir / f"{winner.name}.pre-merge.{loser.name}", winner_pre
+            )
+        record = {
+            "entity": entity,
+            "loser_file": loser.name,
+            "loser_id": loser_id,
+            "winner_file": winner.name,
+            "winner_id": winner_id,
+            "winner_pre_merge_file": (
+                f"{winner.name}.pre-merge.{loser.name}"
+                if winner_pre is not None
+                else None
+            ),
+            "merged_at": datetime.now(timezone.utc).isoformat(),
+            "source": "pipeline-dedup",
+            "book": os.environ.get("BOOK_NAME", ""),
+        }
+        _atomic_write_json(backup_dir / f"{loser.name}.merge.json", record)
+        return True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - loud + fail-safe (do-not-delete) by the caller
+        observe_error(
+            "dedup",
+            "merge_record_failed",
+            reason=type(e).__name__,
+            file=loser.name,
+            entity=entity,
+            note="the undo record of a merge could not be written - NOT deleting the "
+            "merged-away record; check the task's disk space, the next dedup run retries",
+        )
+        return False
+
+
+def _backup_and_record(
+    loser: Path,
+    winner: Path,
+    winner_pre: Optional[bytes],
+    loser_id: str,
+    winner_id: str,
+) -> bool:
+    """Back up the loser and write the merge's undo record: True when the loser may be deleted."""
+    return _backup_before_delete(loser) and _record_merge(
+        loser, winner, winner_pre, loser_id, winner_id
+    )
 
 
 def _note_manifest_move(entity: str, old_name: str, new_name: str) -> None:
@@ -290,14 +403,43 @@ def merge_people(primary: Dict, secondary: Dict) -> Dict:
 
 
 def update_index(index_path: Path, old_name: str, new_filename: str) -> None:
-    """Update index.json to point old name to new file."""
+    """Update index.json to point old name to new file, under the file lock with a read-back check
+    (``persist_index``). Raises ``EntityFileCorrupt`` (the index is unreadable; alerted once) or
+    ``IndexWriteVerifyFailed`` (the write was refused or did not read back; alerted): the caller
+    must then keep the merged-away record."""
+    from src.extraction._entity_common import load_json_index, persist_index
+
     if not index_path.exists():
         return
-    with open(index_path, "r", encoding="utf-8") as f:
-        index = json.load(f)
-    index[old_name.lower().strip()] = new_filename
-    with open(index_path, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False)
+    load_json_index(
+        index_path
+    )  # an unreadable index raises here, not set aside by the lock
+    persist_index(index_path, {old_name.lower().strip(): new_filename})
+
+
+def index_updated(index_path: Path, name: Optional[str], filename: str) -> bool:
+    """``update_index``; False (alerted) when the index could not be updated or verified. True
+    when there is no name to index."""
+    if not name:
+        return True
+    from src.extraction._entity_common import EntityFileCorrupt
+    from src.utils.stop_cause import RecordCorrupt
+
+    try:
+        update_index(index_path, name, filename)
+        return True
+    except (EntityFileCorrupt, RecordCorrupt, OSError) as e:
+        observe_error(
+            "dedup",
+            "index_update_failed",
+            reason=type(e).__name__,
+            entity=index_path.parent.name,
+            file=index_path.name,
+            note="the merge was written into the survivor but the name index could not be "
+            "updated, so the merged-away record is KEPT; restore the index from its last S3 "
+            "version, then re-run dedup",
+        )
+        return False
 
 
 def _rebase_event_file(f: Path, old_id: str, new_id: str, ref_key: str) -> int:
@@ -515,7 +657,9 @@ def _merge_one_person_secondary(
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it actually lands do we
     # destroy the secondary / repoint refs — so a blocked/crashed write never loses the secondary.
-    if not _write_entity_guarded(people_dir / primary_person["filename"], candidate):
+    winner_file = people_dir / primary_person["filename"]
+    winner_pre = read_pre_merge(winner_file)
+    if not _write_entity_guarded(winner_file, candidate):
         logger.error(
             "Merge write BLOCKED for primary %s — keeping secondary %s intact (not merged)",
             primary_person["filename"],
@@ -524,14 +668,18 @@ def _merge_one_person_secondary(
         return primary_data, False
 
     index_path = people_dir / "index.json"
-    if person.get("name"):
-        update_index(index_path, person["name"], primary_person["filename"])
+    if not index_updated(index_path, person.get("name"), primary_person["filename"]):
+        # the merged primary is persisted; the secondary stays (its name would otherwise resolve
+        # to the primary with no way back) and the next dedup run retries
+        return candidate, False
 
     # #30: only destroy the secondary if its backup succeeded — otherwise the delete is
     # undo-impossible. On a backup failure the primary is already persisted (the merge data is
     # safe), so we keep the secondary file intact and report merged=False; the next dedup run
     # re-attempts cleanly rather than losing the secondary's original copy.
-    if not _backup_before_delete(secondary_file):
+    if not _backup_and_record(
+        secondary_file, winner_file, winner_pre, secondary_id, primary_id
+    ):
         logger.error(
             "Backup FAILED for secondary %s — not deleting (merge data already persisted "
             "in primary %s); leaving secondary for retry",
@@ -675,6 +823,7 @@ def _merge_one_secondary(
     # refs / delete the secondary — a blocked or crashed write must never lose the secondary.
     primary_data["event_mentions"] = primary_mentions
     primary_data["aliases"] = aliases
+    winner_pre = read_pre_merge(primary_file)
     if not _write_entity_guarded(primary_file, primary_data):
         logger.error(
             "Merge write BLOCKED for primary %s — keeping secondary %s intact (not merged)",
@@ -704,7 +853,7 @@ def _merge_one_secondary(
     # undo-impossible. The merged primary is already persisted, so on backup failure we keep the
     # secondary intact and report merged=True (data is safe in the primary + refs are repointed);
     # a stale secondary file lingering is self-healing on the next dedup pass, data loss is not.
-    if not _backup_before_delete(f):
+    if not _backup_and_record(f, primary_file, winner_pre, old_id, new_id):
         logger.error(
             "Backup FAILED for secondary %s — not deleting (merge already persisted into "
             "primary %s); leaving secondary file on disk",

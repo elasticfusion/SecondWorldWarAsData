@@ -218,9 +218,7 @@ def test_read_trusts_only_configured_hosts_not_the_documents_own(maps_dir):
 def test_a_blocked_record_write_is_said_and_retried(maps_dir, monkeypatch, caplog):
     import logging
 
-    monkeypatch.setattr(
-        "src.utils.file_lock.write_json_with_lock", lambda *a, **k: False
-    )
+    monkeypatch.setattr("src.utils.file_lock._guarded_save", lambda *a, **k: False)
     gc = _GC()
     with caplog.at_level(logging.ERROR):
         out = MLS.read_in_doc_maps(_docs(), gc, maps_dir)
@@ -232,7 +230,9 @@ def test_the_url_index_is_saved_after_each_document(tmp_path, monkeypatch):
     from src.extraction import map_link_source as mls
 
     saves = []
-    monkeypatch.setattr(mls, "_save_url_index", lambda p, idx: saves.append(dict(idx)))
+    monkeypatch.setattr(
+        mls, "_save_url_index", lambda p, idx, base=None: saves.append(dict(idx))
+    )
     monkeypatch.setattr(
         mls, "_persist_one_map", lambda m, b, d, idx, *a: idx.__setitem__(m["url"], "M")
     )

@@ -115,7 +115,11 @@ def _with_retry(what: str, write) -> bool:
     err = ""
     for attempt in range(1, _WRITE_ATTEMPTS + 1):
         try:
-            write()
+            if (
+                write() is False
+            ):  # the guard refused it (alerted centrally): retrying is futile
+                err = "refused"
+                break
             return True
         except Exception as e:  # noqa: BLE001 - retried, then reported
             err = type(e).__name__

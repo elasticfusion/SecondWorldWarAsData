@@ -184,9 +184,10 @@ def validate_and_write_json(
     data: Dict[str, Any],
     schema: Optional[Dict[str, Any]] = None,
     use_lock: bool = True,
-) -> None:
+) -> bool:
     """
-    Validate JSON data against schema and write to file.
+    Validate JSON data against schema and write to file. Returns True if written, False if the
+    write guard refused the record (alerted centrally as write_json.update_refused).
 
     Args:
         filepath: Path to write JSON file
@@ -225,14 +226,7 @@ def validate_and_write_json(
 
     # Write to file
     if use_lock:
-        if write_json_with_lock(filepath, data) is False:
-            observe_error(
-                "json_validator",
-                "write_blocked",
-                note="the schema guard blocked this record (see the BLOCKED line above for the "
-                "field), so it is NOT written; fix the cause and re-run the step that produced it",
-                file=filepath.name,
-            )
+        return write_json_with_lock(filepath, data) is not False
     else:
         from src.schemas import inject_metadata
 
@@ -251,6 +245,7 @@ def validate_and_write_json(
                 err=type(e).__name__,
             )
             raise
+    return True
 
 
 def _parse_data_if_string(data: Any, context: str) -> Optional[Dict[str, Any]]:

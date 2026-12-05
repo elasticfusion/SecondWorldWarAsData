@@ -137,7 +137,7 @@ def test_equipment_created_by_one_chapter_is_found_by_another(tmp_path, monkeypa
     monkeypatch.setattr(eq, "_resolve_named_vessel", lambda *a, **k: None)
     created = []
 
-    def create(data, mention, out_dir, index, client, enrich):
+    def create(data, mention, out_dir, index, client, enrich, enrich_now=True):
         path = out_dir / f"{data['common_name']}.json"
         path.write_text("{}")
         index[data["common_name"]] = path

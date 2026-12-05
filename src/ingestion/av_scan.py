@@ -157,6 +157,17 @@ def _submitter_identity(s3_client, bucket: str, key: str) -> str:
         return ""
 
 
+def _already_frozen_for(s3_client, bucket: str, marker: str, key: str) -> bool:
+    """True when ``marker`` already records ``key`` as its trigger (a repeated drain over the same
+    infected file must not re-write the marker or re-alert). Any read failure -> False: a repeated
+    freeze is better than a missed one."""
+    try:
+        body = s3_client.get_object(Bucket=bucket, Key=marker)["Body"].read()
+        return json.loads(body).get("trigger_key") == key
+    except Exception:  # noqa: BLE001 - no marker yet / unreadable: freeze (fail-safe)
+        return False
+
+
 def freeze_submitter(
     s3_client, bucket: str, identity: str, *, key: str, signature: str, region: str = ""
 ) -> None:
@@ -176,6 +187,8 @@ def freeze_submitter(
         return
     region = region or get_aws_region()
     marker = f"quarantine/frozen/{identity}.json"
+    if _already_frozen_for(s3_client, bucket, marker, key):
+        return
     body = json.dumps(
         {
             "identity": identity,
@@ -214,19 +227,133 @@ def freeze_submitter(
             logger.warning("Could not alert on freeze for %s: %s", identity, e)
 
 
-def _quarantine(s3_client, bucket: str, key: str, *, reason: str, region: str) -> None:
-    """Move (copy + delete) an infected/unscannable file to quarantine/ and
-    reject-to-review + alert. Copy-then-delete so a failed copy never loses the
-    file. Never raises."""
-    dest = f"quarantine/{key}"
-    try:
-        s3_client.copy_object(
-            Bucket=bucket, CopySource={"Bucket": bucket, "Key": key}, Key=dest
+# copy_object cannot copy an object larger than 5 GiB; above it the managed (multipart) copy is used.
+_COPY_OBJECT_MAX_BYTES = 5 * 1024**3
+_MOVE_ATTEMPTS = 3
+_MOVE_BACKOFF_SECONDS = 1.0
+
+
+def _retry(step, *, attempts: int, sleep):
+    """Run ``step()`` up to ``attempts`` times with exponential backoff; re-raise the last error."""
+    for attempt in range(attempts):
+        try:
+            return step()
+        except Exception:  # noqa: BLE001 - bounded retry; the final error propagates
+            if attempt == attempts - 1:
+                raise
+            sleep(_MOVE_BACKOFF_SECONDS * (2**attempt))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _copy_verified(s3_client, bucket: str, src: str, dest: str) -> None:
+    """Copy ``src`` to ``dest`` (managed multipart copy above 5 GiB), only if ``src`` is still the
+    object that was inspected (``CopySourceIfMatch`` on the ETag seen before the copy: an upload
+    replaced in between is not moved as the verified one), then verify the copy's size (and, for a
+    single-part object, its ETag)."""
+    head = s3_client.head_object(Bucket=bucket, Key=src)
+    size = head["ContentLength"]
+    etag = head.get("ETag", "")
+    source = {"Bucket": bucket, "Key": src}
+    if size > _COPY_OBJECT_MAX_BYTES:
+        extra = {"CopySourceIfMatch": etag} if etag else None
+        s3_client.copy(source, bucket, dest, ExtraArgs=extra)
+    else:
+        extra = {"CopySourceIfMatch": etag} if etag else {}
+        s3_client.copy_object(Bucket=bucket, CopySource=source, Key=dest, **extra)
+    copied = s3_client.head_object(Bucket=bucket, Key=dest)
+    if copied["ContentLength"] != size:
+        raise OSError(
+            f"copy size mismatch: source {size} bytes, copy {copied['ContentLength']} bytes"
         )
-        s3_client.delete_object(Bucket=bucket, Key=key)
-        logger.warning("QUARANTINE %s -> s3://%s/%s (%s)", key, bucket, dest, reason)
-    except Exception as e:  # noqa: BLE001 - best-effort; still reject-to-review
-        logger.warning("Could not move %s to quarantine: %s", key, e)
+    copy_etag = copied.get("ETag", "")
+    if (
+        etag
+        and copy_etag
+        and "-" not in etag
+        and "-" not in copy_etag
+        and copy_etag != etag
+    ):
+        raise OSError(f"copy ETag mismatch: source {etag}, copy {copy_etag}")
+
+
+def _move_object(
+    s3_client,
+    bucket: str,
+    src: str,
+    dest: str,
+    *,
+    reason: str = "",
+    sleep=None,
+    retry_hint: str = "the next drain retries.",
+) -> bool:
+    """Move ``src`` to ``dest`` in the bucket: verified copy, THEN delete the original (a failed
+    copy never loses the file). Each step is retried (3 attempts, backoff). Returns True when the
+    original is gone and the verified copy exists; on a final failure alerts once (observe_error)
+    and returns False with the file still at ``src``. Never raises."""
+    sleep = sleep or _time.sleep
+    step = "copy"
+    try:
+        _retry(
+            lambda: _copy_verified(s3_client, bucket, src, dest),
+            attempts=_MOVE_ATTEMPTS,
+            sleep=sleep,
+        )
+        step = "delete"
+        _retry(
+            lambda: s3_client.delete_object(Bucket=bucket, Key=src),
+            attempts=_MOVE_ATTEMPTS,
+            sleep=sleep,
+        )
+        # NOT done here (owner has not decided; irreversible): permanently deleting the original
+        # key's old S3 version. If ever approved, it goes HERE and nowhere else.
+        return True
+    except Exception as e:  # noqa: BLE001 - fail closed; the file stays where it is
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "av",
+            "quarantine_move_failed",
+            note=(
+                f"{step} of {src} to {dest} failed after {_MOVE_ATTEMPTS} attempts; the file is "
+                f"still at {src} and was NOT moved (reason: {reason or 'n/a'}). Check the AV task "
+                "role has s3:GetObject/PutObject/DeleteObject on the bucket; "
+                + retry_hint
+            ),
+            key=src,
+            dest=dest,
+            step=step,
+            error=type(e).__name__,
+        )
+        return False
+
+
+_LEGACY_RETRY_HINT = (
+    "nothing retries this move: the upload-time gate runs once per upload and no drain "
+    "scans this key. Fix the permission, then move the file to quarantine/ by hand (it is "
+    "infected or unscannable) or delete it"
+)
+
+
+def _quarantine(
+    s3_client, bucket: str, key: str, *, reason: str, region: str, sleep=None
+) -> bool:
+    """Move (copy + delete) an infected/unscannable file to quarantine/ and
+    reject-to-review + alert. Returns False when the move failed: the file is still at ``key``,
+    ``quarantine_move_failed`` alerted (once, with what to do), and NO review marker is written
+    (it would say the file was handled). Never raises."""
+    dest = f"quarantine/{key}"
+    moved = _move_object(
+        s3_client,
+        bucket,
+        key,
+        dest,
+        reason=reason,
+        sleep=sleep,
+        retry_hint=_LEGACY_RETRY_HINT,
+    )
+    if not moved:
+        return False
+    logger.warning("QUARANTINE %s -> s3://%s/%s (%s)", key, bucket, dest, reason)
     reject_to_review(
         s3_client,
         bucket,
@@ -236,6 +363,7 @@ def _quarantine(s3_client, bucket: str, key: str, *, reason: str, region: str) -
         category="av-infected",
         region=region,
     )
+    return True
 
 
 def scan_and_gate(
@@ -497,25 +625,12 @@ def _ensure_prefix(s3_client, bucket: str, dest_key: str) -> bool:
         return False
 
 
-def _move_key(s3_client, bucket: str, src: str, dest: str) -> bool:
+def _move_key(s3_client, bucket: str, src: str, dest: str, *, sleep=None) -> bool:
     """Copy-then-delete move (never loses the file on a failed copy). Validates dest prefix first.
     Returns True on success."""
     if not _ensure_prefix(s3_client, bucket, dest):
         return False
-    try:
-        s3_client.copy_object(
-            Bucket=bucket, CopySource={"Bucket": bucket, "Key": src}, Key=dest
-        )
-        s3_client.delete_object(Bucket=bucket, Key=src)
-        return True
-    except Exception as e:  # noqa: BLE001 - best-effort; leave src in place on failure
-        logger.warning(
-            "OBSERV av.move_failed src=%s dest=%s reason=%s status=warn",
-            src,
-            dest,
-            type(e).__name__,
-        )
-        return False
+    return _move_object(s3_client, bucket, src, dest, sleep=sleep)
 
 
 INFECTED_MARKERS = "av-scan/infected/"
@@ -683,7 +798,22 @@ def _infected(r, outcome, s3_client, bucket: str, region: str, prod: str) -> Non
     # Capture submitter identity BEFORE _move_key copy-DELETES the source key (a head_object on
     # the deleted key would always return "" and permanently blind freeze_submitter).
     identity = _submitter_identity(s3_client, bucket, r.key)
-    _move_key(s3_client, bucket, r.key, dest)
+    if not _move_key(s3_client, bucket, r.key, dest):
+        # The file is still in unscanned/ (the move helper alerted once; the next drain retries
+        # the move). No review marker/quarantine claim, but the submitter is frozen NOW: a move
+        # that keeps failing must not leave the sender of an infected file unfrozen. The freeze
+        # is once per key (freeze_submitter skips a key it already recorded), so the retried
+        # drains do not re-alert.
+        outcome.quarantined_keys.append(r.key)
+        freeze_submitter(
+            s3_client,
+            bucket,
+            identity,
+            key=r.key,
+            signature=r.signature or "unknown",
+            region=region,
+        )
+        return
     outcome.quarantined_keys.append(dest)
     logger.error(
         "OBSERV av.verdict key=%s result=infected signature=%s action=quarantine dest=%s",

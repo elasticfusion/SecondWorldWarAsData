@@ -139,7 +139,9 @@ def test_in_aws_a_photo_is_written_only_to_the_staging_area(monkeypatch):
             ClientError = KeyError
 
         def head_object(self, Bucket, Key):
-            raise KeyError(Key)
+            from botocore.exceptions import ClientError
+
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
 
         def put_object(self, Bucket, Key, Body):
             puts.append(Key)
@@ -1087,9 +1089,9 @@ def test_the_phase3_sweep_drops_infected_photos_from_every_entity(
         (tmp_path / entity / "r.json").write_text(_json.dumps(rec))
     writes = []
     monkeypatch.setattr(
-        "src.utils.file_lock.write_json_with_lock",
-        lambda f, d, entity=None: writes.append(
-            (entity, [i["url"] for i in d["images"]])
+        "src.utils.record_delta.persist_delta",
+        lambda f, before, d, scope: writes.append(
+            (Path(f).parent.name, [i["url"] for i in d["images"]])
         )
         or True,
     )
@@ -1453,14 +1455,16 @@ def test_a_sweep_write_the_guard_blocks_is_reported_not_counted(
            "images": [{"url": "https://i.example/bad.png", "local_path": "output/photos/files/bad.png"}]}  # fmt: skip
     (tmp_path / "people" / "r.json").write_text(_json.dumps(rec))
     monkeypatch.setattr(
-        "src.utils.file_lock.write_json_with_lock", lambda f, d, entity=None: False
+        "src.utils.record_delta.persist_delta", lambda f, before, d, scope: False
     )
     oe.reset_metrics()
-    with caplog.at_level(logging.ERROR):
+    from src.utils.observe import reset_counted_warnings
+
+    reset_counted_warnings()
+    with caplog.at_level(logging.WARNING):
         assert wp.drop_infected_photos(tmp_path) == 0
-    assert (
-        "OBSERV web_photos.infected_write_blocked record=r.json photos=1" in caplog.text
-    )
+    assert "web_photos.infected_write_blocked" in caplog.text
+    assert "record=r.json" in caplog.text and "photos=1" in caplog.text
     assert oe.get_metrics()["photos_infected_write_blocked"] == 1
     oe.reset_metrics()
 

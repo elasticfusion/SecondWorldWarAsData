@@ -23,14 +23,15 @@ from typing import Any, Callable, Dict, Optional
 logger = logging.getLogger(__name__)
 
 
-def save_enriched(path: Path, data: Dict[str, Any], entity: str) -> None:
+def save_enriched(path: Path, data: Dict[str, Any], entity: str) -> bool:
     """Stamp the entity's schema version + atomically lock-write a (new or fully-built)
-    enrichment record. Use for records the caller constructed in full."""
+    enrichment record. Use for records the caller constructed in full. Returns False if the write
+    guard refused it (alerted centrally)."""
     from src.schemas import inject_metadata
     from src.utils.file_lock import write_json_with_lock
 
     inject_metadata(data, entity=entity)
-    write_json_with_lock(path, data, entity=entity)
+    return bool(write_json_with_lock(path, data, entity=entity))
 
 
 def update_enriched(

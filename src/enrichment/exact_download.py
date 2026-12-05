@@ -756,6 +756,9 @@ def _attempt(
         return "failed"
 
 
+_PERSISTED = ("ingested", "gated", "approved", "refused", "unavailable", "none")
+
+
 def _tally(counts: Dict[str, int], outcome: str) -> None:
     counts[outcome] = counts.get(outcome, 0) + 1
     if outcome in ("ingested", "gated", "refused", "unavailable", "failed"):
@@ -771,6 +774,16 @@ def _say(counts: Dict[str, int]) -> None:
         "summary",
         note=", ".join(f"{k}={v}" for k, v in sorted(shown.items())) or "nothing to do",
     )
+    if counts.get("write_failed"):
+        observe_error(
+            "exact_download",
+            "write_failed",
+            count=counts["write_failed"],
+            note="the bibliography record was not updated after its download (the schema guard "
+            "refused it, see the update_refused alert, or the record was merged away): the file "
+            "is kept under source/exact/ and the step downloads it again next run. Fix the "
+            "schema violation the update_refused alert names",
+        )
     if counts.get("refused"):
         observe_error(
             "exact_download",
@@ -785,8 +798,8 @@ def _say(counts: Dict[str, int]) -> None:
 def run(bib_dir: Path, config: Dict[str, Any]) -> int:
     """The Phase 3 step: every exact match not downloaded yet (at most ``MAX_PER_RUN`` started a
     run). Returns how many records changed."""
+    from src.utils.record_delta import persist_delta, snapshot
     from src.utils.entity_records import load_record
-    from src.utils.file_lock import write_json_with_lock
 
     s3, bucket = _bucket()
     if s3 is None:
@@ -800,17 +813,18 @@ def run(bib_dir: Path, config: Dict[str, Any]) -> int:
         if counts.get("started", 0) >= MAX_PER_RUN and _needs_download(entry):
             _tally(counts, "later")  # the next run
             continue
-        outcome = _attempt(entry, config, s3, bucket)
-        _tally(counts, outcome)
-        if outcome in (
-            "ingested",
-            "gated",
-            "approved",
-            "refused",
-            "unavailable",
-            "none",
+        before = snapshot(entry)
+        outcome = _attempt(
+            entry, config, s3, bucket
+        )  # up to 20 downloads of up to 600 s
+        # only this step's fields go onto the record as it is NOW (a whole-record write from the
+        # snapshot would undo what another writer stored meanwhile); a refused write is no success
+        if outcome in _PERSISTED and not persist_delta(
+            f, before, entry, "exact_download"
         ):
-            write_json_with_lock(f, entry, entity="bibliography")
+            counts["started"] = counts.get("started", 0) + 1
+            outcome = "write_failed"
+        _tally(counts, outcome)
     _say(counts)
     return sum(counts.get(k, 0) for k in ("ingested", "approved"))
 

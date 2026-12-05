@@ -163,8 +163,8 @@ def merge_duplicate_group(equipment_dir: Path, group: Dict):
 def _do_merge(equipment_dir: Path, items: List[Dict], primary_idx: int):
     """Merge secondary items into primary."""
     from src.dedup.merge import (
-        update_index,
-    )  # single source of truth (was a script-local clone)
+        index_updated,
+    )  # single source of truth (was a script-local clone): locked, read back, alerted
 
     primary = items[primary_idx]
     primary_data = load_equipment(equipment_dir, primary["filename"])
@@ -205,7 +205,13 @@ def _do_merge(equipment_dir: Path, items: List[Dict], primary_idx: int):
             continue
         if secondary_id and primary_id and secondary_id != primary_id:
             update_event_refs(output_root, secondary_id, primary_id, "equipment")
-        update_index(equipment_dir / "index.json", item["name"], primary["filename"])
+        if not index_updated(
+            equipment_dir / "index.json", item.get("name"), primary["filename"]
+        ):  # alerted (dedup.index_update_failed): the merged-away file is kept
+            print(
+                f"    KEPT: {item['filename']} - the name index was not updated; re-run"
+            )
+            continue
         (equipment_dir / item["filename"]).unlink()
         print(f"    Deleted: {item['filename']} (refs redirected to {primary_id})")
 

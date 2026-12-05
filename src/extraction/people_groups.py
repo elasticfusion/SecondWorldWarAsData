@@ -22,7 +22,7 @@ from src.grok_client import GrokClient, current_book, for_chapter_book
 from src.json_schemas import PEOPLE_GROUP_ITEM_SCHEMA
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error, observe_warn
+from src.utils.observe import observe_error, observe_warn, observe_warn_counted
 from src.utils.text_utils import require_name_key
 from src.utils.yield_observer import observe_extraction
 
@@ -229,8 +229,10 @@ def _coerce_group_schema_keys(group: dict) -> None:
         logger.debug("group schema-key coercion skipped: %s", e)
 
 
-def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> None:
-    """Merge `group` into an existing group file under its own lock (add-to-it)."""
+def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> bool:
+    """Merge `group` into an existing group file under its own lock (add-to-it). True when saved;
+    False when the record was skipped (future schema) or the guard refused the save (alerted by
+    ``locked_json``): the caller must not count it as updated."""
     from src.schemas import inject_metadata
     from src.schemas.schema_contract import read_for_update
     from src.utils.file_lock import locked_json
@@ -241,11 +243,14 @@ def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> Non
         existing_group, skip = read_for_update(
             existing_group, SCHEMA_TARGET, logger, group_name
         )
-        if not skip:
-            merged = _merge_group(existing_group, group)
-            inject_metadata(merged)
-            save(merged)
-    logger.info("    Updated: %s", group_name)
+        if skip:
+            return False
+        merged = _merge_group(existing_group, group)
+        inject_metadata(merged)
+        saved = bool(save(merged))
+    if saved:
+        logger.info("    Updated: %s", group_name)
+    return saved
 
 
 def _create_new_group(
@@ -313,13 +318,19 @@ def _save_group(
     with locked_json(index_file) as (index, save_index):
         existing_filename = index.get(normalized)
         if existing_filename and (groups_dir / existing_filename).exists():
-            _merge_existing_group(groups_dir / existing_filename, group, group_name)
+            if not _merge_existing_group(
+                groups_dir / existing_filename, group, group_name
+            ):
+                return None
             return groups_dir / existing_filename
         filename = _create_new_group(groups_dir, group, group_id, group_name)
         if not filename:
             return None
         index[normalized] = filename
-        save_index(index)
+        if not save_index(
+            index
+        ):  # refused (alerted by locked_json): never report it indexed
+            return None
         return groups_dir / filename
 
 
@@ -333,6 +344,23 @@ def _groups_ids(event_data: Any, event_file: Path) -> Dict[str, Any]:
         "book": current_book.get() or "",
         "file": getattr(event_file, "name", str(event_file)),
     }
+
+
+def _alert_groups_unsaved(
+    unsaved: int, groups: list, event_data: Any, event_file: Path
+) -> None:
+    """Groups were not saved: the event is NOT marked processed (the Grok answer is cached, so the
+    next run extracts it again without paying twice)."""
+    observe_error(
+        "groups",
+        "save_failed",
+        note=f"{unsaved} of {len(groups)} groups were NOT saved (schema guard refusal, see the "
+        "update_refused/BLOCKED lines above), so this event is not marked processed; fix the "
+        "cause and re-run Phase 2 people_groups for the book",
+        unsaved=unsaved,
+        **_groups_ids(event_data, event_file),
+    )
+    observe_extraction("people_groups", event_data, len(groups) - unsaved)
 
 
 def _call_groups_grok(prompt, event_file, event_data, grok_client):
@@ -385,6 +413,36 @@ def _call_groups_grok(prompt, event_file, event_data, grok_client):
         observe_extraction("people_groups", event_data, 0)
         return None
     return response
+
+
+def _enrich_and_save_groups(
+    groups: list, groups_dir: Path, book: str, author: str, series: str
+) -> int:
+    """Enrich (Wikipedia, best-effort) and save each group; returns how many were NOT saved."""
+    index_file = groups_dir / "index.json"
+    unsaved = 0
+    for group in groups:
+        # Phase-2 Wikipedia enrichment (text + images). Phase 2 owns ALL
+        # Grokipedia/Wikipedia enrichment; this augments in place before the native
+        # save. Fail-safe: enrichment must never block extraction.
+        try:
+            from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
+
+            enrich_group_from_wikipedia(group)
+        except Exception as e:  # noqa: BLE001 - enrichment is best-effort
+            observe_warn_counted(
+                "groups",
+                "enrich_failed",
+                key=(type(e).__name__,),
+                note="a group's Wikipedia enrichment failed, so it is saved without it; if err "
+                "repeats, fix its cause and re-run enrichment",
+                group=str(group.get("group_name", "Unknown"))[:60],
+                err=type(e).__name__,
+            )
+        if _save_group(groups_dir, index_file, group, book, author, series) is None:
+            unsaved += 1
+
+    return unsaved
 
 
 @for_chapter_book
@@ -455,23 +513,10 @@ def extract_people_groups(
     groups = _fix_invalid_ulids(groups)
     groups = _validate_group_items(groups)
 
-    index_file = groups_dir / "index.json"
-    for group in groups:
-        # Phase-2 Wikipedia enrichment (text + images). Phase 2 owns ALL
-        # Grokipedia/Wikipedia enrichment; this augments in place before the native
-        # save. Fail-safe: enrichment must never block extraction.
-        try:
-            from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
-
-            enrich_group_from_wikipedia(group)
-        except Exception as e:  # noqa: BLE001 - enrichment is best-effort
-            logger.warning(
-                "  Wikipedia enrichment failed for group %s: %s",
-                group.get("group_name", "Unknown"),
-                e,
-            )
-        _save_group(groups_dir, index_file, group, book, author, series)
-
+    unsaved = _enrich_and_save_groups(groups, groups_dir, book, author, series)
+    if unsaved:
+        _alert_groups_unsaved(unsaved, groups, event_data, event_file)
+        return groups_dir  # deferred, not dropped: not marked processed, so re-run next time
     _mark_as_processed(
         groups_dir, event_file, len(groups), event_data.get("extracted_date", "")
     )

@@ -420,7 +420,7 @@ def persist_map_entities(
     url_index = _load_url_index(index_path)
     counts = {"created": 0, "existing": 0, "skipped": 0}
     pending = Pending()
-    saved = len(url_index)
+    saved = dict(url_index)
     for doc in parsed_docs:
         if not isinstance(doc, dict):
             continue
@@ -440,12 +440,12 @@ def persist_map_entities(
                     output_root,
                     grok_client,
                 )
-        if len(url_index) != saved:
+        if url_index != saved:
             # after a document that added maps (not only at the end): a task stopped midway keeps
             # the URLs it already mapped, so the next run does not create the same Map again
-            _save_url_index(index_path, url_index)
-            saved = len(url_index)
-    _save_url_index(index_path, url_index)
+            _save_url_index(index_path, url_index, saved)
+            saved = dict(url_index)
+    _save_url_index(index_path, url_index, saved)
     logger.info(
         "OBSERV maps.persist_summary created=%d existing=%d skipped=%d status=%s",
         counts["created"],
@@ -458,29 +458,123 @@ def persist_map_entities(
 
 
 def _load_url_index(index_path: Path) -> Dict[str, str]:
-    import json as _json
+    """The URL -> Map file index. An unreadable or non-object ``index.json`` is NEVER read as
+    ``{}`` (every map would be recreated with a new MapID and its paid vision repeated): it is
+    set aside and rebuilt from the Map records (each holds its ``source_url``), see
+    ``_rebuild_url_index``."""
+    from src.utils.json_io import RAISE, read_json
 
     if not index_path.exists():
-        return {}
+        # a missing index with Map records on disk is a lost index (e.g. a run died mid-rebuild),
+        # not a fresh start: reading it as {} would recreate every map with a new MapID
+        if not any(
+            f.name not in ("index.json", "not_duplicates.json")
+            for f in index_path.parent.glob("*.json")
+        ):
+            return {}
+        return _rebuild_url_index(index_path, FileNotFoundError(index_path.name))
     try:
-        return _json.loads(index_path.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001 - a corrupt index is loud, rebuilt empty
-        logger.warning(
-            "OBSERV maps.index_read_failed reason=%s status=warn", type(e).__name__
+        index = read_json(index_path, default={}, on_corrupt=RAISE)
+        if not isinstance(index, dict):
+            raise ValueError(
+                f"the index is a {type(index).__name__}, not a JSON object"
+            )
+        return index
+    except (OSError, ValueError) as e:  # JSON and UTF-8 decode errors are ValueErrors
+        return _rebuild_url_index(index_path, e)
+
+
+def _record_urls(maps_dir: Path) -> "tuple[Dict[str, str], int]":
+    """({source_url: file name}, unreadable record count) over the Map records of ``maps_dir``.
+    Several records with one URL: the lowest file name (the oldest ULID) wins, deterministically.
+    """
+    from src.utils.json_io import RAISE, read_json
+
+    urls: Dict[str, str] = {}
+    unreadable = 0
+    for f in sorted(maps_dir.glob("*.json")):
+        if f.name in ("index.json", "not_duplicates.json"):
+            continue
+        try:
+            rec = read_json(f, default=None, on_corrupt=RAISE)
+        except (OSError, ValueError):
+            unreadable += 1
+            continue
+        url = str(rec.get("source_url") or "").strip() if isinstance(rec, dict) else ""
+        if url:
+            urls.setdefault(url, f.name)
+    return urls, unreadable
+
+
+def _rebuild_url_index(index_path: Path, error: BaseException) -> Dict[str, str]:
+    """Rebuild the unreadable or missing URL index from the Map records, alert, and write it. The
+    bad file is COPIED aside (never moved: a crash before the rebuilt index is written must still
+    leave an index.json) and the rebuilt index replaces it atomically under the lock. Raises ``EntityFileCorrupt`` (the step is held) when a
+    record cannot be read: a rebuilt index missing its URL would create that map again.
+    """
+    from src.extraction._entity_common import (
+        _index_write_failed,
+        _unreadable,
+        _verify_index_on_disk,
+    )
+    from src.utils.file_lock import _atomic_write_json, _exclusive
+    from src.utils.observe import observe_error
+
+    urls, unreadable = _record_urls(index_path.parent)
+    if unreadable:
+        raise _unreadable(
+            index_path,
+            "maps_index",
+            error,
+            f"the maps URL index is unreadable and {unreadable} Map records cannot be read, so "
+            "it cannot be rebuilt and the step is held (an empty index would create every map "
+            "again and repeat the paid vision); repair the unreadable files in output/maps or "
+            "restore maps/index.json from its S3 old version, then resume the book",
         )
-        return {}
+    kept = _copy_aside(index_path)
+    with _exclusive(index_path):
+        _atomic_write_json(index_path, urls)
+        why = _verify_index_on_disk(index_path, urls)
+    if why:
+        raise _index_write_failed(index_path, why)
+    observe_error(
+        "maps",
+        "index_rebuilt",
+        file=index_path.name,
+        records=len(urls),
+        kept=kept,
+        reason=type(error).__name__,
+        note=f"maps/index.json was unreadable or missing ({type(error).__name__}); it was rebuilt from "
+        f"{len(urls)} Map records. A bad file was copied next to it (.index.json.corrupt-*) and "
+        "the previous index is an S3 old version. Find what wrote it (a raw write or a bad "
+        "copy), and check that no map was recreated",
+    )
+    return urls
 
 
-def _save_url_index(index_path: Path, url_index: Dict[str, str]) -> None:
-    # Sanctioned index write (matches places/dates/batch_parallel) — NOT a raw write_text.
-    from src.utils.file_lock import write_json_with_lock
+def _copy_aside(index_path: Path) -> str:
+    """Keep a copy of the unreadable index as ``.index.json.corrupt-<UTC>`` (``""`` when there is
+    no file); the original stays in place until the rebuilt index replaces it."""
+    import shutil
+    from datetime import datetime, timezone
 
-    try:
-        write_json_with_lock(index_path, url_index)
-    except Exception as e:  # noqa: BLE001 - index write failure is loud, not fatal
-        logger.warning(
-            "OBSERV maps.index_write_failed reason=%s status=warn", type(e).__name__
-        )
+    if not index_path.exists():
+        return ""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    kept = index_path.with_name(f".{index_path.name}.corrupt-{stamp}")
+    shutil.copy2(index_path, kept)
+    return kept.name
+
+
+def _save_url_index(
+    index_path: Path, url_index: Dict[str, str], base: Optional[Dict[str, str]] = None
+) -> None:
+    """Merge the URLs added since ``base`` into the on-disk index (``persist_index``: under the
+    lock, read back and validated; raises ``IndexWriteVerifyFailed`` if it does not verify).
+    """
+    from src.extraction._entity_common import persist_index
+
+    persist_index(index_path, url_index, base=base)
 
 
 def _persist_one_map(
@@ -564,10 +658,11 @@ def _link_persisted_map(
 ) -> None:
     """Read the persisted map, stamp Place/Date/Org links from its footprint, write back if changed.
     Fail-safe."""
+    import copy
     import json as _json
 
+    from src.utils.record_delta import persist_delta
     from src.extraction.map_common import link_map_entities, maybe_vision_classify_map
-    from src.utils.file_lock import write_json_with_lock
 
     try:
         rec = _json.loads(map_file.read_text(encoding="utf-8"))
@@ -578,6 +673,7 @@ def _link_persisted_map(
             type(e).__name__,
         )
         return
+    snapshot = copy.deepcopy(rec)
     before = (
         rec.get("PlaceMentionID"),
         rec.get("DateMentionID"),
@@ -608,7 +704,9 @@ def _link_persisted_map(
         rec.get("map_vision_checked_at"),
     )
     if after != before:
-        write_json_with_lock(map_file, rec)
+        # only the fields this step set, onto the CURRENT record (the vision call above may have
+        # taken long enough for another chapter to append its footprint); False is alerted centrally
+        persist_delta(map_file, snapshot, rec, map_file.parent.name)
 
 
 def _grok_client_for_vision():

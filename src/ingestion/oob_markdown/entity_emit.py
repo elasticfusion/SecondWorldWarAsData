@@ -202,7 +202,8 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
 
         oob_person = {"biographical_profile": _oob_biographical_profile(link)}
         merged = _merge_person(existing, oob_person)
-        write_json_with_lock(person_file, merged)
+        if not write_json_with_lock(person_file, merged):
+            return EMIT_SKIPPED  # guard refused (alerted): the bio was NOT merged
         return EMIT_MERGED
 
     def _create_new(self, link: Any, note: Optional[str]) -> str:
@@ -224,7 +225,8 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
             if existing_filename and (self.people_dir / existing_filename).exists():
                 # A concurrent writer already minted this name — merge into it, no duplicate.
                 self._index[norm] = existing_filename
-                self._merge_oob_into(self.people_dir / existing_filename, link)
+                if not self._merge_oob_into(self.people_dir / existing_filename, link):
+                    return EMIT_SKIPPED
                 return EMIT_MERGED
 
             filename = _name_to_filename(person["name"], person["PersonID"])
@@ -235,16 +237,16 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
             self._index[norm] = filename
             return EMIT_CREATED
 
-    def _merge_oob_into(self, person_file: Path, link: Any) -> None:
+    def _merge_oob_into(self, person_file: Path, link: Any) -> bool:
         """Merge an OOB bio into an existing person file (the concurrent-create convergence)."""
         try:
             existing = json.loads(person_file.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
-            return
+            return False
         merged = _merge_person(
             existing, {"biographical_profile": _oob_biographical_profile(link)}
         )
-        write_json_with_lock(person_file, merged)
+        return bool(write_json_with_lock(person_file, merged))
 
     def _find_file_for_person(
         self, person_id: str, matched_name: Optional[str]

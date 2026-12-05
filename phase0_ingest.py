@@ -634,11 +634,11 @@ def _write_coverage_report(output_root: Path, report: List[dict], logger) -> Non
     reviewable artifact rather than an invisible omission. Nothing is written
     when there are no gaps beyond an empty report (so a clean run is explicit).
     """
-    from src.utils.file_lock import write_json_with_lock
+    from src.utils.file_lock import write_json_or_raise
 
     total_gaps = sum(len(entry["gaps"]) for entry in report)
     out_path = output_root / "oob" / "coverage" / "report.json"
-    write_json_with_lock(
+    write_json_or_raise(
         out_path,
         {
             "files_with_gaps": len(report),

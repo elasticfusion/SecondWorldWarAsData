@@ -21,7 +21,6 @@ places and dates it shows to their entity records is the next step (TODO, Group 
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 from pathlib import Path
@@ -136,25 +135,20 @@ def was_read(record: Any) -> bool:
 
 
 def store(map_file: Path, depicted: Any, prov: Dict[str, Any]) -> bool:
-    """Write the answer onto the Map record at ``map_file``. False when it could not be (said)."""
-    from src.utils.file_lock import write_json_with_lock
+    """Write the answer onto the Map record at ``map_file`` (read, change and write under one
+    lock: a concurrent update of the record is kept). False when it could not be (said).
+    """
+    from src.utils.file_lock import locked_json
+    from src.utils.stop_cause import RecordCorrupt
 
     try:
-        record = json.loads(map_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        observe_error(
-            "map_depicted",
-            "read_failed",
-            map=map_file.name,
-            err=type(e).__name__,
-            note="the vision answer was not stored, so the map is asked about again next run. "
-            "Check the Map record (restore its previous S3 version if it is corrupt)",
-        )
-        return False
-    if not isinstance(record, dict):
-        return False
-    if write_json_with_lock(map_file, apply(record, depicted, prov), entity="maps"):
-        return True
+        with locked_json(map_file) as (record, save):
+            if not isinstance(record, dict) or not record:
+                return _read_failed(map_file, "NotARecord")
+            if save(apply(record, depicted, prov)):
+                return True
+    except (OSError, RecordCorrupt) as e:
+        return _read_failed(map_file, type(e).__name__)
     observe_error(
         "map_depicted",
         "write_blocked",
@@ -162,6 +156,18 @@ def store(map_file: Path, depicted: Any, prov: Dict[str, Any]) -> bool:
         note="the schema guard refused the Map record, so the vision answer is not stored and "
         "the map is asked about again next run. Fix the record's schema errors (see the "
         "guard's log line)",
+    )
+    return False
+
+
+def _read_failed(map_file: Path, err: str) -> bool:
+    observe_error(
+        "map_depicted",
+        "read_failed",
+        map=map_file.name,
+        err=err,
+        note="the vision answer was not stored, so the map is asked about again next run. "
+        "Check the Map record (restore its previous S3 version if it is corrupt)",
     )
     return False
 

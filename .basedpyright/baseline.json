@@ -314,16 +314,6 @@
                 }
             }
         ],
-        "./src/extraction/event_provenance.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 33,
-                    "endColumn": 37,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./src/extraction/events.py": [
             {
                 "code": "reportArgumentType",

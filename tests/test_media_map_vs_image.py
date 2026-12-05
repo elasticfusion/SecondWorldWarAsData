@@ -299,7 +299,7 @@ def test_phase3_refused_write_is_undecided_and_alerts(tmp_path, monkeypatch):
     monkeypatch.setattr(
         imv, "vision_is_map", lambda b, c, g: (False, _cap("photograph"))
     )
-    monkeypatch.setattr(fl, "write_json_with_lock", lambda *a, **k: False)
+    monkeypatch.setattr(fl, "_guarded_save", lambda *a, **k: False)
     assert imv.resolve_pending(tmp_path, object())["undecided"] == 1
     assert alerts == ["map_vision_incomplete"]
 

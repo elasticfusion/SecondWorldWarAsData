@@ -25,7 +25,7 @@ from src.grok_client import BatchModeCollecting, GrokClient, current_book
 from src.utils.entity_records import merge_mentions
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error
+from src.utils.observe import observe_error, observe_warn_counted
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.text_utils import normalize_name, require_name_key
 from src.utils.yield_observer import observe_extraction
@@ -640,17 +640,46 @@ def _save_person_file(person_file: Path, person_data: Dict[str, Any]) -> bool:
     return True
 
 
+def _backfill_identity_locked(path: Path, name: str) -> Optional[bool]:
+    """Fill a missing ``name`` / ``PersonID`` on the record's CURRENT content under its file lock
+    (read-modify-write: a concurrent writer's update is kept). None: not a record (skipped);
+    False: nothing missing; True: repaired and saved. Raises ``_BackfillBlocked`` when the write
+    guard refused the repair (alerted centrally by ``locked_json``)."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(path) as (rec, save):
+        if not isinstance(rec, dict) or not rec:
+            return None
+        changed = False
+        if not rec.get("name"):
+            rec["name"] = name
+            changed = True
+            logger.info("OBSERV person.repaired field=name name=%s", name)
+        if not rec.get("PersonID"):
+            rec["PersonID"] = new_ulid()
+            changed = True
+            logger.info("OBSERV person.repaired field=PersonID name=%s", name)
+        if not changed:
+            return False
+        if not save(rec):
+            raise _BackfillBlocked(name)
+        return True
+
+
+class _BackfillBlocked(Exception):
+    """The schema guard refused an identity repair (the record stays as it was)."""
+
+
 def backfill_people_identity(people_dir: Path) -> tuple:
     """Repair EXISTING person records missing `name`/`PersonID` in place (MED fix companion).
 
     Legacy records (pre-HIGH#7 server-side mint) were persisted without a top-level name or
     PersonID — a commander-level entity with no primary key won't resolve in any cross-reference.
     Recover `name` from the filename stem (which IS the normalized name) and MINT a PersonID. Writes
-    only records that were missing a field, via the locked save path. Returns (scanned, fixed).
+    only records that were missing a field, via the locked read-modify-write path; a write the
+    schema guard refused is counted as blocked, not fixed. Returns (scanned, fixed).
     """
     import glob as _glob
-
-    from src.utils.file_lock import write_json_with_lock
 
     scanned = fixed = blocked = 0
     for f in _glob.glob(str(people_dir / "*.json")):
@@ -658,33 +687,36 @@ def backfill_people_identity(people_dir: Path) -> tuple:
         if name in ("index", "duplicate_report") or name.startswith("."):
             continue
         try:
-            with open(f, encoding="utf-8") as fh:
-                rec = json.load(fh)
-            if not isinstance(rec, dict):
-                continue
+            repaired = _backfill_identity_locked(Path(f), name)
+        except _BackfillBlocked:
             scanned += 1
-            changed = False
-            if not rec.get("name"):
-                rec["name"] = name
-                changed = True
-                logger.info("OBSERV person.repaired field=name name=%s", name)
-            if not rec.get("PersonID"):
-                rec["PersonID"] = new_ulid()
-                changed = True
-                logger.info("OBSERV person.repaired field=PersonID name=%s", name)
-            if changed:
-                # entity="people" stamps the correct schema version; honor the return so a
-                # schema-BLOCKED write is NOT counted as fixed (would leave a still-broken record).
-                if write_json_with_lock(Path(f), rec, entity="people"):
-                    fixed += 1
-                else:
-                    blocked += 1
-                    logger.warning(
-                        "OBSERV person.repair_blocked name=%s (schema guard rejected write)",
-                        name,
-                    )
+            blocked += 1
+            continue
         except Exception as e:  # noqa: BLE001 - per-file best-effort
-            logger.debug("people identity backfill skipped %s: %s", f, e)
+            observe_warn_counted(
+                "people",
+                "identity_backfill_skipped",
+                key=(type(e).__name__,),
+                note="a person file could not be read or repaired (unreadable JSON or a disk "
+                "error); inspect the file named and restore it from S3 (versioned)",
+                file=Path(f).name,
+                err=type(e).__name__,
+            )
+            continue
+        if repaired is None:
+            continue
+        scanned += 1
+        if repaired:
+            fixed += 1
+    if blocked:
+        observe_error(
+            "people",
+            "identity_backfill_blocked",
+            note="the schema guard refused some person identity repairs (see the BLOCKED lines "
+            "above for the field); those records still lack name/PersonID: fix the schema "
+            "violation and re-run the backfill",
+            blocked=blocked,
+        )
     logger.info(
         "OBSERV person.identity_backfill scanned=%d fixed=%d blocked=%d",
         scanned,
@@ -942,11 +974,38 @@ def _enrich_person_phase2(
         Exception
     ) as e:  # noqa: BLE001 - enrichment is additive; never block extraction
         _bump_enrich("errors")
-        logger.warning(
-            "  Phase-2 enrichment skipped for %s: %s",
-            person_data.get("name", "?"),
-            e,
+        observe_warn_counted(
+            "people",
+            "enrich_skipped",
+            key=(type(e).__name__,),
+            note="a person's Phase-2 enrichment failed, so the record is saved without it (it "
+            "is enriched on its next mention); if err repeats, fix its cause",
+            person=str(person_data.get("name", "?"))[:60],
+            err=type(e).__name__,
         )
+
+
+def _validate_person_or_alert(record: dict, where: str, file: str) -> bool:
+    """True when ``record`` is a valid Person; otherwise alert (what to do) and False, so the
+    caller does not save it."""
+    try:
+        Person(**record)
+        return True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - pydantic ValidationError or a bad field type
+        observe_error(
+            "people",
+            "person_invalid",
+            note="the person record failed validation after merge/enrichment, so it was NOT "
+            "saved (the stored record is unchanged); fix the field named in err or the Person "
+            "model, then re-run Phase 2 people for the book",
+            where=where,
+            file=file,
+            err=f"{type(e).__name__}: {str(e)[:300]}",
+            book=current_book.get() or "",
+        )
+        return False
 
 
 def _enrich_person_batch_apply(
@@ -956,44 +1015,55 @@ def _enrich_person_batch_apply(
     RETRIEVE/apply path (batch_parallel._process_entity_obj). The generic batch path
     creates/saves the person record without enrichment — unlike the synchronous
     ``_process_person`` path which enriches via ``_enrich_person_phase2`` before save.
-    This re-reads the just-persisted record under the central write guard, enriches it
-    IN PLACE (reusing ``_enrich_person_phase2`` / ``enrich_person_from_sources`` — no
-    duplicated logic, same ``_is_already_enriched`` gate so a person is never enriched
-    twice), re-validates, and commits via ``write_json_with_lock``.
+
+    The record is read WITHOUT a lock and enriched on a copy (the network lookups take minutes
+    and must not block other writers of the file); the fields enrichment changed are then written
+    onto the CURRENT record under the file lock (``persist_delta``), so a concurrent
+    writer's update is kept. Same ``_is_already_enriched`` gate, so a person is never enriched
+    twice.
 
     Fail-safe: any enrichment error (including a batch-mode collect) must NEVER abort
     extraction — the already-saved (un-enriched) record is left intact.
     """
     if grok_client is None:
         return
+    from src.utils.record_delta import persist_delta
     from src.schemas.schema_contract import read_for_update
-    from src.utils.file_lock import locked_json
 
     try:
-        with locked_json(entity_file) as (data, save):
-            data, skip = read_for_update(data, SCHEMA_TARGET, logger, entity_file.name)
-            if skip or not data.get("name"):
-                return
-            # _enrich_person_phase2 is itself fail-safe (swallows fetch errors) and
-            # re-raises BatchModeCollecting; catch that here so a collect never aborts
-            # the batch apply — the un-enriched record stays saved.
-            try:
-                _enrich_person_phase2(data, grok_client)
-            except BatchModeCollecting:
-                logger.info(
-                    "OBSERV enrich.collecting entity=person path=batch name=%s",
-                    data.get("name", "?"),
-                )
-                return
-            Person(**data)  # Validate before committing the enriched record.
-            save(data)
+        try:
+            data = _load_person_file(entity_file)
+        except FileNotFoundError:
+            return  # merged away since it was written; nothing to enrich
+        data, skip = read_for_update(data, SCHEMA_TARGET, logger, entity_file.name)
+        if skip or not isinstance(data, dict) or not data.get("name"):
+            return
+        before = copy.deepcopy(data)
+        # _enrich_person_phase2 is itself fail-safe (swallows fetch errors) and
+        # re-raises BatchModeCollecting; catch that here so a collect never aborts
+        # the batch apply — the un-enriched record stays saved.
+        try:
+            _enrich_person_phase2(data, grok_client)
+        except BatchModeCollecting:
+            logger.info(
+                "OBSERV enrich.collecting entity=person path=batch name=%s",
+                data.get("name", "?"),
+            )
+            return
+        if not _validate_person_or_alert(data, "batch_apply", entity_file.name):
+            return
+        persist_delta(entity_file, before, data, entity_file.parent.name)
     except (
         Exception
     ) as e:  # noqa: BLE001 - enrichment is additive; never block extraction
-        logger.warning(
-            "  Phase-2 batch enrichment skipped for %s: %s",
-            entity_file.name,
-            e,
+        observe_warn_counted(
+            "people",
+            "batch_enrich_skipped",
+            key=(type(e).__name__,),
+            note="a person's Phase-2 enrichment failed and was not saved (the record is "
+            "unchanged and is enriched again on its next mention); if err repeats, fix its cause",
+            file=entity_file.name,
+            err=type(e).__name__,
         )
 
 
@@ -1017,6 +1087,23 @@ def _mint_person_ids(person: dict, person_id: str) -> None:
                 )
 
 
+def _merge_with_identity(
+    existing: dict, person: dict, name: str, person_id: str
+) -> dict:
+    """``_merge_person`` plus the integrity guard (MED fix): a person record MUST have name +
+    PersonID. Legacy records (pre-HIGH#7) and the merge path could leave the survivor without
+    them (merge keeps ``existing``, which may predate the server-side mint); backfill from the
+    known name + minted id so no nameless/ID-less person persists."""
+    merged = _merge_person(existing, person)
+    if not merged.get("name"):
+        merged["name"] = name
+        logger.info("OBSERV person.repaired field=name name=%s", name)
+    if not merged.get("PersonID"):
+        merged["PersonID"] = person_id
+        logger.info("OBSERV person.repaired field=PersonID name=%s", name)
+    return merged
+
+
 def _update_existing_person(
     person_file: Path,
     person: dict,
@@ -1024,43 +1111,47 @@ def _update_existing_person(
     person_id: str,
     grok_client: Optional[GrokClient],
     prefetched: bool = False,
-) -> None:
-    """Merge ``person`` into the existing locked record, backfill integrity fields, enrich,
-    validate, and save (native people save path).
+) -> bool:
+    """Merge ``person`` into the existing record, enrich, validate, and save (native people save
+    path). True when the record was saved; False (alerted) when it was not.
 
-    ``prefetched``: the bounded-parallel fetch already enriched ``person``; the
-    merge carries that bio into ``merged`` and ``_enrich_person_phase2`` is a
-    no-op (already counted), so only the serial locked save runs here.
+    The slow Phase-2 network enrichment (~3 min/person) runs on a COPY of the merged record with
+    NO lock held. The save then re-reads the record under the file lock, re-merges ``person`` and
+    sets only the fields the enrichment changed (stale-snapshot fix: a concurrent writer's update
+    survives). BatchModeCollecting from the enrichment propagates before anything is written.
+
+    ``prefetched``: the bounded-parallel fetch already enriched ``person``; the merge carries that
+    bio into the record and ``_enrich_person_phase2`` is a no-op (already counted).
     """
     from src.schemas.schema_contract import read_for_update
     from src.utils.file_lock import locked_json
+    from src.utils.record_delta import apply_delta
 
-    with locked_json(person_file) as (existing_person, save):
-        # Read the historical record under this module's schema contract: a
-        # FUTURE-schema record is skipped gracefully (code not built for it);
-        # older records merge best-effort (upgrade case-by-case if registered).
-        existing_person, skip = read_for_update(
-            existing_person, SCHEMA_TARGET, logger, name
-        )
-        if not skip:
-            merged = _merge_person(existing_person, person)
-            # Integrity guard (MED fix): a person record MUST have name + PersonID. Legacy
-            # records (pre-HIGH#7) and the merge path could leave the survivor without them
-            # (merge keeps `existing`, which may predate the server-side mint). Backfill from
-            # the known name + minted id so no nameless/ID-less person persists.
-            if not merged.get("name"):
-                merged["name"] = name
-                logger.info("OBSERV person.repaired field=name name=%s", name)
-            if not merged.get("PersonID"):
-                merged["PersonID"] = person_id
-                logger.info("OBSERV person.repaired field=PersonID name=%s", name)
-            # Phase-2 Grokipedia/Wikipedia enrichment on the merged dict BEFORE
-            # save, so the native people save path commits the enriched record.
-            # When prefetched, the parallel pass already enriched `person` and the
-            # merge carried that bio into `merged`, so this is a no-op.
-            _enrich_person_phase2(merged, grok_client, prefetched=prefetched)
-            Person(**merged)  # Validate
-            save(merged)
+    # Read the historical record under this module's schema contract: a FUTURE-schema record is
+    # skipped gracefully (code not built for it); older records merge best-effort.
+    snapshot, skip = read_for_update(
+        _load_person_file(person_file), SCHEMA_TARGET, logger, name
+    )
+    if skip:
+        return False
+    # Enrichment sees the merged view (so an already-enriched person is skipped) but only its
+    # delta is applied under the lock. Deep copies: the merge shares nested objects with `person`.
+    view = _merge_with_identity(
+        copy.deepcopy(snapshot), copy.deepcopy(person), name, person_id
+    )
+    before = copy.deepcopy(view)
+    _enrich_person_phase2(view, grok_client, prefetched=prefetched)
+
+    with locked_json(person_file) as (fresh, save):
+        fresh, skip = read_for_update(fresh, SCHEMA_TARGET, logger, name)
+        if skip:
+            return False
+        merged = _merge_with_identity(fresh, person, name, person_id)
+        apply_delta(merged, before, view)
+        if not _validate_person_or_alert(merged, "update_existing", person_file.name):
+            return False
+        # a refused save is alerted centrally (file_lock update_refused): not counted as updated
+        return bool(save(merged))
 
 
 def _create_new_person(
@@ -1122,11 +1213,11 @@ def _process_person(
         # Update existing person
         person_file = people_dir / existing_filename
         if person_file.exists():
-            _update_existing_person(
+            updated = _update_existing_person(
                 person_file, person, name, person_id, grok_client, prefetched
             )
-            logger.debug("  Updated: %s", name)
-            return False, True
+            logger.debug("  Updated: %s (saved=%s)", name, updated)
+            return False, updated
         else:
             # Index points to missing file, create new
             created = _create_new_person(

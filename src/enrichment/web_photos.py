@@ -44,6 +44,7 @@ from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urljoin, urlparse
 
 from src.grok_client import BatchModeCollecting
+from src.utils.observe import observe_warn_counted
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -385,7 +386,7 @@ def drop_infected_photos(output_root: Any) -> int:
     """
     from pathlib import Path
 
-    from src.utils.file_lock import write_json_with_lock
+    from src.utils.record_delta import persist_delta, snapshot
 
     if _s3_and_bucket()[0] is None:
         return 0
@@ -395,21 +396,28 @@ def drop_infected_photos(output_root: Any) -> int:
             data = _with_stored_photos(f)
             if data is None:
                 continue
-            n = drop_infected(data["images"])
+            before = snapshot(data)
+            n = drop_infected(
+                data["images"]
+            )  # S3 marker lookups: outside the record lock
             if not n:
                 continue
-            if write_json_with_lock(f, data, entity=entity):
+            # only the removal goes onto the record as it is now (a concurrent writer's new photo
+            # survives); the whole-record write from this read would undo it
+            if persist_delta(f, before, data, "web_photos"):
                 removed += n
             else:
                 _metric("photos_infected_write_blocked")
-                logger.error(
-                    "OBSERV web_photos.infected_write_blocked record=%s photos=%d: the record "
-                    "still lists %d photo(s) ClamAV found infected (deleted from S3) because the "
-                    "schema guard blocked its write. Fix the record's schema errors (see the "
-                    "guard's log line) and rerun Phase 3",
-                    f.name,
-                    n,
-                    n,
+                observe_warn_counted(
+                    "web_photos",
+                    "infected_write_blocked",
+                    key=(entity,),
+                    record=f.name,
+                    photos=n,
+                    note=f"{f.name} still lists {n} photo(s) ClamAV found infected (their files "
+                    "are already deleted from S3, and the URLs ruled out) because its write was "
+                    "refused; see the update_refused alert for the schema errors. Fix them and "
+                    "rerun Phase 3: the sweep removes the entries then",
                 )
     return removed
 
@@ -422,7 +430,18 @@ def _with_stored_photos(f: Any) -> Optional[Dict[str, Any]]:
         if '"local_path"' not in text:  # no stored photo: skip the parse
             return None
         data = json.loads(text)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError) as e:
+        # the infected-photo sweep cannot check this record, so an infected photo on it stays
+        observe_warn_counted(
+            "web_photos",
+            "sweep_record_unreadable",
+            key=(type(e).__name__,),
+            file=getattr(f, "name", str(f)),
+            err=type(e).__name__,
+            note="the infected-photo sweep could not read this record, so any infected photo on "
+            "it was not removed; restore the record from its S3 version or repair the JSON, "
+            "then rerun Phase 3",
+        )
         return None
     images = data.get("images") if isinstance(data, dict) else None
     if isinstance(images, list) and any(

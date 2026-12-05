@@ -136,10 +136,11 @@ def test_openserp_equipment_write_failed_is_observe_error(caplog, tmp_path):
         ),
         mock.patch("src.extraction.equipment_identity.SPECIFIC", "specific"),
         mock.patch.object(oe, "_search_entity", return_value=True),
-        mock.patch.object(oe, "write_json_with_lock", return_value=False),
+        mock.patch("src.utils.record_delta.persist_delta", return_value=False),
     ):
         assert oe._process_equipment_file(f, "http://x", object()) is False
-    _assert_error(caplog, "openserp.equipment_write_failed", "BLOCKED", "name=Sherman")
+    # the refusal itself is alerted centrally (update_refused); the site adds no second alert
+    assert "openserp.equipment_write_failed" not in caplog.text
 
 
 def test_openserp_source_section_write_failed_is_observe_error(caplog, tmp_path):
@@ -152,10 +153,10 @@ def test_openserp_source_section_write_failed_is_observe_error(caplog, tmp_path)
         caplog.at_level(logging.INFO),
         mock.patch.object(oe, "_openserp_recently_searched", return_value=False),
         mock.patch.object(oe, "_search_entity", return_value=True),
-        mock.patch.object(oe, "write_json_with_lock", return_value=False),
+        mock.patch("src.utils.record_delta.persist_delta", return_value=False),
     ):
         assert oe._process_one_source_section(f, data, "http://x", object()) is False
-    _assert_error(caplog, "openserp.source_section_write_failed", "op=Cobra")
+    assert "openserp.source_section_write_failed" not in caplog.text
 
 
 def test_openserp_silent_passes_are_counted(caplog):
@@ -560,15 +561,12 @@ def test_dates_all_attempts_failed_has_event_id(caplog, monkeypatch, tmp_path):
 # --------------------------------------------------------------------------- json_validator / supplemental / bios
 
 
-def test_json_validator_write_blocked_is_observed(caplog, tmp_path):
+def test_json_validator_write_blocked_returns_false(tmp_path):
+    # the refusal itself is alerted centrally (file_lock write_json.update_refused)
     from src.utils import json_validator as jv
 
-    with (
-        caplog.at_level(logging.INFO),
-        mock.patch.object(jv, "write_json_with_lock", return_value=False),
-    ):
-        jv.validate_and_write_json(tmp_path / "x.json", {"a": 1})
-    _assert_error(caplog, "json_validator.write_blocked", "file=x.json")
+    with mock.patch.object(jv, "write_json_with_lock", return_value=False):
+        assert jv.validate_and_write_json(tmp_path / "x.json", {"a": 1}) is False
 
 
 def test_json_validator_raw_write_failure_is_observed(caplog, tmp_path):
@@ -651,10 +649,10 @@ def test_biographies_blocked_group_write_is_not_a_link(caplog, tmp_path):
     g.write_text(json.dumps({"members": []}))
     with (
         caplog.at_level(logging.INFO),
-        mock.patch("src.utils.file_lock.write_json_with_lock", return_value=False),
+        mock.patch("src.utils.file_lock._guarded_save", return_value=False),
     ):
+        # the guard alerts the refusal centrally (file_lock); the caller only reports "not linked"
         assert eb._add_member_to_group(g, "P1", "A B", {}) is False
-    assert _lines(caplog, "biographies.member_link_blocked")
 
 
 # --------------------------------------------------------------------------- nominatim / maps

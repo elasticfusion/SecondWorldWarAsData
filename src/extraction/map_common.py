@@ -161,7 +161,8 @@ def _append_shared_map(
     READ too (defense-in-depth) — a crafted index value (if ever rehydrated from untrusted input)
     is refused, not path-joined blindly."""
     from src.extraction.batch_parallel import _contained_entity_path
-    from src.utils.file_lock import write_json_with_lock
+    from src.utils.file_lock import locked_json
+    from src.utils.stop_cause import RecordCorrupt
 
     existing_file = _contained_entity_path(maps_dir, Path(url_index[key]).name)
     if existing_file is None:
@@ -172,10 +173,16 @@ def _append_shared_map(
         )
         return None
     try:
-        rec = json.loads(existing_file.read_text(encoding="utf-8"))
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - a corrupt existing record is loud, not fatal
+        # read-modify-write under ONE lock: a concurrent chapter's footprint (or a vision answer
+        # stored on the record) is merged, never overwritten by a stale snapshot
+        with locked_json(existing_file) as (rec, save):
+            merged, added = _dedup_references(rec.get("references") or [], references)
+            if added:
+                rec["references"] = merged
+                if not save(rec):  # refused: locked_json alerted update_refused
+                    return None
+    except RecordCorrupt as e:
+        # locked_json already alerted (report_corrupt); the record is left as it is
         logger.warning(
             "OBSERV maps.shared_read_failed url=%s file=%s reason=%s status=warn",
             key[:120],
@@ -183,10 +190,7 @@ def _append_shared_map(
             type(e).__name__,
         )
         return existing_file
-    merged, added = _dedup_references(rec.get("references") or [], references)
     if added:
-        rec["references"] = merged
-        write_json_with_lock(existing_file, rec)
         logger.info(
             "OBSERV maps.shared_appended url=%s map_id=%s refs_added=%d status=ok",
             key[:120],
@@ -194,6 +198,23 @@ def _append_shared_map(
             added,
         )
     return existing_file
+
+
+def remove_orphan_image(record: Dict[str, Any]) -> None:
+    """Delete the image downloaded for a Map record that was refused (it has no record to cite it)."""
+    path = record.get("local_image_path")
+    if not path:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as e:
+        observe_warn_counted(
+            "maps",
+            "orphan_image_delete_failed",
+            key=(type(e).__name__,),
+            file=Path(path).name,
+            note="a refused Map record left its downloaded image behind; delete the file by hand",
+        )
 
 
 def _create_new_map(
@@ -215,7 +236,11 @@ def _create_new_map(
     if map_file is None:
         observe_warn("maps", "create_path_unsafe", url=key[:120])
         return None
-    write_json_with_lock(map_file, record)
+    if not write_json_with_lock(map_file, record, entity="maps"):
+        # refused by the schema guard (central update_refused alert): the map is not registered, and
+        # the image downloaded for it is an orphan
+        remove_orphan_image(record)
+        return None
     url_index[key] = map_file.name
     logger.info(
         "OBSERV maps.created url=%s map_id=%s refs=%d status=ok",

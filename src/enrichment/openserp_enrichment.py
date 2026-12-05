@@ -26,7 +26,7 @@ from src.grok_client import BatchModeCollecting
 from src.utils import find_pages, find_queue
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso, utc_today_iso
-from src.utils.file_lock import write_json_with_lock
+from src.utils.record_delta import snapshot
 from src.utils.observe import observe_error, observe_warn_counted
 
 # Circuit breaker: skip all OpenSERP searches after N consecutive failures
@@ -2660,14 +2660,32 @@ def _openserp_recently_searched(data: Dict) -> bool:
     return bool(searched_at and (_time.time() - searched_at) < 90 * 86400)
 
 
-def _mark_openserp_searched(data: Dict) -> None:
-    """Stamp the record as searched (sets marker + timestamp, increments entities_searched).
-    Behaviour identical to the inline block each driver used."""
-    data["openserp_searched"] = True
-    _metric("entities_searched")
+def _persist_searched(
+    f: Any, before: Dict, data: Dict, entity: str, name: Any = ""
+) -> bool:
+    """Stamp ``data`` as searched and write ONLY this step's changes (images, sources,
+    openserp_searched, openserp_searched_at) onto the record's current content under the file
+    lock: the search ran for seconds to minutes on a copy, and a whole-record write from that
+    snapshot would undo a concurrent writer's update. False when the record is gone or the
+    schema guard refused it (alerted by the writer): the entity is then NOT counted as searched,
+    so the next run searches it again (``entities_searched`` is only bumped on success).
+    ``before`` is ``record_delta.snapshot(data)`` taken when the record was read."""
     import time as _time
 
+    from src.utils.record_delta import persist_delta
+
+    data["openserp_searched"] = True
     data["openserp_searched_at"] = int(_time.time())
+    if persist_delta(Path(f), before, data, f"openserp_{entity}"):
+        _metric("entities_searched")
+        return True
+    _metric("write_failed")
+    logger.info(
+        "OpenSERP %s %r not written; it is searched again next run",
+        entity,
+        str(name)[:60],
+    )
+    return False
 
 
 def _verify_failed(entity: str, name: Any, error: Exception) -> None:
@@ -2750,6 +2768,7 @@ def enrich_people_with_openserp(
     pending = Pending()
     for person in _collect_people_candidates(people_dir, openserp_url, max_items):
         f, data, name = person["file"], person["data"], person["name"]
+        before = person["before"]
         changed = pending.call(
             _search_entity,
             "people",
@@ -2769,8 +2788,7 @@ def enrich_people_with_openserp(
         if changed is None:
             continue
 
-        _mark_openserp_searched(data)
-        if write_json_with_lock(f, data, entity="people"):
+        if _persist_searched(f, before, data, "people", name):
             if changed:
                 enriched += 1
                 _metric("entities_enriched")
@@ -2783,17 +2801,20 @@ def enrich_people_with_openserp(
 
 def _collect_people_candidates(
     people_dir: Path, openserp_url: str, max_items: Optional[int]
-) -> List[Dict]:
-    """The people to search this run, as {file, data, name}: the index, recently searched and
-    nameless ones skipped. No search happens here (the driver searches one person at a time).
+) -> Iterator[Dict]:
+    """Yield the people to search this run, as {file, data, name, before}: the index, recently
+    searched and nameless ones skipped. Lazy: each record is read when the driver reaches it (not
+    all up front, which held every person in memory and let each snapshot go stale during the
+    earlier Grok-paced searches); ``before`` is its snapshot for ``_persist_searched``. No search
+    happens here (the driver searches one person at a time).
     """
     from src.utils.entity_records import load_record
 
-    people: List[Dict] = []
+    yielded = 0
     for f in sorted(people_dir.glob("*.json")):
         if f.name in SKIP_FILES:
             continue
-        if max_items and len(people) >= max_items:
+        if max_items and yielded >= max_items:
             break
         data = load_record(f, "openserp_people")  # corrupt: alerted, the book is held
         if data is None:
@@ -2806,8 +2827,8 @@ def _collect_people_candidates(
         if not _usable_entity_name(name):
             continue
         _record_eligible()
-        people.append({"file": f, "data": data, "name": name})
-    return people
+        yielded += 1
+        yield {"file": f, "data": data, "name": name, "before": snapshot(data)}
 
 
 def enrich_equipment_with_openserp(
@@ -2867,6 +2888,7 @@ def _process_equipment_file(f, openserp_url: str, grok_client: Any) -> bool:
         return False  # generic / unresolved / undecided equipment is never searched (owner rule)
     _record_eligible()
 
+    before = snapshot(data)
     changed = _search_entity(
         "equipment",
         f,
@@ -2877,17 +2899,7 @@ def _process_equipment_file(f, openserp_url: str, grok_client: Any) -> bool:
     )
     if changed is None:
         return False
-    _mark_openserp_searched(data)
-    if not write_json_with_lock(f, data, entity="equipment"):
-        _metric("write_failed")
-        observe_error(
-            "openserp",
-            "equipment_write_failed",
-            note="the schema guard blocked the enriched equipment record (see the BLOCKED line "
-            "above); it is searched again next run. Fix the schema violation named there",
-            file=f.name,
-            name=name,
-        )
+    if not _persist_searched(f, before, data, "equipment", name):
         return False
     if changed:
         _metric("entities_enriched")
@@ -2993,6 +3005,7 @@ def _process_one_source_section(
 
     _record_eligible()
     op_name = operation["name"]
+    before = snapshot(data)
     changed = _search_entity(
         "source_section",
         f,
@@ -3004,17 +3017,7 @@ def _process_one_source_section(
     if changed is None:
         return False
     enriched = False
-    _mark_openserp_searched(data)
-    if not write_json_with_lock(f, data, entity="source_section"):
-        _metric("write_failed")
-        observe_error(
-            "openserp",
-            "source_section_write_failed",
-            note="the schema guard blocked the enriched source section (see the BLOCKED line "
-            "above); it is searched again next run. Fix the schema violation named there",
-            file=getattr(f, "name", f),
-            op=op_name,
-        )
+    if not _persist_searched(f, before, data, "source_section", op_name):
         return False
     if changed:
         enriched = True
@@ -3163,6 +3166,7 @@ def enrich_groups_with_openserp(
             continue
         _record_eligible()
 
+        before = snapshot(data)
         changed = pending.call(
             _search_entity,
             "people_groups",
@@ -3181,8 +3185,7 @@ def enrich_groups_with_openserp(
         if changed is None:
             continue
 
-        _mark_openserp_searched(data)
-        if write_json_with_lock(f, data, entity="people_groups"):
+        if _persist_searched(f, before, data, "people_groups", name):
             if changed:
                 enriched += 1
                 _metric("entities_enriched")
@@ -3434,6 +3437,7 @@ def enrich_places_with_openserp(
         if not _usable_entity_name(primary, min_len=2):
             continue
         _record_eligible()
+        before = snapshot(data)
         changed = pending.call(
             _search_entity,
             "places",
@@ -3446,8 +3450,7 @@ def enrich_places_with_openserp(
         if changed is None:
             continue
 
-        _mark_openserp_searched(data)
-        if write_json_with_lock(f, data, entity="places"):
+        if _persist_searched(f, before, data, "places", primary):
             if changed:
                 enriched += 1
                 _metric("entities_enriched")

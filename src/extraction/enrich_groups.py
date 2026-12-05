@@ -1,5 +1,6 @@
 """Enrich people_groups with external data (Wikipedia/Grokipedia)."""
 
+import copy
 import json
 import logging
 from pathlib import Path
@@ -7,9 +8,8 @@ from typing import Optional
 
 from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
-from src.schemas import inject_metadata
+from src.utils.record_delta import persist_delta
 from src.utils.clock import utc_today_iso
-from src.utils.file_lock import write_json_with_lock
 from src.utils.observe import observe_error
 from src.utils.url_hygiene import scrub
 
@@ -216,13 +216,23 @@ def reset_book_prior(data: dict, file_name: str = "") -> bool:
     return True
 
 
+def _commit_group(group_file: Path, base: dict, data: dict) -> bool:
+    """Save only what this step changed in ``data`` (vs ``base``, the snapshot it started from)
+    into the record on disk, re-read under the lock, so a concurrent writer's fields survive the
+    Grok call between the read and this write. False = not written (the guard alerts).
+    """
+    return persist_delta(
+        group_file, base, data, "people_groups", entity="people_groups"
+    )
+
+
 def _saved_book_prior_reset(data: dict, group_file: Path) -> None:
     """Reset a book-prior record and save it at once, so the wrong nationality leaves the stored
     record even when the enrichment that follows fails or is not reached this run."""
+    base = copy.deepcopy(data)
     if not reset_book_prior(data, group_file.name):
         return
-    inject_metadata(data, entity="people_groups")
-    if not write_json_with_lock(group_file, data, entity="people_groups"):
+    if not _commit_group(group_file, base, data):
         observe_error(
             "groups",
             "book_prior_reset_not_saved",
@@ -300,6 +310,9 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
     if loaded is None:
         return False
     data, name = loaded
+    base = copy.deepcopy(
+        data
+    )  # what is on disk now; the final write applies only the diff
 
     logger.info("Enriching: %s", name)
     _maybe_source_recheck(data, grok_client)
@@ -328,9 +341,8 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
     if not isinstance(enrichment, dict):
         data["enrichment_status"] = "not_found"
         data["last_enrichment_search"] = utc_today_iso()
-        inject_metadata(data, entity="people_groups")
-        write_json_with_lock(group_file, data, entity="people_groups")
-        return False
+        _commit_group(group_file, base, data)  # a refusal is alerted by the guard
+        return False  # not_found is no enrichment either way
 
     # Wrong-article GUARD: if the returned enrichment CONTRADICTS the record's known
     # nationality/echelon, it is almost certainly a mis-resolved disambiguation (wrong
@@ -341,47 +353,14 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
         data["enrichment_status"] = "ambiguous"
         data["enrichment_ambiguity_reason"] = reason
         data["last_enrichment_search"] = utc_today_iso()
-        inject_metadata(data, entity="people_groups")
-        write_json_with_lock(group_file, data, entity="people_groups")
+        _commit_group(group_file, base, data)
         return False
 
-    _apply_group_enrichment(data, enrichment, group_file, name)
-    return True
+    return _apply_group_enrichment(data, enrichment, group_file, name, base)
 
 
-def _apply_group_enrichment(
-    data: dict, enrichment: dict, group_file: Path, name: str
-) -> None:
-    """Apply group enrichment with a DIFF guard: if byte-identical to what we already
-    hold, refresh only the staleness stamp (limit updates); else rewrite + promote.
-    Groups previously overwrote enrichment_data unconditionally on every re-search.
-    (The wrong-article guard already ran in enrich_group.)"""
-    from src.enrichment.enrichment_gate import diff_enrichment
-
-    # Compare only the real facts — exclude the "_source" provenance meta so a stored record
-    # (which carries _source) doesn't always diff as "changed" vs a fresh Grok result (which does
-    # not yet), which would churn rewrites + move retrieved_at on every re-enrich.
-    def _facts_only(ed):
-        return (
-            {k: v for k, v in ed.items() if not k.startswith("_")}
-            if isinstance(ed, dict)
-            else ed
-        )
-
-    unchanged = not diff_enrichment(
-        {"enrichment_data": _facts_only(data.get("enrichment_data"))},
-        {"enrichment_data": _facts_only(enrichment)},
-    )
-    data["enrichment_status"] = "enriched"
-    data["last_enrichment_search"] = utc_today_iso()
-    if not data.get("group_name") and data.get("name"):
-        data["group_name"] = data["name"]  # alias of name per spec
-    if unchanged:
-        inject_metadata(data, entity="people_groups")
-        write_json_with_lock(group_file, data, entity="people_groups")
-        logger.debug("  = Enrichment unchanged for %s (stamp refreshed only)", name)
-        return
-    data["enrichment_data"] = enrichment
+def _stamp_group_source(enrichment: dict, name: str) -> None:
+    """Stamp the enrichment's provenance + the OBSERV line (never blocks the write)."""
     # Provenance: stamp the SOURCE of these derived facts so a historian can cite them (owner
     # 2026-10-19 — enrichment_data was previously unsourced). The group enrichment is produced by
     # the Grok model (cache_type=group_enrichment), grounded on its WWII/Grokipedia knowledge.
@@ -404,10 +383,55 @@ def _apply_group_enrichment(
         )
     except Exception:  # noqa: BLE001 - attribution/OBSERV must never block the write
         pass
+
+
+def _apply_group_enrichment(
+    data: dict,
+    enrichment: dict,
+    group_file: Path,
+    name: str,
+    base: Optional[dict] = None,
+) -> bool:
+    """Apply group enrichment with a DIFF guard: if byte-identical to what we already
+    hold, refresh only the staleness stamp (limit updates); else rewrite + promote.
+    Groups previously overwrote enrichment_data unconditionally on every re-search.
+    (The wrong-article guard already ran in enrich_group.) ``base`` is the snapshot ``data`` was
+    read as; only the fields changed since are written, onto the record re-read under the lock.
+    Returns True iff the record was written (a guard refusal is alerted centrally, not counted).
+    """
+    from src.enrichment.enrichment_gate import diff_enrichment
+
+    # Compare only the real facts — exclude the "_source" provenance meta so a stored record
+    # (which carries _source) doesn't always diff as "changed" vs a fresh Grok result (which does
+    # not yet), which would churn rewrites + move retrieved_at on every re-enrich.
+    def _facts_only(ed):
+        return (
+            {k: v for k, v in ed.items() if not k.startswith("_")}
+            if isinstance(ed, dict)
+            else ed
+        )
+
+    unchanged = not diff_enrichment(
+        {"enrichment_data": _facts_only(data.get("enrichment_data"))},
+        {"enrichment_data": _facts_only(enrichment)},
+    )
+    data["enrichment_status"] = "enriched"
+    data["last_enrichment_search"] = utc_today_iso()
+    if not data.get("group_name") and data.get("name"):
+        data["group_name"] = data["name"]  # alias of name per spec
+    base = {} if base is None else base
+    if unchanged:
+        saved = _commit_group(group_file, base, data)
+        if saved:
+            logger.debug("  = Enrichment unchanged for %s (stamp refreshed only)", name)
+        return saved
+    data["enrichment_data"] = enrichment
+    _stamp_group_source(enrichment, name)
     _promote_enrichment(data)
-    inject_metadata(data, entity="people_groups")
-    write_json_with_lock(group_file, data, entity="people_groups")
+    if not _commit_group(group_file, base, data):
+        return False
     logger.info("  ✓ Enriched %s", name)
+    return True
 
 
 def _collect_group_enrichments(futures, total: int) -> int:
