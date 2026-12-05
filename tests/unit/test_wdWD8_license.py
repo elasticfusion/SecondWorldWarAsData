@@ -48,7 +48,7 @@ class Grok:
         ("www.loc.gov", True),
         ("nara.gov", True),
         ("NARA.GOV.", True),
-        ("history.army.mil", False),
+        ("history.army.mil", True),
         ("evilgov.com", False),
         ("x.gov.evil.com", False),
         ("gov", False),

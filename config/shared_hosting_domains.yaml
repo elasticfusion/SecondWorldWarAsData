@@ -1,0 +1,26 @@
+# Shared-hosting domains: many unrelated publishers live under one registrable domain, so one page
+# there cannot speak for the whole host. A licence link must not climb to such a parent, and a
+# licence verdict is cached per host + first two path segments (or not at all with no segment).
+# Read by src/extraction/openserp_maps.py (_is_shared_host). A new host = a new line, no code change.
+# A host matches when it IS the domain or ends with "." + domain.
+domains:
+  - blogspot.com
+  - github.io
+  - githubusercontent.com
+  - github.com
+  - gitlab.io
+  - wordpress.com
+  - wixsite.com
+  - weebly.com
+  - sites.google.com
+  - googleusercontent.com
+  - medium.com
+  - tumblr.com
+  - netlify.app
+  - vercel.app
+  - pages.dev
+  - herokuapp.com
+  - web.app
+  - firebaseapp.com
+  - square.site
+  - webs.com

@@ -161,6 +161,9 @@ class AwardCitation:
     award: str = ""  # the award this citation is for, if the source specifies
     verified: bool = False
     language: str = "English"  # source language; non-English is translated on attach
+    # The recipient-matching rule that verified this citation (e.g. "full_name_v2"). Copied to
+    # the award so a later run can tell rule-verified citations from older ones.
+    match_rule: Optional[str] = None
 
 
 class AwardCitationSource(Protocol):
@@ -479,6 +482,8 @@ def _source_one_award(award: dict, name: str, srcs) -> bool:
     award["source_url"] = citation.source_url
     award["retrieved_date"] = citation.retrieved_date
     award["verified"] = citation.verified
+    if citation.match_rule:
+        award["match_rule"] = citation.match_rule
     logger.info(
         "Award citation for %s (%s) from %s%s",
         name,

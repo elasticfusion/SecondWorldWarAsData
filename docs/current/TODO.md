@@ -18,6 +18,18 @@
 - **Credit gating on in dev (owner 2026-12-03), `cost.budget_usd: 100`.** The budget is a cumulative
   ceiling on the `credit#spend` counter (dev's counter does not exist yet, so it starts at $0). Over
   budget, every Grok submission is held (funding) and alerted; raise the budget to resume.
+- **TODO (2026-12-05, owner: "may make sense against bibliography data") [MED · licence] Check 1931–63
+  US books against the copyright renewal records.** A US book published 1931–1963 is public domain unless
+  its copyright was renewed; only ~25% were (NYPL). `copyright_calculator` presumes every one renewed, so most
+  are marked copyrighted. Load NYPL's Catalog of Copyright Entries renewals
+  (github.com/NYPL/catalog_of_copyright_entries_project, 1923–1977 book registrations + renewals) into a
+  lookup and match the bibliography's 1931–63 US books by title + author + year. A found renewal confirms
+  copyright; "no renewal found" can be a missed match, so it should give public domain only with a strong
+  match (or hold the record for a person), like the Open Library edition rule. Free data, no Grok cost.
+- **TODO (2026-12-05, owner: "not a priority right now") [LOW · licence] Confirm the copyright country
+  rows.** `config/copyright_jurisdictions.yaml` 1996 home terms not verified from primary sources: life + 50
+  for POL, CZE, CHN, NZL; life + 70 for NLD, BEL, NOR, AUT; life + 60 for IND. HUN and YUG/SRB were left out
+  (not verified). A wrong term only matters for a foreign pre-1978 work whose author died 1926–1945.
 - **TODO (2026-12-03) [MED · dedup review] Reclassify a referenced record.** The Dedup Review "reclassify"
   (e.g. a person who is really a unit) refuses any record that events reference, which is nearly all of them.
   Build the move: mint the new-type ID, repoint every event's sub-event ref from the old entity array to the
