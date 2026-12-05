@@ -23,7 +23,7 @@ from typing import Any, Dict, Optional, Sequence, Set
 from urllib.parse import urlparse
 
 from src.utils.hashing import sha256_file, sha256_hex
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +58,11 @@ def trusted_hosts(ext_config: Optional[Dict[str, Any]]) -> Sequence[str]:
         if "." in text and not text.startswith(".") and not text.endswith("."):
             out.append(text)
         else:
-            logger.warning(
-                "OBSERV map_finds.trusted_host_ignored entry=%r status=warn - not a domain; fix "
-                "external_maps.trusted_hosts in config.yaml",
-                text[:60],
+            observe_warn(
+                "map_finds",
+                "trusted_host_ignored",
+                entry=text[:60],
+                note="not a domain; fix external_maps.trusted_hosts in config.yaml",
             )
     return tuple(out)
 
@@ -99,7 +100,13 @@ def can_queue(place_data: Dict[str, Any], url: str) -> bool:
     from src.utils import find_queue
 
     if len(url or "") > _MAX_URL:
-        logger.info("OBSERV map_finds.url_too_long len=%d - not queued", len(url or ""))
+        observe(
+            "map_finds",
+            "url_too_long",
+            status="ok",
+            len=len(url or ""),
+            note="not queued",
+        )
         return False
     origin = _origin(place_data)  # a place with no id is said by entity_origin
     return origin is not None and not find_queue.already_queued(PROVIDER, url, origin)
@@ -150,11 +157,13 @@ def queue(
             "map_draft": draft,
         },
     )
-    logger.info(
-        "OBSERV map_finds.queued status=%s finder=%s url=%s",
-        status,
-        finder,
-        find_queue.clean_for_log(url),
+    observe(
+        "map_finds",
+        "queued",
+        status="warn" if status == find_queue.FAILED else "ok",
+        queue_status=status,
+        finder=finder,
+        url=find_queue.clean_for_log(url),
     )
     if status == find_queue.FAILED:
         raise find_queue.FindNotStored(find_queue.clean_for_log(url))
@@ -275,7 +284,13 @@ def apply_approved(output_dir: Path, ext_config: Optional[Dict[str, Any]]) -> in
     written = sum(
         _import_one(output_dir, e, d, ext_config or {}, known) for e, d in approved
     )
-    logger.info("OBSERV map_finds.apply approved=%d written=%d", len(approved), written)
+    observe(
+        "map_finds",
+        "apply",
+        status="ok",
+        approved=len(approved),
+        written=written,
+    )
     return written
 
 
@@ -307,10 +322,12 @@ def _import_one(
     if draft["MapID"] in known:
         return 0
     if draft.get("external_source_url") in known:
-        logger.info(
-            "OBSERV map_finds.already_a_record map=%s - another approved item of the same map "
-            "was imported first",
-            draft["MapID"],
+        observe(
+            "map_finds",
+            "already_a_record",
+            status="ok",
+            map=draft["MapID"],
+            note="another approved item of the same map was imported first",
         )
         return 0
     p = event.get("request_params") or {}
@@ -325,10 +342,12 @@ def _import_one(
     if record is None or not write(output_dir, record):
         return 0
     known.update((record["MapID"], str(record.get("external_source_url"))))
-    logger.info(
-        "OBSERV map_finds.imported map=%s review=%s",
-        record["MapID"],
-        str(event.get("fetch_event_id") or "")[:40],
+    observe(
+        "map_finds",
+        "imported",
+        status="ok",
+        map=record["MapID"],
+        review=str(event.get("fetch_event_id") or "")[:40],
     )
     return 1
 

@@ -22,7 +22,8 @@ class _Answers:
 def test_no_grok_client_rejects_and_says_why(caplog):
     with caplog.at_level(logging.WARNING):
         assert br._verify_match("A title", "a citation", None) is False
-    assert "bib.verify_unavailable reason=no_grok_client" in caplog.text
+    assert "bib.verify_unavailable" in caplog.text
+    assert "reason=no_grok_client" in caplog.text
 
 
 def test_a_grok_error_on_the_title_check_rejects(caplog):

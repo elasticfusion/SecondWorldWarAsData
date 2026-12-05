@@ -10,7 +10,6 @@ multi-doc mode and so created a lock row nobody held.
 
 from __future__ import annotations
 
-import logging
 import os
 from typing import Optional
 
@@ -41,11 +40,14 @@ def multi_doc_enabled(config_path: str = "/app/config.yaml") -> bool:
     except (
         Exception
     ) as e:  # noqa: BLE001 - unreadable/invalid config: the safe serial default
-        logging.getLogger(__name__).warning(
-            "OBSERV phase_lock.config_unreadable err=%s status=warn - multi-doc read as OFF "
-            "(serial lock keys); fix %s or set MULTI_DOC_ENABLED",
-            type(e).__name__,
-            config_path,
+        from src.utils.observe import observe_warn
+
+        observe_warn(
+            "phase_lock",
+            "config_unreadable",
+            err=type(e).__name__,
+            note="multi-doc read as OFF (serial lock keys); fix "
+            f"{config_path} or set MULTI_DOC_ENABLED",
         )
         return False
 

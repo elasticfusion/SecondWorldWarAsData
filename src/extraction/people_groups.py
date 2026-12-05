@@ -22,7 +22,13 @@ from src.grok_client import GrokClient, current_book, for_chapter_book
 from src.json_schemas import PEOPLE_GROUP_ITEM_SCHEMA
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error, observe_warn, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.text_utils import require_name_key
 from src.utils.yield_observer import observe_extraction
 
@@ -181,10 +187,12 @@ def _parse_groups_response(response: Any) -> list:
     else:
         groups, shape = [], "unknown"
     if not groups:
-        logger.info(
-            "OBSERV people_groups.parse shape=%s groups=0 (keys=%s)",
-            shape,
-            list(data.keys()) if isinstance(data, dict) else type(data).__name__,
+        observe_info(
+            "people_groups",
+            "parse",
+            shape=shape,
+            groups=0,
+            keys=list(data.keys()) if isinstance(data, dict) else type(data).__name__,
         )
     return groups
 
@@ -298,8 +306,13 @@ def _save_group(
     group_id = new_ulid()
     group["GroupID"] = group_id
     if llm_group_id and llm_group_id != group_id:
-        logger.info(
-            "OBSERV id.minted entity=people_group field=GroupID replaced_llm_value=1"
+        observe(
+            "id",
+            "minted",
+            status="ok",
+            entity="people_group",
+            field="GroupID",
+            replaced_llm_value="1",
         )
 
     # Add book metadata to event mentions

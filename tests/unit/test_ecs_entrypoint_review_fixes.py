@@ -13,6 +13,14 @@ from botocore.exceptions import ClientError
 os.environ.setdefault("S3_BUCKET", "test-bucket")  # read at import
 import ecs_entrypoint as ee  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _sigterm_flag_reset():
+    """The SIGTERM handler leaves its running flag set (the process exits); a test must not."""
+    yield
+    ee._sigterm_running.clear()
+
+
 P3 = "phase3_enrich_data.py"
 
 
@@ -129,7 +137,9 @@ def test_the_phase_process_is_stopped_before_the_emergency_sync(monkeypatch):
     monkeypatch.setitem(ee._child, "p", proc)
     monkeypatch.setitem(ee._child, "exited", exited)
     monkeypatch.setattr(ee, "_emergency_sync", lambda *a: order.append("sync") or True)
-    monkeypatch.setattr(ee, "_remove_lock", lambda s: order.append("lock"))
+    monkeypatch.setattr(
+        ee, "_remove_lock", lambda s, bounded_s=None: order.append("lock")
+    )
     monkeypatch.setattr(ee, "_release_nat_lease", lambda: None)
     monkeypatch.setattr(ee, "_requeue_interrupted_resume", lambda: None)
     monkeypatch.setattr(ee, "_sigterm_next_step", lambda: ("x", True))
@@ -139,7 +149,7 @@ def test_the_phase_process_is_stopped_before_the_emergency_sync(monkeypatch):
         ee._handle_sigterm(15, None)
     assert stop.value.code == 143
     assert order == ["child_stopped", "sync", "lock"]
-    assert not ee._sigterm_running.is_set()
+    assert ee._sigterm_running.is_set()  # stays set until the process exits
 
 
 def test_a_second_sigterm_does_not_start_a_second_stop(monkeypatch):

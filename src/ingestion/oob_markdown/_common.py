@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Tuple
 from bs4 import BeautifulSoup, Tag
 
 from src.utils.month_names import MONTHS_WITH_ABBREVIATIONS
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -540,11 +541,13 @@ def observe_rows_dropped(source_file: str, section: str, dropped: int) -> None:
     if dropped <= 0:
         return
     try:
-        logger.warning(
-            "OBSERV oob.rows_dropped section=%s file=%s dropped=%d status=warn",
-            section,
-            source_file,
-            dropped,
+        observe(
+            "oob",
+            "rows_dropped",
+            status="warn",
+            section=section,
+            file=source_file,
+            dropped=dropped,
         )
     except (
         Exception

@@ -24,6 +24,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _fresh_counted_warnings():
+    """Counted warnings say a key once per process: each test starts from zero."""
+    from src.utils.observe import reset_counted_warnings
+
+    reset_counted_warnings()
+    yield
+    reset_counted_warnings()
+
+
 from src.extraction import casualties as C
 from src.extraction import people_groups as PG
 from src.grok_client import GrokAPIError, GrokTruncationError

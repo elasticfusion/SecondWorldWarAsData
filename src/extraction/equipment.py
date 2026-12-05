@@ -32,6 +32,7 @@ from src.utils.json_validator import _fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_error,
+    observe_info,
     observe_warn,
     observe_warn_counted,
 )
@@ -472,10 +473,12 @@ def _load_json_files(
         results.append((json_file, data))
 
     if dropped > 0:
-        logger.warning(
-            "OBSERV equipment.index_load_skipped dropped=%d dir=%s",
-            dropped,
-            directory.name,
+        observe(
+            "equipment",
+            "index_load_skipped",
+            status="warn",
+            dropped=dropped,
+            dir=directory.name,
         )
     return results
 
@@ -852,11 +855,12 @@ def _keep_if_wwii(
     relevant = mentions_wwii(extract)
     equipment_data["wikipedia_wwii_relevant"] = relevant
     if not relevant or not wiki_url:
-        logger.info(
-            "OBSERV equipment.wikipedia_not_wwii name=%r url=%s (article text does not place "
-            "it in WWII; not used)",
-            common_name,
-            wiki_url,
+        observe_info(
+            "equipment",
+            "wikipedia_not_wwii",
+            name=common_name,
+            url=wiki_url,
+            note="article text does not place it in WWII; not used",
         )
         return None
     # wikipedia_url lives ONLY under external_data (EQUIPMENT_OUTPUT_SCHEMA is
@@ -895,10 +899,12 @@ def _grokipedia_article(
     except (_SourceDeferred, BatchModeCollecting):
         raise
     except Exception as e:  # noqa: BLE001 - a parser bug is unknown, not a miss: retry
-        logger.warning(
-            "OBSERV equipment.grokipedia_error name=%r err=%s status=warn",
-            common_name,
-            type(e).__name__,
+        observe_warn(
+            "equipment",
+            "grokipedia_error",
+            name=common_name,
+            err=type(e).__name__,
+            note="Grokipedia lookup failed; the next run asks again",
         )
         raise _SourceDeferred(f"grokipedia error: {common_name}") from e
     if text is TRANSIENT:
@@ -919,11 +925,12 @@ def _apply_grokipedia_text(
     if not (grok_url and text):
         return None
     if not mentions_wwii(text):
-        logger.info(
-            "OBSERV equipment.grokipedia_not_wwii name=%r url=%s (article text does not place "
-            "it in WWII; not used)",
-            common_name,
-            grok_url,
+        observe_info(
+            "equipment",
+            "grokipedia_not_wwii",
+            name=common_name,
+            url=grok_url,
+            note="article text does not place it in WWII; not used",
         )
         return None
     _build_external_data({"grokipedia_url": grok_url}, equipment_data)
@@ -954,10 +961,11 @@ def _enrich_from_encyclopedias(
         if s
     ]
     if not sources:
-        logger.info(
-            "OBSERV equipment.enrich_no_source name=%r (no WWII Grokipedia/Wikipedia text; "
-            "description not generated)",
-            common_name,
+        observe_info(
+            "equipment",
+            "enrich_no_source",
+            name=common_name,
+            note="no WWII Grokipedia/Wikipedia text; description not generated",
         )
         return
     source_text = "\n\n".join(f"[{url}]\n{text}" for text, url in sources)[
@@ -1018,10 +1026,12 @@ def _compute_image_hash(image_path) -> Optional[str]:
             from PIL import Image as _Img
 
             if isinstance(e, _Img.DecompressionBombError):
-                logger.warning(
-                    "OBSERV equipment.hash_image_bomb_rejected file=%s err=%s",
-                    label,
-                    str(e)[:120],
+                observe(
+                    "equipment",
+                    "hash_image_bomb_rejected",
+                    status="warn",
+                    file=label,
+                    err=str(e)[:120],
                 )
                 return None
         except Exception:  # noqa: BLE001
@@ -1060,10 +1070,12 @@ def _extract_image_urls_from_page(
 
         page_content, status = fetch_text_safe(page_url, timeout=30, headers=headers)
         if page_content is None:
-            logger.warning(
-                "OBSERV equipment.page_blocked ssrf_or_fetch_fail status=%s url=%s",
-                status,
-                str(page_url)[:120],
+            observe_warn(
+                "equipment",
+                "page_blocked",
+                http_status=status,
+                url=str(page_url)[:120],
+                note="ssrf_or_fetch_fail; the page was not used",
             )
             return []
 
@@ -1404,12 +1416,14 @@ def _fuzzy_match_equipment(
         # vs "155-mm howitzer", ratio 0.93) is a DISTINCT piece of equipment — refusing the
         # merge here is the fix for the XChannel-8 equipment undercount (7 extracted collapsed
         # to 3 via fuzzy over-merge of different calibers). Loud so the near-miss is greppable.
-        logger.warning(
-            "OBSERV equipment.fuzzy_merge_blocked name=%r candidate=%r ratio=%.2f "
-            "reason=numeric_token_conflict — kept as DISTINCT equipment",
-            name,
-            best_match,
-            best_ratio,
+        observe_warn(
+            "equipment",
+            "fuzzy_merge_blocked",
+            name=name,
+            candidate=best_match,
+            ratio=round(best_ratio, 2),
+            reason="numeric_token_conflict",
+            note="kept as DISTINCT equipment",
         )
 
     return None
@@ -3724,11 +3738,13 @@ def _observe_equipment_items_dropped(extracted: int, persisted: int) -> None:
     """
     dropped = extracted - persisted
     if dropped > 0:
-        logger.warning(
-            "OBSERV equipment.items_dropped dropped=%d extracted=%d persisted=%d",
-            dropped,
-            extracted,
-            persisted,
+        observe(
+            "equipment",
+            "items_dropped",
+            status="warn",
+            dropped=dropped,
+            extracted=extracted,
+            persisted=persisted,
         )
 
 
@@ -4027,11 +4043,13 @@ def _observe_stub_backfill(records: Dict[str, Any], stubs: set, repaired: int) -
     left = sorted(
         records[e][0].name for e in stubs if not records[e][1].get("event_mentions")
     )
-    logger.info(
-        "OBSERV equipment.stub_backfill stubs=%d repaired=%d unplaced=%d",
-        len(stubs),
-        repaired,
-        len(left),
+    observe(
+        "equipment",
+        "stub_backfill",
+        status="ok",
+        stubs=len(stubs),
+        repaired=repaired,
+        unplaced=len(left),
     )
     if left:
         from src.utils.observe import observe_warn

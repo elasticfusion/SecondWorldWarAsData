@@ -13,7 +13,13 @@ from src.grok_client import BatchModeCollecting, GrokClient, for_chapter_book
 from src.json_schemas import SUPPLEMENTAL_SCHEMA
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error, observe_warn
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_info,
+    observe_warn,
+)
 from src.utils.prompt_loader import get_system_prompt
 
 logger = logging.getLogger(__name__)
@@ -498,10 +504,15 @@ _NOT_FROM_EXTRACTION = (
 def _drop_unowned_keys(material: Dict[str, Any]) -> None:
     dropped = [k for k in _NOT_FROM_EXTRACTION if material.pop(k, None) is not None]
     if dropped:
-        logger.warning(
-            "OBSERV supplemental.unowned_keys_dropped keys=%s status=warn - the extraction "
-            "answered fields it does not own; check the supplemental prompt",
-            ",".join(dropped),
+        observe(
+            "supplemental",
+            "unowned_keys_dropped",
+            status="warn",
+            keys=",".join(dropped),
+            note=(
+                "the extraction answered fields it does not own; check the "
+                "supplemental prompt"
+            ),
         )
 
 
@@ -964,10 +975,13 @@ def _append_locked(file_path: Path, new_subevents: list[Dict[str, Any]]) -> None
         to_add = [se for se in new_subevents if _dedup_key(se) not in existing_keys]
 
         if not to_add:
-            logger.info(
-                "OBSERV supplemental.append file=%s candidates=%d added=0 (all dupes)",
-                file_path.name,
-                len(new_subevents),
+            observe_info(
+                "supplemental",
+                "append",
+                file=file_path.name,
+                candidates=len(new_subevents),
+                added=0,
+                note="all dupes",
             )
             return
 
@@ -975,11 +989,13 @@ def _append_locked(file_path: Path, new_subevents: list[Dict[str, Any]]) -> None
         if not save(data):
             return  # refused by the guard (update_refused alerted): not added
 
-        logger.info(
-            "OBSERV supplemental.append file=%s candidates=%d added=%d",
-            file_path.name,
-            len(new_subevents),
-            len(to_add),
+        observe(
+            "supplemental",
+            "append",
+            status="ok",
+            file=file_path.name,
+            candidates=len(new_subevents),
+            added=len(to_add),
         )
 
 
@@ -1005,10 +1021,12 @@ def _load_parsed(parsed_file: Path) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(parsed_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        logger.warning(
-            "OBSERV supplemental.no_parsed_file file=%s err=%s: asked per sub-event",
-            parsed_file.name,
-            type(e).__name__,
+        observe_warn(
+            "supplemental",
+            "no_parsed_file",
+            file=parsed_file.name,
+            err=type(e).__name__,
+            note="asked per sub-event",
         )
         return None
     return data if isinstance(data, dict) else None
@@ -1491,11 +1509,12 @@ def extract_supplemental(
         event_data, endnote_texts, _load_parsed(parsed_file)
     )
     if not prompts:
-        logger.info(
-            "OBSERV supplemental.nothing_to_ask event=%s sub_events=%d: no sub-event "
-            "paragraph carries a note marker (or no sub-events)",
-            event_file.name,
-            len(event_data.get("Event", {}).get("Sub-events", [])),
+        observe_info(
+            "supplemental",
+            "nothing_to_ask",
+            event_=event_file.name,
+            sub_events=len(event_data.get("Event", {}).get("Sub-events", [])),
+            note="no sub-event paragraph carries a note marker (or no sub-events)",
         )
         return None
 
@@ -1545,13 +1564,16 @@ def extract_supplemental(
         )
         got, missed = locate_notes(sub_event_data, material, notes)
         located, unlocated = located + got, unlocated + missed
-    logger.info(
-        "OBSERV supplemental.notes_located file=%s located=%d unlocated=%d (unlocated: "
-        "several asked notes and none or more than one holds the item's title - its mention "
-        "cites only its sub-event)",
-        event_file.name,
-        located,
-        unlocated,
+    observe_info(
+        "supplemental",
+        "notes_located",
+        file=event_file.name,
+        located=located,
+        unlocated=unlocated,
+        note=(
+            "unlocated: several asked notes and none or more than one holds the item's title; "
+            "its mention cites only its sub-event"
+        ),
     )
     all_supplemental = generate_ulids(all_supplemental)
 
@@ -1601,14 +1623,15 @@ def _observe_supplemental_input(
             for s in subs
             if isinstance(s, dict)
         )
-        logger.info(
-            "OBSERV supplemental.input file=%s sub_events=%d with_refs=%d total_refs=%d "
-            "endnote_texts=%d",
-            event_file.name,
-            len(subs),
-            n_with_refs,
-            total_refs,
-            len(endnote_texts),
+        observe(
+            "supplemental",
+            "input",
+            status="ok",
+            file=event_file.name,
+            sub_events=len(subs),
+            with_refs=n_with_refs,
+            total_refs=total_refs,
+            endnote_texts=len(endnote_texts),
         )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass
@@ -1645,27 +1668,30 @@ def _observe_supplemental_extract(
         )
         classes = _content_class_histogram(all_supplemental)
         dropped = max(0, len(prompts) - len(all_supplemental))
-        logger.info(
-            "OBSERV supplemental.extract file=%s prompts=%d responses=%d dropped=%d materials=%d "
-            "content_classes=%s",
-            event_file.name,
-            len(prompts),
-            len(all_supplemental),
-            dropped,
-            mat_total,
-            classes,
+        observe(
+            "supplemental",
+            "extract",
+            status="ok",
+            file=event_file.name,
+            prompts=len(prompts),
+            responses=len(all_supplemental),
+            dropped=dropped,
+            materials=mat_total,
+            content_classes=classes,
         )
         # A dropped sub-event = _extract_with_retry returned None (validation error / exhausted
         # retries) and its supplemental/bibliography was silently discarded. Make it LOUD so a
         # prompt↔schema drift (the 2026-10-24 class) can't hide as a quiet gap between prompts and
         # responses.
         if dropped > 0:
-            logger.warning(
-                "OBSERV supplemental.anomaly file=%s: %d/%d sub-event(s) DROPPED "
-                "(validation error / retries exhausted — bibliography data lost; check prompt↔schema)",
-                event_file.name,
-                dropped,
-                len(prompts),
+            observe_anomaly(
+                "supplemental",
+                "subevents_dropped",
+                file=event_file.name,
+                dropped=dropped,
+                of=len(prompts),
+                note="sub-events failed validation or exhausted retries, so their bibliography "
+                "data is lost; check the prompt against the schema and re-run supplemental",
             )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass

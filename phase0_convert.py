@@ -37,7 +37,7 @@ from src.ingestion.text_converters import (
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("phase0_convert")
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_warn  # noqa: E402
 
 REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
 BUCKET = os.getenv("S3_BUCKET", "")
@@ -105,11 +105,14 @@ def _download_detect_convert(s3, key: str, book: str, ext: str, media: str) -> s
                 key,
                 verdict.reason,
             )
-            logger.warning(
-                "OBSERV phase0.rejected reason=media_mismatch book=%s key=%s detail=%s",
-                book,
-                key,
-                str(verdict.reason)[:120],
+            observe(
+                "phase0",
+                "rejected",
+                status="warn",
+                reason="media_mismatch",
+                book=book,
+                key=key,
+                detail=str(verdict.reason)[:120],
             )
             from src.ingestion.review_reject import reject_to_review
 
@@ -155,12 +158,14 @@ def _recover_or_offramp(s3, key: str, book: str, exc: Exception) -> str:
                 pass
     if markdown:
         return markdown
-    logger.warning(
-        "OBSERV phase0.error reason=convert_failed book=%s key=%s detail=%s "
-        "(Grok MD-correction could not recover; off-ramp to review)",
-        book,
-        key,
-        str(exc)[:120],
+    observe_warn(
+        "phase0",
+        "error",
+        reason="convert_failed",
+        book=book,
+        key=key,
+        detail=str(exc)[:120],
+        note="Grok MD-correction could not recover; off-ramp to review",
     )
     from src.ingestion.review_reject import reject_to_review
 
@@ -249,12 +254,14 @@ def _write_chapter_structure(s3, key: str, book: str, markdown: str) -> str:
 
     tag_source_cold(s3, BUCKET, key)
     logger.info("Converted %s -> %s (%d chars)", key, content_key, len(markdown))
-    logger.info(
-        "OBSERV phase0.converted book=%s chars=%d key=%s content_key=%s",
-        book,
-        len(markdown),
-        key,
-        content_key,
+    observe(
+        "phase0",
+        "converted",
+        status="ok",
+        book=book,
+        chars=len(markdown),
+        key=key,
+        content_key=content_key,
     )
     return content_key
 
@@ -274,8 +281,13 @@ def convert_key(key: str) -> str:
     media = _EXT_MEDIA.get(ext)
     if not media:
         logger.warning("Unsupported convert extension %s (%s) — skipping", ext, key)
-        logger.info(
-            "OBSERV phase0.skipped reason=unsupported_ext ext=%s key=%s", ext, key
+        observe(
+            "phase0",
+            "skipped",
+            status="ok",
+            reason="unsupported_ext",
+            ext=ext,
+            key=key,
         )
         return ""
 
@@ -289,11 +301,14 @@ def convert_key(key: str) -> str:
         # A malformed/zip-bomb/ClientError upload (or any other unexpected error)
         # must NOT crash the task — off-ramp to needs-review and return ''.
         logger.error("Convert crashed for %s (%s) — off-ramping to review", key, exc)
-        logger.warning(
-            "OBSERV phase0.error reason=convert_error book=%s key=%s detail=%s",
-            book,
-            key,
-            str(exc)[:160],
+        observe(
+            "phase0",
+            "error",
+            status="warn",
+            reason="convert_error",
+            book=book,
+            key=key,
+            detail=str(exc)[:160],
         )
         try:
             from src.ingestion.review_reject import reject_to_review

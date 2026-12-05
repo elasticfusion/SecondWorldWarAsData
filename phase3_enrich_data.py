@@ -23,6 +23,7 @@ from src.schemas.entity_registry import PHASE3_COUNTED_ENTITY_DIRS
 from src.utils.batch_pending import Pending
 from src.utils.config import load_config
 from src.utils.logger import setup_logging
+from src.utils.observe import observe, observe_anomaly, observe_error, observe_warn
 from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
@@ -79,10 +80,12 @@ def _update_lock_status(status: str) -> None:
                 "Phase 3 lock %s is not held: status '%s' not recorded", key, status
             )
             return
-        logger.warning(
-            "OBSERV phase3.lock_status_failed status=warn err=%s - the lock row shows a stale "
-            "step; check DynamoDB access",
-            type(e).__name__,
+        observe(
+            "phase3",
+            "lock_status_failed",
+            status="warn",
+            err=type(e).__name__,
+            note="the lock row shows a stale step; check DynamoDB access",
         )
 
 
@@ -185,11 +188,13 @@ def _geocode_late_places(args, grok_client, source_stats) -> int:
     """
     first = source_stats.get("geocode") or {}
     if first.get("status") != "ok" or first.get("errors"):
-        logger.info(
-            "OBSERV geocode.late_pass_skipped step3_status=%s step3_errors=%s - places created "
-            "after step 3 are geocoded on the next run",
-            first.get("status"),
-            first.get("errors", 0),
+        observe(
+            "geocode",
+            "late_pass_skipped",
+            status="ok",
+            step3_status=first.get("status"),
+            step3_errors=first.get("errors", 0),
+            note="places created after step 3 are geocoded on the next run",
         )
         return 0
     logger.info("[phase3] Geocoding places created after step 3")
@@ -242,28 +247,36 @@ def _geocode_places(args, grok_client, source_stats, stat: str) -> int:
         )
         # Q2 coverage observability: canonical machine-parseable rollup + anomalies (geocoder
         # service down = 0-of-N; a high error rate signals a degraded cascade).
-        logger.info(
-            "OBSERV geocode.summary pass=%s attempted=%d geocoded=%d not_found=%d low_conf=%d "
-            "errors=%d",
-            stat,
-            geo_report.attempted,
-            geo_report.geocoded,
-            geo_report.not_found,
-            geo_report.low_confidence,
-            geo_report.errors,
+        observe(
+            "geocode",
+            "summary",
+            status="ok",
+            pass_=stat,
+            attempted=geo_report.attempted,
+            geocoded=geo_report.geocoded,
+            not_found=geo_report.not_found,
+            low_conf=geo_report.low_confidence,
+            errors=geo_report.errors,
         )
         if geo_report.attempted > 0 and geo_report.geocoded == 0:
-            logger.warning(
-                "OBSERV geocode.anomaly 0-of-%d geocoded (geocoder cascade unreachable?)",
-                geo_report.attempted,
+            observe_anomaly(
+                "geocode",
+                "zero_geocoded",
+                attempted=geo_report.attempted,
+                geocoded=0,
+                note="every place failed to geocode; the geocoder cascade is likely unreachable. "
+                "Check the geocoder logs, then re-run phase 3 (the places stay un-geocoded)",
             )
         elif geo_report.errors and geo_report.errors >= max(
             1, geo_report.attempted // 2
         ):
-            logger.warning(
-                "OBSERV geocode.anomaly high-error-rate errors=%d of attempted=%d",
-                geo_report.errors,
-                geo_report.attempted,
+            observe_anomaly(
+                "geocode",
+                "high_error_rate",
+                errors=geo_report.errors,
+                attempted=geo_report.attempted,
+                note="at least half the geocoding attempts errored; check the geocoder logs, "
+                "then re-run phase 3 (errored places are retried)",
             )
         source_stats[stat] = {
             "enriched": _stat_enriched(source_stats, stat) + geo_report.geocoded,
@@ -343,10 +356,15 @@ def _openserp_fill_decision(args, config) -> str:
             try:
                 decision = decide(args.output_dir, book, run, config, args.max_items)
             except Exception as e:  # noqa: BLE001 - the steps search by themselves
-                logger.warning(
-                    "OBSERV phase3.openserp_fill_unavailable err=%s status=warn - Phase 3 sends "
-                    "its OpenSERP searches itself (slower). Check the task's DynamoDB/SQS access",
-                    type(e).__name__,
+                observe(
+                    "phase3",
+                    "openserp_fill_unavailable",
+                    status="warn",
+                    err=type(e).__name__,
+                    note=(
+                        "Phase 3 sends its OpenSERP searches itself (slower). Check "
+                        "the task's DynamoDB/SQS access"
+                    ),
                 )
         _OPENSERP_FILL["decision"] = decision
     return _OPENSERP_FILL["decision"]
@@ -377,12 +395,17 @@ def _hand_off_to_workers(args, config, enriched: int, source_stats: dict):
         return None
     from src.utils.batch_rounds import HANDED_OFF_EXIT
 
-    logger.info(
-        "OBSERV phase3.handed_to_openserp_workers book=%s errored=%s pending=%s status=ok - "
-        "the run resumes when the workers have searched; these steps run again then",
-        _fill_book(),
-        ",".join(_sources_with(source_stats, "error")) or "-",
-        ",".join(_sources_with(source_stats, "pending")) or "-",
+    observe(
+        "phase3",
+        "handed_to_openserp_workers",
+        status="ok",
+        book=_fill_book(),
+        errored=(",".join(_sources_with(source_stats, "error")) or "-"),
+        pending=(",".join(_sources_with(source_stats, "pending")) or "-"),
+        note=(
+            "the run resumes when the workers have searched; these steps run again "
+            "then"
+        ),
     )
     _results_note(args, enriched, source_stats, pending_drain=_fill_book())
     return HANDED_OFF_EXIT
@@ -484,10 +507,11 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
     except (
         Exception
     ) as e:  # noqa: BLE001 - a scaffolding failure must not abort the phase
-        logger.warning(
-            "OBSERV phase3.openserp_skipped reason=%s status=warn "
-            "(import/reset failed — OpenSERP enrichment group skipped)",
-            type(e).__name__,
+        observe_warn(
+            "phase3",
+            "openserp_skipped",
+            reason=type(e).__name__,
+            note="import/reset failed, OpenSERP enrichment group skipped; fix the import error",
         )
         return 0
     openserp_url = config.get("external_maps", {}).get(
@@ -507,9 +531,11 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
     try:
         _write_openserp_metrics(args.output_dir)
     except Exception as e:  # noqa: BLE001 - metrics write must not abort the phase
-        logger.warning(
-            "OBSERV phase3.openserp_metrics_write_failed reason=%s status=warn",
-            type(e).__name__,
+        observe(
+            "phase3",
+            "openserp_metrics_write_failed",
+            status="warn",
+            reason=type(e).__name__,
         )
     return enriched
 
@@ -595,16 +621,21 @@ def _load_parsed_docs(out, unreadable_books=None) -> list:
             else:
                 docs.append(doc)
     except Exception as exc:  # noqa: BLE001
-        log.warning(
-            "OBSERV phase3.parsed_docs_scan_failed err=%s status=error",
-            type(exc).__name__,
+        observe_error(
+            "phase3",
+            "parsed_docs_scan_failed",
+            err=type(exc).__name__,
+            note="the parsed-docs scan raised, so the map-link and image-person steps run on no "
+            "documents; fix the error named in err and re-run phase 3",
         )
         return []
     if unreadable:
-        log.warning(
-            "OBSERV phase3.parsed_docs_load loaded=%d unreadable=%d status=warn",
-            len(docs),
-            unreadable,
+        observe(
+            "phase3",
+            "parsed_docs_load",
+            status="warn",
+            loaded=len(docs),
+            unreadable=unreadable,
         )
     if not docs:
         _warn_no_parsed_docs(out)
@@ -640,11 +671,14 @@ def _link_images_to_people(out, grok_client) -> int:
     if not docs:
         return 0
     summary = link_images_to_people(docs, out / "people", grok_client=grok_client)
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=image_person_link images=%d linked=%d skipped=%d status=ok",
-        summary.get("images", 0),
-        summary.get("linked", 0),
-        summary.get("skipped", 0),
+    observe(
+        "phase3",
+        "step",
+        status="ok",
+        name="image_person_link",
+        images=summary.get("images", 0),
+        linked=summary.get("linked", 0),
+        skipped=summary.get("skipped", 0),
     )
     return int(summary.get("linked", 0))
 
@@ -699,17 +733,18 @@ def _review_external_links(out, grok_client) -> int:
         )
         for k in totals:
             totals[k] += int((s or {}).get(k, 0))
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=link_asset_review links=%d enqueued=%d dropped=%d undecided=%d failed=%d anchors=%d "
-        "in_corpus=%d status=%s",
-        totals["links"],
-        totals["enqueued"],
-        totals["dropped"],
-        totals["undecided"],
-        totals["failed"],
-        totals["anchors"],
-        totals["in_corpus"],
-        "warn" if totals["failed"] else "ok",
+    observe(
+        "phase3",
+        "step",
+        status=("warn" if totals["failed"] else "ok"),
+        name="link_asset_review",
+        links=totals["links"],
+        enqueued=totals["enqueued"],
+        dropped=totals["dropped"],
+        undecided=totals["undecided"],
+        failed=totals["failed"],
+        anchors=totals["anchors"],
+        in_corpus=totals["in_corpus"],
     )
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return totals["enqueued"]
@@ -724,13 +759,15 @@ def _link_images_to_places(out, grok_client) -> int:
     if not docs:
         return 0
     summary = link_images_to_places(docs, out / "places", grok_client=grok_client)
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=image_place_link terrain=%d linked=%d created=%d skipped=%d "
-        "status=ok",
-        summary.get("terrain", 0),
-        summary.get("linked", 0),
-        summary.get("created", 0),
-        summary.get("skipped", 0),
+    observe(
+        "phase3",
+        "step",
+        status="ok",
+        name="image_place_link",
+        terrain=summary.get("terrain", 0),
+        linked=summary.get("linked", 0),
+        created=summary.get("created", 0),
+        skipped=summary.get("skipped", 0),
     )
     return int(summary.get("linked", 0))
 
@@ -761,14 +798,16 @@ def _process_intra_corpus_links(out) -> int:
 
     # the cited records whose work we hold say so; a stale mark is cleared only after a full read
     mark_held(out, links, clear_stale=not listing.get("partial"))
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=intra_corpus_links books=%d edges=%d anchors=%d cited=%d "
-        "volumes_pending=%d status=ok",
-        indexed,
-        totals["edges"],
-        totals["anchors"],
-        totals["cited"],
-        listing["pending"],
+    observe(
+        "phase3",
+        "step",
+        status="ok",
+        name="intra_corpus_links",
+        books=indexed,
+        edges=totals["edges"],
+        anchors=totals["anchors"],
+        cited=totals["cited"],
+        volumes_pending=listing["pending"],
     )
     return indexed
 
@@ -873,11 +912,15 @@ def _index_book(corpus_links, book: str, entry: dict) -> int:
     if not book:
         return 0
     if entry["error"]:
-        logger.warning(
-            "OBSERV corpus_links.book_skipped book=%r status=warn - a document's links could "
-            "not be read, so this book's citation index is not rewritten this run; see the "
-            "OBSERV intra_corpus.error line and fix the parsed document",
-            book[:80],
+        observe_warn(
+            "corpus_links",
+            "book_skipped",
+            book=book[:80],
+            note=(
+                "a document's links could not be read, so this book's citation index is not "
+                "rewritten this run; see the OBSERV intra_corpus.error line and fix the "
+                "parsed document"
+            ),
         )
         return 0
     corpus_links.record_book(
@@ -943,16 +986,18 @@ def _ingest_in_doc_map_links(out, grok_client, ext_config) -> int:
             )
             or {}
         )
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=in_doc_map_links docs=%d vision=%s links=%d read=%d "
-        "depicted=%d already=%d skipped=%d status=ok",
-        len(docs),
-        ("on" if read else "off(external_maps.recycle_in_doc_maps=false)"),
-        summary.get("links", 0),
-        summary.get("read", 0),
-        summary.get("depicted", 0),
-        summary.get("already", 0),
-        summary.get("skipped", 0),
+    observe(
+        "phase3",
+        "step",
+        status="ok",
+        name="in_doc_map_links",
+        docs=len(docs),
+        vision=("on" if read else "off(external_maps.recycle_in_doc_maps=false)"),
+        links=summary.get("links", 0),
+        read=summary.get("read", 0),
+        depicted=summary.get("depicted", 0),
+        already=summary.get("already", 0),
+        skipped=summary.get("skipped", 0),
     )
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return int(summary.get("read", 0))
@@ -1096,12 +1141,18 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
         from src.enrichment.bibliography_resolver import resolve_bibliography_dir
 
         resolve_config = _bibliography_resolve_config(config)
-        total_enriched += _run_step(
-            "bibliography_resolve",
-            lambda: resolve_bibliography_dir(
-                bib_dir, grok_client, resolve_config, max_items=args.max_items
-            ).get("resolved", 0),
-        )
+        resolve_stats: dict = {}
+
+        def _resolve_bib() -> int:
+            resolve_stats.update(
+                resolve_bibliography_dir(
+                    bib_dir, grok_client, resolve_config, max_items=args.max_items
+                )
+            )
+            return resolve_stats.get("resolved", 0)
+
+        total_enriched += _run_step("bibliography_resolve", _resolve_bib)
+        _note_resolve_stats(source_stats, "bibliography_resolve", resolve_stats)
         # D37-4: exact matches are downloaded and kept; a small one is ingested at once
         from src.enrichment import exact_download
 
@@ -1305,11 +1356,12 @@ def _run_batch_rounds(
     grok_client._batch_collector = None
     waiting = _sources_with(source_stats, "pending")
     if waiting:
-        logger.error(
-            "OBSERV phase3.steps_pending steps=%s status=error - these steps still had requests "
-            "set aside after the last round (see the set-aside alert); their records are not "
-            "stamped and the next run asks again",
-            ",".join(waiting),
+        observe_error(
+            "phase3",
+            "steps_pending",
+            steps=",".join(waiting),
+            note="these steps still had requests set aside after the last round (see the "
+            "set-aside alert); their records are not stamped and the next run asks again",
         )
     return enriched, None
 
@@ -1537,6 +1589,33 @@ class _StepLogTally(logging.Handler):
             self.errors += 1
         else:
             self.warnings += 1
+
+
+RESOLVE_STAT_KEYS = ("errors", "backend_down", "not_found", "queued", "pending")
+
+
+def _note_resolve_stats(source_stats: dict, name: str, stats: dict) -> None:
+    """Keep the bibliography resolver's failure counts next to the step's resolved count (a count
+    alone hides a run that lost citations) and alert, from the step, when any citation errored:
+    its record is retried next run, so the step stays ok (record failures do not fail a step,
+    owner 2026-11-18), but the run's results name the loss. Nothing to note if the step raised
+    (its error is already the step's status) or queued for the batch."""
+    entry = source_stats.get(name)
+    if not stats or not isinstance(entry, dict) or entry.get("status") != "ok":
+        return
+    entry.update({k: int(stats.get(k, 0)) for k in RESOLVE_STAT_KEYS})
+    if entry["errors"] > 0:
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "phase3",
+            "bibliography_resolve_errors",
+            escalate=False,  # bibliography.resolve_anomaly already alerted the operator
+            errors=entry["errors"],
+            resolved=entry.get("enriched", 0),
+            note="citations were lost in this step (see the bib.resolve_failed lines); they "
+            "are retried next run, fix the cause if they repeat",
+        )
 
 
 def _step_count(result) -> Tuple[int, str]:

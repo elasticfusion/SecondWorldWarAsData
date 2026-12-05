@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from src.grok_client import BatchModeCollecting
 from src.utils.url_hygiene import scrub
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -113,8 +114,11 @@ def _ask(
     except BatchModeCollecting:
         raise
     except Exception as e:  # noqa: BLE001 - undecided, not a rejection
-        logger.warning(
-            "OBSERV nara_vision.ask_failed err=%s status=warn", type(e).__name__
+        observe(
+            "nara_vision",
+            "ask_failed",
+            status="warn",
+            err=type(e).__name__,
         )
         answer = None
     verdict, reason = _verdict(answer)
@@ -162,10 +166,12 @@ def check_scans(
     reason = "; ".join(
         f"page {p['page']}: {p['verdict']} - {p['reason']}" for p in checked
     )
-    logger.info(
-        "OBSERV nara_vision.checked verdict=%s pages=%d %s",
-        verdict,
-        len(checked),
-        ",".join(p["verdict"] for p in checked),
+    observe(
+        "nara_vision",
+        "checked",
+        status="ok",
+        verdict=verdict,
+        pages=len(checked),
+        page_verdicts=",".join(p["verdict"] for p in checked),
     )
     return {"verdict": verdict, "reason": reason[:600], "pages": checked}

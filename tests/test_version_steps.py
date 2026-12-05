@@ -259,6 +259,6 @@ def test_say_unusable_is_one_actionable_line(caplog):
         )
     (rec,) = caplog.records
     msg = rec.getMessage()
-    assert "OBSERV schema.not_usable entity=bibliography" in msg
-    assert "status=invalid detail=title type" in msg and "fix the field named" in msg
+    assert "OBSERV schema.not_usable status=warn entity=bibliography" in msg
+    assert "verdict=invalid detail=title_type" in msg and "fix the field named" in msg
     assert "\n" not in msg

@@ -86,6 +86,9 @@ def searches(monkeypatch):
 def test_a_message_that_is_not_a_search_message_is_deleted_unsearched(
     searches, body, caplog
 ):
+    from src.utils.observe import reset_counted_warnings
+
+    reset_counted_warnings()  # counted warns fire on the first occurrence of a key
     sent, _ = searches
     assert w.process_message(body, "http://serp") == "skip"
     assert sent == []
@@ -100,7 +103,8 @@ def test_the_worker_sends_each_search_as_planned(searches, caplog):
     assert w.process_message(body, "http://serp") == "done"
     assert sent == [("q one", False, 0, 5), ("q two", True, 0, 5), ("q", False, 10, 5)]
     assert (
-        "OBSERV openserp_worker.searched type=people searches=3 failed=0" in caplog.text
+        "OBSERV openserp_worker.searched status=ok type=people searches=3 failed=0"
+        in caplog.text
     )
 
 
@@ -108,7 +112,7 @@ def test_some_failed_searches_still_finish_the_message(searches, caplog):
     _, statuses = searches
     statuses["q one"] = "error"
     assert w.process_message(_body(), "http://serp") == "done"  # Phase 3 sends that one
-    assert "failed=1 status=warn" in caplog.text
+    assert "OBSERV openserp_worker.searched status=warn" in caplog.text
 
 
 def test_every_search_failing_with_openserp_down_defers_the_message(

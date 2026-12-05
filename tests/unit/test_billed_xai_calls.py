@@ -420,7 +420,7 @@ def test_each_billed_call_is_logged(ledger, caplog):
     with caplog.at_level("INFO"), mock.patch("requests.post", return_value=_ok(500)):
         _chat(config=_ON)
     assert (
-        "credit_gate.billed_call what=t" in caplog.text
+        "credit_gate.billed_call status=ok http_status=500 what=t" in caplog.text
         and "released=True" in caplog.text
     )
 

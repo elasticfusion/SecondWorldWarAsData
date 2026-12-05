@@ -26,18 +26,57 @@ logger = logging.getLogger(__name__)
 
 from src.utils.aws_clients import s3_and_bucket  # noqa: E402
 from src.utils.hashing import sha256_tagged
-from src.utils.observe import observe_error, observe_warn  # noqa: E402
+from src.utils.observe import (  # noqa: E402
+    observe_anomaly,
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+    observe,
+)
 from src.utils.record_lock import condition_failed  # noqa: E402
 
 
+class ReviewStoreUnavailable(RuntimeError):
+    """AWS mode, but the cache table cannot be reached: the review queue is unreadable, which is
+    not the same as empty (and a local JSONL must never stand in for it)."""
+
+
 def _resolve_table(fp: Any) -> Any:
-    """The cache-table handle for the current runtime, or None (local/test). ``fp._table`` is the
-    one AWS-mode rule (``aws_clients.cache_table_or_none``: CACHE_TABLE, aws.enabled or a Lambda),
-    so the review Lambda and ECS resolve the same way. Fail-safe -> None."""
+    """The cache-table handle for the current runtime, or None (a local/test run).
+    ``fp._table`` is the one AWS-mode rule (``aws_clients.cache_table_or_none``: aws.enabled or a
+    Lambda/ECS task), so the review Lambda and ECS resolve the same way. In AWS mode a missing
+    table is never answered with the local JSONL (an empty queue that hides every real find):
+    it raises ``ReviewStoreUnavailable`` after an actionable alert."""
+    reason = ""
     try:
-        return fp._table()  # noqa: SLF001 - config-driven (ECS/CLI/test) resolution
-    except Exception:  # noqa: BLE001
+        table = fp._table()  # noqa: SLF001 - config-driven (ECS/CLI/test) resolution
+        if table is not None:
+            return table
+    except Exception as e:  # noqa: BLE001
+        reason = type(e).__name__
+    from src.utils.aws_clients import aws_mode
+    from src.utils.config import load_config
+
+    if not aws_mode(load_config()):
+        if reason:
+            observe_warn_counted(
+                "fetch_review",
+                "table_lookup_failed",
+                key=(reason,),
+                reason=reason,
+                note="the cache-table lookup raised in a local run, so the local JSONL is used; "
+                "check config.yaml (aws section) and CACHE_TABLE",
+            )
         return None
+    observe_error(
+        "fetch_review",
+        "store_unavailable",
+        reason=reason or "no table handle",
+        note="the URL-review queue lives in the DynamoDB cache table and it could not be "
+        "opened, so nothing was read or written (the local JSONL is NOT used in AWS mode). "
+        "Check CACHE_TABLE and the task/Lambda role's DynamoDB access, then retry",
+    )
+    raise ReviewStoreUnavailable(reason or "no cache table in AWS mode")
 
 
 def _load_events() -> List[Dict[str, Any]]:
@@ -63,7 +102,10 @@ def _load_events_counted() -> tuple[List[Dict[str, Any]], int]:
     """
     from src.utils import fetch_provenance as fp
 
-    table = _resolve_table(fp)
+    try:
+        table = _resolve_table(fp)
+    except ReviewStoreUnavailable:
+        return [], 1  # alerted in _resolve_table; the queue is unreadable, not empty
     if table is not None:
         return _load_events_dynamo(table, fp)
     return _load_events_local(fp)
@@ -101,7 +143,14 @@ def _load_events_dynamo(table: Any, fp: Any) -> tuple[List[Dict[str, Any]], int]
             kwargs["ExclusiveStartKey"] = lek
     except Exception as e:  # noqa: BLE001
         errors += 1
-        logger.debug("fetch_review dynamo scan skipped: %s", e)
+        observe_error(
+            "fetch_review",
+            "scan_failed",
+            reason=type(e).__name__,
+            note="the scan of the fetch-provenance items in the cache table failed, so the "
+            "review queue read as incomplete or empty. Check the role's dynamodb:Scan access "
+            "and table health, then reload the page",
+        )
     return out, errors
 
 
@@ -156,13 +205,74 @@ def list_pending() -> List[Dict[str, Any]]:
     return pending
 
 
+class AffirmedList(list):
+    """The affirmed finds (a plain list for every caller) plus ``load_errors``: how many loads
+    failed. A scan that failed looks like nothing affirmed; the count tells them apart.
+    """
+
+    load_errors: int = 0
+
+
 def list_affirmed() -> List[Dict[str, Any]]:
     """Affirmed finds NOT yet submitted to Phase 1 (review_status == affirmed). These accumulate as
     the reviewer approves individual URLs; submit_affirmed_batch() hands them to Phase 1 together.
-    """
+    The result is an ``AffirmedList``: ``.load_errors`` is the number of load failures, and an
+    alert is raised when it is above 0 (the list may then be incomplete)."""
     from src.utils import fetch_provenance as fp
 
-    return [e for e in _load_events() if e.get("review_status") == fp.AFFIRMED]
+    events, errors = _load_events_counted()
+    out = AffirmedList(e for e in events if e.get("review_status") == fp.AFFIRMED)
+    out.load_errors = errors
+    if errors > 0:
+        observe_error(
+            "fetch_review",
+            "affirmed_load_errors",
+            errors=errors,
+            found=len(out),
+            note="loading the approved finds failed, so the list may be missing approved "
+            "items (nothing was dropped from the store). Fix the cache-table access named in "
+            "the earlier fetch_review alert, then submit again",
+        )
+    return out
+
+
+def _status_not_stored(e: BaseException, status: str) -> None:
+    """A reviewer's decision was not stored: counted by error type, with what to do."""
+    observe_warn_counted(
+        "fetch_review",
+        "set_status_failed",
+        key=(type(e).__name__,),
+        reason=type(e).__name__,
+        new_status=status,
+        note="a reviewer's decision was not stored, so the find keeps its old status. "
+        "Retry it; if it repeats check the cache table access and the local review file",
+    )
+
+
+def _set_status_local(fp: Any, fetch_event_id: str, status: str) -> bool:
+    """Local JSONL: rewrite the matching line in place."""
+    import json
+
+    d: Path = fp._LOCAL_DIR  # noqa: SLF001
+    if not d.exists():
+        return False
+    updated = False
+    for jf in d.glob("*.jsonl"):
+        lines = jf.read_text(encoding="utf-8").splitlines()
+        out = []
+        changed = False
+        for line in lines:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("fetch_event_id") == fetch_event_id:
+                rec["review_status"] = status
+                changed = True
+            out.append(json.dumps(rec))
+        if changed:
+            jf.write_text("\n".join(out) + "\n", encoding="utf-8")
+            updated = True
+    return updated
 
 
 def set_review_status(fetch_event_id: str, status: str) -> bool:
@@ -184,29 +294,11 @@ def set_review_status(fetch_event_id: str, status: str) -> bool:
             rec["review_status"] = status
             table.put_item(Item={"cache_key": key, "response": json.dumps(rec)})
             return True
-        # Local JSONL: rewrite the matching line in place.
-        d: Path = fp._LOCAL_DIR  # noqa: SLF001
-        if not d.exists():
-            return False
-        updated = False
-        for jf in d.glob("*.jsonl"):
-            lines = jf.read_text(encoding="utf-8").splitlines()
-            out = []
-            changed = False
-            for line in lines:
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                if rec.get("fetch_event_id") == fetch_event_id:
-                    rec["review_status"] = status
-                    changed = True
-                out.append(json.dumps(rec))
-            if changed:
-                jf.write_text("\n".join(out) + "\n", encoding="utf-8")
-                updated = True
-        return updated
+        return _set_status_local(fp, fetch_event_id, status)
+    except ReviewStoreUnavailable:
+        return False  # alerted in _resolve_table
     except Exception as e:  # noqa: BLE001 - a review action must never crash
-        logger.debug("set_review_status skipped for %s: %s", fetch_event_id, e)
+        _status_not_stored(e, status)
         return False
 
 
@@ -216,10 +308,12 @@ def reject_fetch_find(fetch_event: Dict[str, Any]) -> bool:
 
     ok = set_review_status(fetch_event.get("fetch_event_id", ""), fp.REJECTED)
     if ok:
-        logger.info(
-            "OBSERV fetch_find.rejected provider=%s fetch_event_id=%s",
-            fetch_event.get("provider"),
-            fetch_event.get("fetch_event_id"),
+        observe(
+            "fetch_find",
+            "rejected",
+            status="ok",
+            provider=fetch_event.get("provider"),
+            fetch_event_id=fetch_event.get("fetch_event_id"),
         )
     return ok
 
@@ -274,16 +368,23 @@ def decide_exclude_scope(fetch_event: Dict[str, Any], grok_client: Any = None) -
         )
         # unusable twice -> the narrow, reversible URL scope (fail closed)
         scope = SCOPE_SITE if choice == "SITE" else SCOPE_URL
-        logger.info(
-            "OBSERV fetch_find.exclude_scope decided=%s source=grok url=%s",
-            scope,
-            url[:120],
+        observe(
+            "fetch_find",
+            "exclude_scope",
+            status="ok",
+            decided=scope,
+            source="grok",
+            url=url[:120],
         )
         return scope
     except Exception as e:  # noqa: BLE001 - fail closed to the narrow URL-only scope
-        logger.warning(
-            "OBSERV fetch_find.exclude_scope decided=url source=failclosed reason=%s",
-            str(e)[:80],
+        observe(
+            "fetch_find",
+            "exclude_scope",
+            status="warn",
+            decided="url",
+            source="failclosed",
+            reason=str(e)[:80],
         )
         return SCOPE_URL
 
@@ -315,13 +416,15 @@ def exclude_fetch_find(
             ok = False
     # In BOTH scopes, this specific find is done (won't resurface for review).
     rejected = reject_fetch_find(fetch_event)
-    logger.info(
-        "OBSERV fetch_find.excluded scope=%s host=%s provider=%s fetch_event_id=%s ok=%s",
-        scope,
-        host,
-        fetch_event.get("provider"),
-        fetch_event.get("fetch_event_id"),
-        ok and rejected,
+    observe(
+        "fetch_find",
+        "excluded",
+        status="ok",
+        scope_=scope,
+        host=host,
+        provider=fetch_event.get("provider"),
+        fetch_event_id=fetch_event.get("fetch_event_id"),
+        ok=(ok and rejected),
     )
     return {"scope": scope, "ok": bool(ok and rejected), "host": host}
 
@@ -345,12 +448,14 @@ def affirm_fetch_find(fetch_event: Dict[str, Any]) -> Optional[str]:
 
     fid = fetch_event.get("fetch_event_id") or ""
     if fid and set_review_status(fid, _fp.AFFIRMED):
-        logger.info(
-            "OBSERV fetch_find.affirmed provider=%s fetch_event_id=%s -> source_id=%s "
-            "(submitted to Phase 0 by the next affirmed batch)",
-            clean_for_log(fetch_event.get("provider"), 40),
-            clean_for_log(fid, 40),
-            find_source_id(fid),
+        observe(
+            "fetch_find",
+            "affirmed",
+            status="ok",
+            provider=clean_for_log(fetch_event.get("provider"), 40),
+            fetch_event_id=clean_for_log(fid, 40),
+            source_id=find_source_id(fid),
+            note="submitted to Phase 0 by the next affirmed batch",
         )
         return find_source_id(fid)
     observe_warn(
@@ -399,13 +504,14 @@ def _find_content_bytes(fetch_event: Dict[str, Any]) -> bytes:
     # No local file is read here: no writer puts a quarantine path on a fetch event, and a path
     # taken from a queue item would let a tampered item publish any file the Lambda can read.
     params = fetch_event.get("request_params") or {}
-    log = logger.warning if params.get("page_kept") is False else logger.info
-    log(
-        "OBSERV fetch_review.submitted_stub fetch_event_id=%s provider=%s - the find has no kept "
-        "page, so Phase 0 gets only its URL and summary. To ingest the page itself, upload it to "
-        "contentrepository/ by hand",
-        scrub(str(fetch_event.get("fetch_event_id", "")))[:40],
-        scrub(str(fetch_event.get("provider", "")))[:40],
+    observe(
+        "fetch_review",
+        "submitted_stub",
+        status="warn" if params.get("page_kept") is False else "ok",
+        fetch_event_id=scrub(str(fetch_event.get("fetch_event_id", "")))[:40],
+        provider=scrub(str(fetch_event.get("provider", "")))[:40],
+        note="the find has no kept page, so Phase 0 gets only its URL and summary. To ingest "
+        "the page itself, upload it to contentrepository/ by hand",
     )
     url = _html.escape(fetch_event.get("endpoint", ""))
     provider = _html.escape(str(fetch_event.get("provider", "")))
@@ -455,7 +561,10 @@ def _claim_content_hash(digest: str, source_id: str) -> str:
     """
     from src.utils import fetch_provenance as fp
 
-    table = _resolve_table(fp)
+    try:
+        table = _resolve_table(fp)
+    except ReviewStoreUnavailable:
+        return CLAIM_ERROR  # alerted there: proceed unclaimed (nothing to release)
     if table is None:
         return CLAIM_ERROR  # no registry: proceed, nothing claimed (nothing to release)
     try:
@@ -482,7 +591,14 @@ def _claim_content_hash(digest: str, source_id: str) -> str:
         # Transient/other error: fail-open (proceed) so dedup never blocks a real submit - but
         # nothing was claimed, so a failed write must not release (it could be a valid claim
         # an earlier run holds)
-        logger.debug("content-hash claim errored (fail-open): %s", e)
+        observe_warn_counted(
+            "content_hash",
+            "claim_failed",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            note="dedup skipped, the content may be ingested twice; check DynamoDB access to "
+            "the cache table",
+        )
         return CLAIM_ERROR
 
 
@@ -493,7 +609,10 @@ def release_content_hash(digest: str, source_id: str) -> None:
     alerted, since the content would be skipped for good."""
     from src.utils import fetch_provenance as fp
 
-    table = _resolve_table(fp)
+    try:
+        table = _resolve_table(fp)
+    except ReviewStoreUnavailable:
+        return  # alerted there
     if table is None:
         return
     try:
@@ -502,11 +621,13 @@ def release_content_hash(digest: str, source_id: str) -> None:
             ConditionExpression="source_id = :s",
             ExpressionAttributeValues={":s": source_id},
         )
-        logger.info(
-            "OBSERV content_hash.released source=%s %s status=ok - not stored, so the next "
-            "run may submit it again",
-            source_id,
-            digest[:20],
+        observe(
+            "content_hash",
+            "released",
+            status="ok",
+            source=source_id,
+            digest=digest[:20],
+            note="not stored, so the next run may submit it again",
         )
     except Exception as e:  # noqa: BLE001
         if condition_failed(e):
@@ -564,11 +685,13 @@ def _submit_one_find(
         # gives the claim back (task 1.6), so the find is not skipped as a duplicate later
         with claimed_content(digest, source_id) as new:
             if not new:
-                logger.info(
-                    "OBSERV fetch_find.batch_submit.deduped fetch_event_id=%s %s "
-                    "— identical content already submitted; skipping re-ingestion",
-                    fid,
-                    digest[:20],
+                observe(
+                    "fetch_find",
+                    "batch_submit.deduped",
+                    status="ok",
+                    fetch_event_id=fid,
+                    digest=digest[:20],
+                    note="identical content already submitted; skipping re-ingestion",
                 )
                 set_review_status(
                     fid, fp.SUBMITTED
@@ -647,6 +770,18 @@ def _submit_download(
         result["skipped"] += 1
 
 
+def _alert_submit_not_attempted(load_errors: int) -> None:
+    """Nothing is submitted because the approved finds could not be read (not an empty queue)."""
+    observe_error(
+        "fetch_review",
+        "submit_not_attempted",
+        errors=load_errors,
+        note="nothing was submitted because the approved finds could not be read (this is "
+        "not an empty queue). Fix the cache-table access in the earlier fetch_review "
+        "alert and press submit again",
+    )
+
+
 def submit_affirmed_batch() -> Dict[str, Any]:
     """BATCH-submit all AFFIRMED-not-yet-submitted finds to Phase 1 in ONE shot.
 
@@ -662,15 +797,30 @@ def submit_affirmed_batch() -> Dict[str, Any]:
     from src.utils import fetch_provenance as fp
 
     # a find that becomes a record (a map, D17) is not a document: map_finds imports it
-    affirmed = [f for f in list_affirmed() if f.get("provider") not in fp.RECORD_FINDS]
+    listed = list_affirmed()
+    load_errors = int(getattr(listed, "load_errors", 0) or 0)
+    affirmed = [f for f in listed if f.get("provider") not in fp.RECORD_FINDS]
     result: Dict[str, Any] = {
         "submitted": 0,
         "source_ids": [],
         "skipped": 0,
         "deduped": 0,
     }
+    if load_errors:
+        result["load_errors"] = (
+            load_errors  # the caller must not read this as "all done"
+        )
+        if not affirmed:
+            _alert_submit_not_attempted(load_errors)
+            return result
     if not affirmed:
-        logger.info("OBSERV fetch_find.batch_submit affirmed=0 — nothing to submit")
+        observe(
+            "fetch_find",
+            "batch_submit",
+            status="ok",
+            affirmed="0",
+            note="nothing to submit",
+        )
         return result
 
     client, bucket = _s3_client_and_bucket()
@@ -682,20 +832,25 @@ def submit_affirmed_batch() -> Dict[str, Any]:
     for find in affirmed:
         _submit_one_find(find, client, bucket, result)
 
-    logger.info(
-        "OBSERV fetch_find.batch_submit.summary affirmed=%d submitted=%d deduped=%d skipped=%d "
-        "bucket=%s front_door=content-uploaded launches=1",
-        len(affirmed),
-        result["submitted"],
-        result["deduped"],
-        result["skipped"],
-        bucket,
+    observe(
+        "fetch_find",
+        "batch_submit.summary",
+        status="ok",
+        affirmed=len(affirmed),
+        submitted=result["submitted"],
+        deduped=result["deduped"],
+        skipped=result["skipped"],
+        bucket=bucket,
+        front_door="content-uploaded",
+        launches="1",
     )
     if result["skipped"]:
-        logger.warning(
-            "OBSERV fetch_find.batch_submit.anomaly %d-of-%d affirmed find(s) failed to submit "
-            "(see prior warnings) — they remain AFFIRMED for the next batch",
-            result["skipped"],
-            len(affirmed),
+        observe_anomaly(
+            "fetch_find.batch_submit",
+            "submit_failed",
+            failed=result["skipped"],
+            of=len(affirmed),
+            note="affirmed find(s) failed to submit (see the prior warnings); they remain "
+            "AFFIRMED and go in the next batch. Fix the cause named in those warnings",
         )
     return result

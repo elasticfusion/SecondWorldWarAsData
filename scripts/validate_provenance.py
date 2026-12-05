@@ -83,6 +83,7 @@ from src.utils.quote_match import (  # noqa: E402
     normalize,
     too_short,
 )
+from src.utils.observe import observe  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,10 @@ class Book:
     degraded: set = field(default_factory=set)  # Sub-eventIDs with no source paragraphs
     # Sub-eventID -> the note numbers it cites (Footnote_References / Endnote_References)
     cited_notes: Dict[str, set] = field(default_factory=dict)
+    # EventID -> the event file that registered it (to compare a duplicate against)
+    event_files: Dict[str, Path] = field(default_factory=dict)
+    # chapters NOT validated (their mentions are skipped): level, file, reason + how to fix it
+    skipped: List[Dict[str, str]] = field(default_factory=list)
 
 
 def _notes(
@@ -176,6 +181,68 @@ def _note_sub_events(
     return index, owned
 
 
+def _same_bytes(a: Path, b: Path) -> bool:
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def _skip_unreadable(
+    book: Book, ev_file: Path, parsed_stem: str, event_ok: bool
+) -> None:
+    """Record a chapter that cannot be validated (its mentions are skipped) as a HARD finding."""
+    observe(
+        "provenance",
+        "chapter_unreadable",
+        status="warn",
+        book=book.slug,
+        file=ev_file.name,
+    )
+    if event_ok:
+        fix = f"repair or regenerate {parsed_stem}-parsed.json (a JSON object), then rerun"
+    else:
+        fix = f"repair or regenerate {ev_file.name} (a JSON object with an 'Event'), then rerun"
+    book.skipped.append(
+        {
+            "level": HARD,
+            "file": ev_file.name,
+            "reason": "chapter unreadable: its mentions are not validated",
+            "fix": fix,
+        }
+    )
+
+
+def _skip_duplicate(book: Book, ev_file: Path, event_id: str) -> None:
+    """A second event file with a known EventID is not validated: WARN if byte-identical, else HARD."""
+    first = book.event_files[event_id]
+    same = _same_bytes(first, ev_file)
+    observe(
+        "provenance",
+        "duplicate_event_id",
+        status="warn" if same else "error",
+        escalate=False,  # the gate reports the matching P2-SRC finding (with its fix)
+        book=book.slug,
+        file=ev_file.name,
+        EventID=event_id,
+        note="two event files share an EventID; the later one is not validated",
+    )
+    book.skipped.append(
+        {
+            "level": WARN if same else HARD,
+            "file": ev_file.name,
+            "reason": f"duplicate EventID {event_id} of {first.name}"
+            + (" (byte-identical)" if same else " (content differs): not validated"),
+            "fix": (
+                f"delete {ev_file.name}"
+                if same
+                else f"give {ev_file.name} or {first.name} its own EventID "
+                "(or delete the stale one), then rerun"
+            ),
+        }
+    )
+
+
 def _add_chapter(book: Book, folder: Path, ev_file: Path) -> None:
     stem = ev_file.name[: -len("-event.json")]
     notes_event = stem.endswith("-notes")
@@ -183,20 +250,13 @@ def _add_chapter(book: Book, folder: Path, ev_file: Path) -> None:
     event, parsed = load_json(ev_file), load_json(folder / f"{parsed_stem}-parsed.json")
     ev = event.get("Event") if isinstance(event, dict) else None
     if not isinstance(ev, dict) or not isinstance(parsed, dict):
-        logger.warning(
-            "OBSERV provenance.chapter_unreadable book=%s file=%s", book.slug, stem
-        )
+        _skip_unreadable(book, ev_file, parsed_stem, isinstance(ev, dict))
         return
     event_id = str(ev.get("EventID"))
     if event_id in book.chapters:
-        logger.warning(
-            "OBSERV provenance.duplicate_event_id status=warn book=%s file=%s EventID=%s "
-            "(two event files share an EventID; the later one is not validated)",
-            book.slug,
-            stem,
-            event_id,
-        )
+        _skip_duplicate(book, ev_file, event_id)
         return
+    book.event_files[event_id] = ev_file
     index = build_index(parsed.get("paragraphs") or [])
     if notes_event:
         extra, owned = _note_sub_events(ev, start=0)
@@ -600,6 +660,14 @@ def validate(root: Path, slug: str, phase: str = "2") -> Findings:
     """Every check for ``phase`` over one book's records. Never raises on a bad record."""
     f = Findings(slug, phase)
     book = load_book(Path(root), slug)
+    for sk in book.skipped:  # a skipped chapter must never let the book PASS silently
+        f.add(
+            sk["level"],
+            "P2-SRC",
+            f"content/{slug}/{sk['file']}",
+            sk["reason"],
+            fix=sk["fix"],
+        )
     if not book.chapters:
         f.add(
             HARD,

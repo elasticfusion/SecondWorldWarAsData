@@ -13,7 +13,7 @@ def test_phase0_skipped_unsupported_ext(caplog):
     with caplog.at_level(logging.INFO, logger="phase0_convert"):
         out = P0.convert_key("contentrepository/Book/thing.xyz")  # unsupported ext
     assert out == ""
-    assert "OBSERV phase0.skipped reason=unsupported_ext" in caplog.text
+    assert "OBSERV phase0.skipped status=ok reason=unsupported_ext" in caplog.text
 
 
 def test_phase0_main_no_key(caplog, monkeypatch):
@@ -41,7 +41,7 @@ def test_phase1_observe_book_parsed(tmp_path, caplog):
         P1._observe_phase1_book(
             "USA-E-XChannel-8", [object()], bo, logging.getLogger(P1.__name__)
         )
-    assert "OBSERV phase1.parsed book=USA-E-XChannel-8" in caplog.text
+    assert "OBSERV phase1.parsed status=ok book=USA-E-XChannel-8" in caplog.text
     assert "paragraphs=263" in caplog.text
 
 
@@ -54,4 +54,7 @@ def test_phase1_observe_book_skipped_zero(tmp_path, caplog):
         P1._observe_phase1_book(
             "EmptyBook", [object()], bo, logging.getLogger(P1.__name__)
         )
-    assert "OBSERV phase1.skipped book=EmptyBook reason=no_parsed_output" in caplog.text
+    assert (
+        "OBSERV phase1.skipped status=warn book=EmptyBook reason=no_parsed_output"
+        in caplog.text
+    )

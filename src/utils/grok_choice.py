@@ -14,6 +14,8 @@ import logging
 import re
 from typing import Any, Callable, Optional, Sequence
 
+from src.utils.observe import observe
+
 logger = logging.getLogger(__name__)
 
 _FIRST_WORD = re.compile(r"[^A-Z]*([A-Z]+)")
@@ -63,14 +65,15 @@ def ask_choice(
         word = first_word(ask())
         if word in choices:
             return word
-        logger.warning(
-            "OBSERV grok.unusable_verdict what=%s attempt=%d got=%r status=warn - not one of %s; "
-            "%s",
-            what,
-            attempt,
-            word[:20],
-            "/".join(choices),
-            (
+        observe(
+            "grok",
+            "unusable_verdict",
+            status="warn",
+            what=what,
+            attempt=attempt,
+            got=word[:20],
+            note=f"not one of {'/'.join(choices)}; "
+            + (
                 "asked again"
                 if attempt == 1 and evict and reask
                 else "the caller's safe default applies"

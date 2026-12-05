@@ -44,7 +44,7 @@ from typing import Any, List, Optional, Tuple
 from src.utils.ddb_scan import scan_prefix
 from src.utils.record_lock import condition_failed as _condition_failed
 
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -169,22 +169,26 @@ def runnable_books(
         table, kind, now, source_outage_retry_hours() * 3600
     )
     if held:
-        logger.info(
-            "OBSERV queue.deferred_held kind=%s books=%s status=ok - resume each with `%s <book>`",
-            kind,
-            ",".join(held),
-            RESUME_COMMAND,
+        observe(
+            "queue",
+            "deferred_held",
+            status="ok",
+            kind=kind,
+            books=",".join(held),
+            note=f"resume each with `{RESUME_COMMAND} <book>`",
         )
         remind_held(table, kind, held, now)
     wait = int(retry_minutes * 60 - (now - newest_auto)) if newest_auto else 0
     if wait > 0 and runnable:
-        logger.info(
-            "OBSERV queue.hold kind=%s cause=%s books=%d retry_in_s=%d status=ok - every book "
-            "waits; the next reconcile after that retries",
-            kind,
-            auto_cause,
-            len(runnable),
-            wait,
+        observe(
+            "queue",
+            "hold",
+            status="ok",
+            kind=kind,
+            cause=auto_cause,
+            books=len(runnable),
+            retry_in_s=wait,
+            note="every book waits; the next reconcile after that retries",
         )
         return []
     return runnable
@@ -226,8 +230,11 @@ def remind_held(
             alert_window.release(table, key)
         return bool(sent)
     except Exception as e:  # noqa: BLE001 - a reminder must never stop the reconcile
-        logger.warning(
-            "OBSERV queue.held_reminder_failed err=%s status=warn", type(e).__name__
+        observe(
+            "queue",
+            "held_reminder_failed",
+            status="warn",
+            err=type(e).__name__,
         )
         return False
 

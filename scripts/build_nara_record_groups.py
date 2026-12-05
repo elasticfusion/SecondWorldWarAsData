@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils.clock import utc_today_iso  # noqa: E402  (after the sys.path insert)
+from src.utils.observe import observe  # noqa: E402
 
 logger = logging.getLogger("build_nara_record_groups")
 
@@ -140,11 +141,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=100),
         encoding="utf-8",
     )
-    logger.info(
-        "OBSERV nara_record_groups.built groups=%d patterns=%d out=%s",
-        len(groups),
-        len(patterns),
-        out,
+    observe(
+        "nara_record_groups",
+        "built",
+        status="ok",
+        groups=len(groups),
+        patterns=len(patterns),
+        out=out,
     )
     return 0
 

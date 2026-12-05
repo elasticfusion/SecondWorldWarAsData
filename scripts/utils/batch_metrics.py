@@ -41,6 +41,8 @@ from typing import Any, Dict, List, Optional
 # runs standalone (python scripts/utils/batch_metrics.py): src/ is importable from the repo root
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from src.utils.observe import observe_info  # noqa: E402
+
 logger = logging.getLogger("batch_metrics")
 
 
@@ -279,17 +281,17 @@ def main() -> None:
         # One OBSERV line for log-based tracking (consistent with the pipeline's OBSERV schema).
         ds = d.get("duration_seconds", {}) if "error" not in d else {}
         r = a.get("requests", {}) if "error" not in a else {}
-        logger.info(
-            "OBSERV batch.stats n_batches=%s req_total=%s success_rate=%s "
-            "dur_avg_s=%s dur_p50_s=%s dur_p95_s=%s timing_cov=%s/%s",
-            a.get("n_batches"),
-            r.get("total"),
-            r.get("success_rate"),
-            ds.get("avg"),
-            ds.get("p50"),
-            ds.get("p95"),
-            d.get("with_timing"),
-            d.get("jobs_total"),
+        observe_info(
+            "batch",
+            "stats",
+            n_batches=a.get("n_batches"),
+            req_total=r.get("total"),
+            success_rate=r.get("success_rate"),
+            dur_avg_s=ds.get("avg"),
+            dur_p50_s=ds.get("p50"),
+            dur_p95_s=ds.get("p95"),
+            timing_with=d.get("with_timing"),
+            timing_total=d.get("jobs_total"),
         )
 
 

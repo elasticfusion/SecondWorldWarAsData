@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -187,10 +188,13 @@ def plan_acquisition(
         # A RESOLVED entry with no registered fetcher is acquirable-in-principle but silently
         # never acquired. Raised DEBUG->WARNING + greppable so a whole source lacking a fetcher
         # (every resolved entry dropped from acquisition) is visible, not invisible.
-        logger.warning(
-            "OBSERV acquisition.no_target reason=no_fetcher source=%s bib_id=%s",
-            source,
-            str(entry.get("BibliographyID") or "unknown"),
+        observe(
+            "acquisition",
+            "no_target",
+            status="warn",
+            reason="no_fetcher",
+            source=source,
+            bib_id=str(entry.get("BibliographyID") or "unknown"),
         )
         return None
     try:
@@ -202,10 +206,13 @@ def plan_acquisition(
         # Fetcher ran but found nothing acquirable for a RESOLVED entry -> the resolution does
         # not translate into bytes. Keep returning None (unchanged), but make the dropped
         # acquisition loud + counted instead of a silent exit.
-        logger.warning(
-            "OBSERV acquisition.no_target reason=fetcher_empty source=%s bib_id=%s",
-            source,
-            str(entry.get("BibliographyID") or "unknown"),
+        observe(
+            "acquisition",
+            "no_target",
+            status="warn",
+            reason="fetcher_empty",
+            source=source,
+            bib_id=str(entry.get("BibliographyID") or "unknown"),
         )
         return None
     decision = acquisition_decision(

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from src.utils.clock import utc_today_iso
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +91,12 @@ def _extract_group_page(page_data: dict, title: str) -> Optional[dict]:
     if not any(kw in lower for kw in _GROUP_KEYWORDS):
         return None  # not a military unit/organization
     if not _in_wwii(extract):
-        logger.info(
-            "OBSERV groups_wikipedia.not_wwii title=%s: page does not place the unit in WWII",
-            title[:80],
+        observe(
+            "groups_wikipedia",
+            "not_wwii",
+            status="ok",
+            title=title[:80],
+            note="page does not place the unit in WWII; the next title variant is tried",
         )
         return None  # a same-named modern / other-war unit (the next title variant is tried)
 

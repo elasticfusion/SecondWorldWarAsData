@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.utils.clock import utc_now_iso
+from src.utils.observe import observe, observe_info
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +147,8 @@ def mark_held(
     bib_dir = Path(output_root) / "bibliography"
     noted = [k for k in links if (k.get("citing") or {}).get("reference_number")]
     if not noted and not clear_stale:
-        logger.info(
-            "OBSERV bibliography_corpus.marked matched=0 written=0 (no note links)"
+        observe_info(
+            "bibliography_corpus", "marked", matched=0, written=0, note="no note links"
         )
         return 0
     index, marked = _index(bib_dir)
@@ -185,11 +186,13 @@ def _update(
     try:
         ok = write_json_with_lock(f, rec, entity="bibliography")
     except Exception as e:  # noqa: BLE001 - one record must not stop the rest
-        logger.warning(
-            "OBSERV bibliography_corpus.write_error record=%s err=%s status=warn - the mark is "
-            "retried next run. Check disk space and the record",
-            f.name,
-            type(e).__name__,
+        observe(
+            "bibliography_corpus",
+            "write_error",
+            status="warn",
+            record=f.name,
+            err=type(e).__name__,
+            note="the mark is retried next run. Check disk space and the record",
         )
         ok = False
     if not ok:
@@ -201,26 +204,32 @@ def _update(
 
 
 def _say(matched: int, result: Dict[str, int], counts: Dict[str, int]) -> None:
-    logger.info(
-        "OBSERV bibliography_corpus.marked matched=%d written=%d cleared=%d narrative=%d "
-        "no_record=%d ambiguous=%d conflicting=%d blocked=%d",
-        matched,
-        result["written"],
-        result["cleared"],
-        counts["narrative"],
-        counts["no_record"],
-        counts["ambiguous"],
-        counts["conflicting"],
-        result["blocked"],
+    observe(
+        "bibliography_corpus",
+        "marked",
+        status="ok",
+        matched=matched,
+        written=result["written"],
+        cleared=result["cleared"],
+        narrative=counts["narrative"],
+        no_record=counts["no_record"],
+        ambiguous=counts["ambiguous"],
+        conflicting=counts["conflicting"],
+        blocked=result["blocked"],
     )
     if result["blocked"] or counts["ambiguous"] or counts["conflicting"]:
-        logger.warning(
-            "OBSERV bibliography_corpus.unmarked ambiguous=%d conflicting=%d blocked=%d "
-            "status=warn - these cited works are held but their bibliography record was not "
-            "marked (or a stale mark not cleared): ambiguous = one note in several records, "
-            "conflicting = one record whose notes link two volumes (check the record's "
-            "mentions), blocked = the write failed or the schema guard refused it (see its line)",
-            counts["ambiguous"],
-            counts["conflicting"],
-            result["blocked"],
+        observe(
+            "bibliography_corpus",
+            "unmarked",
+            status="warn",
+            ambiguous=counts["ambiguous"],
+            conflicting=counts["conflicting"],
+            blocked=result["blocked"],
+            note=(
+                "these cited works are held but their bibliography record was not "
+                "marked (or a stale mark not cleared): ambiguous = one note in "
+                "several records, conflicting = one record whose notes link two "
+                "volumes (check the record's mentions), blocked = the write failed "
+                "or the schema guard refused it (see its line)"
+            ),
         )

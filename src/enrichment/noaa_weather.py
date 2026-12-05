@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from src.utils.observe import observe, observe_anomaly
 from src.utils.record_delta import persist_delta, snapshot
 
 logger = logging.getLogger(__name__)
@@ -81,12 +82,22 @@ def _get(
             logger.warning("NOAA rate limit hit, pausing 60s")
             time.sleep(60)
             return TRANSIENT
-        logger.info(
-            "OBSERV noaa.transient endpoint=%s status=%d", endpoint, resp.status_code
+        observe(
+            "noaa",
+            "transient",
+            status="ok",
+            endpoint=endpoint,
+            http_status=resp.status_code,
         )
         return TRANSIENT
     except Exception as e:
-        logger.info("OBSERV noaa.transient endpoint=%s err=%s", endpoint, str(e)[:80])
+        observe(
+            "noaa",
+            "transient",
+            status="ok",
+            endpoint=endpoint,
+            err=str(e)[:80],
+        )
         from src.utils.search_cache import TRANSIENT
 
         return TRANSIENT
@@ -290,18 +301,23 @@ def enrich_weather_with_noaa(
     # (skips already-noaa / zero-coords / pre-1940), so enriched < scanned is NORMAL; the anomaly
     # fires only when files were scanned but zero enriched AND the API was exercised (a sign the
     # NOAA endpoint/station lookup is failing rather than every file being legitimately skipped).
-    logger.info(
-        "OBSERV weather.summary scanned=%d enriched=%d api_calls=%d",
-        scanned,
-        enriched,
-        _request_count,
+    observe(
+        "weather",
+        "summary",
+        status="ok",
+        scanned=scanned,
+        enriched=enriched,
+        api_calls=_request_count,
     )
     if scanned > 0 and enriched == 0 and _request_count > 0:
-        logger.warning(
-            "OBSERV weather.anomaly 0-of-%d enriched despite %d NOAA API calls "
-            "(station lookup / observation fetch failing?)",
-            scanned,
-            _request_count,
+        observe_anomaly(
+            "weather",
+            "zero_enriched",
+            scanned=scanned,
+            enriched=0,
+            api_calls=_request_count,
+            note="no record was enriched despite NOAA API calls; the station lookup or "
+            "observation fetch is likely failing. Check the NOAA API and re-run weather",
         )
     return enriched
 

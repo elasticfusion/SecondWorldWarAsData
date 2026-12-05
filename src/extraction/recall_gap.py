@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.utils.text_utils import normalize_name
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -240,13 +241,18 @@ def record_people_recall_gaps(
             for g in gaps
         ]
         _append_recall_gap_items(Path(people_dir), items)
-        logger.warning(
-            "OBSERV people.recall_gap event=%s sub_event=%s gaps=%d mentions=%s — "
-            "rank-anchored name(s) in source not extracted; queued for human review",
-            event_id or "?",
-            sub_event_id or "?",
-            len(gaps),
-            gaps,
+        observe(
+            "people",
+            "recall_gap",
+            status="warn",
+            event_=(event_id or "?"),
+            sub_event=(sub_event_id or "?"),
+            gaps=len(gaps),
+            mentions=gaps,
+            note=(
+                "rank-anchored name(s) in source not extracted; queued for human "
+                "review"
+            ),
         )
         return len(gaps)
     except Exception as e:  # noqa: BLE001 - recall-gap review must never fail the run

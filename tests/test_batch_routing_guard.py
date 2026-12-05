@@ -9,6 +9,8 @@ swallowed a config-read error and returned False. Fixes:
 """
 
 import os
+
+import pytest
 from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("S3_BUCKET", "test-bucket")
@@ -33,15 +35,16 @@ def test_batch_mode_false_when_disabled():
         assert ecs_entrypoint._should_use_batch_mode("phase2_extract.py") is False
 
 
-def test_batch_mode_logs_error_on_read_failure(caplog):
-    """A config-read failure must be logged loudly, not silently swallowed."""
-    import logging
-
+def test_batch_mode_read_failure_raises_instead_of_guessing():
+    """A config-read failure is unknown, not "no batch": the caller holds the book."""
     with patch("builtins.open", side_effect=OSError("cannot read")):
-        with caplog.at_level(logging.ERROR):
-            result = ecs_entrypoint._should_use_batch_mode("phase2_extract.py")
-    assert result is False
-    assert any("Failed to read batch config" in r.message for r in caplog.records)
+        with pytest.raises(ecs_entrypoint.BatchConfigUnreadable):
+            ecs_entrypoint._should_use_batch_mode("phase2_extract.py")
+
+
+def test_a_phase_without_batch_mode_does_not_read_the_config():
+    with patch("builtins.open", side_effect=OSError("cannot read")):
+        assert ecs_entrypoint._should_use_batch_mode("phase1_parse.py") is False
 
 
 # --- run_phase AWS-mode submit-only guard ---
@@ -55,6 +58,7 @@ def test_aws_batch_request_forces_submit_only(monkeypatch):
 
     with (
         patch.object(ecs_entrypoint, "_should_use_batch_mode", return_value=False),
+        patch.object(ecs_entrypoint, "_batch_explicitly_disabled", return_value=False),
         patch.object(
             ecs_entrypoint,
             "run_submit_only",

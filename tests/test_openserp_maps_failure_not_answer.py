@@ -68,7 +68,10 @@ def _run_returns(monkeypatch, outcome):
 def test_every_failure_is_none_and_said(monkeypatch, caplog, outcome, reason):
     _run_returns(monkeypatch, outcome)
     assert OM.search_with_openserp("Carentan", None) is None
-    assert "openserp_maps.search_failed" in caplog.text and reason in caplog.text
+    assert (
+        "openserp_maps.search_failed" in caplog.text
+        and reason.replace(" ", "_") in caplog.text
+    )
 
 
 def test_a_place_name_cannot_forge_a_log_line(monkeypatch, caplog):

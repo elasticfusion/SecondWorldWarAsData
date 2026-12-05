@@ -38,12 +38,12 @@ def test_search_starvation_warns_when_searched_far_below_eligible(tmp_path, capl
     oe._metric(
         "entities_enriched", 1
     )  # avoid the 0-enriched anomaly; isolate the starvation one
-    with caplog.at_level(logging.WARNING, logger=oe.__name__):
+    with caplog.at_level(logging.WARNING, logger="src.utils.observe"):
         oe.write_metrics(tmp_path)
     anomalies = [
         r.getMessage() for r in caplog.records if "openserp.anomaly" in r.getMessage()
     ]
-    assert any("searched=1-of-eligible=14" in m for m in anomalies), anomalies
+    assert any("searched=1 eligible=14" in m for m in anomalies), anomalies
 
 
 def test_healthy_search_rate_does_not_warn(tmp_path, caplog):
@@ -51,7 +51,7 @@ def test_healthy_search_rate_does_not_warn(tmp_path, caplog):
     oe._metric("entities_eligible", 10)
     oe._metric("entities_searched", 10)
     oe._metric("entities_enriched", 6)
-    with caplog.at_level(logging.WARNING, logger=oe.__name__):
+    with caplog.at_level(logging.WARNING, logger="src.utils.observe"):
         oe.write_metrics(tmp_path)
     assert not [r for r in caplog.records if "openserp.anomaly" in r.getMessage()]
 
@@ -78,26 +78,26 @@ def test_breaker_open_does_not_mask_zero_enriched(tmp_path, caplog):
     oe._metric("entities_searched", 8)
     oe._metric("entities_enriched", 0)
     oe._metric("breaker_opened", 1)
-    with caplog.at_level(logging.WARNING, logger=oe.__name__):
+    with caplog.at_level(logging.WARNING, logger="src.utils.observe"):
         oe.write_metrics(tmp_path)
     msgs = [
         r.getMessage() for r in caplog.records if "openserp.anomaly" in r.getMessage()
     ]
     # BOTH the breaker anomaly AND the 0-enriched anomaly must be present.
     assert any("circuit_breaker_opened" in m for m in msgs), msgs
-    assert any("0-of-8 entities enriched" in m for m in msgs), msgs
+    assert any("kind=zero_enriched searched=8 enriched=0" in m for m in msgs), msgs
 
 
 def test_skip_no_name_fraction_warns(tmp_path, caplog):
     oe.reset_metrics()
     oe._metric("entities_eligible", 0)
     oe._metric("entities_skipped_no_name", 6)  # the 6/6 groups class
-    with caplog.at_level(logging.WARNING, logger=oe.__name__):
+    with caplog.at_level(logging.WARNING, logger="src.utils.observe"):
         oe.write_metrics(tmp_path)
     msgs = [
         r.getMessage() for r in caplog.records if "openserp.anomaly" in r.getMessage()
     ]
-    assert any("skipped_no_name=6-of-6" in m for m in msgs), msgs
+    assert any("skipped_no_name=6 considered=6" in m for m in msgs), msgs
 
 
 def test_usable_entity_name_counts_skips():

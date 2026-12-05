@@ -19,6 +19,7 @@ import logging
 from typing import Any, List, Optional
 from urllib.parse import urlparse
 from src.grok_client import BatchModeCollecting
+from src.utils.observe import observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +78,11 @@ def grok_link_verdict(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV link_asset.grok_error reason=%s (undecided: not queued, asked again next run)",
-            str(e)[:120],
+        observe_warn(
+            "link_asset",
+            "grok_error",
+            reason=str(e)[:120],
+            note="undecided: not queued, asked again next run",
         )
         return None
 

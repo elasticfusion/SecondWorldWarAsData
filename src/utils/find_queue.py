@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 from src.utils import fetch_provenance as fp
-from src.utils.observe import observe_error, url_for_alert
+from src.utils.observe import observe, observe_error, url_for_alert
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -294,10 +294,12 @@ def enqueue_find(
             "task role's DynamoDB access to the api-cache table and its throttling",
         )
     elif status == ENQUEUED:
-        logger.info(
-            "OBSERV find_queue.enqueued provider=%s origin=%s url=%s",
-            provider,
-            _text(origin.key, 60),
-            _text(clean, 120),
+        observe(
+            "find_queue",
+            "enqueued",
+            status="ok",
+            provider=provider,
+            origin=_text(origin.key, 60),
+            url=_text(clean, 120),
         )
     return status

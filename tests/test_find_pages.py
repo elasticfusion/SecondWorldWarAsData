@@ -185,7 +185,10 @@ def test_pages_not_kept_show_in_the_summary_and_raise_an_anomaly(caplog):
         oe._emit_openserp_summary(snap)
         oe._emit_openserp_anomalies(snap)
     assert "pages_not_kept=3" in caplog.text
-    assert "OBSERV openserp.anomaly pages_not_kept=3" in caplog.text
+    assert (
+        "OBSERV openserp.anomaly status=error kind=pages_not_kept pages_not_kept=3"
+        in caplog.text
+    )
 
 
 # --- Grok-suggested biography URLs keep their page too ------------------------------------------
@@ -273,7 +276,10 @@ def test_a_find_without_a_kept_page_is_submitted_as_a_stub_and_says_so(
     with caplog.at_level(logging.WARNING):
         out, puts = _submit(monkeypatch, find)
     assert out["submitted"] == 1 and b"Affirmed primary-source find" in puts[0]
-    assert "OBSERV fetch_review.submitted_stub fetch_event_id=e2" in caplog.text
+    assert (
+        "OBSERV fetch_review.submitted_stub status=warn fetch_event_id=e2"
+        in caplog.text
+    )
 
 
 def test_a_queue_item_cannot_name_a_local_file(monkeypatch, tmp_path):

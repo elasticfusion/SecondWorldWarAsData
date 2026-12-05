@@ -528,12 +528,14 @@ def _unit_features(map_id: str, c: _Collected) -> List[Dict[str, Any]]:
         )
         out.append(_feature(p))
     if dropped:
-        logger.info(
-            "OBSERV map_features.boundary_labels map=%s dropped=%d labels=%s status=ok - "
-            "numbers written beside a boundary line, read as units",
-            map_id,
-            len(dropped),
-            ",".join(sorted(set(dropped)))[:200],
+        observe(
+            "map_features",
+            "boundary_labels",
+            status="ok",
+            map=map_id,
+            dropped=len(dropped),
+            labels=",".join(sorted(set(dropped)))[:200],
+            note="numbers written beside a boundary line, read as units",
         )
     return out
 
@@ -666,9 +668,15 @@ def read_pending_maps(
     keys = ("maps", "read", "incomplete", "features", "unresolved", "skipped")
     summary: Dict[str, int] = {k: 0 for k in keys}
     if not cfg.get("enabled", False):  # paid vision: on only by config (owner's go)
-        logger.info(
-            "OBSERV map_features.skipped reason=disabled status=ok - set map_features.enabled "
-            "to read the interior of maps (2-5 Grok vision calls each, once)"
+        observe(
+            "map_features",
+            "skipped",
+            status="ok",
+            reason="disabled",
+            note=(
+                "set map_features.enabled to read the interior of maps (2-5 Grok "
+                "vision calls each, once)"
+            ),
         )
         return summary
     due = _due_maps(out, int(cfg.get("max_maps_per_run", DEFAULT_MAX_MAPS_PER_RUN)))

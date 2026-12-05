@@ -36,7 +36,7 @@ from tenacity import (
 
 from src.utils import grok_models, request_identity
 from src.utils.http_pool import get_session
-from src.utils.observe import observe_error, observe_warn, observe_warn_counted
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 
 # Context variable for per-book cache routing (thread/async safe)
 current_book: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
@@ -648,10 +648,12 @@ class GrokClient:
         )
         # identical concurrent requests answered by one call (single_flight); a waiter whose
         # first request failed asked itself (asked_itself) - both are counted, never alerted
-        logger.info(
-            "OBSERV grok.single_flight shared=%d asked_itself=%d",
-            getattr(self, "_flight_shared", 0),
-            getattr(self, "_flight_retried", 0),
+        observe(
+            "grok",
+            "single_flight",
+            status="ok",
+            shared=getattr(self, "_flight_shared", 0),
+            asked_itself=getattr(self, "_flight_retried", 0),
         )
         json_total = (
             self._json_clean
@@ -702,15 +704,16 @@ class GrokClient:
             def _fp(s: str) -> str:
                 return f"{len(s)}:{_h.sha256(s.encode()).hexdigest()[:8]}"
 
-            logger.info(
-                "OBSERV cachekey.%s type=%s key=%s model=%s temp=%s sys=%s prompt=%s",
+            observe(
+                "cachekey",
                 event,
-                cache_type,
-                cache_key[:16],
-                model or self.model,
-                temperature,
-                _fp(system_prompt),
-                _fp(prompt),
+                status="ok",
+                type=cache_type,
+                key=cache_key[:16],
+                model=model or self.model,
+                temp=temperature,
+                sys=_fp(system_prompt),
+                prompt=_fp(prompt),
             )
         except Exception:  # noqa: BLE001 - traceability must never break a call
             logger.debug("cache-key trace line failed", exc_info=True)
@@ -1541,12 +1544,14 @@ class GrokClient:
                 failed.append(req.request_id)
                 # the detail for the one batch-level live_answer_failed alert below
                 logger.warning("Live answer failed for %s: %s", req.request_id, e)
-        logger.info(
-            "OBSERV batch.answered_live batch=%s requests=%d failed=%d min_requests=%d",
-            batch_name,
-            len(queued),
-            len(failed),
-            batch_min_requests(self._config),
+        observe(
+            "batch",
+            "answered_live",
+            status="ok",
+            batch=batch_name,
+            requests=len(queued),
+            failed=len(failed),
+            min_requests=batch_min_requests(self._config),
         )
         if failed:
             observe_warn(
@@ -1735,10 +1740,15 @@ class GrokClient:
             return future.result(timeout=self.timeout)
         except concurrent.futures.TimeoutError as err:
             future.cancel()
-            logger.warning(
-                "OBSERV grok.deadline_exceeded seconds=%s status=warn - retried; repeated "
-                "misses stop the run as a Grok outage (check status.x.ai and the network)",
-                self.timeout,
+            observe(
+                "grok",
+                "deadline_exceeded",
+                status="warn",
+                seconds=self.timeout,
+                note=(
+                    "retried; repeated misses stop the run as a Grok outage (check "
+                    "status.x.ai and the network)"
+                ),
             )
             raise requests.Timeout(
                 f"API call exceeded {self.timeout}s wall-clock deadline"
@@ -2428,10 +2438,12 @@ class GrokClient:
             # Specific reason (ssrf_blocked / not_an_image / fetch_error / too_large / bad_status)
             # instead of the old conflated 'ssrf_or_invalid' — so a real SSRF block is
             # distinguishable from a benign not-an-image page URL (the common OpenSERP case).
-            logger.warning(
-                "OBSERV vision.image_blocked reason=%s url=%s",
-                reason,
-                str(image_url)[:120],
+            observe(
+                "vision",
+                "image_blocked",
+                status="warn",
+                reason=reason,
+                url=str(image_url)[:120],
             )
             raise GrokAPIError(
                 f"Image fetch blocked or not a valid image (reason={reason}): {image_url}"
@@ -2612,10 +2624,12 @@ class GrokClient:
                 response_len,
                 evicted,
             )
-        logger.info(
-            "OBSERV grok.truncation_cache_evicted len=%d evicted=%s",
-            response_len,
-            evicted,
+        observe(
+            "grok",
+            "truncation_cache_evicted",
+            status="ok",
+            len=response_len,
+            evicted=evicted,
         )
 
         logger.debug("JSON error: %s", error_msg)
@@ -2696,11 +2710,12 @@ class GrokClient:
                 )
             return None
         if truncated:
-            logger.warning(
-                "OBSERV grok.concat_json_truncated recovered_objects=%d "
-                "(a later concatenated object was malformed/truncated; recovered the valid "
-                "earlier ones instead of dropping all)",
-                len(objects),
+            observe_warn(
+                "grok",
+                "concat_json_truncated",
+                recovered_objects=len(objects),
+                note="a later concatenated object was malformed/truncated; recovered the "
+                "valid earlier ones instead of dropping all",
             )
         merged = self._merge_object_list(objects)
         if not merged:
@@ -3328,12 +3343,14 @@ def billed_post(
 
 def _billed_call_said(what: str, est: float, status: Any, released: bool) -> None:
     """One OBSERV line per billed call made outside GrokClient, so its spend is traceable."""
-    logger.info(
-        "OBSERV credit_gate.billed_call what=%s est_usd=%.6f status=%s released=%s",
-        str(what)[:80],
-        est,
-        status,
-        released,
+    observe(
+        "credit_gate",
+        "billed_call",
+        status="ok",
+        http_status=status,
+        what=str(what)[:80],
+        est_usd=round(est, 6),
+        released=released,
     )
 
 

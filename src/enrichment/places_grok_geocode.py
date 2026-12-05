@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 from src.enrichment.places_geo import coords_verified, enrich_place, is_geocodable_name
 from src.utils.record_delta import snapshot
 from src.grok_client import BatchModeCollecting
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -261,10 +262,12 @@ def _recover_name_from_mentions(
         if person_names:
             matched = _matches_known_person(cand, person_names)
             if matched:
-                logger.info(
-                    "OBSERV geocode.prose_candidate_is_person rejected=%r matched_person=%r",
-                    cand,
-                    matched,
+                observe(
+                    "geocode",
+                    "prose_candidate_is_person",
+                    status="ok",
+                    rejected=cand,
+                    matched_person=matched,
                 )
                 continue
         return cand
@@ -505,9 +508,12 @@ def _drop_guess(place: dict) -> None:
     would read as a real geocode (``places_geo.coords_verified``)."""
     for key in _GUESS_FIELDS:
         place.pop(key, None)
-    logger.info(
-        "OBSERV geocode.guess_dropped place=%s (unconfirmed Phase-2 coordinate removed)",
-        str(place.get("PlaceID") or place.get("current_name") or "?")[:40],
+    observe(
+        "geocode",
+        "guess_dropped",
+        status="ok",
+        place=str(place.get("PlaceID") or place.get("current_name") or "?")[:40],
+        note="unconfirmed Phase-2 coordinate removed",
     )
 
 
@@ -582,11 +588,13 @@ def ask_geocode(
         # never keep an unreadable reply as THE answer (it would be re-read every run)
         if evict is not None:
             evict()
-        logger.warning(
-            "OBSERV geocode.unparsed_reply source=%s attempt=%d status=warn - %s",
-            source,
-            attempt,
-            result.note,
+        observe(
+            "geocode",
+            "unparsed_reply",
+            status="warn",
+            source=source,
+            attempt=attempt,
+            note=result.note or "",
         )
     return result
 
@@ -628,12 +636,15 @@ def _valid_wgs84(lat, lon) -> bool:
 
 def _reject_out_of_range(place: dict, result: GeocodeResult) -> str:
     """Record a confident-but-impossible coordinate as not-found (never persist garbage)."""
-    logger.warning(
-        "OBSERV geocode.out_of_range place=%s lat=%s lon=%s source=%s — rejected",
-        str(place.get("PlaceID") or place.get("name") or "?")[:40],
-        result.latitude,
-        result.longitude,
-        result.source,
+    observe(
+        "geocode",
+        "out_of_range",
+        status="warn",
+        place=str(place.get("PlaceID") or place.get("name") or "?")[:40],
+        lat=result.latitude,
+        lon=result.longitude,
+        source=result.source,
+        note="rejected",
     )
     place["enrichment_status"] = _STATUS_NOT_FOUND
     place["geocode_source"] = result.source
@@ -658,10 +669,12 @@ def _non_geocoded_status(place: dict, result: GeocodeResult) -> Optional[str]:
         # mark a real place not_found on a one-off outage).
         place["enrichment_status"] = _STATUS_ERROR
         place["geocode_source"] = result.source
-        logger.info(
-            "OBSERV geocode.transient_error place=%s note=%s",
-            str(place.get("PlaceID") or place.get("name") or "?")[:40],
-            str(result.note)[:80],
+        observe(
+            "geocode",
+            "transient_error",
+            status="ok",
+            place=str(place.get("PlaceID") or place.get("name") or "?")[:40],
+            note_=str(result.note)[:80],
         )
         return _STATUS_ERROR
     if not result.found or result.latitude is None or result.longitude is None:
@@ -719,7 +732,12 @@ def _apply_result(place: dict, result: GeocodeResult) -> str:
             from src.extraction.enrich_places import _add_place_sameas
 
             _add_place_sameas(place, extra=list(ext))
-            logger.info("OBSERV place.sameas_osm count=%d", len(ext))
+            observe(
+                "place",
+                "sameas_osm",
+                status="ok",
+                count=len(ext),
+            )
         except Exception as e:  # noqa: BLE001
             logger.debug("sameAs(osm) fold skipped: %s", e)
     _capture_elevation(place, result.latitude, result.longitude)
@@ -740,7 +758,12 @@ def _capture_elevation(place: dict, lat: float, lon: float) -> None:
         elev = terrain_elevation(lat, lon, _ELEVATION_CACHE_DIR)
         if isinstance(elev, (int, float)):
             place["elevation_m"] = round(float(elev), 1)
-            logger.info("OBSERV place.elevation m=%.1f", place["elevation_m"])
+            observe(
+                "place",
+                "elevation",
+                status="ok",
+                m=round(place["elevation_m"], 1),
+            )
     except Exception as e:  # noqa: BLE001 - elevation is best-effort, never fatal
         logger.debug("elevation capture skipped: %s", e)
 
@@ -796,13 +819,18 @@ def geocode_places_dir(
     # Build the known-person-names set ONCE for the run (entity-context cross-check, #449 follow-up).
     person_names = _known_person_names(places_dir)
     if person_names:
-        logger.info(
-            "OBSERV geocode.person_crosscheck_loaded names=%d", len(person_names)
+        observe(
+            "geocode",
+            "person_crosscheck_loaded",
+            status="ok",
+            names=len(person_names),
         )
     else:
-        logger.info(
-            "OBSERV geocode.person_crosscheck_unavailable (no people index) — prose "
-            "toponym person-disambiguation disabled this pass"
+        observe(
+            "geocode",
+            "person_crosscheck_unavailable",
+            status="ok",
+            note="no people index: prose toponym person-disambiguation disabled this pass",
         )
 
     _geocode_all(
@@ -880,27 +908,26 @@ def _log_geocode_summary(report: "GeocodeRunReport") -> None:
         report.errors,
     )
     try:
-        logger.info(
-            "OBSERV geocode.dir attempted=%d geocoded=%d not_found=%d low_conf=%d "
-            "errors=%d unreadable=%d retriable=%d skipped=%d skip_reasons={no_name:%d,"
-            "non_geocodable:%d,has_coords:%d,already_attempted:%d} status=%s",
-            report.attempted,
-            report.geocoded,
-            report.not_found,
-            report.low_confidence,
-            report.errors,
-            report.unreadable,
-            report.retriable,
-            report.skipped,
-            report.skip_no_name,
-            report.skip_non_geocodable,
-            report.skip_has_coords,
-            report.skip_already_attempted,
-            (
+        observe(
+            "geocode",
+            "dir",
+            status=(
                 "warn"
                 if (report.unreadable or report.errors or report.retriable)
                 else "ok"
             ),
+            attempted=report.attempted,
+            geocoded=report.geocoded,
+            not_found=report.not_found,
+            low_conf=report.low_confidence,
+            errors=report.errors,
+            unreadable=report.unreadable,
+            retriable=report.retriable,
+            skipped=report.skipped,
+            skip_no_name=report.skip_no_name,
+            skip_non_geocodable=report.skip_non_geocodable,
+            skip_has_coords=report.skip_has_coords,
+            skip_already_attempted=report.skip_already_attempted,
         )
     except Exception:  # noqa: BLE001 - observability must never break the pass
         pass
@@ -918,11 +945,13 @@ def _checked_against_area(result: "GeocodeResult", place: dict) -> "GeocodeResul
     away = outside(place, result.latitude, result.longitude)
     if away is None:
         return result
-    logger.info(
-        "OBSERV geocode.outside_map_area place=%s km=%.0f source=%s",
-        str(place.get("PlaceID") or "?")[:40],
-        away,
-        result.source,
+    observe(
+        "geocode",
+        "outside_map_area",
+        status="ok",
+        place=str(place.get("PlaceID") or "?")[:40],
+        km=round(away, 0),
+        source=result.source,
     )
     note = f"{away:.0f} km from the area of the map it was read from"
     return result.model_copy(

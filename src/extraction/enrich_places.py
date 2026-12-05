@@ -14,7 +14,12 @@ from src.grok_client import BatchModeCollecting, GrokClient
 from src.utils.record_delta import persist_delta
 from src.utils.clock import utc_today_iso
 from src.utils.http_pool import BROWSER_HEADERS
-from src.utils.observe import observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_info,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -439,15 +444,14 @@ def _search_grokipedia_place_status(name: str) -> Any:
             result_summary_fn=lambda r: f"status={r.status_code} place={name[:40]!r}",
         )
     except (requests.RequestException, ValueError) as e:
-        logger.info(
-            "OBSERV grokipedia.transient place=%r err=%s", name[:60], str(e)[:80]
-        )
+        observe_info("grokipedia", "transient", place=name[:60], err=str(e)[:80])
         return _TRANSIENT
     if resp.status_code != 200:
-        logger.info(
-            "OBSERV grokipedia.transient place=%r status=%d",
-            name[:60],
-            resp.status_code,
+        observe_info(
+            "grokipedia",
+            "transient",
+            place=name[:60],
+            http_status=resp.status_code,
         )
         return _TRANSIENT
     url = _matching_place_page(name, response_text(resp))  # UTF-8: accents must match
@@ -1047,20 +1051,25 @@ def enrich_all_places(
         enriched = _collect_place_enrichments(futures, total)
 
     logger.info("Place enrichment complete: %d/%d enriched", enriched, len(files))
-    logger.info("OBSERV places.legacy_hierarchy %s", _legacy_summary_line())
+    observe_info("places", "legacy_hierarchy", summary=_legacy_summary_line())
     # Canonical coverage rollup + anomaly, gated on how many places actually NEEDED work (so a
     # benign re-run of an already-enriched corpus does not false-fire).
-    logger.info(
-        "OBSERV places.summary total=%d needed=%d enriched=%d skipped=%d",
-        total,
-        needed,
-        enriched,
-        total - enriched,
+    observe(
+        "places",
+        "summary",
+        status="ok",
+        total=total,
+        needed=needed,
+        enriched=enriched,
+        skipped=(total - enriched),
     )
     if needed > 0 and enriched == 0:
-        logger.warning(
-            "OBSERV places.anomaly 0-of-%d enrichable places enriched "
-            "(hierarchy/historical-name enrichment failed/unreachable?)",
-            needed,
+        observe_anomaly(
+            "places",
+            "zero_enriched",
+            needed=needed,
+            enriched=0,
+            note="no enrichable place was enriched; hierarchy/historical-name enrichment is "
+            "failing or unreachable. Check the Grok logs and re-run place enrichment",
         )
     return enriched

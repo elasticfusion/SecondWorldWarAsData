@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.entity_records import merge_map_mentions, merge_mentions
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error, observe_info
 
 logger = logging.getLogger(__name__)
 
@@ -894,13 +894,14 @@ def _rebase_refs_for_merge(
     """Repoint event sub-event refs old_id->new_id for a generic merge, resolving the on-disk
     ref_key from the PK field and OBSERV-logging an unknown-ref-key or 0-ref rebase."""
     if not (old_id and new_id):
-        logger.info(
-            "OBSERV dedup.rebase.noid entity=%s id_field=%s old=%r new=%r — could not "
-            "resolve both ids, sub-event refs NOT repointed",
-            entity_dir.name,
-            id_field,
-            old_id,
-            new_id,
+        observe_info(
+            "dedup",
+            "rebase.noid",
+            entity=entity_dir.name,
+            id_field=id_field,
+            old=old_id,
+            new=new_id,
+            note="could not resolve both ids, sub-event refs NOT repointed",
         )
         return
     if old_id == new_id:
@@ -916,22 +917,29 @@ def _rebase_refs_for_merge(
         _ENTITY_DIR_PK.get(entity_dir.name, "")
     )
     if not ref_key:
-        logger.warning(
-            "OBSERV dedup.rebase.skip reason=unknown_ref_key entity=%s id_field=%s "
-            "old=%s — sub-event refs NOT repointed",
-            entity_dir.name,
-            id_field,
-            old_id,
+        observe(
+            "dedup",
+            "rebase.skip",
+            status="warn",
+            reason="unknown_ref_key",
+            entity=entity_dir.name,
+            id_field=id_field,
+            old=old_id,
+            note="sub-event refs NOT repointed",
         )
         return
     n = update_event_refs(entity_dir.parent, old_id, new_id, ref_key)
     if n == 0:
-        logger.warning(
-            "OBSERV dedup.rebase.zero entity=%s ref_key=%s old=%s new=%s — merged a "
-            "secondary but repointed 0 event sub-event refs (possible ref_key/PK "
-            "mismatch or no referencing events)",
-            entity_dir.name,
-            ref_key,
-            old_id,
-            new_id,
+        observe(
+            "dedup",
+            "rebase.zero",
+            status="warn",
+            entity=entity_dir.name,
+            ref_key=ref_key,
+            old=old_id,
+            new=new_id,
+            note=(
+                "merged a secondary but repointed 0 event sub-event refs (possible "
+                "ref_key/PK mismatch or no referencing events)"
+            ),
         )

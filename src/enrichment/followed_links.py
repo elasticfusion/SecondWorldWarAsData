@@ -28,6 +28,7 @@ import threading
 from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urldefrag, urljoin, urlsplit
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -187,14 +188,16 @@ def follow(
 def _say(page_url: str, counts: Dict[str, int]) -> None:
     from src.utils.find_queue import clean_for_log
 
-    logger.info(
-        "OBSERV followed_links.page url=%s links=%d known=%d irrelevant=%d relevant=%d queued=%d",
-        clean_for_log(page_url),
-        counts["links"],
-        counts["known"],
-        counts["irrelevant"],
-        counts["relevant"],
-        counts["queued"],
+    observe(
+        "followed_links",
+        "page",
+        status="ok",
+        url=clean_for_log(page_url),
+        links=counts["links"],
+        known=counts["known"],
+        irrelevant=counts["irrelevant"],
+        relevant=counts["relevant"],
+        queued=counts["queued"],
     )
 
 
@@ -258,11 +261,16 @@ def _spend(url: str, config: Optional[Dict[str, Any]]) -> bool:
         if len(spent) >= cap:
             if not _budget["said"]:
                 _budget["said"] = True
-                logger.warning(
-                    "OBSERV followed_links.budget_spent cap=%d status=warn - no more links are "
-                    "followed this run (the pages themselves are still queued); raise "
-                    "links.follow.max_per_run if more are wanted",
-                    cap,
+                observe(
+                    "followed_links",
+                    "budget_spent",
+                    status="warn",
+                    cap=cap,
+                    note=(
+                        "no more links are followed this run (the pages themselves "
+                        "are still queued); raise links.follow.max_per_run if more "
+                        "are wanted"
+                    ),
                 )
             return False
         spent.add(url)

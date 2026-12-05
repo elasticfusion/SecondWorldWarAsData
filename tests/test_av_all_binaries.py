@@ -209,8 +209,18 @@ def _drain_world(monkeypatch, keys, verdict="clean"):
     def scan_chunk(client, bucket, chunk, scanner, region=""):
         scanned.append(list(chunk))
         if verdict == "clean":
-            return av_scan.AvOutcome(clean_keys=list(chunk))
-        return av_scan.AvOutcome()  # no verdict for any key (ClamAV down)
+            return av_scan.AvOutcome(
+                clean_keys=list(chunk),
+                results=[av_scan.ScanResult(k, av_scan.Verdict.CLEAN) for k in chunk],
+            )
+        if verdict == "refused":
+            return (
+                av_scan.AvOutcome()
+            )  # every key rejected by the traversal check: no scan ran
+        return av_scan.AvOutcome(  # no verdict for any key (ClamAV down): fail-closed ERRORs
+            results=[av_scan.ScanResult(k, av_scan.Verdict.ERROR) for k in chunk],
+            unscanned_keys=list(chunk),
+        )
 
     monkeypatch.setattr(av_scan, "scan_staged_binaries", scan_chunk)
     return av_scan, scanned
@@ -250,6 +260,22 @@ def test_no_verdict_from_clamav_stops_the_drain(monkeypatch, caplog):
         )
     assert len(scanned) == 1 and out.more is False
     assert "OBSERV av.drain_no_verdict" in caplog.text
+
+
+def test_a_chunk_with_no_results_is_not_a_no_verdict_halt(monkeypatch, caplog):
+    import logging
+    import time
+
+    av_scan, scanned = _drain_world(monkeypatch, KEYS, verdict="refused")
+    with caplog.at_level(logging.ERROR):
+        out = av_scan.drain_unscanned(
+            object(), "b", object(), chunk_size=25, deadline=time.monotonic() + 60
+        )
+    assert sorted(k for c in scanned for k in c) == sorted(
+        KEYS
+    )  # every chunk was tried
+    assert "av.drain_no_verdict" not in caplog.text
+    assert out.clean_keys == [] and out.quarantined_keys == []  # nothing promoted
 
 
 def test_each_drain_starts_somewhere_new(monkeypatch):

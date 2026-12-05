@@ -29,6 +29,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -109,14 +110,14 @@ def thresholds(config: Optional[dict]) -> Tuple[float, float, int]:
         "credit_alert_usd", ALERT_USD
     )
     if alert >= floor:
-        logger.warning(
-            "OBSERV grok.thresholds_invalid floor=%.2f alert=%.2f status=warn - "
-            "api.grok.credit_alert_usd must be under credit_floor_usd; using $%.0f / $%.0f. "
-            "Fix config.yaml",
-            floor,
-            alert,
-            FLOOR_USD,
-            ALERT_USD,
+        observe(
+            "grok",
+            "thresholds_invalid",
+            status="warn",
+            floor=round(floor, 2),
+            alert=round(alert, 2),
+            note="api.grok.credit_alert_usd must be under credit_floor_usd; using "
+            f"${FLOOR_USD:.0f} / ${ALERT_USD:.0f}. Fix config.yaml",
         )
         floor, alert = FLOOR_USD, ALERT_USD
     return floor, alert, int(pick("balance_check_minutes", CHECK_MINUTES))
@@ -230,11 +231,12 @@ class LowBalanceMonitor:
         except Exception as e:  # noqa: BLE001 - a monitor bug must not stop the run
             self._unreadable(type(e).__name__)
             return None
-        logger.info(
-            "OBSERV grok.balance usd=%.2f alert_at=%.2f status=%s",
-            usd,
-            self._alert_usd,
-            "warn" if usd <= self._alert_usd else "ok",
+        observe(
+            "grok",
+            "balance",
+            status=("warn" if usd <= self._alert_usd else "ok"),
+            usd=round(usd, 2),
+            alert_at=round(self._alert_usd, 2),
         )
         if (
             usd <= self._alert_usd and not self._stop.is_set()

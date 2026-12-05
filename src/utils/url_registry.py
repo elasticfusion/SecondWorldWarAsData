@@ -38,6 +38,7 @@ from src.utils import service_outage
 from src.utils.hashing import sha256_hex
 from src.utils.record_lock import condition_failed
 from src.utils.url_hygiene import clean_url
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -148,8 +149,12 @@ def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> b
         table.put_item(
             Item={"cache_key": _excludedomain_key(host), "response": payload}
         )
-        logger.info(
-            "OBSERV url_registry.domain_excluded host=%s source=%s", host, source
+        observe(
+            "url_registry",
+            "domain_excluded",
+            status="ok",
+            host=host,
+            source=source,
         )
         return True
     except (

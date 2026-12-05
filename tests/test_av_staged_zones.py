@@ -124,7 +124,7 @@ def test_clean_but_promote_failed_is_loud_not_silent(monkeypatch):
     assert "output/maps/files/ok.jpg" not in s3.objs  # not promoted
     assert out.clean_keys == []  # not counted clean
     assert (
-        "unscanned/output/maps/files/ok.jpg" in out.quarantined_keys
+        "unscanned/output/maps/files/ok.jpg" in out.unscanned_keys
     )  # tracked, not silent
 
 

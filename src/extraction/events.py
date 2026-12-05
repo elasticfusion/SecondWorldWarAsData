@@ -14,7 +14,7 @@ from src.json_schemas import EVENT_SCHEMA
 from src.utils.json_validator import _fix_invalid_ulids
 from src.schemas import ULID_PATTERN
 
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error, observe_info, observe_warn
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.paragraph_numbers import paragraph_key
 
@@ -98,11 +98,14 @@ def _build_subevent_fulltext(se: dict, para_lookup: dict) -> None:
     # path — entity extraction then sees only the summary, not source paragraphs — so log it LOUDLY
     # (WARNING + OBSERV) rather than silently at debug (observability gap, XChannel-8 2026-10-28).
     if not fulltext and se.get("Sub-event_summary"):
-        logger.warning(
-            "OBSERV events.fulltext_fallback sub_event=%s reason=no_resolved_paragraphs "
-            "nums=%s — entity extraction will see SUMMARY ONLY (degraded yield)",
-            se.get("Sub-eventID"),
-            nums,
+        observe(
+            "events",
+            "fulltext_fallback",
+            status="warn",
+            sub_event=se.get("Sub-eventID"),
+            reason="no_resolved_paragraphs",
+            nums=nums,
+            note="entity extraction will see SUMMARY ONLY (degraded yield)",
         )
         se["Sub-event_fulltext"] = {"summary": se["Sub-event_summary"]}
 
@@ -168,13 +171,14 @@ def _make_paragraphs_disjoint(
         if nums and not kept:
             emptied.append(str(subs[i].get("Sub-event_summary") or "")[:60])
     if contested:
-        logger.info(
-            "OBSERV events.paragraph_overlap_resolved contested=%d sub_events=%d emptied=%d "
-            "(each paragraph now belongs to one sub-event; emptied ones keep their summary)%s",
-            len(contested),
-            len(claims),
-            len(emptied),
-            f" emptied_summaries={emptied}" if emptied else "",
+        observe_info(
+            "events",
+            "paragraph_overlap_resolved",
+            contested=len(contested),
+            sub_events=len(claims),
+            emptied=len(emptied),
+            emptied_summaries=emptied or None,
+            note="each paragraph now belongs to one sub-event; emptied ones keep their summary",
         )
     return len(contested)
 
@@ -197,12 +201,13 @@ def _claim_orphan_paragraphs(response: dict, parsed_data: Optional[dict]) -> int
         return 0
     share = _held_share(owner, parsed_data or {})
     _give_to_nearest(subs, owner, orphans)
-    logger.info(
-        "OBSERV events.orphans_claimed count=%d held_share=%.3f paragraphs=%s (given to the "
-        "nearest sub-event: the events answer left them out)",
-        len(orphans),
-        share,
-        _ranges(orphans)[:20],
+    observe_info(
+        "events",
+        "orphans_claimed",
+        count=len(orphans),
+        held_share=round(share, 3),
+        paragraphs=_ranges(orphans)[:20],
+        note="given to the nearest sub-event: the events answer left them out",
     )
     return len(orphans)
 
@@ -363,10 +368,14 @@ def _parse_note_context(parsed_data: dict) -> tuple:
             isinstance(parsed_data, dict) and parsed_data.get("paragraphs")
         )
         if paragraphs_present:
-            logger.warning(
-                "OBSERV events.note_context_unparseable paragraphs present but could not be "
-                "parsed (-> 0 note-refs resolved, silent bibliography loss): %s",
-                e,
+            observe_warn(
+                "events",
+                "note_context_unparseable",
+                err=e,
+                note=(
+                    "paragraphs present but could not be parsed (-> 0 note-refs resolved, silent "
+                    "bibliography loss); fix the event's paragraph data"
+                ),
             )
         else:
             logger.debug("footnote-ref parse of parsed_data skipped: %s", e)
@@ -416,11 +425,13 @@ def _sample_norefs(se: dict) -> None:
     """One-time OBSERV sample explaining why a sub-event yielded no marks."""
     if not getattr(_populate_footnote_refs, "_sampled", False):
         _populate_footnote_refs._sampled = True  # type: ignore[attr-defined]
-        logger.info(
-            "OBSERV events.refs.sample case=no_refs keys=%s references=%r paragraph_numbers=%r",
-            sorted(se.keys()),
-            se.get("references"),
-            se.get("paragraph_numbers"),
+        observe_info(
+            "events",
+            "refs.sample",
+            case="no_refs",
+            keys=sorted(se.keys()),
+            references=se.get("references"),
+            paragraph_numbers=se.get("paragraph_numbers"),
         )
 
 
@@ -620,10 +631,13 @@ def _save_event_output(
     if write_json_with_lock(output_file, response, entity="events"):
         event_obj = response.get("Event", {}) or {}
         n_subs = len(event_obj.get("Sub-events", []) or [])
-        logger.info(
-            "OBSERV events.extract event_id=%s sub_events=%d persisted=1",
-            event_obj.get("EventID") or "?",
-            n_subs,
+        observe(
+            "events",
+            "extract",
+            status="ok",
+            event_id=(event_obj.get("EventID") or "?"),
+            sub_events=n_subs,
+            persisted="1",
         )
         _observe_coverage(response, parsed_file)
         _emit_source_section_safe(response, parsed_file, output_dir)
@@ -656,19 +670,28 @@ def _observe_coverage(response: dict, parsed_file: Path) -> None:
     try:
         found = _coverage(response, parsed_file)
     except Exception as e:  # noqa: BLE001 - observability must never break extraction
-        logger.warning(
-            "OBSERV events.coverage status=unknown file=%s err=%s", parsed_file.name, e
+        observe(
+            "events",
+            "coverage",
+            status="warn",
+            outcome="unknown",
+            file=parsed_file.name,
+            err=e,
+            note="the event-coverage check failed for this file, so its coverage is not "
+            "known (the events were still extracted); check the parsed file and the error",
         )
         return
     if found is None:
         return
     share, paragraphs, missing = found
-    logger.info(
-        "OBSERV events.coverage file=%s share=%.3f paragraphs=%d uncovered=%d",
-        parsed_file.name,
-        share,
-        paragraphs,
-        len(missing),
+    observe(
+        "events",
+        "coverage",
+        status="ok",
+        file=parsed_file.name,
+        share=round(share, 3),
+        paragraphs=paragraphs,
+        uncovered=len(missing),
     )
     if share < _MIN_COVERAGE:
         observe_error(
@@ -769,8 +792,11 @@ def _emit_source_section_safe(
             # Raised DEBUG->WARNING: missing source metadata means the source_section anchor is
             # written WITHOUT book/author/series provenance -> it reads as a benign anchor while
             # silently dropping provenance. Keep the fail-safe (source stays None); make it loud.
-            logger.warning(
-                "OBSERV source_section.source_meta_unavailable err=%s", meta_err
+            observe(
+                "source_section",
+                "source_meta_unavailable",
+                status="warn",
+                err=meta_err,
             )
         emit_source_section(response, output_dir, source=source)
     except Exception as e:  # noqa: BLE001
@@ -898,10 +924,12 @@ def _try_fix_ulid_errors(
         # Do NOT shadow the ValidationError `e` behind a generic message: the ULID auto-fix
         # itself failed, and the ORIGINAL validation cause is the actionable signal. Log both
         # (the real fix failure AND the original e.message) so the drop is diagnosable, not masked.
-        logger.warning(
-            "OBSERV events.ulid_autofix_failed fix_err=%s original_cause=%s",
-            fix_err,
-            e.message,
+        observe(
+            "events",
+            "ulid_autofix_failed",
+            status="warn",
+            fix_err=fix_err,
+            original_cause=e.message,
         )
 
     return None
@@ -1245,15 +1273,17 @@ def _reject_low_coverage(
         prompt, cache_type="events", system_prompt=system_prompt, book=book
     )
     kept = _keep_rejected(grok_client, parsed_file, attempt, raw, share, missing)
-    logger.warning(
-        "OBSERV events.coverage_rejected status=warn file=%s attempt=%d share=%.3f "
-        "uncovered=%s evicted=%s kept=%s — asking again with the uncovered paragraphs named",
-        parsed_file.name,
-        attempt + 1,
-        share,
-        _ranges(missing)[:20],
-        evicted,
-        kept or "-",
+    observe(
+        "events",
+        "coverage_rejected",
+        status="warn",
+        file=parsed_file.name,
+        attempt=(attempt + 1),
+        share=round(share, 3),
+        uncovered=_ranges(missing)[:20],
+        evicted=evicted,
+        kept=(kept or "-"),
+        note="asking again with the uncovered paragraphs named",
     )
 
 
@@ -1400,12 +1430,14 @@ def _normalize_event_response(response, parsed_data, parsed_file):
             if isinstance(s, dict)
             and (s.get("Footnote_References") or s.get("Endnote_References"))
         )
-        logger.info(
-            "OBSERV events.refs file=%s sub_events=%d with_refs=%d parsed_footnotes=%d",
-            parsed_file.name,
-            len(subs),
-            with_refs,
-            len(parsed_data.get("footnotes", [])),
+        observe(
+            "events",
+            "refs",
+            status="ok",
+            file=parsed_file.name,
+            sub_events=len(subs),
+            with_refs=with_refs,
+            parsed_footnotes=len(parsed_data.get("footnotes", [])),
         )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass

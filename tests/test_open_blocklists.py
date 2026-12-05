@@ -423,7 +423,7 @@ def test_a_failed_truncated_or_jumping_download_keeps_the_last_copy(
         assert ob.refresh(force=True) == 0
     assert store.read_json("manifest.json")["sources"] == first
     assert caplog.text.count("open_blocklists.download_failed") == 3
-    assert "changed by" in caplog.text
+    assert "changed_by" in caplog.text
 
 
 def test_a_kept_copy_that_changed_is_refused_at_the_rebuild(store, monkeypatch, caplog):

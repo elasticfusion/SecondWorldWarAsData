@@ -12,7 +12,7 @@ from src.schemas import ULID_REGEX
 from src.utils.entity_records import citation_identity, load_record, merge_mentions
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -136,12 +136,14 @@ def extract_bibliography_deterministic(
     bib_dir = output_root / "bibliography"
     stored, skipped_stub = _store_notes(notes, bib_dir, book, chapter)
     try:
-        logger.info(
-            "OBSERV bib.deterministic file=%s notes=%d stored=%d skipped_stub=%d",
-            parsed_file.name,
-            len(notes),
-            stored,
-            skipped_stub,
+        observe(
+            "bib",
+            "deterministic",
+            status="ok",
+            file=parsed_file.name,
+            notes=len(notes),
+            stored=stored,
+            skipped_stub=skipped_stub,
         )
     except Exception:  # noqa: BLE001 - observability never breaks the pass
         pass
@@ -694,7 +696,13 @@ def backfill_bib_titles(bib_dir: Path) -> tuple:
         scanned_inc, fixed_inc = _backfill_one_bib_file(f)
         scanned += scanned_inc
         fixed += fixed_inc
-    logger.info("OBSERV bib.title_backfill scanned=%d fixed=%d", scanned, fixed)
+    observe(
+        "bib",
+        "title_backfill",
+        status="ok",
+        scanned=scanned,
+        fixed=fixed,
+    )
     return scanned, fixed
 
 
@@ -907,11 +915,13 @@ def record_merge_pointers(bib_dir: Path) -> bool:
         )
         stored += len(wanted)
         ok += len(wanted) - _store_pointers(id_aliases, survivor, wanted)
-    logger.info(
-        "OBSERV bib.merge_pointers stored=%d failed=%d unreadable=%d",
-        ok,
-        stored - ok,
-        unreadable,
+    observe(
+        "bib",
+        "merge_pointers",
+        status="ok",
+        stored=ok,
+        failed=(stored - ok),
+        unreadable=unreadable,
     )
     return ok == stored and not unreadable
 
@@ -1281,16 +1291,17 @@ def reconcile_bibliography_dir(
             f"{bib_dir.name}, then re-run bibliography reconcile",
             err=type(e).__name__,
         )
-    logger.info(
-        "OBSERV bib.reconcile groups=%d merged_away=%d same_citation_folded=%d "
-        "near_title_for_review=%d groups_failed=%d held=%d periodic_date_residue=%d",
-        len(groups),
-        merged_away,
-        folded,
-        len(review),
-        failed,
-        len(held) if held is not None else 0,
-        _periodic_date_residue(groups),
+    observe(
+        "bib",
+        "reconcile",
+        status="ok",
+        groups=len(groups),
+        merged_away=merged_away,
+        same_citation_folded=folded,
+        near_title_for_review=len(review),
+        groups_failed=failed,
+        held=(len(held) if held is not None else 0),
+        periodic_date_residue=_periodic_date_residue(groups),
     )
     return merged_away
 
@@ -1535,11 +1546,14 @@ def _persist_merged_bib(canon_path, canon_name, merged, files, removed=None) -> 
     merged_away = 0
     try:
         if not write_json_with_lock(canon_path, merged, entity="bibliography"):
-            logger.error(
-                "OBSERV bib.reconcile_blocked canon=%s shards=%d — canonical write refused by "
-                "schema guard; keeping all source shards (merge aborted, no data deleted)",
-                canon_name,
-                len(files),
+            observe_error(
+                "bib",
+                "reconcile_blocked",
+                canon=canon_name,
+                shards=len(files),
+                note="canonical write refused by the schema guard; all source shards are kept "
+                "(merge aborted, no data deleted). Fix the schema error in the preceding refusal "
+                "alert and re-run the bibliography merge",
             )
             return -1
         for f in files:

@@ -25,6 +25,7 @@ from src.utils.batch_pending import Pending
 from src.utils.clock import utc_today_iso
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
+from src.utils.observe import observe_info, observe_warn
 
 # User-Agent to avoid bot detection
 USER_AGENT = BROWSER_USER_AGENT
@@ -611,13 +612,16 @@ def search_with_openserp(
 
 def _search_failed(place_name: str, reason: str) -> Optional[List[Dict[str, Any]]]:
     """Log a failed external map search (not an answer: the place stays unsearched)."""
-    logger.warning(
-        "OBSERV openserp_maps.search_failed place=%r reason=%s status=warn - the place is left "
-        "unsearched and is tried again next run; if the tool is missing, build it "
-        "(go build -o tools/search_maps tools/search_maps.go) and COPY it in the Dockerfile, or set "
-        "external_maps.enabled: false",
-        place_name[:80],
-        reason,
+    observe_warn(
+        "openserp_maps",
+        "search_failed",
+        place=place_name[:80],
+        reason=reason,
+        note=(
+            "the place is left unsearched and is tried again next run; if the tool is missing, "
+            "build it (go build -o tools/search_maps tools/search_maps.go) and COPY it in the "
+            "Dockerfile, or set external_maps.enabled: false"
+        ),
     )
     return None
 
@@ -1095,10 +1099,12 @@ def _process_place_file(
     # LOOP GUARD (map-as-source): a place whose provenance is ONLY a map source must NOT seed new
     # map searches (else map -> place -> map -> ... recursion). Prose-sourced places search normally.
     if _is_map_derived_only(place_data.get("event_mentions")):
-        logger.info(
-            "OBSERV map_source.search_skipped place=%s reason=map_derived_only "
-            "(loop guard: a map-derived place does not seed new map searches)",
-            place_name,
+        observe_info(
+            "map_source",
+            "search_skipped",
+            place=place_name,
+            reason="map_derived_only",
+            note="loop guard: a map-derived place does not seed new map searches",
         )
         return 0, 1, 0
 

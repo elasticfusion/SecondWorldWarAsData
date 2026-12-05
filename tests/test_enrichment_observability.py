@@ -34,7 +34,7 @@ def test_summary_always_emitted_with_counts(caplog):
 def test_anomaly_fires_on_zero_of_n(caplog):
     text = _summary(caplog, {"total": 7})
     assert "OBSERV enrich.anomaly" in text
-    assert "7 people extracted but 0 enriched" in text
+    assert "extracted=7 enriched=0 collecting=0" in text
 
 
 def test_no_anomaly_when_enriched(caplog):

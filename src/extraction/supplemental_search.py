@@ -6,10 +6,10 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
-import requests
 
 from src.utils.search_cache import cached_answer
 from src.grok_client import BatchModeCollecting
+from src.utils.observe import observe, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -553,11 +553,14 @@ def _too_many(raw: Any) -> bool:
     """
     if not isinstance(raw, list) or len(raw) <= _MAX_FILES:
         return False
-    logger.warning(
-        "OBSERV archive_org.too_many_files count=%d status=warn - presumed borrow-only (files "
-        "past %d were not checked); a reviewer can set the licence by hand",
-        len(raw),
-        _MAX_FILES,
+    observe_warn(
+        "archive_org",
+        "too_many_files",
+        count=len(raw),
+        note=(
+            f"presumed borrow-only (files past {_MAX_FILES} were not checked); "
+            "a reviewer can set the licence by hand"
+        ),
     )
     return True
 
@@ -832,10 +835,15 @@ def search_llm(
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - one failed lookup must not stop resolution
         # Visible, not debug: a failing Grok call here silently turns into "no copy found".
-        logger.warning(
-            "OBSERV bib.llm_search_failed err=%s status=warn - this citation was not searched "
-            "via Grok; check Grok errors in this task's log (it is retried next Phase 3 run)",
-            type(e).__name__,
+        observe(
+            "bib",
+            "llm_search_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "this citation was not searched via Grok; check Grok errors in this "
+                "task's log (it is retried next Phase 3 run)"
+            ),
         )
 
     return None

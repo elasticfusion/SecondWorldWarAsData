@@ -2,6 +2,8 @@
 
 import os
 
+import pytest
+
 os.environ.setdefault("S3_BUCKET", "test-bucket")
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
@@ -149,13 +151,14 @@ def test_explicitly_disabled_config_absent_key_is_false(monkeypatch, tmp_path):
     assert E._batch_explicitly_disabled("phase2_extract.py") is False
 
 
-def test_explicitly_disabled_read_error_is_false(monkeypatch):
+def test_explicitly_disabled_read_error_is_unknown_not_false(monkeypatch):
     monkeypatch.delenv("BATCH_PHASE2", raising=False)
     monkeypatch.setattr(
         "builtins.open", lambda *a, **k: (_ for _ in ()).throw(OSError("boom"))
     )
-    # a READ FAILURE must NOT be treated as an explicit disable (St. Vith stays safe)
-    assert E._batch_explicitly_disabled("phase2_extract.py") is False
+    # a READ FAILURE is neither an explicit disable nor "enabled": unknown, the book is held
+    with pytest.raises(E.BatchConfigUnreadable):
+        E._batch_explicitly_disabled("phase2_extract.py")
 
 
 def test_guard_strips_batch_when_explicitly_disabled(monkeypatch):
@@ -173,10 +176,10 @@ def test_guard_strips_batch_when_explicitly_disabled(monkeypatch):
     assert "--batch" not in args and "--book" in args
 
 
-def test_guard_force_submits_when_ambiguous(monkeypatch):
+def test_guard_does_not_guess_when_the_config_is_unreadable(monkeypatch):
     monkeypatch.setenv("ECS_TASK_ID", "t1")
     monkeypatch.delenv("BATCH_PHASE2", raising=False)
-    # config read fails -> NOT explicit disable -> must force submit-only
+    # config read fails -> unknown -> nothing is submitted or run; the caller holds the book
     monkeypatch.setattr(
         "builtins.open", lambda *a, **k: (_ for _ in ()).throw(OSError("boom"))
     )
@@ -189,7 +192,8 @@ def test_guard_force_submits_when_ambiguous(monkeypatch):
         def stop(self):
             called["stop"] = True
 
-    handled, _ = E._resolve_ecs_batch_args(
-        "phase2_extract.py", ["--batch"], "phase2_extract", _Sync()
-    )
-    assert handled is True and called["submit"] and called["stop"]
+    with pytest.raises(E.BatchConfigUnreadable):
+        E._resolve_ecs_batch_args(
+            "phase2_extract.py", ["--batch"], "phase2_extract", _Sync()
+        )
+    assert not called["submit"] and not called["stop"]

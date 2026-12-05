@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from src.utils.batch_rounds import round_of
 from src.utils.url_hygiene import scrub
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -34,10 +35,12 @@ def batches_for(request_id: str, metrics_dir: Path) -> List[Dict[str, Any]]:
         try:
             entry = _entry_from(f, request_id)
         except (OSError, ValueError, TypeError, AttributeError, OverflowError) as e:
-            logger.warning(
-                "OBSERV provenance.metrics_unreadable file=%s err=%s",
-                _clean(f.name),
-                type(e).__name__,
+            observe(
+                "provenance",
+                "metrics_unreadable",
+                status="warn",
+                file=_clean(f.name),
+                err=type(e).__name__,
             )
             continue
         if entry:

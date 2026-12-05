@@ -29,10 +29,10 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import item_attempts
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import observe_error, observe_info, observe_warn_counted
 from src.utils.prompt_loader import get_system_prompt, render_prompt
 
 logger = logging.getLogger(__name__)
@@ -1002,18 +1002,20 @@ def _observe_translation(lang: str, action: str, *, reason: str = "") -> None:
     ``disabled`` (a configured choice) are info; ``error`` and any unexpected
     action are LOUD. Fail-safe: never raises into the phase.
     """
-    try:
-        base = "OBSERV translation.normalized lang=%s action=%s" % (lang, action)
-        if reason:
-            base += " reason=%s" % (str(reason)[:200],)
-        if action in ("translated", "unchanged", "disabled"):
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks the phase  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    fields: Dict[str, Any] = {"lang": lang, "action": action}
+    if reason:
+        fields["reason"] = str(reason)[:200]
+    if action in ("translated", "unchanged", "disabled"):
+        observe_info("translation", "normalized", **fields)
+    else:
+        observe_warn_counted(
+            "translation",
+            "normalized",
+            key=(action,),
+            note="the document could not be normalised to English: check the 'reason' field "
+            "and the Grok translation settings, then re-run Phase 0 for it",
+            **fields,
+        )
 
 
 def translation_enabled(config: Optional[dict] = None) -> bool:

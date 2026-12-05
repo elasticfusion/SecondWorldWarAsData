@@ -4,6 +4,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +305,10 @@ def mark_in_task(batch_id: str, status: str) -> None:
             ExpressionAttributeValues={":status": status},
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV batch.in_task_update_failed batch=%s err=%s", batch_id, e
+        observe(
+            "batch",
+            "in_task_update_failed",
+            status="warn",
+            batch=batch_id,
+            err=e,
         )

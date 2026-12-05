@@ -26,6 +26,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from src.utils.observe import observe
 
 logger = logging.getLogger("phase3_enqueue_openserp")
 
@@ -209,13 +210,20 @@ def close(book: str, config: Dict[str, Any]) -> None:
 
     try:
         if drain.finish(_clients(config)[0], book):
-            logger.info("OBSERV phase3.openserp_fill_closed book=%s status=ok", book)
+            observe(
+                "phase3",
+                "openserp_fill_closed",
+                status="ok",
+                book=book,
+            )
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV phase3.openserp_fill_close_failed book=%s err=%s status=warn - the next "
-            "run reuses this fill until its answers near expiry",
-            book,
-            type(e).__name__,
+        observe(
+            "phase3",
+            "openserp_fill_close_failed",
+            status="warn",
+            book=book,
+            err=type(e).__name__,
+            note="the next run reuses this fill until its answers near expiry",
         )
 
 

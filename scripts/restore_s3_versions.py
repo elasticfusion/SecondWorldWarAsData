@@ -47,7 +47,11 @@ from scripts._s3_repair import (  # noqa: E402
     safe_text,
     write_report,
 )
-from src.utils.observe import observe_error, observe_warn_counted  # noqa: E402
+from src.utils.observe import (
+    observe_error,
+    observe_info,
+    observe_warn_counted,
+)  # noqa: E402
 
 logger = logging.getLogger("restore_s3_versions")
 
@@ -154,18 +158,17 @@ def _say(report: Dict[str, Any], report_path: str) -> None:
     for key, p in report["plan"].items():
         logger.info("%s %s (%s)", p["action"], safe_text(key), p["why"])
     c = report["counts"]
-    logger.info(
-        "OBSERV restore_s3_versions.%s at=%s restore=%d delete=%d skipped=%d unchanged=%d "
-        "failed=%d report=%s%s",
+    observe_info(
+        "restore_s3_versions",
         "applied" if report["applied"] else "planned",
-        report["at"],
-        c.get("restore", 0),
-        c.get("delete", 0),
-        c.get("skipped", 0),
-        c.get("unchanged", 0),
-        len(report["failed"]),
-        report_path,
-        "" if report["applied"] else " (dry run; --apply to write)",
+        at=report["at"],
+        restore=c.get("restore", 0),
+        delete=c.get("delete", 0),
+        skipped=c.get("skipped", 0),
+        unchanged=c.get("unchanged", 0),
+        failed=len(report["failed"]),
+        report=report_path,
+        note="" if report["applied"] else "dry run; --apply to write",
     )
 
 

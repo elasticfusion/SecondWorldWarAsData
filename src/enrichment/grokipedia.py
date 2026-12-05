@@ -19,6 +19,7 @@ import requests
 
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.http_text import response_text  # Grokipedia serves undeclared UTF-8
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +99,12 @@ def _scrape_grokipedia_url(name: str, timeout: int):
             result_summary_fn=lambda r: f"status={r.status_code} name={name[:40]!r}",
         )
         if resp.status_code != 200:
-            logger.info(
-                "OBSERV grokipedia.transient status=%d name=%r",
-                resp.status_code,
-                name[:60],
+            observe(
+                "grokipedia",
+                "transient",
+                status="ok",
+                http_status=resp.status_code,
+                name=name[:60],
             )
             return TRANSIENT
         body = response_text(resp)
@@ -109,8 +112,12 @@ def _scrape_grokipedia_url(name: str, timeout: int):
             return None  # genuine no-match -> OK to negative-cache
         return first_page_url(body)
     except (requests.RequestException, ValueError) as e:
-        logger.info(
-            "OBSERV grokipedia.transient err=%s name=%r", str(e)[:80], name[:60]
+        observe(
+            "grokipedia",
+            "transient",
+            status="ok",
+            err=str(e)[:80],
+            name=name[:60],
         )
         return TRANSIENT
 
@@ -301,11 +308,21 @@ def fetch_grokipedia_article_text(url: str, timeout: int = 30, session: Any = No
             result_summary_fn=lambda r: f"status={r.status_code}",
         )
     except (requests.RequestException, ValueError) as e:
-        logger.info("OBSERV grokipedia.transient err=%s url=%s", str(e)[:80], url)
+        observe(
+            "grokipedia",
+            "transient",
+            status="ok",
+            err=str(e)[:80],
+            url=url,
+        )
         return TRANSIENT
     if resp.status_code != 200:
-        logger.info(
-            "OBSERV grokipedia.transient status=%d url=%s", resp.status_code, url
+        observe(
+            "grokipedia",
+            "transient",
+            status="ok",
+            http_status=resp.status_code,
+            url=url,
         )
         return TRANSIENT
     # response_text: Grokipedia's UTF-8 decoded correctly (resp.text mojibakes the en dash of
@@ -321,9 +338,12 @@ def fetch_grokipedia_article_text(url: str, timeout: int = 30, session: Any = No
         text = fetch_grokipedia_rendered(url)
         if not text:
             _SHELL_UNRENDERABLE.add(url)
-            logger.info(
-                "OBSERV grokipedia.render_unavailable url=%s (shell page; retried next run)",
-                url,
+            observe(
+                "grokipedia",
+                "render_unavailable",
+                status="ok",
+                url=url,
+                note="shell page; retried next run",
             )
             return TRANSIENT
     return text[:_MAX_RENDERED_CHARS] or None

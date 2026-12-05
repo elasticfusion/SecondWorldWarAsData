@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.utils import find_queue
 from src.utils import fetch_provenance as fp
 
-from src.utils.observe import observe_error, url_for_alert
+from src.utils.observe import observe, observe_error, url_for_alert
 
 logger = logging.getLogger(__name__)
 
@@ -317,10 +317,12 @@ def _vision_says_not_the_document(details: Dict[str, Any], url: str) -> bool:
     vision = details.get("vision") or {}
     if vision.get("verdict") != NOT_MATCH:
         return False
-    logger.info(
-        "OBSERV bib_finds.nara_scans_not_the_document url=%s reason=%r",
-        find_queue.clean_for_log(url),
-        find_queue.clean_for_log(vision.get("reason") or "", 200),
+    observe(
+        "bib_finds",
+        "nara_scans_not_the_document",
+        status="ok",
+        url=find_queue.clean_for_log(url),
+        reason=find_queue.clean_for_log(vision.get("reason") or "", 200),
     )
     return True
 

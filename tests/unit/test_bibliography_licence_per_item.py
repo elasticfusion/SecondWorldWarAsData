@@ -89,7 +89,7 @@ def test_the_earliest_open_library_edition_shows_an_undated_book_in_copyright(ca
         "earliest edition known: 1947" in notes
         and "openlibrary.org/books/OL2M" in notes
     )
-    assert "license.open_library verdict=copyright" in caplog.text
+    assert "license.open_library status=ok verdict=copyright" in caplog.text
 
 
 def test_an_old_open_library_edition_only_suggests_public_domain():

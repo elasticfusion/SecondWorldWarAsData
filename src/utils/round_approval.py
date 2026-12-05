@@ -17,7 +17,7 @@ import time
 from typing import Any, Optional
 
 from src.utils.aws_clients import cache_table_or_none, get_dynamo_table
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -89,11 +89,13 @@ def approve(phase: str, scope: str, extra: int, who: str = "") -> int:
             "ttl": now + 2 * APPROVAL_TTL_S,
         }
     )
-    logger.info(
-        "OBSERV batch.rounds_approved phase=%s scope=%s extra=%d by=%s",
-        phase,
-        scope,
-        extra,
-        who,
+    observe(
+        "batch",
+        "rounds_approved",
+        status="ok",
+        phase=phase,
+        scope_=scope,
+        extra=extra,
+        by=who,
     )
     return extra

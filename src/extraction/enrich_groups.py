@@ -10,7 +10,7 @@ from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.utils.record_delta import persist_delta
 from src.utils.clock import utc_today_iso
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_anomaly, observe_error, observe_info
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -207,11 +207,16 @@ def reset_book_prior(data: dict, file_name: str = "") -> bool:
                 dropped.append(key)
     for key in _ENRICHMENT_STAMPS:
         data.pop(key, None)
-    logger.info(
-        "OBSERV groups.book_prior_reset file=%s dropped=%s - a nationality taken from the source "
-        "book's title was dropped with the enrichment looked up under it; Grok re-judges the unit",
-        scrub(str(file_name))[:80],
-        ",".join(dropped) or "-",
+    observe(
+        "groups",
+        "book_prior_reset",
+        status="ok",
+        file=scrub(str(file_name))[:80],
+        dropped=(",".join(dropped) or "-"),
+        note=(
+            "a nationality taken from the source book's title was dropped with the "
+            "enrichment looked up under it; Grok re-judges the unit"
+        ),
     )
     return True
 
@@ -289,7 +294,12 @@ def _load_enrichable_group(group_file: Path):
         return None
     name = data.get("name") or data.get("group_name") or ""
     if not name:
-        logger.info("OBSERV groups.enrich_skip_no_name file=%s", group_file.name)
+        observe(
+            "groups",
+            "enrich_skip_no_name",
+            status="ok",
+            file=group_file.name,
+        )
         return None
     # before the skips: an enriched record is reset too
     _saved_book_prior_reset(data, group_file)
@@ -372,10 +382,13 @@ def _stamp_group_source(enrichment: dict, name: str) -> None:
                 "query": name,
                 "retrieved_at": utc_today_iso(),
             }
-        logger.info(
-            "OBSERV enrich.persisted entity=people_group name=%s source=grok fields=%d",
-            name,
-            (
+        observe_info(
+            "enrich",
+            "persisted",
+            entity="people_group",
+            name=name,
+            source="grok",
+            fields=(
                 len([k for k in enrichment if not k.startswith("_")])
                 if isinstance(enrichment, dict)
                 else 0
@@ -478,17 +491,22 @@ def enrich_all_groups(
     # Canonical coverage rollup + anomaly. Gate the anomaly on how many files actually NEEDED
     # enrichment (not already-enriched / fresh-not_found) so a benign re-run of an already-enriched
     # corpus — where every enrich_group returns False legitimately — does NOT raise a false anomaly.
-    logger.info(
-        "OBSERV groups.summary total=%d needed=%d enriched=%d skipped=%d",
-        total,
-        needed,
-        enriched,
-        total - enriched,
+    observe(
+        "groups",
+        "summary",
+        status="ok",
+        total=total,
+        needed=needed,
+        enriched=enriched,
+        skipped=(total - enriched),
     )
     if needed > 0 and enriched == 0:
-        logger.warning(
-            "OBSERV groups.anomaly 0-of-%d enrichable groups enriched "
-            "(Grok/Wikipedia enrichment failed/unreachable?)",
-            needed,
+        observe_anomaly(
+            "groups",
+            "zero_enriched",
+            needed=needed,
+            enriched=0,
+            note="no enrichable group was enriched; Grok or Wikipedia enrichment is failing or "
+            "unreachable. Check their logs and re-run group enrichment",
         )
     return enriched

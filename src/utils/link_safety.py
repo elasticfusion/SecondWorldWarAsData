@@ -46,6 +46,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import requests
 
 from src.utils.clock import utc_now_iso
+from src.utils.observe import observe, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -217,12 +218,16 @@ def _cache_put(source: str, url: str, value: str, days: float) -> None:
     except (
         Exception
     ) as e:  # noqa: BLE001 - said: the URL is asked about again next time
-        logger.warning(
-            "OBSERV link_safety.record_not_saved source=%s err=%s status=warn - the answer is "
-            "not kept, so the URL is asked about again. Check the task role's access to the "
-            "api-cache table",
-            source,
-            type(e).__name__,
+        observe(
+            "link_safety",
+            "record_not_saved",
+            status="warn",
+            source=source,
+            err=type(e).__name__,
+            note=(
+                "the answer is not kept, so the URL is asked about again. Check the "
+                "task role's access to the api-cache table"
+            ),
         )
 
 
@@ -412,11 +417,13 @@ def _ask(
     found = _lookup(batch, key)
     if found is None:
         return
-    logger.info(
-        "OBSERV link_safety.checked asked=%d flagged=%d seen_in=%s",
-        len(batch),
-        len(found),
-        seen_in[:60] or "-",  # already cleaned for a log line
+    observe(
+        "link_safety",
+        "checked",
+        status="ok",
+        asked=len(batch),
+        flagged=len(found),
+        seen_in=(seen_in[:60] or "-"),
     )
     clean_days = _clean_days()
     for clean in batch:
@@ -489,10 +496,10 @@ def _alert(record: Dict[str, Any]) -> None:
         f"list its domain {domain} (every URL on it is refused; alerted once a day). If the "
         f"domain is safe, add it to link_safety.list_exclusions in config.yaml"
     )
-    line = (
-        f"OBSERV link_safety.flagged url={url} threats={','.join(record['threats'])} "
-        f"provider={clean_for_log(str(record.get('provider')), 80)} "
-        f"seen_in={clean_for_log(';'.join(record['seen_in']), 200) or '-'} status=warn - "
+    provider_text = clean_for_log(str(record.get("provider")), 80)
+    seen_in = clean_for_log(";".join(record["seen_in"]), 200) or "-"
+    threats = ",".join(record["threats"])
+    note = (
         f"{who}: it is not fetched, not queued, and removed from kept pages. If it is a false "
         "positive, clear it with `python scripts/allow_link.py --url <url> --reason <why>`"
         + (
@@ -501,8 +508,20 @@ def _alert(record: Dict[str, Any]) -> None:
             else f". {ADVISORY} (https://developers.google.com/safe-browsing/v4/advisory)"
         )
     )
-    logger.warning(line)
-    publish_alert("WWII Pipeline: possibly malicious link removed", line)
+    observe_warn(
+        "link_safety",
+        "flagged",
+        url=url,
+        threats=threats,
+        provider=provider_text,
+        seen_in=seen_in,
+        note=note,
+    )
+    publish_alert(
+        "WWII Pipeline: possibly malicious link removed",
+        f"link_safety.flagged url={url} threats={threats} provider={provider_text} "
+        f"seen_in={seen_in} status=warn - {note}",
+    )
 
 
 def defang(url: str) -> str:
@@ -626,12 +645,16 @@ def strip_flagged_links(page: str, page_url: str = "") -> Tuple[str, int]:
 
     out = _LINK_ATTR_RE.sub(drop, page or "")
     if counts["unreadable"]:
-        logger.info(
-            "OBSERV link_safety.unreadable_links_removed page=%s n=%d - web links that cannot "
-            "be read the way a browser would or that are not safe to fetch (userinfo, an invalid, "
-            "private or local host, an over-long URL) are removed, not kept "
-            "unchecked",
-            clean_for_log(page_url, 120),
-            counts["unreadable"],
+        observe(
+            "link_safety",
+            "unreadable_links_removed",
+            status="ok",
+            page=clean_for_log(page_url, 120),
+            n=counts["unreadable"],
+            note=(
+                "web links that cannot be read the way a browser would or that are "
+                "not safe to fetch (userinfo, an invalid, private or local host, an "
+                "over-long URL) are removed, not kept unchecked"
+            ),
         )
     return out, counts["flagged"] + counts["unreadable"]

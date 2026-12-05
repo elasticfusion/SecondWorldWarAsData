@@ -16,6 +16,7 @@ from typing import Optional, Tuple
 
 from src.utils.entity_index import EntityIndexIncomplete
 from src.utils.stop_cause import RecordCorrupt
+from src.utils.observe import observe_info, observe_warn
 
 
 def parsed_sibling(event_file: Path) -> Path:
@@ -292,11 +293,8 @@ def append_entity_image(
     save runs the central write guard (validated as the entity of the path). ``entity`` names
     the log scope (``image_person``/``image_place``). True iff written; a failure raises for the
     caller to report (each linker has its own counted alert)."""
-    import logging as _logging
-
     from src.utils.file_lock import locked_json
 
-    log = _logging.getLogger(__name__)
     with locked_json(entity_file) as (rec, save):
         if not isinstance(rec, dict) or not rec:
             return False  # missing/non-dict record: nothing to append to
@@ -308,18 +306,19 @@ def append_entity_image(
         images.append(build_image_entry(url, caption, book, source_section_id))
         rec["images"] = images
         if not save(rec):
-            log.warning(
-                "OBSERV %s.write_blocked file=%s — guard refused",
+            observe_warn(
                 entity,
-                entity_file.name,
+                "write_blocked",
+                file=entity_file.name,
+                note="the schema guard refused the write; fix the record so it validates",
             )
             return False
-    log.info(
-        "OBSERV %s.linked file=%s book=%s source_section=%s",
+    observe_info(
         entity,
-        entity_file.stem,
-        book,
-        source_section_id or "-",
+        "linked",
+        file=entity_file.stem,
+        book=book,
+        source_section=source_section_id or "-",
     )
     return True
 

@@ -219,8 +219,11 @@ def test_a_task_that_never_took_the_lock_does_not_remove_it(monkeypatch):
     ee._remove_lock(P3)  # e.g. a SIGTERM during the wait
     assert removed == []
     monkeypatch.setattr(ee, "_lock_owned", True)
+    # the delete is always conditional on this task's token
+    monkeypatch.setattr(ee, "_lock_token", {ee._lock_key(P3): "1700000000"})
     ee._remove_lock(P3)
     assert len(removed) == 1
+    assert removed[0]["ConditionExpression"] == "#r = :tok"
 
 
 def test_a_failed_preflight_after_the_lock_frees_it(monkeypatch):

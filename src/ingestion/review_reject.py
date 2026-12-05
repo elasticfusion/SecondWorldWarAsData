@@ -23,6 +23,7 @@ import boto3
 
 from src.ingestion.book_slug import _SAFE_SLUG_RE
 from src.utils.config import get_aws_region
+from src.utils.observe import observe, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +64,12 @@ def _sanitize_segment(value: str, fallback: str) -> str:
     needs-review prefix / traverse the key space. Fall back to a safe constant."""
     v = (value or "").strip().replace(" ", "_")
     if v in ("", ".", "..") or not _SAFE_SLUG_RE.fullmatch(v):
-        logger.warning(
-            "OBSERV review.segment_rejected value=%r -> %r (unsafe for S3 key path)",
-            value,
-            fallback,
+        observe_warn(
+            "review",
+            "segment_rejected",
+            value=value,
+            fallback=fallback,
+            note="unsafe for an S3 key path: the fallback is used; rename the upload",
         )
         return fallback
     return v
@@ -120,23 +123,28 @@ def reject_to_review(
         | {k: v for k, v in (extra or {}).items() if k not in _CORE_MARKER_KEYS}
     )
     logger.warning("REJECT-TO-REVIEW [%s] %s: %s", category, key, reason)
-    logger.warning(
-        "OBSERV review.queued category=%s book=%s key=%s reason=%s",
-        category,
-        book,
-        key,
-        str(reason)[:160],
+    observe(
+        "review",
+        "queued",
+        status="warn",
+        category=category,
+        book=book,
+        key=key,
+        reason=str(reason)[:160],
     )
     try:
         s3_client.put_object(Bucket=bucket, Key=marker_key, Body=body.encode("utf-8"))
     except Exception as e:  # pragma: no cover - best-effort marker
         logger.warning("Could not write needs-review marker for %s: %s", key, e)
-        logger.warning(
-            "OBSERV review.queue_failed category=%s key=%s detail=%s "
-            "(reject NOT durably recorded)",
-            category,
-            key,
-            str(e)[:120],
+        observe_warn_counted(
+            "review",
+            "queue_failed",
+            key=(category,),
+            category=category,
+            object_key=key,
+            detail=str(e)[:120],
+            note="reject NOT durably recorded: check the role's s3:PutObject on "
+            "needs-review/ and re-reject the upload",
         )
 
     topic = os.getenv("NOTIFICATION_TOPIC_ARN", "")
@@ -272,12 +280,20 @@ def clear_metadata_gap(s3_client, bucket: str, book: str) -> None:
         return
     try:
         s3_client.delete_object(Bucket=bucket, Key=marker_key)
-        logger.info("OBSERV metadata_gap.cleared book=%s key=%s", book, marker_key)
+        observe(
+            "metadata_gap",
+            "cleared",
+            status="ok",
+            book=book,
+            key=marker_key,
+        )
     except (
         Exception
     ) as e:  # noqa: BLE001 - a stale marker is no reason to fail an import
-        logger.warning(
-            "OBSERV metadata_gap.clear_failed status=warn book=%s err=%s",
-            book,
-            type(e).__name__,
+        observe(
+            "metadata_gap",
+            "clear_failed",
+            status="warn",
+            book=book,
+            err=type(e).__name__,
         )

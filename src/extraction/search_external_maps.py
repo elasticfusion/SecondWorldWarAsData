@@ -483,9 +483,14 @@ def _verify_single_image(
     # downloads it. Require a clean http(s) URL whose host resolves to ONLY public IPs before fetch.
     cleaned = _ssrf_safe_image_url(img_url)
     if not cleaned:
-        logger.info(
-            "   ⚠ OBSERV maps.image_skipped reason=ssrf_unsafe_url url=%s",
-            img_url[:120],
+        observe_warn_counted(
+            "maps",
+            "image_skipped",
+            key=("ssrf_unsafe_url",),
+            reason="ssrf_unsafe_url",
+            url=img_url[:120],
+            note="a scraped image URL was refused (not a public http(s) host); no action unless "
+            "a legitimate map source keeps being refused, then check its image URLs",
         )
         return None
     img_url = cleaned

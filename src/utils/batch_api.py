@@ -11,7 +11,7 @@ import requests
 
 from src.utils import batch_stats
 
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -131,12 +131,14 @@ def xai_request(
             if _answered(resp, retry_statuses, idempotent, last, what, stop):
                 return resp
         wait = _xai_wait(resp, attempt)
-        logger.warning(
-            "OBSERV batch_api.retry what=%s attempt=%d status=%s wait_s=%.0f",
-            what,
-            attempt + 1,
-            getattr(resp, "status_code", "error"),
-            wait,
+        observe(
+            "batch_api",
+            "retry",
+            status="ok",
+            http_status=getattr(resp, "status_code", "none"),
+            what=what,
+            attempt=(attempt + 1),
+            wait_s=round(wait, 0),
         )
         time.sleep(wait)
     raise AssertionError("unreachable")  # the last try returns or stops the run
@@ -156,6 +158,13 @@ class BatchSubmissionError(RuntimeError):
     """A batch was rejected/cancelled by xAI at submission/validation time
     (e.g. unsupported model, malformed JSONL) — distinct from a batch that ran
     and had per-request errors. Fail fast; do not poll for hours."""
+
+
+def _submission_error(msg: str, note: str, **fields: Any) -> "BatchSubmissionError":
+    """Emit the stable ``OBSERV batch.submission_error`` line (the CloudWatch metric filter
+    matches it) and return the exception for the caller to raise."""
+    observe_error("batch", "submission_error", note=f"{msg} - {note}", **fields)
+    return BatchSubmissionError(msg)
 
 
 class BatchPending(Exception):
@@ -179,10 +188,13 @@ def batch_min_requests(config: Optional[Dict[str, Any]] = None) -> int:
     try:
         value = int(raw) if raw not in (None, "") else DEFAULT_BATCH_MIN_REQUESTS
     except (TypeError, ValueError):
-        logger.warning(
-            "OBSERV batch.min_requests_invalid value=%r: using default %d",
-            raw,
-            DEFAULT_BATCH_MIN_REQUESTS,
+        observe(
+            "batch",
+            "min_requests_invalid",
+            status="warn",
+            value=raw,
+            default=DEFAULT_BATCH_MIN_REQUESTS,
+            note="not a whole number: using the default; fix the batch min-requests setting",
         )
         value = DEFAULT_BATCH_MIN_REQUESTS
     return max(value, 0)
@@ -202,15 +214,26 @@ def in_task_wait_minutes(config: Optional[Dict[str, Any]] = None) -> float:
     try:
         minutes = float(raw) if raw not in (None, "") else DEFAULT_IN_TASK_WAIT_MINUTES
     except (TypeError, ValueError):
-        logger.warning("OBSERV batch.wait_config_invalid value=%r: using default", raw)
+        observe(
+            "batch",
+            "wait_config_invalid",
+            status="warn",
+            value=raw,
+            default=DEFAULT_IN_TASK_WAIT_MINUTES,
+            note="not a number: using the default; fix BATCH_IN_TASK_WAIT_MINUTES / "
+            "batch.in_task_wait_minutes",
+        )
         minutes = DEFAULT_IN_TASK_WAIT_MINUTES
     if minutes > MAX_IN_TASK_WAIT_MINUTES:
         # the poller adopts an in_task batch after BATCH_IN_TASK_ADOPT_SECONDS (2 h): a longer
         # wait would let it resume the book while this task still waits on it
-        logger.warning(
-            "OBSERV batch.wait_clamped value=%s max=%s (keep it below the poller's adopt age)",
-            minutes,
-            MAX_IN_TASK_WAIT_MINUTES,
+        observe(
+            "batch",
+            "wait_clamped",
+            status="warn",
+            value=minutes,
+            max=MAX_IN_TASK_WAIT_MINUTES,
+            note="clamped: keep the wait below the poller's adopt age",
         )
         minutes = MAX_IN_TASK_WAIT_MINUTES
     return max(minutes, 1.0)
@@ -356,10 +379,13 @@ def _no_ids_of_ours(
     batch proved which request it answers - every request is asked again, with an alert.
     """
     if not strict:
-        logger.warning(
-            "OBSERV batch.align status=positional batch=%s: no result carries our request id; "
-            "mapping by position",
-            batch_id,
+        observe(
+            "batch",
+            "align",
+            status="warn",
+            mode="positional",
+            batch=batch_id,
+            note="no result carries our request id; mapping by position",
         )
         return ordered
     from src.utils.observe import observe_error
@@ -386,14 +412,20 @@ def _aligned(
         by_id.get(i) or BatchResult(request_id=i, error=RESULT_MISSING) for i in ours
     ]
     missing = len(ours) - len(by_id)
-    logger.log(
-        logging.WARNING if missing else logging.INFO,
-        "OBSERV batch.align status=%s batch=%s results=%d reordered=%d missing=%d",
-        "warn" if missing else "ok",
-        batch_id,
-        len(ids),
-        sum(1 for a, b in zip(ours, ids) if a != b),
-        missing,
+    observe(
+        "batch",
+        "align",
+        status="warn" if missing else "ok",
+        batch=batch_id,
+        results=len(ids),
+        reordered=sum(1 for a, b in zip(ours, ids) if a != b),
+        missing=missing,
+        note=(
+            "results are missing for some requests; they are retried, nothing is recorded "
+            "as an answer"
+            if missing
+            else ""
+        ),
     )
     return aligned
 
@@ -560,10 +592,12 @@ class BatchCollector:
             elif _same_request(first, req):
                 self.duplicates += 1
             else:
-                logger.warning(
-                    "OBSERV batch.duplicate_request_id_dropped cache_type=%s key=%s",
-                    getattr(req, "cache_type", "?"),
-                    str(req.request_id)[:40],
+                observe(
+                    "batch",
+                    "duplicate_request_id_dropped",
+                    status="warn",
+                    cache_type=getattr(req, "cache_type", "?"),
+                    key=str(req.request_id)[:40],
                 )
 
     def discard(self, request_ids: Iterable[str]) -> int:
@@ -591,9 +625,12 @@ class BatchCollector:
         max_bytes = int(_os.environ.get("BATCH_MAX_BYTES", str(512 * 1024 * 1024)))
         n = len(self.requests)
         if n > max_reqs:
-            raise BatchSubmissionError(
+            raise _submission_error(
                 f"Batch size {n} exceeds BATCH_MAX_REQUESTS={max_reqs} — refusing to submit an "
-                f"unbounded batch (raise the limit explicitly if this is intended)."
+                f"unbounded batch (raise the limit explicitly if this is intended).",
+                "split the work or raise BATCH_MAX_REQUESTS deliberately, then rerun",
+                reason="max_requests",
+                requests=n,
             )
         path.parent.mkdir(parents=True, exist_ok=True)
         total_bytes = 0
@@ -602,17 +639,22 @@ class BatchCollector:
                 line = req.to_jsonl() + "\n"
                 total_bytes += len(line.encode("utf-8"))
                 if total_bytes > max_bytes:
-                    raise BatchSubmissionError(
+                    raise _submission_error(
                         f"Batch JSONL exceeds BATCH_MAX_BYTES={max_bytes} at request "
-                        f"~{len(self.requests)} — refusing to submit (raise the limit explicitly)."
+                        f"~{len(self.requests)} — refusing to submit (raise the limit explicitly).",
+                        "split the work or raise BATCH_MAX_BYTES deliberately, then rerun",
+                        reason="max_bytes",
+                        requests=n,
                     )
                 f.write(line)
-        logger.info(
-            "OBSERV batch.size requests=%d bytes=%d (cap %d/%d)",
-            n,
-            total_bytes,
-            max_reqs,
-            max_bytes,
+        observe(
+            "batch",
+            "size",
+            status="ok",
+            requests=n,
+            bytes=total_bytes,
+            cap_requests=max_reqs,
+            cap_bytes=max_bytes,
         )
         return n
 
@@ -709,15 +751,27 @@ def _check_batch_submission_ok(
             f"Batch {batch_id} was cancelled by xAI: {cancel_msg or 'no message'} "
             f"(submitted {submitted_count}, xAI num_requests={total})"
         )
-        logger.error("BatchSubmissionError: %s", msg)  # explicit for M8 metric filter
-        raise BatchSubmissionError(msg)
+        raise _submission_error(
+            msg,
+            "check the xAI console for the cancel reason, fix the model/size, resubmit",
+            reason="cancelled",
+            batch_id=batch_id,
+            submitted=submitted_count,
+            total=total,
+        )
     if submitted_count and total == 0 and grace_elapsed:
         msg = (
             f"Batch {batch_id}: submitted {submitted_count} requests but xAI shows "
             f"num_requests=0 after {_SUBMIT_GRACE_SECS}s — file rejected/not ingested."
         )
-        logger.error("BatchSubmissionError: %s", msg)  # explicit for M8 metric filter
-        raise BatchSubmissionError(msg)
+        raise _submission_error(
+            msg,
+            "inspect the JSONL for schema errors (xAI rejected the file), fix, resubmit",
+            reason="rejected",
+            batch_id=batch_id,
+            submitted=submitted_count,
+            total=total,
+        )
 
 
 def poll_batch(
@@ -977,13 +1031,17 @@ def map_results_positionally(
     it is NOT cached, its id is added to ``failed_ids``, and ``on_desync`` fires. An all-empty batch
     is left as-is (genuine zero, no false retry).
     """
-    if not submitted or len(submitted) != len(ordered):
-        logger.error(
-            "Batch %s: result count (%d) != submitted (%d) — cannot positionally map; "
-            "forcing retry for all (count mismatch, not a systemic model failure).",
-            batch_id,
-            len(ordered),
-            len(submitted),
+    if not submitted and not ordered:
+        return MappedResults()  # an empty batch: nothing to map, nothing to retry
+    if len(submitted) != len(ordered):
+        observe_error(
+            "batch",
+            "result_count_mismatch",
+            note="results cannot be mapped by position; ALL requests are retried (paid). "
+            "Check the xAI results pagination/envelope for batch_id; if it recurs, align by request id",
+            batch_id=batch_id,
+            expected=len(submitted),
+            got=len(ordered),
         )
         return MappedResults(
             mapped={},

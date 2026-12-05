@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
-from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
+from src.utils.observe import observe, observe_warn, observe_warn_counted  # noqa: E402
 
 # Deterministic terrain/aerial cues in a caption (lowercased). Conservative: a people/equipment photo
 # caption should NOT trip these.
@@ -275,8 +275,12 @@ def _set_image_content_location(
             rec["contentLocation"] = {"PlaceID": place_id, "name": place_name}
             if not save(rec):
                 return False
-        logger.info(
-            "OBSERV image_place.content_location image=%s place=%s", imf.stem, place_id
+        observe(
+            "image_place",
+            "content_location",
+            status="ok",
+            image=imf.stem,
+            place=place_id,
         )
         return True
     except Exception as e:  # noqa: BLE001
@@ -354,15 +358,16 @@ def link_images_to_places(
                 pending,
                 unresolved,
             )
-    logger.info(
-        "OBSERV image_place.summary images=%d terrain=%d places=%d linked=%d skipped=%d "
-        "unlinked=%d",
-        summary["images"],
-        summary["terrain"],
-        summary["places"],
-        summary["linked"],
-        summary["skipped"],
-        summary["unlinked"],
+    observe(
+        "image_place",
+        "summary",
+        status="ok",
+        images=summary["images"],
+        terrain=summary["terrain"],
+        places=summary["places"],
+        linked=summary["linked"],
+        skipped=summary["skipped"],
+        unlinked=summary["unlinked"],
     )
     _report_unlinked(unresolved, summary["unlinked"])
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
@@ -493,14 +498,31 @@ def _link_one_image(
         )
         if not is_terrain:
             summary["skipped"] += 1
-            logger.info("OBSERV image_place.not_terrain method=%s url=%s", _method, url)
+            observe(
+                "image_place",
+                "not_terrain",
+                status="ok",
+                method=_method,
+                url=url,
+            )
             return
         summary["terrain"] += 1
-        logger.info("OBSERV image_place.terrain method=%s url=%s", _method, url)
+        observe(
+            "image_place",
+            "terrain",
+            status="ok",
+            method=_method,
+            url=url,
+        )
         names = parse_caption_place_names(caption)
         if not names:
             summary["skipped"] += 1
-            logger.info("OBSERV image_place.no_place url=%s", url)
+            observe(
+                "image_place",
+                "no_place",
+                status="ok",
+                url=url,
+            )
             return
         for name in names:
             summary["places"] += 1

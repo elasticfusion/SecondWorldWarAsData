@@ -4,7 +4,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from src.grok_client import GrokTruncationError, BatchModeCollecting
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -119,12 +119,16 @@ def _extract_one_chunk_recursive(
             )
             return
         mid = len(chunk) // 2
-        logger.warning(
-            "OBSERV chunk.split entity=%s size=%d -> %d+%d (truncation)",
-            entity_type,
-            len(chunk),
-            mid,
-            len(chunk) - mid,
+        observe_warn_counted(
+            "chunk",
+            "split",
+            key=(entity_type,),
+            entity=entity_type,
+            size=len(chunk),
+            left=mid,
+            right=len(chunk) - mid,
+            note="the answer was truncated: the chunk is halved and asked again; lower "
+            "the chunk size if this repeats",
         )
         # Recurse per half so a persistently-truncating half keeps halving (not dropped whole).
         # Both halves are asked even when the first is queued (batch mode), so they share a round.
@@ -182,11 +186,13 @@ def extract_with_chunk_halving(
     # Summary: items submitted vs results recovered, so net loss from truncation-drops / skipped
     # sub-chunks is visible (the per-branch OBSERV lines above explain any shortfall).
     items_in = sum(len(c) for c in chunks)
-    logger.info(
-        "OBSERV chunk.summary entity=%s chunks=%d items_in=%d results_out=%d",
-        entity_type,
-        len(chunks),
-        items_in,
-        len(all_results),
+    observe(
+        "chunk",
+        "summary",
+        status="ok",
+        entity=entity_type,
+        chunks=len(chunks),
+        items_in=items_in,
+        results_out=len(all_results),
     )
     return all_results

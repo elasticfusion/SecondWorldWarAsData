@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 
 from src.enrichment.places_geo import coords_verified as _coords_verified
 from src.utils.name_start import MIN_START_MATCH, distinctive_start, starts_match
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -224,12 +225,13 @@ def find_duplicate_places(places_dir: Path) -> List[Dict]:
     filtered = _filter_excluded(duplicates, excluded_pairs, excluded_names)
 
     filtered = _drop_fully_reviewed(filtered)
-    logger.info(
-        "OBSERV place_dedup.summary status=ok places=%d weak_suppressed_unverified=%d "
-        "start_gated_near_identical=%d",
-        len(places),
-        _SUPPRESSED_UNVERIFIED[0],
-        _GATED_HIGH_SIM[0],
+    observe(
+        "place_dedup",
+        "summary",
+        status="ok",
+        places=len(places),
+        weak_suppressed_unverified=_SUPPRESSED_UNVERIFIED[0],
+        start_gated_near_identical=_GATED_HIGH_SIM[0],
     )
     return filtered
 
@@ -465,7 +467,7 @@ def _evaluate_match(sim: float, dist, near: bool, verified: bool = True):
         return True, reasons
     if near and sim >= 0.4 and not verified:
         # Countable, not silent: re-evaluated once Phase 3 geocoding verifies the coords.
-        logger.debug("OBSERV place_dedup.weak_suppressed_unverified sim=%.2f", sim)
+        logger.debug("place_dedup.weak_suppressed_unverified sim=%.2f", sim)
         _SUPPRESSED_UNVERIFIED[0] += 1
         return False, set()
     if near and sim >= 0.4:

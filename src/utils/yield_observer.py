@@ -15,7 +15,9 @@ never again ambiguous. Fail-safe: observability must never raise into extraction
 """
 
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional
+
+from src.utils.observe import observe_info, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -41,23 +43,35 @@ def observe_yield(
     """
     try:
         verdict = _classify_yield(sub_events, fulltext_nonempty, produced)
-        line = "OBSERV yield.%s event=%s sub_events=%d fulltext_nonempty=%d produced=%d verdict=%s"
-        args = (entity, event_id, sub_events, fulltext_nonempty, produced, verdict)
+        fields: Dict[str, Any] = {
+            "event_id": event_id,
+            "sub_events": sub_events,
+            "fulltext_nonempty": fulltext_nonempty,
+            "produced": produced,
+            "verdict": verdict,
+        }
         if verdict == "starvation":
-            logger.warning(
-                line
-                + " — sub-events exist but NO resolved fulltext reached extraction "
-                "(upstream data-loss; cf. paragraph_numbers 2026-10-28)",
-                *args,
+            observe_warn_counted(
+                "yield",
+                entity,
+                key=(entity, verdict),
+                note="sub-events exist but NO resolved fulltext reached extraction (upstream "
+                "data loss; cf. paragraph_numbers 2026-10-28): check this event's "
+                "Sub-event_fulltext in the Phase 1 output and re-run Phase 1 for the book",
+                **fields,
             )
         elif verdict == "regression":
-            logger.warning(
-                line + " — fulltext was present but extraction produced NOTHING "
-                "(extraction regression)",
-                *args,
+            observe_warn_counted(
+                "yield",
+                entity,
+                key=(entity, verdict),
+                note="fulltext was present but extraction produced NOTHING (extraction "
+                "regression): check the extractor's Grok answers for this event and re-run "
+                "the entity pass",
+                **fields,
             )
         else:
-            logger.info(line, *args)
+            observe_info("yield", entity, **fields)
         return verdict
     except Exception as e:  # noqa: BLE001 - observability must never break extraction
         _observer_failed("observe_yield", entity, e)
@@ -67,8 +81,6 @@ def observe_yield(
 def _observer_failed(observer: str, entity: str, error: BaseException) -> None:
     """A yield observer itself failed: the entity's yield went unobserved. Counted, said once per
     (observer, entity, error)."""
-    from src.utils.observe import observe_warn
-
     observe_warn(
         "yield",
         "observer_failed",

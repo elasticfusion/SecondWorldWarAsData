@@ -33,7 +33,7 @@ def test_warn_all_subevents_empty_fires_when_all_empty(caplog):
     with caplog.at_level(logging.WARNING, logger=S.__name__):
         S.warn_all_subevents_empty("people", "E9", sub_events=5, empty=5)
     assert "OBSERV people.all_subevents_empty" in caplog.text
-    assert "event=E9" in caplog.text
+    assert "event_=E9" in caplog.text
 
 
 def test_warn_all_subevents_empty_silent_when_partial(caplog):

@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from src.utils.clock import utc_now
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -277,10 +277,15 @@ def _citation_words(material: dict, citation: dict) -> str:
 
         text = _citation_text(material)
     except Exception as e:  # noqa: BLE001 - the title still says something
-        logger.warning(
-            "OBSERV license.citation_text_failed err=%s - the record-group lookup used the title "
-            "only; check src.extraction.bibliography._citation_text",
-            type(e).__name__,
+        observe(
+            "license",
+            "citation_text_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "the record-group lookup used the title only; check "
+                "src.extraction.bibliography._citation_text"
+            ),
         )
         text = ""
     return str(text or citation.get("title") or "")
@@ -448,10 +453,15 @@ def drop_inherited_licence(material: dict, record_id: str = "") -> bool:
         material["copyright_status"] = None
     from src.utils.url_hygiene import scrub
 
-    logger.info(
-        "OBSERV license.inherited_reset id=%s - a licence copied from the citing HyperWar page was "
-        "reset; the cited work is judged on its own facts",
-        scrub(str(record_id))[:40],
+    observe(
+        "license",
+        "inherited_reset",
+        status="ok",
+        id=scrub(str(record_id))[:40],
+        note=(
+            "a licence copied from the citing HyperWar page was reset; the cited "
+            "work is judged on its own facts"
+        ),
     )
     return True
 
@@ -471,10 +481,15 @@ def drop_unsourced_unknown_death(material: dict, record_id: str = "") -> bool:
     material["copyright_status"] = None
     from src.utils.url_hygiene import scrub
 
-    logger.info(
-        "OBSERV license.unknown_death_reasked id=%s - a copyright_status with an unsourced "
-        "UNKNOWN death date was cleared; the lookup runs again",
-        scrub(str(record_id))[:40],
+    observe(
+        "license",
+        "unknown_death_reasked",
+        status="ok",
+        id=scrub(str(record_id))[:40],
+        note=(
+            "a copyright_status with an unsourced UNKNOWN death date was cleared; "
+            "the lookup runs again"
+        ),
     )
     return True
 
@@ -507,11 +522,13 @@ def _open_library_facts(material: dict, citation: dict) -> Optional[Tuple[str, s
     if verdict:
         from src.utils.url_hygiene import scrub
 
-        logger.info(
-            "OBSERV license.open_library verdict=%s year=%s url=%s",
-            verdict[0],
-            first["year"],
-            scrub(str(first.get("source_url") or ""))[:80],
+        observe(
+            "license",
+            "open_library",
+            status="ok",
+            verdict=verdict[0],
+            year=first["year"],
+            url=scrub(str(first.get("source_url") or ""))[:80],
         )
     return verdict
 
@@ -567,7 +584,12 @@ def rule_owned(material: dict) -> bool:
     status, notes = _by_term(citation)
     legacy = current == status and material.get("license_notes") == notes
     if legacy:
-        logger.info("OBSERV license.legacy_rule_licence license=%s", status)
+        observe(
+            "license",
+            "legacy_rule_licence",
+            status="ok",
+            license=status,
+        )
     return legacy
 
 
@@ -581,12 +603,14 @@ def apply_license(material: dict, record_id: str = "") -> bool:
     if before and before not in (UNKNOWN, status):
         from src.utils.url_hygiene import scrub
 
-        logger.info(
-            "OBSERV license.changed id=%s from=%s to=%s basis=%s",
-            scrub(str(record_id))[:40],
-            scrub(str(before))[:20],
-            status,
-            scrub(notes)[:80],
+        observe(
+            "license",
+            "changed",
+            status="ok",
+            id=scrub(str(record_id))[:40],
+            from_=scrub(str(before))[:20],
+            to=status,
+            basis=scrub(notes)[:80],
         )
     material.update(license=status, license_notes=notes, license_origin=RULE_BASIS)
     return True

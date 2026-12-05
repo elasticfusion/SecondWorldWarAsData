@@ -71,7 +71,11 @@ from src.utils.entity_records import (  # noqa: E402
     map_mention_identity,
     mention_identity,
 )
-from src.utils.observe import observe_error, observe_warn_counted  # noqa: E402
+from src.utils.observe import (
+    observe_error,
+    observe_info,
+    observe_warn_counted,
+)  # noqa: E402
 
 logger = logging.getLogger("undo_merge")
 
@@ -864,16 +868,16 @@ def _say(report: Dict[str, Any], report_path: str) -> None:
             s["status"],
             {k: v for k, v in s.items() if k not in ("step", "status")},
         )
-    logger.info(
-        "OBSERV undo_merge.%s entity=%s loser=%s winner=%s source=%s failed=%d report=%s%s",
+    observe_info(
+        "undo_merge",
         "applied" if report["applied"] else "planned",
-        report["entity"],
-        safe_text(report["loser_file"]),
-        safe_text(report["winner_file"]),
-        report["source"],
-        sum(1 for s in report["steps"] if s["status"] == "failed"),
-        report_path,
-        "" if report["applied"] else " (dry run; --apply to write)",
+        entity=report["entity"],
+        loser=safe_text(report["loser_file"]),
+        winner=safe_text(report["winner_file"]),
+        source=report["source"],
+        failed=sum(1 for s in report["steps"] if s["status"] == "failed"),
+        report=report_path,
+        note="" if report["applied"] else "dry run; --apply to write",
     )
 
 

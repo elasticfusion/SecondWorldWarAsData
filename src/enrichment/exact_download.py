@@ -48,6 +48,7 @@ from src.schemas import ULID_BODY, is_ulid
 from src.utils.aws_clients import is_s3_not_found, s3_and_bucket
 from src.utils.clock import utc_now_iso
 from src.utils.hashing import sha256_file
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -605,10 +606,12 @@ def download_one(
             "checked_at": int(time.time()),
             "finding_url": finding.get("url"),
         }
-        logger.info(
-            "OBSERV exact_download.none reason=%s source=%s status=ok",
-            _safe(e),
-            finding["source"],
+        observe(
+            "exact_download",
+            "none",
+            status="ok",
+            reason=_safe(e),
+            source=finding["source"],
         )
         return "none"
 
@@ -666,15 +669,19 @@ def _gate(entry, finding, size, meta, name: str, fmt: str) -> None:
             **size,
         }
     )
-    logger.info(
-        "OBSERV exact_download.gated source=%s size=%s status=ok - waits for the operator (%s)",
-        finding.get("source"),
-        _size_text(size),
-        (
+    observe(
+        "exact_download",
+        "gated",
+        status="ok",
+        source=finding.get("source"),
+        size=_size_text(size),
+        note="waits for the operator ("
+        + (
             "approve it on the URL review page"
             if meta.get("stored_key")
             else "too many scans to take unasked"
-        ),
+        )
+        + ")",
     )
     entry["download_status"] = "gated"
     entry.setdefault("source_metadata", {})["download"] = {**meta, "ingested": False}
@@ -803,7 +810,12 @@ def run(bib_dir: Path, config: Dict[str, Any]) -> int:
 
     s3, bucket = _bucket()
     if s3 is None:
-        logger.info("OBSERV exact_download.skipped reason=no_bucket status=ok")
+        observe(
+            "exact_download",
+            "skipped",
+            status="ok",
+            reason="no_bucket",
+        )
         return 0
     counts: Dict[str, int] = {}
     for f in sorted(Path(bib_dir).glob("*.json")):

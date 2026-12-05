@@ -32,7 +32,13 @@ from src.utils.grok_models import GrokModelUnavailable, raise_if_unavailable
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, read_json
 from src.utils.json_validator import _ULID_PATTERN, _fix_invalid_ulids
-from src.utils.observe import observe_error, observe_warn, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.quote_match import QUOTE_RULE
 from src.utils.text_utils import normalize_name
 
@@ -116,11 +122,13 @@ def _contained_entity_path(entity_dir: Path, safe_name: str):
         # target must be the dir itself's child: base must be an ancestor of target.
         if base == target or base in target.parents:
             return entity_dir / safe_name
-        logger.warning(
-            "OBSERV entity.path_escape_blocked dir=%s name=%s resolved_outside=%s",
-            entity_dir.name,
-            safe_name,
-            str(target),
+        observe(
+            "entity",
+            "path_escape_blocked",
+            status="warn",
+            dir=entity_dir.name,
+            name=safe_name,
+            resolved_outside=str(target),
         )
         return None
     except Exception as e:  # noqa: BLE001 - fail-closed
@@ -329,8 +337,13 @@ def _make_date_key(obj: dict) -> str:
     if year_match:
         year = int(year_match.group())
         if year < 1700 or year > 2100:
-            logger.warning(
-                "OBSERV dates.filter dropped=garbage_year year=%d key=%s", year, key
+            observe(
+                "dates",
+                "filter",
+                status="warn",
+                dropped="garbage_year",
+                year=year,
+                key=key,
             )
             return ""
     from src.extraction.dates import _normalize_date_key
@@ -462,12 +475,14 @@ def _read_indexed_entity(
     stored = index[key]
     safe_name = _safe_entity_filename(str(stored), key)
     if safe_name != str(stored):
-        logger.warning(
-            "OBSERV entity.index_sanitized dir=%s key=%s stored=%r -> %s",
-            entity_dir.name,
-            key,
-            str(stored)[:80],
-            safe_name,
+        observe_warn(
+            "entity",
+            "index_sanitized",
+            dir=entity_dir.name,
+            key=key,
+            stored=str(stored)[:80],
+            sanitized=safe_name,
+            note="an index key was not a safe file name and was replaced; check the writer of that entry",
         )
         index[key] = safe_name
     entity_file = _contained_entity_path(entity_dir, safe_name)
@@ -669,13 +684,15 @@ def _report_seid_stats(
             book=current_book.get() or "",
         )
     try:
-        logger.info(
-            "OBSERV xref.seid entity=%s event=%s exact=%d recovered=%d dropped=%d",
-            response_key,
-            event_id,
-            seid_stats["exact"],
-            seid_stats["recovered"],
-            seid_stats["dropped"],
+        observe(
+            "xref",
+            "seid",
+            status="ok",
+            entity=response_key,
+            event_=event_id,
+            exact=seid_stats["exact"],
+            recovered=seid_stats["recovered"],
+            dropped=seid_stats["dropped"],
         )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass
@@ -808,10 +825,12 @@ def _observe_preserved_seids(response, response_key: str) -> None:
     try:
         preserved = _count_preserved_seids(response, response_key)
         if preserved:
-            logger.info(
-                "OBSERV xref.seid_preserved entity=%s invalid_echoed=%d (kept for resolver)",
-                response_key,
-                preserved,
+            observe_info(
+                "xref",
+                "seid_preserved",
+                entity=response_key,
+                invalid_echoed=preserved,
+                note="kept for the resolver",
             )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass
@@ -1026,11 +1045,13 @@ async def prefetch_windows(
     except (
         Exception
     ) as e:  # noqa: BLE001 - an unreadable chapter is the later pass's to report
-        logger.warning(
-            "OBSERV windows.prefetch_skipped file=%s err=%s: %s",
-            parsed_file.name,
-            type(e).__name__,
-            e,
+        observe_warn(
+            "windows",
+            "prefetch_skipped",
+            file=parsed_file.name,
+            err=type(e).__name__,
+            detail=e,
+            note="the file is asked again at its own turn; check the parsed file if it repeats",
         )
         return
     if not wev["Event"]["Sub-events"]:
@@ -1067,10 +1088,12 @@ async def prefetch_windows(
     raise_if_unavailable(results)
     for r in results:
         if isinstance(r, Exception) and not isinstance(r, BatchModeCollecting):
-            logger.warning(
-                "OBSERV windows.prefetch_failed file=%s err=%s (asked again later)",
-                parsed_file.name,
-                type(r).__name__,
+            observe_warn(
+                "windows",
+                "prefetch_failed",
+                file=parsed_file.name,
+                err=type(r).__name__,
+                note="asked again later; check the parsed file if it repeats",
             )
 
 
@@ -1180,8 +1203,12 @@ def _soft_deadline(env: str, default: float) -> float:
     except ValueError:
         val = 0.0
     if not math.isfinite(val) or val <= 0:
-        logger.warning(
-            "OBSERV phase2.bad_soft_deadline status=warn env=%s value=%r", env, raw
+        observe_warn(
+            "phase2",
+            "bad_soft_deadline",
+            env=env,
+            value=raw,
+            note="not a number; the default soft deadline is used. Fix the environment variable",
         )
         return default
     return val
@@ -1219,8 +1246,11 @@ async def _observe_slow(label: str, coro, soft_deadline_s: float):
     except (
         RuntimeError
     ):  # observability must never fail the chapter (thread exhaustion)
-        logger.warning(
-            "OBSERV phase2.slow_watch_unavailable status=warn task=%s", label
+        observe(
+            "phase2",
+            "slow_watch_unavailable",
+            status="warn",
+            task=label,
         )
     try:
         return await coro
@@ -1266,11 +1296,12 @@ def _process_batch_results(
             # Batch collect pass: the chapter's request was QUEUED for the Grok Batch API (by
             # design every chapter "raises" here); the retrieve re-run processes it. Not a
             # failure - counting it as one sent a false error alert on every batch run.
-            logger.info(
-                "OBSERV phase2.chapter_collecting status=ok book=%s chapter=%s "
-                "(request queued for the batch; processed on the retrieve pass)",
-                book_name,
-                name,
+            observe_info(
+                "phase2",
+                "chapter_collecting",
+                book=book_name,
+                chapter=name,
+                note="request queued for the batch; processed on the retrieve pass",
             )
             results["collecting"] = results.get("collecting", 0) + 1
             continue
@@ -1593,12 +1624,14 @@ def _sanitize_rel_index_entry(entity_dir, index, key, stored_file):
     """
     safe = _safe_entity_filename(str(stored_file), key)
     if safe != str(stored_file):
-        logger.warning(
-            "OBSERV entity.index_sanitized dir=%s key=%s stored=%r -> %s",
-            entity_dir.name,
-            key,
-            str(stored_file)[:80],
-            safe,
+        observe_warn(
+            "entity",
+            "index_sanitized",
+            dir=entity_dir.name,
+            key=key,
+            stored=str(stored_file)[:80],
+            sanitized=safe,
+            note="an index key was not a safe file name and was replaced; check the writer of that entry",
         )
         index[key] = safe
     return safe

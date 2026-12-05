@@ -29,6 +29,11 @@ from typing import Any, List, Optional
 
 logger = logging.getLogger("openserp_worker")
 
+from src.utils.observe import (  # noqa: E402
+    observe,
+    observe_error,
+    observe_warn_counted,
+)
 from src.enrichment.openserp_plan import (  # noqa: E402
     ENTITY_TYPES,
     MAX_SEARCHES,
@@ -159,10 +164,13 @@ def process_message(body: dict, openserp_url: str) -> str:
     raw_type = body.get("entity_type", "") if isinstance(body, dict) else ""
     entity = clean_for_log(raw_type, 40)  # untrusted: one log token
     if searches is None:
-        logger.warning(
-            "OBSERV openserp_worker.bad_message status=warn type=%s - not a search message "
-            "(schema 2); deleted. Many of these: check what sends to the openserp-work queue",
-            entity or "?",
+        observe_warn_counted(
+            "openserp_worker",
+            "bad_message",
+            key=(entity or "?",),
+            note="not a search message (schema 2); deleted. Many of these: check what sends "
+            "to the openserp-work queue",
+            entity_type=entity or "?",
         )
         return "skip"
     trace = oe._new_trace(entity, "", {}, "")
@@ -174,10 +182,12 @@ def process_message(body: dict, openserp_url: str) -> str:
     except ServiceUnreachable:
         # the breaker opened (OpenSERP down): pause, then look again (an open breaker would
         # stop every later message too)
-        logger.error(
-            "OBSERV openserp_worker.openserp_down status=error - pausing %ds; the message is "
-            "sent again later. Check the openserp sidecar's health and logs",
-            OUTAGE_PAUSE_S,
+        observe_error(
+            "openserp_worker",
+            "openserp_down",
+            note=f"pausing {OUTAGE_PAUSE_S}s; the message is sent again later. "
+            "Check the openserp sidecar's health and logs",
+            pause_s=OUTAGE_PAUSE_S,
         )
         time.sleep(OUTAGE_PAUSE_S)
         oe.reset_circuit()
@@ -188,12 +198,13 @@ def process_message(body: dict, openserp_url: str) -> str:
         oe._metric("entities_unavailable")
         return "defer"  # OpenSERP is down: send them again later
     # with OpenSERP up, a failed search is this query's problem: Phase 3 sends it itself
-    logger.info(
-        "OBSERV openserp_worker.searched type=%s searches=%d failed=%d status=%s",
-        entity,
-        len(statuses),
-        failed,
-        "warn" if failed else "ok",
+    observe(
+        "openserp_worker",
+        "searched",
+        status=("warn" if failed else "ok"),
+        type=entity,
+        searches=len(statuses),
+        failed=failed,
     )
     return "done"
 
@@ -221,10 +232,12 @@ def _requeue(sqs: Any, queue_url: str, message: dict, receipt: str) -> None:
     fails, the old message is kept the same way."""
     n = _deferrals(message)
     if n >= MAX_DEFERRALS:
-        logger.error(
-            "OBSERV openserp_worker.defer_cap status=error deferrals=%d - deferred for 24 h; "
-            "now counted toward the DLQ. Check the openserp sidecar health and logs, then redrive the DLQ",
-            n,
+        observe_error(
+            "openserp_worker",
+            "defer_cap",
+            note="deferred for 24 h; now counted toward the DLQ. Check the openserp sidecar "
+            "health and logs, then redrive the DLQ",
+            deferrals=n,
         )
         return
     try:
@@ -237,14 +250,21 @@ def _requeue(sqs: Any, queue_url: str, message: dict, receipt: str) -> None:
             },
         )
     except Exception as e:  # noqa: BLE001 - kept: an ordinary, counted redelivery
-        logger.error(
-            "OBSERV openserp_worker.requeue_failed err=%s status=error - the message redelivers "
-            "and counts toward the DLQ; check the worker role's sqs:SendMessage",
-            type(e).__name__,
+        observe_error(
+            "openserp_worker",
+            "requeue_failed",
+            note="the message redelivers and counts toward the DLQ; check the worker role's "
+            "sqs:SendMessage",
+            err=type(e).__name__,
         )
         return
     sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
-    logger.info("OBSERV openserp_worker.deferred delay_s=%d status=ok", DEFER_DELAY_S)
+    observe(
+        "openserp_worker",
+        "deferred",
+        status="ok",
+        delay_s=DEFER_DELAY_S,
+    )
 
 
 def run_worker(
@@ -255,6 +275,37 @@ def run_worker(
     idle_exit_polls: int = 5,
 ) -> int:
     """Receive-process-delete loop. Returns the number of messages completed (done+skip)."""
+    tally = {"done": 0, "skip": 0, "defer": 0, "bad_envelope": 0}
+    try:
+        return _poll_loop(
+            sqs, queue_url, openserp_url, visibility, idle_exit_polls, tally
+        )
+    finally:
+        _observe_cycle(tally)
+
+
+def _observe_cycle(tally: dict) -> None:
+    """One summary per poll cycle (a run of the receive loop): counted, never per message."""
+    degraded = tally["skip"] or tally["defer"] or tally["bad_envelope"]
+    observe(
+        "openserp_worker",
+        "cycle",
+        status="warn" if degraded else "ok",
+        note=(
+            "some messages were skipped/deferred/unreadable; see the earlier "
+            "openserp_worker lines for the cause"
+            if degraded
+            else ""
+        ),
+        completed=tally["done"] + tally["skip"],
+        done=tally["done"],
+        skipped=tally["skip"],
+        deferred=tally["defer"],
+        bad_envelope=tally["bad_envelope"],
+    )
+
+
+def _poll_loop(sqs, queue_url, openserp_url, visibility, idle_exit_polls, tally) -> int:
     completed = 0
     idle = 0
     while not _shutdown.is_set():
@@ -276,17 +327,32 @@ def run_worker(
         m = msgs[0]
         receipt = m.get("ReceiptHandle")
         if not receipt:
-            logger.warning("message missing ReceiptHandle -> skip envelope")
+            tally["bad_envelope"] += 1
+            observe_warn_counted(
+                "openserp_worker",
+                "no_receipt_handle",
+                key=(),
+                note="SQS returned a message without a ReceiptHandle; it was skipped and will "
+                "redeliver. If repeated, check the queue/SDK versions",
+            )
             continue
         try:
             body = json.loads(m.get("Body", ""))
         except Exception:  # noqa: BLE001
-            logger.warning("undecodable message body -> delete")
+            tally["bad_envelope"] += 1
+            observe_warn_counted(
+                "openserp_worker",
+                "undecodable_body",
+                key=(),
+                note="message body is not JSON; deleted. Many of these: check what sends to "
+                "the openserp-work queue",
+            )
             sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
             continue
 
         with _Heartbeat(sqs, queue_url, receipt, visibility):
             verdict = process_message(body, openserp_url)
+        tally[verdict] = tally.get(verdict, 0) + 1
 
         if _shutdown.is_set() and verdict != "done":
             # Interrupted mid-flight: leave the message for redelivery.
@@ -309,9 +375,13 @@ def main() -> int:
     cache_table = os.environ.get("CACHE_TABLE", "")
     if not queue_url or not cache_table:
         # without the shared table the answers would be cached in this container and lost
-        logger.error(
-            "OBSERV openserp_worker.misconfigured status=error - OPENSERP_WORK_QUEUE_URL and "
-            "CACHE_TABLE must both be set (the worker task definition); nothing searched"
+        observe_error(
+            "openserp_worker",
+            "misconfigured",
+            note="OPENSERP_WORK_QUEUE_URL and CACHE_TABLE must both be set (the worker task "
+            "definition); nothing searched",
+            queue_set=bool(queue_url),
+            cache_table_set=bool(cache_table),
         )
         return 2
     region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
@@ -334,13 +404,14 @@ def main() -> int:
     )
     completed = run_worker(sqs, queue_url, openserp_url, visibility=vt)
     m = oe.get_metrics()
-    logger.info(
-        "OBSERV openserp_worker.done messages=%d queries_issued=%s queries_cached=%s "
-        "unavailable=%s status=ok",
-        completed,
-        m.get("queries_issued", 0),
-        m.get("queries_cached", 0),
-        m.get("entities_unavailable", 0),
+    observe(
+        "openserp_worker",
+        "done",
+        status="ok",
+        messages=completed,
+        queries_issued=m.get("queries_issued", 0),
+        queries_cached=m.get("queries_cached", 0),
+        unavailable=m.get("entities_unavailable", 0),
     )
     return 0
 

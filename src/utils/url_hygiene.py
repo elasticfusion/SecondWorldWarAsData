@@ -23,6 +23,16 @@ from typing import NamedTuple, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.observe import observe
+from src.utils.text_controls import (  # noqa: F401 - re-exported public names
+    INVISIBLE,
+    LINE_CONTROLS,
+    REDACTED,
+    SECRET_PARAMS,
+    SECRET_PREFIXES,
+    is_secret_param,
+    scrub,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,31 +74,10 @@ _TRACKING_PREFIXES = ("utm_",)
 # secret, and a rotating token would split one page into many identities), their values are
 # redacted in every log line (``redact_url``), and a URL carrying one is never sent to a third
 # party (``has_secret_params``: no Wayback lookup). The live fetch still uses the original URL.
-_SECRET_PARAMS = frozenset(
-    {
-        "token",
-        "access_token",
-        "id_token",
-        "refresh_token",
-        "auth",
-        "api_key",
-        "apikey",
-        "key",
-        "sig",
-        "signature",
-        "expires",
-        "policy",
-        "key-pair-id",
-        "password",
-        "passwd",
-        "pwd",
-        "session",
-    }
-)
-_SECRET_PREFIXES = (
-    "x-amz-",
-)  # X-Amz-Algorithm/Credential/Signature/Security-Token/Date/...
-_REDACTED = "REDACTED"
+# The rule lives in text_controls (a leaf both url_hygiene and observe can import).
+_SECRET_PARAMS = SECRET_PARAMS
+_SECRET_PREFIXES = SECRET_PREFIXES
+_REDACTED = REDACTED
 
 _MAX_URL_LEN = 2048
 
@@ -249,32 +238,9 @@ def is_clean_url(url: str) -> bool:
     return clean_url(url) is not None
 
 
-# Text that came from a document must not carry anything that can forge or hide a line, or change how
-# a string reads. ONE definition for URLs, stored find text, answer text and log fields:
-#  * LINE_CONTROLS: ASCII and C1 controls and the Unicode line/paragraph separators. Replaced by a
-#    space (they separate things).
-#  * INVISIBLE: every Unicode "format" (Cf) character that draws nothing: soft hyphen, zero-width
-#    space, direction marks and overrides, BOM, word joiner, tag characters... DELETED, so no word
-#    boundary is invented (``a<ZWSP>b`` -> ``ab``). U+200C/U+200D (zero-width non-joiner/joiner) are
-#    kept: Persian, Indic scripts and emoji sequences need them. Variation selectors are kept too:
-#    U+FE0F selects the emoji form. A test pins this list against ``unicodedata``.
-LINE_CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-INVISIBLE = re.compile(
-    "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e\u200b\u200e\u200f"
-    "\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd"
-    "\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001"
-    "\U000e0020-\U000e007f]"
-)
+# LINE_CONTROLS / INVISIBLE / scrub: one definition in src.utils.text_controls (re-exported here).
 # what a URL may never contain (rejected, not repaired)
 _URL_CONTROL = re.compile(LINE_CONTROLS.pattern[:-1] + INVISIBLE.pattern[1:])
-
-
-def scrub(value: object) -> str:
-    """``value`` as text with line controls replaced by a space and invisible format characters
-    deleted. Never raises."""
-    return INVISIBLE.sub(
-        "", LINE_CONTROLS.sub(" ", str(value if value is not None else ""))
-    )
 
 
 def has_url_junk(raw: str) -> bool:
@@ -363,8 +329,7 @@ def _is_tracking_param(name: str) -> bool:
 
 
 def _is_secret_param(name: str) -> bool:
-    n = name.lower()
-    return n in _SECRET_PARAMS or n.startswith(_SECRET_PREFIXES)
+    return is_secret_param(name)
 
 
 def has_secret_params(url: str) -> bool:
@@ -486,12 +451,14 @@ def _pinned_get(cleaned_url, host, vetted_ips, *, timeout, headers):
                 return resp
             resp.close()  # streamed: free the connection before the retry
         wait = _retry_wait(resp, attempt)
-        logger.info(
-            "OBSERV fetch.retry host=%s attempt=%d status=%s wait_s=%.0f",
-            host,
-            attempt + 1,
-            getattr(resp, "status_code", "error"),
-            wait,
+        observe(
+            "fetch",
+            "retry",
+            status="ok",
+            http_status=getattr(resp, "status_code", "none"),
+            host=host,
+            attempt=(attempt + 1),
+            wait_s=round(wait, 0),
         )
         time.sleep(wait)
     raise AssertionError("unreachable")  # the last try returns or raises
@@ -600,17 +567,26 @@ def vet_url_for_fetch(url: str, *, scope: str, params: Optional[dict] = None):
             (s.scheme, s.netloc, s.path, s.params, urlencode(merged), s.fragment)
         )
     if clean_url(url) is None:
-        logger.warning(
-            "OBSERV %s.fetch_blocked ssrf=1 url=%s status=warn",
+        observe(
             scope,
-            redact_url(url)[:120],
+            "fetch_blocked",
+            status="warn",
+            ssrf=1,
+            url=redact_url(url)[:120],
+            note="refused: the URL fails the SSRF guard; the source must be fixed",
         )
         return None
     host = (urlparse(url).hostname or "").lower()
     vetted = resolved_host_is_safe(host)
     if vetted is None:
-        logger.warning(
-            "OBSERV %s.fetch_blocked ssrf=1 resolve=1 host=%s status=warn", scope, host
+        observe(
+            scope,
+            "fetch_blocked",
+            status="warn",
+            ssrf=1,
+            resolve=1,
+            host=host,
+            note="refused: the host resolves to a blocked address or does not resolve",
         )
         return None
     return VetResult(url=url, host=host, vetted=vetted)

@@ -40,6 +40,7 @@ from src.utils.observe import (  # noqa: E402
     observe_error,
     observe_warn,
     observe_warn_counted,
+    observe,
 )
 from src.utils.url_hygiene import scrub
 
@@ -159,8 +160,12 @@ def _apply_local_holding(entry: Dict[str, Any], holdings: Any) -> bool:
         entry["search_status"] = "resolved"
         entry["search_source"] = "local_holding"
         entry["availability"] = "local"
-        logger.info(
-            "OBSERV bibliography.resolved_local source=processed path=%s", local_path
+        observe(
+            "bibliography",
+            "resolved_local",
+            status="ok",
+            source="processed",
+            path=local_path,
         )
     else:
         # Raw source on hand but not ingested — flag for the processing
@@ -433,12 +438,21 @@ def _find_bookseller(entry: Dict, grok_client: Any, config: Dict) -> None:
 
         book_editions.from_listing(entry, urls[0])
         meta.setdefault("findings", []).append(dict(listing))
-        logger.info("OBSERV bib.bookseller_found source=amazon url=%s", urls[0][:120])
+        observe(
+            "bib",
+            "bookseller_found",
+            status="ok",
+            source="amazon",
+            url=urls[0][:120],
+        )
     else:
-        logger.info(
-            "OBSERV bib.bookseller_none source=amazon candidates=%d outage=%s",
-            len(cands),
-            bool(outages),
+        observe(
+            "bib",
+            "bookseller_none",
+            status="ok",
+            source="amazon",
+            candidates=len(cands),
+            outage=bool(outages),
         )
     if not outages:
         meta["bookseller_searched_at"] = int(time.time())
@@ -574,16 +588,17 @@ def _queue_found(
         # waits for a human only when every find of the record was stored (one that failed earlier
         # in this resolve keeps it searchable: the next run stores it, the rest cost nothing)
         entry["_finds_pending"] = True
-    logger.info(
-        "OBSERV bib.findings count=%d queued=%d waiting=%d rejected=%d refused=%d failed=%d "
-        "sources=%s",
-        len(findings),
-        got.queued,
-        got.waiting,
-        got.rejected,
-        got.refused,
-        got.failed,
-        ",".join(sorted({src for _, src in findings})),
+    observe(
+        "bib",
+        "findings",
+        status="ok",
+        count=len(findings),
+        queued=got.queued,
+        waiting=got.waiting,
+        rejected=got.rejected,
+        refused=got.refused,
+        failed=got.failed,
+        sources=",".join(sorted({src for _, src in findings})),
     )
 
 
@@ -650,10 +665,15 @@ def _identified_on_paper(entry: Dict, status_before: Optional[str]) -> None:
     a person follows up (the NARA pull list for a research visit, or a copy found online).
     """
     if status_before != "reference_identified":
-        logger.info(
-            "OBSERV bib.paper_only_identified bib=%s - a NARA entry with no scans: on the NARA "
-            "pull list, not searched again until a person finds a copy or scans it",
-            str(entry.get("BibliographyID") or "")[:26],
+        observe(
+            "bib",
+            "paper_only_identified",
+            status="ok",
+            bib=str(entry.get("BibliographyID") or "")[:26],
+            note=(
+                "a NARA entry with no scans: on the NARA pull list, not searched "
+                "again until a person finds a copy or scans it"
+            ),
         )
     entry["availability"] = "archive"
     entry["search_status"] = "reference_identified"
@@ -704,13 +724,15 @@ def _reconcile_finds(entry: Dict, finds: Optional[list]) -> bool:
         entry["search_status"] = "pending"
     changed = json.dumps(entry, sort_keys=True, default=str) != before
     if changed:
-        logger.info(
-            "OBSERV bib.finds_reconciled bib=%s approved=%d waiting=%d rejected=%d status=%s",
-            str(entry.get("BibliographyID") or "")[:26],
-            len(approved),
-            sum(1 for e in finds if e.get("review_status") == "pending"),
-            sum(1 for e in finds if e.get("review_status") == "rejected"),
-            entry.get("search_status"),
+        observe(
+            "bib",
+            "finds_reconciled",
+            status="ok",
+            search_status=entry.get("search_status"),
+            bib=str(entry.get("BibliographyID") or "")[:26],
+            approved=len(approved),
+            waiting=sum(1 for e in finds if e.get("review_status") == "pending"),
+            rejected=sum(1 for e in finds if e.get("review_status") == "rejected"),
         )
     return changed
 
@@ -732,11 +754,16 @@ def _apply_resolved_url(
             entry["resource_urls"].append(pdf_url)
     if _holds_copy(entry):
         if new:
-            logger.info(
-                "OBSERV bib.held_copy_kept bib=%s source=%s - an approved online copy is kept "
-                "beside the held one; the held copy stays the record's copy (D7)",
-                str(entry.get("BibliographyID") or "")[:26],
-                scrub(source)[:40],
+            observe(
+                "bib",
+                "held_copy_kept",
+                status="ok",
+                bib=str(entry.get("BibliographyID") or "")[:26],
+                source=scrub(source)[:40],
+                note=(
+                    "an approved online copy is kept beside the held one; the held "
+                    "copy stays the record's copy (D7)"
+                ),
             )
     else:
         entry["search_source"] = source
@@ -761,10 +788,15 @@ def _refresh_license(entry: Dict) -> None:
     except (
         Exception
     ) as e:  # noqa: BLE001 - a license refresh must never break resolution
-        logger.warning(
-            "OBSERV bib.license_refresh_failed err=%s status=warn - license left as is; "
-            "re-run Phase 3 after checking copyright_calculator",
-            type(e).__name__,
+        observe(
+            "bib",
+            "license_refresh_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "license left as is; re-run Phase 3 after checking "
+                "copyright_calculator"
+            ),
         )
 
 
@@ -1034,7 +1066,12 @@ def _gutenberg(s: "_Search") -> "list[Tuple[str, str]]":
     (an unknown status is searched: most cited works have no author death date on record).
     """
     if _in_copyright(s.entry):
-        logger.info("OBSERV bib.gutenberg_skipped reason=in_copyright")
+        observe(
+            "bib",
+            "gutenberg_skipped",
+            status="ok",
+            reason="in_copyright",
+        )
         return []
     return _find_in_gutenberg(
         s.entry, s.query, s.search_title, s.author, s.grok_client, s.config
@@ -1073,10 +1110,15 @@ def _in_copyright(entry: Dict) -> bool:
             ),  # no default: an unknown country decides nothing
         )
     except Exception as e:  # noqa: BLE001 - unknown: searched, like an unknown status
-        logger.warning(
-            "OBSERV bib.copyright_check_failed err=%s status=warn - Gutenberg is searched as for "
-            "an unknown status; check copyright_calculator against this record's citation",
-            type(e).__name__,
+        observe(
+            "bib",
+            "copyright_check_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "Gutenberg is searched as for an unknown status; check "
+                "copyright_calculator against this record's citation"
+            ),
         )
         return False
 
@@ -1121,11 +1163,13 @@ def _search_in_order(
             entry, query, search_title, author, grok_client, config, pages
         )
     findings, followed = _with_followed(entry, findings, pages, query, grok_client)
-    logger.info(
-        "OBSERV bib.search kind=%s finds=%d sources=%s",
-        kind,
-        len(findings),
-        ",".join(sorted({src for _, src in findings})) or "-",
+    observe(
+        "bib",
+        "search",
+        status="ok",
+        kind=kind,
+        finds=len(findings),
+        sources=(",".join(sorted({src for _, src in findings})) or "-"),
     )
     if not findings:
         return None
@@ -1205,10 +1249,13 @@ def _apply_exact(entry: Dict, found: Dict, config: Dict) -> Tuple[str, str]:
     sm["findings"].append(item)
     book_editions.from_online_copy(entry, url, meta)  # the copy's edition (D13-Q2)
     _log_editions(entry, config)
-    logger.info(
-        "OBSERV bib.exact_match source=%s bib=%s status=ok - resolved without Grok or review",
-        source,
-        str(entry.get("BibliographyID") or "")[:26],
+    observe(
+        "bib",
+        "exact_match",
+        status="ok",
+        source=source,
+        bib=str(entry.get("BibliographyID") or "")[:26],
+        note="resolved without Grok or review",
     )
     return "", source
 
@@ -1228,9 +1275,15 @@ def _content_checked(
     backend_down, so it is searched again (an outage is never a "not found"). ``pages``: receives
     each passing find's fetched page (its links are followed, D20)."""
     if grok_client is None and any(src in _CONTENT_CHECKED for _, src in findings):
-        logger.warning(
-            "OBSERV bib.verify_unavailable reason=no_grok_client status=warn - finds were not "
-            "checked against their pages, so they are not kept; give the resolver a Grok client"
+        observe(
+            "bib",
+            "verify_unavailable",
+            status="warn",
+            reason="no_grok_client",
+            note=(
+                "finds were not checked against their pages, so they are not kept; "
+                "give the resolver a Grok client"
+            ),
         )
         _mark_backend_down(entry)
         return [f for f in findings if f[1] not in _CONTENT_CHECKED]
@@ -1248,11 +1301,13 @@ def _find_passes(
     if verdict is None:
         _mark_backend_down(entry)
     elif not verdict:
-        logger.info(
-            "OBSERV bib.find_content_rejected source=%s url=%s - its page did not match the "
-            "citation",
-            source,
-            scrub(url)[:120],
+        observe(
+            "bib",
+            "find_content_rejected",
+            status="ok",
+            source=source,
+            url=scrub(url)[:120],
+            note="its page did not match the citation",
         )
     return bool(verdict)
 
@@ -1307,10 +1362,15 @@ def _followed_handle(url, source, query, grok_client, known, out, followed):
     def handle(u: str, _text: str) -> bool:
         verdict = _page_verdict(u, query, grok_client)
         if verdict is None:
-            logger.info(
-                "OBSERV bib.followed_unchecked url=%s - a followed link's page could not be checked "
-                "now; it is skipped (the record's own finds stand)",
-                scrub(u)[:120],
+            observe(
+                "bib",
+                "followed_unchecked",
+                status="ok",
+                url=scrub(u)[:120],
+                note=(
+                    "a followed link's page could not be checked now; it is skipped "
+                    "(the record's own finds stand)"
+                ),
             )
         if not verdict or u in known:
             return False
@@ -1461,10 +1521,12 @@ def _fetched_access(url: str) -> Optional[str]:
     else:
         why = "no answer" if access is None else "odd value"
     if access in _ACCESS:
-        logger.info(
-            "OBSERV bib.find_access_backfilled url=%s access=%s",
-            scrub(url)[:120],
-            access,
+        observe(
+            "bib",
+            "find_access_backfilled",
+            status="ok",
+            url=scrub(url)[:120],
+            access=access,
         )
         return access
     from src.utils.observe import observe_warn_counted
@@ -1681,9 +1743,12 @@ def _find_in_llm(
     if verdict is None:
         _mark_backend_down(entry)
     else:
-        logger.info(
-            "OBSERV bib.llm_search_rejected url=%s — LLM URL did not verify against the citation",
-            scrub(url)[:120],
+        observe(
+            "bib",
+            "llm_search_rejected",
+            status="ok",
+            url=scrub(url)[:120],
+            note="LLM URL did not verify against the citation",
         )
     return []
 
@@ -2365,30 +2430,41 @@ def _interpret_nara_response(resp, safe_q: str) -> Optional[Dict]:
     if resp.status_code == 200:
         service_outage.ok("nara")
     if resp.status_code != 200:
-        logger.info(
-            "OBSERV nara.query status=%d content_type=%s q=%r",
-            resp.status_code,
-            ctype,
-            safe_q[:60],
+        observe(
+            "nara",
+            "query",
+            status="ok",
+            http_status=resp.status_code,
+            content_type=ctype,
+            q=safe_q[:60],
         )
         return None
     # NARA's documented failure mode: 200 OK + HTML SPA shell on an invalid query or rate-limit.
     # NOT a real not_found — surface distinctly, do NOT negative-cache.
     if _is_html_shell(resp):
-        logger.warning(
-            "OBSERV nara.query html_shell=1 status=200 content_type=%s q=%r "
-            "(invalid-query/rate-limit shell, not a real not_found)",
-            ctype,
-            safe_q[:60],
+        observe(
+            "nara",
+            "query",
+            status="warn",
+            html_shell=1,
+            http_status=200,
+            content_type=ctype,
+            q=safe_q[:60],
+            note="invalid-query/rate-limit shell, not a real not_found; not negative-cached, "
+            "retried next run",
         )
         return None
     try:
         return resp.json()
     except ValueError:
-        logger.warning(
-            "OBSERV nara.query json_parse_error=1 content_type=%s q=%r",
-            ctype,
-            safe_q[:60],
+        observe(
+            "nara",
+            "query",
+            status="warn",
+            json_parse_error=1,
+            content_type=ctype,
+            q=safe_q[:60],
+            note="NARA returned a body that is not JSON; not negative-cached, retried next run",
         )
         return None
 
@@ -2474,9 +2550,12 @@ def _execute_nara_query(
     session = get_session()
     safe_q = _sanitize_nara_query(query)
     if not safe_q:
-        logger.info(
-            "OBSERV nara.query skipped=empty_after_sanitize raw=%r",
-            scrub(query or "")[:60],
+        observe(
+            "nara",
+            "query",
+            status="ok",
+            skipped="empty_after_sanitize",
+            raw=scrub(query or "")[:60],
         )
         return None, False
     params: Dict[str, str] = {"q": safe_q, "limit": "5"}
@@ -2503,12 +2582,15 @@ def _execute_nara_query(
     total = payload.get("body", {}).get("hits", {}).get("total", {})
     total_val = total.get("value") if isinstance(total, dict) else total
     ctype = (resp.headers.get("Content-Type") or "").split(";")[0]
-    logger.info(
-        "OBSERV nara.query status=200 content_type=%s hits=%s returned=%d q=%r",
-        ctype,
-        total_val,
-        len(results),
-        safe_q[:60],
+    observe(
+        "nara",
+        "query",
+        status="ok",
+        http_status=200,
+        content_type=ctype,
+        hits=total_val,
+        returned=len(results),
+        q=safe_q[:60],
     )
     return _verify_nara_hits(results, query, verbatim, safe_q, grok_client)
 
@@ -2562,12 +2644,14 @@ def _verify_nara_hits(
         # return the /id record page (a .tif objectUrl is a single page; a multi-page document
         # would be misrepresented by page 1 and its other pages missed).
         n_objs = _nara_digital_object_count(record)
-        logger.info(
-            "OBSERV nara.match naId=%s online=%d digital_objects=%d q=%r",
-            nara_id,
-            1 if n_objs else 0,
-            n_objs,
-            safe_q[:50],
+        observe(
+            "nara",
+            "match",
+            status="ok",
+            naId=nara_id,
+            online=1 if n_objs else 0,
+            digital_objects=n_objs,
+            q=safe_q[:50],
         )
         return url, False
     return None, False
@@ -2694,9 +2778,15 @@ def _verify_match(candidate_title: str, verbatim: str, grok_client: Any) -> bool
     if not grok_client:
         # fail closed like every other verifier: an unverified match is worse than a miss (a miss
         # is searched again next run; an accepted wrong URL is stamped as the citation's copy)
-        logger.warning(
-            "OBSERV bib.verify_unavailable reason=no_grok_client status=warn - a match was "
-            "rejected unverified; check that the resolver was given a Grok client (the API key)"
+        observe(
+            "bib",
+            "verify_unavailable",
+            status="warn",
+            reason="no_grok_client",
+            note=(
+                "a match was rejected unverified; check that the resolver was given "
+                "a Grok client (the API key)"
+            ),
         )
         return False
 
@@ -2778,15 +2868,26 @@ def _page_verdict(
         cleaned is None
         or resolved_host_is_safe(urlparse(cleaned).hostname or "") is None
     ):
-        logger.warning("OBSERV bib.verify_url_blocked ssrf=1 url=%s", scrub(url)[:100])
+        observe(
+            "bib",
+            "verify_url_blocked",
+            status="warn",
+            ssrf="1",
+            url=scrub(url)[:100],
+        )
         return False
     text, status = fetch_text_safe(cleaned, timeout=10)
     if status is None or status in _TRANSIENT_STATUS:
-        logger.warning(
-            "OBSERV bib.verify_url_unavailable code=%s url=%s status=warn - the page could not be "
-            "fetched now; the find is not judged and the record is searched again",
-            status,
-            scrub(url)[:100],
+        observe(
+            "bib",
+            "verify_url_unavailable",
+            status="warn",
+            code=status,
+            url=scrub(url)[:100],
+            note=(
+                "the page could not be fetched now; the find is not judged and the "
+                "record is searched again"
+            ),
         )
         return None
     if status != 200 or text is None:
@@ -2989,8 +3090,14 @@ def _count_outage_run(f_name: str) -> int:
 
     runs = bump_counter("bibliography_outage_runs", f_name, _OUTAGE_RUNS_TTL_DAYS)
     if not runs:
-        logger.warning(
-            "OBSERV bibliography.outage_count_failed file=%s status=warn", f_name[:80]
+        observe_warn_counted(
+            "bibliography",
+            "outage_count_failed",
+            key=("bump_counter",),
+            file=f_name[:80],
+            note="the count of runs this citation's search sources were down could not be kept "
+            "(search cache table), so it will never reach the human-review cap. Check the "
+            "api-cache table access; the citation is still retried each run",
         )
     return runs
 
@@ -3157,6 +3264,10 @@ def _rejudge_inherited_licence(data: Dict[str, Any]) -> bool:
     return True
 
 
+class SchemaGuardRefused(RuntimeError):
+    """The schema guard blocked a bibliography write: the resolution is lost (a code defect)."""
+
+
 def _write_bib(f: Path, data: Dict[str, Any], status: str = "") -> None:
     """Persist one bibliography record through the central guard; a schema block raises."""
     from src.utils.file_lock import write_json_with_lock
@@ -3169,7 +3280,7 @@ def _write_bib(f: Path, data: Dict[str, Any], status: str = "") -> None:
         # caller's existing error channel (_resolve_one_bib_file: except -> stats["errors"] += 1)
         # counts it as an error and does NOT re-queue it (a schema block is a code defect, not a
         # human-review item).
-        raise RuntimeError(
+        raise SchemaGuardRefused(
             f"schema guard refused bibliography write for {f.name} (status={status})"
         )
 
@@ -3260,11 +3371,13 @@ def _observe_resolved(f: Path, data: Dict[str, Any]) -> None:
             .replace("\n", " ")
             .replace("\r", " ")[:40]
         )
-        logger.info(
-            "OBSERV bib.resolved %s: source=%s urls=%d",
-            f.name,
-            src,
-            len(data.get("resource_urls") or []),
+        observe(
+            "bib",
+            "resolved",
+            status="ok",
+            file=f.name,
+            source=src,
+            urls=len(data.get("resource_urls") or []),
         )
     except Exception as e:  # noqa: BLE001 - observability must never break the resolver
         _summary_line_failed("resolved", e)
@@ -3327,8 +3440,12 @@ def _relocate_narrative_note(f: Path, data: Dict[str, Any]) -> None:
         for shard in shards:
             shard.unlink(missing_ok=True)
         f.unlink(missing_ok=True)
-        logger.info(
-            "OBSERV bib.relocated_narrative %s -> narrative_notes/ (archived)", f.name
+        observe(
+            "bib",
+            "relocated_narrative",
+            status="ok",
+            file=f.name,
+            note="moved to narrative_notes/ (archived)",
         )
     except Exception as e:  # noqa: BLE001 - relocation must never break the resolver
         observe_error(
@@ -3470,6 +3587,32 @@ def _queue_if_outage_capped(f, stats: Dict, review_queue: List) -> None:
     stats["outage_capped"] = stats.get("outage_capped", 0) + 1
 
 
+def _alert_resolve_failed(file_name: str, error: BaseException) -> None:
+    """One citation could not be resolved (its resolution is lost for this run). Counted by
+    reason, not per file: the first of each reason and every 25th carry the file name; the
+    traceback is kept in the log at INFO."""
+    refused = isinstance(error, SchemaGuardRefused)
+    reason = "schema_guard_refused" if refused else type(error).__name__
+    logger.info("bibliography resolve failed for %s", file_name, exc_info=error)
+    observe_warn_counted(
+        "bib",
+        "resolve_failed",
+        key=(reason,),
+        reason=reason,
+        file=file_name[:80],
+        detail=scrub(str(error))[:120],
+        note=(
+            "the schema guard refused this record, so its resolution was NOT saved (a code "
+            "defect: the resolver builds a record the bibliography schema rejects); fix the "
+            "schema or the resolver, the citation is retried next run"
+            if refused
+            else "this citation was not resolved because the resolver raised; it is retried "
+            "next run. Read the INFO traceback for the file named here and fix the cause if "
+            "it repeats"
+        ),
+    )
+
+
 def _resolve_one_bib_file(
     f,
     grok_client: Any,
@@ -3487,7 +3630,7 @@ def _resolve_one_bib_file(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # resolver failure — count, keep going
-        logger.warning("Failed to resolve %s: %s", f.name, e)
+        _alert_resolve_failed(f.name, e)
         stats["errors"] += 1
         return
     if result is None:  # unreadable record (load_record alerted it)
@@ -3642,6 +3785,57 @@ def _write_review_queue(bib_dir: Path, review_queue: List[Dict[str, Any]]) -> No
         logger.warning("Failed to write bibliography review_queue.json: %s", e)
 
 
+def _alert_resolve_anomalies(stats: Dict[str, int], processed: int) -> None:
+    """The run-level alerts of the resolution summary: an outage (not a "not found"), 0 of N
+    resolvable citations resolved, and any citation that raised. Each says what to do.
+    """
+    if stats.get("backend_down", 0) > 0:
+        observe_warn(
+            "bibliography",
+            "resolve_anomaly",
+            reason="backend_down",
+            backend_down=stats["backend_down"],
+            note="a search source (OpenSERP, archive.org, NARA key...) did not answer, so "
+            "these citations are NOT 'not found'; they are retried next run. Check the "
+            "OBSERV <service>.unavailable lines above for which service",
+        )
+    # A real citation is one we could plausibly resolve: exclude not_citation (prose) and the
+    # records with nothing left to do (skipped: resolved, or identified on paper, D11) from the
+    # denominator. 0 of those resolved/identified, or any errors, is the anomaly.
+    resolvable = processed - stats["not_citation"] - stats["skipped"]
+    got = (
+        stats["resolved"]
+        + stats["reference_identified"]
+        + stats["held_unprocessed"]
+        + stats.get("pending", 0)
+        + stats.get("waiting", 0)
+    )
+    if resolvable > 0 and got == 0:
+        observe_error(
+            "bibliography",
+            "resolve_anomaly",
+            reason="zero_resolved",
+            tried=resolvable,
+            resolved=0,
+            errors=stats["errors"],
+            backend_down=stats.get("backend_down", 0),
+            note="0 of the resolvable citations resolved: check for resolver services down "
+            "(OBSERV <service>.unavailable), a missing nara_api_key or OpenSERP, and the "
+            "bib.resolve_failed lines, then re-run the bibliography_resolve step",
+        )
+    if stats["errors"] > 0:  # said on its own: the count matters too
+        observe_error(
+            "bibliography",
+            "resolve_anomaly",
+            reason="errors",
+            errors=stats["errors"],
+            processed=processed,
+            note="citations raised or could not be read and were NOT resolved (each is "
+            "retried next run). Find them in the bib.resolve_failed / load_record lines above "
+            "and fix the cause",
+        )
+
+
 def _log_bib_resolution_summary(
     stats: Dict[str, int], processed: int, not_citation_samples: List[str]
 ) -> None:
@@ -3658,73 +3852,46 @@ def _log_bib_resolution_summary(
         stats["errors"],
     )
     try:
-        logger.info(
-            "OBSERV bib.resolve in=%d resolved=%d ref_identified=%d not_found=%d not_citation=%d "
-            "deduped=%d queued=%d held=%d skipped=%d errors=%d not_citation_samples=%s",
-            processed,
-            stats["resolved"],
-            stats["reference_identified"],
-            stats["not_found"],
-            stats["not_citation"],
-            stats["deduped"],
-            stats["queued"],
-            stats["held_unprocessed"],
-            stats["skipped"],
-            stats["errors"],
-            not_citation_samples,
+        observe(
+            "bib",
+            "resolve",
+            status="ok",
+            in_=processed,
+            resolved=stats["resolved"],
+            ref_identified=stats["reference_identified"],
+            not_found=stats["not_found"],
+            not_citation=stats["not_citation"],
+            deduped=stats["deduped"],
+            queued=stats["queued"],
+            held=stats["held_unprocessed"],
+            skipped=stats["skipped"],
+            errors=stats["errors"],
+            not_citation_samples=not_citation_samples,
         )
     except Exception as e:  # noqa: BLE001 - observability must never break resolution
         _summary_line_failed("resolve", e)
     # Canonical alias + anomaly (the pre-existing bib.resolve line is kept for back-compat but is a
     # non-standard name and had no anomaly; a high not-found/error rate is the signal to surface).
     try:
-        logger.info(
-            "OBSERV bibliography.resolve_summary in=%d resolved=%d ref_identified=%d "
-            "not_found=%d backend_down=%d outage_capped=%d not_citation=%d queued=%d held=%d "
-            "finds_pending=%d finds_waiting=%d errors=%d",
-            processed,
-            stats["resolved"],
-            stats["reference_identified"],
-            stats["not_found"],
-            stats.get("backend_down", 0),
-            stats.get("outage_capped", 0),
-            stats["not_citation"],
-            stats["queued"],
-            stats["held_unprocessed"],
-            stats.get("pending", 0),
-            stats.get("waiting", 0),
-            stats["errors"],
+        observe(
+            "bibliography",
+            "resolve_summary",
+            status="ok",
+            in_=processed,
+            resolved=stats["resolved"],
+            ref_identified=stats["reference_identified"],
+            not_found=stats["not_found"],
+            backend_down=stats.get("backend_down", 0),
+            outage_capped=stats.get("outage_capped", 0),
+            not_citation=stats["not_citation"],
+            queued=stats["queued"],
+            held=stats["held_unprocessed"],
+            finds_pending=stats.get("pending", 0),
+            finds_waiting=stats.get("waiting", 0),
+            errors=stats["errors"],
         )
         # backend_down is a TRANSIENT outage recorded distinctly from not_found so it is never
         # read as "no copy exists". Surface it independently (a later run retries these).
-        if stats.get("backend_down", 0) > 0:
-            logger.warning(
-                "OBSERV bibliography.resolve_anomaly backend_down=%d "
-                "(OpenSERP outage — these are NOT authoritative not_found, retry next run)",
-                stats["backend_down"],
-            )
-        # A real citation is one we could plausibly resolve: exclude not_citation (prose) and the
-        # records with nothing left to do (skipped: resolved, or identified on paper, D11) from the
-        # denominator. 0 of those resolved/identified, or any errors, is the anomaly.
-        resolvable = processed - stats["not_citation"] - stats["skipped"]
-        got = (
-            stats["resolved"]
-            + stats["reference_identified"]
-            + stats["held_unprocessed"]
-            + stats.get("pending", 0)
-            + stats.get("waiting", 0)
-        )
-        if resolvable > 0 and got == 0:
-            logger.warning(
-                "OBSERV bibliography.resolve_anomaly 0-of-%d resolvable citations resolved "
-                "(resolver services down / all queued-for-review?)",
-                resolvable,
-            )
-        if stats["errors"] > 0:  # said on its own: the count matters too
-            logger.warning(
-                "OBSERV bibliography.resolve_anomaly errors=%d of in=%d",
-                stats["errors"],
-                processed,
-            )
+        _alert_resolve_anomalies(stats, processed)
     except Exception as e:  # noqa: BLE001 - observability must never break resolution
         _summary_line_failed("resolve_summary", e)

@@ -34,6 +34,7 @@ from src.utils.quote_match import (
     normalize,
     source_passage,
 )
+from src.utils.observe import observe, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,9 @@ def window_size() -> int:
     try:
         return max(1, int(raw)) if raw not in (None, "") else DEFAULT_WINDOW_PARAGRAPHS
     except (TypeError, ValueError):
-        logger.warning("OBSERV windows.size_invalid value=%r: using default", raw)
+        observe_warn(
+            "windows", "size_invalid", value=raw, note="using the default window size"
+        )
         return DEFAULT_WINDOW_PARAGRAPHS
 
 
@@ -60,10 +63,12 @@ def _configured_size() -> Any:
 
         config = load_config()
     except Exception as e:  # noqa: BLE001 - the default then, said out loud
-        logger.warning(
-            "OBSERV windows.config_unreadable err=%s: window size %d",
-            type(e).__name__,
-            DEFAULT_WINDOW_PARAGRAPHS,
+        observe_warn(
+            "windows",
+            "config_unreadable",
+            err=type(e).__name__,
+            window_size=DEFAULT_WINDOW_PARAGRAPHS,
+            note="using the default window size; fix config.yaml",
         )
         return None
     return ((config or {}).get("extraction") or {}).get("window_paragraphs")
@@ -147,9 +152,11 @@ def window_event_for(event_file: Path, size: int) -> Optional[Dict[str, Any]]:
     such sibling: a file not named ``*-event.json`` has none - never read the event file itself).
     """
     if not event_file.name.endswith("-event.json"):
-        logger.warning(
-            "OBSERV windows.no_parsed_file file=%s: not an *-event.json",
-            event_file.name,
+        observe_warn(
+            "windows",
+            "no_parsed_file",
+            file=event_file.name,
+            note="not an *-event.json; asked per sub-event",
         )
         return None
     parsed_file = event_file.with_name(
@@ -171,11 +178,13 @@ def chapter_windows(
     except (
         Exception
     ) as e:  # noqa: BLE001 - unreadable or malformed: the caller's legacy path
-        logger.warning(
-            "OBSERV windows.no_parsed_file file=%s err=%s: %s",
-            getattr(parsed_file, "name", parsed_file),
-            type(e).__name__,
-            e,
+        observe_warn(
+            "windows",
+            "no_parsed_file",
+            file=getattr(parsed_file, "name", parsed_file),
+            err=type(e).__name__,
+            detail=e,
+            note="asked per sub-event",
         )
         return None
 
@@ -187,10 +196,11 @@ def unusable(wev: Dict[str, Any], real_event: Dict[str, Any], entity: str) -> bo
     text."""
     event = (real_event or {}).get("Event") or {}
     if not event.get("Sub-events"):
-        logger.info(
-            "OBSERV %s.skipped reason=no_sub_events event_id=%s",
+        observe_info(
             entity,
-            event.get("EventID", "?"),
+            "skipped",
+            reason="no_sub_events",
+            event_id=event.get("EventID", "?"),
         )
         return True
     if (wev.get("Event") or {}).get("Sub-events"):
@@ -223,11 +233,13 @@ def own_answer(window_id: str, found: Dict[str, Any], entity: str) -> Dict[str, 
     if not found:
         return found
     if set(found) != {window_id}:
-        logger.info(
-            "OBSERV windows.echo_rekeyed entity=%s window=%s echoed=%s",
-            entity,
-            window_id,
-            ",".join(map(str, found))[:120],
+        observe(
+            "windows",
+            "echo_rekeyed",
+            status="ok",
+            entity=entity,
+            window=window_id,
+            echoed=",".join(map(str, found))[:120],
         )
     return {window_id: [m for v in found.values() if isinstance(v, list) for m in v]}
 
@@ -328,13 +340,14 @@ def settle_item(
     for key in _PARAGRAPH_KEYS:
         _put(item, key, list(nums))
     if how in (REPAIRED, NAMED):
-        logger.info(
-            "OBSERV windows.quote_settled entity=%s how=%s where=%s answered=%r stored=%r",
-            entity,
-            how,
-            where,
-            str(answered or "")[:120],
-            quote[:120],
+        observe_info(
+            "windows",
+            "quote_settled",
+            entity=entity,
+            how=how,
+            where=where,
+            answered=str(answered or "")[:120],
+            stored=quote[:120],
         )
     return nums
 

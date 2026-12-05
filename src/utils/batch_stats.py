@@ -29,6 +29,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from src.utils.aws_clients import cache_table_name, get_dynamo_table
 from src.utils.record_lock import condition_failed
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -103,16 +104,22 @@ def record_submitted(
                 ":wd": w["weekday"],
             },
         )
-        logger.info(
-            "OBSERV batch_stats.submitted batch=%s requests=%d hour_utc=%d types=%s",
-            batch_id,
-            requests,
-            w["hour"],
-            dict(by_type or {}),
+        observe(
+            "batch_stats",
+            "submitted",
+            status="ok",
+            batch=batch_id,
+            requests=requests,
+            hour_utc=w["hour"],
+            types=dict(by_type or {}),
         )
     except Exception as e:  # noqa: BLE001 - statistics never break a batch
-        logger.warning(
-            "OBSERV batch_stats.write_failed op=submitted err=%s", type(e).__name__
+        observe(
+            "batch_stats",
+            "write_failed",
+            status="warn",
+            op="submitted",
+            err=type(e).__name__,
         )
 
 
@@ -148,8 +155,12 @@ def record_progress(
         )
     except Exception as e:  # noqa: BLE001 - statistics never break a batch
         if not condition_failed(e):
-            logger.warning(
-                "OBSERV batch_stats.write_failed op=progress err=%s", type(e).__name__
+            observe(
+                "batch_stats",
+                "write_failed",
+                status="warn",
+                op="progress",
+                err=type(e).__name__,
             )
         return False
     _append_history(tbl, key, t, int(done))
@@ -213,8 +224,12 @@ def _append_history(tbl: Any, key: dict, t: int, done: int) -> None:
         )
     except Exception as e:  # noqa: BLE001
         if not condition_failed(e):
-            logger.warning(
-                "OBSERV batch_stats.write_failed op=history err=%s", type(e).__name__
+            observe(
+                "batch_stats",
+                "write_failed",
+                status="warn",
+                op="history",
+                err=type(e).__name__,
             )
 
 
@@ -235,8 +250,12 @@ def record_outcome(
             },
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV batch_stats.write_failed op=outcome err=%s", type(e).__name__
+        observe(
+            "batch_stats",
+            "write_failed",
+            status="warn",
+            op="outcome",
+            err=type(e).__name__,
         )
 
 

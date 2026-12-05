@@ -123,14 +123,15 @@ def test_follow_limits_come_from_config_with_defaults_and_ceilings():
 def test_an_invalid_follow_value_is_reported(caplog):
     lp.follow_limits(lp.EXTERNAL, {"links": {"follow": {"external": {"max_hops": 99}}}})
     assert (
-        "OBSERV link_policy.follow_invalid scope=external key=max_hops" in caplog.text
+        "OBSERV link_policy.follow_invalid status=warn follow_scope=external follow_key=max_hops"
+        in caplog.text
     )
 
 
 def test_the_policy_is_logged(caplog):
     lp.log_policy(CFG)
     assert (
-        "OBSERV link_policy.loaded trusted='hyperwar:ibiblio.org/hyperwar/"
+        "OBSERV link_policy.loaded status=ok trusted=hyperwar:ibiblio.org/hyperwar/"
         in caplog.text
     )
 

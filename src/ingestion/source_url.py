@@ -19,7 +19,7 @@ import logging
 import re
 from typing import Tuple
 
-from src.utils.observe import observe_warn
+from src.utils.observe import observe, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,14 @@ def resolve_source_url(s3, bucket: str, key: str, book: str) -> Tuple[str, str]:
     if not is_web:
         # EPUB/DOCX/TXT carry no web page URL and no web-relative assets: nothing is lost and
         # there is nothing for an operator to do, so this is a record, not an alert.
-        logger.info("OBSERV phase0.source_url basis=missing book=%s kind=file", book)
+        observe(
+            "phase0",
+            "source_url",
+            status="ok",
+            basis="missing",
+            book=book,
+            kind="file",
+        )
         return "", "missing"
     if _is_hyperwar_document(s3, bucket, key):
         url = derive_hyperwar_url(book)

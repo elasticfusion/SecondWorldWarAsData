@@ -16,6 +16,7 @@ import time
 from typing import Any, Optional
 
 from src.utils.record_lock import condition_failed
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +43,13 @@ def claim(table: Any, key: str, seconds: int, now: Optional[float] = None) -> bo
     ) as e:  # noqa: BLE001 - sent in this window already (or DynamoDB down)
         if condition_failed(e):
             return False
-        logger.warning(
-            "OBSERV alert_window.marker_failed key=%s err=%s status=warn - alerting anyway",
-            key,
-            type(e).__name__,
+        observe(
+            "alert_window",
+            "marker_failed",
+            status="warn",
+            key=key,
+            err=type(e).__name__,
+            note="alerting anyway",
         )
     return True
 
@@ -56,9 +60,11 @@ def release(table: Any, key: str) -> None:
     try:
         table.delete_item(Key={"cache_key": key})
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV alert_window.release_failed key=%s err=%s status=warn - the alert waits "
-            "one window",
-            key,
-            type(e).__name__,
+        observe(
+            "alert_window",
+            "release_failed",
+            status="warn",
+            key=key,
+            err=type(e).__name__,
+            note="the alert waits one window",
         )

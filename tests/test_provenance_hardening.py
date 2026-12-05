@@ -182,9 +182,9 @@ def test_guard_run_for_phase_emits_observ(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger=PI.__name__):
         PI.run_for_phase(out, phase="Phase 3 (local)")
     # summary line always fires
-    assert "OBSERV provenance.audit phase=Phase 3 (local)" in caplog.text
+    assert "OBSERV provenance.audit status=ok phase=Phase_3_(local)" in caplog.text
     # per-entity anomaly line fires for the placeholder record
-    assert "OBSERV provenance.entity entity=places" in caplog.text
+    assert "OBSERV provenance.entity status=warn entity=places" in caplog.text
     assert "placeholders=1" in caplog.text
 
 

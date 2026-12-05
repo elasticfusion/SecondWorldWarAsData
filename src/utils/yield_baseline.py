@@ -25,7 +25,7 @@ import logging
 import re
 from typing import Dict, List, Tuple
 
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -334,12 +334,14 @@ def _compute_baseline(
         det = deterministic_count(entity, text, terms)
         prod = _produced_for(entity, produced_counts)
         per[entity] = (det, prod)
-        logger.info(
-            "OBSERV yield.baseline entity=%s deterministic=%d produced=%d verdict=%s",
-            entity,
-            det,
-            prod,
-            classify_entity(det, prod),
+        observe(
+            "yield",
+            "baseline",
+            status="ok",
+            entity=entity,
+            deterministic=det,
+            produced=prod,
+            verdict=classify_entity(det, prod),
         )
     return per
 
@@ -349,22 +351,34 @@ def _log_verdict(
 ) -> None:
     """Emit the end-of-gate verdict OBSERV at the right level."""
     if verdict == "fail_stop":
-        logger.error(
-            "OBSERV yield.fail_stop offenders=%s per_entity=%s — HALTING: deterministic "
-            "baseline vastly exceeds extracted yield (possible book-wide extraction fault; "
-            "cf. paragraph_numbers 2026-10-28). Job stopped for root-cause.",
-            offenders,
-            {e: per[e] for e in offenders},
+        observe_error(
+            "yield",
+            "fail_stop",
+            offenders=offenders,
+            per_entity={e: per[e] for e in offenders},
+            note="HALTING: deterministic baseline vastly exceeds extracted yield (possible "
+            "book-wide extraction fault, cf. paragraph_numbers 2026-10-28). Find the root "
+            "cause for the offending entities, then re-run extraction",
         )
     elif verdict == "warn":
-        logger.warning(
-            "OBSERV yield.warn offenders=%s per_entity=%s — extraction short of the "
-            "deterministic floor; recall-gap review recommended.",
-            offenders,
-            {e: per[e] for e in offenders},
+        observe(
+            "yield",
+            "warn",
+            status="warn",
+            offenders=offenders,
+            per_entity=({e: per[e] for e in offenders}),
+            note=(
+                "extraction short of the deterministic floor; recall-gap review "
+                "recommended."
+            ),
         )
     else:
-        logger.info("OBSERV yield.ok per_entity=%s", per)
+        observe(
+            "yield",
+            "ok",
+            status="ok",
+            per_entity=per,
+        )
 
 
 def run_quality_gate(

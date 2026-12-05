@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 from src.grok_client import BatchModeCollecting
 from src.utils.clock import utc_now_iso_z
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_warn  # noqa: E402
 
 
 def load_whitelisted_sites(
@@ -336,9 +336,14 @@ def _process_search_result(
     if not image_url:
         return False
     if place_data is None:
-        logger.warning(
-            "OBSERV grok_search_maps.no_place status=warn - a find has no place record, so it "
-            "cannot be queued for review; pass place_data from import_grok_search_maps"
+        observe(
+            "grok_search_maps",
+            "no_place",
+            status="warn",
+            note=(
+                "a find has no place record, so it cannot be queued for review; pass"
+                " place_data from import_grok_search_maps"
+            ),
         )
         return False
     if check_duplicate_by_url(output_dir, page_url) or not map_finds.can_queue(

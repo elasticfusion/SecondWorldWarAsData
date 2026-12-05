@@ -33,6 +33,7 @@ import logging
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
+from src.utils.observe import observe
 from src.utils.record_lock import condition_failed
 
 logger = logging.getLogger(__name__)
@@ -180,12 +181,14 @@ def mark_draining(table: Any, book: str, run: str, count: int, now: float) -> bo
         try:
             _activate(table, book)
         except Exception as e:  # noqa: BLE001 - begin_fill listed it; the fill stands
-            logger.warning(
-                "OBSERV openserp_drain.activate_failed book=%s err=%s status=warn - if a tick "
-                "dropped it meanwhile, its fill goes stale after %d h and Phase 3 searches itself",
-                book,
-                type(e).__name__,
-                STALE_SECONDS // 3600,
+            observe(
+                "openserp_drain",
+                "activate_failed",
+                status="warn",
+                book=book,
+                err=type(e).__name__,
+                note="if a tick dropped it meanwhile, its fill goes stale after "
+                f"{STALE_SECONDS // 3600} h and Phase 3 searches itself",
             )
     return marked
 

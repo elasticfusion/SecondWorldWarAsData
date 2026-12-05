@@ -18,7 +18,7 @@ import requests
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now, utc_now_iso
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -561,11 +561,13 @@ def enrich_bibliography(
     # ISBN/copyright), so a 0-of-N here is NOT a failure and must NOT raise an anomaly (that was a
     # false alarm: the actual resolution + its genuine-failure anomaly live in
     # bibliography_resolver.resolve_bibliography_dir -> OBSERV bibliography.resolve_summary/anomaly).
-    logger.info(
-        "OBSERV bibliography.summary total=%d enriched=%d skipped=%d",
-        total,
-        enriched_count,
-        total - enriched_count,
+    observe(
+        "bibliography",
+        "summary",
+        status="ok",
+        total=total,
+        enriched=enriched_count,
+        skipped=(total - enriched_count),
     )
     pending.raise_if_queued()
     return enriched_count

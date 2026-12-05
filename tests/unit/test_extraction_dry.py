@@ -307,8 +307,9 @@ def test_equipment_and_groups_raise_the_all_empty_alarm(caplog, module, entity):
     mod = importlib.import_module(f"src.extraction.{module}")
     with caplog.at_level(logging.INFO):
         mod.observe_extraction(entity, _starved_event(), 0)
-    assert f"OBSERV yield.{entity} event=E1" in caplog.text
-    assert f"OBSERV {entity}.all_subevents_empty event=E1" in caplog.text
+    assert f"OBSERV yield.{entity} status=" in caplog.text
+    assert "event_id=E1" in caplog.text
+    assert f"OBSERV {entity}.all_subevents_empty status=warn event_=E1" in caplog.text
 
 
 def test_observe_extraction_uses_the_empty_counter_when_given(caplog):
@@ -326,7 +327,7 @@ def test_a_failing_yield_observer_is_said(caplog):
         mock.patch.object(
             yield_observer, "_classify_yield", side_effect=RuntimeError("x")
         ),
-        mock.patch("src.utils.observe.observe_warn") as warn,
+        mock.patch.object(yield_observer, "observe_warn") as warn,
     ):
         assert yield_observer.observe_yield("places", "E", 1, 1, 1) == "ok"
     assert warn.call_args.args[:2] == ("yield", "observer_failed")

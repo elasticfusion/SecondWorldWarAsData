@@ -15,6 +15,7 @@ from src.utils.entity_records import load_record
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -490,7 +491,7 @@ def _set_media_metadata(
         record["width"] = width
         record["height"] = height
         logger.debug(
-            "OBSERV image.media_meta image=%s width=%d height=%d fmt=%s",
+            "image media_meta image=%s width=%d height=%d fmt=%s",
             image_id,
             width,
             height,
@@ -782,14 +783,15 @@ def extract_images(
     logger.info(
         "Image extraction complete: %d extracted, %d downloaded", extracted, downloaded
     )
-    logger.info(
-        "OBSERV images.extract files_scanned=%d images_seen=%d extracted=%d "
-        "downloaded=%d skipped=%d",
-        files_scanned,
-        images_seen,
-        extracted,
-        downloaded,
-        skipped,
+    observe(
+        "images",
+        "extract",
+        status="ok",
+        files_scanned=files_scanned,
+        images_seen=images_seen,
+        extracted=extracted,
+        downloaded=downloaded,
+        skipped=skipped,
     )
     return extracted
 
@@ -808,11 +810,16 @@ def register_image(book: str, filename: str) -> None:
     except (
         Exception
     ) as e:  # noqa: BLE001 - manifest is an index; the record is already saved
-        logger.warning(
-            "OBSERV images.manifest_register_failed image=%s err=%s status=warn — a "
-            "book-scoped Phase 3 will not see this image; re-run Phase 2 for the book",
-            filename,
-            type(e).__name__,
+        observe(
+            "images",
+            "manifest_register_failed",
+            status="warn",
+            image=filename,
+            err=type(e).__name__,
+            note=(
+                "a book-scoped Phase 3 will not see this image; re-run Phase 2 for "
+                "the book"
+            ),
         )
 
 

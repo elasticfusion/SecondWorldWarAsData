@@ -37,7 +37,7 @@ from src.utils.book_manifest import (  # noqa: E402
     flush_moves,
 )
 from src.utils.ids import new_ulid  # noqa: E402
-from src.utils.observe import observe_error, observe_warn_counted  # noqa: E402
+from src.utils.observe import observe, observe_error, observe_warn_counted  # noqa: E402
 
 from src.dedup import REVIEW_STATUS_KEY as STATUS_KEY  # noqa: E402
 
@@ -222,11 +222,14 @@ def _rebase_event_refs_storage(storage, old_id, new_id, ref_key):
     that matches nothing (ref_key/PK mismatch) is visible. Best-effort per file — a single
     unreadable event file never aborts the merge."""
     if not (old_id and new_id):
-        logger.info(
-            "OBSERV dedup.rebase.noid ref_key=%s old=%r new=%r — missing id, refs NOT repointed",
-            ref_key,
-            old_id,
-            new_id,
+        observe(
+            "dedup",
+            "rebase.noid",
+            status="ok",
+            ref_key=ref_key,
+            old=old_id,
+            new=new_id,
+            note="missing id, refs NOT repointed",
         )
         return 0
     if old_id == new_id or not ref_key:
@@ -251,20 +254,27 @@ def _rebase_event_refs_storage(storage, old_id, new_id, ref_key):
     for rel in event_files:
         total += _rebase_one_event_file(storage, rel, old_id, new_id, ref_key)
     if total == 0:
-        logger.warning(
-            "OBSERV dedup.rebase.zero ref_key=%s old=%s new=%s — UI merge repointed 0 event "
-            "sub-event refs (ref_key/PK mismatch or no referencing events)",
-            ref_key,
-            old_id,
-            new_id,
+        observe(
+            "dedup",
+            "rebase.zero",
+            status="warn",
+            ref_key=ref_key,
+            old=old_id,
+            new=new_id,
+            note=(
+                "UI merge repointed 0 event sub-event refs (ref_key/PK mismatch or "
+                "no referencing events)"
+            ),
         )
     else:
-        logger.info(
-            "OBSERV dedup.rebase.ok ref_key=%s old=%s new=%s refs=%d",
-            ref_key,
-            old_id,
-            new_id,
-            total,
+        observe(
+            "dedup",
+            "rebase.ok",
+            status="ok",
+            ref_key=ref_key,
+            old=old_id,
+            new=new_id,
+            refs=total,
         )
     return total
 
@@ -396,11 +406,13 @@ def _handle_action(event, storage, config):
     if group_index is None:
         # NEVER fall back to another group: a re-sent action (its first try committed, but the
         # browser saw a network error) would otherwise merge whatever group is now first
-        logger.warning(
-            "OBSERV dedup.action_group_gone entity=%s action=%s files=%d",
-            entity_type,
-            action,
-            len(group_filenames),
+        observe(
+            "dedup",
+            "action_group_gone",
+            status="warn",
+            entity=entity_type,
+            action=action,
+            files=len(group_filenames),
         )
         return _json_response(
             409,
@@ -795,11 +807,13 @@ def _retire_absorbed(
             retired += 1
             note_move(prefix.split("/")[-1], p["filename"], primary_filename)
         except Exception as e:  # noqa: BLE001 - kept; the merge is reported partial
-            logger.warning(
-                "OBSERV dedup_ui.retire_failed file=%r error=%s status=warn - the merged record "
-                "was not deleted; the group stays in the report: retry the merge",
-                str(p.get("filename", ""))[:120],
-                type(e).__name__,
+            observe(
+                "dedup_ui",
+                "retire_failed",
+                status="warn",
+                file=str(p.get("filename", ""))[:120],
+                error=type(e).__name__,
+                note="the merged record was not deleted; the group stays in the report: retry the merge",
             )
     return retired
 
@@ -845,10 +859,15 @@ def _load_group_for_merge(storage, prefix, people, primary_index):
 
 def _refuse_unnamed(entity):
     """422 for a group member with no usable file name (said in the log; nothing merged)."""
-    logger.warning(
-        "OBSERV dedup_ui.member_unnamed entity=%s status=warn - a duplicate-report member has no "
-        "usable file name, so nothing was merged: re-run duplicate detection",
-        entity,
+    observe(
+        "dedup_ui",
+        "member_unnamed",
+        status="warn",
+        entity=entity,
+        note=(
+            "a duplicate-report member has no usable file name, so nothing was "
+            "merged: re-run duplicate detection"
+        ),
     )
     return _json_response(
         422, {"error": "a group member has no usable file name; nothing was merged"}
@@ -860,11 +879,13 @@ def _read_for_merge(storage, entity, key, name):
     try:
         return storage.read_json(key)
     except Exception as e:  # noqa: BLE001 - unreadable: the merge is not started
-        logger.warning(
-            "OBSERV dedup_ui.merge_unreadable entity=%s file=%r error=%s status=warn",
-            entity,
-            name[:120],
-            type(e).__name__,
+        observe(
+            "dedup_ui",
+            "merge_unreadable",
+            status="warn",
+            entity=entity,
+            file=name[:120],
+            error=type(e).__name__,
         )
         return _json_response(
             422, {"error": f"{name[:120]} could not be read; nothing was merged"}
@@ -1169,9 +1190,12 @@ def _download_people(people, people_dir, storage):
             return _refuse_unnamed("people")
         key = f"output/people/{name}"
         if not storage.exists(key):
-            logger.info(
-                "OBSERV dedup_ui.person_gone file=%r - already merged away, left out",
-                name[:120],
+            observe(
+                "dedup_ui",
+                "person_gone",
+                status="ok",
+                file=name[:120],
+                note="already merged away, left out",
             )
             continue
         data = _read_for_merge(storage, "people", key, name)
@@ -1346,12 +1370,14 @@ def _reclassify(event, storage):
         )
     storage.delete(f"{source_prefix}/{filename}")
     _append_to_manifest([target_key])
-    logger.info(
-        "OBSERV dedup.reclassified file=%s from=%s to=%s old_id=%s",
-        filename,
-        source_type,
-        target_type,
-        data.get(ENTITY_PK_AND_REFKEY[source_type][0], ""),
+    observe(
+        "dedup",
+        "reclassified",
+        status="ok",
+        file=filename,
+        from_=source_type,
+        to=target_type,
+        old_id=data.get(ENTITY_PK_AND_REFKEY[source_type][0], ""),
     )
     # Remove any groups containing this file from the source report
     _remove_entry_from_report(source_type, filename, storage)
@@ -1429,7 +1455,13 @@ def _refuse_if_referenced(storage, data, source_type, filename):
     refs = _event_refs(storage, old_id, ref_key)
     if refs == 0:
         return None
-    logger.info("OBSERV dedup.reclassify_refused file=%s refs=%s", filename, refs)
+    observe(
+        "dedup",
+        "reclassify_refused",
+        status="ok",
+        file=filename,
+        refs=refs,
+    )
     return _json_response(
         409,
         {

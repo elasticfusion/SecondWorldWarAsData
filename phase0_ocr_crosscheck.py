@@ -21,6 +21,7 @@ import os
 import sys
 
 import boto3
+from src.utils.observe import observe
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("phase0_ocr_crosscheck")
@@ -97,9 +98,7 @@ def main() -> int:
     try:
         written = run(s3, BUCKET, book, submission)
     except Superseded as e:
-        logger.info(
-            "OBSERV phase0_crosscheck.superseded status=ok book=%s (%s)", book, e
-        )
+        observe("phase0_crosscheck", "superseded", status="ok", book=book, note=str(e))
         return 0
     except (
         Exception
@@ -121,7 +120,13 @@ def main() -> int:
                 "could not release the merge claim for %s: %s", book, release_err
             )
         return 1
-    logger.info("OBSERV phase0_crosscheck.done book=%s chapters=%d", book, len(written))
+    observe(
+        "phase0_crosscheck",
+        "done",
+        status="ok",
+        book=book,
+        chapters=len(written),
+    )
     return 0
 
 

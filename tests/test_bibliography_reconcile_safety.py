@@ -85,7 +85,7 @@ def test_a_wrong_shape_is_held_and_the_rest_merges(bib, caplog, field, value):
         bib
     )  # bad left unchanged
     assert json.loads((bib / f"{G}__w0.json").read_text())[field] == value
-    assert "OBSERV schema.not_usable entity=bibliography" in caplog.text
+    assert "OBSERV schema.not_usable status=warn entity=bibliography" in caplog.text
 
 
 def test_an_unreadable_file_is_said_and_held(bib, caplog):
