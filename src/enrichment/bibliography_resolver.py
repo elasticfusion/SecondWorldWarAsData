@@ -36,6 +36,7 @@ from src.extraction.bibliography import citation_key
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
+from src.utils import find_queue
 from src.utils.observe import (  # noqa: E402
     observe_error,
     observe_warn,
@@ -582,7 +583,8 @@ def _queue_found(
         config=config,
         details=details,
     )
-    if got.failed:
+    if got.failed or got.unknown:
+        # unknown = the queue could not be read: an outage, searched again next run (not waiting)
         _mark_backend_down(entry)
     if got.wait_for_review and not entry.get("_backend_down"):
         # waits for a human only when every find of the record was stored (one that failed earlier
@@ -598,6 +600,7 @@ def _queue_found(
         rejected=got.rejected,
         refused=got.refused,
         failed=got.failed,
+        unknown=got.unknown,
         sources=",".join(sorted({src for _, src in findings})),
     )
 
@@ -2409,6 +2412,70 @@ def _nara_match_context(record: Dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
+_nara_auth_alerted = [
+    False
+]  # NARA refused our key this run: breaker + one alert (see below)
+
+
+def reset_nara_run_state() -> None:
+    """Close the NARA auth breaker and re-arm its alert. Called at the start of a resolve run
+    (and by tests): the breaker is process-wide state, so a long-lived process must reset it.
+    """
+    _nara_auth_alerted[0] = False
+
+
+def _report_nara_refusal(code: int, ctype: str, safe_q: str) -> None:
+    """A non-200 NARA search answer is never an answer about the citation. 401/403 = our key is
+    refused (owner 2026-12-05: an outage; one observe_error per run naming the key setting);
+    400 = our request was malformed (counted warning with the query shape); 429/5xx were
+    already recorded as outages by the caller; any other status is a counted warning."""
+    from src.utils import service_outage
+
+    if code in (401, 403):
+        from src.enrichment.acquisition_fetchers import NARA_KEY_NOTE
+
+        service_outage.failed("nara", "auth", f"HTTP {code}")
+        if not _nara_auth_alerted[0]:
+            _nara_auth_alerted[0] = True
+            observe_error(
+                "nara",
+                "auth_refused",
+                http_status=code,
+                note="NARA refused our API key (nara_api_key): every NARA lookup is deferred "
+                "to the next run, none is recorded as not_found. Fix the key: "
+                + NARA_KEY_NOTE,
+            )
+        return
+    if code == 429 or code >= 500:
+        return
+    if code == 400:
+        observe_warn_counted(
+            "nara",
+            "query_invalid",
+            key=("400",),
+            http_status=code,
+            content_type=ctype,
+            query_len=len(safe_q),
+            q=safe_q[:60],
+            note="NARA rejected this query as malformed (our query shape: check the quoting/"
+            "length/filters sent). The same query fails every run, so it is marked "
+            "nara_query_invalid and not asked again; it is NOT recorded as not_found for the "
+            "work. If many citations hit this, fix _sanitize_nara_query",
+        )
+        return
+    observe_warn_counted(
+        "nara",
+        "search_rejected",
+        key=(code,),
+        http_status=code,
+        content_type=ctype,
+        query_len=len(safe_q),
+        q=safe_q[:60],
+        note="NARA rejected this search request; the citation is not recorded as not_found "
+        "and is retried next run",
+    )
+
+
 def _interpret_nara_response(resp, safe_q: str) -> Optional[Dict]:
     """Interpret a NARA search HTTP response into a parsed payload, or None for every non-usable
     outcome (429 rate-limit w/ 60s backoff, non-200, the documented 200+HTML-shell invalid-query
@@ -2430,14 +2497,7 @@ def _interpret_nara_response(resp, safe_q: str) -> Optional[Dict]:
     if resp.status_code == 200:
         service_outage.ok("nara")
     if resp.status_code != 200:
-        observe(
-            "nara",
-            "query",
-            status="ok",
-            http_status=resp.status_code,
-            content_type=ctype,
-            q=safe_q[:60],
-        )
+        _report_nara_refusal(resp.status_code, ctype, safe_q)
         return None
     # NARA's documented failure mode: 200 OK + HTML SPA shell on an invalid query or rate-limit.
     # NOT a real not_found — surface distinctly, do NOT negative-cache.
@@ -2469,6 +2529,27 @@ def _interpret_nara_response(resp, safe_q: str) -> Optional[Dict]:
         return None
 
 
+_NARA_INVALID_NS = (
+    "nara_query_invalid"  # cache namespace: queries NARA rejected with 400
+)
+
+
+def _nara_not_asked(cache_q: str) -> bool:
+    """True when NARA must not be called for this query: it answered 400 before (deterministic,
+    alerted once), or it refused our key earlier in this run (breaker: the citation is an outage,
+    retried next run, never "not found")."""
+    from src.utils.search_cache import get_cached
+
+    if get_cached(_NARA_INVALID_NS, cache_q):
+        return True
+    if _nara_auth_alerted[0]:
+        from src.utils import service_outage
+
+        service_outage.failed("nara", "auth", "key refused earlier this run")
+        return True
+    return False
+
+
 def _search_nara(
     query: str,
     api_key: str,
@@ -2491,6 +2572,8 @@ def _search_nara(
         return None
     if cached:
         return cached
+    if _nara_not_asked(cache_q):
+        return None
 
     _nara_rate_limit()
 
@@ -2576,6 +2659,12 @@ def _execute_nara_query(
     )
     payload = _interpret_nara_response(resp, safe_q)
     if payload is None:
+        if resp.status_code == 400:
+            # deterministic for this query: remember it (never as NOT_FOUND evidence about the
+            # work) so it is not re-asked every run
+            from src.utils.search_cache import cache_result
+
+            cache_result(_NARA_INVALID_NS, cache_q, "400")
         # Transient / invalid-query — do NOT negative-cache (retry can succeed next run).
         return None, True
     results = payload.get("body", {}).get("hits", {}).get("hits", [])
@@ -3735,6 +3824,7 @@ def resolve_bibliography_dir(
     # Build the local-holdings index ONCE and inject it so each entry can be
     # short-circuited to a source we already hold (MS # B-405 -> B405.pdf).
     config = _run_config(config)
+    reset_nara_run_state()  # a new run: NARA's key gets a fresh chance (breaker + alert re-armed)
 
     worked = 0  # records actually resolved this run: max_items counts these, not skipped ones
     pending = Pending()
@@ -3766,6 +3856,7 @@ def resolve_bibliography_dir(
 
     _write_review_queue(bib_dir, review_queue)
     _log_bib_resolution_summary(stats, processed, not_citation_samples)
+    find_queue.report_unknown_skips()  # one alert for a review queue that was unreadable
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return stats
 

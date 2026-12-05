@@ -273,7 +273,7 @@ def test_a_followed_link_that_is_the_pages_document_is_not_followed(monkeypatch)
 
     monkeypatch.setattr(followed_links, "follow", follow)
     monkeypatch.setattr(followed_links, "kept_html", lambda url: "")
-    monkeypatch.setattr(oe.find_queue, "already_queued", lambda *a: False)
+    monkeypatch.setattr(oe.find_queue, "queued_state", lambda *a: oe.fp.NOT_RECORDED)
     doc = {"url": "https://e.org/a.pdf", "resolved_url": "https://cdn.e.org/a.pdf"}
     oe._follow_links("https://e.org/p", "t", "c", object(), object(), None, doc)
     assert seen["skip"]("https://e.org/a.pdf") and seen["skip"](

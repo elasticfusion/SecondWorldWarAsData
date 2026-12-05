@@ -12,7 +12,7 @@ from jsonschema import ValidationError, validate
 from src.grok_client import BatchModeCollecting, GrokClient, for_chapter_book
 from src.json_schemas import SUPPLEMENTAL_SCHEMA
 from src.utils.ids import new_ulid
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_anomaly,
@@ -1088,7 +1088,7 @@ def _extract_with_retry(
             )
 
             response = generate_ulids(response)
-            response = _fix_invalid_ulids(response)
+            response = fix_invalid_ulids(response, "MaterialID")
             response = sanitize_supplemental_data(
                 response,
                 known_event_id=known_event_id,

@@ -162,7 +162,12 @@ def _archive_file(identifier: str) -> Tuple[str, str]:
 
 
 def _hop(url: str, source: str) -> Any:
-    from src.utils.url_hygiene import _pinned_get_once, vet_url_for_fetch
+    from src.utils.url_hygiene import (
+        HOST_TRANSIENT,
+        _pinned_get_once,
+        resolve_host,
+        vet_url_for_fetch,
+    )
 
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
@@ -175,6 +180,10 @@ def _hop(url: str, source: str) -> Any:
         raise Refused(f"not a {source} https URL: {_safe(host or url[:60])}")
     vet = vet_url_for_fetch(url, scope="exact.download")
     if vet is None:
+        # vet_url_for_fetch says only None: ask again why. A DNS failure that may pass later is an
+        # outage (tried again next run); a non-public or non-existent address is a permanent refusal.
+        if resolve_host(host)[1] == HOST_TRANSIENT:
+            raise Unavailable(f"DNS for {_safe(host)} did not answer")
         raise Refused("the host does not resolve to a public address")
     return _pinned_get_once(
         url, vet.host, vet.vetted, timeout=_TIMEOUT_S, headers={"User-Agent": _agent()}

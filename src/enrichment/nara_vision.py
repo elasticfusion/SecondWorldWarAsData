@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from src.grok_client import BatchModeCollecting
 from src.utils.url_hygiene import scrub
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -113,14 +113,24 @@ def _ask(
         )
     except BatchModeCollecting:
         raise
-    except Exception as e:  # noqa: BLE001 - undecided, not a rejection
-        observe(
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - an error is not an answer (GrokModelUnavailable
+        # and BatchModeCollecting are BaseException / re-raised above and keep propagating)
+        observe_warn_counted(
             "nara_vision",
             "ask_failed",
-            status="warn",
+            key=(type(e).__name__,),
             err=type(e).__name__,
+            url=scrub(page["url"])[:200],
+            note="the Grok vision call failed, so this page is 'unchecked' (not 'unsure'); "
+            "it is looked at again next run. If it repeats check the Grok service/key",
         )
-        answer = None
+        return {
+            **result,
+            "verdict": UNCHECKED,
+            "reason": f"the Grok vision call failed ({type(e).__name__})",
+        }
     verdict, reason = _verdict(answer)
     return {**result, "verdict": verdict, "reason": reason}
 

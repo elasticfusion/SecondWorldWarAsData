@@ -29,7 +29,7 @@ from src.utils.fetch_provenance import STRUCTURED, recorded_fetch
 from src.utils.file_lock import write_json_with_lock
 from src.utils.ids import new_ulid
 from src.utils.json_io import RAISE, read_json
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.yield_observer import observe_extraction
@@ -746,7 +746,7 @@ def _add_event_mention(
             "Event_Name": event_name,
             "EventID": event_id,
             "Sub_event_Name": sub_event_name,
-            "Sub_eventID": sub_event_id,
+            "Sub_eventID": sub_event_id or None,
             "book": book,
             "author": author,
             "series": series,
@@ -1212,7 +1212,7 @@ def _parse_weather_response(
     for seid, mentions in response.items():
         if not isinstance(mentions, list):
             continue
-        fixed = _fix_invalid_ulids(mentions)
+        fixed = fix_invalid_ulids(mentions)
         if isinstance(fixed, list):
             mentions = fixed
         result[seid] = _normalize_weather_mentions(mentions)

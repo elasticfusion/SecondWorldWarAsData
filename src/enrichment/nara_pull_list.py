@@ -35,7 +35,8 @@ from typing import Any, Dict, Iterable, List, Optional
 from src.ingestion.book_slug import book_slug, is_safe_slug
 from src.schemas import ULID_BODY, ULID_REGEX
 from src.utils.hashing import sha256_file
-from src.utils.observe import observe, observe_error
+from src.utils import operator_rows
+from src.utils.observe import observe, observe_error, observe_warn_counted
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -271,21 +272,93 @@ def _visit_order(item: PullItem):
 # --- statuses (operator rows in the cache table) -------------------------------------------------
 
 
-def _row(table: Any, key: str) -> Optional[Dict[str, Any]]:
-    item = table.get_item(Key={"cache_key": key}, ConsistentRead=True).get("Item")
-    if not item:
-        return None
-    try:
-        out = json.loads(item.get("response") or "{}")
-        return out if isinstance(out, dict) else None
-    except ValueError:
-        return None
+class UnreadablePullRow(ValueError):
+    """A ``pull#`` row exists but its body is not a JSON object. It is never overwritten."""
+
+
+def _parse_row(item_id: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    """The body of one stored ``pull#`` row; UnreadablePullRow (after a counted, actionable
+    warning that keeps the raw text) when it is not a JSON object."""
+    raw = item.get("response")
+    row = operator_rows.read_row(raw)
+    if row is None:
+        observe_warn_counted(
+            "nara_pull",
+            "unreadable_row",
+            key=("pull",),
+            item=item_id,
+            raw=scrub(str(raw))[:200],
+            note="this pull# row is not a JSON object; it is kept as stored and its status is "
+            "NOT shown or changed. Repair or delete the row in the cache table "
+            f"(cache_key {PULL_PREFIX}{item_id}) with operator credentials",
+        )
+        raise UnreadablePullRow(
+            f"{PULL_PREFIX}{item_id} is not readable: {str(raw)[:200]!r}"
+        )
+    return row
+
+
+def _row(table: Any, item_id: str) -> Optional[Dict[str, Any]]:
+    """The stored row of ``item_id``, None when there is none; UnreadablePullRow when corrupt."""
+    item = table.get_item(
+        Key={"cache_key": PULL_PREFIX + item_id}, ConsistentRead=True
+    ).get("Item")
+    return _parse_row(item_id, item) if item else None
+
+
+_BATCH_GET = 100  # DynamoDB BatchGetItem limit per call
+_BATCH_TRIES = 5
+
+
+def _batch_rows(table: Any, item_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Stored ``pull#`` items by item id: BatchGetItem, 100 keys per call, UnprocessedKeys retried
+    (bounded, with backoff). Keys still unprocessed raise OSError after an alert: a row not read
+    must not show as "needed"."""
+    found: Dict[str, Dict[str, Any]] = {}
+    client = table.meta.client
+    for start in range(0, len(item_ids), _BATCH_GET):
+        request: Dict[str, Any] = {
+            table.name: {
+                "Keys": [
+                    {"cache_key": PULL_PREFIX + i}
+                    for i in item_ids[start : start + _BATCH_GET]
+                ],
+                "ConsistentRead": True,
+            }
+        }
+        for attempt in range(_BATCH_TRIES):
+            resp = client.batch_get_item(RequestItems=request)
+            for it in resp.get("Responses", {}).get(table.name, []):
+                found[str(it["cache_key"])[len(PULL_PREFIX) :]] = it
+            request = resp.get("UnprocessedKeys") or {}
+            if not request:
+                break
+            time.sleep(0.2 * 2**attempt)
+        else:
+            left = len(request.get(table.name, {}).get("Keys", []))
+            observe_error(
+                "nara_pull",
+                "batch_get_unprocessed",
+                unread=left,
+                note="DynamoDB did not return some pull# rows after retries (throttling?); "
+                "statuses are not shown for them. Re-run the command",
+            )
+            raise OSError(f"{left} pull# rows could not be read")
+    return found
 
 
 def apply_statuses(items: List[PullItem], table: Any) -> List[PullItem]:
-    """Fill each item's status, notes, who and when from its ``pull#`` row (needed when none)."""
+    """Fill each item's status, notes, who and when from its ``pull#`` row (needed when none). A
+    row that cannot be read leaves the item "needed" with a note saying so (the row itself is
+    untouched)."""
+    stored = _batch_rows(table, sorted({i.item_id for i in items}))
     for item in items:
-        row = _row(table, PULL_PREFIX + item.item_id) or {}
+        raw = stored.get(item.item_id)
+        try:
+            row = _parse_row(item.item_id, raw) if raw else {}
+        except UnreadablePullRow:
+            item.notes = "UNREADABLE pull# row - status unknown, do not trust 'needed'"
+            continue
         if row.get("status") in STATUSES:
             item.status = row["status"]
             item.notes = scrub(row.get("notes") or "")[:500]
@@ -310,7 +383,17 @@ def set_status(
     who = scrub(by).strip()[:60]
     if not who:
         raise ValueError("--by (who made the change) is required")
-    row = _row(table, PULL_PREFIX + item_id) or {}
+    try:
+        row = _row(table, item_id) or {}
+    except UnreadablePullRow:
+        observe_error(
+            "nara_pull",
+            "set_status_refused",
+            item=item_id,
+            note="the stored pull# row is unreadable and was NOT overwritten (its history would "
+            f"be lost): repair or delete cache_key {PULL_PREFIX}{item_id} first, then retry",
+        )
+        raise
     now = int(time.time())
     history = list(row.get("history") or [])[-(_HISTORY - 1) :]
     history.append(
@@ -532,8 +615,6 @@ def binding(
 
 def _scan_rows(table: Any) -> Iterable[Dict[str, Any]]:
     """Every ``pullscan#`` row's parsed body (paginated scan of the cache table)."""
-    from src.utils import operator_rows
-
     return operator_rows.rows(table, SCAN_PREFIX)
 
 

@@ -40,7 +40,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +114,15 @@ def _clean(url: str, base: str) -> str:
     return clean_url(urldefrag(urljoin(base, (url or "").strip()))[0]) or ""
 
 
+def _unchecked(why: str, note: str) -> _Unchecked:
+    """The ``_Unchecked`` to raise for ``why`` (nothing is kept for the page), after a counted
+    warning that says what to do. Counted per cause, not per page."""
+    observe_warn_counted(
+        "document_link", "unchecked", key=(why,), why=why[:60], note=note
+    )
+    return _Unchecked(why)
+
+
 def _site_candidates(page_url: str) -> List[Candidate]:
     """archive.org and Gutenberg: the file the site itself offers for the item."""
     m = _ARCHIVE_ITEM.fullmatch(page_url)
@@ -122,7 +131,13 @@ def _site_candidates(page_url: str) -> List[Candidate]:
     ):  # its public files only: the item page's own links may be a lending-library file
         from src.extraction.supplemental_search import fetch_archive_org_metadata
 
-        meta = fetch_archive_org_metadata(m.group(1)) or {}
+        meta = fetch_archive_org_metadata(m.group(1))
+        if meta is None:  # None is an outage ({} is a definite 404: "no document")
+            raise _unchecked(
+                "archive.org metadata not read",
+                "archive.org metadata did not answer (outage or auth); the page is looked at "
+                "again next time. Many of these: check archive.org reachability",
+            )
         if meta.get("archive_org_access") != "download":
             return []  # borrow-only (lending library) or unknown: no public file
         pages = _int(meta.get("archive_org_pages"))
@@ -164,8 +179,12 @@ def _parsed(html: str) -> _Links:
     try:
         parser.feed((html or "")[:_MAX_HTML_CHARS])
         parser.close()
-    except Exception:  # noqa: BLE001 - a page that cannot be read gives no hints
-        pass
+    except Exception as e:  # noqa: BLE001 - an unreadable page is not "no document"
+        raise _unchecked(
+            f"page not parsed: {type(e).__name__}",
+            "the page's HTML could not be parsed, so it was not judged and is looked at again "
+            "next time; if it repeats for many pages check document_link._Links",
+        ) from e
     return parser
 
 
@@ -293,13 +312,14 @@ def _checked(url: str) -> Optional[Dict[str, Any]]:
     try:
         return check(url)
     except _Unchecked as e:
-        observe(
+        observe_warn_counted(
             "document_link",
             "unchecked",
-            status="ok",
+            key=(clean_for_log(e, 40),),
             url=clean_for_log(url),
             why=clean_for_log(e, 40),
-            note="looked at again next time",
+            note="the candidate's host did not answer; the page is looked at again next time. "
+            "Many of these: check the host and the network path",
         )
         raise
 

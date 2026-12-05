@@ -32,6 +32,14 @@ def _answered(service: str, op: str, response: Any) -> bool:
     return True  # e.g. 404: a definite answer
 
 
+def _unreachable_status(service: str, op: str, code: Any) -> None:
+    """``service`` gave a status that is neither an answer we know nor a listed outage (e.g. 400,
+    401, 405): not an answer about the item, so it is an outage and asked again."""
+    from src.utils import service_outage
+
+    service_outage.failed(service, op, f"http {code}")
+
+
 def _unreachable(service: str, op: str, e: Exception) -> None:
     """``service`` could not be reached at all (timeout, DNS, connection): an outage."""
     from src.utils import service_outage
@@ -400,11 +408,13 @@ def _build_archive_query(
 
 def fetch_archive_org_metadata(identifier: str) -> Optional[Dict]:
     """Fetch metadata and PDF link from Archive.org for a given identifier - once per window,
-    a missing item (None) included."""
+    a missing item included. Three outcomes: the metadata dict; ``{}`` (falsy) for a definite
+    404/410 (no such item: an answer, cached); None only for an outage (not cached, asked
+    again next run)."""
     from src.utils.search_cache import METADATA_TTL_DAYS
 
     return cached_answer(
-        "archive_org_metadata_v2",  # v2: public files only + archive_org_access
+        "archive_org_metadata_v3",  # v3: a missing item is {} (an answer), None is an outage
         identifier,
         lambda: _fetch_archive_metadata(identifier),
         ttl_days=METADATA_TTL_DAYS,  # a fresh upload may still be gaining its files
@@ -423,7 +433,12 @@ def _fetch_archive_metadata(identifier: str) -> Optional[Dict]:
             timeout=30.0,
             result_summary_fn=lambda r: f"metadata status={r.status_code}",
         )
-        if not _answered("archive_org", "metadata", resp) or resp.status_code != 200:
+        if not _answered("archive_org", "metadata", resp):
+            return None  # outage: never recorded as an answer
+        if resp.status_code in (404, 410):
+            return {}  # the item does not exist: a definite answer
+        if resp.status_code != 200:
+            _unreachable_status("archive_org", "metadata", resp.status_code)
             return None
         return _archive_metadata(identifier, resp.json())
 

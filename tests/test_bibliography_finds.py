@@ -633,3 +633,21 @@ def test_a_visit_scan_holds_a_record_resolved_online():
     assert npl.apply_scan(rec, {BIB: [_visit_scan()]}) is True
     assert rec["search_status"] == "held_unprocessed" and rec["availability"] == "local"
     assert rec["resource_urls"] == [ITEM]
+
+
+def test_an_unreadable_queue_is_an_outage_not_a_wait():
+    """A find skipped as UNKNOWN (queue unreadable) marks the record backend_down: it is searched
+    again next run, never left waiting for a human who has nothing to review."""
+    entry = _entry()
+    with patch.object(
+        br.bibliography_finds, "queue_findings", return_value=bf.Queued(unknown=1)
+    ):
+        br._queue_found(entry, [(ITEM, "archive_org")], "q", object(), {})
+    assert entry.get("_backend_down") is True
+    assert not entry.get("_finds_pending")
+
+
+def test_resolve_dir_reports_unknown_skips_once(tmp_path):
+    with patch.object(br.find_queue, "report_unknown_skips") as report:
+        _run(tmp_path)
+    report.assert_called_once_with()

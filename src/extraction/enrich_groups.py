@@ -93,10 +93,12 @@ def _build_enrichment_query(data: dict) -> tuple[str, str]:
     Falls back to the plain name when no disambiguators are available.
     """
     name = data.get("name") or data.get("group_name") or ""
-    try:
-        from src.dedup.unit_key import resolve_nickname
+    from src.dedup.unit_key import NicknameTableError, resolve_nickname
 
+    try:
         canonical = resolve_nickname(name) or name
+    except NicknameTableError:
+        raise  # the table is required: the step must hold, not guess a name
     except Exception:
         canonical = name
     nat = (

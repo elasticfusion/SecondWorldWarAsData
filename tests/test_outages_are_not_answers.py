@@ -92,7 +92,7 @@ def test_an_answer_with_nothing_found_is_a_real_miss(fetch):
         assert ss.search_gutenberg_candidates("A Long Enough Title") == []
     fetch["r"] = _resp(404)
     with service_outage.watch() as seen404:
-        assert ss.fetch_archive_org_metadata("ident") is None
+        assert ss.fetch_archive_org_metadata("ident") == {}
     assert seen == [] and seen404 == []  # a definite answer, not an outage
 
 

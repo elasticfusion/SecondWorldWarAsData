@@ -13,7 +13,12 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.utils.observe import observe, observe_anomaly
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_warn_counted,
+)
 from src.utils.record_delta import persist_delta, snapshot
 
 logger = logging.getLogger(__name__)
@@ -56,10 +61,86 @@ def _rate_limit():
         _request_count += 1
 
 
+# Consecutive transient failures (429/5xx/network) after which the step stops calling NOAA for
+# the run: a lasting outage would otherwise cost 3 calls per weather file.
+BREAKER_AFTER = 5
+_AUTH_STATUSES = (401, 403)
+_ANSWER_STATUSES = (
+    400,
+    404,
+)  # our request was bad / the station has nothing: not an outage
+_breaker_lock = threading.Lock()
+_fail_streak = 0
+_halted: Optional[str] = None  # why NOAA calls stopped for this run (None: running)
+
+
+def reset_run_state() -> None:
+    """Start of a run: NOAA calls allowed again, failure streak cleared."""
+    global _fail_streak, _halted
+    with _breaker_lock:
+        _fail_streak = 0
+        _halted = None
+
+
+def halted() -> Optional[str]:
+    """The reason NOAA calls stopped this run, or None."""
+    return _halted
+
+
+def _halt(reason: str, note: str, **fields: Any) -> None:
+    """Stop the step for this run and alert once (first caller wins)."""
+    global _halted
+    with _breaker_lock:
+        if _halted is not None:
+            return
+        _halted = reason
+    observe_error("noaa", "halted", reason=reason, note=note, **fields)
+
+
+def _note_success() -> None:
+    global _fail_streak
+    with _breaker_lock:
+        _fail_streak = 0
+
+
+def _note_transient(reason: str, **fields: Any) -> None:
+    """Count one transient failure; open the breaker at BREAKER_AFTER in a row."""
+    from src.utils import service_outage
+
+    global _fail_streak
+    service_outage.failed("noaa", "request", reason)
+    with _breaker_lock:
+        _fail_streak += 1
+        streak = _fail_streak
+    if streak >= BREAKER_AFTER:
+        _halt(
+            "consecutive_failures",
+            f"NOAA failed {streak} calls in a row ({reason}); weather enrichment stopped for this "
+            "run and is retried next run. Check https://www.ncei.noaa.gov/cdo-web status and "
+            "this task's network path",
+            streak=streak,
+            **fields,
+        )
+
+
 def _get(
     endpoint: str, token: str, params: Dict
 ):  # -> dict | None | TRANSIENT sentinel
-    """Make rate-limited GET request to NOAA CDO API."""
+    """Make rate-limited GET request to NOAA CDO API.
+
+    401/403 is an auth outage (bad token): alert once and make no further calls this run.
+    429/5xx/network errors are transient, counted by a circuit breaker (BREAKER_AFTER in a row).
+    400/404 are ANSWERS about our request / the station (None: a miss; the request is named in a
+    counted warning for 400), never counted toward the breaker.
+
+    Module state (``_halted``, ``_fail_streak``) lives for the process: ``enrich_weather_with_noaa``
+    resets it at run start; any other caller of ``find_nearest_station`` / ``fetch_noaa_weather``
+    must call :func:`reset_run_state` first, or a breaker opened earlier stays open.
+    """
+    from src.utils.search_cache import TRANSIENT
+
+    if _halted is not None:
+        return TRANSIENT
     _rate_limit()
     try:
         from src.utils.fetch_provenance import STRUCTURED, recorded_fetch
@@ -74,33 +155,51 @@ def _get(
             timeout=30,
             result_summary_fn=lambda r: f"status={r.status_code} endpoint={endpoint}",
         )
-        if resp.status_code == 200:
-            return resp.json()
-        from src.utils.search_cache import TRANSIENT
-
-        if resp.status_code == 429:
-            logger.warning("NOAA rate limit hit, pausing 60s")
-            time.sleep(60)
-            return TRANSIENT
-        observe(
-            "noaa",
-            "transient",
-            status="ok",
-            endpoint=endpoint,
-            http_status=resp.status_code,
-        )
-        return TRANSIENT
     except Exception as e:
-        observe(
-            "noaa",
-            "transient",
-            status="ok",
-            endpoint=endpoint,
-            err=str(e)[:80],
-        )
-        from src.utils.search_cache import TRANSIENT
-
+        _note_transient("fetch_error", endpoint=endpoint, err=str(e)[:80])
         return TRANSIENT
+    status = resp.status_code
+    if status == 200:
+        from src.utils import service_outage
+
+        try:
+            body = resp.json()
+        except ValueError:  # a 200 maintenance / proxy page: an outage, never an answer
+            _note_transient("bad_body", endpoint=endpoint)
+            return TRANSIENT
+        _note_success()
+        service_outage.ok("noaa")
+        return body
+    if status in _AUTH_STATUSES:
+        from src.utils import service_outage
+
+        service_outage.failed("noaa", "auth", f"http {status}")
+        _halt(
+            "auth",
+            f"NOAA rejected the token (HTTP {status}); weather enrichment stopped for this run. "
+            "Set a valid NOAA CDO token: config api.noaa_api_token (secret NOAA_API_KEY in "
+            "Secrets Manager), request one at https://www.ncdc.noaa.gov/cdo-web/token",
+            http_status=status,
+        )
+        return TRANSIENT
+    if status in _ANSWER_STATUSES:
+        if status == 400:
+            observe_warn_counted(
+                "noaa",
+                "bad_request",
+                key=(endpoint, "400"),
+                endpoint=endpoint,
+                http_status=status,
+                note="NOAA rejected our request as malformed (bad extent/date/station id); "
+                "it is a miss for that item, not an outage. Fix the parameters built for the "
+                "endpoint named",
+            )
+        return None
+    if status == 429:
+        logger.warning("NOAA rate limit hit, pausing 60s")
+        time.sleep(60)
+    _note_transient(f"http_{status}", endpoint=endpoint, http_status=status)
+    return TRANSIENT
 
 
 def _station_from_results(data: Optional[Dict]) -> Optional[Dict[str, Any]]:
@@ -270,6 +369,22 @@ def _parse_noaa_observations(results) -> Dict[str, Any]:
     return obs
 
 
+def _warn_zero_enriched(scanned: int, enriched: int) -> None:
+    """Anomaly: files scanned, none enriched despite API calls (unless the run was halted, which
+    has already alerted its own cause)."""
+    if not (scanned > 0 and enriched == 0 and _request_count > 0) or _halted:
+        return
+    observe_anomaly(
+        "weather",
+        "zero_enriched",
+        scanned=scanned,
+        enriched=0,
+        api_calls=_request_count,
+        note="no record was enriched despite NOAA API calls; the station lookup or "
+        "observation fetch is likely failing. Check the NOAA API and re-run weather",
+    )
+
+
 def enrich_weather_with_noaa(
     weather_dir: Path,
     token: str,
@@ -281,6 +396,7 @@ def enrich_weather_with_noaa(
     if not token:
         return 0
 
+    reset_run_state()
     enriched = 0
     scanned = 0
     for f in sorted(weather_dir.glob("*.json")):
@@ -288,6 +404,8 @@ def enrich_weather_with_noaa(
             continue
         if max_items and enriched >= max_items:
             break
+        if _halted is not None:
+            break  # auth failure / outage breaker: no more calls this run (alerted once)
         scanned += 1
         if _enrich_weather_file(f, token, skip_years):
             enriched += 1
@@ -309,16 +427,7 @@ def enrich_weather_with_noaa(
         enriched=enriched,
         api_calls=_request_count,
     )
-    if scanned > 0 and enriched == 0 and _request_count > 0:
-        observe_anomaly(
-            "weather",
-            "zero_enriched",
-            scanned=scanned,
-            enriched=0,
-            api_calls=_request_count,
-            note="no record was enriched despite NOAA API calls; the station lookup or "
-            "observation fetch is likely failing. Check the NOAA API and re-run weather",
-        )
+    _warn_zero_enriched(scanned, enriched)
     return enriched
 
 

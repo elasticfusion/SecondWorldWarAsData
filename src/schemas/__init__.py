@@ -48,10 +48,10 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "events": "2.26",
     "dates": "2.27",
     "places": "2.34",
-    "people": "2.30",  # 2.30 biography_sources page_title/retrieved_at/confidence_basis
+    "people": "2.31",  # 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID
     "people_groups": "2.32",
     "equipment": "2.32",
-    "weather": "2.28",  # 2.28 quote_status/window on unquoted observations
+    "weather": "2.29",  # 2.28 quote_status/window on unquoted observations; 2.29 mention Sub_eventID
     "logistics": "2.26",
     "casualties": "2.28",
     "maps": "2.31",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict
@@ -208,11 +208,13 @@ EVENT_MENTIONS_SCHEMA = {
         "type": "object",
         "properties": {
             "EventID": ulid_field(),
-            # Nullable: a mention may be DOWN-BOUND to event level (Sub-eventID blanked) when a
+            # Nullable: a mention may be DOWN-BOUND to event level (Sub_eventID blanked) when a
             # stale sub-event ref is repaired against re-extracted events — the valid EventID is
-            # kept, the unresolvable Sub-eventID becomes null (mirrors the per-entity inline
-            # event_mention schemas, which already allow null here).
-            "Sub-eventID": ulid_field(nullable=True),
+            # kept, the unresolvable Sub_eventID becomes null (mirrors the per-entity inline
+            # event_mention schemas, which already allow null here). ONE spelling in every
+            # entity's event_mentions: ``Sub_eventID`` (people 2.31 / weather 2.29 renamed the
+            # old ``Sub-eventID``; version_steps.rename_mention_sub_event brings stored ones).
+            "Sub_eventID": ulid_field(nullable=True),
             "book": {"type": ["string", "null"]},
             "chapter": {"type": ["string", "null"]},
             # Fields the extractors actually emit on a mention (previously accepted only
@@ -221,6 +223,7 @@ EVENT_MENTIONS_SCHEMA = {
             "MentionID": ulid_field(nullable=True),
             "Event_Name": {"type": ["string", "null"]},
             "Sub-event_Name": {"type": ["string", "null"]},
+            "Sub_event_Name": {"type": ["string", "null"]},
             "author": {"type": ["string", "null"]},
             "series": {"type": ["string", "null"]},
             "date": {"type": ["string", "null"]},

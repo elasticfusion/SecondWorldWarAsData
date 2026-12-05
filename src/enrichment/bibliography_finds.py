@@ -58,6 +58,9 @@ class Queued:
     rejected: int = 0  # stored earlier and rejected by a human: never shown again
     refused: int = 0  # not queueable (no Grok verdict, unsafe URL, not a page, no ID)
     failed: int = 0  # the queue could not store it (tried again next run)
+    unknown: int = (
+        0  # the queue could not be read: skipped, NOT waiting, tried again next run
+    )
 
     @property
     def live(self) -> int:
@@ -69,7 +72,7 @@ class Queued:
         """The record waits for a human: a find is in the queue and none failed to be stored (a
         failed one is an outage: the record is searched again next run, and the stored finds then
         cost nothing)."""
-        return self.live > 0 and self.failed == 0
+        return self.live > 0 and self.failed == 0 and self.unknown == 0
 
 
 def _summary(entry: Dict[str, Any], source: str) -> str:
@@ -250,15 +253,17 @@ def _provider_for(source: str, url: str) -> Optional[str]:
 
 
 def _earlier(mine, provider: str, url: str, origin) -> Optional[str]:
-    """``"rejected"`` / ``"waiting"`` when an earlier run stored this find, else None. Without a
+    """``"rejected"`` / ``"waiting"`` when an earlier run stored this find, ``"unknown"`` when the
+    store could not be read, else None. Without a
     loaded index any stored event counts as waiting (the conservative reading)."""
     seen = _existing(mine, provider, url)
     if seen is not None:
         return "rejected" if seen.get("review_status") == fp.REJECTED else "waiting"
     # not in the loaded index (queued earlier this run, or no index): ask the store
-    if find_queue.already_queued(provider, url, origin):
-        return "waiting"
-    return None
+    state = find_queue.queued_state(provider, url, origin)
+    if state == fp.UNKNOWN:
+        return "unknown"  # unreadable store: skipped (no Grok spend), never counted as waiting
+    return "waiting" if state == fp.RECORDED else None
 
 
 _COUNTER = {

@@ -472,6 +472,54 @@ def _is_transient_code(code: Any) -> bool:
     )
 
 
+_NOT_FOUND_STATUSES = (404, 410)
+# 400/414 for a request built from ONE subject is deterministic (the same subject builds the same
+# bad request every run): a definite miss for that subject, not an outage to retry forever.
+_BAD_SUBJECT_STATUSES = (400, 414)
+
+
+def _non_200_outcome(provider: str, subject: str, status: int) -> Any:
+    """The answer for a non-200 that ``_classify`` let through (429/403/5xx are already TRANSIENT).
+    404/410 is a genuine miss (None). 400/414 is deterministic for the subject (malformed or too
+    long): a definite miss (None, a counted warning naming the subject, so it is cached as not
+    found and not retried every run). Anything else (401 auth, a refused redirect) is OUR
+    credentials or setup failing, never an answer about the subject: TRANSIENT (the caller defers
+    it), with an actionable alert."""
+    from src.utils.observe import observe_warn_counted
+
+    if status in _NOT_FOUND_STATUSES:
+        return None
+    if status in _BAD_SUBJECT_STATUSES:
+        observe_warn_counted(
+            "wikimedia",
+            "bad_subject",
+            key=(provider, str(status)),
+            provider=provider,
+            http_status=status,
+            subject=subject[:80] or None,
+            note="Wikimedia rejected a request built from this subject (400/414 malformed or "
+            "too long); the same subject fails every run, so it is recorded as not found. If "
+            "many subjects hit this, fix the request builder for the provider named",
+        )
+        return None
+    if status == 401:
+        from src.utils import service_outage
+
+        service_outage.failed("wikimedia", "auth", f"http {status}")
+    observe_warn_counted(
+        "wikimedia",
+        "bad_request",
+        key=(provider, str(status)),
+        provider=provider,
+        http_status=status,
+        subject=subject[:80] or None,
+        note="Wikimedia refused our request (401 credentials, or an unexpected status/redirect): "
+        "the lookup is deferred, not recorded as not found. Fix the Wikimedia credentials or "
+        "setup named in the log line",
+    )
+    return TRANSIENT
+
+
 def wikimedia_json_or_transient(
     provider: str,
     endpoint: str,
@@ -484,7 +532,7 @@ def wikimedia_json_or_transient(
     """GET a MediaWiki API call (``format=json`` added) and return the JSON dict, ``TRANSIENT``
     (rate limit / block / 5xx / network: the client already warned; also a transient MediaWiki
     error body: ``maxlag``, ``ratelimited``, ``readonly``, ``internal_api_error_*``, which warns),
-    or None (a real miss: non-200, not JSON, or any other error body such as ``missingtitle``,
+    or None (a real miss: 404/410, not JSON, or any other error body such as ``missingtitle``,
     a debug line only). ``summary`` labels the fetch-provenance record."""
     from src.utils.observe import observe_warn_counted
 
@@ -499,8 +547,9 @@ def wikimedia_json_or_transient(
     )
     if resp is TRANSIENT:
         return TRANSIENT
-    if getattr(resp, "status_code", 0) != 200:
-        return None
+    status = getattr(resp, "status_code", 0)
+    if status != 200:
+        return _non_200_outcome(provider, subject, status)
     try:
         data = resp.json()  # type: ignore[union-attr]
     except ValueError:

@@ -223,6 +223,32 @@ def mention_sub_event(m: Dict[str, Any]) -> str:
     return ""
 
 
+# legacy (pydantic alias) spelling -> the schema spelling of an event_mentions item
+_LEGACY_MENTION_KEYS = (
+    ("Sub-eventID", "Sub_eventID"),
+    ("Sub-event_Name", "Sub_event_Name"),
+)
+
+
+def canonical_event_mention(m: Dict[str, Any]) -> Dict[str, Any]:
+    """An ``event_mentions`` item with the ONE spelling of the sub-event key (``Sub_eventID``): a
+    copy whose legacy ``Sub-eventID`` (e.g. a pydantic ``model_dump(by_alias=True)`` of a model
+    with that alias) is renamed, value untouched (a falsy canonical value counts as absent: the
+    legacy value is promoted; an equal legacy duplicate is dropped). Not for a bibliography ``mentions`` item, which
+    keeps ``Sub-eventID`` (its own schema)."""
+    if not any(old in m for old, _ in _LEGACY_MENTION_KEYS):
+        return m
+    out = dict(m)
+    for legacy, canon in _LEGACY_MENTION_KEYS:
+        if legacy not in out:
+            continue
+        if not out.get(canon):  # a falsy new value is absent: promote the old one
+            out[canon] = out.pop(legacy)
+        elif out[canon] == out[legacy]:
+            del out[legacy]
+    return out
+
+
 def mention_identity(m: Dict[str, Any]) -> tuple:
     """What makes two mentions of ONE entity the same mention: the same statement in the same
     place of the source - its sub-event (unique across events; else its EventID) and its
@@ -256,7 +282,7 @@ def _statement_fingerprint(m: Dict[str, Any]) -> str:
     import json
 
     return json.dumps(
-        {k: v for k, v in m.items() if k not in _MINTED_IDS},
+        {k: v for k, v in canonical_event_mention(m).items() if k not in _MINTED_IDS},
         sort_keys=True,
         default=str,
     )

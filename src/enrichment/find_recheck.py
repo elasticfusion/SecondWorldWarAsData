@@ -172,7 +172,8 @@ def due_finds(
 
 def _kept_text_sha(event: Dict[str, Any], state: Optional[Dict[str, Any]]) -> str:
     """The text checksum the page is compared with: the last check's, else the kept page's
-    ("" when the find has no usable kept page)."""
+    ("" when the find has no usable kept page). ``SanitizerFailed`` propagates: it is not an answer,
+    the caller retries later (no baseline recorded)."""
     from src.utils import find_pages
     from src.utils.html_safety import PageTooComplex
 
@@ -376,11 +377,15 @@ def _compare(
     """The live page against the approved one: unchanged, changed (queued), or a baseline."""
     from src.utils import find_pages
     from src.utils.find_queue import clean_for_log
-    from src.utils.html_safety import PageTooComplex
+    from src.utils.html_safety import PageTooComplex, SanitizerFailed
 
     fid = event["fetch_event_id"]
     try:
         new_sha = find_pages.text_sha256(html)
+    except SanitizerFailed:
+        # infrastructure, already alerted once by html_safety: no baseline, no answer; retry later
+        _save(fid, _retry(event, state, now, later, "sanitizer unavailable"))
+        return RETRY
     except PageTooComplex as e:
         observe(
             "find_recheck",
@@ -396,7 +401,11 @@ def _compare(
         )
         _save(fid, _retry(event, state, now, later, "page too complex to compare"))
         return RETRY
-    old_sha = _kept_text_sha(event, state)
+    try:
+        old_sha = _kept_text_sha(event, state)
+    except SanitizerFailed:
+        _save(fid, _retry(event, state, now, later, "sanitizer unavailable"))
+        return RETRY
     if not old_sha:
         _save(fid, _record(event, state, BASELINE, now, later, text_sha256=new_sha))
         return BASELINE

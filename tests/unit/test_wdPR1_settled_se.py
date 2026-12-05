@@ -83,8 +83,8 @@ def test_refine_fallback_keeps_settled_sub_event():
 def test_find_sub_event_uses_settled_se_when_no_paragraphs():
     ev = _event()
     assert eq_mod._find_sub_event(ev, [], "S2")["Sub-eventID"] == "S2"
-    assert eq_mod._find_sub_event(ev, [])["Sub-eventID"] == "S1"
-    assert eq_mod._find_sub_event(ev, [], "gone")["Sub-eventID"] == "S1"
+    assert eq_mod._find_sub_event(ev, []) == {}  # no guess (see test_wdU2)
+    assert eq_mod._find_sub_event(ev, [], "gone") == {}
 
 
 def test_private_keys_never_reach_validated_item():

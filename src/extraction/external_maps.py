@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 from src.extraction.map_common import base_map_record, external_map_fields
+from src.utils.entity_records import mention_sub_event
 from src.utils.ids import new_ulid
 
 # Setup logging
@@ -75,7 +76,7 @@ def _get_first_event_mention(
             return (
                 mention.get("EventID"),
                 mention.get("Event_Name"),
-                mention.get("Sub_eventID"),
+                mention_sub_event(mention),
                 mention.get("Sub_event_Name"),
             )
     return None
@@ -135,7 +136,7 @@ def find_place_mention_id(
 
             # Check if place is mentioned in this sub-event
             event_mentions = place_data.get("event_mentions", [])
-            if not any(m.get("Sub_eventID") == sub_event_id for m in event_mentions):
+            if not any(mention_sub_event(m) == sub_event_id for m in event_mentions):
                 continue
 
             # Match keywords
@@ -168,7 +169,7 @@ def find_date_match(date_str: str, sub_event_id: str, dates_dir: Path) -> Option
             # Check if date is mentioned in this sub-event
             event_mentions = date_data.get("event_mentions", [])
             for mention in event_mentions:
-                if mention.get("Sub_eventID") == sub_event_id:
+                if mention_sub_event(mention) == sub_event_id:
                     return date_data.get("DateID")
 
         except (json.JSONDecodeError, KeyError) as e:
@@ -271,7 +272,7 @@ def _check_duplicate(
             with open(existing_file, encoding="utf-8") as f:
                 existing = json.load(f)
 
-            if existing.get("Sub_eventID") == sub_event_id:
+            if mention_sub_event(existing) == sub_event_id:
                 # Check if same external source
                 if existing.get("external_source_url") == external_source_url:
                     return True

@@ -504,12 +504,13 @@ def test_non_ascii_text_survives_the_child_process():
     assert "Écouché – Straße" in strip_active_content("<p>Écouché – Straße</p>")
 
 
-def test_a_sanitizer_crash_is_a_refusal_not_an_error(monkeypatch):
+def test_a_sanitizer_crash_is_an_outage_not_a_complex_page(monkeypatch):
     from src.utils import html_safety
-    from src.utils.html_safety import PageTooComplex
+    from src.utils.html_safety import SanitizerFailed
 
+    html_safety.reset_state()
     monkeypatch.setattr(html_safety, "_WORKER", "import sys; sys.exit(3)")
-    with pytest.raises(PageTooComplex, match="exited 3"):
+    with pytest.raises(SanitizerFailed, match="not runnable"):
         strip_active_content("<p>x</p>")
 
 

@@ -62,8 +62,8 @@ def test_an_empty_gutendex_answer_is_asked_once(http):
 
 def test_an_empty_archive_metadata_answer_is_asked_once(http):
     http.answers = [_resp(404)]
-    assert ss.fetch_archive_org_metadata("gone") is None
-    assert ss.fetch_archive_org_metadata("gone") is None
+    assert ss.fetch_archive_org_metadata("gone") == {}
+    assert ss.fetch_archive_org_metadata("gone") == {}
     assert http.calls == ["archive-org"]
 
 
