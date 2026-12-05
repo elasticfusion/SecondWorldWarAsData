@@ -10,6 +10,21 @@ import src.enrichment.fetch_review as FR
 from src.utils import fetch_provenance as fp
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _every_find_has_a_kept_page(monkeypatch):
+    """A find is submitted only with a kept page (a stub is refused): give each one a page."""
+    from src.utils import find_pages
+
+    monkeypatch.setattr(
+        find_pages,
+        "load",
+        lambda params: b"<html>page of %s</html>" % repr(params).encode(),
+    )
+
+
 class _S3:
     def __init__(self):
         self.puts = []

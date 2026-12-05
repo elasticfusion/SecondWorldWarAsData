@@ -187,6 +187,9 @@ def enqueue_doc_links(
         bl = (
             blacklist if blacklist is not None else _safe_load_blacklist(load_blacklist)
         )
+        if bl is None:
+            summary["failed"] += 1
+            return summary  # fail closed: no licence gate, no links queued (retried next run)
 
         def judge(la: "LinkAsset"):
             return should_enqueue_link(
@@ -233,18 +236,20 @@ def enqueue_doc_links(
     return summary
 
 
-def _safe_load_blacklist(loader) -> List[str]:
-    """Load the license-rejection blacklist; [] on any error (fail-safe)."""
+def _safe_load_blacklist(loader) -> Optional[List[str]]:
+    """Load the license-rejection blacklist; None on any error: the caller queues NO links (fail
+    closed - an empty list would switch the licence gate off)."""
     try:
         return loader()
     except Exception as e:  # noqa: BLE001
         _link_failed(
             "load_blacklist",
             e,
-            "the license-rejection blacklist could not be loaded, so previously rejected "
-            "links may be queued for review again; check the blacklist file / store",
+            "the license-rejection blacklist could not be loaded, so this document's links were "
+            "NOT queued (licence gate fails closed) and are retried next run; check "
+            "config/domain_blacklist.yaml",
         )
-        return []
+        return None
 
 
 def _handle_link(

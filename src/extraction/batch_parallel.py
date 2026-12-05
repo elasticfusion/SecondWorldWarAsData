@@ -698,6 +698,13 @@ def _report_seid_stats(
         pass
 
 
+def _list_or_empty(value: Any) -> list:
+    """``value`` when it is a list, else ``[]``: a JSON ``null`` (or a string/number) where the model
+    should have sent a list must not crash the response after entities were already written.
+    """
+    return value if isinstance(value, list) else []
+
+
 def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     response: dict,
     response_key: str,
@@ -733,7 +740,7 @@ def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-posi
         norm_index.setdefault(_normalize_ulid(rid), []).append(rid)
     seid_stats = {"exact": 0, "recovered": 0, "dropped": 0}
 
-    for item in response.get(response_key, []):
+    for item in _list_or_empty(response.get(response_key)):
         if not isinstance(item, dict):
             continue
         seid = _resolve_seid(
@@ -743,7 +750,7 @@ def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-posi
             continue  # ambiguous/unknown -> drop rather than write a dangling/mis-attributed mention
         se_name = se_by_id.get(seid, {}).get("Sub-event_summary", "")
 
-        for obj in item.get(inner_key, []):
+        for obj in _list_or_empty(item.get(inner_key)):
             if isinstance(obj, dict) and _process_entity_obj(
                 obj,
                 make_key,
@@ -773,7 +780,7 @@ def _count_preserved_seids(response: dict, response_key: str) -> int:
     it for the resolver). Makes the LLM ULID-mangling rate observable."""
     return sum(
         1
-        for it in response.get(response_key, [])
+        for it in _list_or_empty(response.get(response_key))
         if isinstance(it, dict)
         and (sid := it.get("sub_event_id"))
         and not _ULID_PATTERN.match(str(sid))
@@ -1559,8 +1566,8 @@ async def extract_all_async(
         for idx, se_key in key_map.items():
             res = results[idx]
             if isinstance(res, dict):
-                new_ids = res.get("links", {}).get(seid, [])
-                existing = set(se.get(se_key, []))
+                new_ids = _list_or_empty((res.get("links") or {}).get(seid))
+                existing = set(_list_or_empty(se.get(se_key)))
                 se[se_key] = list(existing | set(new_ids))
 
     saved = write_json_with_lock(event_file, event_data)
@@ -1663,22 +1670,28 @@ def _sanitize_rel_index_entry(entity_dir, index, key, stored_file):
     return safe
 
 
-def _process_one_relationship(rel, entity_dir, index):
-    """Resolve + write a single place relationship (containment-guarded). No-op on invalid
-    type, missing endpoints, or a path that escapes ``entity_dir``."""
+def _rel_endpoint_key(value: Any) -> str:
+    """The place index key of a relationship endpoint (THE name rule, same as the index writer)."""
+    return normalize_name(value) if isinstance(value, str) else ""
+
+
+def _process_one_relationship(rel, entity_dir, index) -> bool:
+    """Resolve + write a single place relationship (containment-guarded). Returns True when it was
+    handed to the writer; False (after a counted alert) for an invalid type, a missing/unmatched
+    endpoint, or a path that escapes ``entity_dir``."""
     if not isinstance(rel, dict):
-        return
-    rel_type = rel.get("type", "")
+        return _skip_relationship("not_an_object")
+    rel_type = rel.get("type")
     if rel_type not in _VALID_RELATIONSHIPS:
-        return
-    from_key = rel.get("from", "").lower().replace(" ", "_")
-    to_key = rel.get("to", "").lower().replace(" ", "_")
+        return _skip_relationship("invalid_type")
+    from_key = _rel_endpoint_key(rel.get("from"))
+    to_key = _rel_endpoint_key(rel.get("to"))
     if not from_key or not to_key:
-        return
+        return _skip_relationship("missing_endpoint")
     from_file = index.get(from_key)
     to_file = index.get(to_key)
     if not from_file or not to_file:
-        return
+        return _skip_relationship("unmatched_endpoint")
     # Read-side path-traversal guard (HIGH#3): index values may be pre-fix/tampered and
     # contain "../" or an absolute path. Joining them verbatim to entity_dir and then
     # reading+writing would be an arbitrary-file read/write outside entity_dir. Sanitize to a
@@ -1697,16 +1710,32 @@ def _process_one_relationship(rel, entity_dir, index):
             rel=rel_type,
             book=current_book.get() or "",
         )
-        return
+        return False
     _add_relationship(from_path, to_path, rel_type)
+    return True
+
+
+def _skip_relationship(reason: str) -> bool:
+    """Count a place relationship that was not written (one alert per reason, not per item)."""
+    observe_warn_counted(
+        "entity",
+        "relationship_skipped",
+        key=(reason,),
+        note="place relationships from the model were NOT recorded (reason shown): an endpoint "
+        "name matched no place of this chapter, or the type/shape was invalid; if the count is "
+        "large, re-run Phase 2 places for the book",
+        reason=reason,
+        book=current_book.get() or "",
+    )
+    return False
 
 
 def _process_place_relationships(response, entity_dir, index):
     """Write related_places from LLM response into place files."""
-    for item in response.get("places", []):
+    for item in _list_or_empty(response.get("places")):
         if not isinstance(item, dict):
             continue
-        for rel in item.get("relationships", []):
+        for rel in _list_or_empty(item.get("relationships")):
             _process_one_relationship(rel, entity_dir, index)
 
 

@@ -4,7 +4,7 @@ import functools
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -18,7 +18,7 @@ from src.models import (
     PageMarker,
     Paragraph,
 )
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 # Compiled regex patterns for performance
 _BLOCKQUOTE_PATTERN = re.compile(r"^>\s*")
@@ -33,11 +33,63 @@ _CHAPTER_NUM_PATTERN = re.compile(r"chapter(\d+)")
 
 logger = logging.getLogger(__name__)
 
+SCAN_CAP = (
+    500_000  # chars scanned by one regex pass (ReDoS/CPU bound on untrusted markdown)
+)
+
+
+def _cap_scanned(text: str, area: str) -> List[str]:
+    """Split ``text`` into pieces of at most ``SCAN_CAP`` chars, cut at paragraph boundaries, so every
+    char is scanned (the old cap silently dropped everything past it). One piece for normal text.
+    A single paragraph longer than the cap is cut mid-paragraph: a match straddling that cut can be
+    missed, so only that case alerts (counted, keyed by area)."""
+    if not text or len(text) <= SCAN_CAP:
+        return [text]
+    pieces: List[str] = []
+    hard_cuts = 0
+    start = 0
+    while start < len(text):
+        end = start + SCAN_CAP
+        if end >= len(text):
+            pieces.append(text[start:])
+            break
+        cut = text.rfind("\n\n", start, end)
+        if cut <= start:
+            cut, hard_cuts = end, hard_cuts + 1
+        else:
+            cut += 2
+        pieces.append(text[start:cut])
+        start = cut
+    if hard_cuts:
+        observe_warn_counted(
+            "parser",
+            "scan_hard_cut",
+            key=(area,),
+            note=f"a paragraph over {SCAN_CAP} chars was cut mid-paragraph: a {area} match "
+            "straddling the cut can be missed; split the source chapter",
+            area=area,
+            original_len=len(text),
+            hard_cuts=hard_cuts,
+            chars_dropped=0,
+        )
+    return pieces
+
 
 def _parse_yaml_metadata(yaml_file: Path) -> Metadata:
     """Parse metadata from YAML file."""
-    with open(yaml_file, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+    try:
+        with open(yaml_file, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except yaml.YAMLError as exc:
+        observe_error(
+            "parser",
+            "meta_yaml_invalid",
+            error=str(exc)[:300],
+            file=yaml_file.name,
+            note="fix the YAML syntax of this meta file; its chapter parsed with EMPTY metadata "
+            "(no licence)",
+        )
+        return Metadata()
 
     # yaml.safe_load returns a scalar/list/None for non-mapping documents
     # (empty file, a bare string, a YAML list, etc.). Calling .get() on that
@@ -54,18 +106,20 @@ def _parse_yaml_metadata(yaml_file: Path) -> Metadata:
         )
         return Metadata()
 
-    return Metadata(
-        series=data.get("series", ""),
-        book=data.get("book", ""),
-        author=data.get("author", ""),
-        chapter_title=data.get("chapter_title", ""),
-        license=data.get("license", "Public Domain"),
-        copyright_date=str(data.get("copyright_date") or ""),
-        source_url=data.get("source_url", ""),
-        edition=str(data.get("edition") or ""),
-        source_key=str(data.get("source_key") or ""),
-        source_format=str(data.get("source_format") or ""),
+    fields = (
+        "series",
+        "book",
+        "author",
+        "chapter_title",
+        "license",
+        "copyright_date",
+        "source_url",
+        "edition",
+        "source_key",
+        "source_format",
     )
+    # a null / absent key is "" (never a default licence, never None)
+    return Metadata(**{k: str(data.get(k) or "") for k in fields})
 
 
 def _parse_legacy_metadata(content: str) -> Metadata:
@@ -158,28 +212,14 @@ def extract_images(text: str, base_url: str = "") -> List[Tuple[str, str, str, s
     )  # dedupe on image IDENTITY (resource_id/url), NOT alt_text: source
     # images frequently share an empty/identical alt, which previously collapsed many
     # distinct images into one.
-    # Defensive bound: the branches below are lazy-regex scans over UNTRUSTED imported
-    # markdown; cap the scanned length so a pathological page can't pin CPU (quadratic
-    # worst case). A few hundred KB is far above any real chapter's markdown.
-    if text and len(text) > 500_000:
-        observe(
-            "parser",
-            "text_truncated",
-            status="warn",
-            area="images",
-            original_len=len(text),
-            cap=500000,
-            note="content past the cap is NOT scanned for images: split the source chapter",
-        )
-        text = text[:500_000]
-
-    _extract_combined_images(text, images, seen)
-    _extract_embedded_images(text, images, seen)
-    _extract_html_combined_images(text, images, seen)
-    _extract_external_images(text, images, seen)
-    _extract_relative_external_images(text, images, seen, base_url)
-    _extract_html_anchor_images(text, images, seen, base_url)
-    _observe_oversize_image_drops(text)
+    for piece in _cap_scanned(text, "images"):
+        _extract_combined_images(piece, images, seen)
+        _extract_embedded_images(piece, images, seen)
+        _extract_html_combined_images(piece, images, seen)
+        _extract_external_images(piece, images, seen)
+        _extract_relative_external_images(piece, images, seen, base_url)
+        _extract_html_anchor_images(piece, images, seen, base_url)
+        _observe_oversize_image_drops(piece)
 
     return images
 
@@ -359,22 +399,15 @@ def extract_maps(text: str, base_url: str = "") -> List[Tuple[str, str]]:
     Returns:
         List of (map_id, url)
     """
-    # Defensive bound (ReDoS/CPU): cap the scanned length like extract_images, so a
-    # pathological multi-MB page can't pin CPU on the regex scans below.
-    if text and len(text) > 500_000:
-        observe(
-            "parser",
-            "text_truncated",
-            status="warn",
-            area="maps",
-            original_len=len(text),
-            cap=500000,
-            note="maps past the cap are NOT scanned: split the source chapter",
-        )
-        text = text[:500_000]
-    maps = []
-    seen_urls = set()
+    maps: List[Tuple[str, str]] = []
+    seen_urls: Set[str] = set()
+    for piece in _cap_scanned(text, "maps"):
+        _scan_maps(piece, base_url, maps, seen_urls)
+    return maps
 
+
+def _scan_maps(text: str, base_url: str, maps: list, seen_urls: "set[str]") -> None:
+    """Collect the maps of one scan piece into ``maps`` (deduped by URL via ``seen_urls``)."""
     # [Map X](target) — markdown link form. target may be absolute http(s) OR a relative asset path.
     for match in re.finditer(
         r"\[Map\s+([^\]]{1,500})\]\(([^)]{1,2000})\)", text, re.IGNORECASE
@@ -388,7 +421,6 @@ def extract_maps(text: str, base_url: str = "") -> List[Tuple[str, str]]:
 
     # RAW-HTML anchor form (what pandoc passes through for HyperWar) — shared matcher, hi-res href.
     _extract_anchor_maps(text, base_url, maps, seen_urls)
-    return maps
 
 
 def _extract_anchor_maps(
@@ -439,35 +471,14 @@ def _resolve_map_target(target: str, base_url: str) -> str:
     return url if url.lower().startswith(("http://", "https://")) else ""
 
 
-def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
-    """
-    Extract footnote references AND their citation text.
-
-    Two markdown forms (HyperWar/ibiblio convention) are paired by number:
-      * in-text marker:    ``<sup>[N](url#fnN)</sup>`` — gives the number + url.
-      * end-of-chapter def: ``[N](url#cnN). <citation text>`` (under a "Footnotes"
-        heading, usually block-quoted) — gives the citation TEXT.
-
-    Returns a list of ``(number, url, text)`` ordered by first appearance. The
-    citation text was previously DROPPED, leaving the bibliography resolver nothing
-    to search; it is now captured. ``text`` is "" when no definition is present;
-    ``url`` falls back to the #cn url if a number appears only in a definition.
-    """
-    # Defensive bound (ReDoS/CPU): cap the scanned length like extract_images.
-    if text and len(text) > 500_000:
-        observe(
-            "parser",
-            "text_truncated",
-            status="warn",
-            area="footnotes",
-            original_len=len(text),
-            cap=500000,
-            note="footnotes past the cap are NOT scanned: split the source chapter",
-        )
-        text = text[:500_000]
-    marker_url: Dict[int, str] = {}
-    order: List[int] = []
-
+def _scan_footnotes(
+    text: str,
+    marker_url: Dict[int, str],
+    order: List[int],
+    def_text: Dict[int, str],
+    def_url: Dict[int, str],
+) -> None:
+    """Collect the footnote markers and definitions of one scan piece into the shared dicts."""
     # In-text marker: <sup>[N](url#fnN)</sup> (or url without the fragment).
     for match in re.finditer(r'<sup>\[(\d+)\]\((https?://[^\)"]+)', text):
         number = int(match.group(1))
@@ -477,8 +488,6 @@ def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
 
     # End-of-chapter definition: [N](url#cnN). <citation text up to end of line>
     # The anchor is #cn (definition) vs #fn (marker). Capture the trailing text.
-    def_text: Dict[int, str] = {}
-    def_url: Dict[int, str] = {}
     for match in re.finditer(r'\[(\d+)\]\((https?://[^\)"]*#cn\d+)\)\.?\s*(.*)', text):
         number = int(match.group(1))
         if number in def_text:
@@ -493,6 +502,28 @@ def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
         def_text[number] = raw
         if number not in marker_url:
             order.append(number)  # definition-only footnote (no in-text marker)
+
+
+def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
+    """
+    Extract footnote references AND their citation text.
+
+    Two markdown forms (HyperWar/ibiblio convention) are paired by number:
+      * in-text marker:    ``<sup>[N](url#fnN)</sup>`` — gives the number + url.
+      * end-of-chapter def: ``[N](url#cnN). <citation text>`` (under a "Footnotes"
+        heading, usually block-quoted) — gives the citation TEXT.
+
+    Returns a list of ``(number, url, text)`` ordered by first appearance. The
+    citation text was previously DROPPED, leaving the bibliography resolver nothing
+    to search; it is now captured. ``text`` is "" when no definition is present;
+    ``url`` falls back to the #cn url if a number appears only in a definition.
+    """
+    marker_url: Dict[int, str] = {}
+    order: List[int] = []
+    def_text: Dict[int, str] = {}
+    def_url: Dict[int, str] = {}
+    for piece in _cap_scanned(text, "footnotes"):
+        _scan_footnotes(piece, marker_url, order, def_text, def_url)
 
     footnotes: List[Tuple[int, str, str]] = []
     for number in order:

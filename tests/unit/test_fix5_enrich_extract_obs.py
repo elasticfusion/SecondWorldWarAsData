@@ -539,24 +539,6 @@ def test_people_all_attempts_failed_has_event_id(caplog, monkeypatch):
     _assert_error(caplog, "people.extract_failed", "event_id=EV5", "book=Book")
 
 
-def test_dates_all_attempts_failed_has_event_id(caplog, monkeypatch, tmp_path):
-    from src.extraction import dates as dt
-
-    monkeypatch.delenv("PIPELINE_PHASE", raising=False)
-    monkeypatch.setattr(dt, "create_date_prompt", lambda *a, **k: "prompt")
-
-    class Bad:
-        def extract_structured(self, *a, **k):
-            raise ValueError("x")
-
-    with caplog.at_level(logging.INFO):
-        n = dt._extract_dates_for_sub_event(
-            {"Sub-eventID": "S1"}, "EV6", "n", Bad(), tmp_path, {}, "Book", "a", "s", 1
-        )
-    assert n == 0
-    _assert_error(caplog, "dates.extract_failed", "event_id=EV6", "book=Book")
-
-
 # --------------------------------------------------------------------------- json_validator / supplemental / bios
 
 

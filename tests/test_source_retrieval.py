@@ -110,8 +110,9 @@ def test_ssrf_blocked_host_not_downloaded(tmp_path, monkeypatch):
     assert not any(tmp_path.iterdir())
 
 
-def test_load_blacklist_missing_file_returns_empty(tmp_path):
-    assert sr.load_blacklist(tmp_path / "nope.yaml") == []
+def test_load_blacklist_missing_file_fails_closed(tmp_path):
+    with pytest.raises(sr.BlacklistUnavailable):
+        sr.load_blacklist(tmp_path / "nope.yaml")
 
 
 def test_sends_browser_user_agent(tmp_path, monkeypatch):

@@ -26,7 +26,7 @@ import os
 import re
 import threading
 from typing import Any, Dict, Iterable, Optional, Set
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +233,18 @@ def default_model(config: Optional[Dict[str, Any]] = None) -> str:
             from src.utils.config import load_config
 
             config = load_config()
-        except Exception:  # noqa: BLE001 - no config (e.g. a bare Lambda): the default
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - no config (e.g. a bare Lambda): the default
+            observe_warn_counted(
+                "grok_models",
+                "default_model_config_unreadable",
+                key=(type(exc).__name__,),
+                note=f"config could not be loaded; using the built-in {DEFAULT_MODEL}, which may "
+                "differ from api.grok.model: fix config.yaml (set GROK_MODEL to override)",
+                error=str(exc)[:300],
+                fallback=DEFAULT_MODEL,
+            )
             config = {}
     grok = (config.get("api") or {}).get("grok") or {}
     env_model = os.getenv("GROK_MODEL")

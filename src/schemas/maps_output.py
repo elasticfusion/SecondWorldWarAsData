@@ -100,6 +100,8 @@ MAPS_OUTPUT_SCHEMA = {
                 "request_ids": {"type": ["array", "null"], "items": {"type": "string"}},
                 "image_url": make_nullable("string"),
                 "found_in": make_nullable("string"),
+                "features_truncated": {"type": ["boolean", "null"]},
+                "features_dropped": {"type": ["integer", "null"]},
             },
         },
         "depicted_provenance": {

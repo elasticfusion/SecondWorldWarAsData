@@ -854,7 +854,7 @@ def _unpublished(
 def status_for(
     pub_year: Optional[int],
     death_year: Optional[int],
-    country: Optional[str] = "USA",
+    country: Optional[str] = None,
     now_year: Optional[int] = None,
     published: bool = True,
 ) -> Tuple[str, str, Optional[int]]:

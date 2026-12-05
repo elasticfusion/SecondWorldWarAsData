@@ -13,6 +13,7 @@ extractor (the "section -> map" path).
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from datetime import datetime, timezone
@@ -21,15 +22,21 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.clock import utc_today_iso
 from src.utils.deterministic_ids import image_id
+from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
 
 _WIKI_API = "https://en.wikipedia.org/w/api.php"
 _COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+_MAX_META_CHARS = 2048  # cap on one Commons Artist/Credit value
 _MAX_MEDIA = 25  # bound how many images we pull per section
 
-# File-name hints that a Commons image is a MAP rather than a photo.
-_MAP_HINTS = ("map", "karte", "carte", "offensive", "front", "advance", "_de_", "plan")
+# File-name WORDS that mark a Commons image as a MAP rather than a photo. Matched as whole words
+# (not substrings): "Airplane" must not match "plan", "Frontline" must not match "front". The old
+# "_de_" hint (any French/Spanish "de") is dropped: "carte" already covers the map case.
+_MAP_RE = re.compile(
+    r"(?<![a-z0-9])(?:maps?|karten?|cartes?|offensive|front|advance|plan)(?![a-z0-9])"
+)
 # Skip chrome/icon/flag/UI clutter that Wikipedia embeds (not real content media).
 _SKIP_HINTS = (
     "icon",
@@ -62,7 +69,7 @@ def _classify(filename: str) -> Optional[str]:
         return None
     if not low.endswith((".jpg", ".jpeg", ".png", ".tif", ".tiff", ".gif", ".svg")):
         return None
-    return "map" if any(h in low for h in _MAP_HINTS) else "photo"
+    return "map" if _MAP_RE.search(low) else "photo"
 
 
 def _list_article_image_titles(title: str, timeout: int) -> Optional[List[str]]:
@@ -96,14 +103,20 @@ def _commons_record(ii: Dict[str, Any]) -> Dict[str, Any]:
 
     def _m(key: str) -> Optional[str]:
         val = (meta.get(key) or {}).get("value")
-        return re.sub(r"<[^>]+>", "", val).strip() if isinstance(val, str) else None
+        if not isinstance(val, str):
+            return None
+        # cap BEFORE the regex (remote text: many unclosed '<' make the strip quadratic)
+        text = html.unescape(re.sub(r"<[^>]{0,500}>", "", val[:_MAX_META_CHARS]))
+        return collapse_text(text) or None
 
     return {
         "url": ii.get("url"),
         "mime": ii.get("mime"),
         "license": _m("LicenseShortName"),
         "attribution": _m("Artist"),
+        "credit": _m("Credit"),
         "copyright_status": _m("Copyrighted"),
+        "file_page_url": ii.get("descriptionurl"),
     }
 
 
@@ -161,7 +174,11 @@ def _build_image_record(
         "local_copy": local_copy,
         "url_capture_date": datetime.now(timezone.utc).isoformat(),
         "license": resolved.get("license"),  # null-over-fake
-        "description": resolved.get("attribution"),
+        # CC-BY etc. attribution (schema.org ImageObject names): author, credit line and the
+        # Commons file page that documents the licence. Never put in `description`.
+        "creditText": resolved.get("credit") or resolved.get("attribution"),
+        "copyrightHolder": resolved.get("attribution"),
+        "acquireLicensePage": resolved.get("file_page_url"),
         "extracted_date": datetime.now(timezone.utc).isoformat(),
         "EventID": event_id,
         "SourceSectionID": source_section_id,

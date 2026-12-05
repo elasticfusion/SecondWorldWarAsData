@@ -103,9 +103,41 @@ def record_scope(rec: Dict[str, Any], grok_client=None) -> Optional[str]:
 _TABLE_SOURCES = ("exact", "alias", "learned_alias", "fuzzy", "vessel_disambiguation")
 
 
+def _record_dropped_images(rec: Dict[str, Any]) -> None:
+    """Leave a trace of the images a GENERIC scope is about to delete: log the EquipmentID and the
+    URLs; alert when any carries a vision verdict (VERIFIED), since that vision work (paid Grok
+    calls) is lost and a wrong scope flip would otherwise go unnoticed."""
+    from src.utils.observe import observe_warn_counted
+
+    images = [i for i in rec.get("images") or [] if isinstance(i, dict)]
+    if not images:
+        return
+    equipment_id = rec.get("EquipmentID")
+    urls = [str(i.get("url")) for i in images]
+    logger.info(
+        "equipment %s is GENERIC: dropping %d image(s): %s",
+        equipment_id,
+        len(urls),
+        urls,
+    )
+    verified = [str(i.get("url")) for i in images if i.get("vision_check") == VERIFIED]
+    if verified:
+        observe_warn_counted(
+            "equipment",
+            "generic_scope_dropped_verified_images",
+            key=("vision_verified",),
+            equipment_id=equipment_id,
+            dropped_urls=verified[:5],
+            note="a record's scope turned GENERIC and its vision-verified images were deleted. If "
+            "the scope is wrong, fix identity_scope on the record and re-run Phase 3 (the URLs "
+            "are in this alert and the equipment log line); otherwise nothing to do",
+        )
+
+
 def _strip_enrichment(rec: Dict[str, Any]) -> bool:
     """Remove enrichment from a GENERIC record. Returns True if anything was removed."""
     removed = False
+    _record_dropped_images(rec)
     for key in _ENRICHMENT_FIELDS:
         if key in rec:
             rec.pop(key)

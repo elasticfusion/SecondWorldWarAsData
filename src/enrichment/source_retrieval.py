@@ -26,10 +26,14 @@ from urllib.parse import urlparse
 import yaml
 
 from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BLACKLIST = Path("config/domain_blacklist.yaml")
+# Resolved from the repo root (this file is src/enrichment/), never the working directory.
+DEFAULT_BLACKLIST = (
+    Path(__file__).resolve().parents[2] / "config" / "domain_blacklist.yaml"
+)
 # Quarantine holding area — deliberately NOT under content/ or contentrepository/
 # so Phase 1 discovery can never auto-ingest a retrieved-but-unreviewed source.
 QUARANTINE_PREFIX = "bibliography/retrieved/pending_review"
@@ -77,13 +81,30 @@ class _DomainPacer:
 _PACER = _DomainPacer()
 
 
+class BlacklistUnavailable(RuntimeError):
+    """The licence blacklist could not be read; nothing may be downloaded without it."""
+
+
 def load_blacklist(path: Path = DEFAULT_BLACKLIST) -> List[str]:
-    """Load blacklisted domains (license-rejected) from the shared config."""
+    """Load blacklisted domains (license-rejected) from the shared config.
+
+    Fails CLOSED: an unreadable or malformed file raises ``BlacklistUnavailable`` (after an
+    alert), because returning [] would switch the licence gate off and let rejected domains be
+    downloaded."""
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as e:
-        logger.warning("Could not load blacklist %s: %s", path, e)
-        return []
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a mapping")
+    except (OSError, yaml.YAMLError, ValueError) as e:
+        observe_error(
+            "source_retrieval",
+            "blacklist_unreadable",
+            path=str(path)[:200],
+            error=type(e).__name__,
+            note="the licence blacklist could not be read, so NO download is made (the gate "
+            "fails closed). Restore/fix config/domain_blacklist.yaml",
+        )
+        raise BlacklistUnavailable(f"{path}: {type(e).__name__}") from e
     return [str(d).strip().lower() for d in (data.get("blacklist") or []) if d]
 
 
@@ -112,7 +133,12 @@ def retrieve_source(
     Non-blocking: any failure returns a status, does not raise.
     """
     if blacklist is None:
-        blacklist = load_blacklist()
+        try:
+            blacklist = load_blacklist()
+        except (
+            BlacklistUnavailable
+        ) as e:  # alerted there; fail closed: download nothing
+            return {"status": "error", "reason": f"blacklist unavailable: {e}"[:200]}
 
     urls = entry.get("resource_urls") or []
     if not urls:

@@ -9,44 +9,33 @@ be a regiment, and the icon's branch breaks a tie. Ported from the Tier-1 protot
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
+_FRIEND_NATIONALITY = re.compile(
+    r"(?<![a-z])(?:us|u\.s\.?|usa|united\s+states|american|british|allied)(?![a-z])"
+)
+_HOSTILE_NATIONALITY = re.compile(r"(?<![a-z])(?:german|germany)(?![a-z])")
+
 
 def group_affiliation(name: str) -> str:
-    """Infer friend/hostile from a group name's nationality signal (coarse, for the
-    symbology veto). German/SS/Volksgrenadier/Panzer -> hostile; else unknown."""
-    from src.dedup.unit_key import _NON_US_SIGNAL
+    """Infer friend/hostile from a group name's nationality signal (coarse, for the symbology
+    veto). A German-family marker (German/SS/Volksgrenadier/Panzer/Waffen/Wehrmacht, matched as
+    whole words by the shared ``unit_key``) -> hostile; anything else, or a name that states
+    several nations, -> unknown."""
+    from src.dedup.unit_key import group_name_nation
 
-    n = (name or "").lower()
-    if _NON_US_SIGNAL.search(n) and not any(
-        a in n for a in ("british", "canadian", "french", "polish", "soviet", "us ")
-    ):
-        # _NON_US_SIGNAL also catches british/soviet/etc; restrict "hostile" to the
-        # German-family markers that actually appear as the enemy on ETO maps.
-        if any(
-            g in n
-            for g in (
-                "german",
-                "ss",
-                "volksgrenadier",
-                "volks grenadier",
-                "panzer",
-                "vg",
-                "wehrmacht",
-                "waffen",
-            )
-        ):
-            return "hostile"
-    return "unknown"
+    return "hostile" if group_name_nation(name) == "german" else "unknown"
 
 
 def _affiliation_of(d: dict, name: str) -> str:
-    """friend / hostile / unknown: the nationality field when present, else the name's signal."""
+    """friend / hostile / unknown: the nationality field when present, else the name's signal.
+    Whole-word matches only ("us" is not in "russian" or "australian")."""
     nat = (d.get("nationality") or d.get("country_of_origin") or "").lower()
-    if any(g in nat for g in ("german", "germany")):
+    if _HOSTILE_NATIONALITY.search(nat):
         return "hostile"
-    if any(a in nat for a in ("us", "united states", "american", "british", "allied")):
+    if _FRIEND_NATIONALITY.search(nat):
         return "friend"
     return group_affiliation(name)
 

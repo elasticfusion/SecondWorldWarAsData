@@ -363,13 +363,24 @@ def test_add_event_mention_mints_once_and_dedups(tmp_path):
 
 
 def test_dates_keep_their_stored_mention_id_key(tmp_path):
-    from src.extraction import dates
+    from src.utils.entity_records import add_event_mention
 
     f = tmp_path / "dates" / "d.json"
     f.parent.mkdir()
     with mock.patch("src.utils.file_lock._validate_entity", return_value=True):
-        dates._add_event_mention(
-            f, {"original_text": "6 June"}, "Ch1", _EV, "Landing", _SE, "B", "A", "S"
+        add_event_mention(
+            f,
+            {
+                "Event_Name": "Ch1",
+                "EventID": _EV,
+                "Sub_event_Name": "Landing",
+                "Sub_eventID": _SE,
+                "book": "B",
+                "author": "A",
+                "series": "S",
+                "original_text": "6 June",
+            },
+            id_key="DateMentionID",
         )
     (m,) = json.loads(f.read_text(encoding="utf-8"))["event_mentions"]
     assert is_ulid(m["DateMentionID"]) and "MentionID" not in m

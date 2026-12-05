@@ -70,7 +70,9 @@ def test_a_map_search_is_marked_only_after_its_results(tmp_path, monkeypatch):
     history.has_searched.return_value = False
     order = []
     history.mark_searched.side_effect = lambda n: order.append("marked")
-    monkeypatch.setattr(om, "search_with_openserp", lambda *a, **k: [{"url": "u"}])
+    monkeypatch.setattr(
+        om, "search_with_openserp", lambda *a, **k: [{"url": "u", "title": "t"}]
+    )
     monkeypatch.setattr(
         om,
         "_process_search_result",

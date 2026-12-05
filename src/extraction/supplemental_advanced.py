@@ -7,6 +7,7 @@ Implements:
 - Enhanced license detection
 """
 
+import copy
 import json
 import logging
 import re
@@ -23,7 +24,7 @@ from src.utils.observe import observe, observe_error, observe_warn_counted
 logger = logging.getLogger(__name__)
 
 # Compiled regex patterns for performance
-_ISBN_PATTERN = re.compile(r"^\d{10}$|^\d{13}$")
+_ISBN_PATTERN = re.compile(r"^\d{9}[\dX]$|^\d{13}$")
 _DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -50,17 +51,48 @@ def _get_author_from_citation(citation: Dict[str, Any]) -> str:
     return ""
 
 
+def _isbn_checksum_ok(isbn: str) -> bool:
+    """ISBN-10 (mod 11, last char may be X = 10) or ISBN-13 (mod 10, EAN weights 1,3) checksum."""
+    if len(isbn) == 10:
+        total = sum((10 if c == "X" else int(c)) * (10 - i) for i, c in enumerate(isbn))
+        return total % 11 == 0
+    total = sum(int(c) * (3 if i % 2 else 1) for i, c in enumerate(isbn))
+    return total % 10 == 0
+
+
 def _validate_isbn(isbn: str) -> Optional[str]:
-    """Validate and clean ISBN. Returns cleaned ISBN or None."""
-    if isbn == "NOT_FOUND":
+    """Validate and clean an ISBN (hyphens/spaces dropped, X upper-cased). Returns the ISBN-10
+    or ISBN-13 only when its check digit is right, else None (an LLM invents plausible digits).
+    """
+    cleaned = (isbn or "").replace("-", "").replace(" ", "").upper()
+    if cleaned == "NOT_FOUND":
         return None
+    if _ISBN_PATTERN.match(cleaned) and _isbn_checksum_ok(cleaned):
+        logger.debug("Found ISBN: %s", cleaned)
+        return cleaned
 
-    if _ISBN_PATTERN.match(isbn):
-        logger.debug("Found ISBN: %s", isbn)
-        return isbn
-
-    logger.debug("Invalid ISBN format: %s", isbn)
+    logger.debug("Invalid ISBN: %s", cleaned)
     return None
+
+
+def _isbn_from_answer(response: str) -> Optional[str]:
+    """The ISBN text in an answer: the prompt asks for JSON ({"isbn": ...}); a bare ISBN is
+    also accepted. None for a null/absent ISBN (Grok's real "not found")."""
+    text = (response or "").strip()[
+        :500
+    ]  # an ISBN answer is short; bounds the regex work
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-z]*\s*|\s*```$", "", text).strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(parsed, dict):
+        parsed = parsed.get("isbn")
+    if parsed is None or isinstance(parsed, bool):
+        return None
+    value = str(parsed).strip()
+    return None if not value or value.upper() == "NOT_FOUND" else value
 
 
 def extract_isbn(citation: Dict[str, Any], grok_client: Any) -> Optional[str]:
@@ -94,8 +126,22 @@ def extract_isbn(citation: Dict[str, Any], grok_client: Any) -> Optional[str]:
         response = grok_client.chat_completion(
             prompt=prompt, cache_type="supplemental_advanced", use_cache=True
         )
-        isbn = response.strip().replace("-", "").replace(" ", "")
-        return _validate_isbn(isbn)
+        answer = _isbn_from_answer(response)
+        if not answer or answer.strip().upper() == "NOT_FOUND":
+            return None  # Grok's real answer: no ISBN known
+        isbn = _validate_isbn(answer)
+        if isbn is None:
+            observe_warn_counted(
+                "supplemental_advanced",
+                "isbn_rejected",
+                key=("isbn_rejected",),
+                note="Grok returned an ISBN that is not a valid ISBN-10/13 (bad length or check "
+                "digit), so it was NOT stored; the record is asked again next run. If this is "
+                "frequent, review the isbn_lookup prompt",
+                title=title[:60],
+                answer=answer[:30],
+            )
+        return isbn
 
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
@@ -315,7 +361,27 @@ def verify_archive_url(url: str, timeout: int = 10) -> Dict[str, Any]:
 
     except requests.RequestException as e:
         result["verification_notes"] = f"HTTP error: {e}"
-        logger.debug("Archive URL verification failed: %s", e)
+        observe_warn_counted(
+            "supplemental_advanced",
+            "archive_url_unreachable",
+            key=("archive_url_unreachable", type(e).__name__),
+            note="the archive URL could not be verified (it stays unverified and is retried next "
+            "run); if it persists check the URL or the network",
+            url=url[:120],
+            reason=type(e).__name__,
+        )
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - any other failure is not "verified", and is said
+        result["verification_notes"] = f"error: {type(e).__name__}"
+        observe_error(
+            "supplemental_advanced",
+            "archive_url_verify_failed",
+            note="verifying an archive URL raised an unexpected error; the URL stays "
+            "unverified. Fix the cause (url_hygiene.safe_get), then re-run Phase 3",
+            url=url[:120],
+            err=f"{type(e).__name__}: {str(e)[:80]}",
+        )
 
     return result
 
@@ -351,6 +417,19 @@ def _extract_materials_from_data(data: Any) -> list:
         return data.get("materials", [])
 
 
+def _stamp_isbn_source(material: dict, grok_client: Any, isbn: str) -> None:
+    """Record where an ISBN came from (it is an LLM answer, not a record): source_metadata.isbn_source."""
+    meta = material.get("source_metadata")
+    if meta is None:
+        meta = material["source_metadata"] = {}
+    if isinstance(meta, dict):
+        meta["isbn_source"] = {
+            **_grok_provenance(grok_client),
+            "isbn": isbn,
+            "checksum_verified": True,
+        }
+
+
 def _enrich_isbn(
     material: dict, citation: dict, config: dict, grok_client: Any
 ) -> bool:
@@ -365,13 +444,14 @@ def _enrich_isbn(
         isbn = extract_isbn(citation, grok_client)
         if isbn:
             citation["isbn"] = isbn
+            _stamp_isbn_source(material, grok_client, isbn)
             return True
 
     return False
 
 
-def _death_date_provenance(grok_client: Any, answer_date: str) -> Dict[str, Any]:
-    """Where a death date came from (it is an LLM answer, not a record): deterministic provenance."""
+def _grok_provenance(grok_client: Any) -> Dict[str, Any]:
+    """Where an LLM answer came from: source, model, cache type, when asked."""
     model = None
     try:
         model = grok_client._get_model("supplemental_advanced")
@@ -381,9 +461,13 @@ def _death_date_provenance(grok_client: Any, answer_date: str) -> Dict[str, Any]
         "source": "grok",
         "model": model,
         "cache_type": "supplemental_advanced",
-        "death_date": answer_date,
         "asked_at": utc_now_iso(),
     }
+
+
+def _death_date_provenance(grok_client: Any, answer_date: str) -> Dict[str, Any]:
+    """Where a death date came from (it is an LLM answer, not a record): deterministic provenance."""
+    return {**_grok_provenance(grok_client), "death_date": answer_date}
 
 
 def _open_library_death_source(entry: dict) -> Optional[Dict[str, Any]]:
@@ -467,18 +551,50 @@ def _enrich_archive_url(material: dict, config: dict) -> bool:
     return False
 
 
+def _merge_changes(fresh: dict, before: dict, after: dict) -> None:
+    """Apply what enrichment changed (``before`` -> ``after``) onto ``fresh`` in place, one level
+    deep for dict values, so a concurrent writer's other fields survive."""
+    for key, new in after.items():
+        old = before.get(key)
+        if new == old:
+            continue
+        if isinstance(new, dict) and isinstance(old, dict):
+            cur = fresh.get(key)
+            if isinstance(cur, dict):
+                _merge_changes(cur, old, new)
+                continue
+        fresh[key] = new
+
+
+def _save_merged(path: Path, before: dict, after: dict) -> bool:
+    """Read-modify-write under the file lock: re-read the record, apply only enrichment's changes
+    and save through the central guard. False when the guard refused (or the record is gone).
+    """
+    from src.utils.file_lock import locked_json
+
+    with locked_json(path) as (fresh, save):
+        if not isinstance(fresh, dict) or not fresh:
+            return False
+        _merge_changes(fresh, before, after)
+        return bool(save(fresh))
+
+
 def _save_enriched_data(
     supplemental_file: Path,
     data: Any,
     enriched_count: int,
     entity: Optional[str] = None,
+    before: Optional[dict] = None,
 ) -> bool:
     """Save enriched data to file. Returns True if successful.
 
     When ``entity`` is given (e.g. "bibliography"), the write goes through the central write-guard
     (schema + mandatory-field validation + validation_stats alert on a block) instead of a raw
-    write. Left as a raw write when ``entity`` is None (the supplemental-container file, which is
-    not a single schema-governed output entity)."""
+    write. With ``entity`` None (the supplemental-container file, not a single schema-governed
+    entity) the write still goes through ``write_json_with_lock`` (locked, atomic).
+    When ``before`` (the record as first read) is given, only the changes since then are merged onto
+    the file's CURRENT content under its lock, so a concurrent update is not overwritten.
+    """
     if enriched_count == 0:
         return True
 
@@ -488,7 +604,11 @@ def _save_enriched_data(
         # Pass an entity whose name matches the output dir (bibliography -> output/bibliography/).
         from src.utils.file_lock import write_json_with_lock
 
-        if not write_json_with_lock(supplemental_file, data, entity=entity):
+        if before is not None:
+            written = _save_merged(supplemental_file, before, data)
+        else:
+            written = write_json_with_lock(supplemental_file, data, entity=entity)
+        if not written:
             observe_error(
                 "supplemental",
                 "enrichment_write_blocked",
@@ -503,9 +623,19 @@ def _save_enriched_data(
         logger.info("Enriched %d materials with advanced features", enriched_count)
         return True
 
+    from src.utils.file_lock import write_json_with_lock
+
     try:
-        with open(supplemental_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        if not write_json_with_lock(supplemental_file, data):
+            observe_error(
+                "supplemental",
+                "enrichment_write_blocked",
+                note="the schema guard blocked the enriched supplemental file; the enrichment is "
+                "lost for this file until fixed - re-run Phase 3 enrichment for the book",
+                file=supplemental_file.name,
+                enriched=enriched_count,
+            )
+            return False
         logger.info("Enriched %d materials with advanced features", enriched_count)
         return True
     except OSError as e:
@@ -670,6 +800,9 @@ def _enrich_bib_file(bib_file: Path, config: Dict[str, Any], grok_client: Any) -
     if not citation or not isinstance(citation, dict):
         return False
 
+    before = copy.deepcopy(
+        data
+    )  # to merge only OUR changes onto the file's current content
     changed = False
     pending = (
         Pending()
@@ -687,7 +820,9 @@ def _enrich_bib_file(bib_file: Path, config: Dict[str, Any], grok_client: Any) -
         # Honor the write-guard return: a schema-blocked write did NOT persist, so do not report
         # this record as enriched (which would inflate OBSERV bibliography.summary — the same
         # silent-success class fixed in the resolver/reconcile paths).
-        if not _save_enriched_data(bib_file, data, 1, entity="bibliography"):
+        if not _save_enriched_data(
+            bib_file, data, 1, entity="bibliography", before=before
+        ):
             pending.raise_if_queued()
             return False
     pending.raise_if_queued()  # what was answered is saved; the rest is asked next round

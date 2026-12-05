@@ -26,6 +26,7 @@ modules and register themselves.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Protocol
 
@@ -558,6 +559,66 @@ def _lookup_source(src, src_name: str, name: str, award_hint: str):
     return results, None
 
 
+# Normalize common award-name variants so an entity's award string matches a source's labels.
+_AWARD_ALIASES = {
+    "dsc": "Distinguished Service Cross",
+    "distinguished service cross": "Distinguished Service Cross",
+    "moh": "Medal of Honor",
+    "medal of honor": "Medal of Honor",
+    "navy cross": "Navy Cross",
+    "silver star": "Silver Star",
+}
+
+
+def _norm_award(s: str) -> str:
+    return re.sub(r"[^a-z0-9 ]", "", s.lower()).strip()
+
+
+def canonical_award(award: Optional[str]) -> str:
+    """The ONE award canonicaliser: strips trailing "(Posthumously)" / "(1st Oak Leaf Cluster)" /
+    "- Posthumous" suffixes and maps aliases ("DSC", "silver star") to the canonical name. Both
+    sides of every award comparison must go through it."""
+    base = re.sub(r"\s*\([^)]*\)\s*$", "", award or "").strip()
+    base = re.sub(r"\s*-\s*(posthumous(ly)?)\s*$", "", base, flags=re.I).strip()
+    return _AWARD_ALIASES.get(_norm_award(base), base)
+
+
+_ORDINAL_WORDS = {
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+    "sixth": 6,
+}
+_REPEAT_RE = re.compile(
+    r"\b(?:(\d+)(?:st|nd|rd|th)|(first|second|third|fourth|fifth|sixth))\b|\b(1[89]\d\d)\b",
+    re.I,
+)
+
+
+def repeat_marker(award: Optional[str]) -> Optional[str]:
+    """The cluster ordinal ("1st Oak Leaf Cluster" -> "n1") or date/year ("... 1944" -> "y1944")
+    an award string carries inside its parenthetical, or None. Lets two citations for the same
+    medal be told apart (a first Silver Star must not verify a second one)."""
+    m = re.search(r"\(([^)]*)\)\s*$", award or "")
+    found = _REPEAT_RE.search(m.group(1) if m else "")
+    if not found:
+        return None
+    if found.group(3):
+        return "y" + found.group(3)
+    n = found.group(1) or _ORDINAL_WORDS[found.group(2).lower()]
+    return f"n{int(n)}"
+
+
+def awards_match(a: Optional[str], b: Optional[str]) -> bool:
+    """Same canonical award, and when BOTH carry a cluster ordinal / date they must agree."""
+    if canonical_award(a) != canonical_award(b):
+        return False
+    ma, mb = repeat_marker(a), repeat_marker(b)
+    return ma is None or mb is None or ma == mb
+
+
 def _scan_source_results(src, src_name: str, results, award_hint: str):
     """Scan one source's results for the first matching VERIFIED citation. Returns
     (matched_or_None, attempt_record)."""
@@ -565,7 +626,9 @@ def _scan_source_results(src, src_name: str, results, award_hint: str):
     for c in results:
         # Accept the first VERIFIED citation whose award matches (or the source
         # didn't specify an award).
-        if c.verified and (not award_hint or not c.award or c.award == award_hint):
+        if c.verified and (
+            not award_hint or not c.award or awards_match(c.award, award_hint)
+        ):
             matched = c
             break
     record = {

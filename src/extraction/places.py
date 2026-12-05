@@ -90,6 +90,34 @@ class PlaceOutput(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+def _alert_mention_dropped(reason: str, mention: Dict[str, Any]) -> None:
+    """A dropped place mention takes its event link with it: one counted alert per reason."""
+    observe_warn_counted(
+        "places",
+        "mention_dropped",
+        key=(reason,),
+        note=(
+            "a place mention was dropped (its event link is lost); if this count is high, "
+            "check the Grok place answer for these chapters and re-extract places"
+        ),
+        reason=reason,
+        name=str(mention.get("current_name"))[:80],
+        event_id=str(mention.get("EventID") or mention.get("Sub-eventID") or "")[:40],
+    )
+
+
+def _llm_coordinates(lat: float, lon: float) -> Dict[str, Any]:
+    """Coordinates the extraction LLM guessed: ``approximate`` and NO confidence (a number would be
+    invented). No ``geocode_source`` either: ``places_geo.coords_verified`` reads that as a real
+    geocode, which would stop Phase 3 from verifying the guess."""
+    return {
+        "latitude": lat,
+        "longitude": lon,
+        "precision": "approximate",
+        "confidence": None,
+    }
+
+
 def _is_valid_place_mention(mention: Dict[str, Any]) -> bool:
     """Check if place mention has required fields.
 
@@ -103,7 +131,7 @@ def _is_valid_place_mention(mention: Dict[str, Any]) -> bool:
     Phase 3 geocodes them.
     """
     if mention.get("current_name") is None:
-        logger.debug("Removed place mention with null current_name")
+        _alert_mention_dropped("null_current_name", mention)
         return False
 
     has_coords = (
@@ -124,9 +152,7 @@ def _is_valid_place_mention(mention: Dict[str, Any]) -> bool:
         )
         return True
 
-    logger.debug(
-        "Removed place '%s' with null coordinates", mention.get("current_name")
-    )
+    _alert_mention_dropped("null_coordinates", mention)
     return False
 
 
@@ -176,13 +202,13 @@ def _process_place_mention(mention: Dict[str, Any]) -> Dict[str, Any]:
         logger.debug("Fixed null geography_type to 'Unknown'")
 
     # Add bounding box and map URLs for regular places
-    if mention.get("latitude") and mention.get("longitude"):
+    if mention.get("latitude") is not None and mention.get("longitude") is not None:
         _add_geo_data(mention, mention["latitude"], mention["longitude"])
 
     # Process route stops
     if "route" in mention and isinstance(mention["route"], list):
         for stop in mention["route"]:
-            if stop.get("latitude") and stop.get("longitude"):
+            if stop.get("latitude") is not None and stop.get("longitude") is not None:
                 _add_geo_data(stop, stop["latitude"], stop["longitude"])
 
     return mention
@@ -501,15 +527,10 @@ def _build_new_place_record(place_name: str, mention: Dict[str, Any]) -> Dict[st
             "geocode_context"
         ]  # checked by the caller
 
-    if mention.get("latitude") and mention.get("longitude"):
+    if mention.get("latitude") is not None and mention.get("longitude") is not None:
         lat = mention["latitude"]
         lon = mention["longitude"]
-        place_data["coordinates"] = {
-            "latitude": lat,
-            "longitude": lon,
-            "precision": "approximate",
-            "confidence": 0.8,
-        }
+        place_data["coordinates"] = _llm_coordinates(lat, lon)
         place_data["bounding_box"] = mention.get("bounding_box")
         place_data["map_urls"] = mention.get("map_urls") or map_urls(lat, lon)
 
@@ -877,15 +898,10 @@ def _backfill_place_data(place_data: Dict[str, Any], mention: Dict[str, Any]) ->
         place_data["geography_type"] = mention.get("geography_type", "other")
 
     # Add coordinates if missing
-    lat = mention.get("latitude", 0)
-    lon = mention.get("longitude", 0)
-    if lat and lon and "coordinates" not in place_data:
-        place_data["coordinates"] = {
-            "latitude": lat,
-            "longitude": lon,
-            "precision": "approximate",
-            "confidence": 0.8,
-        }
+    lat = mention.get("latitude")
+    lon = mention.get("longitude")
+    if lat is not None and lon is not None and "coordinates" not in place_data:
+        place_data["coordinates"] = _llm_coordinates(lat, lon)
         place_data["bounding_box"] = bounding_box(lat, lon)
         place_data["map_urls"] = map_urls(lat, lon)
 

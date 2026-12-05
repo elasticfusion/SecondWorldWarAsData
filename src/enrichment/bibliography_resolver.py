@@ -48,6 +48,22 @@ from src.utils.url_hygiene import scrub
 # Untrusted-at-rest text goes through ``scrub`` before it enters a log line (OBSERV line forging).
 
 
+def _meta(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """The entry's ``source_metadata`` dict, created when it is absent, null (the schema allows
+    null) or not a dict. ``setdefault`` returns a stored None, which crashed at ``.update``.
+    """
+    meta = entry.get("source_metadata")
+    if not isinstance(meta, dict):
+        meta = entry["source_metadata"] = {}
+    return meta
+
+
+def _meta_ro(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only view of ``source_metadata`` ({} when absent/null/not a dict); never mutates."""
+    meta = entry.get("source_metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
 def _looks_like_citation(entry: Dict[str, Any]) -> bool:
     """Heuristic: does this entry look like a bibliographic citation vs. narrative?
 
@@ -261,9 +277,7 @@ def _book_editions(entry: Dict, doc_type: str, nara_ok: bool, cfg: Dict) -> None
 
     try:
         book_editions.from_held(entry)
-        meta = entry.get("source_metadata")
-        if not isinstance(meta, dict):
-            meta = entry["source_metadata"] = {}
+        meta = _meta(entry)
         if cfg.get("search_open_library", True) and not _searched_recently(
             meta.get("open_library_searched_at")
         ):
@@ -376,7 +390,7 @@ def _wants_bookseller(entry: Dict, doc_type: str, nara_ok: bool, config: Dict) -
     """
     if not config.get("search_amazon", True) or not config.get("use_openserp"):
         return False
-    meta = entry.get("source_metadata") or {}
+    meta = _meta_ro(entry)
     if meta.get("bookseller") or _searched_recently(meta.get("bookseller_searched_at")):
         return False
     return _is_published_work(entry, doc_type, nara_ok)
@@ -429,9 +443,7 @@ def _find_bookseller(entry: Dict, grok_client: Any, config: Dict) -> None:
     urls = _collect_verified_candidates(
         verbatim[:300] or title, cands, grok_client, entry, max_findings=1
     )
-    meta = entry.get("source_metadata")
-    if not isinstance(meta, dict):
-        meta = entry["source_metadata"] = {}
+    meta = _meta(entry)
     if urls:
         listing = {"url": urls[0], "source": "amazon", "kind": "bookseller"}
         meta["bookseller"] = [listing]
@@ -476,7 +488,7 @@ def _enrich_from_biblio_note(entry: Dict[str, Any], citation: Dict[str, Any]) ->
         prov = resolve_from_biblio_note(verbatim, source_url)
         if not prov:
             return
-        entry.setdefault("source_metadata", {}).update(prov)
+        _meta(entry).update(prov)
         if prov.get("biblio_category") == "published_work":
             # Give the online-copy search a real, findable title/author.
             if not citation.get("alt_title"):
@@ -491,9 +503,8 @@ def _enrich_from_biblio_note(entry: Dict[str, Any], citation: Dict[str, Any]) ->
             if not citation.get("author"):
                 citation["author"] = prov["canonical_author"]
             entry["citation"] = citation
-        else:
-            # Archival: record the authoritative holding as provenance (not an online copy).
-            entry.setdefault("archive_physical_address", prov.get("holding", ""))
+        # Archival: the holding comes from a keyword match (``verified`` False), so it stays in
+        # source_metadata only and is never asserted as the physical address.
         logger.debug(
             "Biblio-note enrich: category=%s for %s",
             prov.get("biblio_category"),
@@ -633,7 +644,7 @@ def _apply_result(
     # "reference_identified" (honest; a later run still retries the online sources). Only a
     # record with neither a URL nor an archive reference is genuinely "not_found".
     if not entry.get("resource_urls"):
-        _sm = entry.get("source_metadata") or {}
+        _sm = _meta_ro(entry)
         identified = bool(entry.get("archive_reference_number")) or bool(
             _sm.get("canonical_title")
         )
@@ -705,7 +716,7 @@ def _waits_for_review(entry: Dict, finds: list) -> bool:
 def _has_exact(entry: Dict) -> bool:
     """D37-3: the record was resolved by an exact match: we have the book, finds queued before it
     no longer make it wait."""
-    findings = (entry.get("source_metadata") or {}).get("findings") or []
+    findings = _meta_ro(entry).get("findings") or []
     return any(
         isinstance(f, dict) and f.get("verified_by") == "exact_match" for f in findings
     )
@@ -774,7 +785,7 @@ def _apply_resolved_url(
         entry["search_status"] = "resolved"
     # Merge additional metadata
     if extra:
-        entry.setdefault("source_metadata", {}).update(extra)
+        _meta(entry).update(extra)
     _refresh_license(entry)
 
 
@@ -1246,7 +1257,7 @@ def _apply_exact(entry: Dict, found: Dict, config: Dict) -> Tuple[str, str]:
             url, config.get("nara_api_key"), _entry_query(entry), None
         )
         item.update(_nara_fields(download))
-    sm = entry.setdefault("source_metadata", {})
+    sm = _meta(entry)
     if not isinstance(sm.get("findings"), list):
         sm["findings"] = []
     sm["findings"].append(item)
@@ -1477,7 +1488,7 @@ def _record_finding(entry: Dict, event: Dict) -> None:
     """
     p = event.get("request_params") or {}
     url = event.get("endpoint", "")
-    meta = entry.setdefault("source_metadata", {})
+    meta = _meta(entry)
     if not isinstance(meta.get("findings"), list):
         meta["findings"] = []
     findings = meta["findings"]
@@ -1585,7 +1596,7 @@ def _paper_only(entry: Dict) -> bool:
     scan, a Gutenberg text) or an unknown scan count means it is not paper-only."""
     found = [
         f
-        for f in (entry.get("source_metadata") or {}).get("findings") or []
+        for f in _meta_ro(entry).get("findings") or []
         if isinstance(f, dict) and f.get("verified_by") == "grok+human"
     ]
     return bool(found) and all(

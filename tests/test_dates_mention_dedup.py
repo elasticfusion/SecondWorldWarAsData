@@ -2,11 +2,32 @@
 citing the same date at two different times/wordings keeps BOTH; exact re-run skips."""
 
 import json
-from src.extraction.dates import _add_event_mention
 
 UL = "01ABCDEFGH0123456789ABCDEF"
 SE = "01SUBEVENT0000000000000000"
 EV = "01EVENT0000000000000000000"
+
+
+def _add_event_mention(date_file, mention, en, eid, sn, sid, book, author, series):
+    """The dates mention call as Phase 2 makes it (shared helper, DateMentionID key)."""
+    from src.utils.entity_records import add_event_mention
+
+    add_event_mention(
+        date_file,
+        {
+            "Event_Name": en,
+            "EventID": eid,
+            "Sub_event_Name": sn,
+            "Sub_eventID": sid,
+            "book": book,
+            "author": author,
+            "series": series,
+            "context": None,
+            "time_start": mention.get("time_start"),
+            "original_text": mention.get("original_text", ""),
+        },
+        id_key="DateMentionID",
+    )
 
 
 def _write_date(tmp_path):

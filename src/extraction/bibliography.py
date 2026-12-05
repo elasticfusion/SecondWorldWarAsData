@@ -12,7 +12,7 @@ from src.schemas import ULID_REGEX
 from src.utils.entity_records import citation_identity, load_record, merge_mentions
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
-from src.utils.observe import observe, observe_error
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +90,16 @@ def _resolve_opcit(
     for w in reversed(works_so_far):
         if author and (author in w["author"] or author in w["short"]):
             return w["title"]
-    return works_so_far[-1]["title"]  # fallback: previous work
+    # No work by that author: the previous work would be a guess, so it stays unresolved.
+    observe_warn_counted(
+        "bib",
+        "opcit_unresolved",
+        key=("opcit",),
+        note="an 'op. cit.' back-reference names an author with no earlier full citation in "
+        "this chapter; it was left unlinked (not guessed). Check the chapter's footnote order "
+        "or add the full citation",
+    )
+    return None
 
 
 def _resolve_short_title_repeat(
@@ -1264,8 +1273,9 @@ def reconcile_bibliography_dir(
     # Group record files by citation hash (filename hash preferred; recomputed match-key hash as
     # a legacy fallback); near-title pairs go to review; same-footnote groups are combined.
     groups = _group_bib_files_by_hash(bib_dir, held)
-    title_folded = _exact_title_collapse_groups(groups)
-    review = _near_title_candidates(groups)
+    review: List[Dict[str, Any]] = []
+    title_folded = _exact_title_collapse_groups(groups, review)
+    review += _near_title_candidates(groups)
     _write_merge_review(bib_dir, review)
     folded = _verbatim_collapse_groups(groups) + title_folded
 
@@ -1315,23 +1325,93 @@ def merge_review_path(bib_dir: Path) -> Path:
     return Path(bib_dir).parent / "review" / MERGE_REVIEW_FILE
 
 
-def _exact_title_collapse_groups(groups: Dict[str, List[tuple]]) -> int:
+def _group_identity(items: List[tuple]) -> Dict[str, set]:
+    """The author keys and archive references of a group's records (non-empty only)."""
+    authors: set = set()
+    refs: set = set()
+    for _f, data in items:
+        cit = data.get("citation") if isinstance(data.get("citation"), dict) else {}
+        authors.add(_author_key(cit))
+        refs.add(
+            _normalize_ref(
+                data.get("archive_reference_number")
+                or cit.get("archive_reference_number")
+                or ""
+            )
+        )
+    return {"author": authors - {""}, "ref": refs - {""}}
+
+
+# a title shorter than this ("Report", "Diary", "Unit Journal") names no one work by itself
+_MIN_SPECIFIC_TITLE_TOKENS = 3
+
+
+def _same_work_evidence(one: Dict[str, set], two: Dict[str, set], title: str) -> bool:
+    """Whether two groups with the SAME title are one work. A shared author key or archive
+    reference says yes. Two different authors (or references) say no. With no evidence on one
+    side, only a specific title (3+ words) is enough: "Report" of two units is not."""
+    if one["author"] & two["author"] or one["ref"] & two["ref"]:
+        return True
+    for field in ("author", "ref"):
+        if one[field] and two[field]:  # both known and disjoint: different works
+            return False
+    return len(title.split()) >= _MIN_SPECIFIC_TITLE_TOKENS
+
+
+def _exact_title_collapse_groups(
+    groups: Dict[str, List[tuple]], review: Optional[List[Dict[str, Any]]] = None
+) -> int:
     """Fold groups whose normalized titles are IDENTICAL into one (the smallest group key),
     mutating ``groups``; returns the number folded away. Identical by ``_group_title``: case,
     punctuation and, for a journal / KTB / diary, the entry date are ignored (the existing
-    "one record, many citations" rule; owner to confirm it as an exact rule, TODO D3 rule
-    question (a)). Catches a record written under an older file name for the same citation.
+    "one record, many citations" rule). A title alone is not enough ("Report" of two units):
+    the groups must also share an author key or archive reference (or, with none recorded,
+    the title must be specific). Same-title groups without that evidence are NOT merged; each is appended to ``review`` (when given) for a person.
     """
     by_title: Dict[str, List[str]] = {}
     for key in sorted(groups):
         title = _group_title(groups[key])
         if title:
             by_title.setdefault(title, []).append(key)
+    return sum(
+        _fold_same_title(groups, title, keys, review)
+        for title, keys in by_title.items()
+    )
+
+
+def _fold_same_title(
+    groups: Dict[str, List[tuple]],
+    title: str,
+    keys: List[str],
+    review: Optional[List[Dict[str, Any]]],
+) -> int:
+    """Fold the groups titled ``title`` that are the same work; list the rest for review."""
+    ident = {k: _group_identity(groups[k]) for k in keys}
+    kept: List[str] = []
     folded = 0
-    for keys in by_title.values():
-        for other in keys[1:]:
-            groups[keys[0]].extend(groups.pop(other))
-            folded += 1
+    for other in keys:
+        home = next(
+            (k for k in kept if _same_work_evidence(ident[k], ident[other], title)),
+            None,
+        )
+        if home is None:
+            if kept and review is not None:
+                review.append(
+                    _review_pair(
+                        groups,
+                        kept[0],
+                        title,
+                        other,
+                        title,
+                        "same_title_no_shared_author_or_ref",
+                    )
+                )
+            kept.append(other)
+            continue
+        groups[home].extend(groups.pop(other))
+        ident[home]["author"] |= ident[other]["author"]
+        ident[home]["ref"] |= ident[other]["ref"]
+        folded += 1
     return folded
 
 
@@ -1384,7 +1464,9 @@ def _near_title_candidates(groups: Dict[str, List[tuple]]) -> List[Dict[str, Any
     return pairs
 
 
-def _review_pair(groups, key_i, title_i, key_j, title_j) -> Dict[str, Any]:
+def _review_pair(
+    groups, key_i, title_i, key_j, title_j, rule: str = "near_title"
+) -> Dict[str, Any]:
     """One merge candidate for review: both groups' canonical names, titles and record ids."""
 
     def ids(key):
@@ -1393,7 +1475,7 @@ def _review_pair(groups, key_i, title_i, key_j, title_j) -> Dict[str, Any]:
         )
 
     return {
-        "rule": "near_title",
+        "rule": rule,
         "a": {"canon": key_i, "title": title_i, "ids": ids(key_i)},
         "b": {"canon": key_j, "title": title_j, "ids": ids(key_j)},
     }

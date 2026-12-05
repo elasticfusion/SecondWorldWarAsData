@@ -36,6 +36,7 @@ import re
 from typing import List, Optional, Tuple
 
 from src.ingestion.table_recovery import page_needs_recovery
+from src.utils.observe import observe_warn_counted
 
 # Chandra ``--paginate_output`` separator: a line of "<0-based-page-index>" +
 # exactly 48 dashes. Anchored to a full line so it never matches a dashed rule
@@ -70,13 +71,28 @@ def split_pages(markdown: str, chunk_start_page: int) -> List[Tuple[int, str]]:
     resolution.
     """
     segments = PAGE_SEPARATOR_RE.split(markdown)
-    # re.split with one capture group yields: [seg0, cap1, seg1, cap2, seg2, ...]
-    # The captured group (the separator's page index) is discarded here; ordering
-    # is positional. Keep only the text segments (even indices).
+    # re.split with one capture group yields: [seg0, cap1, seg1, cap2, seg2, ...]. Pages are
+    # numbered by position, but the separator before text segment N carries the page index N
+    # (0-based): a lost or doubled separator shifts every later page, so a mismatch is alerted
+    # (once per chunk) instead of silently mis-numbering the pages.
     texts = segments[::2]
     pages: List[Tuple[int, str]] = []
+    mismatches = 0
     for offset, text in enumerate(texts):
+        if offset and int(segments[2 * offset - 1]) != offset:
+            mismatches += 1
         pages.append((chunk_start_page + offset, text))
+    if mismatches:
+        observe_warn_counted(
+            "chunk_pages",
+            "page_separator_mismatch",
+            key=(chunk_start_page,),
+            note="a page separator index differs from its position (lost or doubled separator): "
+            "later physical page numbers in this chunk may be wrong; re-OCR the chunk",
+            chunk_start_page=chunk_start_page,
+            mismatches=mismatches,
+            pages=len(texts),
+        )
     return pages
 
 
