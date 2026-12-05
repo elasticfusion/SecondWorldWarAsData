@@ -9,6 +9,8 @@ Validates source URLs by fetching content and verifying relevance via Grok.
 import copy
 import json
 import logging
+import math
+import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -461,7 +463,8 @@ def _build_wikipedia_request(person_name: str) -> tuple[str, dict]:
     params = {
         "action": "query",
         "titles": person_name,
-        "prop": "extracts|pageimages",
+        "prop": "extracts|pageimages|info",
+        "inprop": "url",
         "exintro": "True",
         "explaintext": "True",
         "redirects": "1",
@@ -478,6 +481,15 @@ def _extract_page_content(response_data: dict) -> Optional[str]:
         if page_id != "-1":  # Page exists
             return page_data.get("extract", "")
 
+    return None
+
+
+def _extract_page(response_data: dict) -> Optional[dict]:
+    """The (single) existing page object of a Wikipedia API response, or None."""
+    pages = response_data.get("query", {}).get("pages", {})
+    for page_id, page_data in pages.items():
+        if page_id != "-1":
+            return page_data
     return None
 
 
@@ -522,7 +534,11 @@ _wikipedia_images: dict = {}
 # Grokipedia slug for each person (used to hint Wikipedia lookup)
 _grokipedia_slugs: dict = {}
 
-# Guards the two per-person module caches above. Each worker in the bounded-parallel
+# Citation metadata of the Wikipedia page each person's accepted text came from
+# (title, permalink URL, revision, retrieved_at, confidence + its basis).
+_wikipedia_pages: dict = {}
+
+# Guards the per-person module caches above. Each worker in the bounded-parallel
 # Phase-2 fetch writes/reads its OWN person key (distinct keys never collide), but a
 # concurrent insert can still resize the dict while another thread iterates/reads it;
 # this lock makes those mutations atomic so parallel fetch can never corrupt the cache.
@@ -710,9 +726,18 @@ def _name_match_tokens(person_name: str) -> "tuple[str, str]":
     return last_name, first_initial
 
 
+def _has_word(title: str, word: str) -> bool:
+    """Does ``title`` contain ``word`` as a whole word (case-insensitive)? 'lee' is not in 'Leeds'."""
+    if not word:
+        return False
+    return (
+        re.search(rf"(?<!\w){re.escape(word)}(?!\w)", title, re.IGNORECASE) is not None
+    )
+
+
 def _title_matches_person(title: str, last_name: str, first_initial: str) -> bool:
     """Search-hit title must contain the last name and (if known) start with the first initial."""
-    if not last_name or last_name.lower() not in title.lower():
+    if not _has_word(title, last_name):
         return False
     if first_initial:
         title_words = title.split()
@@ -754,6 +779,7 @@ def _wiki_fallback_match(
             content = _extract_page_content(data)
             if content and _is_military_relevant(content):
                 _store_wikipedia_image(person_name, data)
+                _record_wikipedia_page(person_name, data, "search")
                 return content
     return None
 
@@ -765,10 +791,15 @@ def search_wikipedia(person_name: str, timeout: int = 30) -> Optional[str]:
     # the cache first: a cached answer costs no request, so it waits for no rate-limit slot (the
     # 5 s wait ran before it, under a lock - every repeat mention of a person paid it)
     cached = get_cached("wikipedia", person_name)
+    with _bio_cache_lock:
+        _wikipedia_pages.pop(person_name, None)  # never carry a previous page forward
     if cached == "NOT_FOUND":
         return None
     if cached:
-        return cached
+        text = _unpack_wikipedia(person_name, cached)
+        if text is not None:
+            return text
+        # old-format / invalid entry: a miss, re-fetched below (and overwritten with metadata)
     _wikipedia_rate_limit()
 
     # If Grokipedia already found a page, use slug as Wikipedia title hint
@@ -838,20 +869,157 @@ def _wikipedia_rate_limit() -> None:
         search_wikipedia._last_call = time.time()  # type: ignore[attr-defined]
 
 
+_WIKI_META_HEADER = "WIKI_META: "
+_WIKI_PAGE_URL = "https://en.wikipedia.org/"
+_CONF_EXACT_TITLE, _CONF_NAME_INITIAL, _CONF_SEARCH, _CONF_SURNAME = 0.9, 0.8, 0.7, 0.6
+
+
+def _norm_title(title: str) -> str:
+    """Casefolded title without a trailing disambiguation, e.g. 'Omar Bradley (general)'."""
+    return title.split(" (")[0].strip().casefold()
+
+
+def _wikipedia_match(person_name: str, title: str, via: str) -> "tuple[float, str]":
+    """(confidence, basis) from how well the page title matches the person. The page already
+    passed the military-relevance check. Rule: exact title == name 0.9; surname + first initial
+    0.8 (direct title); found through the search API (surname + initial) 0.7; surname only 0.6.
+    """
+    if _norm_title(title) == person_name.strip().casefold():
+        return _CONF_EXACT_TITLE, "exact title match; military-relevant extract"
+    last_name, first_initial = _name_match_tokens(person_name)
+    if _title_matches_person(title, last_name, first_initial):
+        if via == "search":
+            return (
+                _CONF_SEARCH,
+                "search hit, surname+initial title match; military-relevant",
+            )
+        return _CONF_NAME_INITIAL, "surname+initial title match; military-relevant"
+    return _CONF_SURNAME, "surname-only title match; military-relevant"
+
+
+def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
+    """Remember which page (title, permalink, revision) the accepted text came from; returns
+    the recorded metadata (callers use it instead of re-reading the shared dict)."""
+    from urllib.parse import quote
+
+    page = _extract_page(data) or {}
+    title = str(page.get("title") or "")
+    try:
+        revision: Optional[int] = int(page.get("lastrevid"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        revision = None
+    slug = quote(title.replace(" ", "_"), safe="_-.,()'")
+    url: Optional[str] = None  # no title, no citation to nowhere
+    if title.strip():
+        url = f"{_WIKI_PAGE_URL}wiki/{slug}"
+        if revision:
+            url = f"{_WIKI_PAGE_URL}w/index.php?title={slug}&oldid={revision}"
+    confidence, basis = _wikipedia_match(person_name, title, via)
+    meta = {
+        "title": title,
+        "url": url,
+        "revision": revision,
+        "retrieved_at": utc_today_iso(),
+        "confidence": confidence,
+        "confidence_basis": basis,
+    }
+    with _bio_cache_lock:
+        _wikipedia_pages[person_name] = meta
+    return meta
+
+
+def _pack_wikipedia(meta: dict, text: str) -> str:
+    """Cache value: page metadata on the first line (survives across runs) + the extract.
+    ALWAYS packed (``{}`` when no page is known), so an extract that itself starts with the
+    header marker is only ever read as text, after the header line this function wrote.
+    """
+    return f"{_WIKI_META_HEADER}{json.dumps(meta, sort_keys=True)}\n{text}"
+
+
+def _valid_wikipedia_meta(meta: Any) -> bool:
+    """Is a cached page-metadata dict complete and sane (str title/url/retrieved_at/basis, url
+    on Wikipedia, int-or-absent revision, finite 0 <= confidence <= 1)?"""
+    if not isinstance(meta, dict):
+        return False
+    strs = [meta.get(k) for k in ("title", "url", "retrieved_at", "confidence_basis")]
+    if not all(isinstance(v, str) and v for v in strs):
+        return False
+    return (
+        meta["url"].startswith(_WIKI_PAGE_URL)
+        and _valid_revision(meta.get("revision"))
+        and _valid_confidence(meta.get("confidence"))
+    )
+
+
+def _valid_revision(revision: Any) -> bool:
+    return revision is None or (
+        isinstance(revision, int) and not isinstance(revision, bool)
+    )
+
+
+def _valid_confidence(conf: Any) -> bool:
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)):
+        return False
+    return math.isfinite(conf) and 0 <= conf <= 1
+
+
+def _unpack_wikipedia(person_name: str, cached: str) -> Optional[str]:
+    """Extract text from a cache value and restore its page metadata. None = a cache MISS:
+    a value without a valid header (the old unvetted direct-title format, a ``{}`` header, or
+    malformed metadata) is not served; the caller re-fetches (Wikipedia is free)."""
+    if not cached.startswith(_WIKI_META_HEADER):
+        return None
+    header, _, text = cached.partition("\n")
+    try:
+        meta = json.loads(header[len(_WIKI_META_HEADER) :])
+    except ValueError:
+        return None
+    if not _valid_wikipedia_meta(meta) or not text:
+        return None
+    with _bio_cache_lock:
+        _wikipedia_pages[person_name] = meta
+    return text
+
+
+def _direct_hit_rejection(person_name: str, title: str, content: str) -> Optional[str]:
+    """Why a direct-title hit is not this person's biography (None = accept): the title must
+    carry the surname and the extract must read as military (same checks as a search hit).
+    """
+    last_name, _ = _name_match_tokens(person_name)
+    if not _has_word(title, last_name):
+        return "name_mismatch"
+    if not _is_military_relevant(content):
+        return "not_military"
+    return None
+
+
 def _handle_wikipedia_200(person_name: str, data: dict, timeout: int) -> Optional[str]:
-    """Handle a 200 Wikipedia API response: extract content, preserve the photo
-    (image + license), cache, and fall back to the search API on a direct-title
-    miss. Extracted verbatim from search_wikipedia — the photo-preserve path
-    (_store_wikipedia_image) and BOTH cache_result writes are unchanged."""
+    """Handle a 200 Wikipedia API response: vet a direct-title page (surname + military
+    relevance), preserve its photo (image + license), cache it with its page metadata, and fall
+    back to the search API on a direct-title miss or rejection."""
     from src.utils.search_cache import cache_result
 
-    content = _extract_page_content(data)
-    # Store image + license + preserve the photo itself.
-    _store_wikipedia_image(person_name, data)
+    page = _extract_page(data) or {}
+    content = page.get("extract") or ""
+    title = str(page.get("title") or "")
     if content:
-        cache_result("wikipedia", person_name, content)
-        return content
-    # Direct title miss — try search API
+        reason = _direct_hit_rejection(person_name, title, content)
+        if reason is None:
+            _store_wikipedia_image(person_name, data)
+            meta = _record_wikipedia_page(person_name, data, "direct")
+            cache_result("wikipedia", person_name, _pack_wikipedia(meta, content))
+            return content
+        observe_warn_counted(
+            "enrich_biographies",
+            "wikipedia_direct_hit_rejected",
+            key=(reason,),
+            note="a direct-title Wikipedia page was not accepted as this person (name or "
+            "military check failed); the search fallback ran. If many, review the person's "
+            "name or add the right title",
+            person=person_name,
+            page_title=title,
+        )
+    # Direct title miss or rejection: try search API
     content = _search_wikipedia_fallback(person_name, timeout)
     from src.utils.search_cache import TRANSIENT
 
@@ -859,8 +1027,25 @@ def _handle_wikipedia_200(person_name: str, data: dict, timeout: int) -> Optiona
         # Unknown, not a miss: do NOT write NOT_FOUND (the next run would stamp not_found).
         _mark_transient_miss(person_name, "search_fallback")
         return None
-    cache_result("wikipedia", person_name, content)
+    with _bio_cache_lock:
+        page_meta = _wikipedia_pages.get(person_name)
+    if content:
+        cache_result(
+            "wikipedia", person_name, _pack_wikipedia(page_meta or {}, content)
+        )
+    else:
+        cache_result("wikipedia", person_name, content)
     return content
+
+
+# Provenance keys only this module sets (from the fetched page, never from Grok's JSON).
+_PRIVATE_SOURCE_KEYS = (
+    "_source_url",
+    "_page_title",
+    "_retrieved_at",
+    "_confidence",
+    "_confidence_basis",
+)
 
 
 def extract_biographical_data(
@@ -893,7 +1078,8 @@ def extract_biographical_data(
                 # Add source tracking
                 # Grok's JSON comes from untrusted page text: it may never set our private
                 # provenance keys (a "_source_url" there would become a citation)
-                result.pop("_source_url", None)
+                for private in _PRIVATE_SOURCE_KEYS:
+                    result.pop(private, None)
                 result["_source"] = source_name
                 return result
 
@@ -940,9 +1126,7 @@ def search_references(
                 ref, text, f"Grokipedia: {ref}", grok_client
             )
             if data:
-                page = _source_page_url(ref, "Grokipedia")
-                if page:
-                    data["_source_url"] = page
+                _attach_source_meta(data, ref, "Grokipedia")
                 enrichment_data.append(data)
                 continue
 
@@ -958,6 +1142,7 @@ def search_references(
                 ref, text, f"Wikipedia: {ref}", grok_client
             )
             if data:
+                _attach_source_meta(data, ref, "Wikipedia")
                 enrichment_data.append(data)
 
     return enrichment_data
@@ -1108,12 +1293,39 @@ def _search_and_enrich(
     if text:
         data = extract_biographical_data(person_name, text, source_name, grok_client)
         if data:
-            page = _source_page_url(person_name, source_name)
-            if page:
-                data["_source_url"] = page
+            _attach_source_meta(data, person_name, source_name)
             return _merge_enrichment(bio_profile, data)
 
     return False
+
+
+def _attach_source_meta(
+    data: Dict[str, Any], person_name: str, source_name: str
+) -> None:
+    """Stamp the page the text came from (URL, title, retrieved date, match confidence + basis)
+    onto the extracted data so _merge_enrichment can cite it."""
+    if source_name == "Wikipedia":
+        with _bio_cache_lock:
+            meta = _wikipedia_pages.get(person_name)
+        if not meta:
+            observe_warn_counted(
+                "enrich_biographies",
+                "wikipedia_text_without_page",
+                key=("no_page_recorded",),
+                note="Wikipedia text arrived with no recorded page, so its facts are "
+                "uncitable; check _record_wikipedia_page ran for this person's fetch path",
+                person=person_name,
+            )
+            return
+        data["_source_url"] = meta.get("url")
+        data["_page_title"] = meta.get("title")
+        data["_retrieved_at"] = meta.get("retrieved_at")
+        data["_confidence"] = meta.get("confidence")
+        data["_confidence_basis"] = meta.get("confidence_basis")
+        return
+    page = _source_page_url(person_name, source_name)
+    if page:
+        data["_source_url"] = page
 
 
 def _source_page_url(person_name: str, source_name: str) -> Optional[str]:
@@ -1570,37 +1782,66 @@ def _merge_family(bio_profile: Dict[str, Any], enrichment: Dict[str, Any]) -> bo
     return modified
 
 
+def _pop_source_provenance(enrichment: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove and validate the private provenance keys. Only a page URL this module builds
+    (Grokipedia article / Wikipedia permalink) is accepted; a missing/invalid confidence falls
+    back to the documented default with its basis recorded."""
+    page = enrichment.pop("_source_url", None)
+    if not (
+        isinstance(page, str) and page.startswith((_GROKIPEDIA_PAGE, _WIKI_PAGE_URL))
+    ):
+        page = None
+    confidence = enrichment.pop("_confidence", None)
+    basis = enrichment.pop("_confidence_basis", None)
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
+        confidence, basis = (
+            _DEFAULT_EXTERNAL_CONFIDENCE,
+            "default for an external source",
+        )
+    return {
+        "page": page,
+        "page_title": enrichment.pop("_page_title", None),
+        "retrieved_at": enrichment.pop("_retrieved_at", None),
+        "confidence": confidence,
+        "confidence_basis": basis,
+    }
+
+
 def _merge_enrichment(bio_profile: Dict[str, Any], enrichment: Dict[str, Any]) -> bool:
     """Merge enrichment data into biographical profile.
 
     Returns True if any new data was added.
     """
     source = enrichment.pop("_source", "Unknown")
-    # the exact page the facts came from (e.g. the Grokipedia article URL) - citation provenance;
-    # only a URL this module built is accepted
-    page = enrichment.pop("_source_url", None)
-    if not (isinstance(page, str) and page.startswith("https://grokipedia.com/page/")):
-        page = None
+    prov = _pop_source_provenance(enrichment)
 
-    # Merge different field types
+    before = copy.deepcopy(bio_profile)
     modified = _merge_simple_fields(bio_profile, enrichment)
     modified = _merge_list_fields(bio_profile, enrichment) or modified
     modified = _merge_family(bio_profile, enrichment) or modified
 
-    # Add source tracking if data was added
     if modified:
-        sources = bio_profile.get("biography_sources", [])
-        sources.append(
-            {
-                "source": source,
-                "page": page,
-                "confidence": 0.8,  # External sources get lower confidence
-                "fields_sourced": list(enrichment.keys()),
-            }
-        )
-        bio_profile["biography_sources"] = sources
+        entry: Dict[str, Any] = {
+            "source": source,
+            "page": prov["page"],
+            "confidence": prov["confidence"],
+            "confidence_basis": prov["confidence_basis"],
+            # only the keys that actually changed the record, not everything Grok returned
+            "fields_sourced": [
+                k for k in enrichment if bio_profile.get(k) != before.get(k)
+            ],
+        }
+        for key in ("page_title", "retrieved_at"):
+            if prov[key]:
+                entry[key] = prov[key]
+        bio_profile.setdefault("biography_sources", []).append(entry)
 
     return modified
+
+
+_DEFAULT_EXTERNAL_CONFIDENCE = (
+    0.8  # non-Wikipedia external sources: no match quality known
+)
 
 
 def _find_group_file(

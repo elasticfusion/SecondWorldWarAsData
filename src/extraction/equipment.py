@@ -2368,7 +2368,7 @@ def _extract_equipment_with_llm(
             event_id=(event_data.get("Event") or {}).get("EventID", ""),
             note="refine returned no usable classification; kept minimal present record",
         )
-    return _fix_invalid_ulids(refined)
+    return _fix_invalid_ulids(refined, skip_keys={_SETTLED_SE})
 
 
 def _extract_equipment_broad(
@@ -2463,6 +2463,13 @@ def _extract_equipment_broad_one(
     return _pin_all(items, se)
 
 
+# Private item keys: the sub-event an item was settled in, and (an unquoted item only) that
+# sub-event's paragraph numbers as refine CONTEXT. Never cited, never persisted:
+# ``_prepare_equipment_item`` pops both before the item is validated.
+_SETTLED_SE = "_settled_se"
+_CONTEXT_NUMS = "_context_nums"
+
+
 def _pin_all(items: List[Any], se: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Every answer item pinned to ``se`` (``_pin_to_sub_event``); the ones the text does not
     support dropped and counted."""
@@ -2502,7 +2509,14 @@ def _pin_to_sub_event(
         return item
     item = {**item, "paragraph_numbers": []}
     nums = settle_item(item, fulltext, "equipment", str(se.get("Sub-eventID", "")))
-    return item if nums is not None else None
+    if nums is None:
+        return None
+    if not item.get(
+        "paragraph_numbers"
+    ):  # unquoted: no citation, the window is context
+        item[_SETTLED_SE] = str(se.get("Sub-eventID", ""))
+        item[_CONTEXT_NUMS] = sorted(_sub_event_paragraphs(se))
+    return item
 
 
 def _build_extended_text(
@@ -2665,7 +2679,14 @@ def _refine_or_fallback(
         rec["paragraph_numbers"] = list(
             item.get("paragraph_numbers") or []
         )  # pinned ints
+        if item.get(_SETTLED_SE):
+            rec[_SETTLED_SE] = item[_SETTLED_SE]
         return rec
+
+
+def _context_nums(item: Dict[str, Any]) -> List[int]:
+    """The paragraphs of the window an unquoted item was settled in (refine context only)."""
+    return [n for n in item.get(_CONTEXT_NUMS) or [] if isinstance(n, int)]
 
 
 def _refine_equipment_item(
@@ -2683,7 +2704,8 @@ def _refine_equipment_item(
         item.get("paragraph_numbers"), scope="equipment.broad", subject=name
     )
     extended_text = _build_extended_text(event_data, paras)
-    out = _call_refine(name, original_text, extended_text, event_data, grok_client)
+    context = extended_text or _build_extended_text(event_data, _context_nums(item))
+    out = _call_refine(name, original_text, context, event_data, grok_client)
     rec = _unwrap_refined_record(out, name)
     # provenance: always carry both the tight anchor + the context window
     rec.setdefault("common_name", name)
@@ -2699,6 +2721,12 @@ def _refine_equipment_item(
             )
             or paras
         )
+    elif item.get(_SETTLED_SE):
+        rec["paragraph_numbers"] = (
+            []
+        )  # unquoted: numbers the model gives are not credited
+    if item.get(_SETTLED_SE):
+        rec[_SETTLED_SE] = item[_SETTLED_SE]
     _backfill_operating_country(rec, extended_text)
     return rec
 
@@ -2814,26 +2842,10 @@ def _equipment_cache_key(
     )
 
 
-def _find_sub_event(
+def _warn_sub_event_unmatched(
     event_data: Dict[str, Any], paragraph_numbers: List[int]
-) -> Dict[str, Any]:
-    """Find the sub-event matching the given paragraph numbers."""
-    from src.utils.paragraph_numbers import paragraph_number as _para_number
-
-    sub_events = event_data["Event"].get("Sub-events", [])
-    if not sub_events:
-        return {}
-    if not paragraph_numbers:
-        return sub_events[0]
-
-    # Match by paragraph number in fulltext keys
-    for se in sub_events:
-        fulltext = se.get("Sub-event_fulltext", {})
-        if isinstance(fulltext, dict):
-            for key in fulltext:
-                if _para_number(key) in paragraph_numbers:
-                    return se
-
+) -> None:
+    """No sub-event holds the item's paragraphs: counted, actionable."""
     observe_warn_counted(
         "equipment",
         "sub_event_unmatched",
@@ -2842,6 +2854,39 @@ def _find_sub_event(
         note="no sub-event holds the item's paragraphs (events left them out?): the mention was "
         "put on the FIRST sub-event - check events coverage",
     )
+
+
+def _find_sub_event(
+    event_data: Dict[str, Any],
+    paragraph_numbers: List[int],
+    settled_se: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Find the sub-event matching the given paragraph numbers; an item with no paragraphs
+    (unquoted) belongs to the sub-event it was settled in (``settled_se``)."""
+    from src.utils.paragraph_numbers import paragraph_number as _para_number
+
+    sub_events = event_data["Event"].get("Sub-events", [])
+    if not sub_events:
+        return {}
+    if not paragraph_numbers:
+        return next(
+            (
+                se
+                for se in sub_events
+                if settled_se and se.get("Sub-eventID") == settled_se
+            ),
+            sub_events[0],
+        )
+
+    # Match by paragraph number in fulltext keys
+    for se in sub_events:
+        fulltext = se.get("Sub-event_fulltext", {})
+        if isinstance(fulltext, dict) and any(
+            _para_number(key) in paragraph_numbers for key in fulltext
+        ):
+            return se
+
+    _warn_sub_event_unmatched(event_data, paragraph_numbers)
     return sub_events[0]
 
 
@@ -2855,9 +2900,10 @@ def _build_mention(
     dates_index: Dict[str, Dict[str, str]],
     output_root: Path,
     places_index: Optional[Dict[str, str]] = None,
+    settled_se: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build equipment mention with all metadata."""
-    sub_event = _find_sub_event(event_data, eq.paragraph_numbers)
+    sub_event = _find_sub_event(event_data, eq.paragraph_numbers, settled_se)
     mention_id = new_ulid()
     mention = {
         "MentionID": mention_id,
@@ -3171,6 +3217,10 @@ def _prepare_equipment_item(
     the canonical identity, re-check fields from the source. Writes nothing, so the items of a
     chapter can be prepared concurrently (and, on a batch collect pass, all queued at once).
     Returns (eq, mention, equipment_data) or None when the item is gated out."""
+    settled_se = eq_data.get(_SETTLED_SE)
+    eq_data = {
+        k: v for k, v in eq_data.items() if k not in (_SETTLED_SE, _CONTEXT_NUMS)
+    }
     eq = _validate_and_gate_equipment(eq_data)
     if eq is None:
         return None
@@ -3194,6 +3244,7 @@ def _prepare_equipment_item(
         dates_index,
         output_root,
         places_index,
+        settled_se,
     )
     equipment_data = _build_equipment_data(eq)
 

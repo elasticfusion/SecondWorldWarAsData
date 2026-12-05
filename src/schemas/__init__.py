@@ -48,10 +48,10 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "events": "2.26",
     "dates": "2.27",
     "places": "2.34",
-    "people": "2.29",
+    "people": "2.30",  # 2.30 biography_sources page_title/retrieved_at/confidence_basis
     "people_groups": "2.32",
     "equipment": "2.32",
-    "weather": "2.27",
+    "weather": "2.28",  # 2.28 quote_status/window on unquoted observations
     "logistics": "2.26",
     "casualties": "2.28",
     "maps": "2.31",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict

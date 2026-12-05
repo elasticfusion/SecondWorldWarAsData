@@ -16,6 +16,7 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
 import ecs_entrypoint as E
 from src.schemas import (
+    ENTITY_SCHEMA_VERSIONS,
     inject_metadata,
     needs_migration,
     entity_version,
@@ -27,7 +28,11 @@ CURRENT = entity_version("places")  # places' current version (not a pinned numb
 def test_entity_version_distinguishes_entities():
     # sanity: these differ, so a None-fallback (min) is demonstrably wrong for places
     assert entity_version("places") != entity_version(None)
-    assert entity_version("weather") == "2.27"
+    assert (
+        entity_version("weather")
+        == ENTITY_SCHEMA_VERSIONS["weather"]
+        != entity_version(None)
+    )
     assert (
         entity_version(None) == "2.26"
     )  # the MIN (map_features) — the old buggy fallback
