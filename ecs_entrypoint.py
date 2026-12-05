@@ -1013,8 +1013,8 @@ def _upload_file(
     s3, f: Path, key: str, dest: str, wait_s: Optional[float] = None
 ) -> bool:
     """Upload one file; False when it was not (a shared record unchanged since this task
-    downloaded it). A shared entity record (a person, unit, place, equipment or bibliography
-    record, or a directory's index) goes through ``shared_record_upload``: one writer at a time,
+    downloaded it, or one that could not be merged and was quarantined). A shared entity
+    record (a person, unit, place, equipment or bibliography record, or a directory's index) goes through ``shared_record_upload``: one writer at a time,
     and another task's change to it is merged, never overwritten (D27). Everything else is a plain
     upload. Raises ``RecordLockTimeout`` (alerted) when another writer held the record's lock for
     ``wait_s`` (default ``record_lock.WAIT_SECONDS``)."""
@@ -1039,9 +1039,22 @@ def _upload_file(
         return True
     if _is_unchanged_download(key, f):
         return False
-    sru.upload_record(
+    outcome = sru.upload_record(
         s3, BUCKET, _cache_table(), f, key, _synced_etag, _base_root(), wait_s
     )
+    if outcome == "quarantined":
+        # the stored copy was kept and this task's copy is held (alerted by the upload): it is
+        # NOT uploaded, so it is neither counted nor logged as uploaded
+        observe_warn_counted(
+            "sync",
+            "record_quarantined",
+            key=("record_quarantined",),
+            note="a shared record could not be merged with the stored copy, so this task's copy "
+            "is held under the quarantine prefix and not uploaded; resolve the held copy as the "
+            "record_lock alert describes",
+            record=key,
+        )
+        return False
     return True
 
 
@@ -4044,7 +4057,10 @@ def _phase3_durable_referential_fix() -> _PostSyncCheck:
     return _PostSyncCheck(refreshed, validated=True)
 
 
-QUARANTINE_CATEGORY = "phase3-validation"
+from src.ingestion.review_reject import (  # noqa: E402
+    QUARANTINE_CATEGORY,
+)
+
 QUARANTINE_MAX_FAILURES = (
     200  # FAIL lines kept in the review record (the count is always kept)
 )
@@ -4141,7 +4157,9 @@ def _write_quarantine_record(
     )
 
 
-RECORD_QUARANTINE_CATEGORY = "phase3-records"
+from src.ingestion.review_reject import (  # noqa: E402
+    RECORD_QUARANTINE_CATEGORY,
+)
 
 
 def _quarantine_records(check: _PostSyncCheck) -> None:

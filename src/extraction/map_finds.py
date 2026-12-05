@@ -280,6 +280,8 @@ def apply_approved(output_dir: Path, ext_config: Optional[Dict[str, Any]]) -> in
         return 0
     output_dir.mkdir(parents=True, exist_ok=True)
     known = _known(output_dir)
+    if known is None:
+        return 0
     approved = [d for d in (_approved_draft(e) for e in events) if d is not None]
     written = sum(
         _import_one(output_dir, e, d, ext_config or {}, known) for e, d in approved
@@ -294,20 +296,35 @@ def apply_approved(output_dir: Path, ext_config: Optional[Dict[str, Any]]) -> in
     return written
 
 
-def _known(output_dir: Path) -> Set[str]:
-    """The MapIDs and source URLs of the map records written already (read once per run)."""
+def _known(output_dir: Path) -> Optional[Set[str]]:
+    """The MapIDs and source URLs of the map records written already (read once per run), or None
+    when a record cannot be read: the known set is then UNKNOWN (an unreadable record may be the
+    very map a find would import again), never guessed as "not present"."""
     import json
 
     out: Set[str] = set()
-    for f in output_dir.glob("*.json"):
+    unreadable = []
+    for f in sorted(output_dir.glob("*.json")):
         try:
             rec = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            unreadable.append(f.name)
             continue
         if isinstance(rec, dict):
             out.update(
                 str(rec.get(k)) for k in ("MapID", "external_source_url") if rec.get(k)
             )
+    if unreadable:
+        observe_error(
+            "map_finds",
+            "known_maps_unreadable",
+            unreadable=len(unreadable),
+            first=unreadable[0],
+            note="approved map finds are not imported this run because a map record cannot be "
+            "read, so a find could be imported twice; repair or restore that file (first=), "
+            "then re-run",
+        )
+        return None
     return out
 
 

@@ -267,3 +267,13 @@ def test_content_hash_transient_error_failopen(monkeypatch):
 
     monkeypatch.setattr(FR, "_resolve_table", lambda _fp: _T())
     assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is True
+
+
+@pytest.fixture(autouse=True)
+def _finds_are_still_affirmed_at_upload(monkeypatch):
+    """batch_submit re-reads each find's status before its upload; these stub finds live in no
+    store, so the re-read says they are still affirmed (tests of the re-read: test_lwmXD_*).
+    """
+    from src.enrichment import fetch_review
+
+    monkeypatch.setattr(fetch_review, "_read_status", lambda fid: "affirmed")

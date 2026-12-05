@@ -102,6 +102,11 @@ def _stored(s3):
     return json.loads(s3.get_object(Bucket=BUCKET, Key=KEY)["Body"].read())
 
 
+def _held(s3):
+    resp = s3.list_objects_v2(Bucket=BUCKET, Prefix=sru.QUARANTINE_PREFIX)
+    return [o["Key"] for o in resp.get("Contents", [])]
+
+
 # --- the merge rules ------------------------------------------------------------------------
 
 
@@ -377,15 +382,16 @@ def test_simultaneous_uploads_lose_nothing(aws, tmp_path):
     assert table.scan()["Items"] == []  # every lock released
 
 
-def test_a_stored_record_that_is_not_an_object_is_replaced_with_an_error(
+def test_a_stored_record_that_is_not_an_object_is_kept_and_the_local_copy_held(
     aws, tmp_path, caplog
 ):
     s3, table = aws
     s3.put_object(Bucket=BUCKET, Key=KEY, Body=b"[1]")
     a = Task(tmp_path, "a", s3).new(_person())
-    assert a.upload(table) == "replaced"
+    assert a.upload(table) == "quarantined"
     assert "record_lock.not_mergeable status=error" in caplog.text
-    assert _stored(s3)["PersonID"] == PID
+    assert s3.get_object(Bucket=BUCKET, Key=KEY)["Body"].read() == b"[1]"
+    assert len(_held(s3)) == 1
 
 
 def test_two_different_entities_on_one_file_name_are_alerted_and_not_fused(
@@ -396,11 +402,16 @@ def test_two_different_entities_on_one_file_name_are_alerted_and_not_fused(
     other = _person(_mention("B", "two"))
     other["PersonID"] = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
     b = Task(tmp_path, "b", s3).new(other)
-    assert b.upload(table) == "replaced"
+    assert b.upload(table) == "quarantined"
     assert "record_lock.key_collision status=error" in caplog.text
-    assert len(_stored(s3)["event_mentions"]) == 1 and _stored(s3)["PersonID"].endswith(
-        "FAW"
-    )
+    assert _stored(s3)["PersonID"] == PID  # the stored record is kept
+    held = _held(s3)
+    assert len(held) == 1 and held[0].startswith(sru.QUARANTINE_PREFIX + KEY)
+    kept = json.loads(s3.get_object(Bucket=BUCKET, Key=held[0])["Body"].read())
+    assert kept["PersonID"].endswith("FAW")
+    assert (
+        b.upload(table) == "quarantined" and len(_held(s3)) == 1
+    )  # same copy, one object
 
 
 # --- the lock -------------------------------------------------------------------------------
@@ -667,15 +678,16 @@ def test_a_large_string_list_merges_quickly():
     assert merged["a"][-2:] == ["s", "o"]
 
 
-def test_two_records_too_big_to_merge_are_alerted_and_replaced(
+def test_two_records_too_big_to_merge_are_alerted_and_held(
     aws, tmp_path, monkeypatch, caplog
 ):
     s3, table = aws
     _put(s3, _person(_mention("A", "one")))
     monkeypatch.setattr(sru, "MAX_MERGE_BYTES", 10)
     b = Task(tmp_path, "b", s3).new(_person(_mention("B", "two")))
-    assert b.upload(table) == "replaced"
+    assert b.upload(table) == "quarantined"
     assert "record_lock.not_mergeable status=error" in caplog.text
+    assert len(_stored(s3)["event_mentions"]) == 1 and len(_held(s3)) == 1
 
 
 def test_an_unlocked_upload_is_alerted_once(aws, ee, tmp_path, monkeypatch, caplog):

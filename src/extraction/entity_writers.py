@@ -32,6 +32,7 @@ MAX_CREATED_PER_RUN = 1000
 # a date_start the dates extractor writes: ISO (partial) or a season / early-mid-late form
 _DATE_START = re.compile(r"[0-9A-Za-z][0-9A-Za-z \-/]{0,39}")
 _created: Dict[str, int] = {}
+_cap_alerted: set = set()
 _created_lock = threading.Lock()
 
 
@@ -52,33 +53,43 @@ def _usable_name(name: Any) -> str:
     return text
 
 
-def _count_creation(entity: str, created: bool) -> None:
-    """Count a record this process creates; past MAX_CREATED_PER_RUN refuse more, loudly."""
-    if not created:
-        return
+def _check_cap(entity: str) -> None:
+    """Refuse (ValueError) a creation once MAX_CREATED_PER_RUN records of ``entity`` exist; the
+    first refusal alerts. Call before creating and OUTSIDE any index lock (the alert is an SNS
+    publish)."""
     with _created_lock:
-        n = _created.get(entity, 0) + 1
-        _created[entity] = n
-    if n == MAX_CREATED_PER_RUN + 1:
+        n = _created.get(entity, 0)
+        first = n >= MAX_CREATED_PER_RUN and entity not in _cap_alerted
+        if first:
+            _cap_alerted.add(entity)
+    if n < MAX_CREATED_PER_RUN:
+        return
+    if first:
         from src.utils.observe import observe_error
 
         observe_error(
             "entity_writers",
             "creation_cap",
             note=(
-                f"More than {MAX_CREATED_PER_RUN} new {entity} records were created through the "
+                f"{MAX_CREATED_PER_RUN} new {entity} records were created through the "
                 "shared writers in one run - far more than one document names. Further creations "
                 "are refused; check which step is creating them (the task log) before re-running"
             ),
             entity=entity,
         )
-    if n > MAX_CREATED_PER_RUN:
-        raise ValueError(f"{entity} creation cap ({MAX_CREATED_PER_RUN}) reached")
+    raise ValueError(f"{entity} creation cap ({MAX_CREATED_PER_RUN}) reached")
+
+
+def _count_created(entity: str) -> None:
+    """Count a record this process actually created (call after the write succeeded)."""
+    with _created_lock:
+        _created[entity] = _created.get(entity, 0) + 1
 
 
 def reset_creation_counts() -> None:
     with _created_lock:
         _created.clear()
+        _cap_alerted.clear()
 
 
 def find_or_create_place(
@@ -97,8 +108,12 @@ def find_or_create_place(
     clean = _usable_name(name)
     places_dir.mkdir(parents=True, exist_ok=True)
     known = clean.lower() in load_json_index_keys(places_dir / "index.json")
-    _count_creation("places", not known)
-    return _find_or_create_place(clean, _usable_place_mention(mention), places_dir, {})
+    if not known:
+        _check_cap("places")
+    path = _find_or_create_place(clean, _usable_place_mention(mention), places_dir, {})
+    if not known:
+        _count_created("places")
+    return path
 
 
 def _short_text(v: Any, limit: int) -> bool:
@@ -138,26 +153,45 @@ def find_or_create_date(mention: Dict[str, Any], dates_dir: Path) -> Path:
     is released (the Phase 2 extractor keeps its index in memory for one chapter; this entry point
     may run beside it). Raises ValueError for an unusable mention or past the creation cap;
     RuntimeError when the schema guard refuses the new record."""
-    from src.extraction.dates import _find_or_create_date, _normalize_date_key
-    from src.utils.file_lock import locked_json
+    from src.extraction.dates import _normalize_date_key
 
     m = _usable_date_mention(mention)
     dates_dir.mkdir(parents=True, exist_ok=True)
     key = _normalize_date_key(
         m["date_start"], m.get("time_start"), m.get("date_end"), m.get("time_end")
     )
-    with locked_json(dates_dir / "index.json") as (disk_index, save):
+    from src.utils.entity_records import load_json_index_keys
+
+    known = key in load_json_index_keys(dates_dir / "index.json")
+    if not known:
+        _check_cap("dates")  # before the lock: its alert is an SNS publish
+    path, created = _find_or_create_date_locked(m, key, dates_dir)
+    if created:
+        _count_created("dates")  # outside the lock, only once the record exists
+    return path
+
+
+def _find_or_create_date_locked(
+    m: Dict[str, Any], key: str, dates_dir: Path
+) -> "tuple[Path, bool]":
+    """(path, created) decided under the ``dates/index.json`` lock. No alert is raised inside the
+    lock: the creation cap is checked (and alerted) by ``_check_cap`` BEFORE it is taken.
+    """
+    from src.extraction.dates import _find_or_create_date
+    from src.utils.file_lock import locked_json
+
+    index_file = dates_dir / "index.json"
+    with locked_json(index_file) as (disk_index, save):
         existing = disk_index.get(key)
         if existing and (dates_dir / existing).exists():
-            return dates_dir / existing
-        _count_creation("dates", True)
+            return dates_dir / existing, False
         disk_index.pop(key, None)  # a stale entry for a file that is gone is recreated
         path = _find_or_create_date(m, dates_dir, disk_index)
         if not path.exists():  # the schema guard refused it: never index a missing file
             disk_index.pop(key, None)
             raise RuntimeError(f"date record for {m['date_start']!r} was refused")
         save(disk_index)
-        return path
+        return path, True
 
 
 def _usable_date_mention(mention: Any) -> Dict[str, Any]:
@@ -207,12 +241,15 @@ def find_or_create_group(
     if not name_key:
         raise ValueError("a group name needs at least one letter or digit")
     known = name_key in load_json_index_keys(groups_dir / "index.json")
-    _count_creation("people_groups", not known)
     if not known:
+        _check_cap("people_groups")
         _enrich_new_group(record)
-    return _save_group(
+    saved = _save_group(
         groups_dir, groups_dir / "index.json", record, book, author, series
     )
+    if saved is not None and not known:
+        _count_created("people_groups")
+    return saved
 
 
 def _enrich_new_group(record: Dict[str, Any]) -> None:

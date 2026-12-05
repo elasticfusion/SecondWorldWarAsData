@@ -249,51 +249,145 @@ def _status_not_stored(e: BaseException, status: str) -> None:
     )
 
 
-def _set_status_local(fp: Any, fetch_event_id: str, status: str) -> bool:
-    """Local JSONL: rewrite the matching line in place."""
+def _allowed_transitions(fp: Any) -> Dict[str, frozenset]:
+    """The review_status moves a reviewer/bridge may make: pending is decided (affirmed or
+    rejected), an affirmed find is submitted (or rejected after all), a rejected find may be
+    reconsidered, and SUBMITTED is terminal (the page is already in ingestion)."""
+    return {
+        fp.PENDING: frozenset({fp.AFFIRMED, fp.REJECTED}),
+        fp.AFFIRMED: frozenset({fp.SUBMITTED, fp.REJECTED}),
+        fp.REJECTED: frozenset({fp.AFFIRMED}),
+        fp.SUBMITTED: frozenset(),
+    }
+
+
+def _transition(fp: Any, rec: Dict[str, Any], fetch_event_id: str, status: str) -> str:
+    """Check ``rec``'s move to ``status``: "same" (already there: nothing to write, a retry is
+    idempotent), "ok", or "illegal" (alerted: the find keeps its status)."""
+    old = rec.get("review_status")
+    if old == status:
+        return "same"
+    if status in _allowed_transitions(fp).get(str(old), frozenset()):
+        return "ok"
+    observe_error(
+        "fetch_review",
+        "illegal_transition",
+        fetch_event_id=str(fetch_event_id)[:40],
+        old_status=str(old),
+        new_status=status,
+        note="the review decision was refused because the find's status cannot move that way "
+        "(pending->affirmed/rejected, affirmed->submitted/rejected, rejected->affirmed). "
+        "Reload the review page; if the status looks wrong, fix the find's review_status by hand",
+    )
+    return "illegal"
+
+
+def _write_lines_atomic(path: Path, lines: List[str]) -> None:
+    """Replace ``path`` with ``lines`` crash-atomically (``file_lock.atomic_write_bytes``). That
+    helper makes a 0600 temp file, so the old file's mode is kept (0644 when there is none).
+    """
+    from src.utils.file_lock import atomic_write_bytes
+
+    atomic_write_bytes(
+        path, ("\n".join(lines) + "\n").encode("utf-8")
+    )  # keeps the file mode
+
+
+def _set_status_file(fp: Any, jf: Path, fetch_event_id: str, status: str) -> bool:
+    """One JSONL file, under its exclusive lock: re-read, check the transition, rewrite
+    atomically. True when the find is in this file and now has ``status``."""
     import json
 
+    from src.utils.file_lock import _exclusive
+
+    with _exclusive(jf):
+        out: List[str] = []
+        found = changed = False
+        for line in jf.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("fetch_event_id") == fetch_event_id:
+                verdict = _transition(fp, rec, fetch_event_id, status)
+                if verdict == "illegal":
+                    return False
+                found = True
+                if verdict == "ok":
+                    rec["review_status"] = status
+                    changed = True
+            out.append(json.dumps(rec))
+        if changed:
+            _write_lines_atomic(jf, out)
+        return found
+
+
+def _set_status_local(fp: Any, fetch_event_id: str, status: str) -> bool:
+    """Local JSONL: rewrite the matching line in place (locked, atomic)."""
     d: Path = fp._LOCAL_DIR  # noqa: SLF001
     if not d.exists():
         return False
     updated = False
     for jf in d.glob("*.jsonl"):
-        lines = jf.read_text(encoding="utf-8").splitlines()
-        out = []
-        changed = False
-        for line in lines:
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            if rec.get("fetch_event_id") == fetch_event_id:
-                rec["review_status"] = status
-                changed = True
-            out.append(json.dumps(rec))
-        if changed:
-            jf.write_text("\n".join(out) + "\n", encoding="utf-8")
-            updated = True
+        updated = _set_status_file(fp, jf, fetch_event_id, status) or updated
     return updated
 
 
-def set_review_status(fetch_event_id: str, status: str) -> bool:
-    """Persist a reviewer's decision (affirmed/rejected) onto a stored fetch-provenance event.
-    DynamoDB in AWS mode (overwrite the item), else rewrite the local JSONL line. Fail-safe.
-    """
+_STATUS_ATTEMPTS = (
+    3  # re-reads after a lost race before the decision is reported as not stored
+)
+
+
+def _set_status_dynamo(table: Any, fp: Any, fetch_event_id: str, status: str) -> bool:
+    """DynamoDB: ``update_item SET response`` guarded by the response read (a lost race re-reads
+    and decides again, never overwrites). Only ``response`` is touched: the item's other
+    attributes (ttl) are kept."""
     import json
 
+    key = f"{fp._KEY_PREFIX}{fetch_event_id}"  # noqa: SLF001
+    for _ in range(_STATUS_ATTEMPTS):
+        item = table.get_item(Key={"cache_key": key}).get("Item")
+        if not item:
+            return False
+        old_raw = item.get("response", "{}")
+        rec = json.loads(old_raw)
+        verdict = _transition(fp, rec, fetch_event_id, status)
+        if verdict != "ok":
+            return verdict == "same"
+        rec["review_status"] = status
+        try:
+            table.update_item(
+                Key={"cache_key": key},
+                UpdateExpression="SET #r = :new",
+                ConditionExpression="#r = :old",
+                ExpressionAttributeNames={"#r": "response"},
+                ExpressionAttributeValues={":new": json.dumps(rec), ":old": old_raw},
+            )
+            return True
+        except Exception as e:  # noqa: BLE001
+            if not condition_failed(e):
+                raise
+    observe_error(
+        "fetch_review",
+        "status_race_lost",
+        fetch_event_id=str(fetch_event_id)[:40],
+        new_status=status,
+        note="another reviewer changed this find at the same time on every attempt, so the "
+        "decision was not stored. Reload the review page and decide again",
+    )
+    return False
+
+
+def set_review_status(fetch_event_id: str, status: str) -> bool:
+    """Persist a reviewer's decision onto a stored fetch-provenance event, only along an allowed
+    transition (see ``_allowed_transitions``; repeating the current status is a no-op True).
+    DynamoDB in AWS mode (conditional ``update_item``), else the local JSONL (locked, atomic).
+    Fail-safe: False when not stored."""
     from src.utils import fetch_provenance as fp
 
     try:
         table = _resolve_table(fp)  # env-aware (Lambda CACHE_TABLE) or config-driven
         if table is not None:
-            key = f"{fp._KEY_PREFIX}{fetch_event_id}"  # noqa: SLF001
-            item = table.get_item(Key={"cache_key": key}).get("Item")
-            if not item:
-                return False
-            rec = json.loads(item.get("response", "{}"))
-            rec["review_status"] = status
-            table.put_item(Item={"cache_key": key, "response": json.dumps(rec)})
-            return True
+            return _set_status_dynamo(table, fp, fetch_event_id, status)
         return _set_status_local(fp, fetch_event_id, status)
     except ReviewStoreUnavailable:
         return False  # alerted in _resolve_table
@@ -642,6 +736,84 @@ def claimed_content(digest: str, source_id: str) -> Iterator[bool]:
         raise
 
 
+def _read_status(fetch_event_id: str) -> Optional[str]:
+    """The find's CURRENT review_status (one DynamoDB get / a local scan), or None when it cannot
+    be read (alerted by the callers' paths; never treated as an answer)."""
+    import json
+
+    from src.utils import fetch_provenance as fp
+
+    try:
+        table = _resolve_table(fp)
+        if table is None:
+            events, _ = _load_events_local(fp)
+            for e in events:
+                if e.get("fetch_event_id") == fetch_event_id:
+                    return e.get("review_status")
+            return None
+        item = table.get_item(
+            Key={"cache_key": f"{fp._KEY_PREFIX}{fetch_event_id}"}  # noqa: SLF001
+        ).get("Item")
+        return json.loads(item["response"]).get("review_status") if item else None
+    except Exception:  # noqa: BLE001 - unreadable = unknown, the find is deferred
+        return None
+
+
+def _still_affirmed(fid: str, fp: Any, result: Dict[str, Any]) -> bool:
+    """Re-read the status right before the upload: a find a reviewer rejected since the batch was
+    listed is skipped (counted ``withdrawn``), an unreadable one is deferred to the next batch.
+    """
+    from src.utils.url_hygiene import scrub
+
+    cur = _read_status(fid)
+    if cur == fp.AFFIRMED:
+        return True
+    if cur is None:
+        observe_warn_counted(
+            "fetch_review",
+            "status_unreadable",
+            key=("pre_upload",),
+            fetch_event_id=scrub(str(fid))[:40],
+            note="the find's status could not be re-read before upload, so it was not "
+            "uploaded (it stays approved and is tried next batch); check cache-table access",
+        )
+        result["skipped"] += 1
+    else:
+        observe(
+            "fetch_find",
+            "batch_submit.withdrawn",
+            status="ok",
+            fetch_event_id=fid,
+            review_status=str(cur),
+            note="no longer approved since the batch was listed; not uploaded",
+        )
+        result["withdrawn"] = result.get("withdrawn", 0) + 1
+    return False
+
+
+def _alert_rejected_after_upload(
+    fid: str, key: str, fp: Any, result: Dict[str, Any]
+) -> bool:
+    """The SUBMITTED move failed: if the find was rejected after the upload, alert ONCE with the
+    uploaded key (the operator removes it). It is already REJECTED, so no later batch lists it.
+    """
+    from src.utils.url_hygiene import scrub
+
+    if _read_status(fid) != fp.REJECTED:
+        return False
+    observe_error(
+        "fetch_review",
+        "rejected_after_upload",
+        fetch_event_id=scrub(str(fid))[:40],
+        key=key,
+        note=f"a reviewer rejected this find while it was being uploaded; the page is already "
+        f"at {key} in the data bucket. Delete that object (or let it ingest and reject the "
+        "source) - the find will not be listed again",
+    )
+    result["withdrawn"] = result.get("withdrawn", 0) + 1
+    return True
+
+
 def _submit_one_find(
     find: Dict[str, Any], client: Any, bucket: str, result: Dict[str, Any]
 ) -> None:
@@ -659,6 +831,8 @@ def _submit_one_find(
         _submit_download(find, client, bucket, result)
         return
     try:
+        if not _still_affirmed(fid, fp, result):
+            return
         body = _find_content_bytes(find)
         digest = sha256_tagged(body)
         # (a) GLOBAL exact-content dedup across all sources/domains/titles; a failed upload
@@ -691,7 +865,7 @@ def _submit_one_find(
         if set_review_status(fid, fp.SUBMITTED):
             result["submitted"] += 1
             result["source_ids"].append(source_id)
-        else:
+        elif not _alert_rejected_after_upload(fid, key, fp, result):
             observe_warn_counted(
                 "fetch_review",
                 "submitted_unconfirmed",

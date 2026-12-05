@@ -106,3 +106,13 @@ def test_a_claim_that_errored_is_never_released(monkeypatch):
             assert new  # proceed: dedup never blocks a real submit
             raise RuntimeError("S3 down")
     t.delete_item.assert_not_called()
+
+
+@pytest.fixture(autouse=True)
+def _finds_are_still_affirmed_at_upload(monkeypatch):
+    """batch_submit re-reads each find's status before its upload; these stub finds live in no
+    store, so the re-read says they are still affirmed (tests of the re-read: test_lwmXD_*).
+    """
+    from src.enrichment import fetch_review
+
+    monkeypatch.setattr(fetch_review, "_read_status", lambda fid: "affirmed")

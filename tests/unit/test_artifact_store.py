@@ -49,7 +49,12 @@ def test_store_master_writes_original_and_manifest(tmp_path):
 
 def test_store_master_sanitizes_segments(tmp_path):
     m = artifact_store.store_master(
-        b"x", source="../evil", artifact_id="a/b/c", filename="x.jpg", root=tmp_path
+        b"x",
+        source="../evil",
+        artifact_id="a/b/c",
+        filename="x.jpg",
+        provenance={"url": "u"},
+        root=tmp_path,
     )
     assert m is not None
     # no path traversal — stays under tmp_path

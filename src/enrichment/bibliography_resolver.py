@@ -3670,13 +3670,51 @@ def _account_bib_status(stats: Dict[str, int], status: str, was_deduped: bool) -
     )
 
 
+def _reread_for_queue(f: Path) -> Optional[Dict[str, Any]]:
+    """The record as written, for its review-queue entry; None when it vanished (a concurrent
+    delete/relocate) or is unreadable. Never aborts the run loop: unreadable is alerted by
+    json_io, a vanished file is counted (it is retried next run if it still exists)."""
+    from src.utils import json_io
+
+    data = json_io.read_json(
+        f,
+        default=None,
+        on_corrupt=json_io.ALERT,
+        scope="bib",
+        note=f"{f.name} cannot be read for the review queue, so it was not queued; restore it "
+        "from S3 (versioned bucket) or delete it so it is rebuilt, then re-run the step",
+    )
+    if not isinstance(data, dict):
+        observe_warn_counted(
+            "bib",
+            "queue_reread_missing",
+            key=("missing_or_unreadable",),
+            note="a bibliography record vanished or was unreadable before it could be queued for "
+            "review; check whether another process moved it (relocated/bibliography/), else "
+            "re-run so it is searched and queued",
+            file=f.name,
+        )
+        return None
+    return data
+
+
+def _queue_for_review(f: Path, stats: Dict, review_queue: List) -> None:
+    """Queue the unresolved citation for a human (skipped, alerted, when its file is unreadable)."""
+    data = _reread_for_queue(f)
+    if data is not None:
+        review_queue.append(_queue_entry(f.name, data))
+        stats["queued"] += 1
+
+
 def _queue_if_outage_capped(f, stats: Dict, review_queue: List) -> None:
     """A citation whose search sources were down in BACKEND_DOWN_RUN_CAP runs (each within 30 days
     of the last) goes to a human now. It is still retried each run (resumable)."""
     runs = _count_outage_run(f.name)
     if runs < BACKEND_DOWN_RUN_CAP:
         return
-    data = json.loads(f.read_text(encoding="utf-8"))
+    data = _reread_for_queue(f)
+    if data is None:
+        return
     entry = _queue_entry(f.name, data)
     entry["reason"] = (
         f"its search sources were unavailable in {runs} runs - check the OBSERV "
@@ -3744,9 +3782,7 @@ def _resolve_one_bib_file(
         _queue_if_outage_capped(f, stats, review_queue)
     if _account_bib_status(stats, status, was_deduped):
         # Real citation, unresolved online → human disposition.
-        data = json.loads(f.read_text(encoding="utf-8"))
-        review_queue.append(_queue_entry(f.name, data))
-        stats["queued"] += 1
+        _queue_for_review(f, stats, review_queue)
 
 
 def _operator_rows_config(config: Dict) -> None:

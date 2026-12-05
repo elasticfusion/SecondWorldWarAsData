@@ -156,7 +156,7 @@ class _SerializedStorage:
     """Storage wrapper that serializes access per PATH, so the bounded-parallel enrichment workers
     (bio_enrich_parallel) cannot interleave on one key. The shared keys are the content-addressed
     preserved pages (``award_sources/<source>/<sha>.<ext>``: two persons citing one page) and the
-    day-keyed error records (``award_sourcing_errors/<person>/<award>-<date>.json``). ``exists``,
+    day-keyed error records (``award_sourcing_errors/<person>/<award>-<date>-<hash>.json``, the hash of the (source, error type) pairs). ``exists``,
     ``write_bytes`` and ``write_json`` each take the path's lock on their own, so two writes to one
     path never interleave their bytes and ``exists`` never sees a half-written file. Any other
     method (reads) passes through unlocked. ``exists`` then ``write_bytes`` (preserve_page) is NOT

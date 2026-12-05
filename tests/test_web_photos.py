@@ -1028,7 +1028,7 @@ def test_an_infected_upload_is_still_quarantined_and_reviewed(monkeypatch):
 
     moved, reviewed = [], []
     monkeypatch.setattr(
-        av_scan, "_move_key", lambda c, b, src, dst: moved.append(dst) or True
+        av_scan, "_move_infected", lambda c, b, src, dst, sig: moved.append(dst) or True
     )
     monkeypatch.setattr(av_scan, "_submitter_identity", lambda *a: "")
     monkeypatch.setattr(
@@ -1179,7 +1179,7 @@ def test_anything_not_fetched_from_the_web_is_quarantined_not_deleted(monkeypatc
 
     moved = []
     monkeypatch.setattr(
-        av_scan, "_move_key", lambda c, b, s, d: moved.append(d) or True
+        av_scan, "_move_infected", lambda c, b, s, d, sig: moved.append(d) or True
     )
     monkeypatch.setattr(av_scan, "_submitter_identity", lambda *a: "")
     monkeypatch.setattr(av_scan, "reject_to_review", lambda *a, **k: None)

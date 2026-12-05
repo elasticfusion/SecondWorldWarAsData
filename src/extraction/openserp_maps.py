@@ -658,6 +658,9 @@ def _check_duplicate_map(url: str, output_dir: Path) -> bool:
     return False
 
 
+_MAP_IMAGE_EXTS = ("jpg", "jpeg", "png", "gif", "tif", "tiff")
+
+
 def _download_map_image(
     url: str,
     map_id: str,
@@ -672,7 +675,7 @@ def _download_map_image(
     re-extracted map_images[0], which could be a different/unverified image on the page). Only
     re-extract (and take the first) when no approved url is threaded (back-compat)."""
     try:
-        from src.extraction.images import fetch_image_bytes
+        from src.extraction.map_common import download_map_image
 
         storage_dir = Path(image_storage_path)
         storage_dir.mkdir(parents=True, exist_ok=True)
@@ -698,20 +701,14 @@ def _download_map_image(
                 return False, None
             img_url = map_images[0]["url"]
 
-        # SSRF-safe image fetch (clean_url + resolved-host + no-redirect + size/content checks).
-        img_bytes, ext = fetch_image_bytes(img_url)
-        if not img_bytes:
+        # the one shared SSRF-safe, atomic download (map_common.download_map_image)
+        saved, _ext = download_map_image(
+            img_url, map_id, storage_dir, allowed_exts=_MAP_IMAGE_EXTS
+        )
+        if not saved:
             return False, None
-        ext = (ext or "jpg").lstrip(".")
-        if ext not in ["jpg", "jpeg", "png", "gif", "tif", "tiff"]:
-            ext = "jpg"
-
-        image_filename = f"{map_id}.{ext}"
-        image_file_path = storage_dir / image_filename
-        image_file_path.write_bytes(img_bytes)
-
-        logger.info(f"   💾 Saved image: {image_filename}")
-        return True, str(image_file_path)
+        logger.info(f"   💾 Saved image: {Path(saved).name}")
+        return True, saved
 
     except Exception as e:
         logger.warning(f"   ⚠️  Failed to download image: {e}")
