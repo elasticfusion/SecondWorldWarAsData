@@ -46,7 +46,8 @@ def _source_award_citations(person_data: Dict[str, Any]) -> None:
     if not _award_citations_enabled():
         return
     try:
-        from src.enrichment.award_registry import make_selector
+        from src.enrichment.award_hall_of_valor import reverify_person_citations
+        from src.enrichment.award_registry import make_selector, sources_for
         from src.enrichment.award_sources import (
             enrich_person_awards,
             should_source_awards,
@@ -55,6 +56,9 @@ def _source_award_citations(person_data: Dict[str, Any]) -> None:
         if not should_source_awards(person_data):
             return
         storage = _award_storage()
+        # Older Hall of Valor citations (first-initial rule) are re-verified BEFORE sourcing, so a
+        # removed one is re-sourced with the full-name rule in this same pass.
+        reverify_person_citations(person_data, sources_for("USA", storage=storage))
         selector = make_selector(storage=storage)
         n = enrich_person_awards(person_data, selector)
         if n:

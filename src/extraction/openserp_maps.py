@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
@@ -31,12 +32,120 @@ USER_AGENT = BROWSER_USER_AGENT
 logger = logging.getLogger(__name__)
 
 
+_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
+_US_GOVERNMENT_DOMAINS = ("gov", "mil")
+# Used only when config/shared_hosting_domains.yaml is unusable. Fail-safe direction: an empty list
+# would let a licence link climb to blogspot.com and a hostile page vouch for the whole host, so
+# the biggest hosts stay hard-coded as a floor.
+_FALLBACK_GOVERNMENT_DOMAINS = {
+    "gov": "United States (TLD)",
+    "mil": "United States military (TLD)",
+}  # fmt: skip (law, not policy: the US floor)
+_FALLBACK_SHARED_HOSTS = ("blogspot.com", "github.io", "github.com", "wordpress.com", "sites.google.com")  # fmt: skip
+
+
+@lru_cache(maxsize=None)
+def _load_domain_table(filename: str, mapping: bool = False) -> Any:
+    """``domains`` of ``config/<filename>`` (yaml.safe_load), read once per process: a list of str,
+    or with ``mapping`` a dict str -> str. ``None`` plus one alert when the file is missing,
+    unreadable, has no ``domains`` or they have the wrong shape."""
+    import yaml
+
+    from src.utils.observe import observe_error
+
+    path = _CONFIG_DIR / filename
+    try:
+        domains = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get(
+            "domains"
+        )
+        if not domains:
+            problem = "no 'domains' entries"
+        elif _domains_shape_ok(domains, mapping):
+            return _normalised(domains)
+        else:
+            problem = "'domains' must be a mapping of str to str" if mapping else "'domains' must be a list of str"  # fmt: skip
+    except (OSError, yaml.YAMLError, AttributeError) as e:
+        problem = type(e).__name__
+    observe_error(
+        "openserp_maps",
+        "domain_table_unusable",
+        note=f"restore {path} ({problem}); until then the safe fallback applies",
+        table=filename,
+        problem=problem,
+    )
+    return None
+
+
+def _normalised(domains: Any) -> Any:
+    """Domain entries lower-cased, without a leading/trailing dot ("Gov.UK" / ".gov.uk" match)."""
+
+    def norm(d: str) -> str:
+        return d.strip().lower().strip(".")
+
+    if isinstance(domains, dict):
+        return {norm(k): v for k, v in domains.items()}
+    return [norm(d) for d in domains]
+
+
+def _domains_shape_ok(domains: Any, mapping: bool) -> bool:
+    if mapping:
+        return isinstance(domains, dict) and all(
+            isinstance(k, str) and isinstance(v, str) for k, v in domains.items()
+        )
+    return isinstance(domains, list) and all(isinstance(d, str) for d in domains)
+
+
+def _reset_domain_tables() -> None:
+    """Forget the cached tables (tests, or after editing a config file in a long-lived process)."""
+    _load_domain_table.cache_clear()
+
+
+def _domain_match(host: str, domains: Sequence[str]) -> Optional[str]:
+    """The longest of ``domains`` that ``host`` is, or is a sub-domain of; never a substring."""
+    hits = [d for d in domains if host == d or host.endswith("." + d)]
+    return max(hits, key=len) if hits else None
+
+
+def _government_match(host: Optional[str]) -> Optional[tuple]:
+    """``(domain, country)`` when ``host`` is a government host listed in
+    config/government_domains.yaml, else None. A host needs at least two labels (``gov`` alone is
+    not a host) and no empty label. ``.edu`` is NOT trusted (owner 2026-12-04). A missing table
+    falls back to the built-in US floor (``gov``, ``mil``); every other host gets the licence check.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    labels = h.split(".")
+    # the US floor (gov, mil) always applies, even if the table lacks it
+    table = {
+        **_FALLBACK_GOVERNMENT_DOMAINS,
+        **(_load_domain_table("government_domains.yaml", mapping=True) or {}),
+    }
+    if len(labels) < 2 or not all(labels):
+        return None
+    domain = _domain_match(h, list(table))
+    return (domain, str(table[domain])) if domain else None
+
+
 def _is_government_host(host: Optional[str]) -> bool:
-    """True for a real US-government host: its hostname's last label is ``gov`` (``nara.gov``,
-    ``www.loc.gov``). ``evilgov.com``, ``x.gov.evil.com`` and ``gov.evil.com`` are not. ``.edu``
-    is NOT trusted (owner 2026-12-04): a university site states its own terms."""
-    labels = (host or "").strip().lower().rstrip(".").split(".")
-    return len(labels) >= 2 and labels[-1] == "gov" and all(labels)
+    """True for a real government host (``nara.gov``, ``x.army.mil``, ``gov.uk``, ``gouv.fr``);
+    ``evilgov.com``, ``gov.uk.evil.com`` and ``notgov.uk`` are not."""
+    return _government_match(host) is not None
+
+
+def _government_verdict(match: tuple, url: str) -> dict:
+    """The licence verdict for a government host, with the basis named per country."""
+    domain, country = match
+    if domain in _US_GOVERNMENT_DOMAINS:
+        reason = "US Government host (presumed)"
+        if domain != "gov":
+            reason = f"US Government host {domain} (presumed)"
+        return _verdict(True, "Public Domain (US Government host)", reason, url)
+    return _verdict(
+        True,
+        f"Public Domain (presumed: government host, {country})",
+        f"government host {domain}: presumed public domain by owner policy (government documents of any "
+        "government are treated as public domain; not a legal determination for this country)",
+        url,
+    )
 
 
 Fetch = Callable[[str], Any]
@@ -87,17 +196,13 @@ def _find_license_link(
 # Shared-hosting domains: many unrelated publishers live under one registrable domain, so one
 # page there cannot speak for the whole host. A licence link must not climb to such a parent, and
 # a verdict is cached per host + first two path segments (or not at all when there is no segment).
-SHARED_HOSTS = (
-    "blogspot.com", "github.io", "githubusercontent.com", "github.com", "gitlab.io",
-    "wordpress.com", "wixsite.com", "weebly.com", "sites.google.com", "googleusercontent.com",
-    "medium.com", "tumblr.com", "netlify.app", "vercel.app", "pages.dev",
-    "herokuapp.com", "web.app", "firebaseapp.com", "square.site", "webs.com",
-)  # fmt: skip
+def _shared_hosts() -> Sequence[str]:
+    """The shared-hosting domains: config/shared_hosting_domains.yaml, else the built-in floor."""
+    return _load_domain_table("shared_hosting_domains.yaml") or _FALLBACK_SHARED_HOSTS
 
 
 def _is_shared_host(host: str) -> bool:
-    host = _site_key(host)
-    return any(host == d or host.endswith("." + d) for d in SHARED_HOSTS)
+    return _domain_match(_site_key(host), _shared_hosts()) is not None
 
 
 def _same_site(link: str, base_url: str) -> bool:
@@ -415,7 +520,7 @@ def _check_license_terms(
     url: str, grok_client: GrokClient, page_timeout: int = 10
 ) -> dict:
     """The site's verdict on non-commercial use of its images: ``{"allowed", "license", "reason",
-    "terms_url", "asked_at"}``. A real ``.gov`` host is public domain; any other site is judged
+    "terms_url", "asked_at"}``. A government host (config/government_domains.yaml) is public domain; any other site is judged
     once (cached per site for VERDICT_TTL_DAYS), so a "not allowed" is the cached verdict, not
     a blacklist edit. Not allowed also when the terms page is permanently unreadable (not
     cached). Raises ``VerificationUnavailable`` when undecided (Grok error, transient fetch
@@ -423,14 +528,10 @@ def _check_license_terms(
     """
     try:
         host = urlparse(url).hostname or ""
-        if _is_government_host(host):
+        gov = _government_match(host)
+        if gov:
             logger.info(f"   ✅ Government host ({host}) - skipping license check")
-            return _verdict(
-                True,
-                "Public Domain (US Government host)",
-                "US Government host (presumed)",
-                url,
-            )
+            return _government_verdict(gov, url)
         site = _verdict_key(url)
         cached = _cached_verdict(site) if site else None
         if cached is not None:

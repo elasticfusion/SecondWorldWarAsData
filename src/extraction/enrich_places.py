@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -484,7 +485,15 @@ _COUNTRY_CATEGORY_PREFIXES = (
 
 # Who said it, weakest first. A higher-trust source replaces a lower-trust one; a value with no
 # recorded source (older records) ranks below all of them.
-SOURCE_TRUST = {"wikipedia_category": 1, "grok": 2, "geocoder": 3}
+# "legacy" / "derived_from_country" are values the deterministic legacy repair kept or derived: weaker
+# than any lookup, so a later source replaces them, yet they are not a Wikipedia guess to re-ask.
+SOURCE_TRUST = {
+    "legacy": 0.5,
+    "derived_from_country": 0.5,
+    "wikipedia_category": 1,
+    "grok": 2,
+    "geocoder": 3,
+}
 _PROVENANCE_KEY = "field_provenance"
 _GROK_ASKED_KEY = (
     "grok_asked_at"  # date Grok last gave a clean answer (inside field_provenance)
@@ -526,7 +535,7 @@ def _provenance_entry(source: str, ref: Optional[str]) -> dict:
     return entry
 
 
-def _trust_of(prov: dict, field: str) -> int:
+def _trust_of(prov: dict, field: str) -> float:
     entry = prov.get(field)
     source = entry.get("source") if isinstance(entry, dict) else None
     return SOURCE_TRUST.get(str(source), 0) if source else 0
@@ -626,17 +635,21 @@ def _apply_enrichment(data, enrichment, model=None):
 def _needs_enrichment(data):
     """Check if place still needs hierarchy enrichment."""
     hierarchy = data.get("hierarchy") or {}
+    prov = hierarchy.get(_PROVENANCE_KEY)
+    prov = prov if isinstance(prov, dict) else {}
+    if prov.get(_GROK_ASKED_KEY):
+        # Grok answered once (even "unknown" or an unrecognised country): a still-missing field is
+        # not re-asked every run. A not_found place is retried by the caller's should_re_search.
+        return False
     if not (hierarchy.get("continent") and hierarchy.get("country")):
         return True
     # A country that only a Wikipedia category guessed is asked of Grok once, so the better source
     # can replace it. Values with no recorded source (older records) are not re-asked (cost).
-    prov = hierarchy.get(_PROVENANCE_KEY)
-    prov = prov if isinstance(prov, dict) else {}
-    if prov.get(_GROK_ASKED_KEY):
-        return (
-            False  # Grok answered once (even "unknown"): a clean answer is not re-asked
-        )
-    return 0 < _trust_of(prov, "country") < SOURCE_TRUST["grok"]
+    return (
+        SOURCE_TRUST["wikipedia_category"]
+        <= _trust_of(prov, "country")
+        < SOURCE_TRUST["grok"]
+    )
 
 
 def _stamp_grok_asked(data: dict) -> None:
@@ -652,6 +665,148 @@ def _stamp_grok_asked(data: dict) -> None:
     if not isinstance(prov, dict):
         prov = hierarchy[_PROVENANCE_KEY] = {}
     prov[_GROK_ASKED_KEY] = utc_today_iso()
+
+
+_LEGACY_KEYS = ("kept", "cleared", "rederived", "region_is_country")
+_legacy_stats: Dict[str, int] = dict.fromkeys(_LEGACY_KEYS, 0)
+_legacy_lock = threading.Lock()
+
+
+def _legacy_count(outcome: str) -> None:
+    with _legacy_lock:
+        _legacy_stats[outcome] += 1
+
+
+def _reset_legacy_stats() -> None:
+    with _legacy_lock:
+        _legacy_stats.update(dict.fromkeys(_LEGACY_KEYS, 0))
+
+
+def _legacy_summary_line() -> str:
+    with _legacy_lock:
+        return " ".join(f"{k}={_legacy_stats[k]}" for k in _LEGACY_KEYS)
+
+
+def _cleared_entry(previous: str, reason: str) -> dict:
+    return {
+        "source": "cleared",
+        "previous": previous[:80],
+        "reason": reason,
+        "date": utc_today_iso(),
+    }
+
+
+def _repair_legacy_country(hierarchy: dict, prov: dict, dry_run: bool) -> Optional[str]:
+    """A stored country with no provenance (written by the old keyword/category parser): keep a
+    recognised one (provenance "legacy"), clear anything else (provenance "cleared"). Returns the
+    outcome ("kept" / "cleared") or None when there is nothing to repair."""
+    country = hierarchy.get("country")
+    if not country or prov.get("country"):
+        return None
+    if not isinstance(country, str) or not canonical_country(country):
+        reason = "not a recognised country"
+        prov["country"] = _cleared_entry(str(country), reason)
+        hierarchy.pop("country", None)
+        prov.pop(
+            _GROK_ASKED_KEY, None
+        )  # an earlier answer predates the repair: ask once more
+        if not dry_run:
+            observe_warn_counted(
+                "places",
+                "legacy_hierarchy_cleared",
+                key=(reason,),
+                note="an old place record held a country that is not a recognised country (a "
+                "region or garbage); it was cleared and Grok is asked once. If it is a real "
+                "WWII-era country, add it to COUNTRY_CONTINENT in enrich_places.py",
+                value=str(country)[:60],
+            )
+        return "cleared"
+    entry = {"source": "legacy", "date": utc_today_iso()}
+    canonical = canonical_country(country)
+    if (
+        canonical != country
+    ):  # an alias ("USA"): store the canonical name, keep the original
+        entry["original"] = country[:80]
+        hierarchy["country"] = canonical
+    prov["country"] = entry
+    return "kept"
+
+
+def _repair_legacy_continent(hierarchy: dict, prov: dict) -> Optional[str]:
+    """A stored continent with no provenance: replace it with the table's continent when it
+    disagrees with a recognised country; clear it when the country was just cleared (it was
+    derived from that country). Returns "rederived" / "cleared" / None."""
+    continent = hierarchy.get("continent")
+    if not continent or prov.get("continent"):
+        return None
+    country = canonical_country(hierarchy.get("country"))
+    if country:
+        wanted = COUNTRY_CONTINENT[country]
+        if continent == wanted:
+            return None
+        hierarchy["continent"] = wanted
+        prov["continent"] = {
+            "source": "derived_from_country",
+            "previous": str(continent)[:40],
+            "date": utc_today_iso(),
+        }
+        return "rederived"
+    if (prov.get("country") or {}).get("source") != "cleared":
+        return None
+    prov["continent"] = _cleared_entry(
+        str(continent), "its country was cleared as not a recognised country"
+    )
+    hierarchy.pop("continent", None)
+    return "cleared"
+
+
+def repair_legacy_hierarchy(data: dict, dry_run: bool = False) -> bool:
+    """Deterministic, no-Grok re-check of a hierarchy written before per-field provenance existed
+    (owner decision 2026-12-05). Gives provenance to what is kept, clears an unrecognised country
+    (so ``_needs_enrichment`` asks Grok once) and rederives a continent that contradicts the
+    country table. Runs once per record: afterwards every value carries provenance. A region that
+    is really a country name is only counted. Returns True if ``data`` changed."""
+    hierarchy = data.get("hierarchy")
+    if not isinstance(hierarchy, dict):
+        return False
+    prov = hierarchy.get(_PROVENANCE_KEY)
+    prov = dict(prov) if isinstance(prov, dict) else {}
+    outcomes = [
+        _repair_legacy_country(hierarchy, prov, dry_run),
+        _repair_legacy_continent(hierarchy, prov),
+    ]
+    outcomes = [o for o in outcomes if o]
+    if not dry_run:
+        for o in set(
+            outcomes
+        ):  # a cleared country and its continent count as one record
+            _legacy_count(o)
+        if canonical_country(hierarchy.get("region")):
+            _legacy_count("region_is_country")
+    if outcomes:
+        hierarchy[_PROVENANCE_KEY] = prov
+    return bool(outcomes)
+
+
+def _write_repaired(place_file: Path, data: dict) -> bool:
+    """Write the legacy-repaired record through the normal write path (the S3 sync uploads it)."""
+    inject_metadata(data, entity="places")
+    if write_json_with_lock(place_file, data, entity="places"):
+        return True
+    observe_warn_counted(
+        "places",
+        "legacy_repair_write_refused",
+        key=("schema_guard",),
+        note="the schema guard refused the legacy-hierarchy repair write for a place record; the "
+        "repair is not saved. Fix the place schema/record named in the log, then re-run Phase 3",
+        file=place_file.name,
+    )
+    return False
+
+
+def _repair_and_persist(place_file: Path, data: dict) -> None:
+    if repair_legacy_hierarchy(data):
+        _write_repaired(place_file, data)
 
 
 def _alias_names(place: dict) -> str:
@@ -748,6 +903,9 @@ def _place_needs_work(place_file: Path) -> bool:
     except Exception:  # noqa: BLE001
         return False
     name = data.get("current_name") or data.get("name", "")
+    repair_legacy_hierarchy(
+        data, dry_run=True
+    )  # what enrich_place will see after its repair
     if not name or not _needs_enrichment(data):
         return False
     if data.get("enrichment_status") == "not_found" and not should_re_search(data):
@@ -770,6 +928,9 @@ def enrich_place(place_file: Path, grok_client: GrokClient) -> bool:
             err=type(exc).__name__,
         )
         return False
+
+    # persisted now: the repair is once per record even if Grok is not asked or errors
+    _repair_and_persist(place_file, data)
 
     name = data.get("current_name") or data.get("name", "")
     if not name or not _needs_enrichment(data):
@@ -857,11 +1018,13 @@ def enrich_all_places(
     # False for a just-enriched record, so counting it AFTER the loop always yields ~0 (a misleading
     # summary). Measuring up-front gives a truthful "needed" and a correct anomaly gate.
     needed = sum(1 for f in files if _place_needs_work(f))
+    _reset_legacy_stats()
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {pool.submit(enrich_place, f, grok_client): f for f in files}
         enriched = _collect_place_enrichments(futures, total)
 
     logger.info("Place enrichment complete: %d/%d enriched", enriched, len(files))
+    logger.info("OBSERV places.legacy_hierarchy %s", _legacy_summary_line())
     # Canonical coverage rollup + anomaly, gated on how many places actually NEEDED work (so a
     # benign re-run of an already-enriched corpus does not false-fire).
     logger.info(
