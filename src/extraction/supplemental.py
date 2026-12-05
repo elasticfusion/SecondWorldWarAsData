@@ -393,14 +393,14 @@ def _verbatim(material: Dict[str, Any], notes: List[Dict[str, Any]]) -> str:
     """The note's own words for a CITATION that names its document (a title, alt title or archive
     reference - an empty one stays empty: a verbatim_reference alone makes it a stored document,
     ``_has_document``); "" for a prose item, a stub note ("Ibid.") or no note text."""
-    from src.extraction.bibliography import _is_stub_citation
+    from src.extraction.bibliography import is_stub_citation
 
     words = _own_words(material)
     text = next((str(x["text"]) for x in notes if str(x.get("text") or "").strip()), "")
     if material.get("content_class") not in _CITATION_CLASSES or not words or not text:
         return ""
     own = _own_part(text, words)
-    return "" if _is_stub_citation(own) else own
+    return "" if is_stub_citation(own) else own
 
 
 def _own_part(text: str, words: List[str]) -> str:

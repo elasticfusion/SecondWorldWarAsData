@@ -14,10 +14,12 @@ from typing import AbstractSet, Any, Dict, Optional, Tuple
 from src.extraction._entity_common import load_json_index
 from src.utils.clock import utc_now_iso_z
 from src.utils.entity_records import load_record
+from src.utils.file_lock import atomic_write_bytes
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
 from src.utils.observe import observe, observe_info, observe_warn
+from src.utils.search_cache import TRANSIENT
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,14 @@ def fetch_image_bytes(url: str) -> Tuple[Optional[bytes], Optional[str]]:
 
 
 # fetch reasons that mean the image host did not answer (retry later), not that the image is bad
-TRANSIENT_FETCH_REASONS = frozenset({"fetch_timeout", "bad_status_transient"})
+TRANSIENT_FETCH_REASONS = frozenset(
+    {"fetch_timeout", "bad_status_transient", "figure_deferred"}
+)
+
+
+class FigureDeferred(Exception):
+    """A book figure could not be read now (S3 outage / throttling / access): not an answer. The
+    image is left unwritten so the next run retries it."""
 
 
 def _vetted(url: str) -> "tuple[str, str]":
@@ -132,7 +141,9 @@ def _book_figure(url: str):
 
     if not book_figures.is_figure_key(url):
         return None
-    body, ext = book_figures.read_figure(url)
+    body, ext = book_figures.read_figure_tri_state(url)
+    if body is TRANSIENT:  # an outage is never recorded as "unreadable"
+        return None, None, "figure_deferred"
     if body is None or not _is_valid_image_body(body, ""):  # magic bytes only
         return None, None, "figure_unreadable"
     return body, ext, "ok"
@@ -487,7 +498,7 @@ def _image_dimensions(body: bytes) -> Tuple[Optional[int], Optional[int]]:
 
 
 def _download_image(
-    url: str, image_id: str, storage_dir: Path
+    url: str, image_id: str, storage_dir: Path, defer_transient: bool = False
 ) -> Tuple[Optional[str], Optional[str], Optional[int], Optional[int], Optional[str]]:
     """Download image (SSRF-safe). Returns (relative_local_path, file_format, width, height,
     encodingFormat) or (None,)*5 on failure. Media metadata (dims + MIME) is derived from the
@@ -495,16 +506,22 @@ def _download_image(
 
     local_copy is stored RELATIVE (to the ``output/`` root, e.g. ``images/files/<id>.jpg``) so
     records are portable across containers/hosts (never an absolute ``/app/...`` path).
+
+    ``defer_transient``: a book figure that could not be read now (outage) raises
+    ``FigureDeferred`` instead of returning the same (None,)*5 as a missing one, so the caller
+    can leave the image to be retried next run.
     """
-    body, ext = fetch_image_bytes(url)
+    body, ext, reason = fetch_image_bytes_with_reason(url)
     if body is None:
+        if defer_transient and reason == "figure_deferred":
+            raise FigureDeferred(url)
         return None, None, None, None, None
     width, height = _image_dimensions(body)
     mime = _ext_to_mime(ext)
     try:
         storage_dir.mkdir(parents=True, exist_ok=True)
         filepath = storage_dir / f"{image_id}.{ext}"
-        filepath.write_bytes(body)
+        atomic_write_bytes(filepath, body)
         return _relativize(filepath), ext, width, height, mime
     except Exception as exc:  # noqa: BLE001 - write failure must be non-fatal
         from src.utils.observe import observe_error
@@ -789,7 +806,7 @@ def _process_single_image(
     url = img.get("url", "")
     if download and url:
         local_copy, _, width, height, encoding_format = _download_image(
-            url, image_id, storage_dir
+            url, image_id, storage_dir, defer_transient=True
         )
 
     record = _create_image_record(
@@ -1003,6 +1020,55 @@ def _remove_orphan_download(
         )
 
 
+def _alert_figure_deferred(book: str, url: str) -> None:
+    """Deferred, not dropped: the image has no record and is not in existing_urls, so the next run
+    retries it. Counted per book, not per image."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "images",
+        "figure_deferred",
+        key=(book,),
+        book=book,
+        figure_key=str(url)[:160],
+        note="a book figure could not be read from S3 (outage/throttling/access): the image "
+        "is NOT recorded and is retried next run. Check S3 health and the task role's "
+        "s3:GetObject on the data bucket, then re-run the images step",
+    )
+
+
+def _process_or_defer(img, head: tuple, links: tuple):
+    """(record, local_copy) of one image, or None when its figure is deferred (alerted)."""
+    try:
+        return _process_single_image(img, *head, *links)
+    except FigureDeferred:
+        _alert_figure_deferred(head[1], str(img.get("url", "")))
+        return None
+
+
+def _write_image_record(record, local_copy, ctx: tuple, alt: str, url: str):
+    """Write + index + register one image record; (extracted, downloaded, skipped) deltas."""
+    images_dir, storage_dir, index, existing_urls, book = ctx
+    out_file = images_dir / f"{record['ImageID']}.json"
+    from src.utils.file_lock import write_json_with_lock
+
+    if not write_json_with_lock(out_file, record, entity="images"):
+        # refused by the schema guard (alerted there): not indexed, registered or counted, and the
+        # file this run downloaded for it is an orphan with no record, so it is removed
+        _remove_orphan_download(local_copy, storage_dir, record["ImageID"])
+        return 0, 0, 0
+    index[record["ImageID"]] = out_file.name
+    register_image(book, out_file.name)
+    if url:
+        existing_urls.add(url)
+    logger.info(
+        "  ✓ %s — %s",
+        alt[:50] or "Untitled",
+        "linked" if record.get("EventID") else "unlinked",
+    )
+    return 1, (1 if local_copy else 0), 0
+
+
 def _extract_one_image(
     img,
     event_data,
@@ -1036,34 +1102,19 @@ def _extract_one_image(
         # map_check=map and Phase 3 (image_map_vision) persists it as a Map — never dropped.
         return 0, 0, 1
 
-    record, local_copy = _process_single_image(
+    processed = _process_or_defer(
         img,
-        event_data,
-        book,
-        places_dir,
-        dates_dir,
-        download,
-        storage_dir,
-        captioner,
-        place_links,
-        date_links,
+        (event_data, book, places_dir, dates_dir, download, storage_dir, captioner),
+        (place_links, date_links),
     )
-    _stamp_map_check(record, verdict)
-    out_file = images_dir / f"{record['ImageID']}.json"
-    from src.utils.file_lock import write_json_with_lock
-
-    if not write_json_with_lock(out_file, record, entity="images"):
-        # refused by the schema guard (alerted there): not indexed, registered or counted, and the
-        # file this run downloaded for it is an orphan with no record, so it is removed
-        _remove_orphan_download(local_copy, storage_dir, record["ImageID"])
+    if processed is None:
         return 0, 0, 0
-    index[record["ImageID"]] = out_file.name
-    register_image(book, out_file.name)
-    if url:
-        existing_urls.add(url)
-    logger.info(
-        "  ✓ %s — %s",
-        alt[:50] or "Untitled",
-        "linked" if record.get("EventID") else "unlinked",
+    record, local_copy = processed
+    _stamp_map_check(record, verdict)
+    return _write_image_record(
+        record,
+        local_copy,
+        (images_dir, storage_dir, index, existing_urls, book),
+        alt,
+        url,
     )
-    return 1, (1 if local_copy else 0), 0

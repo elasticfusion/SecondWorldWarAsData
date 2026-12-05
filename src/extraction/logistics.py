@@ -14,6 +14,7 @@ from src.grok_client import (
     GrokTruncationError,
     for_chapter_book,
 )
+from src.dedup.unit_key import NicknameTableError
 from src.utils.entity_records import is_record_file
 from src.utils.ids import new_ulid
 from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
@@ -962,6 +963,8 @@ def _save_extraction(
         existing_keys.add(dedup_key)
         logger.info("Extracted: %s", filename)
         return True
+    except (BatchModeCollecting, NicknameTableError):
+        raise  # hold the step (retried); never a dropped record. Grok run-stops are BaseException.
     except Exception as e:
         observe_warn_counted(
             "logistics",

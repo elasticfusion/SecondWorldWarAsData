@@ -14,6 +14,8 @@ from typing import Any, Dict, Optional
 
 from src.extraction._entity_common import (
     load_book_metadata,
+    event_registry_key,
+    is_event_processed,
     load_processed_registry,
     parsed_sibling,
     save_processed_registry,
@@ -144,7 +146,11 @@ def _merge_group(existing: Dict, new_group: Dict) -> Dict:
 def _is_already_processed(groups_dir: Path, event_file: Path) -> bool:
     """Check if event file was already processed."""
     processed = load_processed_registry(groups_dir, "people_groups")
-    return str(event_file.resolve()) in processed
+    # Legacy: the absolute-path key of the old scheme names this exact file, so it is trusted.
+    return (
+        is_event_processed(processed, event_file, per_book=False)
+        or str(event_file.resolve()) in processed
+    )
 
 
 def _mark_as_processed(
@@ -155,7 +161,7 @@ def _mark_as_processed(
         groups_dir,
         "people_groups",
         {
-            str(event_file.resolve()): {
+            event_registry_key(event_file): {
                 "processed_at": extracted_date,
                 "groups_extracted": groups_count,
             }

@@ -768,6 +768,11 @@ def _call_alt_title_expansion(grok_client: Any, verbatim: str) -> str:
         prompt = render_prompt("bibliography_alt_title", verbatim=verbatim)
     except Exception:
         return ""
+    # UNBOUND by design (owner rule 2026-11-11, src/utils/request_identity): the shorthand names a
+    # work cited by many books, so the answer is about no single book (a BookID would be false and
+    # would split the cache per book), and it is free text that cannot echo ids. Its proof is the
+    # request id the batch returns with each result (batch_api.align_by_request_id), as for
+    # ``bibliography_verify``. Pinned by tests/unit/test_loG3_bibliography.py.
     try:
         resp = grok_client.chat_completion(
             prompt=prompt,

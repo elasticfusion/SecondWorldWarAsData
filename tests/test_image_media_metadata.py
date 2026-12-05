@@ -15,7 +15,9 @@ def _png(w, h):
 
 
 def test_download_returns_dimensions_and_mime(tmp_path, monkeypatch):
-    monkeypatch.setattr(IM, "fetch_image_bytes", lambda url: (_png(200, 150), "png"))
+    monkeypatch.setattr(
+        IM, "fetch_image_bytes_with_reason", lambda url: (_png(200, 150), "png", "ok")
+    )
     lc, ext, w, h, mime = IM._download_image(
         "https://x/a.png", "01HXIMGAAAAAAAAAAAAAAAAAAA", tmp_path
     )
@@ -24,7 +26,9 @@ def test_download_returns_dimensions_and_mime(tmp_path, monkeypatch):
 
 
 def test_dimensions_failsafe_on_bad_bytes(tmp_path, monkeypatch):
-    monkeypatch.setattr(IM, "fetch_image_bytes", lambda url: (b"not-an-image", "jpg"))
+    monkeypatch.setattr(
+        IM, "fetch_image_bytes_with_reason", lambda url: (b"not-an-image", "jpg", "ok")
+    )
     lc, ext, w, h, mime = IM._download_image(
         "https://x/b.jpg", "01HXIMGBBBBBBBBBBBBBBBBBBB", tmp_path
     )

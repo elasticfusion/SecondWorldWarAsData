@@ -5,7 +5,7 @@ from pathlib import Path
 
 from scripts import validate_provenance as V
 
-EV = "EV000000000000000000000001"
+EV = "01HZZZZZZZZZZZZZZZZZZZZEV1"
 
 
 def _w(p: Path, d) -> None:
@@ -39,7 +39,10 @@ def test_unreadable_chapter_fails_book(tmp_path):
 def test_missing_parsed_names_parsed_file(tmp_path):
     book = tmp_path / "content" / "B"
     _chapter(book, 1)
-    _w(book / "chapter2-event.json", {"Event": {"EventID": "EV2"}})
+    _w(
+        book / "chapter2-event.json",
+        {"Event": {"EventID": "01HZZZZZZZZZZZZZZZZZZZZEV2"}},
+    )
     f = V.validate(tmp_path, "B")
     assert not f.ok
     assert "chapter2-parsed.json" in _src(f)[0]["fix"]

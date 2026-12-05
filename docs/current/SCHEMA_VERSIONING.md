@@ -149,6 +149,7 @@ companion to the per-entity fingerprint pins in `tests/test_schema_fingerprint.p
 | 2026-12-05 | weather | 2.28 → 2.29 | `event_mentions[].Sub-eventID` renamed `Sub_eventID` (the written key was unvalidated before); `MentionID`, `Event_Name`, `Sub_event_Name`, `book`, `author`, `series` declared (already written). Same transform | ADDITIVE (FORWARD with transform); a blank sub-event is written null |
 | 2026-12-05 | maps | 2.31 → 2.32 | `features_provenance` gains optional `features_truncated` and `features_dropped`: a map read whose answer exceeded `map_features.MAX_FEATURES` is stored, marked read and says how many features were cut (`map_feature_links._mark_read`) | ADDITIVE - optional; existing records remain valid; no reprocess |
 | 2026-12-05 | map_features | 2.26 → 2.27 | `provenance` gains optional `features_truncated` and `features_dropped` (same cut, on the feature collection) | ADDITIVE - optional; existing records remain valid; no reprocess |
+| 2026-12-05 | bibliography | 2.38 → 2.39 | `mentions[]` items gain optional `BookID` (`deterministic_ids.book_id(book)`): each citation names the book that cites it by its stable id (`bibliography._build_mention`; an older mention is stamped when the same book cites it again) | ADDITIVE - optional; existing records remain valid; no reprocess |
 
 
 Earlier changes and changes recorded as bullets (dates where known; all ADDITIVE unless stated):

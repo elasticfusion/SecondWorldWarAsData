@@ -346,6 +346,8 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                     "MentionID": ulid_field(),
                     "EventID": ulid_field(),
                     "Sub-eventID": ulid_field(),
+                    # 2.39: deterministic_ids.book_id(book): the citing book's identity
+                    "BookID": ulid_field(),
                     "book": make_nullable("string"),
                     "chapter": make_nullable("string"),
                     "reference_type": make_nullable("string"),

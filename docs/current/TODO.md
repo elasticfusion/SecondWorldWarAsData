@@ -1298,7 +1298,7 @@ answered yet):**
 - [ ]  src/enrichment/followed_links.py:60-76 - <a> never closed before EOF dropped - call _close after parser.close()
 - [ ]  src/enrichment/local_holdings.py:72-83 - rglob order decides duplicate-id winner; relative roots; missing root returns {} silently - sort; observe_warn_counted when all roots missing
 - [ ]  src/enrichment/places_grok_geocode.py:268-276,690-696,715-721 - _place_name falls back to file stem incl. ULID tail so corroboration never matches; sameAs/elevation failures debug - strip suffix or remove; observe
-- [ ]  src/extraction/bibliography.py:159-191 - collect_parsed_notes fails on list/scalar JSON - isinstance dict
+- [x]  src/extraction/bibliography.py:159-191 - collect_parsed_notes fails on list/scalar JSON - isinstance dict
 - [ ]  src/extraction/corpus_links.py:28,56-60 - stale TODO docstring; _segment can map two books to one file name - assertion/hash suffix
 - [ ]  src/extraction/events.py:56-70,103,19-21 - validate_event_json data.get on non-dict; warning per missing paragraph without sub-event id; GrokClient import only for typing; _split_paragraphs splits once - tidy
 - [ ]  src/extraction/source_section_articles.py:68,sub_events.py:38,windows.py:171-180,places.py:139-144,weather_central.py:410-412 - Wikipedia URL title not quoted; int(os.environ) at import crashes; chapter_windows logs no_parsed_file for any exception; _SITUATIONAL_GEO_TYPES bank/landmark over-keeps; _has_coords True for half-set pair sends "None" - quote; safe parse; fix
@@ -1313,14 +1313,31 @@ answered yet):**
 
 **Lost writes / concurrency**
 
-- [ ]  scripts/validate_provenance.py:624-640,688-697,191 - write_report bare write_text and exception aborts before observe; summary printed twice; non-dict records skipped uncounted; str(ev.get("EventID")) makes "None" key; _is_stub imports private bibliography._is_stub_citation - atomic write; use schemas.is_ulid; HARD finding for missing/invalid EventID
-- [ ]  src/enrichment/bibliography_resolver.py:3403-3415 - _write_review_queue overwrites each run, writes nothing when empty (stale file persists), failure warning only; non-atomic - write empty; observe; write_json_with_lock
-- [ ]  src/enrichment/enrich_write.py:52-55 - path.exists() outside lock TOCTOU; update_enriched False for four indistinguishable reasons - return enum or log reason
-- [ ]  src/extraction/bibliography.py:1323-1341 - _write_merge_review plain write_text; reconcile "never raises" but grouping functions unguarded - atomic write; guard
-- [ ]  src/ingestion/doc_lifecycle.py:154-194,208-224 - set_status no ConditionExpression (bare item for unknown doc, any status, upsert overwrites done doc); list_dispatchable full scan no caller - add condition; delete
-- [ ]  src/ingestion/book_figures.py:155-160,512-520,84-89 - write_report plain write_text; temp path str(pdf) in provenance; _current re-hashes whole PDF each run; malformed stored figure KeyError in Phase 1 - atomic; guard
-- [ ]  src/utils/book_manifest.py:172-187,156,257-261,100,125,167 - local register unlocked read-modify-write (threads lose entries); get_item eventually consistent; _drop_applied pops changed target; assert for narrowing; book unsanitised path segment - locked_json; ConsistentRead; pop only if unchanged; safe_path_segment
-- [ ]  src/utils/spot_ladder.py:396-418 - record_reclaim get then put_item with no condition: simultaneous stops lose one climb - ConditionExpression
+- [x]  scripts/validate_provenance.py:624-640,688-697,191 - write_report bare write_text and exception aborts before observe; summary printed twice; non-dict records skipped uncounted; str(ev.get("EventID")) makes "None" key; _is_stub imports private bibliography._is_stub_citation - atomic write; use schemas.is_ulid; HARD finding for missing/invalid EventID
+- [x]  src/enrichment/bibliography_resolver.py:3403-3415 - _write_review_queue overwrites each run, writes nothing when empty (stale file persists), failure warning only; non-atomic - write empty; observe; write_json_with_lock
+- [x]  src/enrichment/enrich_write.py:52-55 - path.exists() outside lock TOCTOU; update_enriched False for four indistinguishable reasons - return enum or log reason
+- [x]  src/extraction/bibliography.py:1323-1341 - _write_merge_review plain write_text; reconcile "never raises" but grouping functions unguarded - atomic write; guard
+- [x]  src/ingestion/doc_lifecycle.py:154-194,208-224 - set_status no ConditionExpression (bare item for unknown doc, any status, upsert overwrites done doc); list_dispatchable full scan no caller - add condition; delete
+- [x]  src/ingestion/book_figures.py:155-160,512-520,84-89 - write_report plain write_text; temp path str(pdf) in provenance; _current re-hashes whole PDF each run; malformed stored figure KeyError in Phase 1 - atomic; guard
+- [x]  src/utils/book_manifest.py:172-187,156,257-261,100,125,167 - local register unlocked read-modify-write (threads lose entries); get_item eventually consistent; _drop_applied pops changed target; assert for narrowing; book unsanitised path segment - locked_json; ConsistentRead; pop only if unchanged; safe_path_segment
+- [x]  src/utils/spot_ladder.py:396-418 - record_reclaim get then put_item with no condition: simultaneous stops lose one climb - ConditionExpression
+
+
+**Lost writes (LOW) + known leftovers: status (2026-12-05)** - fixed in code (tests
+`tests/unit/test_lo*_*.py`), not yet validated on a run:
+- trigger `_handle_scheduled_check` deletes a lock only when it is older than the launch grace, no
+  task of the family is running/pending, and only the exact row it read (conditional delete).
+- ghcnd: the run no longer holds every weather record in memory; each record is re-read just before
+  its `noaa_observed` stamp. The data itself is stored: the pinned NOAA copy at
+  `s3://<bucket>/reference/noaa-ghcnd/<version>/`, and each weather record's `noaa_observed` block
+  (`output/weather/*.json`, synced to S3).
+- people_groups / weather registries keyed `<book>/<file>` (old path keys still recognised).
+- book figures: an S3 outage is deferred (retried), never recorded as `figure_unreadable`; map and
+  figure image writes are atomic; `maps._download_map_image` duplicate removed.
+- `NicknameTableError` propagates through every unit-key caller (casualties, logistics, enrichment
+  workers); dedup advances its incremental marker only for detectors that succeeded.
+- bibliography mentions carry `BookID` (bibliography 2.39); `bibliography_verify` and
+  `bibliography_alt_title` are declared not book-bound (a work cited by many books).
 
 **Orchestration**
 

@@ -19,7 +19,13 @@ from src.utils import lock_token
 from src.utils.lock_token import LOCK_TOKEN_ENV
 from src.utils.record_lock import condition_failed
 from src.dedup import REVIEW_STATUS_KEY as DEDUP_STATUS_KEY, reset_review_status
-from src.utils.observe import observe, observe_alert, observe_error, observe_warn
+from src.utils.observe import (
+    observe,
+    observe_alert,
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.aws_clients import (
     cache_table_name,
     data_bucket,
@@ -1341,15 +1347,18 @@ def _seed_docs(keys: list, next_phase: str) -> None:
     docs and exit. One doc per book (derived from contentrepository/{book}/...),
     status held_unprocessed, at the given next_phase. Idempotent upsert."""
     from src.ingestion import doc_lifecycle
+    from src.ingestion.book_slug import UNKNOWN, content_slug
 
     books: dict = {}
     for k in keys:
-        parts = k.split("/")
-        if len(parts) >= 2 and parts[0] == "contentrepository":
-            books[parts[1]] = k  # book -> a representative source key
+        if k.startswith("contentrepository/"):
+            # the SAME slug rule the phase tasks use for BOOK_NAME (skips a _system/user- segment)
+            slug = content_slug(k)
+            if slug != UNKNOWN:
+                books[slug] = k  # book -> a representative source key
     for book, src_key in books.items():
         try:
-            doc_lifecycle.upsert(
+            seeded = doc_lifecycle.upsert(
                 book,
                 status="held_unprocessed",
                 book=book,
@@ -1357,7 +1366,42 @@ def _seed_docs(keys: list, next_phase: str) -> None:
                 source_path=src_key,
             )
         except Exception as e:
-            logger.warning("Failed to seed doc# for %s: %s", book, e)
+            observe_error(
+                "doc_lifecycle",
+                "seed_failed",
+                doc_id=book,
+                reason=type(e).__name__,
+                note="the doc# seed write failed, so the dispatcher will not find this book; "
+                "check the Lambda's DynamoDB access, then re-upload or reconcile",
+            )
+            continue
+        if not seeded:
+            _note_refused_seed(doc_lifecycle, book)
+
+
+def _note_refused_seed(doc_lifecycle, book: str) -> None:
+    """A re-seed was refused. In progress = routine (new chapters of a running book): no alert.
+    Done = the upload reached us past the title gate (which rejects a same-work re-upload and a
+    different work under the same title), so the owner must reset the doc# on purpose: counted
+    alert with the action. (The doc row stores no content checksum; the gate holds it.)
+    """
+    try:
+        status = (doc_lifecycle.get(book) or {}).get("status", "")
+    except Exception:  # noqa: BLE001 - the refusal alert below still names the book
+        status = "unknown"
+    if status in doc_lifecycle.IN_FLIGHT or status == doc_lifecycle.CLAIMED:
+        logger.info("doc# %s is %s; re-seed skipped", book, status)
+        return
+    observe_warn_counted(
+        "doc_lifecycle",
+        "reseed_of_done_doc",
+        key=("done" if status == doc_lifecycle.DONE else status,),
+        book=book,
+        doc_status=status,
+        note="a re-upload reached a book that is already done, so it was NOT reprocessed. If "
+        "the content changed, reset its doc# record to held_unprocessed (and clear its title "
+        "marker) to reprocess it; otherwise ignore the upload",
+    )
 
 
 def _start_dispatcher(reason: str) -> bool:
@@ -2365,22 +2409,55 @@ def _reconcile_phase3(reason: str) -> bool:
     return True  # queued work exists; every book's lock is held (they run or wait)
 
 
+def _clear_lock_if_stale(family: str, now: Optional[int] = None) -> bool:
+    """Delete ``lock#<family>`` only when NO task of the family is running or pending AND the lock
+    is older than the launch grace (a fresh lock's holder may not have called run_task yet), and
+    only the exact row read (conditional on its token): a lock a new launch took in between is
+    never deleted. Returns True when it was cleared. A failed check is alerted, never fatal.
+    """
+    lock_key = f"lock#{family}"
+    now = int(time.time()) if now is None else now
+    try:
+        lock_age, observed = _lock_age_seconds(lock_key, now)
+        if lock_age is None:
+            return False  # no lock (or no readable acquire time: the TTL removes it)
+        grace = NAT_WAIT_SECONDS + 120  # the launch grace of _try_reclaim_if_gone
+        if lock_age <= grace:
+            return False
+        running = ecs.list_tasks(
+            cluster=CLUSTER, family=family, desiredStatus="RUNNING"
+        ).get("taskArns", [])
+        if running:
+            return False
+        dynamo.delete_item(
+            Key={"cache_key": lock_key},
+            ConditionExpression="#r = :observed",
+            ExpressionAttributeNames={"#r": "response"},
+            ExpressionAttributeValues={":observed": observed},
+        )
+        observe("lock", "stale_cleared", family=family, age_s=lock_age)
+        return True
+    except Exception as e:  # noqa: BLE001 - one family's check must not stop the others
+        if condition_failed(e):
+            return (
+                False  # a new launch took the lock after we read it: theirs, left alone
+            )
+        observe_warn(
+            "lock",
+            "scheduled_check_failed",
+            family=family,
+            err=type(e).__name__,
+            note="the hourly stale-lock check failed for this family; a stale lock now waits for "
+            "its TTL. Check the trigger role's dynamodb:GetItem/DeleteItem and ecs:ListTasks",
+        )
+        return False
+
+
 def _handle_scheduled_check():
     """Hourly lock check + dedup reconciliation."""
     logger.info("Scheduled lock check")
     for _task_def, family in TASK_FAMILIES.items():
-        lock_key = f"lock#{family}"
-        try:
-            existing = dynamo.get_item(Key={"cache_key": lock_key}).get("Item")
-            if existing:
-                running = ecs.list_tasks(
-                    cluster=CLUSTER, family=family, desiredStatus="RUNNING"
-                ).get("taskArns", [])
-                if not running:
-                    dynamo.delete_item(Key={"cache_key": lock_key})
-                    logger.info("Cleared stale lock: %s", family)
-        except Exception as e:
-            logger.warning("Lock check failed for %s: %s", family, e)
+        _clear_lock_if_stale(family)
 
     # Backstop reconciliation: the event-driven phase-complete chain is primary,
     # but if a phase-complete invoke was lost, this scheduled poll drains any

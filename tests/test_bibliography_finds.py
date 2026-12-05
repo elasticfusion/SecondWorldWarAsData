@@ -226,7 +226,7 @@ def test_a_waiting_record_is_not_a_not_found_review_item(tmp_path):
     with _search([(ITEM, "archive_org")]):
         stats = _run(tmp_path)
     assert stats["pending"] == 1 and stats["queued"] == 0
-    assert not (tmp_path / "review_queue.json").exists()
+    assert json.loads((tmp_path / "review_queue.json").read_text()) == []
 
 
 @pytest.mark.parametrize(
