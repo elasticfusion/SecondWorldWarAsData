@@ -46,7 +46,7 @@ EXPECTED = {
     "casualties": ("2.28", "1cb30604ba96e5d1"),
     "maps": ("2.32", "572858fa9e43680d"),
     "map_features": ("2.27", "db0b239c77bb8484"),
-    "bibliography": ("2.38", "4ee9c54eb16b8cac"),
+    "bibliography": ("2.39", "2e2b0b1b34af828c"),
     "images": ("2.30", "0c249f6e6b940a55"),
     "source_section": ("2.27", "3cbc15acff5a162b"),
 }

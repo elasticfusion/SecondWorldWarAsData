@@ -209,9 +209,16 @@ def _write_one_image(
 ) -> Optional[bool]:
     """Write one image record. True = written and registered; False = the write guard refused it
     (alerted); None = already on disk from an earlier run (same deterministic ImageID): not rewritten, but
-    registered again (idempotent).
+    registered again (idempotent). A book figure that could not be read now (S3 outage) is also
+    False: nothing is written, so the section stays unstamped and the image is retried next run
+    (alerted once by images' ``figure_deferred``).
     """
-    from src.extraction.images import _download_image, register_image
+    from src.extraction.images import (
+        FigureDeferred,
+        _alert_figure_deferred,
+        _download_image,
+        register_image,
+    )
     from src.utils.file_lock import write_json_with_lock
 
     section_id = record.get("SourceSectionID")
@@ -226,9 +233,13 @@ def _write_one_image(
     _fmt = None
     _w = _h = _mime = None
     if download:
-        local_copy, _fmt, _w, _h, _mime = _download_image(
-            resolved["url"], img_id, images_dir / "files"
-        )
+        try:
+            local_copy, _fmt, _w, _h, _mime = _download_image(
+                resolved["url"], img_id, images_dir / "files", defer_transient=True
+            )
+        except FigureDeferred:
+            _alert_figure_deferred(_section_book(record), str(resolved["url"]))
+            return False
     rec = _build_image_record(
         source_section_id=section_id,
         event_id=record.get("EventID"),

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from src.extraction.bibliography import (
-    _is_stub_citation,
+    is_stub_citation,
     extract_bibliography_deterministic,
 )
 
@@ -32,12 +32,12 @@ def test_stub_citations_detected():
         "cited in n. 24",
         "3",
     ]:
-        assert _is_stub_citation(stub), stub
+        assert is_stub_citation(stub), stub
     for real in [
         "V Corps Operations in the ETO, p. 256.",
         "Ltr, Hodges to Gerow, 11 Sep 44, FUSA G-3 file.",
     ]:
-        assert not _is_stub_citation(real), real
+        assert not is_stub_citation(real), real
 
 
 def test_emits_record_per_citation_and_skips_stubs(tmp_path):
@@ -220,10 +220,10 @@ def test_grok_enrich_alt_title_expands_and_syncs_both_levels():
 
 def test_new_bare_stub_forms_skipped():
     """idem/id./supra/passim/q.v./ante are bare back-references -> skipped like ibid."""
-    from src.extraction.bibliography import _is_stub_citation
+    from src.extraction.bibliography import is_stub_citation
 
     for s in ["Idem.", "Id.", "Supra.", "Passim.", "q.v.", "Ante."]:
-        assert _is_stub_citation(s) is True, s
+        assert is_stub_citation(s) is True, s
 
 
 def test_chapter_backref_merges_short_title_repeat(tmp_path):

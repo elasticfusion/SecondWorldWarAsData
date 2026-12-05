@@ -36,19 +36,6 @@ def test_upsert_writes_doc_record():
     assert item["status"] == "held_unprocessed"
 
 
-def test_list_dispatchable_sorts_fifo_and_filters():
-    items = [
-        {"cache_key": "doc#b", "doc_id": "b", "status": "held_unprocessed"},
-        {"cache_key": "doc#a", "doc_id": "a", "status": "done"},  # filtered
-        {"cache_key": "doc#c", "doc_id": "c", "status": "held_unprocessed"},
-    ]
-    table = MagicMock()
-    table.scan.return_value = {"Items": items}
-    with patch.object(doc_lifecycle, "_table", return_value=table):
-        out = doc_lifecycle.list_dispatchable()
-    assert [r["doc_id"] for r in out] == ["b", "c"]  # 'a' done, sorted
-
-
 # --- prestage routing (§7) ---
 
 

@@ -148,9 +148,13 @@ def extract(
     out: Path,
     texts: Sequence[Tuple[str, Path, int]] = (),
     other: Optional[OtherCopies] = None,
+    source_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extract, compare (``other``), cite (``texts``: (unit, corrected text, its first PDF
-    page)); write ``out/figures.json`` + ``out/files/``. Returns the report."""
+    page)); write ``out/figures.json`` + ``out/files/``. Returns the report.
+
+    ``source_key``: the PDF's S3 key, recorded as the report's ``pdf`` provenance (``pdf`` is a
+    task-local temp path in Phase 1, meaningless once the task is gone)."""
     import fitz  # pymupdf (pinned)
 
     from src.ingestion import pdf_figures as F
@@ -167,6 +171,8 @@ def extract(
     ]
     unmatched = F.attach_references(figures, refs)
     report = _report(pdf, chunks, front, figures, texts, unmatched)
+    if source_key:
+        report["pdf"] = source_key
     report.update(other_copies=copies_source, other_copies_log=asdict(copy_log))
     write_report(out, report)
     return report
@@ -194,8 +200,12 @@ def _report(pdf, chunks, front, figures, texts, unmatched) -> Dict[str, Any]:
 
 
 def write_report(out: Path, report: Dict[str, Any]) -> None:
+    """Write ``out/figures.json`` crash-atomically (a reader sees the whole report or the previous
+    one, never a truncated file that ``_read_report`` would discard)."""
+    from src.utils.file_lock import atomic_write_bytes
+
     out.mkdir(parents=True, exist_ok=True)
-    (out / REPORT_NAME).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    atomic_write_bytes(out / REPORT_NAME, json.dumps(report, indent=2).encode("utf-8"))
 
 
 def counts(figures: Iterable[Any]) -> Dict[str, Any]:
@@ -280,7 +290,10 @@ def _ensure(
         )
         return None
     local = book_dir / FIGURES_DIR
-    current = _current(local, manifest.submission, pdf)
+    # ONE HEAD before extraction, trusted only when it describes the local PDF (same size): it
+    # serves the reuse check and is the ETag stored with the report.
+    etag = _etag(s3, bucket, manifest.source_key, pdf)
+    current = _current(local, manifest.submission, pdf, etag)
     if current is not None:
         observe_info(
             "figures",
@@ -299,8 +312,21 @@ def _ensure(
     if stored(book_dir) is not None:  # a re-run keeps the earlier figure IDs
         out.mkdir(parents=True, exist_ok=True)
         shutil.copy2(local / REPORT_NAME, out / REPORT_NAME)
-    report = extract(pdf, chunks, front, out)
+    report = extract(pdf, chunks, front, out, source_key=manifest.source_key)
     report["ocr_submission"] = manifest.submission
+    report["pdf_etag"] = etag
+    if etag and _etag(s3, bucket, manifest.source_key) != etag:
+        report["pdf_etag"] = (
+            None  # the object changed mid-build: the SHA decides next run
+        )
+        observe_warn_counted(
+            "figures",
+            "pdf_changed_during_build",
+            key=(book,),
+            book=book,
+            note="the source PDF changed in S3 while its figures were built, so no ETag was "
+            "stored (the next run hashes the PDF); re-run Phase 1 to sync the new PDF",
+        )
     write_report(out, report)
     _store(s3, bucket, book, out, local)
     _observe_built(book, report)
@@ -330,11 +356,54 @@ def _local_pdf(manifest: Any, book: str, book_dir: Path) -> Optional[Path]:
     return None
 
 
-def _current(local: Path, submission: str, pdf: Path) -> Optional[Dict[str, Any]]:
-    """The stored report when it was built from this OCR submission and this PDF, else None."""
+def _etag(
+    s3: Any, bucket: str, key: str, local: Optional[Path] = None
+) -> Optional[str]:
+    """The S3 ETag of the source PDF (one HEAD): a cheap, stable change signal, unlike the synced
+    file's mtime (the download time). None when unavailable: the PDF is then hashed. With
+    ``local``, the ETag is trusted only when that file's size equals the object's ContentLength
+    (a stale local copy must not be stamped with the newer object's ETag)."""
+    try:
+        head = s3.head_object(Bucket=bucket, Key=key)
+        etag = head.get("ETag") or None
+        if (
+            etag
+            and local is not None
+            and head.get("ContentLength") != local.stat().st_size
+        ):
+            observe_warn_counted(
+                "figures",
+                "pdf_size_mismatch",
+                key=("size",),
+                note="the synced PDF differs in size from the S3 source object, so its ETag is "
+                "not trusted (the PDF is hashed instead); re-run the Phase 1 sync of the book",
+            )
+            return None
+        return etag
+    except Exception as e:  # noqa: BLE001 - only an optimisation: fall back to hashing
+        observe_warn_counted(
+            "figures",
+            "etag_unavailable",
+            key=(type(e).__name__,),
+            err=type(e).__name__,
+            note="the source PDF's ETag could not be read, so it is hashed instead (slower, "
+            "still correct); check the task role's s3:GetObject on the data bucket",
+        )
+        return None
+
+
+def _current(
+    local: Path, submission: str, pdf: Path, etag: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """The stored report when it was built from this OCR submission and this PDF, else None.
+    An equal stored/current S3 ETag proves the PDF unchanged without re-hashing it; otherwise
+    the SHA-256 decides (an ETag of an older report is absent: hashed once, then recorded).
+    """
     report = _read_report(local / REPORT_NAME)
     if report is None or report.get("ocr_submission") != submission:
         return None
+    if etag and report.get("pdf_etag") == etag:
+        return report
     return report if report.get("pdf_sha256") == sha256(pdf) else None
 
 
@@ -475,8 +544,34 @@ def _attach_images(docs, figures, book: str, text) -> Dict[str, int]:
     return counts
 
 
+def _well_formed(f: Dict[str, Any]) -> bool:
+    """A stored figure carries what attaching reads: a file name and an integer PDF page."""
+    try:
+        int(f["pdf_page"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return isinstance(f.get("file"), str) and bool(f["file"])
+
+
 def _figures_of(report: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [f for f in (report or {}).get("figures") or [] if isinstance(f, dict)]
+    """The report's usable figures; a malformed one (hand-edited / truncated report) is skipped
+    with a counted alert instead of raising KeyError in Phase 1."""
+    out = []
+    for f in (report or {}).get("figures") or []:
+        if not isinstance(f, dict):
+            continue
+        if _well_formed(f):
+            out.append(f)
+        else:
+            observe_warn_counted(
+                "figures",
+                "malformed_stored_figure",
+                key=("missing_file_or_page",),
+                figure_id=str(f.get("figure_id"))[:40],
+                note="a stored figure lacks its file or PDF page and was skipped: delete the "
+                "book's _figures/figures.json so Phase 1 rebuilds it",
+            )
+    return out
 
 
 def _pdf_pages(doc: Any) -> List[int]:
@@ -608,9 +703,26 @@ class Coverage:
 
 # --- reading a figure back (image / map download steps) --------------------------------------------
 def read_figure(key: str) -> Tuple[Optional[bytes], Optional[str]]:
-    """(bytes, extension) of the figure file ``key``, or (None, None): from the local synced
-    content when present (Phase 1), else from S3 (``S3_BUCKET``). Only a figure key is read.
+    """(bytes, extension) of the figure file ``key``, or (None, None) when it is absent, invalid
+    OR could not be read now (an outage). Callers that must tell those apart (so an outage is
+    never recorded as an answer) use ``read_figure_tri_state``."""
+    body, ext = read_figure_tri_state(key)
+    from src.utils.search_cache import TRANSIENT
+
+    return (None, None) if body is TRANSIENT else (body, ext)  # type: ignore[return-value]
+
+
+def read_figure_tri_state(key: str) -> Tuple[Any, Optional[str]]:
+    """(bytes, ext) | (None, None) | (TRANSIENT, None): from the local synced content when present
+    (Phase 1), else from S3 (``S3_BUCKET``). Only a figure key is read.
+
+    * bytes: the figure.
+    * None: genuinely missing / over the size cap / not a figure key (a real answer).
+    * ``search_cache.TRANSIENT``: the S3 read failed for a reason other than "no such key"
+      (access, throttling, network): an outage, alerted and counted; the caller must defer.
     """
+    from src.utils.search_cache import TRANSIENT
+
     ext = _figure_ext(key)
     if ext is None:
         return None, None
@@ -620,9 +732,9 @@ def read_figure(key: str) -> Tuple[Optional[bytes], Optional[str]]:
             body = _read_s3(key)
         except (
             Exception
-        ) as e:  # noqa: BLE001 - not "missing": the caller skips, retried later
+        ) as e:  # noqa: BLE001 - not "missing": the caller defers, retried later
             _read_deferred(key, e)
-            return None, None
+            return TRANSIENT, None
     if body is None or len(body) > _MAX_FIGURE_BYTES:
         observe_warn_counted(
             "figures",

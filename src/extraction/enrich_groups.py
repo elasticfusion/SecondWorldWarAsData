@@ -546,6 +546,12 @@ def enrich_all_groups(
         logger.error("Directory not found: %s", groups_dir)
         return 0
 
+    # Fail the step up front: a NicknameTableError raised inside a worker would be swallowed by
+    # drain_enrichment_futures (one failure must not abort the drain) and the step would pass.
+    from src.extraction.group_resolver import require_nickname_table
+
+    require_nickname_table()
+
     group_files = [f for f in groups_dir.glob("*.json") if f.name not in SKIP_FILES]
 
     if max_groups:

@@ -19,6 +19,7 @@ from src.grok_client import (
     GrokTruncationError,
     for_chapter_book,
 )
+from src.dedup.unit_key import NicknameTableError
 from src.json_schemas import CASUALTY_ITEM_SCHEMA
 from src.utils.entity_records import is_record_file
 from src.utils.ids import new_ulid
@@ -143,6 +144,10 @@ def extract_casualties(
                     logistics_index=logistics_index,
                 )
                 casualties.append(casualty)
+            except (BatchModeCollecting, NicknameTableError):
+                # batch collection / a missing nickname table hold the step (retried); they are
+                # never a dropped casualty. GrokModelUnavailable is a BaseException: not caught here.
+                raise
             except Exception as e:
                 build_failed += 1
                 _observe_build_failed(chapter, sub_event_id, casualty_data, e)

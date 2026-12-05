@@ -138,7 +138,9 @@ def test_image_save_failure_is_an_error_and_no_local_copy(tmp_path):
     blocker.write_text("x")  # a file where the storage dir should be
     with (
         mock.patch.object(
-            images, "fetch_image_bytes", return_value=(b"\x89PNG", "png")
+            images,
+            "fetch_image_bytes_with_reason",
+            return_value=(b"\x89PNG", "png", "ok"),
         ),
         mock.patch("src.utils.observe.observe_error") as err,
     ):

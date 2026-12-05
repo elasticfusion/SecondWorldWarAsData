@@ -76,6 +76,7 @@ from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.schemas import entity_registry as _er  # noqa: E402
+from src.schemas import is_ulid  # noqa: E402
 from src.enrichment.ghcnd import SOURCE as GHCND_SOURCE  # noqa: E402
 from src.enrichment.places_geo import coords_verified  # noqa: E402
 from src.utils.entity_records import (  # noqa: E402
@@ -99,6 +100,7 @@ from src.utils.quote_match import (  # noqa: E402
     too_short,
 )
 from src.utils.observe import observe, observe_error  # noqa: E402
+from src.utils.file_lock import atomic_write_bytes  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +230,28 @@ def _skip_unreadable(
     )
 
 
+def _skip_bad_event_id(book: Book, ev_file: Path, event_id: Any) -> None:
+    """A chapter whose event has no valid ULID ``EventID`` cannot be keyed (no mention could
+    match it, and ``str(None)`` would make a shared "None" key): HARD finding."""
+    observe(
+        "provenance",
+        "event_id_invalid",
+        status="error",
+        escalate=False,  # the gate reports the matching P2-SRC finding (with its fix)
+        book=book.slug,
+        file=ev_file.name,
+        note="the event has a missing or malformed EventID; its mentions are not validated",
+    )
+    book.skipped.append(
+        {
+            "level": HARD,
+            "file": ev_file.name,
+            "reason": f"missing or invalid EventID ({_snippet(event_id)!r}): not validated",
+            "fix": f"regenerate {ev_file.name} (Phase 1 stamps a ULID EventID), then rerun",
+        }
+    )
+
+
 def _skip_duplicate(book: Book, ev_file: Path, event_id: str) -> None:
     """A second event file with a known EventID is not validated: WARN if byte-identical, else HARD."""
     first = book.event_files[event_id]
@@ -258,6 +282,24 @@ def _skip_duplicate(book: Book, ev_file: Path, event_id: str) -> None:
     )
 
 
+def _chapter_index(
+    book: Book, ev: Dict[str, Any], parsed: Dict[str, Any], notes_event: bool
+) -> Tuple[Index, Dict[str, FrozenSet[int]]]:
+    """The chapter's paragraph index and the paragraphs each sub-event owns (a notes event: its
+    notes as pseudo-paragraphs); registers the notes the event cites on ``book``."""
+    index = build_index(parsed.get("paragraphs") or [])
+    if notes_event:
+        extra, owned = _note_sub_events(ev, start=0)
+        return index + extra, owned
+    owned = {
+        str(se["Sub-eventID"]): _sub_event_paragraphs(se)
+        for se in ev.get("Sub-events") or []
+        if isinstance(se, dict) and se.get("Sub-eventID")
+    }
+    book.cited_notes.update(_cited_notes(ev))
+    return index, owned
+
+
 def _add_chapter(book: Book, folder: Path, ev_file: Path) -> None:
     stem = ev_file.name[: -len("-event.json")]
     notes_event = stem.endswith("-notes")
@@ -267,22 +309,15 @@ def _add_chapter(book: Book, folder: Path, ev_file: Path) -> None:
     if not isinstance(ev, dict) or not isinstance(parsed, dict):
         _skip_unreadable(book, ev_file, parsed_stem, isinstance(ev, dict))
         return
-    event_id = str(ev.get("EventID"))
+    event_id = ev.get("EventID")
+    if not is_ulid(event_id):
+        _skip_bad_event_id(book, ev_file, event_id)
+        return
     if event_id in book.chapters:
         _skip_duplicate(book, ev_file, event_id)
         return
     book.event_files[event_id] = ev_file
-    index = build_index(parsed.get("paragraphs") or [])
-    if notes_event:
-        extra, owned = _note_sub_events(ev, start=0)
-        index += extra
-    else:
-        owned = {
-            str(se["Sub-eventID"]): _sub_event_paragraphs(se)
-            for se in ev.get("Sub-events") or []
-            if isinstance(se, dict) and se.get("Sub-eventID")
-        }
-        book.cited_notes.update(_cited_notes(ev))
+    index, owned = _chapter_index(book, ev, parsed, notes_event)
     endnotes = load_json(folder / f"{parsed_stem}-endnotes.json")
     book.chapters[event_id] = Chapter(
         stem,
@@ -542,9 +577,9 @@ def _check_record(
 def _is_stub(text: str) -> bool:
     """A note / title that names no source: the extractor's own test (``ibid.``, ``op. cit.``,
     ``see n. 5``, under four characters), plus the placeholder title ``Unknown``."""
-    from src.extraction.bibliography import _is_stub_citation
+    from src.extraction.bibliography import is_stub_citation
 
-    return _is_stub_citation(text) or text.strip().lower() == "unknown"
+    return is_stub_citation(text) or text.strip().lower() == "unknown"
 
 
 def is_nara_source(rec: Dict[str, Any]) -> bool:
@@ -1037,6 +1072,19 @@ def gate_mode() -> str:
     return mode if mode in GATE_MODES else "warn"
 
 
+def _unreadable_record(f: Findings, entity: str, name: str, rec: Any) -> None:
+    """A record file that is not a JSON object (or is unreadable: ``load_json`` alerted) is
+    counted and reported, never skipped silently."""
+    f.checked["P2-REC"] += 1
+    f.add(
+        HARD,
+        "P2-REC",
+        f"{entity}/{name}",
+        f"record is not a JSON object ({type(rec).__name__}): its mentions are not validated",
+        fix="repair or regenerate the record file, then rerun",
+    )
+
+
 def validate(root: Path, slug: str, phase: str = "2") -> Findings:
     """Every check for ``phase`` over one book's records. Never raises on a bad record."""
     f = Findings(slug, phase)
@@ -1065,6 +1113,7 @@ def validate(root: Path, slug: str, phase: str = "2") -> Findings:
         for path in entity_files(Path(root), spec.output_glob):
             rec = load_json(path)
             if not isinstance(rec, dict):
+                _unreadable_record(f, spec.name, path.name, rec)
                 continue
             _check_record(f, book, spec.name, path.name, rec)  # Phase 2: in every phase
             if phase == "3":
@@ -1086,8 +1135,8 @@ def validate(root: Path, slug: str, phase: str = "2") -> Findings:
 def write_report(root: Path, f: Findings) -> Path:
     out = Path(root) / report_key(f.book, f.phase)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps(f.to_json(), indent=1, ensure_ascii=False), encoding="utf-8"
+    atomic_write_bytes(
+        out, json.dumps(f.to_json(), indent=1, ensure_ascii=False).encode("utf-8")
     )
     return out
 
@@ -1115,7 +1164,7 @@ def summary_lines(f: Findings) -> List[str]:
 
 
 def validate_and_record(
-    root: Path, book: str, phase: str = "2"
+    root: Path, book: str, phase: str = "2", log_summary: bool = True
 ) -> Tuple[Findings, Path]:
     """Validate, write the report, log the summary and emit ``OBSERV provenance.validation``
     (status=error on a hard failure: escalated to the operator, with the report's location).
@@ -1123,29 +1172,40 @@ def validate_and_record(
     from src.utils.observe import observe
 
     f = validate(Path(root), book, phase)
-    report = write_report(Path(root), f)
-    for line in summary_lines(f):
-        logger.info(line)
+    report: Optional[Path] = None
+    write_error = ""
+    try:
+        report = write_report(Path(root), f)
+    except OSError as e:
+        write_error = f"{type(e).__name__}: {e}"
+    if log_summary:
+        for line in summary_lines(f):
+            logger.info(line)
+    failed_note = "records whose cited source content is wrong - see the report"
+    if write_error:
+        failed_note = (
+            f"the report could not be written ({write_error}); free disk space / fix "
+            "permissions on the output root, then rerun. " + failed_note
+        )
     observe(
         "provenance",
         "validation",
-        status="ok" if f.ok else "error",
-        note=(
-            ""
-            if f.ok
-            else "records whose cited source content is wrong - see the report"
-        ),
+        status="ok" if f.ok and not write_error else "error",
+        note="" if f.ok and not write_error else failed_note,
         book=book,
         phase=phase,
         failed=sum(f.failed.values()),
         warned=sum(f.warned.values()),
         report=f"output/{report_key(book, phase)}",
+        report_written=not write_error,
     )
+    if report is None:
+        raise OSError(f"provenance report not written: {write_error}")
     return f, report
 
 
 def run(output_root: str, book: str, phase: str = "2") -> int:
-    f, _ = validate_and_record(Path(output_root), book, phase)
+    f, _ = validate_and_record(Path(output_root), book, phase, log_summary=False)
     for line in summary_lines(f):
         print(line)
     return 0 if f.ok else 1

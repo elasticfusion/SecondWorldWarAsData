@@ -125,7 +125,14 @@ def read_in_doc_maps(
     recycled) is skipped.
     """
     pending = Pending()
-    summary = {"links": 0, "read": 0, "depicted": 0, "already": 0, "skipped": 0}
+    summary = {
+        "links": 0,
+        "read": 0,
+        "depicted": 0,
+        "already": 0,
+        "skipped": 0,
+        "deferred": 0,
+    }
     url_index = _load_url_index(maps_dir / "index.json")
     for doc in parsed_docs:
         if not isinstance(doc, dict):
@@ -156,6 +163,7 @@ def read_in_doc_maps(
         depicted=summary["depicted"],
         already=summary["already"],
         skipped=summary["skipped"],
+        deferred=summary["deferred"],
     )
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return summary
@@ -332,7 +340,14 @@ def _read_figure_vision(
     from src.extraction import map_features
     from src.ingestion import book_figures
 
-    body, _ext = book_figures.read_figure(key)
+    from src.utils.search_cache import TRANSIENT
+
+    body, _ext = book_figures.read_figure_tri_state(key)
+    if body is TRANSIENT:
+        # an S3 outage, not an unreadable figure: skipped uncounted as "unreadable", asked again
+        # next run (read_figure_tri_state raised the counted figures.read_deferred alert)
+        summary["deferred"] += 1
+        return
     img = map_features.image_from_bytes(body, key) if body else None
     if img is None:
         summary["skipped"] += 1  # said by read_figure / image_from_bytes

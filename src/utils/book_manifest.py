@@ -12,6 +12,10 @@ import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from src.ingestion.book_slug import is_safe_slug
+from src.utils.file_lock import locked_json
+from src.utils.text_utils import safe_path_segment
+
 logger = logging.getLogger(__name__)
 
 # The entity types whose files are registered per book (batch_parallel._register_entity; images:
@@ -45,6 +49,17 @@ def _manifest_error(event: str, book: str, entity_type: str, exc: Exception) -> 
         note="the book manifest is incomplete, so its Phase 3 download can miss entity files. "
         "Check DynamoDB access (CACHE_TABLE / IAM) or the output/.manifests file, then re-run "
         "Phase 2 for the book: registering its entities rebuilds the manifest",
+    )
+
+
+def _segment(name: str) -> str:
+    """``name`` as ONE local path segment. A safe slug (immutable, never renamed) is returned as it
+    is; anything else (a separator, ``..``, control characters) is reduced so it cannot leave
+    ``.manifests``."""
+    if is_safe_slug(name):
+        return name
+    return safe_path_segment(name, "unknown", strip="", collapse=False).replace(
+        "..", "_"
     )
 
 
@@ -97,7 +112,8 @@ class BookManifest:
         from src.utils.ddb_scan import scan_prefix
 
         table = self._table
-        assert table is not None
+        if table is None:
+            raise RuntimeError("_repoint_dynamo needs a DynamoDB table")
         changed = 0
         suffix = f"#{entity_type}"
         for item in scan_prefix(table, "book_manifest#"):
@@ -122,16 +138,18 @@ class BookManifest:
         return changed
 
     def _repoint_local(self, entity_type: str, moves: Dict[str, str]) -> int:
-        assert self._local_dir is not None
+        if self._local_dir is None:
+            raise RuntimeError("_repoint_local needs a local directory")
         changed = 0
         for path in sorted(
             (self._local_dir / ".manifests").glob(f"*/{entity_type}.json")
         ):
-            names = set(json.loads(path.read_text(encoding="utf-8")))
-            hit = {o: moves[o] for o in names if o in moves}
-            if hit:
-                self._write_local(path, (names - set(hit)) | set(hit.values()))
-                changed += 1
+            with locked_json(path) as (data, save):
+                names = set(data) if isinstance(data, list) else set()
+                hit = {o: moves[o] for o in names if o in moves}
+                if hit:
+                    save(sorted((names - set(hit)) | set(hit.values())))
+                    changed += 1
         return changed
 
     # --- DynamoDB ---
@@ -153,7 +171,7 @@ class BookManifest:
     def _get_dynamo(self, book: str, entity_type: str) -> List[str]:
         key = self._make_key(book, entity_type)
         try:
-            resp = self._table.get_item(Key={"cache_key": key})
+            resp = self._table.get_item(Key={"cache_key": key}, ConsistentRead=True)
             item = resp.get("Item")
             if item:
                 return list(item.get("filenames", set()))
@@ -164,27 +182,23 @@ class BookManifest:
     # --- Local filesystem ---
 
     def _local_path(self, book: str, entity_type: str) -> Path:
-        assert self._local_dir is not None
-        d = self._local_dir / ".manifests" / book
+        if self._local_dir is None:
+            raise RuntimeError("_local_path needs a local directory")
+        d = self._local_dir / ".manifests" / _segment(book)
         d.mkdir(parents=True, exist_ok=True)
-        return d / f"{entity_type}.json"
+        return d / f"{_segment(entity_type)}.json"
 
     def _register_local(self, book: str, entity_type: str, filename: str) -> None:
+        """Add ``filename`` under the file's lock, so concurrent threads (or processes) never lose
+        an entry to a read-modify-write race."""
         path = self._local_path(book, entity_type)
-        existing = set()
-        if path.exists():
-            try:
-                existing = set(json.loads(path.read_text(encoding="utf-8")))
-            except (
-                Exception
-            ) as e:  # noqa: BLE001 - observed; the rewrite below drops the old list
-                _manifest_error("read_failed", book, entity_type, e)
-        existing.add(filename)
-        self._write_local(path, existing)
-
-    @staticmethod
-    def _write_local(path: Path, names: set) -> None:
-        path.write_text(json.dumps(sorted(names)), encoding="utf-8")
+        try:
+            with locked_json(path) as (data, save):
+                names = set(data) if isinstance(data, list) else set()
+                names.add(filename)
+                save(sorted(names))
+        except Exception as e:  # noqa: BLE001 - observed; the entry is not recorded
+            _manifest_error("register_failed", book, entity_type, e)
 
     def _get_local(self, book: str, entity_type: str) -> List[str]:
         path = self._local_path(book, entity_type)
@@ -257,8 +271,12 @@ def _apply_moves(
 def _drop_applied(pending: Dict[str, Dict[str, str]]) -> None:
     with _moves_lock:
         for entity, moves in pending.items():
-            for old in moves:
-                _moves.get(entity, {}).pop(old, None)
+            current = _moves.get(entity, {})
+            for old, target in moves.items():
+                if (
+                    current.get(old) == target
+                ):  # re-noted to a new survivor meanwhile: keep it
+                    del current[old]
 
 
 def flush_moves(manifest: Optional[BookManifest] = None) -> int:

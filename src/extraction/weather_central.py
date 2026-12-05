@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.extraction._entity_common import (
     load_book_metadata,
     load_json_index,
+    event_registry_key,
+    is_event_processed,
     load_processed_registry,
     persist_index,
     save_processed_registry,
@@ -1252,7 +1254,12 @@ def extract_weather_central(
     # batch COLLECT pass re-raises BatchModeCollecting before reaching it, so the event stays unmarked
     # until its results are actually retrieved.
     _processed = load_processed_registry(weather_dir, "weather")
-    if str(event_file) in _processed:
+    # Legacy str(path) key (old scheme) names this exact file, so it is trusted. The registry is
+    # shared across books, hence per_book=False.
+    if (
+        is_event_processed(_processed, event_file, per_book=False)
+        or str(event_file) in _processed
+    ):
         from src.utils.config import should_reprocess
 
         if not should_reprocess("weather"):
@@ -1336,7 +1343,9 @@ def extract_weather_central(
         )
 
     # Mark processed (ANSWERED pass only — collect re-raises before here). Idempotent.
-    save_processed_registry(weather_dir, "weather", {str(event_file): True})
+    save_processed_registry(
+        weather_dir, "weather", {event_registry_key(event_file): True}
+    )
 
     logger.info("Updated %d weather mentions in central repository", weather_updated)
     observe(

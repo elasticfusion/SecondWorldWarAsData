@@ -6,9 +6,15 @@ inventory tables, and the version string). This module reads that copy instead o
 API once per weather file:
 
 * each year file is streamed ONCE, keeping only the rows for the dates the weather files need;
-* every element comes from the CLOSEST station that recorded it that day (no maximum distance);
+* every element comes from the CLOSEST station that recorded it that day, within
+  ``weather.ghcnd_max_station_km`` (default 50 km); a farther station is never shown as local weather;
 * the station's name, distance and compass heading from the place are published, and the GHCND
   version is part of the record, so the reader can judge validity.
+
+Where the data lives: the pinned NOAA copy is ``s3://<bucket>/reference/noaa-ghcnd/<version>/``;
+the result is each weather record's ``noaa_observed`` block (``output/weather/*.json``, synced to
+S3). Only (file, lat, lon, date) is held per wanted file; each record is re-read right before its
+one field is stamped.
 
 Years that are not pinned fall back to the NOAA API (``noaa_weather``) when a key exists.
 """
@@ -332,7 +338,9 @@ _bucket_client = (
 
 
 def _wanted(weather_dir: Path, pin: PinnedCopy, max_items: int) -> Dict[int, list]:
-    """year -> [(file, data, lat, lon, date)] for the weather files this copy can answer."""
+    """year -> [(file, lat, lon, date)] for the weather files this copy can answer. The record body
+    is NOT kept (a run over many books would hold every weather record); ``_stamp`` re-reads it.
+    """
     from src.enrichment.noaa_weather import _load_enrichable_weather
 
     by_year: Dict[int, list] = defaultdict(list)
@@ -345,23 +353,43 @@ def _wanted(weather_dir: Path, pin: PinnedCopy, max_items: int) -> Dict[int, lis
         loaded = _load_enrichable_weather(f, redo=pin.redoes)
         if loaded is None:
             continue
-        data, lat, lon, date = loaded
+        _data, lat, lon, date = loaded
         if len(date) != 10 or not date[:4].isdigit() or int(date[:4]) not in pin.years:
             continue
-        by_year[int(date[:4])].append((f, data, lat, lon, date))
+        by_year[int(date[:4])].append((f, lat, lon, date))
         count += 1
     return by_year
 
 
-def _stamp(f: Path, data: dict, obs: dict) -> bool:
-    """Stamp ``noaa_observed`` onto the weather record. ``data`` is the copy ``_wanted`` read
-    earlier (possibly minutes ago), so only the one field goes onto the record as it is NOW, under
-    the file lock; a whole-record write would undo a concurrent writer's update. False (not
-    counted as enriched) when the record is gone or the schema guard refused it (alerted by the
-    writer)."""
+STAMPED = "stamped"
+
+
+def _stamp(f: Path, obs: dict, pin: PinnedCopy) -> str:
+    """Stamp ``noaa_observed`` onto the weather record. The record is re-read NOW (``_wanted`` saw
+    it minutes ago) and only the one field goes on, as a delta against that fresh copy under the
+    file lock, so a concurrent writer's update is never undone. Returns ``STAMPED`` or the reason
+    it was not: ``gone`` (deleted / unreadable since), ``taken`` (another writer stamped it and
+    the pin has nothing to redo), ``refused`` (schema guard; alerted by the writer)."""
+    from src.utils.entity_records import load_record
     from src.utils.record_delta import persist_delta
 
-    return persist_delta(f, data, {**data, "noaa_observed": obs}, "ghcnd")
+    fresh = load_record(f, "ghcnd")
+    if fresh is None:
+        observe_warn_counted(
+            "ghcnd",
+            "record_gone",
+            key=("gone",),
+            note="a weather record was deleted or unreadable between selection and stamping; "
+            "its observed weather was NOT stamped. Rerun Phase 3 (a corrupt file is alerted "
+            "separately)",
+            file=f.name,
+        )
+        return "gone"
+    have = fresh.get("noaa_observed")
+    if have and not pin.redoes(have):
+        return "taken"
+    ok = persist_delta(f, fresh, {**fresh, "noaa_observed": obs}, "ghcnd")
+    return STAMPED if ok else "refused"
 
 
 def _alert_no_data(no_data: int, sample: List[str], max_km: float) -> None:
@@ -385,6 +413,7 @@ def enrich_weather_pinned(
 ) -> Tuple[int, int]:
     """Stamp weather files from the pinned copy. Returns (enriched, files_without_station_data)."""
     enriched = no_data = 0
+    skipped: Dict[str, int] = defaultdict(int)
     no_data_files: List[str] = []
     max_km = max_station_km()
     wanted = _wanted(weather_dir, pin, max_items)
@@ -402,7 +431,7 @@ def enrich_weather_pinned(
         )
         return 0, 0
     for year, items in sorted(wanted.items()):
-        dates = {it[4].replace("-", "") for it in items}
+        dates = {it[3].replace("-", "") for it in items}
         stats: Dict[str, int] = {}
         try:
             rows = pin.year_rows(year, dates, stats)
@@ -418,7 +447,7 @@ def enrich_weather_pinned(
                 error=type(exc).__name__,
             )
             continue
-        for f, data, lat, lon, date in items:
+        for f, lat, lon, date in items:
             obs = build_observed(
                 rows.get(date.replace("-", ""), {}),
                 stations,
@@ -432,8 +461,12 @@ def enrich_weather_pinned(
                 no_data += 1
                 if len(no_data_files) < _NO_DATA_SAMPLE:
                     no_data_files.append(f.name)
-            elif _stamp(f, data, obs):
-                enriched += 1
+            else:
+                outcome = _stamp(f, obs, pin)
+                if outcome == STAMPED:
+                    enriched += 1
+                else:
+                    skipped[outcome] += 1
         observe(
             "ghcnd",
             "year_done",
@@ -451,6 +484,9 @@ def enrich_weather_pinned(
         "summary",
         enriched=enriched,
         no_station_data=no_data,
+        skipped_gone=skipped["gone"],
+        skipped_taken=skipped["taken"],
+        skipped_refused=skipped["refused"],
         version=pin.version,
     )
     return enriched, no_data

@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from src.schemas import ULID_REGEX
 from src.utils.entity_records import citation_identity, load_record, merge_mentions
+from src.utils.deterministic_ids import book_id
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
 from src.utils.observe import observe, observe_error, observe_warn_counted
@@ -30,7 +31,7 @@ _STUB_RE = re.compile(
 )
 
 
-def _is_stub_citation(text: str) -> bool:
+def is_stub_citation(text: str) -> bool:
     """A citation fragment that is a bare cross-reference/stub (e.g. 'Ibid.',
     'See n. 5, above.') carries no standalone document identity — skip it."""
     t = (text or "").strip()
@@ -183,10 +184,22 @@ def collect_parsed_notes(parsed_file: Path) -> Optional[List[Dict[str, Any]]]:
     )
     if data is None:
         return None
+    if not isinstance(data, dict):
+        observe_warn_counted(
+            "bibliography",
+            "parsed_file_not_object",
+            key=(type(data).__name__,),
+            note=f"{parsed_file.name} holds a JSON {type(data).__name__}, not an object, so this "
+            "chapter's footnotes get no bibliography records; repair the file (re-run Phase 1 "
+            "for the chapter), then re-run Phase 2",
+            file=parsed_file.name,
+        )
+        return None
     # Accept either key — footnotes (same-page) or endnotes (end-of-chapter).
     notes: List[Dict[str, Any]] = []
     for key, ref_type in (("footnotes", "footnote"), ("endnotes", "endnote")):
-        for n in data.get(key, []) or []:
+        listed = data.get(key)
+        for n in listed if isinstance(listed, list) else []:
             if isinstance(n, dict):
                 # Phase 1 records the SOURCE's own label per note (src/notes); the array key is
                 # only the fallback for records written before notes carried a kind.
@@ -299,7 +312,7 @@ def _note_to_material(note: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     (``ibid``/``see n. N``) that carries no standalone document identity.
     """
     text = (note.get("text") or "").strip()
-    if not text or _is_stub_citation(text):
+    if not text or is_stub_citation(text):
         return None
     # Defense-in-depth: only keep http(s) source URLs — a crafted source doc could inject
     # javascript:/data:/file: URLs that would surface downstream in UI/export.
@@ -616,6 +629,10 @@ def _build_mention(
         "reference_number": material.get("reference_number", ""),
         "verbatim_reference": material.get("verbatim_reference", ""),
     }
+    if (
+        book
+    ):  # provenance back to the citing book (its slug is immutable: BookID is stable)
+        mention["BookID"] = book_id(book)
     # EventID/Sub-eventID are NON-nullable ULIDs but OPTIONAL in the mention schema. Only
     # attach them when the material carries a real 26-char ULID — never "" (which would fail
     # the pattern and block the whole bibliography write).
@@ -786,6 +803,50 @@ def _has_mention(mentions: List[Dict], mention: Dict) -> bool:
     return any(citation_identity(m) == key for m in mentions if isinstance(m, dict))
 
 
+def _stamp_known_mention(mentions: List[Dict], mention: Dict) -> bool:
+    """Give the already-stored copy of ``mention`` its BookID when it predates the field (records
+    written before schema 2.39). True when a mention was changed (the shard must be rewritten).
+    """
+    bid = mention.get("BookID")
+    if not bid:
+        return False
+    key = citation_identity(mention)
+    changed = False
+    for m in mentions:
+        if isinstance(m, dict) and citation_identity(m) == key and not m.get("BookID"):
+            if m.get("book") == mention.get("book"):
+                m["BookID"] = bid
+                changed = True
+    return changed
+
+
+def _append_mention_to_shard(
+    shard_path: Path, bib_data: Dict[str, Any], mention: Dict[str, Any]
+) -> Optional[str]:
+    """Add ``mention`` to an existing shard without losing a concurrent writer's mention and
+    without duplicating one: the duplicate check (same citation identity) and the append both run
+    on the shard's FRESH content under the file lock (``locked_json``), so two threads adding the
+    same citation store it once while different mentions both survive. ``bib_data`` is refreshed
+    from what was saved. Returns the BibliographyID, or None when the schema guard refused the
+    write (alerted centrally).
+    """
+    from src.utils.file_lock import locked_json
+
+    with locked_json(Path(shard_path)) as (fresh, save):
+        if not isinstance(fresh, dict) or not fresh:
+            fresh = bib_data  # shard vanished/unreadable: write what we hold
+        mentions = fresh.setdefault("mentions", [])
+        dirty = _stamp_known_mention(mentions, mention)
+        if not _has_mention(mentions, mention):
+            mentions.append(mention)
+            dirty = True
+        if dirty and not save(fresh):
+            return None
+        bib_data.clear()
+        bib_data.update(fresh)
+    return bib_data.get("BibliographyID")
+
+
 def store_bibliography_entry(
     bib_dir: Path,
     material: Dict[str, Any],
@@ -831,13 +892,7 @@ def store_bibliography_entry(
         )  # corrupt: alerted once per file
         if bib_data is None:
             return None  # left as it is (never rewritten): the book is held at the end of the run
-        if not _has_mention(bib_data.get("mentions", []), mention):
-            bib_data.setdefault("mentions", []).append(mention)
-            if not write_json_with_lock(shard_path, bib_data, entity="bibliography"):
-                return (
-                    None  # refused by the schema guard (alerted centrally): not stored
-                )
-        return bib_data.get("BibliographyID")
+        return _append_mention_to_shard(shard_path, bib_data, mention)
 
     bib_data = _build_bib_entry(material)
     bib_data["mentions"].append(mention)
@@ -1179,7 +1234,7 @@ def _points_elsewhere(plain: str) -> bool:
     cit."), a cross-reference ("See below, ch. III."), or only a date."""
     return bool(
         len(plain) < _MIN_SHARED_VERBATIM
-        or _is_stub_citation(plain)
+        or is_stub_citation(plain)
         or _IBID_CONTENT_RE.match(plain)
         or _OPCIT_RE.search(plain)
         or _CROSS_REF_RE.match(plain)
@@ -1243,6 +1298,26 @@ def _verbatim_collapse_groups(groups: Dict[str, List[tuple]]) -> int:
     return folded
 
 
+def _guarded_grouping(step: str, fn: Any, *args: Any, default: Any) -> Any:
+    """Run one grouping pass of the reconcile. A bug or a malformed record in it must not break
+    the reconcile's "never raises" contract: it is alerted (the duplicates it would have folded
+    stay as separate records until fixed) and the reconcile goes on with the groups as they are.
+    Run-stop exceptions (BaseException) still propagate."""
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001 - reconcile never raises
+        observe_error(
+            "bibliography",
+            "reconcile_grouping_failed",
+            note=f"the {step} pass of the bibliography reconcile failed, so its duplicates were "
+            "not folded this run (every record was kept); fix the cause shown in err, then "
+            "re-run bibliography reconcile",
+            step=step,
+            err=f"{type(e).__name__}: {e}"[:200],
+        )
+        return default
+
+
 def reconcile_bibliography_dir(
     bib_dir: Path,
     removed: Optional[List[str]] = None,
@@ -1274,10 +1349,19 @@ def reconcile_bibliography_dir(
     # a legacy fallback); near-title pairs go to review; same-footnote groups are combined.
     groups = _group_bib_files_by_hash(bib_dir, held)
     review: List[Dict[str, Any]] = []
-    title_folded = _exact_title_collapse_groups(groups, review)
-    review += _near_title_candidates(groups)
+    title_folded = _guarded_grouping(
+        "exact_title_collapse", _exact_title_collapse_groups, groups, review, default=0
+    )
+    review += _guarded_grouping(
+        "near_title_candidates", _near_title_candidates, groups, default=[]
+    )
     _write_merge_review(bib_dir, review)
-    folded = _verbatim_collapse_groups(groups) + title_folded
+    folded = (
+        _guarded_grouping(
+            "verbatim_collapse", _verbatim_collapse_groups, groups, default=0
+        )
+        + title_folded
+    )
 
     merged_away = 0
     failed = 0
@@ -1483,14 +1567,16 @@ def _review_pair(
 
 def _write_merge_review(bib_dir: Path, pairs: List[Dict[str, Any]]) -> None:
     """Write the merge candidates for human review (the whole list, rebuilt each run)."""
-    from src.utils.observe import observe_error
+    from src.utils.file_lock import atomic_write_bytes
 
     path = merge_review_path(bib_dir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"pairs": pairs}, indent=2, ensure_ascii=False, sort_keys=True),
-            encoding="utf-8",
+        atomic_write_bytes(
+            path,
+            json.dumps(
+                {"pairs": pairs}, indent=2, ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
         )
     except OSError as e:
         observe_error(

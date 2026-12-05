@@ -3713,16 +3713,31 @@ def _advance_doc_lifecycle(completed_phase: str) -> None:
     try:
         from src.ingestion import doc_lifecycle
 
-        doc_lifecycle.set_status(book, status, next_phase=next_phase)
-        logger.info(
-            "doc lifecycle: %s -> %s (next=%s) after phase %s",
-            book,
-            status,
-            next_phase,
-            completed_phase,
-        )
+        if doc_lifecycle.set_status(book, status, next_phase=next_phase):
+            logger.info(
+                "doc lifecycle: %s -> %s (next=%s) after phase %s",
+                book,
+                status,
+                next_phase,
+                completed_phase,
+            )
+        else:  # set_status already alerted (unknown doc) or logged (done doc re-run)
+            logger.info(
+                "doc lifecycle: %s NOT advanced to %s after phase %s",
+                book,
+                status,
+                completed_phase,
+            )
     except Exception as e:
-        logger.warning("Failed to advance doc lifecycle for %s: %s", book, e)
+        observe_error(
+            "doc_lifecycle",
+            "advance_failed",
+            doc_id=book,
+            to_status=status,
+            reason=type(e).__name__,
+            note="the doc# status write failed, so the dispatcher will not see this phase as "
+            "done; check DynamoDB access of the task role, then fix the doc# record by hand",
+        )
 
 
 def _offramp_doc_needs_review(reason: str) -> None:
@@ -3737,10 +3752,19 @@ def _offramp_doc_needs_review(reason: str) -> None:
     try:
         from src.ingestion import doc_lifecycle
 
-        doc_lifecycle.set_status(book, "needs-review")
-        logger.info("doc lifecycle: %s -> needs-review (%s)", book, reason)
+        if doc_lifecycle.set_status(book, "needs-review"):
+            logger.info("doc lifecycle: %s -> needs-review (%s)", book, reason)
+        else:  # set_status already alerted (unknown doc) or logged (done doc)
+            logger.info("doc lifecycle: %s NOT off-ramped (%s)", book, reason)
     except Exception as e:
-        logger.warning("Failed to off-ramp doc %s to needs-review: %s", book, e)
+        observe_error(
+            "doc_lifecycle",
+            "offramp_failed",
+            doc_id=book,
+            reason=type(e).__name__,
+            note="the doc# needs-review write failed, so the dispatcher may re-dispatch a "
+            "blocked doc; check DynamoDB access of the task role and set the record by hand",
+        )
 
 
 def _final_sync_failed_phase(phase_script: str) -> None:
@@ -6043,15 +6067,16 @@ def _execute_dedup_scripts() -> None:
     # Run each detector as a module from the repo root (/app). A detector that is missing (python -m
     # exits 1) or fails means that entity type got NO duplicate report this run — a data-affecting
     # gap, so it is an observe_error (Slack-escalated), never a silent skip.
-    dedup_modules = [
-        "src.dedup.find_duplicate_people",
-        "src.dedup.find_duplicate_places_v2",
-        "src.dedup.find_duplicate_groups",
-        "src.dedup.find_duplicate_equipment",
-    ]
+    dedup_modules = {
+        "src.dedup.find_duplicate_people": "people",
+        "src.dedup.find_duplicate_places_v2": "places",
+        "src.dedup.find_duplicate_groups": "groups",
+        "src.dedup.find_duplicate_equipment": "equipment",
+    }
+    succeeded: list = []
     dedup_env = os.environ.copy()
     dedup_env["PYTHONPATH"] = "/app"
-    for module in dedup_modules:
+    for module, entity_type in dedup_modules.items():
         logger.info("Running dedup: %s", module)
         result = subprocess.run(
             [sys.executable, "-m", module], cwd="/app", env=dedup_env, check=False
@@ -6062,15 +6087,20 @@ def _execute_dedup_scripts() -> None:
                 "detector_failed",
                 detector=module,
                 returncode=result.returncode,
-                note="no duplicate report for this entity this run",
+                note="no duplicate report for this entity this run; its incremental marker is NOT "
+                "advanced, so the next run re-checks its new records. Fix the detector",
             )
+        else:
+            succeeded.append(entity_type)
     # Auto-merge exact duplicates (identical normalized names) without human review
     _auto_merge_exact_duplicates()
 
     # Record dedup run timestamps for incremental mode
     from src.dedup.incremental import set_last_dedup_run
 
-    for entity_type in ["people", "places", "groups", "equipment"]:
+    # only for detectors that succeeded: a failed one keeps its old marker (its new records would
+    # otherwise never be deduped)
+    for entity_type in succeeded:
         set_last_dedup_run(entity_type)
 
     # Sync dedup reports to S3

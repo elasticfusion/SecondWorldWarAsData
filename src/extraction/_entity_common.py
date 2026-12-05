@@ -11,6 +11,7 @@ This module is the one loader they all delegate to, with the SAFE guard.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -375,6 +376,45 @@ def append_entity_image(
     return True
 
 
+def _is_ordinary_item_error(e: BaseException) -> bool:
+    """True for a per-item error that is best-effort; False for run-stops (NicknameTableError, the
+    GrokModelUnavailable family and other BaseException) that must hold the step."""
+    from src.dedup.unit_key import NicknameTableError
+
+    return isinstance(e, Exception) and not isinstance(e, NicknameTableError)
+
+
+def _warn_item_failed(noun: str, stem: str, e: BaseException) -> None:
+    """One counted, actionable alert per (noun, error type), not per item."""
+    from src.utils.observe import observe_warn_counted
+
+    # the counted alert speaks on the 1st and every 25th failure; each item is still named here
+    logging.getLogger(__name__).warning(
+        "%s enrichment failed for %s: %s", noun, stem, str(e)[:160]
+    )
+    observe_warn_counted(
+        "enrichment",
+        "item_failed",
+        key=(noun, type(e).__name__),
+        note="an item failed to enrich and was skipped; fix the error named and re-run the "
+        "enrichment step (processed items are not redone)",
+        noun=noun,
+        item=stem,
+        err=str(e)[:160],
+    )
+
+
+def _log_progress(log, noun: str, processed: int, total: int, enriched: int) -> None:
+    if processed % 10 == 0 or processed == total:
+        log.info(
+            "  %ss progress: %d/%d done (%d enriched)",
+            noun.capitalize(),
+            processed,
+            total,
+            enriched,
+        )
+
+
 def drain_enrichment_futures(futures, total: int, noun: str) -> int:
     """Drain a {future: file} map of enrichment futures, counting successes and logging progress
     every 10 (and at the end). Returns the enriched count.
@@ -395,23 +435,30 @@ def drain_enrichment_futures(futures, total: int, noun: str) -> int:
     pending = (
         Pending()
     )  # batch rounds: every item queues its request, the step raises once
+    stop: Optional[BaseException] = None  # first run-stop: re-raised after the drain
     for future in as_completed(futures):
         processed += 1
+        if future.cancelled():
+            continue  # never ran (cancelled after a run-stop): not a failed item
         try:
             if future.result():
                 enriched += 1
         except BatchModeCollecting as e:
             pending.note(e)
-        except Exception as e:  # noqa: BLE001 - one failure must not abort the drain
-            log.warning("Failed to enrich %s %s: %s", noun, futures[future].stem, e)
-        if processed % 10 == 0 or processed == total:
-            log.info(
-                "  %ss progress: %d/%d done (%d enriched)",
-                noun.capitalize(),
-                processed,
-                total,
-                enriched,
-            )
+        except (
+            BaseException
+        ) as e:  # noqa: BLE001 - classified below; run-stops re-raise
+            if _is_ordinary_item_error(e):
+                _warn_item_failed(noun, futures[future].stem, e)
+            elif stop is None:
+                # NicknameTableError / GrokModelUnavailable family / KeyboardInterrupt: the step
+                # must hold and retry, never report success. Cancel not-yet-started work.
+                stop = e
+                for other in futures:
+                    other.cancel()
+        _log_progress(log, noun, processed, total, enriched)
+    if stop is not None:
+        raise stop
     pending.raise_if_queued()
     return enriched
 

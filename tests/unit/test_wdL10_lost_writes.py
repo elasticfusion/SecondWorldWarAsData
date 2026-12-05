@@ -284,8 +284,9 @@ def test_ghcnd_stamp_writes_only_the_observation(tmp_path):
         f.write_text(json.dumps(other))  # whatever lands, the delta is the one field
         return True
 
+    pin = mock.Mock(redoes=lambda have: False)
     with mock.patch("src.utils.record_delta.persist_delta", fake_delta):
-        assert ghcnd._stamp(f, rec, {"source": "x"}) is True
+        assert ghcnd._stamp(f, {"source": "x"}, pin) == ghcnd.STAMPED
     assert seen["delta_keys"] == {"noaa_observed"}
 
 

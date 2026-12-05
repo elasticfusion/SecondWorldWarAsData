@@ -1374,7 +1374,9 @@ def test_a_book_figure_map_is_read_from_our_copy_not_skipped_as_a_host(
     monkeypatch.setattr(
         book_figures, "figure_book", lambda u: "USA-E-XChannel" if u == key else None
     )
-    monkeypatch.setattr(book_figures, "read_figure", lambda k: (buf.getvalue(), "webp"))
+    monkeypatch.setattr(
+        book_figures, "read_figure_tri_state", lambda k: (buf.getvalue(), "webp")
+    )
     map_file = tmp_path / "m.json"
     map_file.write_text(json.dumps({"MapID": MAP_ID}))
 

@@ -3202,9 +3202,15 @@ def _count_outage_run(f_name: str) -> int:
     return runs
 
 
+REVIEW_QUEUE_ORIGIN = (
+    "bibliography_resolve"  # tags the resolver's entries in review_queue.json
+)
+
+
 def _queue_entry(f_name: str, data: Dict[str, Any]) -> Dict[str, Any]:
     """Build a human-disposition review-queue record for an unresolved citation."""
     return {
+        "origin": REVIEW_QUEUE_ORIGIN,
         "file": f_name,
         "citation": data.get("citation") or {},
         "verbatim_reference": data.get("verbatim_reference", ""),
@@ -3908,19 +3914,53 @@ def resolve_bibliography_dir(
     return stats
 
 
+def _merge_review_queue(existing: Any, review_queue: List[Dict[str, Any]]) -> List[Any]:
+    """The shared queue after this run: every entry that is not the resolver's own is kept
+    (supplemental's ambiguous items wait here for a human), the resolver's entries are replaced
+    by ``review_queue``. Resolver entries carry ``origin == REVIEW_QUEUE_ORIGIN``. An untagged
+    (legacy) entry is kept unless it names a ``file`` the current resolver queue re-queues, so a
+    legacy entry is never dropped on a guess, only superseded by its fresh, tagged twin.
+    """
+    requeued = {e.get("file") for e in review_queue if isinstance(e, dict)}
+    kept = []
+    for e in existing if isinstance(existing, list) else []:
+        if isinstance(e, dict):
+            if e.get("origin") == REVIEW_QUEUE_ORIGIN:
+                continue
+            if "origin" not in e and e.get("file") in requeued:
+                continue
+        kept.append(e)
+    return kept + list(review_queue)
+
+
 def _write_review_queue(bib_dir: Path, review_queue: List[Dict[str, Any]]) -> None:
-    """Write the human-disposition review queue, if any entries were queued. Fail-safe."""
-    if not review_queue:
-        return
+    """Merge the resolver's human-disposition entries into review_queue.json under the file
+    lock. Only the resolver's own entries are replaced (an empty queue removes just those, so a
+    stale one never persists as pending); other writers' entries survive. A failed write is
+    alerted (the queue then lives only in this run's log)."""
+    from src.utils.file_lock import locked_json
+
+    target = bib_dir / "review_queue.json"
     try:
-        target = bib_dir / "review_queue.json"
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(review_queue, indent=2, ensure_ascii=False), encoding="utf-8"
+        with locked_json(target) as (data, save):
+            written = save(_merge_review_queue(data, review_queue))
+    except (OSError, ValueError) as e:
+        observe_error(
+            "bibliography",
+            "review_queue_write_failed",
+            note=f"{target} not written ({type(e).__name__}: {e}); fix disk/permissions or the "
+            "corrupt file and rerun the resolver so the queue is rebuilt",
+            entries=len(review_queue),
         )
-        tmp.replace(target)  # atomic: a kill mid-write never leaves half a file
-    except OSError as e:
-        logger.warning("Failed to write bibliography review_queue.json: %s", e)
+        return
+    if written is False:
+        observe_error(
+            "bibliography",
+            "review_queue_write_failed",
+            note=f"{target} refused by the write guard; rerun after fixing the reported "
+            "schema problem",
+            entries=len(review_queue),
+        )
 
 
 def _alert_resolve_anomalies(stats: Dict[str, int], processed: int) -> None:

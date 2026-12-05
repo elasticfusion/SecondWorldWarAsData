@@ -57,7 +57,11 @@ def index_entry(gf: Path) -> Optional[Tuple[str, str, Any, str]]:
 
 def load_group_index(groups_dir: Path) -> List[Tuple[str, str, Any, str]]:
     """[(GroupID, name, UnitKey, affiliation)] over all people_groups records, for
-    symbology-constrained matching via the SHARED unit_key."""
+    symbology-constrained matching via the SHARED unit_key. A missing/corrupt nickname table
+    raises NicknameTableError here (never an empty index -> every label a new group)."""
+    from src.extraction.group_resolver import require_nickname_table
+
+    require_nickname_table()
     if not groups_dir.exists():
         return []
     entries = (
