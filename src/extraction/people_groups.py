@@ -20,6 +20,7 @@ from src.extraction._entity_common import (
 )
 from src.grok_client import GrokClient, current_book, for_chapter_book
 from src.json_schemas import PEOPLE_GROUP_ITEM_SCHEMA
+from src.utils.entity_records import merge_mentions
 from src.utils.ids import new_ulid
 from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
@@ -61,8 +62,19 @@ def _merge_list_by_id(existing: list, new_items: list, id_key: str) -> list:
     """Merge lists, deduplicating by ID key."""
     existing_ids = {item.get(id_key) for item in existing if item.get(id_key)}
     for item in new_items:
-        if item.get(id_key) and item[id_key] not in existing_ids:
+        if not item.get(id_key):
+            observe_warn_counted(
+                "groups",
+                "merge_item_without_id",
+                key=(id_key,),
+                note=f"a merged item had no {id_key} and was dropped; the extraction minted no id "
+                "for it, so check the answer's shape and re-run Phase 2 people_groups",
+                id_key=id_key,
+            )
+            continue
+        if item[id_key] not in existing_ids:
             existing.append(item)
+            existing_ids.add(item[id_key])
     return existing
 
 
@@ -71,37 +83,48 @@ def _merge_string_sets(existing: list, new_items: list) -> list:
     return sorted(set(existing) | set(new_items))
 
 
+def _fill_scalars(merged: Dict, new_group: Dict) -> None:
+    """Fill the single-value fields ``merged`` lacks from ``new_group``."""
+    for field in ("nationality", "group_type", "parent_organization"):
+        if new_group.get(field) and not merged.get(field):
+            merged[field] = new_group[field]
+
+
+def _merge_string_fields(merged: Dict, new_group: Dict) -> None:
+    """Union the string-list fields of ``new_group`` into ``merged``."""
+    for field in (
+        "member_countries",
+        "sub_organizations",
+        "aliases",
+        "constituent_units",
+    ):
+        if new_group.get(field):
+            merged[field] = _merge_string_sets(
+                merged.get(field) or [], new_group[field]
+            )
+
+
 def _merge_group(existing: Dict, new_group: Dict) -> Dict:
     """Merge new group data into existing group."""
     merged = existing.copy()
 
-    # Merge event mentions
-    merged["event_mentions"] = _merge_list_by_id(
-        merged.get("event_mentions", []),
-        new_group.get("event_mentions", []),
-        "MentionID",
-    )
+    # Merge event mentions by what they say (MentionIDs are minted per run, so an id match
+    # would duplicate every mention on a re-process).
+    merged["event_mentions"] = list(merged.get("event_mentions") or [])
+    merge_mentions(merged["event_mentions"], new_group.get("event_mentions"))
 
     # Update description if new one is longer
     if len(new_group.get("description", "")) > len(existing.get("description", "")):
         merged["description"] = new_group["description"]
 
-    # Merge member countries and sub-organizations
-    if "member_countries" in new_group:
-        merged["member_countries"] = _merge_string_sets(
-            merged.get("member_countries", []), new_group["member_countries"]
-        )
-
-    if "sub_organizations" in new_group:
-        merged["sub_organizations"] = _merge_string_sets(
-            merged.get("sub_organizations", []), new_group["sub_organizations"]
-        )
-
     # Merge members (people)
-    if "members" in new_group:
+    if new_group.get("members"):
         merged["members"] = _merge_list_by_id(
             merged.get("members", []), new_group["members"], "PersonID"
         )
+
+    _merge_string_fields(merged, new_group)
+    _fill_scalars(merged, new_group)
 
     # PROMOTION: a provisional group (bootstrapped from a person's units_served) that is now
     # confirmed by a REAL narrative extraction is no longer ambiguous — clear the provisional
@@ -207,7 +230,18 @@ def _validate_group_items(items: list) -> list:
             validate(instance=item, schema=PEOPLE_GROUP_ITEM_SCHEMA)
             valid.append(item)
         except ValidationError as e:
-            logger.warning("Dropping invalid group item: %s", e.message)
+            observe_warn_counted(
+                "groups",
+                "invalid_item_dropped",
+                key=("/".join(str(p) for p in e.absolute_path) or e.validator,),
+                note="a group item failed the schema and was NOT saved; check the answer for "
+                "that field and re-run Phase 2 people_groups for the book if groups are missing",
+                group=str(
+                    item.get("group_name", "?") if isinstance(item, dict) else "?"
+                )[:60],
+                reason=str(e.message)[:120],
+                book=current_book.get() or "",
+            )
     return valid
 
 
@@ -234,7 +268,15 @@ def _coerce_group_schema_keys(group: dict) -> None:
 
         strip_unmodeled_keys(group, GROUPS_OUTPUT_SCHEMA, _obs)
     except Exception as e:  # noqa: BLE001 - normalization must never break extraction
-        logger.debug("group schema-key coercion skipped: %s", e)
+        observe_warn_counted(
+            "groups",
+            "key_coercion_failed",
+            key=(type(e).__name__,),
+            note="stray keys could not be stripped, so the schema guard may refuse this group; "
+            "fix the cause and re-run Phase 2 people_groups for the book",
+            group=str(group.get("group_name", "?"))[:60],
+            err=type(e).__name__,
+        )
 
 
 def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> bool:

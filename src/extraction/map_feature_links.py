@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.month_names import MONTHS
-from src.utils.observe import observe, observe_error, observe_warn
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +213,15 @@ def place_coordinates(places_dir: Path) -> Dict[str, Tuple[float, float]]:
             continue
         try:
             rec = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            observe_warn_counted(
+                "map_features",
+                "place_unreadable",
+                key=(type(e).__name__,),
+                note=f"place file {f.name} could not be read, so its coordinates are missing "
+                "from map geometry; fix or restore it, then re-run the coordinates step",
+                error=type(e).__name__,
+            )
             continue
         c = _coords_of(rec) if isinstance(rec, dict) else None
         if c and rec.get("PlaceID"):
@@ -403,8 +411,18 @@ class Linker:
             f = self._files_by_id("place").get(pid) or self.files.get(("place", pid))
             try:
                 rec = json.loads(f.read_text(encoding="utf-8")) if f else {}
-            except (OSError, ValueError):
+            except (OSError, ValueError) as e:
                 rec = {}
+                observe_warn_counted(
+                    "map_features",
+                    "place_record_unreadable",
+                    key=(type(e).__name__,),
+                    note="an existing place record could not be read, so a map may miss its "
+                    "context and create a duplicate place; fix or restore the file "
+                    f"{f.name if f else pid}, then re-run",
+                    place_id=pid,
+                    error=type(e).__name__,
+                )
             self._records[pid] = rec if isinstance(rec, dict) else {}
         return self._records[pid]
 
@@ -560,9 +578,16 @@ class Linker:
         did = _record_id(f, "DateID")
         if did:
             self.files[("date", did)] = f
+            self._date_keys_add(iso)  # remembered only once the record exists
             if not known:
                 self.created["dates"] += 1
                 self._register("dates", f)
+        else:
+            self._refused(
+                "date_unreadable",
+                ValueError("date record has no readable DateID"),
+                date=iso,
+            )
         return did
 
     def _date_known(self, iso: str) -> bool:
@@ -571,9 +596,13 @@ class Linker:
 
         if self._date_keys is None:
             self._date_keys = set(load_json_index_keys(self.dates_dir / "index.json"))
-        known = _normalize_date_key(iso) in self._date_keys
-        self._date_keys.add(_normalize_date_key(iso))
-        return known
+        return _normalize_date_key(iso) in self._date_keys
+
+    def _date_keys_add(self, iso: str) -> None:
+        from src.extraction.dates import _normalize_date_key
+
+        if self._date_keys is not None:
+            self._date_keys.add(_normalize_date_key(iso))
 
     # --- record files -------------------------------------------------------------------------
 
@@ -620,7 +649,15 @@ def _record_id(f: Optional[Path], field_: str) -> Optional[str]:
         return None
     try:
         rec = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        observe_warn_counted(
+            "map_features",
+            "record_unreadable",
+            key=(field_, type(e).__name__),
+            note=f"record file {f.name} could not be read, so it is treated as missing and a "
+            "map may create a duplicate; fix or restore the file, then re-run",
+            error=type(e).__name__,
+        )
         return None
     value = rec.get(field_) if isinstance(rec, dict) else None
     return value if isinstance(value, str) and value else None
@@ -963,11 +1000,18 @@ def _mark_read(map_file: Path, map_rec: Dict[str, Any], fc: Dict[str, Any]) -> b
         "request_ids": prov.get("request_ids"),
         "image_url": prov.get("image_url"),
         "found_in": prov.get("found_in"),
+        **{k: prov[k] for k in ("features_truncated", "features_dropped") if k in prov},
     }
     # only features_provenance, onto the CURRENT record (the reading took minutes: a vision answer
     # or a linked mention stored meanwhile must survive)
     # a refused write was alerted centrally (update_refused); the map stays unread
     return persist_delta(map_file, before, map_rec, map_file.parent.name)
+
+
+def _is_complete(stored: bool, linker: "Linker", linked: int, wanted: int) -> bool:
+    """Everything stored and linked. A map cut by MAX_FEATURES is complete too: the cut is
+    recorded (features_truncated) and alerted once; re-reading gives the same answer."""
+    return bool(stored and linker.refused == 0 and linked == wanted)
 
 
 def persist(
@@ -993,7 +1037,7 @@ def persist(
     target.parent.mkdir(parents=True, exist_ok=True)
     stored = bool(write_json_with_lock(target, fc, entity="map_features"))
     linked = sum(append_map_mentions(f, ms) for f, ms in mentions.items())
-    complete = stored and linker.refused == 0 and linked == len(mentions)
+    complete = _is_complete(stored, linker, linked, len(mentions))
     marked = complete and _mark_read(map_file, map_rec, fc)
     _report(fc, linker, stats, linked, len(mentions), stored, marked)
     return {
@@ -1072,7 +1116,8 @@ def fill_coordinates(out: Path) -> int:
                 "map_features",
                 "unreadable",
                 file=f.name,
-                note="a map features file could not be read",
+                note="a map features file could not be read, so its geometry was not updated; fix or "
+                "restore the file, then re-run the Phase 3 coordinates step",
             )
             continue
         if isinstance(fc, dict) and build_geometry(fc, coords):

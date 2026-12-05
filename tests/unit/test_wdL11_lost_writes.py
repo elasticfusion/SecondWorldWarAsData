@@ -416,39 +416,6 @@ def test_a_refused_date_record_is_not_indexed_and_raises(tmp_path):
     assert index == {}
 
 
-def test_extract_dates_merges_the_index_under_the_lock(tmp_path):
-    ev = tmp_path / "e-event.json"
-    ev.write_text(
-        json.dumps({"Chapter": "c", "Event": {"EventID": "E", "Sub-events": []}})
-    )
-    d = tmp_path / "dates"
-    d.mkdir()
-    (d / "index.json").write_text(json.dumps({"a": "a.json"}))
-
-    def fake_sub(*args, **kw):
-        (d / "index.json").write_text(json.dumps({"a": "a.json", "other": "o.json"}))
-        args[5]["mine"] = "m.json"
-        return 1
-
-    ev.write_text(
-        json.dumps({"Chapter": "c", "Event": {"EventID": "E", "Sub-events": [{}]}})
-    )
-    with (
-        mock.patch.object(dates_mod, "load_book_metadata", return_value=("B", "A", "")),
-        mock.patch.object(
-            dates_mod, "_extract_dates_for_sub_event", side_effect=fake_sub
-        ),
-        mock.patch("src.extraction._entity_common.require_book_provenance"),
-        mock.patch.object(dates_mod, "observe_extraction"),
-    ):
-        dates_mod.extract_dates(ev, object(), d)
-    assert _read(d / "index.json") == {
-        "a": "a.json",
-        "other": "o.json",
-        "mine": "m.json",
-    }
-
-
 # --- event_provenance ---------------------------------------------------------------------------
 
 

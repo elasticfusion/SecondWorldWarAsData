@@ -91,7 +91,9 @@ def test_year_rows_filters_date_element_and_quality():
 def test_observed_uses_closest_station_per_element_with_units():
     stations = g.parse_stations(STATIONS_TXT)
     rows = g.read_year_rows(io.BytesIO(_csv_gz(ROWS)), {"19441216"})
-    obs = g.build_observed(rows["19441216"], stations, *BASTOGNE, "1944-12-16", "v1")
+    obs = g.build_observed(
+        rows["19441216"], stations, *BASTOGNE, "1944-12-16", "v1", 500.0
+    )
     assert obs is not None
     assert obs["temperature_high_c"] == -2.5  # the NEAR station, tenths -> degrees
     assert obs["precipitation_mm"] == 3.0  # only FAR recorded it, so FAR is used

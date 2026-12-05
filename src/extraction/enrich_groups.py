@@ -10,7 +10,13 @@ from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.utils.record_delta import persist_delta
 from src.utils.clock import utc_today_iso
-from src.utils.observe import observe, observe_anomaly, observe_error, observe_info
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_info,
+    observe_warn_counted,
+)
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -101,9 +107,7 @@ def _build_enrichment_query(data: dict) -> tuple[str, str]:
         raise  # the table is required: the step must hold, not guess a name
     except Exception:
         canonical = name
-    nat = (
-        (data.get("nationality") or data.get("country_of_origin") or "").strip().upper()
-    )
+    nat = _text(data.get("nationality") or data.get("country_of_origin")).upper()
     country = _COUNTRY_NAME.get(nat)
     query = canonical
     if country and country.lower() not in canonical.lower():
@@ -111,13 +115,27 @@ def _build_enrichment_query(data: dict) -> tuple[str, str]:
     return query, canonical
 
 
+def _text(value) -> str:
+    """A stripped string, or "" for anything that is not a string (a dict/list/None from a
+    hand-edited or LLM-written record must not raise)."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _canonical_nat(raw) -> str:
+    """Canonical nationality code ("UK"/"United Kingdom"/"GBR" all -> "GBR"), reusing the award
+    registry's normaliser; an unrecognised value falls back to its upper-cased text."""
+    from src.enrichment.award_sources import canonical_nationality
+
+    text = _text(raw)
+    return canonical_nationality(text) or text.upper()
+
+
 def _nationality_contradiction(data: dict, enrich: dict) -> Optional[str]:
-    """Return a reason string if record + enrichment nationalities are BOTH known and differ,
-    else None (unknown on either side is permissive)."""
-    rec_nat = (
-        (data.get("nationality") or data.get("country_of_origin") or "").strip().upper()
-    )
-    got_nat = (enrich.get("nationality") or "").strip().upper()
+    """Return a reason string if record + enrichment nationalities are BOTH known and differ
+    (after normalising spellings, so GBR == UK), else None (unknown on either side is
+    permissive)."""
+    rec_nat = _canonical_nat(data.get("nationality") or data.get("country_of_origin"))
+    got_nat = _canonical_nat(enrich.get("nationality"))
     if rec_nat and got_nat and rec_nat != got_nat:
         return f"nationality contradiction (record {rec_nat} vs enrichment {got_nat})"
     return None
@@ -126,8 +144,8 @@ def _nationality_contradiction(data: dict, enrich: dict) -> Optional[str]:
 def _echelon_contradiction(data: dict, enrich: dict) -> Optional[str]:
     """Return a reason string if record echelon/hierarchy + enrichment unit_type are BOTH known
     and differ, else None (unknown on either side is permissive)."""
-    rec_ech = (data.get("military_hierarchy") or "").strip().lower()
-    got_ech = (enrich.get("unit_type") or "").strip().lower()
+    rec_ech = _text(data.get("military_hierarchy")).lower()
+    got_ech = _text(enrich.get("unit_type")).lower()
     if rec_ech and got_ech and rec_ech != got_ech:
         return f"echelon contradiction (record {rec_ech} vs enrichment {got_ech})"
     return None
@@ -292,7 +310,25 @@ def _load_enrichable_group(group_file: Path):
         with open(group_file, encoding="utf-8") as f:
             data = json.load(f)
     except Exception as e:  # noqa: BLE001
-        logger.debug("Failed to load %s: %s", group_file.name, e)
+        observe_warn_counted(
+            "groups",
+            "enrich_group_unreadable",
+            key=(type(e).__name__,),
+            note="a people_group file could not be read or parsed, so it was not enriched; "
+            "fix or restore the file and re-run group enrichment",
+            file=scrub(group_file.name)[:80],
+            err=type(e).__name__,
+        )
+        return None
+    if not isinstance(data, dict):
+        observe_warn_counted(
+            "groups",
+            "enrich_group_not_object",
+            key=(type(data).__name__,),
+            note="a people_group file is not a JSON object, so it was not enriched; "
+            "fix the file and re-run group enrichment",
+            file=scrub(group_file.name)[:80],
+        )
         return None
     name = data.get("name") or data.get("group_name") or ""
     if not name:
@@ -308,17 +344,21 @@ def _load_enrichable_group(group_file: Path):
     if data.get("enrichment_data"):
         logger.debug("Already enriched: %s", name)
         return None
-    if data.get("enrichment_status") == "not_found":
+    status = data.get("enrichment_status")
+    if status in ("not_found", "ambiguous"):
+        # ambiguous is gated like not_found: re-sent to Grok only once the stamp is stale
         if not should_re_search(data):
-            logger.debug("Previously searched, not found: %s", name)
+            logger.debug("Previously searched (%s): %s", status, name)
             return None
-        logger.info("Re-searching (stale not_found): %s", name)
+        logger.info("Re-searching (stale %s): %s", status, name)
     return data, name
 
 
-def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
-    """Enrich a single people_group file. Returns True if enriched."""
-    loaded = _load_enrichable_group(group_file)
+def enrich_group(group_file: Path, grok_client: GrokClient, loaded=None) -> bool:
+    """Enrich a single people_group file. Returns True if enriched. ``loaded`` is the
+    ``_load_enrichable_group`` result when the caller already read the file (read once).
+    """
+    loaded = loaded or _load_enrichable_group(group_file)
     if loaded is None:
         return False
     data, name = loaded
@@ -362,6 +402,16 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
     ok, reason = _enrichment_agrees(data, enrichment)
     if not ok:
         logger.warning("  ⚠ Enrichment rejected for %s — %s", name, reason)
+        observe_warn_counted(
+            "groups",
+            "enrichment_rejected",
+            key=(reason.split(" (")[0],),
+            note="the looked-up article contradicts the record, so it was not applied and the "
+            "group is marked ambiguous (retried after the re-search window); check the record's "
+            "nationality/echelon and the unit name",
+            group=scrub(name)[:80],
+            reason=reason[:120],
+        )
         data["enrichment_status"] = "ambiguous"
         data["enrichment_ambiguity_reason"] = reason
         data["last_enrichment_search"] = utc_today_iso()
@@ -457,6 +507,31 @@ def _collect_group_enrichments(futures, total: int) -> int:
     return drain_enrichment_futures(futures, total, "group")
 
 
+def _report_group_summary(total: int, needed: int, enriched: int) -> None:
+    """Canonical coverage rollup + anomaly, gated on how many files actually NEEDED enrichment."""
+    # Canonical coverage rollup + anomaly. Gate the anomaly on how many files actually NEEDED
+    # enrichment (not already-enriched / fresh-not_found) so a benign re-run of an already-enriched
+    # corpus — where every enrich_group returns False legitimately — does NOT raise a false anomaly.
+    observe(
+        "groups",
+        "summary",
+        status="ok",
+        total=total,
+        needed=needed,
+        enriched=enriched,
+        skipped=(total - enriched),
+    )
+    if needed > 0 and enriched == 0:
+        observe_anomaly(
+            "groups",
+            "zero_enriched",
+            needed=needed,
+            enriched=0,
+            note="no enrichable group was enriched; Grok or Wikipedia enrichment is failing or "
+            "unreachable. Check their logs and re-run group enrichment",
+        )
+
+
 def enrich_all_groups(
     groups_dir: Path,
     grok_client: GrokClient,
@@ -481,34 +556,18 @@ def enrich_all_groups(
     total = len(group_files)
     # Snapshot how many groups NEED enrichment BEFORE the loop — _load_enrichable_group returns None
     # for a just-enriched record, so counting it AFTER the loop always yields ~0 (misleading summary).
-    needed = sum(1 for gf in group_files if _load_enrichable_group(gf) is not None)
+    loaded = {gf: _load_enrichable_group(gf) for gf in group_files}
+    todo = [gf for gf in group_files if loaded[gf] is not None]
+    needed = len(todo)
 
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(enrich_group, gf, grok_client): gf for gf in group_files}
-        enriched = _collect_group_enrichments(futures, total)
+        futures = {
+            pool.submit(enrich_group, gf, grok_client, loaded[gf]): gf for gf in todo
+        }
+        enriched = _collect_group_enrichments(futures, needed)
 
     logger.info("Group enrichment complete: %d/%d enriched", enriched, len(group_files))
-    # Canonical coverage rollup + anomaly. Gate the anomaly on how many files actually NEEDED
-    # enrichment (not already-enriched / fresh-not_found) so a benign re-run of an already-enriched
-    # corpus — where every enrich_group returns False legitimately — does NOT raise a false anomaly.
-    observe(
-        "groups",
-        "summary",
-        status="ok",
-        total=total,
-        needed=needed,
-        enriched=enriched,
-        skipped=(total - enriched),
-    )
-    if needed > 0 and enriched == 0:
-        observe_anomaly(
-            "groups",
-            "zero_enriched",
-            needed=needed,
-            enriched=0,
-            note="no enrichable group was enriched; Grok or Wikipedia enrichment is failing or "
-            "unreachable. Check their logs and re-run group enrichment",
-        )
+    _report_group_summary(total, needed, enriched)
     return enriched

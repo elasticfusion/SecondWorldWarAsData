@@ -32,6 +32,11 @@ _PAGE_PARAMS = {
 }
 
 
+#: marker set by :func:`page_result` when the image was omitted (licence unresolved); popped by
+#: :func:`lookup_wikipedia_page`, so it never reaches a record
+IMAGE_PENDING = "_image_pending"
+
+
 def _wiki_url(title: str) -> str:
     return f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
 
@@ -112,8 +117,14 @@ def lookup_wikipedia_page(
             if page_id == "-1":
                 continue
             result = accept_page(page_data, title)
+            if result is TRANSIENT:
+                return TRANSIENT  # e.g. an unresolved image licence: never kept as an answer
             if result is not None:
-                _remember_article(subject, title, result)
+                # an article whose image licence was unresolved is not kept: the next lookup
+                # fetches it again and so re-resolves the image (the licence lookup is only
+                # ever cached on success)
+                if not result.pop(IMAGE_PENDING, False):
+                    _remember_article(subject, title, result)
                 return result
     except (
         Exception
@@ -137,23 +148,49 @@ def page_result(
 ) -> dict:
     """The result dict for an accepted page: extract, article URL, image URL and its Commons licence.
 
+    An unresolved Commons licence omits the image (the article is kept) and sets ``IMAGE_PENDING``.
+
     Wikipedia appends tracking params (``?utm_source=...``) to image URLs; query and fragment are
     stripped so the Commons ``File:`` title is valid for the licence lookup (the image URL kept in
     the result is unchanged). It does NOT touch url_registry: the article is recorded as searched
     by :func:`record_article_searched` only after the caller has written the entity record.
     """
+    from src.utils.clock import utc_today_iso
+    from src.utils.observe import observe_warn_counted
+
+    image_pending = False
     img_url = page_data.get("original", {}).get("source", "")
     license_info = None
     if img_url:
         clean_url = img_url.split("?", 1)[0].split("#", 1)[0]
         license_info = fetch_license(clean_url.rsplit("/", 1)[-1])
+        if not license_info:
+            # Commons could not answer: the licence is UNRESOLVED, which is not the answer
+            # "unknown" and must not be recorded as one. Keep the article (extract + URL) but omit
+            # the image (no URL, no licence); IMAGE_PENDING keeps the article out of the cache so a
+            # later lookup retries the image.
+            img_url = ""
+            image_pending = True
+            observe_warn_counted(
+                "wikipedia",
+                "image_omitted_license_unresolved",
+                key=("page_result",),
+                title=title[:80],
+                note="Commons gave no licence for the article image, so the image is omitted and "
+                "the article is kept without it (not cached; the image is retried on the next "
+                "lookup). If it repeats, check Commons availability or the file",
+            )
     resolved = _wiki_url(page_data.get("title", title))
-    return {
+    out = {
         "extract": page_data.get("extract", ""),
         "wikipedia_url": resolved,
         "image": img_url,
-        "license": license_info or "unknown",
+        "license": license_info or "unknown",  # "unknown" only without an image
+        "retrieved": utc_today_iso(),
     }
+    if image_pending:
+        out[IMAGE_PENDING] = True
+    return out
 
 
 def record_article_searched(result: dict) -> bool:
@@ -195,14 +232,18 @@ def add_wikipedia_image(rec: dict, result: dict) -> None:
     image = result.get("image")
     known = {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
     if image and image not in known:
-        rec.setdefault("images", []).insert(
-            0,
-            {
-                "url": image,
-                "license": result.get("license", "unknown"),
-                "source": "wikipedia",
-            },
-        )
+        entry = {
+            "url": image,
+            "license": result.get("license", "unknown"),
+            "source": "wikipedia",
+            "candidate_source": "wikipedia",
+            # provenance: the article the image is on, and when it was retrieved (a result kept
+            # from before these were recorded has no date: omitted, never invented)
+            "source_page_url": result.get("wikipedia_url"),
+        }
+        if result.get("retrieved"):
+            entry["candidate_added_at"] = result["retrieved"]
+        rec.setdefault("images", []).insert(0, entry)
 
 
 def enrich_file(
@@ -341,6 +382,8 @@ def cached_variant_search(
             images[name] = {
                 "url": result.get("image", ""),
                 "license": result.get("license", "unknown"),
+                "source_page_url": result.get("wikipedia_url"),
+                "retrieved": result.get("retrieved"),
             }
     elif transient:
         mark_transient(cache_ns, name, "lookup")
@@ -350,10 +393,12 @@ def cached_variant_search(
 
 
 def fetch_commons_license(filename: str) -> Optional[str]:
-    """Return the Wikimedia Commons ``LicenseShortName`` for ``File:<filename>``, or None.
+    """Return the Wikimedia Commons ``LicenseShortName`` for ``File:<filename>``, ``"unknown"`` when
+    Commons answers but asserts no licence (or has no such file), or None when it could not answer.
 
-    Best-effort (a license lookup must never break enrichment): any error is observed and
-    None is returned. Routed through src.utils.wikimedia_client (shared rate-limit policy; provenance-recorded).
+    None means UNRESOLVED (outage / non-200 / error): the caller must not store or cache it as a
+    licence (:func:`page_result` omits the image). A lookup never breaks enrichment: any error
+    is observed and None is returned. Routed through src.utils.wikimedia_client (shared rate-limit policy; provenance-recorded).
     """
     try:
         from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
@@ -373,17 +418,20 @@ def fetch_commons_license(filename: str) -> Optional[str]:
             subject=filename,
             result_summary_fn=lambda r: f"license status={r.status_code}",
         )
-        if resp is TRANSIENT:
-            return (
-                None  # license is best-effort; the client already logged the transient
-            )
-        if resp.status_code == 200:
+        if resp is TRANSIENT or resp is None:
+            # an outage (TRANSIENT) or a request Commons refused for this name (None, counted
+            # bad_subject by the client): unresolved, the image is omitted, never "unknown"
+            return None
+        status = getattr(resp, "status_code", None)
+        if status == 200:
             pages = resp.json().get("query", {}).get("pages", {})
             for page_data in pages.values():
                 ii = page_data.get("imageinfo", [])
                 if ii:
                     meta = ii[0].get("extmetadata", {})
                     return meta.get("LicenseShortName", {}).get("value", "unknown")
+            return "unknown"  # Commons answered: it has no such file (a genuine answer)
+        _warn_license_unresolved(filename, f"http_{status}")
     except (
         Exception
     ) as e:  # noqa: BLE001 - license is best-effort: observed, never breaks enrichment
@@ -395,7 +443,22 @@ def fetch_commons_license(filename: str) -> Optional[str]:
             key=(type(e).__name__,),
             file=filename[:80],
             error=type(e).__name__,
-            note="Commons licence lookup raised; the image is recorded with licence 'unknown'. "
-            "If it repeats, check the Commons API response format/network",
+            note="Commons licence lookup raised; the image is omitted and retried "
+            "on the next lookup. If it repeats, check the Commons API response format/network",
         )
     return None
+
+
+def _warn_license_unresolved(filename: str, reason: str) -> None:
+    """Alert that Commons gave no usable licence answer (the article image is omitted)."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "wikipedia",
+        "license_unresolved",
+        key=(reason,),
+        file=filename[:80],
+        reason=reason,
+        note="Commons gave no licence answer; the article image is omitted (article not "
+        "cached) and retried on the next lookup. If it repeats, check Commons availability",
+    )

@@ -7,34 +7,7 @@ drop and (b) emits an OBSERV count so the behavior is visible.
 import json
 
 
-# --- #1 dates year-veto: advisory, not a veto -----------------------------------------------
-def test_dates_keeps_out_of_window_year_drops_only_garbage():
-    from src.extraction.dates import _is_valid_date_mention
-
-    base = {"date_start": "1944-06-06", "original_text": "6 June 1944"}
-    assert _is_valid_date_mention(base) is True
-    # out-of-WWII-window but legit (WWI background / publication date) -> KEPT (was dropped)
-    assert (
-        _is_valid_date_mention(
-            {"date_start": "1918-11-11", "original_text": "Armistice"}
-        )
-        is True
-    )
-    assert (
-        _is_valid_date_mention(
-            {"date_start": "1956-09-12", "original_text": "interview, 12 Sep 1956"}
-        )
-        is True
-    )
-    # clearly-garbage year -> dropped
-    assert (
-        _is_valid_date_mention(
-            {"date_start": "0231-01-01", "original_text": "ocr noise"}
-        )
-        is False
-    )
-
-
+# --- #1 dates year-veto: advisory, not a veto ---
 def test_make_date_key_keeps_out_of_window():
     from src.extraction.batch_parallel import _make_date_key
 

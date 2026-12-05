@@ -33,6 +33,7 @@ from urllib.parse import quote_plus, urlparse
 from src.enrichment.award_sources import (
     AwardCitation,
     _gather_person_awards,
+    awards_match as _awards_match,
     today_iso,
 )
 from src.enrichment.award_polite_source import PoliteSource
@@ -101,31 +102,6 @@ def log_run_summary(reset: bool = True) -> dict:
     if out:
         logger.info("Hall of Valor run summary: %s", out)
     return out
-
-
-# Normalize common award-name variants so an entity's award string matches the
-# site's award labels.
-_AWARD_ALIASES = {
-    "dsc": "Distinguished Service Cross",
-    "distinguished service cross": "Distinguished Service Cross",
-    "moh": "Medal of Honor",
-    "medal of honor": "Medal of Honor",
-    "navy cross": "Navy Cross",
-    "silver star": "Silver Star",
-}
-
-
-def _norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9 ]", "", s.lower()).strip()
-
-
-def _canonical_award(award: str) -> str:
-    # Strip trailing parentheticals/suffixes the site appends (e.g.
-    # "Medal of Honor (Posthumously)", "Silver Star (1st Oak Leaf Cluster)") so the
-    # award matches the entity's plain award string + the alias table.
-    base = re.sub(r"\s*\([^)]*\)\s*$", "", award or "").strip()
-    base = re.sub(r"\s*-\s*(posthumous(ly)?)\s*$", "", base, flags=re.I).strip()
-    return _AWARD_ALIASES.get(_norm(base), base)
 
 
 class HallOfValorSource(PoliteSource):
@@ -237,7 +213,7 @@ class HallOfValorSource(PoliteSource):
             return []  # wrong/unverifiable recipient: do not attach
         results: List[AwardCitation] = []
         for award_name, citation in self._parse_awards(html):
-            if want_award and _canonical_award(award_name) != want_award:
+            if want_award and not _awards_match(award_name, want_award):
                 continue
             if not citation:
                 continue
@@ -249,7 +225,7 @@ class HallOfValorSource(PoliteSource):
                     source_name=self.name,
                     source_url=url,
                     retrieved_date=today_iso(),
-                    award=_canonical_award(award_name),
+                    award=award_name.strip(),
                     # Full-name match with the recipient page (see _names_match) +
                     # (optional) award matched.
                     verified=True,
@@ -259,7 +235,7 @@ class HallOfValorSource(PoliteSource):
         return results
 
     def lookup(self, person_name: str, award_hint: str = "") -> List[AwardCitation]:
-        want_award = _canonical_award(award_hint) if award_hint else ""
+        want_award = award_hint or ""
         want_name = person_name
         results: List[AwardCitation] = []
         for url in self._recipient_urls(person_name):

@@ -19,7 +19,7 @@ from typing import List
 
 # Positional cues that introduce a name LIST in a figure caption.
 _POSITIONAL_CUE = re.compile(
-    r"(left to right|right to left|upper left|upper right|lower left|lower right|"
+    r"\b(left to right|right to left|upper left|upper right|lower left|lower right|"
     r"top to bottom|front row|back row|standing|seated|l to r)\s*[:,]?\s*",
     re.IGNORECASE,
 )
@@ -62,12 +62,11 @@ _TITLES = (
 )
 # Title + Name: a title token(s) followed by 1-4 Capitalized name tokens (incl. "von"/"de").
 _TITLE_NAME = re.compile(
-    r"\b("
+    r"\b((?i:"  # case-insensitive for the TITLE only; the name tokens stay case-sensitive
     + "|".join(re.escape(t) for t in sorted(_TITLES, key=len, reverse=True))
-    + r")\s+"
+    + r"))\s+"
     r"((?:(?:von|van|de|der|den|du|le|la)\s+)?[A-Z][a-zA-Z.'-]+(?:\s+(?:von|van|de|der|den)\s+)?"
-    r"(?:\s+[A-Z][a-zA-Z.'-]+){0,3})",
-    re.IGNORECASE,
+    r"(?:\s+[A-Z][a-zA-Z.'-]+){0,3})"
 )
 
 _MAX_NAMES = 20  # a figure caption never names more than a handful; cap defensively.

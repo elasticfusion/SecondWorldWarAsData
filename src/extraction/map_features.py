@@ -34,7 +34,7 @@ from src.schemas import is_ulid
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
 from src.utils.entity_records import load_json
-from src.utils.observe import observe, observe_warn
+from src.utils.observe import observe, observe_warn, observe_warn_counted
 from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
@@ -573,6 +573,27 @@ def to_feature_collection(
     for tid, answer in read.tiles:
         collected.take(tid, answer)
     legend = clean_legend(read.legend)
+    every = _features(map_id, collected)
+    kept = every[:MAX_FEATURES]
+    cut = len(every) - len(kept)
+    if cut or collected.dropped:
+        observe_warn_counted(
+            "map_features",
+            "features_dropped",
+            key=("over_cap" if cut else "no_geometry",),
+            note=f"map {map_id}: kept {len(kept)} features, dropped {cut} past the cap of "
+            f"{MAX_FEATURES} and {collected.dropped} lines/areas with too few anchors. "
+            + (
+                "The map is marked read with features_truncated=true (not re-read); raise "
+                "MAX_FEATURES and clear its features_provenance, or re-read it with tiles"
+                if cut
+                else "Check the map's legend and tiles if lines/areas are missing"
+            ),
+            map_id=map_id,
+            kept=len(kept),
+            dropped_over_cap=cut,
+            dropped_no_geometry=collected.dropped,
+        )
     return {
         "type": "FeatureCollection",
         "MapID": map_id,
@@ -582,7 +603,7 @@ def to_feature_collection(
         "legend": legend["legend"],
         "elevation_scale": legend["elevation_scale"],
         "distance_scale": legend["distance_scale"],
-        "features": _features(map_id, collected)[:MAX_FEATURES],
+        "features": kept,
         "provenance": {
             "model": read.model,
             "request_ids": read.request_ids,
@@ -590,6 +611,7 @@ def to_feature_collection(
             "found_in": found_in or None,
             "read_at": utc_now_iso(),
             "tiles": len(read.tiles),
+            **({"features_truncated": True, "features_dropped": cut} if cut else {}),
         },
     }
 

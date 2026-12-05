@@ -275,7 +275,7 @@ def test_image_place_and_event_provenance_and_link_assets_are_counted(tmp_path):
     with mock.patch("src.utils.observe.observe_warn") as warn:
         assert event_provenance._build_event_section_index(tmp_path) == {}
         assert image_place_link._build_book_section_index(tmp_path) == {}
-        assert link_assets._safe_load_blacklist(mock.Mock(side_effect=OSError)) == []
+        assert link_assets._safe_load_blacklist(mock.Mock(side_effect=OSError)) is None
     scopes = {e[0] for e in _events(warn)}
     # an unreadable section file is said (a provenance gap), by each index builder
     assert {"event_provenance", "image_place", "link_asset"} <= scopes

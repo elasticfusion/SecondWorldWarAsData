@@ -14,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from src.extraction._entity_common import (
     load_book_metadata,
     load_json_index,
+    event_registry_key,
+    is_event_processed,
     load_processed_registry,
     parsed_sibling,
     persist_index,
@@ -239,78 +241,112 @@ def _deduplicate_units(units: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     return result
 
 
+def _award_date_priority(x: Dict[str, Any]) -> tuple:
+    """Most specific date first: full date (YYYY-MM-DD) > year only > no date."""
+    date = x.get("date_awarded")
+    if not date:
+        return (0, "")
+    return (2 if "-" in date else 1, date)
+
+
+def _dates_compatible(a: Any, b: Any) -> bool:
+    """Two dates may name the same event: either is missing, or one is a prefix of the other
+    ("1944" and "1944-06-06")."""
+    a, b = str(a or "").strip(), str(b or "").strip()
+    return not a or not b or a.startswith(b) or b.startswith(a)
+
+
+def _same_award(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Two entries of one (award, class) are the SAME award unless their dates conflict or both
+    carry a different citation (a second Silver Star keeps its own date / citation)."""
+    if not _dates_compatible(a.get("date_awarded"), b.get("date_awarded")):
+        return False
+    ca = " ".join(str(a.get("citation_text") or "").lower().split())
+    cb = " ".join(str(b.get("citation_text") or "").lower().split())
+    return not ca or not cb or ca == cb
+
+
+def _fill_missing(best: Dict[str, Any], others: list[Dict[str, Any]]) -> Dict[str, Any]:
+    """``best`` (copied) with every empty key filled from the first ``others`` entry holding it."""
+    out = dict(best)
+    for o in others:
+        for k, v in o.items():
+            if v not in (None, "", [], {}) and out.get(k) in (None, "", [], {}):
+                out[k] = v
+    return out
+
+
+def _cluster_awards(entries: list[Dict[str, Any]]) -> list[list[Dict[str, Any]]]:
+    """Split the entries of one (award, class) into clusters of the same award."""
+    clusters: list[list[Dict[str, Any]]] = []
+    for a in entries:
+        for cluster in clusters:
+            if all(_same_award(a, m) for m in cluster):
+                cluster.append(a)
+                break
+        else:
+            clusters.append([a])
+    return clusters
+
+
 def _deduplicate_awards(awards: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     """Deduplicate military awards.
 
-    Priority: Award with full date > Award with partial date > Award no date
+    The same (award, class) with compatible dates and citations is ONE award (the most specific
+    date wins; fields another copy holds fill the gaps). Repeat awards with different dates or
+    citations stay distinct, so a second Silver Star is not lost.
     """
-    if not awards:
-        return []
-
-    # Group by (award, class)
     groups: Dict[tuple[str, Optional[str]], list[Dict[str, Any]]] = {}
-    for a in awards:
-        key = (a.get("award", ""), a.get("class"))
-        if key not in groups:
-            groups[key] = []
-        groups[key].append(a)
+    for a in awards or []:
+        groups.setdefault((a.get("award", ""), a.get("class")), []).append(a)
 
-    # For each group, keep best entry (most specific date)
     result = []
     for entries in groups.values():
-        # Sort by date specificity: full date (YYYY-MM-DD) > year only > no date
-        def date_priority(x):
-            date = x.get("date_awarded")
-            if not date:
-                return (0, "")
-            # Full date has dashes, year only doesn't
-            has_full_date = "-" in date
-            return (2 if has_full_date else 1, date)
-
-        best = max(entries, key=date_priority)
-        result.append(best)
-
+        for cluster in _cluster_awards(entries):
+            best = max(cluster, key=_award_date_priority)
+            result.append(_fill_missing(best, [c for c in cluster if c is not best]))
     return result
+
+
+def _best_rank_entry(dated: list[Dict[str, Any]]) -> Dict[str, Any]:
+    """The entry whose date wins: a date compatible with the others ("1944" / "1944-06-06") yields
+    the most specific one; only between conflicting dates is the earliest taken."""
+    best = dated[0]
+    for e in dated[1:]:
+        if _dates_compatible(best["date"], e["date"]):
+            if len(str(e["date"])) > len(str(best["date"])):
+                best = e
+        elif str(e["date"]) < str(best["date"]):
+            best = e
+    return best
 
 
 def _deduplicate_ranks(ranks: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     """Deduplicate and normalize ranks.
 
-    Priority: Rank with date > Abbreviated with date > Full no date > Abbreviated no date
+    One entry per (rank, branch). A rank is first held on its EARLIEST date (the promotion):
+    between conflicting dates the earliest wins; among compatible ones ("1944" / "1944-06-06")
+    the most specific; a dated entry beats an undated one. Other keys any copy
+    carries are kept.
     """
     if not ranks:
         return []
 
-    # Normalize all ranks
-    normalized = []
+    groups: Dict[tuple[str, Optional[str]], list[Dict[str, Any]]] = {}
     for r in ranks:
-        norm_rank = _normalize_rank(r.get("rank", ""))
-        norm_branch = (
+        entry = dict(r)
+        entry["rank"] = _normalize_rank(r.get("rank", ""))
+        entry["branch"] = (
             _normalize_branch(r.get("branch", "")) if r.get("branch") else None
         )
-        normalized.append(
-            {
-                "rank": norm_rank,
-                "date": r.get("date"),
-                "branch": norm_branch,
-            }
-        )
+        entry["date"] = r.get("date")
+        groups.setdefault((entry["rank"], entry["branch"]), []).append(entry)
 
-    # Group by (rank, branch)
-    groups: Dict[tuple[str, Optional[str]], list[Dict[str, Any]]] = {}
-    for r in normalized:
-        key = (r["rank"], r["branch"])
-        if key not in groups:
-            groups[key] = []
-        groups[key].append(r)
-
-    # For each group, keep best entry
     result = []
     for entries in groups.values():
-        # Sort by priority: has date (True first), then by date if both have dates
-        best = max(entries, key=lambda x: (x["date"] is not None, x["date"] or ""))
-        result.append(best)
-
+        dated = [e for e in entries if e["date"]]
+        best = _best_rank_entry(dated) if dated else entries[0]
+        result.append(_fill_missing(best, [e for e in entries if e is not best]))
     return result
 
 
@@ -812,6 +848,32 @@ def _merge_event_mentions(existing: Dict[str, Any], new_person: Dict[str, Any]) 
     existing["event_mentions"] = existing_mentions
 
 
+def _merge_one_affiliation(have: Dict[str, Any], aff: Dict[str, Any]) -> None:
+    """Fold ``aff`` into ``have`` (same group): fill its empty keys; when only ``aff`` is
+    date-verified, take its values."""
+    if aff.get("date_verified") and not have.get("date_verified"):
+        have.update({k: v for k, v in aff.items() if v is not None})
+        return
+    for k, v in aff.items():
+        if have.get(k) in (None, "") and v not in (None, ""):
+            have[k] = v
+
+
+def _merge_group_affiliations(existing: list, new: list) -> list:
+    """Union of two ``group_affiliations`` lists by group name (case-insensitive)."""
+    merged = [dict(a) for a in existing or [] if isinstance(a, dict)]
+    by_name = {str(a.get("group", "")).lower(): a for a in merged}
+    for aff in (a for a in new or [] if isinstance(a, dict)):
+        have = by_name.get(str(aff.get("group", "")).lower())
+        if have is None:
+            have = dict(aff)
+            merged.append(have)
+            by_name[str(aff.get("group", "")).lower()] = have
+        else:
+            _merge_one_affiliation(have, aff)
+    return merged
+
+
 def _merge_bio_lists(existing_bio: Dict[str, Any], new_bio: Dict[str, Any]) -> None:
     """Merge the deduplicated list fields + family + missing scalars of a biographical
     profile, mutating ``existing_bio`` in place (both bios known to be present)."""
@@ -833,6 +895,10 @@ def _merge_bio_lists(existing_bio: Dict[str, Any], new_bio: Dict[str, Any]) -> N
     )
     existing_bio["aliases"] = _merge_list_field(
         existing_bio.get("aliases", []), new_bio.get("aliases", [])
+    )
+    existing_bio["group_affiliations"] = _merge_group_affiliations(
+        existing_bio.get("group_affiliations", []),
+        new_bio.get("group_affiliations", []),
     )
     existing_bio["biography_sources"] = _merge_list_field(
         existing_bio.get("biography_sources", []),
@@ -871,7 +937,8 @@ def _merge_person(
 def _check_if_processed(event_file: Path, people_dir: Path) -> bool:
     """Check if event file has already been processed. Returns True if processed."""
     processed = load_processed_registry(people_dir, "people")
-    if event_file.name in processed:
+    # the people registry lives in output/people/, shared by every book (not per-book)
+    if is_event_processed(processed, event_file, per_book=False):
         from src.utils.config import should_reprocess
 
         if not should_reprocess("people"):
@@ -1393,7 +1460,7 @@ def _mark_event_processed(
         people_dir,
         "people",
         {
-            event_file.name: {
+            event_registry_key(event_file): {
                 "processed_at": event_data.get("extracted_date", ""),
                 "new_people": new_people_count,
                 "updated_people": updated_people_count,
@@ -1598,6 +1665,7 @@ def extract_people(
     index_base = dict(index)  # persist_index writes only what this run adds or changes
 
     empty_counter: dict = {"empty": 0}
+    failed_sub_events = 0
 
     # Pass 1 — extract people for every sub-event (serial Grok extraction + recall-gap
     # surfacing). Collect the people so the slow per-person Phase-2 network enrichment
@@ -1616,6 +1684,11 @@ def extract_people(
             max_retries,
             empty_counter,
         )
+
+        if (
+            extracted_people is None
+        ):  # every attempt failed (already alerted): retry next run
+            failed_sub_events += 1
 
         # RECALL-GAP (fail-safe): surface rank-anchored names in the source that extraction missed.
         _record_recall_gaps_safe(
@@ -1648,10 +1721,22 @@ def extract_people(
 
     _emit_enrich_summary("sync")
 
-    # Mark as processed
-    _mark_event_processed(
-        event_file, people_dir, event_data, new_people_count, updated_people_count
-    )
+    if failed_sub_events:
+        # Deferred, not dropped: an event with a failed sub-event is NOT marked processed, so the
+        # next run extracts it again (the successful sub-events merge idempotently).
+        observe_error(
+            "people",
+            "event_not_marked_processed",
+            note=f"{failed_sub_events} sub-event(s) failed to extract, so this event is not "
+            "marked processed; fix the cause and re-run Phase 2 people for the book",
+            event_id=event_id,
+            failed=failed_sub_events,
+            book=book,
+        )
+    else:
+        _mark_event_processed(
+            event_file, people_dir, event_data, new_people_count, updated_people_count
+        )
 
     logger.info(
         "People directory: %d new, %d updated", new_people_count, updated_people_count

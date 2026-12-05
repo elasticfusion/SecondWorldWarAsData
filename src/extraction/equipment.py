@@ -971,9 +971,9 @@ def _enrich_from_encyclopedias(
             note="no WWII Grokipedia/Wikipedia text; description not generated",
         )
         return
-    source_text = "\n\n".join(f"[{url}]\n{text}" for text, url in sources)[
-        :_GROUNDING_CHARS
-    ]
+    # an equal share per source: a cited source is never cut off entirely by the other one
+    share = _GROUNDING_CHARS // len(sources)
+    source_text = "\n\n".join(f"[{url}]\n{text[:share]}" for text, url in sources)
     primary_url = sources[0][1]
     logger.info("Enriching equipment data for: %s", common_name)
     enriched = _enrich_equipment_data(
@@ -1516,31 +1516,70 @@ def _find_matching_equipment(
     return _fuzzy_match_equipment(common_name, equipment_index)
 
 
+def _stable_dedup(items: list) -> list:
+    """Order-preserving dedup that also accepts unhashable items (dicts/lists)."""
+    out: list = []
+    seen: set = set()
+    for item in items:
+        try:
+            k = json.dumps(item, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            k = repr(item)
+        if k not in seen:
+            seen.add(k)
+            out.append(item)
+    return out
+
+
+def _merge_variants(existing: dict, incoming: list) -> None:
+    """Merge variants by variant_name; first writer wins. A variant with no name is kept as-is
+    (deduplicated) rather than raising KeyError."""
+    merged: Dict[str, dict] = {}
+    nameless: list = []
+    for v in list(existing.get("variants") or []) + list(incoming):
+        name = v.get("variant_name") if isinstance(v, dict) else None
+        if not name:
+            nameless.append(v)
+        elif name not in merged:
+            merged[name] = v
+    existing["variants"] = _stable_dedup(list(merged.values()) + nameless)
+
+
+def _fill_if_empty(existing: dict, equipment_data: dict, key: str) -> None:
+    """First non-empty value wins; a description keeps the source URL it was written from."""
+    if existing.get(key):
+        return
+    existing[key] = equipment_data[key]
+    if key == "description" and equipment_data.get("description_source_url"):
+        existing["description_source_url"] = equipment_data["description_source_url"]
+
+
+def _merge_one_field(existing: dict, equipment_data: dict, key: str) -> None:
+    incoming = equipment_data.get(key)
+    if not incoming:
+        return
+    if key == "alternate_names":
+        existing[key] = _stable_dedup(list(existing.get(key) or []) + incoming)
+    elif key == "variants":
+        _merge_variants(existing, incoming)
+    elif key == "specifications" and isinstance(incoming, dict):
+        existing[key] = {**incoming, **(existing.get(key) or {})}
+    else:
+        _fill_if_empty(existing, equipment_data, key)
+
+
 def _merge_equipment_fields(existing: dict, equipment_data: dict) -> None:
-    """Merge equipment fields from new data into existing."""
-    for key in [
+    """Merge equipment fields from new data into existing, deterministically: the FIRST
+    non-empty description/subcategory wins (it keeps its description_source_url), specifications
+    are merged key by key with existing keys winning, lists keep first-seen order."""
+    for key in (
         "description",
         "alternate_names",
         "subcategory",
         "variants",
         "specifications",
-    ]:
-        if key not in equipment_data or not equipment_data[key]:
-            continue
-
-        if key == "alternate_names" and key in existing:
-            # Merge alternate names
-            existing[key] = list(set(existing[key] + equipment_data[key]))
-        elif key == "variants" and key in existing:
-            # Merge variants by variant_name
-            existing_variants = {
-                v["variant_name"]: v for v in existing.get("variants", [])
-            }
-            for new_variant in equipment_data.get("variants", []):
-                existing_variants[new_variant["variant_name"]] = new_variant
-            existing["variants"] = list(existing_variants.values())
-        else:
-            existing[key] = equipment_data[key]
+    ):
+        _merge_one_field(existing, equipment_data, key)
 
     _merge_related_equipment(existing, equipment_data)
     _merge_crew_accounts(existing, equipment_data)
@@ -2017,13 +2056,21 @@ def _enrich_on_identity(
         # Unknown, not a miss: no enrichment_status and no checked stamp, so it is retried.
         _alert_enrich_deferred(equipment_data, e)
     except Exception as e:  # noqa: BLE001 - enrichment is best-effort, never block
-        # Stamp the CHECK even on failure so the staleness gate still advances (limit
-        # updates); leave enrichment_status unset so a later run can still retry.
-        stamp_checked(equipment_data)
-        logger.warning(
-            "Identity enrichment failed for %s: %s",
-            equipment_data.get("common_name"),
-            e,
+        # A failure is NOT a negative result: no checked stamp and no enrichment_status, so the
+        # record is retried on its next mention / Phase 2 run.
+        name = str(equipment_data.get("common_name") or "")
+        # keyed by exception TYPE: an outage (Grok/Wikipedia down) hits every record, and one
+        # alert per record would flood SNS. The count rides in each (1st, then every 25th) alert.
+        observe_warn_counted(
+            "equipment",
+            "enrich_failed",
+            key=(type(e).__name__,),
+            note=(
+                "identity enrichment raised; the record was left unenriched and unstamped, so "
+                "it is retried next run. Fix the cause named in `error` if this repeats"
+            ),
+            name=name,
+            error=f"{type(e).__name__}: {e}",
         )
 
 

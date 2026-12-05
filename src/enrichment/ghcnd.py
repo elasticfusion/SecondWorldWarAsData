@@ -26,7 +26,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from src.enrichment.noaa_weather import DATATYPE_MAP
 from src.utils.aws_clients import is_s3_not_found, s3_and_bucket
 from src.utils.geo import bearing_deg, compass16, haversine_km
-from src.utils.observe import observe, observe_warn
+from src.utils.observe import observe, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -119,18 +119,63 @@ def _station_info(
     )
 
 
+# A station farther than this from the place is not the place's weather (config
+# weather.ghcnd_max_station_km overrides).
+DEFAULT_MAX_STATION_KM = 50.0
+_NO_DATA_SAMPLE = 10  # files named in the no-data alert
+
+
+def max_station_km() -> float:
+    """The station distance cap in km: config ``weather.ghcnd_max_station_km`` (> 0), else the
+    default. A bad value alerts and falls back to the default."""
+    try:
+        from src.utils.config import load_config
+
+        raw = (load_config().get("weather") or {}).get("ghcnd_max_station_km")
+    except Exception as exc:  # noqa: BLE001 - the default cap still applies
+        observe_warn_counted(
+            "ghcnd",
+            "config_unreadable",
+            key=(type(exc).__name__,),
+            note="config could not be read; the default station cap applies. Fix config.yaml",
+            error=type(exc).__name__,
+        )
+        return DEFAULT_MAX_STATION_KM
+    if raw is None:
+        return DEFAULT_MAX_STATION_KM
+    try:
+        km = float(raw)
+        if km > 0:
+            return km
+    except (TypeError, ValueError):
+        pass
+    observe_warn_counted(
+        "ghcnd",
+        "bad_max_station_km",
+        key=(str(raw),),
+        note="weather.ghcnd_max_station_km must be a positive number of km; using "
+        f"{DEFAULT_MAX_STATION_KM}. Fix config.yaml",
+        value=str(raw)[:20],
+    )
+    return DEFAULT_MAX_STATION_KM
+
+
 def _closest(
     candidates: Iterable[Tuple[str, float]],
     stations: Dict[str, Station],
     lat: float,
     lon: float,
+    max_km: float = DEFAULT_MAX_STATION_KM,
 ) -> Optional[Tuple[float, Dict[str, Any], float]]:
+    """The nearest station WITHIN ``max_km`` that has a value, else None."""
     best: Optional[Tuple[float, Dict[str, Any], float]] = None
     for sid, value in candidates:
         st = stations.get(sid)
         if st is None:
             continue  # no coordinates: cannot place it
         info, dist = _station_info(sid, st, lat, lon)
+        if dist > max_km:
+            continue  # too far to stand for this place
         if best is None or dist < best[0]:
             best = (dist, info, value)
     return best
@@ -143,14 +188,17 @@ def build_observed(
     lon: float,
     date: str,
     version: str,
+    max_km: float = DEFAULT_MAX_STATION_KM,
 ) -> Optional[Dict[str, Any]]:
-    """The ``noaa_observed`` block for one place and day, or None when no usable station recorded
-    anything (never a stamp with no data)."""
+    """The ``noaa_observed`` block for one place and day, or None when no station within
+    ``max_km`` recorded anything (never a stamp with no data, never a far station shown as local
+    weather). The station distance is recorded (``station_distance_km`` and per element).
+    """
     obs: Dict[str, Any] = {}
     per_element: Dict[str, Dict[str, Any]] = {}
     raw: Dict[str, float] = {}
     for element, candidates in day.items():
-        best = _closest(candidates, stations, lat, lon)
+        best = _closest(candidates, stations, lat, lon, max_km)
         if best is None:
             continue
         _dist, info, value = best
@@ -316,11 +364,29 @@ def _stamp(f: Path, data: dict, obs: dict) -> bool:
     return persist_delta(f, data, {**data, "noaa_observed": obs}, "ghcnd")
 
 
+def _alert_no_data(no_data: int, sample: List[str], max_km: float) -> None:
+    """One alert naming (a bounded sample of) the files that got no observed weather."""
+    if not no_data:
+        return
+    observe_warn(
+        "ghcnd",
+        "no_station_data",
+        files=no_data,
+        sample=",".join(sample),
+        max_station_km=max_km,
+        note=f"{no_data} weather file(s) got no observed weather: no station within "
+        f"{max_km} km recorded that day (sample listed). Raise weather.ghcnd_max_station_km "
+        "only if a farther station is acceptable; otherwise the model weather stays",
+    )
+
+
 def enrich_weather_pinned(
     weather_dir: Path, pin: PinnedCopy, max_items: int = 0
 ) -> Tuple[int, int]:
     """Stamp weather files from the pinned copy. Returns (enriched, files_without_station_data)."""
     enriched = no_data = 0
+    no_data_files: List[str] = []
+    max_km = max_station_km()
     wanted = _wanted(weather_dir, pin, max_items)
     if not wanted:
         return 0, 0
@@ -360,9 +426,12 @@ def enrich_weather_pinned(
                 lon,
                 date,
                 pin.version,
+                max_km,
             )
             if obs is None:
                 no_data += 1
+                if len(no_data_files) < _NO_DATA_SAMPLE:
+                    no_data_files.append(f.name)
             elif _stamp(f, data, obs):
                 enriched += 1
         observe(
@@ -376,6 +445,7 @@ def enrich_weather_pinned(
             rows_bad=stats.get("bad", 0),
             version=pin.version,
         )
+    _alert_no_data(no_data, no_data_files, max_km)
     observe(
         "ghcnd",
         "summary",

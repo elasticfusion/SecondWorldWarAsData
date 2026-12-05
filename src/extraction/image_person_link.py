@@ -9,9 +9,9 @@ that depicts them.
 Design (reuse-first, caption-driven):
   parsed image + caption -> parse_caption_person_names -> resolve name -> PersonID (people index,
   full-name then surname) -> append {url, title=caption, source="document:<book>"} to people.images[]
-  via the central guarded writer (schema-validated). Vision (ImageCaptioner) is an OPTIONAL gate:
-  when available, only link images classified as a photograph (skip map/diagram/terrain); without a
-  client, the caption itself is the signal.
+  via the central guarded writer (schema-validated). No new vision call is made (cost): an
+  image already classified "map"/"diagram" by an earlier step (its own ``classification`` field) is
+  skipped; otherwise the caption's parsed names are the signal.
 
 Pure of side effects beyond the people.images[] writes; fail-safe (never raises into the pipeline).
 """
@@ -28,7 +28,11 @@ from src.utils.text_utils import normalize_name
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe, observe_warn  # noqa: E402
+from src.utils.observe import (  # noqa: E402
+    observe,
+    observe_warn,
+    observe_warn_counted,
+)
 
 
 def _build_people_index(people_dir: Path) -> Tuple[Dict[str, Path], Dict[str, Path]]:
@@ -73,7 +77,16 @@ def _read_person_norm_name(pf: Path) -> Tuple[str, str]:
         return "", ""
     try:
         rec = json.loads(pf.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        observe_warn_counted(
+            "image_person",
+            "person_unreadable",
+            key=(type(e).__name__,),
+            note="a people record could not be read, so photos are not linked to that person; "
+            "repair the file and re-run the image-person step",
+            file=pf.name,
+            err=type(e).__name__,
+        )
         return "", ""
     name = rec.get("name") if isinstance(rec, dict) else None
     if not isinstance(name, str) or not name.strip():
@@ -107,7 +120,7 @@ def link_images_to_people(
     parsed_docs: List[Dict[str, Any]],
     people_dir: Path,
     *,
-    grok_client: Any = None,
+    grok_client: Any = None,  # unused (no vision call is made); phase3_enrich_data still passes it, so kept
 ) -> Dict[str, int]:
     """For each parsed doc's captioned images, link depicted people to their PersonID by appending a
     document-sourced entry to people.images[]. Returns a summary. Fail-safe; OBSERV image_person.*.
@@ -130,7 +143,7 @@ def link_images_to_people(
     book_to_section = _build_book_section_index(people_dir.parent)
     for doc in parsed_docs:
         if isinstance(doc, dict):
-            _link_doc_images(doc, full, surname, book_to_section, grok_client, summary)
+            _link_doc_images(doc, full, surname, book_to_section, summary)
     observe(
         "image_person",
         "summary",
@@ -149,7 +162,6 @@ def _link_doc_images(
     full: Dict[str, Path],
     surname: Dict[str, Path],
     book_to_section: Dict[str, str],
-    grok_client: Any,
     summary: Dict[str, int],
 ) -> None:
     """Iterate one parsed doc's captioned images and link each (mutates ``summary``)."""
@@ -163,35 +175,21 @@ def _link_doc_images(
         if not caption or not url:
             continue
         summary["images"] += 1
-        _link_one_image(
-            img, caption, url, book, section_id, full, surname, grok_client, summary
-        )
+        _link_one_image(img, caption, url, book, section_id, full, surname, summary)
 
 
-def _is_people_photo(caption: str, url: str, grok_client: Any) -> bool:
-    """Gate: is this a people photograph (not a map/terrain/diagram)? Uses ImageCaptioner vision
-    classification when a client is available; otherwise falls back to the caption (presence of
-    parsed names is itself evidence). Fail-safe -> True (caption-driven) on any vision error.
-    """
-    if grok_client is None:
-        return True
-    try:
-        from src.extraction.image_captioner import ImageCaptioner
+_NON_PEOPLE_CLASSES = frozenset({"map", "diagram"})
 
-        cap = ImageCaptioner(grok_client=grok_client).caption(
-            None, {"alt_text": caption, "book": ""}
-        )
-        cls = (getattr(cap, "classification", "") or "").lower()
-        # Only reject when vision is CONFIDENT it's a non-people asset.
-        return cls not in ("map", "diagram")
-    except Exception as e:  # noqa: BLE001
-        observe_warn(
-            "image_person",
-            "vision_error",
-            reason=str(e)[:120],
-            note="fail-safe: the image is linked to people only",
-        )
-        return True
+
+def _is_people_photo(img: Dict[str, Any]) -> bool:
+    """False only when an EARLIER step already classified this image as a map/diagram: images.py
+    writes ``vision_classification`` (the vision verdict) and ``content_type`` (the map/image
+    decision) on each parsed image. No vision call is made here: the caption's parsed names are
+    the signal otherwise, so an unclassified image is treated as a people photo."""
+    for field in ("vision_classification", "content_type"):
+        if str(img.get(field) or "").strip().lower() in _NON_PEOPLE_CLASSES:
+            return False
+    return True
 
 
 def _link_one_image(
@@ -202,7 +200,6 @@ def _link_one_image(
     section_id: Optional[str],
     full: Dict[str, Path],
     surname: Dict[str, Path],
-    grok_client: Any,
     summary: Dict[str, int],
 ) -> None:
     """Resolve depicted names in one image's caption and link the image into each person. Fail-safe."""
@@ -216,7 +213,7 @@ def _link_one_image(
                 url=url,
             )
             return
-        if not _is_people_photo(caption, url, grok_client):
+        if not _is_people_photo(img):
             summary["skipped"] += 1
             observe(
                 "image_person",
@@ -245,7 +242,14 @@ def _link_one_image(
             else:
                 summary["skipped"] += 1
     except Exception as e:  # noqa: BLE001 - linking must never crash the pipeline
-        observe_warn("image_person", "error", reason=str(e)[:120])
+        observe_warn(
+            "image_person",
+            "error",
+            reason=str(e)[:120],
+            note="linking one image failed and it was skipped; check the image and people "
+            "records and re-run the image-person step",
+            url=url,
+        )
 
 
 def _append_person_image(

@@ -14,13 +14,14 @@ It REUSES the existing needs-review off-ramp pattern (cf. ``src/ingestion/review
 ``people/review_queue.json`` with ``category='recall-gap'`` for operator triage.
 """
 
+import json
 import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.utils.text_utils import normalize_name
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,25 @@ _MENTION_RE = re.compile(
 )
 
 
+# Capitalized common words that follow a rank word WITHOUT naming a person ("Major Offensive",
+# "General Staff", "Commander Force"): such a phrase is never a recall gap.
+_NON_NAME_WORDS = frozenset(
+    {
+        "offensive", "operation", "operations", "force", "forces", "staff", "headquarters",
+        "command", "road", "battle", "attack", "assault", "campaign", "advance", "effort",
+        "objective", "push", "strike", "air", "army", "navy", "division", "corps", "regiment",
+        "battalion", "company", "group", "unit", "street", "plan", "mobilization", "order",
+        "orders", "reserve", "reserves", "engagement", "action", "mission", "retreat",
+    }
+)  # fmt: skip
+
+
+def _is_person_phrase(name_part: str) -> bool:
+    """False when the text after the rank starts with a common non-name word."""
+    first = name_part.split()[0].lower() if name_part.split() else ""
+    return first not in _NON_NAME_WORDS
+
+
 def find_rank_anchored_mentions(text: str) -> List[str]:
     """Deterministically extract rank-anchored name mentions (full phrase incl. rank). Fail-safe."""
     try:
@@ -108,6 +128,8 @@ def find_rank_anchored_mentions(text: str) -> List[str]:
             return []
         seen: Dict[str, str] = {}
         for m in _MENTION_RE.finditer(text):
+            if not _is_person_phrase(m.group(1)):
+                continue
             phrase = m.group(0).strip()
             key = normalize_name(phrase)
             if key and key not in seen:
@@ -134,8 +156,31 @@ def _norm_str_values(values) -> set:
     out: set = set()
     for v in values or []:
         if isinstance(v, str) and v.strip():
-            out.add(normalize_name(v))
+            key = _name_key(v)
+            if key:
+                out.add(key)
     return out
+
+
+_NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}
+
+
+def _name_key(raw: str) -> str:
+    """Normalized key in "Given Surname" order without generational suffixes.
+
+    "Patton, George S." -> "george s patton"; "George Patton Jr" -> "george patton".
+    """
+    text = raw.strip()
+    if "," in text:
+        head, _, tail = text.partition(",")
+        tail_toks = [t for t in normalize_name(tail).split() if t not in _NAME_SUFFIXES]
+        # "Smith, Jr" is a suffix, not a given name: keep the original order then
+        if tail_toks and head.strip():
+            text = f"{' '.join(tail_toks)} {head}"
+        else:
+            text = head
+    toks = [t for t in normalize_name(text).split() if t not in _NAME_SUFFIXES]
+    return " ".join(toks)
 
 
 def _person_name_keys(person) -> set:
@@ -148,23 +193,76 @@ def _person_name_keys(person) -> set:
     return _norm_str_values(names) | _norm_str_values(alias_list)
 
 
+def _mention_tokens(mention: str) -> List[str]:
+    """Name tokens of a mention without rank words or generational suffixes."""
+    tokens = [t for t in normalize_name(mention).split() if t not in _RANK_TOKENS]
+    return [t for t in tokens if t not in _NAME_SUFFIXES] or tokens
+
+
 def _mention_resolved(mention: str, extracted_keys: set) -> bool:
     """True if a rank-anchored mention maps to an extracted person.
 
     Matches on the SURNAME (last capitalized token), so "General Patton" resolves to an extracted
-    "George Patton". A resolved name must share a surname token with some extracted key.
+    "George Patton". Extracted names may be "Surname, Given", carry a suffix (Jr/III) or a multi-word
+    surname. The surname is the last token of the key or precedes a connector ("Montgomery of
+    Alamein"). When the mention carries more given names ("George Patton") each of them must agree with that key (full token or initial), so "General John Smith" is not resolved
+    by an extracted "Walter Smith".
     """
-    mkey = normalize_name(mention)
-    if not mkey:
-        return False
-    tokens = [t for t in mkey.split() if t not in _RANK_TOKENS]
+    tokens = _mention_tokens(mention)
     if not tokens:
         return False
-    surname = tokens[-1]
-    for ekey in extracted_keys:
-        if surname and surname in ekey.split():
-            return True
-    return False
+    surname, given = tokens[-1], tokens[:-1]
+    # the other tokens must still agree with the mention's given names, so "John Smith" never
+    # resolves to "Walter Smith"
+    return any(
+        _given_agree(given, etoks[:i] + etoks[i + 1 :])
+        for etoks in (k.split() for k in extracted_keys)
+        for i in _surname_positions(etoks, surname)
+    )
+
+
+_SURNAME_CONNECTORS = {
+    "of",
+    "de",
+    "del",
+    "della",
+    "di",
+    "da",
+    "van",
+    "von",
+    "der",
+    "la",
+    "le",
+}
+
+
+def _surname_positions(etoks: List[str], surname: str) -> List[int]:
+    """Indexes where ``surname`` is the surname of an extracted key: its LAST token, or a token
+    followed by a connector ("Montgomery of Alamein"). A first/middle word ("Patton Hall") is not.
+    """
+    return [
+        i
+        for i, tok in enumerate(etoks)
+        if tok == surname
+        and (i == len(etoks) - 1 or etoks[i + 1] in _SURNAME_CONNECTORS)
+    ]
+
+
+def _name_part_agrees(a: str, b: str) -> bool:
+    """Two name tokens agree when equal, or when one is a single-letter initial of the other."""
+    a, b = a.rstrip("."), b.rstrip(".")
+    if a == b:
+        return True
+    return (len(a) == 1 and b[:1] == a) or (len(b) == 1 and a[:1] == b)
+
+
+def _given_agree(given: List[str], egiven: List[str]) -> bool:
+    """Each given name in the mention appears in the extracted name (full token or initial). A
+    mention with no given name, or an extracted name with none, agrees (surname-only evidence).
+    """
+    if not given or not egiven:
+        return True
+    return all(any(_name_part_agrees(g, e) for e in egiven) for g in given)
 
 
 _RANK_TOKENS = {normalize_name(r) for r in _RANKS}
@@ -203,9 +301,43 @@ def _append_recall_gap_items(people_dir: Path, items: List[Dict[str, Any]]) -> N
     from src.utils.file_lock import locked_json
 
     with locked_json(queue_file) as (data, save):
+        if data and not isinstance(data, list):
+            # never replace a non-list file with a fresh list: that would destroy its content
+            observe_error(
+                "recall_gap",
+                "review_queue_not_list",
+                file=str(queue_file.name),
+                kind=type(data).__name__,
+                dropped=len(items),
+                note="people/review_queue.json is not a JSON list so the recall-gap items were "
+                "NOT written; repair the file (it must be a list) and re-run Phase 2 for the book",
+            )
+            return
         existing = data if isinstance(data, list) else []
-        existing.extend(items)
-        save(existing)
+        seen = {_item_key(i) for i in existing if isinstance(i, dict)}
+        fresh = []
+        for item in items:
+            key = _item_key(item)
+            if key not in seen:
+                seen.add(key)
+                fresh.append(item)
+        if fresh:  # a re-run must not grow the queue with the same gaps
+            existing.extend(fresh)
+            save(existing)
+
+
+def _item_key(item: Dict[str, Any]) -> tuple:
+    """Identity of a recall-gap item: the same mention in the same sub-event is one gap."""
+    if not item.get(
+        "mention"
+    ):  # not a recall-gap item: identical only if wholly identical
+        return ("item", json.dumps(item, sort_keys=True, default=str))
+    return (
+        item.get("category"),
+        item.get("event_id"),
+        item.get("sub_event_id"),
+        normalize_name(str(item.get("mention", ""))),
+    )
 
 
 def record_people_recall_gaps(

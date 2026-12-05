@@ -486,16 +486,17 @@ def _find_title(fetch_event: Dict[str, Any]) -> str:
     return _safe_token(f"{host}-{fid}", "fetchfind")
 
 
+class NoKeptPage(Exception):
+    """An approved find has no kept page, so there is nothing to ingest."""
+
+
 def _find_content_bytes(fetch_event: Dict[str, Any]) -> bytes:
     """The bytes to submit for a find: the page it was judged on (kept by ``find_pages``, checked
-    against its checksum), else a provenance HTML stub (the source URL + metadata) so Phase 1 can
-    ingest it like any uploaded source. Raises
-    ``find_pages.PageUnusable`` when the find names a kept page that is missing or altered: it is
-    not submitted (the stub would stand in for a page a person approved)."""
-    import html as _html
-
+    against its checksum). Raises ``find_pages.PageUnusable`` when the find names a kept page that
+    is missing or altered, and ``NoKeptPage`` when it has none: a find with no page is NOT
+    submitted (an HTML stub of its URL/summary would send Phase 0-3 through paid work on no
+    content, with nothing to cite)."""
     from src.utils import find_pages
-    from src.utils.url_hygiene import scrub
 
     page = find_pages.load(fetch_event.get("request_params") or {})
     if page is not None:
@@ -503,28 +504,7 @@ def _find_content_bytes(fetch_event: Dict[str, Any]) -> bytes:
 
     # No local file is read here: no writer puts a quarantine path on a fetch event, and a path
     # taken from a queue item would let a tampered item publish any file the Lambda can read.
-    params = fetch_event.get("request_params") or {}
-    observe(
-        "fetch_review",
-        "submitted_stub",
-        status="warn" if params.get("page_kept") is False else "ok",
-        fetch_event_id=scrub(str(fetch_event.get("fetch_event_id", "")))[:40],
-        provider=scrub(str(fetch_event.get("provider", "")))[:40],
-        note="the find has no kept page, so Phase 0 gets only its URL and summary. To ingest "
-        "the page itself, upload it to contentrepository/ by hand",
-    )
-    url = _html.escape(fetch_event.get("endpoint", ""))
-    provider = _html.escape(str(fetch_event.get("provider", "")))
-    summary = _html.escape(str(fetch_event.get("result_summary", "")))
-    stub = (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<title>Affirmed source: {url}</title></head><body>"
-        f"<h1>Affirmed primary-source find</h1>"
-        f"<p>Source URL: <a href='{url}'>{url}</a></p>"
-        f"<p>Provider: {provider}</p><p>Provenance: {summary}</p>"
-        "</body></html>"
-    )
-    return stub.encode("utf-8")
+    raise NoKeptPage(str(fetch_event.get("fetch_event_id", "")))
 
 
 def _s3_client_and_bucket():
@@ -712,12 +692,26 @@ def _submit_one_find(
             result["submitted"] += 1
             result["source_ids"].append(source_id)
         else:
-            logger.warning(
-                "submit_affirmed_batch: %s uploaded but SUBMITTED status unconfirmed "
-                "(stays AFFIRMED for the next batch)",
-                fid,
+            observe_warn_counted(
+                "fetch_review",
+                "submitted_unconfirmed",
+                key=("status",),
+                fetch_event_id=scrub(str(fid))[:40],
+                note="uploaded but the SUBMITTED status was not confirmed (it stays approved "
+                "for the next batch); check cache-table write access",
             )
             result["skipped"] += 1
+    except NoKeptPage:
+        observe_warn_counted(
+            "fetch_review",
+            "no_kept_page",
+            key=(find.get("provider", ""),),
+            fetch_event_id=scrub(str(fid))[:40],
+            provider=scrub(str(find.get("provider", "")))[:40],
+            note="an approved find has no kept page, so it is NOT submitted (it stays "
+            "approved). Upload the page to contentrepository/ by hand, then reject the find",
+        )
+        result["skipped"] += 1
     except find_pages.PageUnusable as e:
         observe_error(  # per find; rate-limited per scope.event
             "fetch_review",
@@ -730,7 +724,15 @@ def _submit_one_find(
         )
         result["skipped"] += 1
     except Exception as e:  # noqa: BLE001 - one bad find must not sink the batch
-        logger.warning("submit_affirmed_batch: failed to submit %s: %s", fid, e)
+        observe_warn_counted(
+            "fetch_review",
+            "submit_failed",
+            key=(type(e).__name__,),
+            fetch_event_id=scrub(str(fid))[:40],
+            error=type(e).__name__,
+            note="an approved find failed to submit (it stays approved and is tried next "
+            "batch); check S3 access to the data bucket and the cache table",
+        )
         result["skipped"] += 1
 
 
@@ -825,7 +827,13 @@ def submit_affirmed_batch() -> Dict[str, Any]:
 
     client, bucket = _s3_client_and_bucket()
     if client is None:
-        logger.warning("submit_affirmed_batch: no S3 bucket configured — cannot submit")
+        observe_error(
+            "fetch_review",
+            "submit_no_bucket",
+            affirmed=len(affirmed),
+            note="no data bucket is configured, so nothing was submitted (finds stay approved). "
+            "Set S3_BUCKET and press submit again",
+        )
         result["skipped"] = len(affirmed)
         return result
 

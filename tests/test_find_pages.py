@@ -264,22 +264,15 @@ def test_an_altered_kept_page_is_not_submitted(monkeypatch, caplog):
     )
 
 
-def test_a_find_without_a_kept_page_is_submitted_as_a_stub_and_says_so(
-    monkeypatch, caplog
-):
+def test_a_find_without_a_kept_page_is_refused_not_stubbed(monkeypatch):
     find = {
         "fetch_event_id": "e2",
         "endpoint": URL,
         "provider": "openserp-find",
-        "request_params": {"page_kept": False},  # its write failed: a warning
+        "request_params": {"page_kept": False},
     }
-    with caplog.at_level(logging.WARNING):
-        out, puts = _submit(monkeypatch, find)
-    assert out["submitted"] == 1 and b"Affirmed primary-source find" in puts[0]
-    assert (
-        "OBSERV fetch_review.submitted_stub status=warn fetch_event_id=e2"
-        in caplog.text
-    )
+    out, puts = _submit(monkeypatch, find)
+    assert out["submitted"] == 0 and out["skipped"] == 1 and puts == []
 
 
 def test_a_queue_item_cannot_name_a_local_file(monkeypatch, tmp_path):
@@ -287,4 +280,4 @@ def test_a_queue_item_cannot_name_a_local_file(monkeypatch, tmp_path):
     secret.write_text("AWS_SECRET_ACCESS_KEY=x")
     find = {"fetch_event_id": "e3", "endpoint": URL, "quarantine_path": str(secret)}
     out, puts = _submit(monkeypatch, find)
-    assert b"AWS_SECRET_ACCESS_KEY" not in puts[0]  # the stub, not the file
+    assert puts == []  # refused: the file is never read or published

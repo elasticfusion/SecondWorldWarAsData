@@ -69,6 +69,7 @@ weather:
   api_provider: "open-meteo"
   cache_responses: true
   only_precise_dates: true             # Skip vague dates (fewer API calls)
+  ghcnd_max_station_km: 50             # a station farther than this is not shown as the place's weather
   timeout: 30
 
 equipment:

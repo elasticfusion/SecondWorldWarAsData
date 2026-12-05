@@ -146,6 +146,9 @@ MAP_FEATURES_OUTPUT_SCHEMA = {
                 "found_in": make_nullable("string"),
                 "read_at": make_nullable("string"),
                 "tiles": {"type": ["integer", "null"]},
+                # the MAX_FEATURES cap cut the answer: how many features were dropped
+                "features_truncated": {"type": ["boolean", "null"]},
+                "features_dropped": {"type": ["integer", "null"]},
             },
         },
         # When the geometry was last filled from the places' coordinates

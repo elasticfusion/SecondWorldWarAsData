@@ -234,6 +234,58 @@ def load_processed_registry(entity_dir: Path, entity: str) -> dict:
         ) from e
 
 
+def event_registry_key(event_file: Path) -> str:
+    """The location-independent processed-registry key of an event file: ``<book_slug>/<name>``.
+
+    The slug is the file's book folder (``book_slug.chapter_file_book``, the only derivation). A
+    file whose folder is no safe slug has no stable key: it is alerted (rename the book folder)
+    and keyed by its resolved path, so it can never collide with another book's file.
+    """
+    from src.ingestion.book_slug import chapter_file_book
+
+    event_file = Path(event_file)
+    slug = chapter_file_book(event_file.resolve())
+    if slug:
+        return f"{slug}/{event_file.name}"
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "registry",
+        "event_key_no_book_slug",
+        key=(event_file.parent.name,),
+        note="the event file's folder is not a safe book slug, so its processed-registry key is "
+        "its absolute path (not portable between machines); rename the book folder to a safe slug",
+        file=event_file.name,
+    )
+    return str(event_file.resolve())
+
+
+def is_event_processed(processed: dict, event_file: Path, *, per_book: bool) -> bool:
+    """Whether ``event_file`` is in the registry ``processed``. A legacy bare-name entry (the key
+    before ``<book_slug>/<name>``) counts ONLY when the registry is per-book: in a registry shared
+    across books ``chapter1-event.json`` belongs to an unknown book, so it is not trusted (alerted
+    once, counted: the event is re-processed once and re-keyed)."""
+    if event_registry_key(event_file) in processed:
+        return True
+    name = Path(event_file).name
+    if name not in processed:
+        return False
+    if per_book:
+        return True
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "registry",
+        "legacy_bare_name_not_trusted",
+        key=(name,),
+        note="a shared processed registry holds a bare-name entry that may belong to another "
+        "book, so the event is re-processed once and re-keyed as <book_slug>/<name>; Grok "
+        "answers are cached by prompt, so this re-pays only if that cache entry has expired",
+        file=name,
+    )
+    return False
+
+
 def save_processed_registry(entity_dir: Path, entity: str, updates: dict) -> bool:
     """Merge ``updates`` into the entity's processed-events registry under the file lock (a
     concurrent writer's entries are kept). A write that fails is alerted (the events are extracted

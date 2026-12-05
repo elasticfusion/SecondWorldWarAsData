@@ -596,26 +596,6 @@ def create_event_prompt(parsed_data: Dict[str, Any]) -> Optional[str]:
     return prompt
 
 
-def _write_processing_summary(parsed_data: dict) -> None:
-    """Write processing summary to log."""
-    summary_log = Path("logs") / "processing_summary.json"
-    summary_log.parent.mkdir(parents=True, exist_ok=True)
-
-    summary = {
-        "book": parsed_data["book"],
-        "chapter": parsed_data["chapter_title"],
-        "section": parsed_data.get("section", "full"),
-        "paragraph_range": {
-            "start": parsed_data["paragraphs"][0]["absolute_number"],
-            "end": parsed_data["paragraphs"][-1]["absolute_number"],
-            "count": len(parsed_data["paragraphs"]),
-        },
-    }
-
-    with open(summary_log, "a", encoding="utf-8") as f:
-        f.write(json.dumps(summary) + "\n")
-
-
 def _save_event_output(
     response: dict, parsed_file: Path, output_dir: Path
 ) -> Optional[Path]:
@@ -918,10 +898,31 @@ PREVIOUS ATTEMPT FAILED VALIDATION:
 
 Please fix the JSON to match the schema exactly. Ensure:
 - All required fields are present
-- "paragraphs" is an array of integer paragraph numbers only
+- "paragraph_numbers" is an array of integer paragraph numbers only
 - Images and Maps are arrays of [url, description] pairs
 - References are arrays of integers
 """
+
+
+def _safe_extract_chunk(parsed_data, chunk, idx, total, grok_client):
+    """``_extract_chunk``, or None after an alert when the part fails schema validation (one bad
+    part must not discard the others)."""
+    try:
+        return _extract_chunk(parsed_data, chunk, idx, grok_client)
+    except ValidationError as e:
+        observe_error(
+            "events",
+            "chunk_invalid",
+            note="a part of a split chapter failed schema validation and is missing from "
+            "the merged events (the result is marked partial); clear the chapter's events "
+            "cache and re-run Phase 1 for it",
+            book=parsed_data.get("book", ""),
+            chapter=parsed_data.get("chapter_title", ""),
+            chunk=idx + 1,
+            of=total,
+            reason=str(getattr(e, "message", e))[:200],
+        )
+        return None
 
 
 def _auto_split_and_extract(
@@ -945,7 +946,7 @@ def _auto_split_and_extract(
         return None
     results = []
     for idx, chunk in enumerate(chunks):
-        result = _extract_chunk(parsed_data, chunk, idx, grok_client)
+        result = _safe_extract_chunk(parsed_data, chunk, idx, len(chunks), grok_client)
         if result:
             results.append(result)
     if not results:
@@ -1095,8 +1096,6 @@ def extract_events(
     # Load parsed data
     with open(parsed_file, "r", encoding="utf-8") as f:
         parsed_data = json.load(f)
-
-    _write_processing_summary(parsed_data)
 
     # Create prompt
     prompt = create_event_prompt(parsed_data)

@@ -131,7 +131,7 @@ def test_link_skips_non_people_photo_when_vision_says_map(tmp_path):
 
     # patch _is_people_photo to simulate a vision 'map' classification
     orig = M._is_people_photo
-    M._is_people_photo = lambda caption, url, gc: False
+    M._is_people_photo = lambda img: False
     try:
         summary = M.link_images_to_people(docs, d, grok_client=object())
     finally:
@@ -174,7 +174,7 @@ def test_observability_remediation(tmp_path, caplog):
 
 
 def test_observability_remediation_vision_paths(tmp_path, caplog):
-    """M3 observability: not_people_photo skip + vision_error fail-safe emit OBSERV."""
+    """M3 observability: not_people_photo skip emits OBSERV (no vision call is made)."""
     import logging
 
     d = _people(tmp_path, ["Omar Bradley"])
@@ -194,7 +194,7 @@ def test_observability_remediation_vision_paths(tmp_path, caplog):
     import src.extraction.image_person_link as M
 
     orig = M._is_people_photo
-    M._is_people_photo = lambda caption, url, gc: False
+    M._is_people_photo = lambda img: False
     try:
         with caplog.at_level(logging.INFO, logger="src.extraction.image_person_link"):
             M.link_images_to_people(docs, d, grok_client=object())
@@ -203,29 +203,6 @@ def test_observability_remediation_vision_paths(tmp_path, caplog):
     assert (
         "OBSERV image_person.skipped status=ok reason=not_people_photo" in caplog.text
     )
-
-    # vision client raises inside _is_people_photo -> vision_error fail-safe=people
-    caplog.clear()
-
-    class BoomCaptioner:
-        def __init__(self, grok_client=None):
-            pass
-
-        def caption(self, *a, **k):
-            raise RuntimeError("vision boom")
-
-    import src.extraction.image_captioner as IC_mod
-
-    orig_cap = IC_mod.ImageCaptioner
-    IC_mod.ImageCaptioner = BoomCaptioner
-    try:
-        with caplog.at_level(
-            logging.WARNING, logger="src.extraction.image_person_link"
-        ):
-            M.link_images_to_people(docs, d, grok_client=object())
-    finally:
-        IC_mod.ImageCaptioner = orig_cap
-    assert "OBSERV image_person.vision_error" in caplog.text
 
 
 def test_ulid_attribution_backfill(tmp_path):

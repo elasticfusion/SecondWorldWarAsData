@@ -25,7 +25,7 @@ from src.utils.batch_pending import Pending
 from src.utils.clock import utc_today_iso
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
-from src.utils.observe import observe_info, observe_warn
+from src.utils.observe import observe_info, observe_warn, observe_warn_counted
 
 # User-Agent to avoid bot detection
 USER_AGENT = BROWSER_USER_AGENT
@@ -649,9 +649,9 @@ def _check_duplicate_map(url: str, output_dir: Path) -> bool:
         if existing_file.name in ("index.json", "duplicate_report.json"):
             continue
         try:
-            with open(existing_file) as f:
+            with open(existing_file, encoding="utf-8") as f:
                 existing_data = json.load(f)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue  # malformed/non-record file -> skip (don't drop the whole place)
         if existing_data.get("external_source_url") == url:
             return True
@@ -759,7 +759,7 @@ def _create_map_record(
             date_mention_id=None,
         ),
         **external_map_fields(
-            external_source=result["engine"].title(),
+            external_source=(result.get("engine") or "unknown").title(),
             external_source_url=result["url"],
             archive_id=None,
             license_="Unknown",
@@ -1019,6 +1019,26 @@ def _unverified(url: str, err: VerificationUnavailable) -> None:
     )
 
 
+_REQUIRED_RESULT_STR_FIELDS = ("url", "title")
+
+
+def _result_shape_problem(result: Any) -> Optional[str]:
+    """Why a search result cannot be processed (None when its shape is fine): a dict whose
+    url/title are non-empty strings. Checked up front so a real code bug raised while
+    processing a well-formed result is never swallowed as "malformed"."""
+    if not isinstance(result, dict):
+        return f"not_a_dict:{type(result).__name__}"
+    for field in _REQUIRED_RESULT_STR_FIELDS:
+        value = result.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return f"bad_{field}"
+    for field in ("description", "engine"):  # optional, but a str when present
+        value = result.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"bad_{field}"
+    return None
+
+
 def _process_results(
     results: list,
     place_name: str,
@@ -1041,6 +1061,20 @@ def _process_results(
     imported = skipped_downloaded = 0
     unverified = False
     for result in results:
+        problem = _result_shape_problem(result)
+        if problem:
+            # skipped and counted (by reason, not per result): one malformed result must not
+            # abort the place, whose retry would repeat the paid verification before it
+            observe_warn_counted(
+                "openserp_maps",
+                "malformed_result",
+                key=(problem,),
+                note="a search result had the wrong shape and was skipped; if this repeats, "
+                "check the OpenSERP engine output for this place",
+                place=place_name[:80],
+                reason=problem,
+            )
+            continue
         try:
             event_id, event_name, sub_event_id, sub_event_name = event_ids
             was_imported, skipped = _process_search_result(
@@ -1089,7 +1123,7 @@ def _process_place_file(
     trusted_hosts: Optional[Sequence[str]] = None,
 ) -> tuple:
     """Process a single place file for map search. Returns (imported, skipped_searched, skipped_downloaded)."""
-    with open(place_file) as f:
+    with open(place_file, encoding="utf-8") as f:
         place_data = json.load(f)
 
     place_name = place_data.get("current_name", "")
