@@ -2,7 +2,6 @@
 
 from src.schemas import (
     METADATA_PROPERTIES,
-    ULID_PATTERN,
     date_field,
     entity_version,
     enum_field,
@@ -165,8 +164,16 @@ WEATHER_OUTPUT_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "MentionID": ulid_field(nullable=True),
                     "EventID": ulid_field(),
-                    "Sub-eventID": ulid_field(),
+                    # ONE spelling across entities (weather 2.29; was ``Sub-eventID``, which the
+                    # writer never used, so the written key went unvalidated).
+                    "Sub_eventID": ulid_field(nullable=True),
+                    "Event_Name": make_nullable("string"),
+                    "Sub_event_Name": make_nullable("string"),
+                    "book": make_nullable("string"),
+                    "author": make_nullable("string"),
+                    "series": make_nullable("string"),
                     # 2.25: each mention keeps its own statement (the record's extracted_data
                     # holds the first one; later mentions' text was lost before).
                     "weather_description": make_nullable("string"),

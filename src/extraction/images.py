@@ -6,6 +6,8 @@ with event/place/date linking, and optionally downloads image files.
 
 import json
 import logging
+import re
+from collections import Counter
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, Optional, Tuple
 
@@ -15,9 +17,18 @@ from src.utils.entity_records import load_record
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
+
+_ISO_DAY = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+_MONTHS = (
+    "january february march april may june july august september october november december"
+).split()
+_MIN_LABEL_CHARS = 3
+_AMBIGUOUS_MIN_IMAGES = (
+    10  # fewer images than this: a high ambiguous ratio is not a finding
+)
 
 _DOWNLOAD_TIMEOUT = 30
 _USER_AGENT = BROWSER_USER_AGENT
@@ -273,47 +284,163 @@ def _event_ctx(event_id, event_name, se: dict) -> Dict[str, Any]:
     }
 
 
-def _find_linked_place(
-    sub_event_id: str, places_dir: Path
-) -> Tuple[Optional[str], Optional[str]]:
-    """Find PlaceMentionID and place_name for a sub-event."""
-    index_file = places_dir / "index.json"
-    if not index_file.exists():
-        return None, None
+class _LinkIndex:
+    """Sub_eventID -> candidate entities of one kind (place or date), built ONCE per run (lazily,
+    on first lookup) from the entity directory instead of rescanning every record per image.
 
-    index = load_json_index(index_file)  # an unreadable index raises (holds the book)
-    for fname in index.values():
-        data = load_record(
-            places_dir / fname, "images"
-        )  # corrupt: alerted once, skipped
-        if data is None:
+    A candidate is ``(entity_id, mention_id, label)``: the entity's own id, the MentionID of its
+    event_mentions entry for that sub-event, and its display value (place name / date).
+    """
+
+    def __init__(
+        self, entity_dir: Path, kind: str, id_key: str, mention_key: str
+    ) -> None:
+        self._dir = entity_dir
+        self.kind = kind
+        self._id_key = id_key
+        self._mention_key = mention_key
+        self._by_sub_event: Optional[Dict[str, Dict[str, Tuple[str, str, Any]]]] = None
+        self._built_sig: Tuple[int, int] = (0, 0)
+        self.builds = 0
+        self.rebuilds = 0
+        self.stats: Counter = Counter()  # linked / ambiguous / none, per lookup
+
+    def _label(self, data: dict) -> Any:
+        if self.kind == "date":
+            return data.get("date_start") or data.get("date")
+        return data.get("current_name")
+
+    def _build(self) -> Dict[str, Dict[str, Tuple[str, str, Any]]]:
+        self.builds += 1
+        out: Dict[str, Dict[str, Tuple[str, str, Any]]] = {}
+        index_file = self._dir / "index.json"
+        if not index_file.exists():
+            return out
+        index = load_json_index(index_file)  # unreadable index raises (holds the book)
+        for fname in index.values():
+            data = load_record(self._dir / fname, "images")  # corrupt: alerted, skipped
+            if data is None:
+                continue
+            entity_id = data.get(self._id_key)
+            for m in data.get("event_mentions") or []:
+                seid = m.get("Sub_eventID")
+                mention_id = m.get(self._mention_key)
+                if not (seid and entity_id and mention_id):
+                    continue
+                # first mention of each distinct entity wins; entities are what can be ambiguous
+                out.setdefault(seid, {}).setdefault(
+                    entity_id, (entity_id, mention_id, self._label(data))
+                )
+        return out
+
+    def _signature(self) -> Tuple[int, int]:
+        """(index.json mtime, directory mtime) in ns: changes when places/dates are added or
+        rewritten after the index was built (a record edited in place, with the index file
+        untouched, is not seen: Phase 2 runs images after the entity steps, so none is expected).
+        """
+        sig = []
+        for path in (self._dir / "index.json", self._dir):
+            try:
+                sig.append(path.stat().st_mtime_ns)
+            except OSError:
+                sig.append(0)
+        return sig[0], sig[1]
+
+    def _candidates(self, sub_event_id: str) -> Dict[str, Tuple[str, str, Any]]:
+        sig = self._signature()
+        if self._by_sub_event is None or sig != self._built_sig:
+            if self._by_sub_event is not None:
+                self.rebuilds += 1  # the entity files changed under the run
+            self._built_sig = sig
+            self._by_sub_event = self._build()
+        return self._by_sub_event.get(sub_event_id) or {}
+
+    def _label_forms(self, label: Any) -> "list[str]":
+        """The texts a caption could use for a candidate's label (lowercase)."""
+        text = str(label or "").strip().lower()
+        if len(text) < _MIN_LABEL_CHARS:
+            return (
+                []
+            )  # too short to name anything ("A", "of"): never matched in a caption
+        forms = [text]
+        m = _ISO_DAY.match(text) if self.kind == "date" else None
+        if m:
+            y, mo, d = m.group(1), int(m.group(2)), int(m.group(3))
+            if 1 <= mo <= 12:
+                month = _MONTHS[mo - 1]
+                forms += [f"{d} {month} {y}", f"{month} {d}, {y}", f"{month} {d} {y}"]
+        return forms
+
+    def _named_in(self, cands: Dict[str, Tuple[str, str, Any]], text: str) -> list:
+        """The candidates whose label the image's own text names."""
+        low = (text or "").lower()
+        found = []
+        for cand in cands.values():
+            if any(
+                re.search(rf"(?<!\w){re.escape(f)}(?!\w)", low)
+                for f in self._label_forms(cand[2])
+            ):
+                found.append(cand)
+        return found
+
+    def link(
+        self, sub_event_id: str, text: str = ""
+    ) -> Tuple[Optional[str], Optional[Any]]:
+        """(MentionID, label) of the entity this image belongs to; (None, None) for none.
+
+        One candidate: it. Several (a sub-event usually mentions several places and dates): the one
+        the image's own ``text`` (caption / alt text) names, when it names exactly one; otherwise
+        none (ambiguous: linked to none, counted in the end-of-run summary)."""
+        cands = self._candidates(sub_event_id)
+        if not cands:
+            self.stats["none"] += 1
+            return None, None
+        if len(cands) > 1:
+            cands = {c[0]: c for c in self._named_in(cands, text)} if text else {}
+            if len(cands) != 1:
+                self.stats["ambiguous"] += 1
+                return None, None
+        for _entity_id, mention_id, label in cands.values():
+            self.stats["linked"] += 1
+            return mention_id, label
+        return None, None  # pragma: no cover - cands is non-empty here
+
+
+def report_links(*indexes: "_LinkIndex") -> None:
+    """End of run: one summary per kind (linked / ambiguous / none). Escalates to a warning only
+    when most images with a sub-event stayed ambiguous (>50%, at least 10 images): then the
+    place/date mentions do not tell the images apart and the links need a better rule.
+    """
+    for ix in indexes:
+        n = sum(ix.stats.values())
+        if not n:
             continue
-        for m in data.get("event_mentions", []):
-            if m.get("Sub_eventID") == sub_event_id:
-                return data.get("PlaceID"), data.get("current_name")
-    return None, None
+        fields: Dict[str, Any] = dict(
+            kind=ix.kind,
+            linked=ix.stats["linked"],
+            ambiguous=ix.stats["ambiguous"],
+            none=ix.stats["none"],
+            rebuilds=ix.rebuilds,
+        )
+        if n >= _AMBIGUOUS_MIN_IMAGES and ix.stats["ambiguous"] * 2 > n:
+            observe_warn(
+                "images",
+                "ambiguous_entity_links",
+                note=f"most images could not be linked to one {ix.kind}: their sub-events mention "
+                f"several and the captions name none. Review the image {ix.kind} links, or add a "
+                f"rule that picks the {ix.kind} from the paragraph",
+                **fields,
+            )
+        else:
+            observe_info("images", "entity_links", **fields)
 
 
-def _find_linked_date(
-    sub_event_id: str, dates_dir: Path
-) -> Tuple[Optional[str], Optional[str]]:
-    """Find DateMentionID and date for a sub-event."""
-    index_file = dates_dir / "index.json"
-    if not index_file.exists():
-        return None, None
+def _place_links(places_dir: Path) -> _LinkIndex:
+    return _LinkIndex(places_dir, "place", "PlaceID", "MentionID")
 
-    index = load_json_index(index_file)  # an unreadable index raises (holds the book)
-    for fname in index.values():
-        data = load_record(
-            dates_dir / fname, "images"
-        )  # corrupt: alerted once, skipped
-        if data is None:
-            continue
-        for m in data.get("event_mentions", []):
-            if m.get("Sub_eventID") == sub_event_id:
-                date_val = data.get("date_start") or data.get("date")
-                return data.get("DateID"), date_val
-    return None, None
+
+def _date_links(dates_dir: Path) -> _LinkIndex:
+    return _LinkIndex(dates_dir, "date", "DateID", "DateMentionID")
 
 
 def _relativize(filepath: Path) -> str:
@@ -603,6 +730,29 @@ def _stamp_map_check(record: Dict[str, Any], verdict: Any) -> None:
         record["is_map"] = None
 
 
+def _entity_links(
+    img: dict,
+    event_ctx: Optional[dict],
+    places_dir: Path,
+    dates_dir: Path,
+    place_links: Optional[_LinkIndex],
+    date_links: Optional[_LinkIndex],
+) -> Tuple[Optional[str], Optional[Any], Optional[str], Optional[Any]]:
+    """(place MentionID, place name, date MentionID, date) of the image's sub-event; the image's
+    own caption and alt text break a tie between several candidates."""
+    if not (event_ctx and event_ctx.get("Sub-eventID")):
+        return None, None, None, None
+    seid = event_ctx["Sub-eventID"]
+    own_text = f"{img.get('alt_text') or ''} {img.get('caption') or ''}"
+    place_mention_id, place_name = (place_links or _place_links(places_dir)).link(
+        seid, own_text
+    )
+    date_mention_id, date_val = (date_links or _date_links(dates_dir)).link(
+        seid, own_text
+    )
+    return place_mention_id, place_name, date_mention_id, date_val
+
+
 def _process_single_image(
     img: dict,
     event_data: Optional[dict],
@@ -612,6 +762,8 @@ def _process_single_image(
     download: bool,
     storage_dir: Path,
     captioner: Optional[Any] = None,
+    place_links: Optional[_LinkIndex] = None,
+    date_links: Optional[_LinkIndex] = None,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     """Process one image. Returns (record, local_copy).
 
@@ -627,11 +779,9 @@ def _process_single_image(
     if event_data:
         event_ctx = _find_sub_event_for_image(img, event_data)
 
-    place_mention_id = place_name = date_mention_id = date_val = None
-    if event_ctx and event_ctx.get("Sub-eventID"):
-        seid = event_ctx["Sub-eventID"]
-        place_mention_id, place_name = _find_linked_place(seid, places_dir)
-        date_mention_id, date_val = _find_linked_date(seid, dates_dir)
+    place_mention_id, place_name, date_mention_id, date_val = _entity_links(
+        img, event_ctx, places_dir, dates_dir, place_links, date_links
+    )
 
     local_copy = None
     width = height = None
@@ -730,6 +880,10 @@ def extract_images(
     index = load_json_index(index_path, "images")  # an unreadable index raises
 
     existing_urls = _load_existing_urls(images_dir, index)
+    place_links = _place_links(
+        places_dir
+    )  # one Sub_eventID index per run, built on first use
+    date_links = _date_links(dates_dir)
 
     extracted = 0
     downloaded = 0
@@ -763,6 +917,8 @@ def extract_images(
                 index,
                 existing_urls,
                 doc_map_urls,
+                place_links,
+                date_links,
             )
             extracted += e_d
             downloaded += d_d
@@ -780,6 +936,7 @@ def extract_images(
         disk_index.update(index)
         save(disk_index)
 
+    report_links(place_links, date_links)
     logger.info(
         "Image extraction complete: %d extracted, %d downloaded", extracted, downloaded
     )
@@ -859,6 +1016,8 @@ def _extract_one_image(
     index,
     existing_urls,
     doc_map_urls: AbstractSet[str] = frozenset(),
+    place_links: Optional[_LinkIndex] = None,
+    date_links: Optional[_LinkIndex] = None,
 ) -> "Tuple[int, int, int]":
     """Process one parsed image: skip if already-seen or a map, else build+write the entity, update
     the index/existing_urls (by reference), and download the file. Returns (extracted, downloaded,
@@ -878,7 +1037,16 @@ def _extract_one_image(
         return 0, 0, 1
 
     record, local_copy = _process_single_image(
-        img, event_data, book, places_dir, dates_dir, download, storage_dir, captioner
+        img,
+        event_data,
+        book,
+        places_dir,
+        dates_dir,
+        download,
+        storage_dir,
+        captioner,
+        place_links,
+        date_links,
     )
     _stamp_map_check(record, verdict)
     out_file = images_dir / f"{record['ImageID']}.json"

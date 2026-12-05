@@ -137,14 +137,14 @@ def test_fix_invalid_ulids_skip_keys_preserves_reference():
     out = _fix_invalid_ulids(data, skip_keys={"sub_event_id"})
     it = out["places"][0]
     assert it["sub_event_id"] == "BOGUSmangled"  # preserved
-    assert it["places"][0]["PlaceID"] != "bad-id"  # other invalid id still fixed
+    assert (
+        it["places"][0]["PlaceID"] is None
+    )  # a bad reference id is dropped, not minted
     # #448: sub_event_id is now preserved BY DEFAULT too (identity-id invariant) — every caller is
     # protected, not just those passing skip_keys.
     out2 = _fix_invalid_ulids(data)
     assert out2["places"][0]["sub_event_id"] == "BOGUSmangled"
-    assert (
-        out2["places"][0]["places"][0]["PlaceID"] != "bad-id"
-    )  # mention id still fixed
+    assert out2["places"][0]["places"][0]["PlaceID"] is None
 
 
 def test_cosmetic_mangle_recovers_end_to_end(tmp_path):
@@ -185,5 +185,4 @@ def test_identity_ids_never_randomized_by_default():
     assert se["Sub-eventID"] == "MANGLED"
     assert se["people"][0]["Sub_eventID"] == "ref2"
     assert out["sub_event_id"] == "ref3"
-    assert se["people"][0]["PersonID"] != "bad"  # mention id still fixed
-    assert len(se["people"][0]["PersonID"]) == 26
+    assert se["people"][0]["PersonID"] is None  # bad reference dropped, never minted

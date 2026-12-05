@@ -22,7 +22,11 @@ from src.grok_client import BatchModeCollecting, GrokClient
 from src.extraction._entity_common import load_json_index
 from src.utils.record_delta import persist_delta
 from src.utils.clock import utc_today_iso
-from src.utils.entity_records import is_record_file, load_record
+from src.utils.entity_records import (
+    canonical_event_mention,
+    is_record_file,
+    load_record,
+)
 from src.utils.find_queue import FindNotStored
 from src.utils.http_pool import BROWSER_HEADERS
 from src.utils.ids import new_ulid
@@ -1863,6 +1867,17 @@ def _find_group_file(
                 return path
 
     # Canonical-key path (unify linker with deduper).
+    return _find_group_file_by_key(unit_name, group_index, groups_dir)
+
+
+def _find_group_file_by_key(
+    unit_name: str, group_index: Dict[str, str], groups_dir: Path
+) -> Optional[Path]:
+    """The group whose canonical unit key matches ``unit_name``'s. A missing/corrupt nickname
+    table (``NicknameTableError``) propagates so the step holds; any other failure is a miss.
+    """
+    from src.dedup.unit_key import NicknameTableError
+
     try:
         from src.dedup.unit_key import derive_unit_key, unit_keys_match
 
@@ -1878,6 +1893,8 @@ def _find_group_file(
                 path = groups_dir / filename
                 if path.exists():
                     return path
+    except NicknameTableError:
+        raise  # the table is missing/corrupt (alerted once): hold the step, never link blindly
     except Exception:  # noqa: BLE001 - linking is best-effort; never block enrichment
         return None
     return None
@@ -2035,6 +2052,7 @@ def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
     for em in person_data.get("event_mentions", []) or []:
         if not isinstance(em, dict):
             continue
+        em = canonical_event_mention(em)  # an old record may still spell Sub-eventID
         # Build omitting falsy keys: the GROUPS event_mentions schema makes EventID NON-nullable,
         # while a person's EventID is nullable — so a None/absent reference must be OMITTED, never
         # written as null (the item has no `required` list, so omission is schema-valid).

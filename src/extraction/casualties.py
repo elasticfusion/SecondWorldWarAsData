@@ -22,7 +22,7 @@ from src.grok_client import (
 from src.json_schemas import CASUALTY_ITEM_SCHEMA
 from src.utils.entity_records import is_record_file
 from src.utils.ids import new_ulid
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_error,
@@ -564,7 +564,7 @@ def _casualties_by_sub_event(parsed: Any) -> Dict[str, List[Dict[str, Any]]]:
     result = {}
     for seid, items in parsed.items():
         if isinstance(items, list):
-            items = _fix_invalid_ulids(items)
+            items = fix_invalid_ulids(items, "CasualtyID")
             result[seid] = _validate_items(items)
     return result
 

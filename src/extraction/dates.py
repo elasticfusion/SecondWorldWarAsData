@@ -19,7 +19,7 @@ from src.grok_client import GrokClient
 from src.utils.entity_records import add_event_mention
 from src.utils.file_lock import write_json_with_lock
 from src.utils.ids import new_ulid
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import observe, observe_error, observe_info
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.yield_observer import observe_extraction
@@ -426,7 +426,7 @@ def _extract_dates_for_sub_event(
             if not isinstance(date_dict, dict):
                 continue
 
-            fixed_dict = _fix_invalid_ulids(date_dict)
+            fixed_dict = fix_invalid_ulids(date_dict, "DateID")
             if not isinstance(fixed_dict, dict):
                 continue
 

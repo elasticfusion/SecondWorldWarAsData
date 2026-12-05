@@ -22,6 +22,7 @@ import json
 import re
 import subprocess  # nosec B404 - the sanitizer runs in a bounded child process (see _clean)
 import sys
+import threading
 
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 BUDGET_S = 5.0
@@ -52,8 +53,13 @@ URL_SCHEMES = ("http", "https", "mailto")
 DROP_WITH_CONTENT = frozenset({"script", "style", "title", "template"})
 _HEAD_CHARS = 64 * 1024  # a title is in the page's head
 # the child: reads the page and the allowlist as JSON on stdin, writes the cleaned body to stdout
+NOT_RUNNABLE_EXIT = 3  # the child's exit code when ``import nh3`` fails: infrastructure
 _WORKER = (
-    "import json, sys, nh3\n"
+    "import json, sys\n"
+    "try:\n"
+    "    import nh3\n"
+    "except ImportError:\n"
+    f"    sys.exit({NOT_RUNNABLE_EXIT})\n"
     "a = json.load(sys.stdin)\n"
     "sys.stdout.write(nh3.clean(a['html'], tags=set(a['tags']),"
     " attributes={k: set(v) for k, v in a['attributes'].items()},"
@@ -64,6 +70,62 @@ _WORKER = (
 
 class PageTooComplex(ValueError):
     """A page too large, or too slow to strip within the budget: it is not kept."""
+
+
+class SanitizerFailed(RuntimeError):
+    """The sanitizer cannot run at all (nh3 not importable in the child): infrastructure, not the
+    page. The caller retries later; it must never treat the page as too complex."""
+
+
+_failure_said: set = set()  # alert causes already raised this process (once each)
+_failure_lock = threading.Lock()
+
+
+def reset_state() -> None:
+    """Forget which alerts were raised (a new run, or tests)."""
+    with _failure_lock:
+        _failure_said.clear()
+
+
+def _sanitizer_failed(code: int, stderr: str) -> SanitizerFailed:
+    """The sanitizer cannot run (nh3 missing): every page would fail alike, so say it ONCE per
+    process (thread-safe), and return the exception."""
+    with _failure_lock:
+        first = "not_runnable" not in _failure_said
+        _failure_said.add("not_runnable")
+    if first:
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "html_safety",
+            "sanitizer_failed",
+            exit_code=code,
+            why=stderr[-200:],
+            note="the sanitizer child could not import nh3, so no page can be kept (they are "
+            "retried later): install nh3 in this image (pip install nh3) or run "
+            "`python -I -c 'import nh3'` to see why the child fails",
+        )
+    return SanitizerFailed(
+        f"the sanitizer is not runnable (exit {code}): {stderr[-200:]}"
+    )
+
+
+def _page_crashed(code: int, stderr: str) -> PageTooComplex:
+    """This page made the sanitizer child exit non-zero while nh3 imports fine: the page is the
+    cause and the crash reproduces, so the page is not kept (like a page too complex) after a
+    counted warning, once per exit code (not per page)."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "html_safety",
+        "page_crashed_sanitizer",
+        key=(str(code),),
+        exit_code=code,
+        why=stderr[-200:],
+        note="a page crashed the sanitizer child (exit code and stderr tail in this line); that "
+        "page is not kept. If this repeats for many pages, check the nh3 version",
+    )
+    return PageTooComplex(f"crashed the sanitizer (exit {code})")
 
 
 def _clean(html: str) -> str:
@@ -92,10 +154,10 @@ def _clean(html: str) -> str:
         )
     except subprocess.TimeoutExpired as e:  # the child is killed by subprocess.run
         raise PageTooComplex(f"not stripped within {BUDGET_S:.0f} s") from e
+    if proc.returncode == NOT_RUNNABLE_EXIT:
+        raise _sanitizer_failed(proc.returncode, proc.stderr or "")
     if proc.returncode != 0:
-        raise PageTooComplex(
-            f"the sanitizer exited {proc.returncode}: {proc.stderr[-200:]}"
-        )
+        raise _page_crashed(proc.returncode, proc.stderr or "")
     return proc.stdout
 
 
@@ -128,8 +190,9 @@ def _title(html: str) -> str:
 
 def strip_active_content(html: str) -> str:
     """The page rebuilt from the allowlist (a complete document: its escaped ``<title>`` and the
-    cleaned body). Raises ``PageTooComplex`` for a page over ``MAX_PAGE_BYTES`` or one that cannot
-    be stripped within ``BUDGET_S``."""
+    cleaned body). Raises ``SanitizerFailed`` when the child cannot run (nh3 missing), and ``PageTooComplex`` for
+    a page over ``MAX_PAGE_BYTES``, one that cannot be stripped within ``BUDGET_S``, or one that
+    crashes the sanitizer."""
     size = len((html or "").encode("utf-8", errors="replace"))
     if size > MAX_PAGE_BYTES:
         raise PageTooComplex(f"{size} bytes (limit {MAX_PAGE_BYTES})")

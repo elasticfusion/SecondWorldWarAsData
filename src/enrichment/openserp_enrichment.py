@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 import requests
 
 from src.grok_client import BatchModeCollecting
+from src.utils import fetch_provenance as fp
 from src.utils import find_pages, find_queue
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso, utc_today_iso
@@ -164,6 +165,7 @@ _METRIC_KEYS = (
     "finds_queued",
     "finds_already_queued",
     "finds_failed",
+    "finds_unknown",  # the queue could not be read: the entity is left unsearched (retried)
     "finds_no_origin",  # an entity with no ULID: its finds are not queued
     "finds_refused",  # a URL the queue will not take (unsafe or malformed)
     "pages_not_kept",  # a fetched page that could not be stored (its find has no page)
@@ -321,6 +323,7 @@ def write_metrics(output_dir: Any) -> Dict[str, Any]:
         # OBSERV-keyed). Rates as int permille to keep the line int-only (no log-forging surface).
         _emit_openserp_summary(snap)
         _emit_openserp_anomalies(snap)
+        find_queue.report_unknown_skips()  # one alert for a queue that was unreadable
     except Exception as e:  # noqa: BLE001 - metrics are best-effort
         logger.debug("Could not write OpenSERP metrics: %s", e)
     return snap
@@ -356,6 +359,7 @@ def _emit_openserp_summary(snap: Dict[str, Any]) -> None:
         finds_queued=snap["finds_queued"],
         finds_already_queued=snap["finds_already_queued"],
         finds_failed=snap["finds_failed"],
+        finds_unknown=snap.get("finds_unknown", 0),
         pages_not_kept=snap.get("pages_not_kept", 0),
         pages_reused=snap.get("pages_reused", 0),
         verify_batched=snap.get("verify_batched", 0),
@@ -1971,7 +1975,7 @@ def find_page(
     ):  # before any fetch or Grok request is spent on it
         _metric("finds_refused")
         return None
-    if find_queue.already_queued(FIND_PROVIDER, url, origin):
+    if _find_known(url, origin):
         _metric("finds_already_queued")
         _page_note("known")
         return None
@@ -2041,8 +2045,19 @@ def _follow_links(
         {**(extra or {}), "followed_from": url},
         ),  # fmt: skip
         # the page's own document (D37-1) goes with the page, not as a find of its own
-        skip=lambda u: u in own or find_queue.already_queued(FIND_PROVIDER, u, origin),
+        skip=lambda u: u in own or _find_known(u, origin),
     )
+
+
+def _find_known(url: str, origin: Any) -> bool:
+    """Whether an earlier run already queued this URL for the entity. Raises ``FindStateUnknown``
+    when the queue cannot be read: not "known" (no paging credit), and the entity must NOT be
+    marked searched, so the find is asked again next run (alerted at end of run)."""
+    state = find_queue.queued_state(FIND_PROVIDER, url, origin)
+    if state == fp.UNKNOWN:
+        _metric("finds_unknown")
+        raise find_queue.FindStateUnknown(find_queue.clean_for_log(url))
+    return state == fp.RECORDED
 
 
 # --- Image Search ---

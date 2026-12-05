@@ -98,9 +98,21 @@ def _items(args, table, s3, bucket) -> List[npl.PullItem]:
     return npl.apply_statuses(items, table)
 
 
+def _failed(e: Exception) -> int:
+    """The alert already went out (the library raised after observe_error): say it plainly, exit 1."""
+    print(
+        f"nara_pull_list: failed, nothing written ({type(e).__name__}: {e})",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def cmd_build(args) -> int:
     table, s3, bucket = _aws(args.env, args.region)
-    items = _items(args, table, s3, bucket)
+    try:
+        items = _items(args, table, s3, bucket)
+    except (npl.UnreadablePullRow, OSError) as e:
+        return _failed(e)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     npl.export_csv(items, out / "nara_pull_list.csv")
@@ -115,7 +127,10 @@ def cmd_build(args) -> int:
 
 def cmd_status(args) -> int:
     table, _s3, _b = _aws(args.env, args.region)
-    npl.set_status(table, args.item, args.status, args.by, args.notes or "")
+    try:
+        npl.set_status(table, args.item, args.status, args.by, args.notes or "")
+    except (npl.UnreadablePullRow, OSError) as e:
+        return _failed(e)
     print(f"{args.item}: {args.status}")
     return 0
 

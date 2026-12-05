@@ -664,16 +664,6 @@
                 }
             }
         ],
-        "./src/utils/json_validator.py": [
-            {
-                "code": "reportAssignmentType",
-                "range": {
-                    "startColumn": 15,
-                    "endColumn": 36,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./src/utils/logger.py": [
             {
                 "code": "reportAttributeAccessIssue",

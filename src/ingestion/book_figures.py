@@ -614,7 +614,15 @@ def read_figure(key: str) -> Tuple[Optional[bytes], Optional[str]]:
     ext = _figure_ext(key)
     if ext is None:
         return None, None
-    body = _read_local(key) or _read_s3(key)
+    body = _read_local(key)
+    if body is None:
+        try:
+            body = _read_s3(key)
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - not "missing": the caller skips, retried later
+            _read_deferred(key, e)
+            return None, None
     if body is None or len(body) > _MAX_FIGURE_BYTES:
         observe_warn_counted(
             "figures",
@@ -629,10 +637,31 @@ def read_figure(key: str) -> Tuple[Optional[bytes], Optional[str]]:
     return body, ext
 
 
+def _read_deferred(key: str, e: BaseException) -> None:
+    """An S3 read that failed for a reason other than "no such key" (access denied, throttling,
+    a network error): an outage, so the figure is NOT reported missing and its map not dropped.
+    """
+    from src.utils import service_outage
+
+    service_outage.failed("s3", "read_figure", type(e).__name__)
+    observe_warn_counted(
+        "figures",
+        "read_deferred",
+        key=(type(e).__name__,),
+        figure_key=key[:160],
+        err=type(e).__name__,
+        note="the figure could not be read from S3 (not a missing key): it is skipped this run "
+        "and retried next run. Check the task role's s3:GetObject on the data bucket and S3 health",
+    )
+
+
 def _read_local(key: str) -> Optional[bytes]:
+    """The local copy of a figure, or None when it is absent or empty (an empty file is a failed
+    write, not a figure: the S3 copy is tried)."""
     root = Path(os.environ.get("CONTENT_SYNC_ROOT", "/app"))
     path = root / key
-    return path.read_bytes() if path.is_file() else None
+    body = path.read_bytes() if path.is_file() else None
+    return body or None
 
 
 def _read_s3(key: str) -> Optional[bytes]:
@@ -641,9 +670,14 @@ def _read_s3(key: str) -> Optional[bytes]:
     s3, bucket = s3_and_bucket()
     if not bucket:
         return None
+    from src.utils.aws_clients import is_s3_not_found
+
     try:
         resp = s3.get_object(Bucket=bucket, Key=key)
         return resp["Body"].read(_MAX_FIGURE_BYTES + 1)
-    except Exception as e:  # noqa: BLE001 - a missing figure is reported by the caller
-        logger.debug("figure read failed %s: %s", key, e)
-        return None
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - only a missing key is "missing"; the rest raises
+        if is_s3_not_found(e):
+            return None
+        raise

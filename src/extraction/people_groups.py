@@ -21,7 +21,7 @@ from src.extraction._entity_common import (
 from src.grok_client import GrokClient, current_book, for_chapter_book
 from src.json_schemas import PEOPLE_GROUP_ITEM_SCHEMA
 from src.utils.ids import new_ulid
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_error,
@@ -523,7 +523,7 @@ def extract_people_groups(
         observe_extraction("people_groups", event_data, 0)
         return groups_dir
 
-    groups = _fix_invalid_ulids(groups)
+    groups = fix_invalid_ulids(groups, "GroupID")
     groups = _validate_group_items(groups)
 
     unsaved = _enrich_and_save_groups(groups, groups_dir, book, author, series)

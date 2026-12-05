@@ -23,12 +23,12 @@ from src.grok_client import (
 )
 from src.schemas import entity_version as _entity_version
 from src.utils.clock import utc_now_iso, utc_today_iso
-from src.utils.entity_records import load_record, merge_mentions
+from src.utils.entity_records import load_record, mention_sub_event, merge_mentions
 from src.utils.file_lock import locked_json
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_error,
@@ -210,7 +210,10 @@ class EquipmentMention(BaseModel):
     )
     EventID: str = Field(description="Links to Event.EventID")
     Event_Name: Optional[str] = None
-    Sub_eventID: str = Field(description="Links to Sub-eventID in Event.Sub-events[]")
+    Sub_eventID: Optional[str] = Field(
+        default=None,
+        description="Links to Sub-eventID in Event.Sub-events[]; null when none",
+    )
     Sub_event_Name: Optional[str] = None
     date: Optional[str] = None
     DateID: Optional[str] = Field(default=None, description="Links to date file")
@@ -2368,7 +2371,7 @@ def _extract_equipment_with_llm(
             event_id=(event_data.get("Event") or {}).get("EventID", ""),
             note="refine returned no usable classification; kept minimal present record",
         )
-    return _fix_invalid_ulids(refined, skip_keys={_SETTLED_SE})
+    return fix_invalid_ulids(refined, "EquipmentID", skip_keys={_SETTLED_SE})
 
 
 def _extract_equipment_broad(
@@ -2843,17 +2846,42 @@ def _equipment_cache_key(
 
 
 def _warn_sub_event_unmatched(
-    event_data: Dict[str, Any], paragraph_numbers: List[int]
+    event_data: Dict[str, Any],
+    paragraph_numbers: List[int],
+    reason: str = "no_paragraph_match",
 ) -> None:
-    """No sub-event holds the item's paragraphs: counted, actionable."""
+    """No single sub-event can be attributed to the item: counted, actionable."""
     observe_warn_counted(
         "equipment",
         "sub_event_unmatched",
-        key=(event_data["Event"].get("EventID", ""),),
+        key=(reason,),
+        event_id=event_data["Event"].get("EventID", ""),
         paragraphs=",".join(str(n) for n in paragraph_numbers[:5]),
-        note="no sub-event holds the item's paragraphs (events left them out?): the mention was "
-        "put on the FIRST sub-event - check events coverage",
+        note="the mention has no sub-event (Sub_eventID left null, no guess, no date link): its "
+        "paragraphs match no sub-event or it has none and the event has several; review "
+        "events coverage for this EventID",
     )
+
+
+def _match_sub_event(
+    sub_events: List[Dict[str, Any]],
+    paragraph_numbers: List[int],
+    settled_se: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """The sub-event holding the paragraphs, or (unquoted) the one the item was settled in."""
+    from src.utils.paragraph_numbers import paragraph_number as _para_number
+
+    for se in sub_events:
+        if not paragraph_numbers:
+            if settled_se and se.get("Sub-eventID") == settled_se:
+                return se
+            continue
+        fulltext = se.get("Sub-event_fulltext", {})
+        if isinstance(fulltext, dict) and any(
+            _para_number(key) in paragraph_numbers for key in fulltext
+        ):
+            return se
+    return None
 
 
 def _find_sub_event(
@@ -2862,32 +2890,23 @@ def _find_sub_event(
     settled_se: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Find the sub-event matching the given paragraph numbers; an item with no paragraphs
-    (unquoted) belongs to the sub-event it was settled in (``settled_se``)."""
-    from src.utils.paragraph_numbers import paragraph_number as _para_number
-
+    (unquoted) belongs to the sub-event it was settled in (``settled_se``). Never guesses:
+    returns {} unless the match is unambiguous (or the event has exactly one sub-event).
+    """
     sub_events = event_data["Event"].get("Sub-events", [])
     if not sub_events:
         return {}
-    if not paragraph_numbers:
-        return next(
-            (
-                se
-                for se in sub_events
-                if settled_se and se.get("Sub-eventID") == settled_se
-            ),
-            sub_events[0],
-        )
-
-    # Match by paragraph number in fulltext keys
-    for se in sub_events:
-        fulltext = se.get("Sub-event_fulltext", {})
-        if isinstance(fulltext, dict) and any(
-            _para_number(key) in paragraph_numbers for key in fulltext
-        ):
-            return se
-
-    _warn_sub_event_unmatched(event_data, paragraph_numbers)
-    return sub_events[0]
+    found = _match_sub_event(sub_events, paragraph_numbers, settled_se)
+    if found is not None:
+        return found
+    if len(sub_events) == 1:
+        return sub_events[0]
+    _warn_sub_event_unmatched(
+        event_data,
+        paragraph_numbers,
+        "no_paragraph_match" if paragraph_numbers else "no_paragraphs_unsettled",
+    )
+    return {}
 
 
 def _build_mention(
@@ -2908,7 +2927,7 @@ def _build_mention(
     mention = {
         "MentionID": mention_id,
         "EventID": event_data["Event"]["EventID"],
-        "Sub_eventID": sub_event.get("Sub-eventID", new_ulid()),
+        "Sub_eventID": sub_event.get("Sub-eventID"),
     }
 
     # Add metadata and event names
@@ -3750,7 +3769,7 @@ def _add_event_names_to_mention(
     if event_data["Event"].get("Event_Name"):
         mention["Event_Name"] = event_data["Event"]["Event_Name"]
     # Find the sub-event matching the mention's Sub_eventID
-    sub_event_id = mention.get("Sub_eventID")
+    sub_event_id = mention_sub_event(mention)
     for se in event_data["Event"].get("Sub-events", []):
         if se.get("Sub-eventID") == sub_event_id and se.get("Sub-event_Name"):
             mention["Sub_event_Name"] = se["Sub-event_Name"]
@@ -3762,7 +3781,9 @@ def _link_date_to_mention(
 ) -> None:
     """Link date to mention."""
     event_id = mention["EventID"]
-    sub_event_id = mention["Sub_eventID"]
+    sub_event_id = mention_sub_event(mention)
+    if not sub_event_id:
+        return
     date_key = f"{event_id}:{sub_event_id}"
     if date_key not in dates_index:
         return

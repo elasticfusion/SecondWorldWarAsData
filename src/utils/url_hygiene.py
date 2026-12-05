@@ -182,15 +182,20 @@ HOST_OK, HOST_BLOCKED, HOST_TRANSIENT = "ok", "blocked", "transient"
 def resolve_host(host: str):
     """``(ips, verdict)`` for ``host``: resolve it and require EVERY address to be public.
     verdict ``ok`` (ips = the vetted list), ``blocked`` (resolves to a non-public address, or to
-    nothing: a permanent answer) or ``transient`` (DNS failed in a way that may pass later:
-    EAI_AGAIN or another OSError). ips is None unless ``ok``."""
+    nothing, or a host name that cannot be encoded (UnicodeError/ValueError): a permanent answer)
+    or ``transient`` (DNS failed in a way that may pass later: EAI_AGAIN or another OSError). ips is None unless ``ok``.
+    """
     import socket
 
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror as e:
         return None, (HOST_TRANSIENT if e.errno == socket.EAI_AGAIN else HOST_BLOCKED)
-    except Exception:  # noqa: BLE001 - unresolvable -> unsafe/transient
+    except ValueError:
+        # UnicodeError (an over-long / malformed IDNA label) is a ValueError: the same host fails
+        # the same way every time, so it is refused (a permanent answer), never retried forever
+        return None, HOST_BLOCKED
+    except Exception:  # noqa: BLE001 - OSError and anything unforeseen: may pass later
         return None, HOST_TRANSIENT
     ips = []
     for info in infos:

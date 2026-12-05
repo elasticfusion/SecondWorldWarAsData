@@ -193,6 +193,16 @@ def _fresh_corrupt_ledger():
 
 
 @pytest.fixture(autouse=True)
+def _no_exit_report_of_unknown_finds(monkeypatch):
+    """An UNKNOWN find state arms an interpreter-exit alert (find_queue._arm_exit_report); in the
+    test process that would fire after pytest has closed its log streams. A test of the arming
+    patches it back itself."""
+    from src.utils import find_queue
+
+    monkeypatch.setattr(find_queue, "_exit_report_armed", True)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_alert_state():
     """Each test starts with no alert rate-limit / publish-failure state from an earlier one."""
     from src.utils import observe

@@ -20,6 +20,7 @@ Search calls are NOT finds: ``fetch_provenance.recorded_fetch`` records them as 
 
 from __future__ import annotations
 
+import atexit
 import logging
 import threading
 import time
@@ -134,18 +135,96 @@ def clean_for_log(value: Any, limit: int = 120) -> str:
     return _text(value, limit)
 
 
-def already_queued(
+class FindNotStored(Exception):
+    """A confirmed find could not be written to the review queue (after retries). NOT a search
+    result: the caller leaves its entity unsearched (not marked, not written), so the next run asks
+    again; a find already queued costs nothing then."""
+
+
+def queued_state(
     provider: str, url: str, origin: "Origin", legacy_key: Optional[tuple] = None
-) -> bool:
-    """Whether this find is already recorded (any review status), so no Grok request is spent on it.
-    ``legacy_key``: the once_key an older release used for the same find, so a find queued then
-    (rejected or submitted too) is not queued again under the new id."""
+) -> str:
+    """``fp.RECORDED`` when this find is already stored (any review status), ``fp.NOT_RECORDED``
+    when it is not, ``fp.UNKNOWN`` when the store could not be read and nothing else says it is
+    recorded. UNKNOWN is not an answer: the caller skips the find (no Grok request is spent on
+    what may be queued already) but must NOT treat the entity as searched: the find is retried
+    next run. ``legacy_key``: the once_key an older release used for the same find."""
     from src.utils.url_hygiene import clean_url
 
     clean = clean_url(url) or ""
-    if clean and fp.event_recorded(provider, (origin.key, clean)):
-        return True
-    return bool(legacy_key and fp.event_recorded(provider, legacy_key))
+    states = []
+    if clean:
+        states.append(fp.event_state(provider, (origin.key, clean)))
+    if legacy_key:
+        states.append(fp.event_state(provider, legacy_key))
+    if fp.RECORDED in states:
+        return fp.RECORDED
+    if fp.UNKNOWN in states:
+        _arm_exit_report()
+        return fp.UNKNOWN
+    return fp.NOT_RECORDED
+
+
+def already_queued(
+    provider: str, url: str, origin: "Origin", legacy_key: Optional[tuple] = None
+) -> bool:
+    """Whether to skip this find: it is recorded, OR the store cannot be read (UNKNOWN: skipped now,
+    retried next run, so Grok is not paid again). Use ``queued_state`` where the difference
+    matters, i.e. before an entity is marked as searched."""
+    return queued_state(provider, url, origin, legacy_key) != fp.NOT_RECORDED
+
+
+class FindStateUnknown(FindNotStored):
+    """Whether a find is already queued could not be read (the store is unreadable). The caller
+    leaves its entity unsearched (no done flag), so the next run asks again."""
+
+
+_unknown_reported = 0
+_unknown_lock = threading.Lock()
+_exit_report_armed = False
+
+
+def _arm_exit_report() -> None:
+    """On the first UNKNOWN of a process, make sure the end-of-run alert is raised even by a phase
+    that never calls :func:`report_unknown_skips` itself (link_assets, map finds, biographies):
+    it runs at interpreter exit and reports only skips not reported yet, so no double alert.
+    """
+    global _exit_report_armed
+    with _unknown_lock:
+        if _exit_report_armed:
+            return
+        _exit_report_armed = True
+    atexit.register(report_unknown_skips)
+
+
+def unknown_skips() -> int:
+    """How many find checks found the store unreadable in this run (the counted warnings of
+    ``fetch_provenance.event_state``)."""
+    from src.utils.observe import counted_warning_totals
+
+    return sum(
+        counted_warning_totals("fetch_provenance", "event_state_unknown").values()
+    )
+
+
+def report_unknown_skips() -> int:
+    """End of run: one observe_error when finds were skipped as UNKNOWN since the last report (the
+    first/25th-hit warnings of a long outage are easy to miss). Returns the new skips.
+    """
+    global _unknown_reported
+    total = unknown_skips()
+    with _unknown_lock:
+        new, _unknown_reported = total - _unknown_reported, total
+    if new > 0:
+        observe_error(
+            "find_queue",
+            "unknown_skips",
+            skipped=new,
+            note="finds were skipped because the review queue could not be read; their entities "
+            "were NOT marked searched and are retried next run. Check access to the DynamoDB "
+            "api-cache table (CACHE_TABLE, IAM GetItem, throttling)",
+        )
+    return max(new, 0)
 
 
 def _refusal(provider: str, verdict: str, url: str) -> Optional[str]:
@@ -198,12 +277,6 @@ def _event_params(
         "source_url": _text(origin.source_url, 500) or None,
         "query": _text(origin.query, 200) or None,
     }
-
-
-class FindNotStored(Exception):
-    """A confirmed find could not be written to the review queue (after retries). NOT a search
-    result: the caller leaves its entity unsearched (not marked, not written), so the next run asks
-    again; a find already queued costs nothing then."""
 
 
 def _note_outcome(failed: bool) -> None:

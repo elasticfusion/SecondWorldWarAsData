@@ -4313,21 +4313,28 @@ def _retry_or_quarantine_book(check: _PostSyncCheck) -> bool:
     return True
 
 
+_OUTCOME_COMPLETE = "complete"
+_OUTCOME_HELD = (
+    "held"  # retried / quarantined / provenance-held: already alerted by its own path
+)
+
+
 def _post_process(phase_script: str) -> None:
     """Run post-processing steps after a successful phase."""
     if "phase1" in phase_script:
         _post_process_phase1()
     if "phase2" in phase_script:
         _post_process_phase2()
+    outcome = _OUTCOME_COMPLETE
     if "phase3" in phase_script:
-        _post_process_phase3(phase_script)
+        outcome = _post_process_phase3(phase_script)
     else:
         _remove_lock(phase_script)
 
     # Only stop OpenSERP if no more books pending in either queue
     if not _get_next_pending_book() and not _get_next_pending_enrich():
         _stop_openserp_if_running(phase_script)
-    _notify_complete(phase_script)
+    _notify_complete(phase_script, outcome)
 
 
 def _post_process_phase1() -> None:
@@ -4433,9 +4440,12 @@ def _post_process_phase2() -> None:
             _invoke_trigger_phase_complete("2")
 
 
-def _post_process_phase3(phase_script: str) -> None:
+def _post_process_phase3(phase_script: str) -> str:
     """After Phase 3: the durable repair, the provenance gate, the book's end; the lock is freed
-    after them (task 1.3) and before the next book is triggered."""
+    after them (task 1.3) and before the next book is triggered. Returns the book's outcome
+    (``_OUTCOME_COMPLETE`` or ``_OUTCOME_HELD``: a validation problem, retried or quarantined, or
+    a provenance hold) so the completion notice says what really happened."""
+    outcome = _OUTCOME_COMPLETE
     # Phase 3 complete. The lock is released only AFTER the S3-side repair and the provenance
     # gate below (task 1.3): released first, another task could start and download the
     # records while they are being rewritten.
@@ -4449,6 +4459,8 @@ def _post_process_phase3(phase_script: str) -> None:
         # FIRST: nothing after this (the provenance gate may raise) can skip them
         if check.validated:
             _quarantine_records(check)
+        if check.problem:
+            outcome = _OUTCOME_HELD
         if check.problem and _retry_or_quarantine_book(check):
             _offramp_doc_needs_review(check.problem)
         elif not check.problem:
@@ -4463,6 +4475,7 @@ def _post_process_phase3(phase_script: str) -> None:
         if check.problem:
             pass  # retried, or quarantined and held for the operator, above
         elif held:
+            outcome = _OUTCOME_HELD
             _offramp_doc_needs_review("provenance validation failed after Phase 3")
         else:
             _advance_doc_lifecycle("3")  # doc# -> done (multi-doc; terminal)
@@ -4487,6 +4500,7 @@ def _post_process_phase3(phase_script: str) -> None:
         _invoke_trigger(
             {"source": "enrich-next"}, "launch the next queued Phase 3 book"
         )
+    return outcome
 
 
 def _config_or_empty() -> dict:
@@ -6792,10 +6806,28 @@ def _notify_failure(phase_script: str, returncode: int, next_step: str = "") -> 
         )
 
 
-def _notify_complete(phase_script: str) -> None:
-    """Publish completion notification to SNS."""
+def _notify_complete(phase_script: str, outcome: str = _OUTCOME_COMPLETE) -> None:
+    """Publish the completion notification to SNS, only for a book that really completed. A held
+    or quarantined book already raised its own alert (retry / quarantine / provenance hold): a
+    "complete, all entities enriched" notice for it would be false and a double alert.
+    """
+    if outcome != _OUTCOME_COMPLETE:
+        logger.info(
+            "Completion notice skipped for %s: outcome %s (alerted by its own path)",
+            phase_script,
+            outcome,
+        )
+        return
     topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
     if not topic_arn:
+        observe_warn_counted(
+            "phase",
+            "complete_notice_no_topic",
+            key=("complete_notice",),
+            note="the completion notice was not sent: set NOTIFICATION_TOPIC_ARN in the task "
+            "definition (operators get no 'phase complete' email/Slack until it is)",
+            phase=phase_script,
+        )
         return
     phase_name = PHASE_NAMES.get(phase_script, phase_script)
     message = f"{phase_name} completed successfully.\nBucket: {BUCKET}"

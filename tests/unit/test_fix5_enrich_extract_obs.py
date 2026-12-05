@@ -499,7 +499,6 @@ def test_events_final_validation_failure_is_observe_error(caplog, tmp_path):
     err = ValidationError("bad")
     with (
         caplog.at_level(logging.INFO),
-        mock.patch.object(ev, "_try_fix_ulid_errors", return_value=None),
         pytest.raises(ValueError),
     ):
         ev._handle_validation_failure(
@@ -559,26 +558,6 @@ def test_dates_all_attempts_failed_has_event_id(caplog, monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------- json_validator / supplemental / bios
-
-
-def test_json_validator_write_blocked_returns_false(tmp_path):
-    # the refusal itself is alerted centrally (file_lock write_json.update_refused)
-    from src.utils import json_validator as jv
-
-    with mock.patch.object(jv, "write_json_with_lock", return_value=False):
-        assert jv.validate_and_write_json(tmp_path / "x.json", {"a": 1}) is False
-
-
-def test_json_validator_raw_write_failure_is_observed(caplog, tmp_path):
-    from src.utils import json_validator as jv
-
-    with (
-        caplog.at_level(logging.INFO),
-        mock.patch("builtins.open", side_effect=OSError("disk full")),
-        pytest.raises(OSError),
-    ):
-        jv.validate_and_write_json(tmp_path / "y.json", {"a": 1}, use_lock=False)
-    _assert_error(caplog, "json_validator.write_failed", "err=OSError")
 
 
 def test_supplemental_blocked_write_is_observe_error(caplog, tmp_path):

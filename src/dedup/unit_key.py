@@ -323,26 +323,81 @@ def _first_term(expanded: str, lexicon: dict) -> Optional[str]:
 
 
 import os
+import threading
 from functools import lru_cache
+from pathlib import Path
+
+#: The curated table, anchored to the repo (not the CWD): a required runtime table
+#: (src/utils/runtime_tables).
+NICKNAMES_PATH = Path(__file__).resolve().parents[2] / "data" / "unit_nicknames.yaml"
+
+
+class NicknameTableError(RuntimeError):
+    """The unit nickname table is missing or unreadable. Dedup must not run without it (it would
+    silently stop merging nicknamed units), so this holds the step instead of returning {}.
+    """
+
+
+_alerted_paths: set = (
+    set()
+)  # tables whose failure was already alerted (once per process)
+_alert_lock = threading.Lock()
+
+
+def reset_nickname_state() -> None:
+    """Forget the loaded tables and the alert latch (a new run, or tests)."""
+    _load_nicknames.cache_clear()
+    with _alert_lock:
+        _alerted_paths.clear()
+
+
+def _alert_unreadable_once(path: str, e: Exception) -> None:
+    """The one actionable alert for an unreadable table: lru_cache never caches an exception, so
+    every call re-reads the file and raises again, but only the first failure per path alerts.
+    """
+    from src.utils.observe import observe_error
+
+    with _alert_lock:
+        if path in _alerted_paths:
+            return
+        _alerted_paths.add(path)
+    observe_error(
+        "unit_key",
+        "nicknames_unreadable",
+        path=path,
+        err=f"{type(e).__name__}: {str(e)[:80]}",
+        note="data/unit_nicknames.yaml is missing or corrupt, so unit dedup is held (it would "
+        "otherwise run without nickname merging). Restore the file (git checkout "
+        "data/unit_nicknames.yaml) or fix UNIT_NICKNAMES_PATH, then re-run",
+    )
 
 
 @lru_cache(maxsize=2)
 def _load_nicknames(path: str) -> dict:
-    """Load the curated nickname -> canonical-name map. {} on any error (graceful)."""
+    """Load the curated nickname -> canonical-name map. A missing/corrupt table raises
+    NicknameTableError on EVERY call (the step holds) but alerts once per process and path;
+    lru_cache never caches an exception, so a fixed file is picked up on the next call.
+    """
+
     try:
         import yaml
-        from pathlib import Path as _P
 
-        p = _P(path)
+        p = Path(path)
         if not p.is_file():
-            return {}
+            raise FileNotFoundError(path)
         data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        return {
+        table = {
             str(k).strip().lower(): str(v)
             for k, v in (data.get("nicknames", {}) or {}).items()
         }
-    except Exception:
-        return {}
+        with _alert_lock:
+            _alerted_paths.discard(
+                path
+            )  # readable again: a later failure alerts afresh
+        return table
+    except Exception as e:
+        _alert_unreadable_once(path, e)
+        raise NicknameTableError(f"unit nickname table unreadable: {path}") from e
 
 
 def resolve_nickname(name: str) -> Optional[str]:
@@ -350,7 +405,7 @@ def resolve_nickname(name: str) -> Optional[str]:
     unit name; else None. Tolerates a leading 'the' and surrounding punctuation."""
     if not name:
         return None
-    path = os.getenv("UNIT_NICKNAMES_PATH", "data/unit_nicknames.yaml")
+    path = os.getenv("UNIT_NICKNAMES_PATH") or str(NICKNAMES_PATH)
     table = _load_nicknames(path)
     key = name.strip().lower().strip("\"'.,")
     if key in table:

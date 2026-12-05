@@ -11,7 +11,6 @@ from jsonschema import ValidationError, validate
 
 from src.grok_client import GrokClient, GrokAPIError, current_book
 from src.json_schemas import EVENT_SCHEMA
-from src.utils.json_validator import _fix_invalid_ulids
 from src.schemas import ULID_PATTERN
 
 from src.utils.observe import observe, observe_error, observe_info, observe_warn
@@ -904,37 +903,6 @@ def _extract_chunk(
     return result
 
 
-def _try_fix_ulid_errors(
-    response: dict, e: ValidationError, parsed_file: Path, output_dir: Path
-) -> Optional[Path]:
-    """Try to fix ULID validation errors automatically."""
-    if f"does not match '{ULID_PATTERN}'" not in e.message:
-        return None
-
-    try:
-        fixed_response = _fix_invalid_ulids(response)
-        if isinstance(fixed_response, dict):
-            validate_event_json(fixed_response)
-            found = _coverage(fixed_response, parsed_file)
-            if found is not None and found[0] < _MIN_COVERAGE:
-                return None  # fixed ids, but too little of the chapter: the retry loop decides
-            logger.info("Fixed invalid ULIDs automatically")
-            return _save_event_output(fixed_response, parsed_file, output_dir)
-    except Exception as fix_err:  # noqa: BLE001
-        # Do NOT shadow the ValidationError `e` behind a generic message: the ULID auto-fix
-        # itself failed, and the ORIGINAL validation cause is the actionable signal. Log both
-        # (the real fix failure AND the original e.message) so the drop is diagnosable, not masked.
-        observe(
-            "events",
-            "ulid_autofix_failed",
-            status="warn",
-            fix_err=fix_err,
-            original_cause=e.message,
-        )
-
-    return None
-
-
 def _build_retry_prompt(prompt: str, error_msg: str, ulid_error: bool) -> str:
     """Build prompt with validation feedback for retry."""
     ulid_warning = (
@@ -1451,14 +1419,10 @@ def _handle_validation_failure(
     response, e, parsed_file, output_dir, prompt, attempt, max_retries
 ):
     """Handle a schema ValidationError inside the extract retry loop. Returns
-    (output_path_or_None, next_prompt): a non-None output means a ULID-autofix recovered it;
-    otherwise builds the validation-feedback retry prompt, or raises on the final attempt.
+    (None, next_prompt): builds the validation-feedback retry prompt, or alerts once and raises on
+    the final attempt. No ULID auto-fix: EventID/Sub-eventID are deterministic ids the fixer never
+    touches, so a ULID validation failure here is reported, not "repaired".
     """
-    # Try to fix ULID errors automatically.
-    fixed_output = _try_fix_ulid_errors(response, e, parsed_file, output_dir)
-    if fixed_output:
-        return fixed_output, prompt
-
     error_msg = f"Validation error: {e.message}\nPath: {e.json_path}"
     logger.warning(f"  Attempt {attempt + 1}/{max_retries} failed: {e.message}")
 

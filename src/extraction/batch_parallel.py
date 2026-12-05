@@ -31,7 +31,7 @@ from src.utils.file_lock import write_json_with_lock
 from src.utils.grok_models import GrokModelUnavailable, raise_if_unavailable
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, read_json
-from src.utils.json_validator import _ULID_PATTERN, _fix_invalid_ulids
+from src.utils.json_validator import _ULID_PATTERN, fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_error,
@@ -873,6 +873,58 @@ def _attributed(
     )
 
 
+_QUEUED = object()  # batch mode: the request was queued (answered next round)
+_DROPPED = object()  # the request failed: a lost batch, never a legitimate empty
+
+
+async def _ask_batch(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    grok_client: GrokClient,
+    prompt: str,
+    source: str,
+    cache_type: str,
+    meta: Dict[str, str],
+    entity_type: str,
+    event_id: Any,
+) -> Any:
+    """Ask the batch prompt in a worker thread. Returns the parsed answer, ``_QUEUED`` (batch mode)
+    or ``_DROPPED`` (the call failed, alerted here)."""
+    loop = asyncio.get_event_loop()
+    # the folder slug (set as current_book per chapter) is the book; the parsed `book` (enforced
+    # equal to it by Phase 1) is the fallback
+    book = current_book.get() or meta.get("book") or None
+    ctx = contextvars.copy_context()
+    try:
+        response = await loop.run_in_executor(
+            None,
+            lambda: ctx.run(
+                grok_client.extract_json,
+                prompt,
+                system_prompt=source,  # the shared chapter text: the cacheable first message
+                cache_type=cache_type,
+                book=book,
+            ),
+        )
+    except BatchModeCollecting:
+        return _QUEUED
+    except Exception as e:  # pylint: disable=broad-except
+        # LOUD canonical anomaly via the generic observability sink (anti-swallow): a dropped batch
+        # is NOT a legitimate empty. observe_error emits a greppable OBSERV ... status=error at the
+        # point of loss so it surfaces immediately instead of only via the end-of-phase yield gate
+        # hours later (groups=0 fail_stop, XChannel-8 2026-10-29). Fail-safe: never raises.
+        observe_error(
+            entity_type,
+            "batch_error",
+            reason=type(e).__name__,
+            produced=0,
+            event_id=event_id,
+            note="batch DROPPED — not a legitimate empty; downstream count=0 is a FAILURE",
+        )
+        logger.error("%s batch extraction failed: %s", entity_type, e)
+        return _DROPPED
+
+    return response
+
+
 async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     event_data: Dict[str, Any],
     grok_client: GrokClient,
@@ -924,51 +976,25 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
     # The call runs in a worker thread: copy this task's context into it (a bare run_in_executor
     # starts the thread with an EMPTY context, so current_book was lost and every book-scoped cache
     # lookup missed - chapter 8's cached events re-asked, 2026-11-11), and name the book explicitly.
-    loop = asyncio.get_event_loop()
-    # the folder slug (set as current_book per chapter) is the book; the parsed `book` (enforced
-    # equal to it by Phase 1) is the fallback
-    book = current_book.get() or meta.get("book") or None
-    ctx = contextvars.copy_context()
-    try:
-        response = await loop.run_in_executor(
-            None,
-            lambda: ctx.run(
-                grok_client.extract_json,
-                prompt,
-                system_prompt=source,  # the shared chapter text: the cacheable first message
-                cache_type=cache_type,
-                book=book,
-            ),
-        )
-    except BatchModeCollecting:
-        # In batch mode, request was queued — not a failure
-        return empty
-    except Exception as e:  # pylint: disable=broad-except
-        # LOUD canonical anomaly via the generic observability sink (anti-swallow): a dropped batch
-        # is NOT a legitimate empty. observe_error emits a greppable OBSERV ... status=error at the
-        # point of loss so it surfaces immediately instead of only via the end-of-phase yield gate
-        # hours later (groups=0 fail_stop, XChannel-8 2026-10-29). Fail-safe: never raises.
-        observe_error(
-            entity_type,
-            "batch_error",
-            reason=type(e).__name__,
-            produced=0,
-            event_id=event_id,
-            note="batch DROPPED — not a legitimate empty; downstream count=0 is a FAILURE",
-        )
-        logger.error("%s batch extraction failed: %s", entity_type, e)
+    response = await _ask_batch(
+        grok_client, prompt, source, cache_type, meta, entity_type, event_id
+    )
+    if response is _DROPPED:
         return {
             **empty,
             "failed": 1,
         }  # counted by _per_sub_event: a lost request, not a zero
+    if response is _QUEUED:
+        return empty  # batch mode: the request was queued, not a failure
 
-    # sub_event_id is a REFERENCE to an event's Sub-eventID — _fix_invalid_ulids now skips it (and
+    # sub_event_id is a REFERENCE to an event's Sub-eventID — fix_invalid_ulids skips it (and
     # all EventID/Sub-eventID spellings) BY DEFAULT per the identity-id invariant, so the mangled
     # echo survives for _process_batch_response to resolve (exact/unique-recover/drop). We still pass
     # it explicitly (self-documenting) and count how many invalid ones were preserved so the
     # LLM ULID-mangling rate is observable.
     _observe_preserved_seids(response, response_key)
-    response = _fix_invalid_ulids(response, skip_keys={"sub_event_id"})
+    # no own key: the records sit nested in the wrapper, and _create_entity mints their id
+    response = fix_invalid_ulids(response, None, skip_keys={"sub_event_id"})
     if ask_only:
         return empty  # asked (and cached, live): processed once the chapter's events are in
     response = _attributed(

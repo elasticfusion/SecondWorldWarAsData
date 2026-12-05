@@ -19,7 +19,7 @@ from src.utils.entity_records import add_event_mention, mention_sub_event
 from src.utils.file_lock import write_json_with_lock
 from src.utils.geo import bounding_box, map_urls
 from src.utils.ids import new_ulid
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.yield_observer import observe_extraction
 
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Schema version this module targets — derived from the central per-entity map.
 from src.schemas import entity_version as _entity_version
-from src.utils.observe import observe, observe_info  # noqa: E402
+from src.utils.observe import observe, observe_info, observe_warn_counted  # noqa: E402
 
 SCHEMA_TARGET = _entity_version("places")
 
@@ -188,6 +188,29 @@ def _process_place_mention(mention: Dict[str, Any]) -> Dict[str, Any]:
     return mention
 
 
+def drop_idless_related_places(record: Dict[str, Any]) -> int:
+    """Drop ``related_places`` items whose PlaceID is not a usable reference (None after
+    ``fix_invalid_ulids``), in place; returns how many. A related place without an id is
+    meaningless and the schema requires the id, so the item goes (counted), not the whole place.
+    """
+    related = record.get("related_places")
+    if not isinstance(related, list):
+        return 0
+    kept = [r for r in related if not (isinstance(r, dict) and not r.get("PlaceID"))]
+    dropped = len(related) - len(kept)
+    for _ in range(dropped):
+        observe_warn_counted(
+            "places",
+            "related_place_without_id_dropped",
+            key=("related_places",),
+            note="a related_places item had no valid PlaceID and was dropped; check the Grok "
+            "answer for this place and re-extract it if the relationship matters",
+        )
+    if dropped:
+        record["related_places"] = kept
+    return dropped
+
+
 def _process_place_mentions(data: Dict[str, Any]) -> None:
     """Process and filter place mentions in-place."""
     if "Place_Mentions" in data and isinstance(data["Place_Mentions"], list):
@@ -275,7 +298,8 @@ def _extract_place_for_sub_event(
 
             place_dict: Dict[str, Any] = place_output.model_dump(by_alias=True)
             place_dict = _fix_null_fields(place_dict)  # type: ignore
-            place_dict = _fix_invalid_ulids(place_dict)  # type: ignore
+            place_dict = fix_invalid_ulids(place_dict, "PlaceID")  # type: ignore
+            drop_idless_related_places(place_dict)
 
             # HIGH#7b: verify Grok honored the embedded Sub-eventID echo (observability only).
             from src.utils.deterministic_ids import observe_embedded_ulid

@@ -22,9 +22,9 @@ from src.extraction._entity_common import (
 from src.extraction.recall_gap import _text_from_sub_event, record_people_recall_gaps
 from src.extraction.starvation_signal import note_empty_fulltext_skip
 from src.grok_client import BatchModeCollecting, GrokClient, current_book
-from src.utils.entity_records import merge_mentions
+from src.utils.entity_records import canonical_event_mention, merge_mentions
 from src.utils.ids import new_ulid
-from src.utils.json_validator import _fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_anomaly,
@@ -1336,7 +1336,7 @@ def _extract_people_for_sub_event(
             )
 
             people_dict: Dict[str, Any] = people_output.model_dump(by_alias=True)
-            people_dict = _fix_invalid_ulids(people_dict)  # type: ignore
+            people_dict = fix_invalid_ulids(people_dict, "PersonID")  # type: ignore
 
             # HIGH#7b: verify Grok honored the embedded Sub-eventID echo (observability only).
             from src.utils.deterministic_ids import observe_embedded_ulid
@@ -1346,6 +1346,12 @@ def _extract_people_for_sub_event(
             )
 
             extracted_people = people_dict.get("People", [])
+            # The model keeps the LLM-facing alias spelling (Sub-eventID); the stored mention
+            # uses the schema's (Sub_eventID).
+            for _p in extracted_people:
+                _p["event_mentions"] = [
+                    canonical_event_mention(_m) for _m in _p.get("event_mentions") or []
+                ]
             logger.info("  ✓ Processed %d people", len(extracted_people))
             return extracted_people
 

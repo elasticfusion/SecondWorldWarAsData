@@ -192,10 +192,14 @@ def _persist(record: Dict[str, Any], once: bool = False) -> bool:
 _LOCAL_SEEN: Dict[str, set] = {}
 
 
-def event_recorded(provider: str, once_key: tuple) -> bool:
-    """Whether the event with this (provider, once_key) identity is already stored, with any review
-    status. Fail-safe: False when it cannot be told (the caller then judges and the once-write guard
-    still prevents a duplicate event)."""
+RECORDED, NOT_RECORDED, UNKNOWN = "recorded", "not_recorded", "unknown"
+
+
+def event_state(provider: str, once_key: tuple) -> str:
+    """``RECORDED`` / ``NOT_RECORDED`` / ``UNKNOWN`` for the event with this (provider, once_key)
+    identity (any review status). ``UNKNOWN`` when the store could not be read: it is not an answer,
+    so a caller that would otherwise spend (a Grok check) skips and retries later, and one that is
+    about to write relies on the once-write guard."""
     try:
         from src.utils.deterministic_ids import fetch_event_id as _fixed_id
 
@@ -203,12 +207,28 @@ def event_recorded(provider: str, once_key: tuple) -> bool:
         table = _table()
         if table is not None:
             got = table.get_item(Key={"cache_key": f"{_KEY_PREFIX}{event_id}"})
-            return bool(got.get("Item"))
+            return RECORDED if got.get("Item") else NOT_RECORDED
         path = _LOCAL_DIR / f"{provider.replace('/', '_')}.jsonl"
-        return event_id in _local_ids(path)
+        return RECORDED if event_id in _local_ids(path) else NOT_RECORDED
     except Exception as e:  # noqa: BLE001
-        logger.debug("event_recorded unavailable: %s", e)
-        return False
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "fetch_provenance",
+            "event_state_unknown",
+            key=(provider[:40], type(e).__name__),
+            provider=provider[:40],
+            reason=type(e).__name__,
+            note="could not tell whether a find is already queued; its check is skipped and "
+            "retried next run. Check CACHE_TABLE / IAM (DynamoDB GetItem on the api-cache table)",
+        )
+        return UNKNOWN
+
+
+def event_recorded(provider: str, once_key: tuple) -> bool:
+    """Whether the event is known to be stored. False for both ``NOT_RECORDED`` and ``UNKNOWN``:
+    use ``event_state`` where the difference matters (a caller about to pay)."""
+    return event_state(provider, once_key) == RECORDED
 
 
 def _local_ids(path: Path) -> set:

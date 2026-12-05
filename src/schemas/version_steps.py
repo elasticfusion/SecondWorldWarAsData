@@ -42,7 +42,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.33",
         "2.34",
     ],
-    "people": ["2.24", "2.25", "2.26", "2.27", "2.28", "2.29", "2.30"],
+    "people": ["2.24", "2.25", "2.26", "2.27", "2.28", "2.29", "2.30", "2.31"],
     "people_groups": [
         "2.24",
         "2.25",
@@ -55,7 +55,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.32",
     ],
     "equipment": ["2.24", "2.25", "2.26", "2.27", "2.28", "2.30", "2.31", "2.32"],
-    "weather": ["2.24", "2.25", "2.26", "2.27", "2.28"],
+    "weather": ["2.24", "2.25", "2.26", "2.27", "2.28", "2.29"],
     "logistics": ["2.24", "2.25", "2.26"],
     "casualties": ["2.24", "2.25", "2.26", "2.27", "2.28"],
     "maps": ["2.24", "2.25", "2.26", "2.27", "2.28", "2.29", "2.30", "2.31"],
@@ -84,9 +84,28 @@ _HISTORY: Dict[str, List[str]] = {
 # (entity, from, to) of the steps that are NOT forward-compatible. None so far.
 _BREAKING: frozenset = frozenset()
 
+
+def rename_mention_sub_event(record: Dict[str, Any]) -> Dict[str, Any]:
+    """people 2.31 / weather 2.29: a stored event mention's ``Sub-eventID`` becomes ``Sub_eventID``
+    (the one spelling of every entity). Only the key moves, its value is untouched; when a mention
+    already has a (truthy) ``Sub_eventID`` it is kept and the old key is dropped only if it says the same
+    (two different values are both kept: nothing is lost or invented)."""
+    for m in record.get("event_mentions") or []:
+        if not isinstance(m, dict) or "Sub-eventID" not in m:
+            continue
+        if not m.get("Sub_eventID"):  # absent or falsy (None/""): promote the old value
+            m["Sub_eventID"] = m.pop("Sub-eventID")
+        elif m["Sub_eventID"] == m["Sub-eventID"]:
+            del m["Sub-eventID"]
+    return record
+
+
 # (entity, from, to) -> transform for a FORWARD step that must reshape the record (most need none).
 # A transform takes a copy of the record and returns it; it never invents content.
-TRANSFORMS: Dict[Tuple[str, str, str], Callable[[Dict[str, Any]], Dict[str, Any]]] = {}
+TRANSFORMS: Dict[Tuple[str, str, str], Callable[[Dict[str, Any]], Dict[str, Any]]] = {
+    ("people", "2.30", "2.31"): rename_mention_sub_event,
+    ("weather", "2.28", "2.29"): rename_mention_sub_event,
+}
 
 # (entity, from, to) -> the upgrade of a BREAKING step, run ONLY by the upgrade release
 # (scripts/schema_upgrade.py, via schema_contract.release_upgrade). Every breaking step needs one

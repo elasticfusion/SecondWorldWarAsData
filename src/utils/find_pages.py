@@ -157,13 +157,24 @@ def clean(url: str, html: str) -> Optional[str]:
 
 
 def _stripped(url: str, html: str) -> Optional[str]:
-    """The page without its active content, or None (empty, or too complex: said)."""
-    from src.utils.html_safety import PageTooComplex, strip_active_content
+    """The page without its active content, or None (empty, too complex, or the sanitizer is
+    down: said; the last is an outage, retried later)."""
+    from src.utils import service_outage
+    from src.utils.html_safety import (
+        PageTooComplex,
+        SanitizerFailed,
+        strip_active_content,
+    )
 
     if not (html or "").strip():
         return None
     try:
         return strip_active_content(html)
+    except SanitizerFailed as e:
+        # infrastructure (said once by html_safety), not the page: an outage, so the work item
+        # is retried next run and never recorded as "page too complex"
+        service_outage.failed("html_sanitizer", "strip", type(e).__name__)
+        return None
     except PageTooComplex as e:
         from src.utils.find_queue import clean_for_log
         from src.utils.observe import observe_warn_counted

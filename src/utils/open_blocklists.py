@@ -466,8 +466,9 @@ def refresh(force: bool = False) -> int:
             "open_blocklists",
             "refresh_failed",
             err=type(e).__name__,
-            note="the blocklist index was not rebuilt (the last one is used); check S3 access "
-            "to link-lists/ and the log above",
+            note="the blocklist index was not rebuilt (the last one is used; the manifest is "
+            "untouched); check S3 access to link-lists/ (manifest.json unreadable?) and the "
+            "log above",
         )
         return 0
 
@@ -644,11 +645,23 @@ def _failed(name: str, why: str) -> None:
 
 
 def _manifest(store: Any) -> Optional[Dict[str, Any]]:
+    """The kept manifest, or None when there is none YET (a missing file / S3 key). Any other
+    failure (throttling, access denied, a corrupt file) RAISES: reading it as "none yet" would
+    reset the plausibility baseline and forget the kept copies. ``refresh`` alerts and keeps
+    the current list."""
+    from src.utils.aws_clients import is_s3_not_found
+
     try:
         m = store.read_json("manifest.json")
-    except Exception:  # noqa: BLE001 - none yet
+    except FileNotFoundError:
         return None
-    return m if isinstance(m, dict) else None
+    except Exception as e:
+        if is_s3_not_found(e):
+            return None
+        raise
+    if not isinstance(m, dict):
+        raise ValueError("manifest.json is not a JSON object")
+    return m
 
 
 def _verified(store: Any, meta: Dict[str, Any]) -> str:

@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import List, Dict, Any, Set, Optional
 from difflib import SequenceMatcher
 
+from src.utils.entity_records import mention_sub_event
+
 logger = logging.getLogger(__name__)
 
 # Repo root (src/dedup/<this>.py -> parents[2]); output/ and config/ resolve from here.
@@ -406,9 +408,9 @@ def _build_text_index(
 def _person_sub_event_ids(person: Dict) -> Set[str]:
     """Get set of Sub-eventIDs a person is mentioned in."""
     return {
-        m["Sub_eventID"]
+        mention_sub_event(m)
         for m in person.get("event_mentions", [])
-        if m.get("Sub_eventID")
+        if mention_sub_event(m)
     }
 
 
