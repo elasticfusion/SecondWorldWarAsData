@@ -17,7 +17,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.grok_client import for_chapter_book
+from src.grok_client import BatchModeCollecting, for_chapter_book
 from src.schemas import entity_version, inject_metadata
 from src.utils.clock import utc_today_iso
 from src.utils.file_lock import write_json_with_lock
@@ -391,6 +391,8 @@ def _load_or_build_section_record(
                 "author": pd.get("author"),
                 "series": pd.get("series"),
             }
+        except BatchModeCollecting:
+            raise  # batch mode: a queued request is not a failure
         except Exception as _e:  # noqa: BLE001
             observe_warn(
                 "source_section",
@@ -424,6 +426,8 @@ def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: st
     # Fetch Grokipedia + Wikipedia reference articles (gated on wikipedia_checked_at).
     try:
         fetched = fetch_section_articles(record)
+    except BatchModeCollecting:
+        raise  # batch mode: a queued request is not a failure
     except Exception as e:  # noqa: BLE001
         _extras_failed("article_fetch_failed", e, event_id)
         fetched = False
@@ -432,6 +436,8 @@ def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: st
         from src.extraction.source_section_media import fetch_section_media
 
         media_written = fetch_section_media(record, output_dir)
+    except BatchModeCollecting:
+        raise  # batch mode: a queued request is not a failure
     except Exception as e:  # noqa: BLE001
         _extras_failed("media_fetch_failed", e, event_id)
         media_written = 0
@@ -531,6 +537,8 @@ def _derive_and_fetch(
         changed = derive_summary_and_operation(
             record, event_data, grok_client, confidence_threshold
         )
+    except BatchModeCollecting:
+        raise  # batch mode: the request is queued, the section is derived on the collect pass
     except Exception as e:  # noqa: BLE001
         logger.warning("source_section derive failed for %s: %s", event_id, e)
         return None

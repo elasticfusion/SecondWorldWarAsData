@@ -25,7 +25,12 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_info, observe_warn  # noqa: E402
+from src.utils.text_controls import mask_secrets, scrub
+from src.utils.observe import (  # noqa: E402
+    observe_error,
+    observe_info,
+    observe_warn_counted,
+)
 
 # a volume's own index page (``.../hyperwar/USA/USA-E-XChannel/index.html`` or ``.../USA-E-XChannel/``):
 # the source URL most HyperWar books are imported from. The volume key has a hyphen
@@ -97,14 +102,13 @@ def classify_link(url: str, source_url: str) -> str:
 
 
 def _section_volumes(sf: Path) -> set:
-    """Volume key(s) a source_section file represents (from source.book / source_url). Fail-safe."""
+    """Volume key(s) a source_section file represents (from source.book / source_url).
+    Raises OSError/ValueError when the file cannot be read: a partial answer is not an answer.
+    """
     import json
 
     out: set = set()
-    try:
-        rec = json.loads(sf.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return out
+    rec = json.loads(sf.read_text(encoding="utf-8"))
     src = (rec.get("source") or {}) if isinstance(rec, dict) else {}
     for cand in (src.get("book"), src.get("source_url")):
         v = _volume_of(str(cand or "")) or (str(cand) if cand else "")
@@ -113,18 +117,57 @@ def _section_volumes(sf: Path) -> set:
     return out
 
 
-def _corpus_volumes_present(out: Path) -> set:
+def _corpus_volumes_present(out: Path) -> Optional[set]:
     """Volume keys already represented in the corpus (from the source_section records). Used to
-    dedup: we don't re-queue a volume we already have. Fail-safe."""
+    dedup: we don't re-queue a volume we already have.
+
+    Returns None (= UNKNOWN, never an empty/partial set) when the scan failed or a record could not
+    be read: the caller must then not report any volume as missing (a held volume would be listed
+    as one to ingest)."""
     vols: set = set()
+    failed = ""  # the section file being read when the scan failed
     try:
         from src.utils.source_sections import iter_section_files
 
         for sf in iter_section_files(out):
+            failed = str(sf)
             vols |= _section_volumes(sf)
     except Exception as e:  # noqa: BLE001
-        logger.debug("corpus-volumes scan skipped: %s", e)
+        observe_error(
+            "intra_corpus",
+            "volumes_scan_failed",
+            note="held volumes are UNKNOWN this run (none are reported missing): fix the "
+            f"unreadable source_section record {scrub(failed or out)[:300]} (see reason), then "
+            "re-run the intra_corpus_links step",
+            reason=scrub(mask_secrets(e))[:200],
+            path=scrub(failed or out)[:300],
+        )
+        return None
     return vols
+
+
+def _slug_key(book: str) -> str:
+    """A book name in slug form (spaces as ``_``, the book_slug rule), lowercased for lookup.
+
+    Not ``book_slug.source_candidate``: that takes a KEY (filename stem), so it cuts a title at its
+    last ``.`` or ``/`` ("Dr. No" -> "Dr"); a title is a whole name, so only the space rule is shared.
+    """
+    return (book or "").strip().replace(" ", "_").lower()
+
+
+def _section_for_book(book: str, book_to_section: Dict[str, str]) -> str:
+    """The SourceSectionID of ``book``: by its name as indexed (lowercased ``source.book``), else by
+    its slug (``book`` is the immutable slug; the index is keyed on the title). "" when unknown.
+    """
+    key = (book or "").strip().lower()
+    hit = book_to_section.get(key)
+    if hit:
+        return hit
+    want = _slug_key(book)
+    for name, sid in book_to_section.items():
+        if _slug_key(name) == want and want:
+            return sid
+    return ""
 
 
 def _edge(
@@ -164,7 +207,17 @@ def process_doc_links(
     try:
         from src.extraction.link_assets import extract_link_assets
 
-        section_id = book_to_section.get((book or "").strip().lower(), "")
+        section_id = _section_for_book(book, book_to_section)
+        if not section_id:
+            observe_warn_counted(
+                "intra_corpus",
+                "no_source_section",
+                key=(str(book),),
+                note="this book has no source_section record, so its links carry no "
+                "from_SourceSectionID: run the source_section step for it, then re-run "
+                "intra_corpus_links",
+                book=str(book)[:80],
+            )
         for la in extract_link_assets(content, source_url):
             kind = classify_link(la.url, source_url)
             if kind == "external":
@@ -173,7 +226,14 @@ def process_doc_links(
             counts["anchors" if kind == "same_volume_anchor" else "cited"] += 1
     except Exception as e:  # noqa: BLE001 - must never crash the pipeline
         error = True
-        observe_warn("intra_corpus", "error", reason=str(e)[:120])
+        observe_error(
+            "intra_corpus",
+            "error",
+            note="this book's links were not indexed (its previous index is kept): fix the "
+            "error in reason and re-run intra_corpus_links",
+            reason=str(e)[:120],
+            book=str(book)[:80],
+        )
     if quiet:
         logger.debug(
             "intra_corpus.summary book=%s edges=%d anchors=%d cited=%d",

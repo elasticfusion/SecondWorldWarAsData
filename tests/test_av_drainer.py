@@ -3,6 +3,7 @@ lock), keys-after-snapshot wait for next cycle. Owner contract 2026-11-02."""
 
 import time
 import pytest
+from botocore.exceptions import ClientError
 
 import src.ingestion.av_scan as av
 from src.ingestion.av_scan import drain_unscanned, ScanResult, Verdict
@@ -24,12 +25,35 @@ class FakeS3:
         self.objs["unscanned/output/maps/files/virus.jpg"] = b"x"
         self.objs["unscanned/.keep"] = b""
         self.lock_ts = lock_ts
+        if lock_ts is not None:
+            self.objs["unscanned/.scan-lock"] = b"old"
+
+    @staticmethod
+    def _etag(body):
+        return '"%x"' % hash(body)
+
+    def _lock_ts(self, key):
+        return _Dt(self.lock_ts if self.lock_ts is not None else time.time())
+
+    def get_object(self, **k):
+        return {
+            "ETag": self._etag(self.objs[k["Key"]]),
+            "LastModified": self._lock_ts(k["Key"]),
+        }
 
     def head_bucket(self, **k):
         pass
 
     def put_object(self, **k):
+        cur = self.objs.get(k["Key"])
+        if (k.get("IfNoneMatch") == "*" and cur is not None) or (
+            "IfMatch" in k and k["IfMatch"] != self._etag(cur)
+        ):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objs[k["Key"]] = k.get("Body", b"")
+        if k["Key"].endswith(".scan-lock"):
+            self.lock_ts = None  # a rewritten lock is fresh
+        return {"ETag": self._etag(self.objs[k["Key"]])}
 
     def copy_object(self, **k):
         self.objs[k["Key"]] = self.objs[k["CopySource"]["Key"]]
@@ -38,10 +62,11 @@ class FakeS3:
         self.objs.pop(k["Key"], None)
 
     def head_object(self, **k):
-        if k["Key"].endswith(".scan-lock") and self.lock_ts is not None:
-            return {"LastModified": _Dt(self.lock_ts)}
         if k["Key"] in self.objs:
-            return {"ContentLength": len(self.objs[k["Key"]])}
+            return {
+                "ContentLength": len(self.objs[k["Key"]]),
+                "ETag": self._etag(self.objs[k["Key"]]),
+            }
         raise RuntimeError("no key")
 
     def get_paginator(self, name):

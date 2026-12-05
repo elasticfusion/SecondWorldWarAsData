@@ -202,8 +202,8 @@ def _drain_world(monkeypatch, keys, verdict="clean"):
     from src.ingestion import av_scan
 
     scanned = []
-    monkeypatch.setattr(av_scan, "_acquire_drain_lock", lambda c, b: True)
-    monkeypatch.setattr(av_scan, "_release_drain_lock", lambda c, b: None)
+    monkeypatch.setattr(av_scan, "_acquire_drain_lock", lambda c, b: object())
+    monkeypatch.setattr(av_scan, "_release_drain_lock", lambda c, b, lock: None)
     monkeypatch.setattr(av_scan, "_list_unscanned_keys", lambda c, b: list(keys))
 
     def scan_chunk(client, bucket, chunk, scanner, region=""):

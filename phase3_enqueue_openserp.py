@@ -126,61 +126,73 @@ def _clients(config: Dict[str, Any]) -> Tuple[Any, Any]:
     return get_dynamo_table(), boto3.client("sqs", region_name=region)
 
 
-def decide(
-    output_root: Path,
-    book: str,
-    run: str,
-    config: Dict[str, Any],
-    max_items: Optional[int] = None,
-    clients: Optional[Tuple[Any, Any]] = None,
-    now: Optional[float] = None,
-) -> str:
-    """RUN: Phase 3's OpenSERP steps run now (workers off, nothing to search, or the fill could
-    not be sent). USED: they run on a drained or stale fill (closed at the run's end). WAIT: the
-    workers are searching this book; skip the steps and hand off. Errors propagate (the caller
-    runs the steps itself)."""
+def _fill_failed(table: Any, book: str, run: str, sent: int, planned: int) -> str:
+    """Nothing reached the queue: close this run's fill; Phase 3 searches itself."""
     from src.utils import openserp_drain as drain
-    from src.utils.observe import observe, observe_error, observe_warn
+    from src.utils.observe import observe_error
 
-    queue_url = os.environ.get("OPENSERP_WORK_QUEUE_URL", "")
-    if not workers_enabled(config) or not queue_url:
-        return RUN
-    now = time.time() if now is None else now
-    table, sqs = clients or _clients(config)
-    row = drain.read(table, book)
-    if drain.waiting(row, now):
-        observe("phase3", "openserp_waits_for_workers", book=book, status="ok")
-        return WAIT
-    if drain.usable_drained(row, now):
-        return USED
-    if drain.stale_drain(row, now):  # the autoscaler alerted
-        observe_warn(
-            "phase3",
-            "openserp_fill_stale",
-            book=book,
-            note="the workers made no progress on this book's searches for "
-            f"{drain.STALE_SECONDS // 3600} h; Phase 3 sends them itself (slower). Check the "
-            "worker service's logs",
-        )
-        return USED
-    messages = build_messages(output_root, book, run, max_items)
-    if not messages:
-        return RUN
-    if not drain.begin_fill(table, book, run, row, now):
-        return WAIT if drain.waiting(drain.read(table, book), now) else RUN
-    sent = enqueue(sqs, queue_url, messages)
-    if sent == 0 or not drain.mark_draining(table, book, run, sent, time.time()):
-        drain.finish(table, book, run=run)  # this run's fill only
-        observe_error(
-            "phase3",
-            "openserp_fill_failed",
-            book=book,
-            sent=sent,
-            planned=len(messages),
-            note="the search messages could not be handed to the workers; Phase 3 sends the "
-            "searches itself. Check the task role's sqs:SendMessage on the openserp-work queue",
-        )
-        return RUN
+    drain.finish(table, book, run=run)  # this run's fill only
+    observe_error(
+        "phase3",
+        "openserp_fill_failed",
+        book=book,
+        sent=sent,
+        planned=planned,
+        note="the search messages could not be handed to the workers; Phase 3 sends the "
+        "searches itself. Check the task role's sqs:SendMessage on the openserp-work queue",
+    )
+    return RUN
+
+
+_MARK_TRIES = 3
+_MARK_BACKOFF_S = 0.5
+
+
+def _mark_draining(
+    drain: Any, table: Any, book: str, run: str, sent: int
+) -> Optional[bool]:
+    """``drain.mark_draining`` with up to ``_MARK_TRIES`` tries on an error. True: marked. False:
+    the condition failed cleanly (another run owns the row). None: DynamoDB kept raising.
+    """
+    for attempt in range(_MARK_TRIES):
+        try:
+            return bool(drain.mark_draining(table, book, run, sent, time.time()))
+        except Exception as e:  # noqa: BLE001 - retried, then reported by the caller
+            logger.warning("openserp mark_draining failed: %s", type(e).__name__)
+            if attempt + 1 < _MARK_TRIES:
+                time.sleep(_MARK_BACKOFF_S * (attempt + 1))
+    return None
+
+
+def _observe_unmarked(
+    drain: Any, table: Any, book: str, run: str, sent: int, planned: int
+) -> None:
+    """The fill row could not be marked draining: no worker will be scaled up for the queued
+    messages, so the caller runs the searches itself. Close this run's row so the next run does
+    not wait on it."""
+    from src.utils.observe import observe_error
+
+    try:
+        drain.finish(table, book, run=run)
+        closed = "the fill row was closed"
+    except Exception as e:  # noqa: BLE001 - reported in the note
+        closed = f"the fill row could not be closed ({type(e).__name__}); it ages out"
+    observe_error(
+        "phase3",
+        "openserp_mark_draining_failed",
+        book=book,
+        sent=sent,
+        planned=planned,
+        note="DynamoDB failed marking the fill row draining, so the autoscaler will not scale "
+        f"workers for the {sent} queued messages; {closed} and Phase 3 now runs the "
+        "searches itself (answers the workers cache later replay free). Check the task "
+        "role's dynamodb:UpdateItem on the cache table",
+    )
+
+
+def _observe_fill(book: str, sent: int, messages: List[Dict[str, Any]]) -> None:
+    from src.utils.observe import observe, observe_warn
+
     if sent < len(messages):
         observe_warn(
             "phase3",
@@ -198,7 +210,93 @@ def decide(
         searches=sum(len(m["searches"]) for m in messages),
         status="ok",
     )
+
+
+def _after_lost_race(drain: Any, table: Any, book: str, now: float) -> str:
+    return WAIT if drain.waiting(drain.read(table, book), now) else RUN
+
+
+def _existing_fill(drain: Any, book: str, row: Any, now: float) -> str:
+    """WAIT/USED when the book's fill row already decides it, else "" (a new fill is needed)."""
+    from src.utils.observe import observe, observe_warn
+
+    if drain.waiting(row, now):
+        observe("phase3", "openserp_waits_for_workers", book=book, status="ok")
+        return WAIT
+    if drain.usable_drained(row, now):
+        return USED
+    if drain.stale_drain(row, now):  # the autoscaler alerted
+        observe_warn(
+            "phase3",
+            "openserp_fill_stale",
+            book=book,
+            note="the workers made no progress on this book's searches for "
+            f"{drain.STALE_SECONDS // 3600} h; Phase 3 sends them itself (slower). Check the "
+            "worker service's logs",
+        )
+        return USED
+    return ""
+
+
+def _send_and_mark(
+    drain: Any,
+    table: Any,
+    sqs: Any,
+    queue_url: str,
+    book: str,
+    run: str,
+    messages: List[Dict[str, Any]],
+) -> str:
+    """Send the fill, then mark the row draining. RUN when nothing was sent or the row could
+    not be marked (nothing would scale workers); WAIT otherwise."""
+    sent = enqueue(sqs, queue_url, messages)
+    if sent == 0:
+        return _fill_failed(table, book, run, sent, len(messages))
+    marked = _mark_draining(drain, table, book, run, sent)
+    if (
+        marked is None
+    ):  # DynamoDB failed: nothing scales workers, so Phase 3 searches itself
+        _observe_unmarked(drain, table, book, run, sent, len(messages))
+        return RUN
+    if not marked:  # another run owns the row and its autoscaler watches the queue
+        observe("phase3", "openserp_fill_superseded", book=book, status="ok")
+        return WAIT
+    _observe_fill(book, sent, messages)
     return WAIT
+
+
+def decide(
+    output_root: Path,
+    book: str,
+    run: str,
+    config: Dict[str, Any],
+    max_items: Optional[int] = None,
+    clients: Optional[Tuple[Any, Any]] = None,
+    now: Optional[float] = None,
+) -> str:
+    """RUN: Phase 3's OpenSERP steps run now (workers off, nothing to search, or the fill could
+    not be sent). USED: they run on a drained or stale fill (closed at the run's end). WAIT: the
+    workers are searching this book; skip the steps and hand off. Errors propagate (the caller
+    runs the steps itself)."""
+    from src.utils import openserp_drain as drain
+
+    queue_url = os.environ.get("OPENSERP_WORK_QUEUE_URL", "")
+    if not workers_enabled(config) or not queue_url:
+        return RUN
+    now = time.time() if now is None else now
+    table, sqs = clients or _clients(config)
+    row = drain.read(table, book)
+    early = _existing_fill(drain, book, row, now)
+    if early:
+        return early
+    messages = build_messages(output_root, book, run, max_items)
+    if not messages:
+        return RUN
+    if not drain.begin_fill(
+        table, book, run, row, now
+    ):  # another writer got there first
+        return _after_lost_race(drain, table, book, now)
+    return _send_and_mark(drain, table, sqs, queue_url, book, run, messages)
 
 
 def close(book: str, config: Dict[str, Any]) -> None:

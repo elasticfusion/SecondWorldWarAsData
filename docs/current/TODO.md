@@ -1123,25 +1123,47 @@ answered yet):**
 
 **Orchestration**
 
-- [ ]  src/ecs_entrypoint.py:1496-1557,1215,1218 - OpenSERP start: running service with empty IP returns silently (stale openserp_url); forceNewDeployment can kill another task's deployment; RUNNING treated ready without health probe; IP discovery debug/warning only - fail loudly on empty IP; probe :7001; observe the failure cases
-- [ ]  src/ecs_entrypoint.py:2323-2352 - _indexed_keys: unreadable entity index only observe_warn; Phase 3 may recreate existing entities - stop the run (observe_error + raise)
-- [ ]  src/ecs_entrypoint.py:6631-6672 - run_submit_only called directly from _dispatch --submit-only does not call _claim_enrich_attempt (no attempt cap) - claim in run_submit_only when not prepared
-- [ ]  src/openserp_worker.py:133,120 - heartbeat failure debug-only (visibility lapses, duplicate work, stale delete); 45-min cap plain warning - observe_warn with action; flag checked before delete
-- [ ]  src/openserp_worker.py:155-185,216-250,266-301 - SQS receive/delete/send unguarded; transient ClientError kills worker with no OBSERV; failed delete after requeue duplicates message - _sqs_call wrapper retry once + observe_error; log requeue_delete_failed
-- [ ]  src/openserp_worker.py:182 - time.sleep(OUTAGE_PAUSE_S) not interruptible by SIGTERM - _shutdown.wait(OUTAGE_PAUSE_S)
-- [ ]  src/phase3_enqueue_openserp.py:174-190 - enqueue sent messages but mark_draining fails: returns RUN, Phase 3 and workers duplicate searches - return WAIT when sent>0 or tag messages with run id
-- [ ]  src/enrichment/exact_download.py:657-698,597,211-212 - NARA record over NARA_MAX_SCANS set gated with no approval enqueued, waits forever, INFO ok; LinkFlagged/other _hop exceptions become Unavailable retried every 12 h - status needs_operator + observe_warn_counted; map LinkFlagged to Refused
-- [ ]  src/extraction/batch_parallel.py:953,1758-1799,2009-2011,1301-1306 - _enrich_each runs HTTP/Grok enrichment synchronously inside async _batch_extract, blocking loop for hours (heartbeats, other chapters) - run_in_executor with copied context, semaphore
-- [ ]  src/extraction/intra_corpus.py:116-128,61-75 - _corpus_volumes_present swallows failure at DEBUG and returns partial set: phase3_enrich_data.py:759 reports held volumes as missing; from_SourceSectionID None when book not in book_to_section (keyed on title not slug); observe_warn without note - observe_error; key on slug
-- [ ]  src/extraction/equipment.py:1555-1600,1930-1985,2019 - _merge_into_existing/_create_new_equipment call _enrich_on_identity (network+Grok) while holding exclusive file lock / process-wide _FIND_OR_CREATE_LOCK - enrich outside the lock
-- [ ]  src/extraction/places.py:532-544 - _build_new_place_record (Grokipedia+Wikipedia network) inside locked_json(index_file): all place creations wait - build, release lock, re-check, write
-- [ ]  src/extraction/source_section.py:386-396,407,482-484 - BatchModeCollecting (an Exception) swallowed at 482/386/394 if Phase 2 client in batch mode - except BatchModeCollecting: raise
-- [ ]  src/ingestion/av_scan.py:781-814 - drain lock non-atomic head+put (two drainers both scan, Fargate cost); lock failure warning only - put_object IfNoneMatch="*" / IfMatch=etag
-- [ ]  src/dedup/merge.py:534-541,707-714,515-553,748 - inconsistent backup-failure semantics (people returns merged=False; generic repoints and returns True leaving duplicate); records without id not repointed, info only - one semantics; observe_error
-- [ ]  src/utils/link_safety.py:206-209,215-226,327-331,src/utils/url_fetch.py:207-209,src/utils/url_registry.py:260-265,src/utils/url_hygiene.py:576-578 - ServiceUnreachable/GrokUnreachable (Exception subclasses) swallowed by except Exception: a lasting DynamoDB outage does not defer the book - shared _reraise_stop (from search_cache) first in each handler; test
-- [ ]  src/utils/url_fetch.py:205-209 - after claim, exception in _do_fetch returns DEFERRED with logger.error and never release(): URL in_progress for 10 min, others defer - release(clean) in handler; observe_warn_counted
-- [ ]  src/utils/pending_queue.py:388-427,628-630,182-186 - defer() has no condition on existing defer_cause: late funding/connectivity/source_outage deferral replaces an operator hold (failure/config/validation/dedup_review/schema_upgrade) and resets attempts; source_outage_retry_hours swallows config error; remind_held failure bare warning - ConditionExpression on defer_cause; counted warn; observe_warn
-- [ ]  src/utils/openserp_drain.py:293-302,212-213 - note_backlog claims row drained THEN forget can raise: autoscaler never launches Phase 3 for that book - wrap forget (counted warn); always return claim result
+- [x]  src/ecs_entrypoint.py:1496-1557,1215,1218 - OpenSERP start: running service with empty IP returns silently (stale openserp_url); forceNewDeployment can kill another task's deployment; RUNNING treated ready without health probe; IP discovery debug/warning only - fail loudly on empty IP; probe :7001; observe the failure cases
+- [x]  src/ecs_entrypoint.py:2323-2352 - _indexed_keys: unreadable entity index only observe_warn; Phase 3 may recreate existing entities - stop the run (observe_error + raise)
+- [x]  src/ecs_entrypoint.py:6631-6672 - run_submit_only called directly from _dispatch --submit-only does not call _claim_enrich_attempt (no attempt cap) - claim in run_submit_only when not prepared
+- [x]  src/openserp_worker.py:133,120 - heartbeat failure debug-only (visibility lapses, duplicate work, stale delete); 45-min cap plain warning - observe_warn with action; flag checked before delete
+- [x]  src/openserp_worker.py:155-185,216-250,266-301 - SQS receive/delete/send unguarded; transient ClientError kills worker with no OBSERV; failed delete after requeue duplicates message - _sqs_call wrapper retry once + observe_error; log requeue_delete_failed
+- [x]  src/openserp_worker.py:182 - time.sleep(OUTAGE_PAUSE_S) not interruptible by SIGTERM - _shutdown.wait(OUTAGE_PAUSE_S)
+- [x]  src/phase3_enqueue_openserp.py:174-190 - enqueue sent messages but mark_draining fails: returns RUN, Phase 3 and workers duplicate searches - return WAIT when sent>0 or tag messages with run id
+- [x]  src/enrichment/exact_download.py:657-698,597,211-212 - NARA record over NARA_MAX_SCANS set gated with no approval enqueued, waits forever, INFO ok; LinkFlagged/other _hop exceptions become Unavailable retried every 12 h - status needs_operator + observe_warn_counted; map LinkFlagged to Refused
+- [x]  src/extraction/batch_parallel.py:953,1758-1799,2009-2011,1301-1306 - _enrich_each runs HTTP/Grok enrichment synchronously inside async _batch_extract, blocking loop for hours (heartbeats, other chapters) - run_in_executor with copied context, semaphore
+- [x]  src/extraction/intra_corpus.py:116-128,61-75 - _corpus_volumes_present swallows failure at DEBUG and returns partial set: phase3_enrich_data.py:759 reports held volumes as missing; from_SourceSectionID None when book not in book_to_section (keyed on title not slug); observe_warn without note - observe_error; key on slug
+- [x]  src/extraction/equipment.py:1555-1600,1930-1985,2019 - _merge_into_existing/_create_new_equipment call _enrich_on_identity (network+Grok) while holding exclusive file lock / process-wide _FIND_OR_CREATE_LOCK - enrich outside the lock
+- [x]  src/extraction/places.py:532-544 - _build_new_place_record (Grokipedia+Wikipedia network) inside locked_json(index_file): all place creations wait - build, release lock, re-check, write
+- [x]  src/extraction/source_section.py:386-396,407,482-484 - BatchModeCollecting (an Exception) swallowed at 482/386/394 if Phase 2 client in batch mode - except BatchModeCollecting: raise
+- [x]  src/ingestion/av_scan.py:781-814 - drain lock non-atomic head+put (two drainers both scan, Fargate cost); lock failure warning only - put_object IfNoneMatch="*" / IfMatch=etag
+- [x]  src/dedup/merge.py:534-541,707-714,515-553,748 - inconsistent backup-failure semantics (people returns merged=False; generic repoints and returns True leaving duplicate); records without id not repointed, info only - one semantics; observe_error
+- [x]  src/utils/link_safety.py:206-209,215-226,327-331,src/utils/url_fetch.py:207-209,src/utils/url_registry.py:260-265,src/utils/url_hygiene.py:576-578 - ServiceUnreachable/GrokUnreachable (Exception subclasses) swallowed by except Exception: a lasting DynamoDB outage does not defer the book - shared _reraise_stop (from search_cache) first in each handler; test
+- [x]  src/utils/url_fetch.py:205-209 - after claim, exception in _do_fetch returns DEFERRED with logger.error and never release(): URL in_progress for 10 min, others defer - release(clean) in handler; observe_warn_counted
+- [x]  src/utils/pending_queue.py:388-427,628-630,182-186 - defer() has no condition on existing defer_cause: late funding/connectivity/source_outage deferral replaces an operator hold (failure/config/validation/dedup_review/schema_upgrade) and resets attempts; source_outage_retry_hours swallows config error; remind_held failure bare warning - ConditionExpression on defer_cause; counted warn; observe_warn
+- [x]  src/utils/openserp_drain.py:293-302,212-213 - note_backlog claims row drained THEN forget can raise: autoscaler never launches Phase 3 for that book - wrap forget (counted warn); always return claim result
+
+**Orchestration (MEDIUM): status and notes (2026-12-05)** - all items fixed in code (tests
+`tests/unit/test_or*_*.py`), not yet validated on a run. Notes:
+- OpenSERP start: a running service is used only after its private IP answers on :7001 (up to 12 min);
+  `forceNewDeployment` only when no task is running or pending; one alert per failure.
+- A stored entity index that can't be read stops the task with exit 83 and holds the book (no retry).
+- `--submit-only` claims the attempt (cap) when run directly.
+- OpenSERP fill: if the queue row can't be marked draining after 3 tries, Phase 3 runs the searches
+  itself (RUN); WAIT only when another run owns the row.
+- AV drain lock: S3 conditional writes (`IfNoneMatch`/`IfMatch`); an unexpected lock error now SKIPS
+  the drain (was fail-open). Follow-up: the lock key `unscanned/.scan-lock` sits in the upload prefix,
+  so a principal with PutObject there can hold the lock (fails closed and loud); moving it needs IAM.
+- Dedup merge: backup failure = no change in both merges; an incomplete merge removes its undo record.
+- pending_queue: a transient defer never replaces an operator hold.
+- url path: GrokUnreachable/ServiceUnreachable are BaseExceptions, so `except Exception` never swallowed
+  them (item premise false; pinned by tests). url_fetch releases its claim on any failure.
+- batch_parallel enrichment runs in a dedicated thread pool; the people enricher (uses the Grok
+  client) runs one at a time because `grok_client.extract_json`'s `_json_*` counters are unlocked.
+  Follow-up: lock those counters, then drop the serialisation.
+- equipment / places enrichment outside locks was already fixed (9bb7847c); pinned by tests.
+- exact_download: a gated record with no approval item alerts (counted) with the release steps; a
+  flagged link is Refused (terminal). No `needs_operator` status was added (schema enum).
 
 **Observability**
 
@@ -1338,6 +1360,37 @@ answered yet):**
   workers); dedup advances its incremental marker only for detectors that succeeded.
 - bibliography mentions carry `BookID` (bibliography 2.39); `bibliography_verify` and
   `bibliography_alt_title` are declared not book-bound (a work cited by many books).
+
+**Open owner questions (collected 2026-12-05)** - from the rounds above but not written up as
+questions before. Each says what the code does today; nothing changes until you answer.
+
+1. **recall_gap surname rule:** a surname matches only as the last token or before a connector
+   (of/de/van/von), so "General Patton" no longer resolves to "Patton Hall". Is that connector list
+   right (e.g. add `du`, `der`, `la`, `y`)?
+2. **NOAA circuit breaker** (`src/enrichment/noaa_weather.py` `BREAKER_AFTER = 5`): after 5 NOAA
+   failures in a row (429/5xx/network) the run stops calling NOAA; a 401/403 stops it at once.
+   Is 5 right?
+3. **Wikimedia 403** (`src/utils/wikimedia_client.py`): a 403 is read as a host-wide block, so
+   the client backs off for `BLOCK_BACKOFF_SECONDS` and counts an alert telling you to check the
+   User-Agent/IP standing. Is backing off right, or should a 403 stop the run?
+4. **NARA `nara_query_invalid`** (`bibliography_resolver`): a query NARA rejects with 400 is
+   cached as invalid and never asked again; the citation is NOT recorded as not found. Should these
+   citations also be listed for review (today only the counted alert shows them)?
+5. **Exit 84 (`EXIT_CONFIG`):** a Phase 2/3 run whose configuration forbids Grok calls (credit
+   gating on with no usable `cost.budget_usd`, or an unreadable `/app/config.yaml`) is held for the
+   operator until `scripts/resume_book.py <book>`. Hold for a person (today), or retry
+   automatically once the config is fixed?
+6. **`bibliography_resolve` where every item errors:** the `resolve_summary` line is still
+   `status=ok` (the error count is in it, and `_alert_resolve_anomalies` alerts on a high rate);
+   the step does not fail. Should a run where every item errored fail the step instead?
+7. **Batch results missing from xAI's answer** (`batch_api.align_by_request_id`): in Phases 1/2
+   the missing requests are retried live (only those). In Phase 3, when answers cannot be matched
+   to requests, none is used and the next batch round asks the whole set again (paid again).
+   Should the next round resubmit only the requests without a proven answer?
+8. **Unreadable NARA pull-list row** (`src/enrichment/nara_pull_list.py`): a `pull#` row that is
+   not JSON is never overwritten; the item shows as "needed" with the note "UNREADABLE pull# row -
+   status unknown", and `set_status` refuses it with an alert. Should it show its own status
+   (e.g. `unreadable`) instead of "needed"?
 
 **Orchestration**
 

@@ -33,7 +33,7 @@ import logging
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 from src.utils.record_lock import condition_failed
 
 logger = logging.getLogger(__name__)
@@ -301,5 +301,18 @@ def note_backlog(table: Any, row: Dict[str, Any], backlog: int, now: float) -> b
         {":dr": DRAINED, ":d": DRAINING, ":t": int(now), ":since": since},
     )
     if claimed:
-        forget(table, book)
+        try:
+            forget(table, book)
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - the claim stands: Phase 3 must still launch
+            observe_warn_counted(
+                "openserp_drain",
+                "forget_failed",
+                key=(type(e).__name__,),
+                note="the drained book stays on the active list (a later tick drops it); "
+                "check the task role's dynamodb:UpdateItem on the cache table",
+                book=book,
+                err=type(e).__name__,
+            )
     return claimed

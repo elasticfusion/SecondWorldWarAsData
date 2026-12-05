@@ -1488,7 +1488,11 @@ def _get_openserp_alb_dns() -> str:
         )
         task_arns = tasks.get("taskArns", [])
         if not task_arns:
-            logger.warning("OpenSERP IP discovery: no running tasks found")
+            _warn_openserp_ip(
+                "no_running_task",
+                "ECS lists no RUNNING OpenSERP task yet. If this persists, check the service's "
+                "events and stopped tasks in the ECS console",
+            )
             return ""
         resp = ecs.describe_tasks(cluster=cluster, tasks=task_arns[:1])
         for task in resp.get("tasks", []):
@@ -1496,12 +1500,28 @@ def _get_openserp_alb_dns() -> str:
                 for detail in attachment.get("details", []):
                     if detail.get("name") == "privateIPv4Address":
                         return detail["value"]
-        logger.debug(
-            "OpenSERP IP discovery: task found but no privateIPv4Address in attachments"
+        _warn_openserp_ip(
+            "no_private_ip",
+            "the OpenSERP task has no privateIPv4Address attachment (no network interface "
+            "yet, or the task is stopping). Check the task in the ECS console",
         )
-    except Exception as e:
-        logger.warning("OpenSERP IP discovery failed: %s", e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - reported below, the caller treats "" as not up
+        _warn_openserp_ip(
+            "discovery_failed",
+            "ECS list_tasks/describe_tasks failed. Check the task role's ecs:ListTasks and "
+            "ecs:DescribeTasks permissions and ECS availability",
+            error=type(e).__name__,
+        )
     return ""
+
+
+def _warn_openserp_ip(reason: str, note: str, **fields: Any) -> None:
+    """One counted, actionable line per IP-discovery failure reason (the start loop polls)."""
+    observe_warn_counted(
+        "openserp", "ip_discovery", key=(reason,), note=note, reason=reason, **fields
+    )
 
 
 def _clear_title_cache_if_reprocess(phase_script: str) -> None:
@@ -1618,7 +1638,7 @@ def _probe_answers(requests_mod: Any, url: str) -> bool:
     """One egress probe: True if ``url`` answered (below 500). Unreachable is False - the caller
     tries the next probe and reports when all fail."""
     try:
-        return requests_mod.get(url, timeout=5).status_code < 500
+        return requests_mod.get(url, timeout=5, allow_redirects=False).status_code < 500
     except Exception:  # noqa: BLE001 - unreachable is the answer being probed for
         return False
 
@@ -1807,11 +1827,16 @@ def _start_openserp_if_needed(phase_script: str) -> None:
         resp = ecs.describe_services(cluster=cluster, services=[service])
         svc = resp.get("services", [{}])[0]
         if svc.get("runningCount", 0) > 0:
-            # Already running — just discover IP
-            ip = _get_openserp_alb_dns()
-            if ip:
-                _patch_openserp_url(ip)
-                logger.info("OpenSERP already running at %s:7001", ip)
+            # Already running (possibly another task's): never redeploy it. Discover the IP and
+            # probe it; a running task that has no IP or does not answer is a failure, not a
+            # silent return that leaves a stale openserp_url in config.
+            failure = _wait_openserp_ready(tries=OPENSERP_START_TRIES)
+            if failure:
+                _alert_openserp_down(
+                    f"the service reports a running task but it is not usable ({failure}); "
+                    "check the task's logs and security group (port 7001), or stop the task "
+                    "so ECS replaces it"
+                )
             return
 
         if svc.get("desiredCount", 0) == 0:
@@ -1819,30 +1844,63 @@ def _start_openserp_if_needed(phase_script: str) -> None:
             # (called earlier in run_phase for phase2+phase3); just scale up.
             ecs.update_service(cluster=cluster, service=service, desiredCount=1)
             logger.info("Started OpenSERP service (scaling from 0 to 1)")
+        elif svc.get("pendingCount", 0) > 0:
+            # another task's start is in flight: forcing a new deployment would kill the task
+            # that is about to serve both runs. Wait for it instead.
+            logger.info("OpenSERP task is starting (pending); waiting, not redeploying")
         else:
-            # Service already desired=1 but not running — force new deployment
+            # desired=1 with nothing running or pending: genuinely stuck - force a deployment
             ecs.update_service(
                 cluster=cluster,
                 service=service,
                 desiredCount=1,
                 forceNewDeployment=True,
             )
-            logger.info("Forced new OpenSERP deployment (was stuck)")
+            observe(
+                "openserp",
+                "forced_deployment",
+                status="ok",
+                note="desired=1 with no running or pending task, so a new deployment was forced",
+            )
 
-        # Wait for task to be running and get its IP
-
-        for _ in range(72):  # 12 min max
-            ip = _get_openserp_alb_dns()
-            if ip:
-                _patch_openserp_url(ip)
-                logger.info("OpenSERP running at %s:7001", ip)
-                return
-            time.sleep(10)
-        logger.warning("OpenSERP service did not start in 12 min")
-        _alert_openserp_down("did not start within 12 minutes")
+        failure = _wait_openserp_ready(tries=OPENSERP_START_TRIES)
+        if failure:
+            _alert_openserp_down(
+                f"it did not become usable in 12 minutes ({failure}); check the ECS service "
+                "events and the task logs"
+            )
     except Exception as e:
-        logger.warning("Failed to start OpenSERP: %s", e)
-        _alert_openserp_down(type(e).__name__)
+        _alert_openserp_down(
+            f"starting it raised {type(e).__name__}; check the task role's "
+            "ecs:DescribeServices/UpdateService permissions"
+        )
+
+
+# 12 minutes for BOTH paths: a task another run is still booting reports running before it
+# answers, and a ready task answers on the first probe
+OPENSERP_START_TRIES = 72
+
+
+def _wait_openserp_ready(tries: int) -> str:
+    """Poll (10 s apart) until the OpenSERP task has an IP AND answers on :7001, then patch
+    config's openserp_url. Returns "" when ready, else why not ("no task IP" / "no answer on
+    port 7001")."""
+    import requests as _req
+
+    failure = "no task IP"
+    for n in range(tries):
+        ip = _get_openserp_alb_dns()
+        if ip and not _is_private_ip(ip):
+            failure = "task address is not a private IP"
+        elif ip:
+            if _probe_answers(_req, f"http://{ip}:7001/"):
+                _patch_openserp_url(ip)
+                logger.info("OpenSERP ready at %s:7001", ip)
+                return ""
+            failure = "no answer on port 7001"
+        if n + 1 < tries:
+            time.sleep(10)
+    return failure
 
 
 def _alert_openserp_down(reason: str) -> None:
@@ -2022,9 +2080,24 @@ def _openserp_switched_off() -> bool:
     return sm.get("use_openserp", False) is not True
 
 
+def _is_private_ip(ip: str) -> bool:
+    """True if ``ip`` parses as a private address (the OpenSERP task's VPC address). Anything
+    else - a public address, a hostname, garbage - is never probed or written to the config.
+    """
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(ip).is_private
+    except ValueError:
+        return False
+
+
 def _patch_openserp_url(ip: str) -> None:
-    """Patch config.yaml with OpenSERP task IP."""
+    """Patch config.yaml with OpenSERP task IP (private addresses only)."""
     import yaml
+
+    if not _is_private_ip(ip):
+        raise ValueError(f"OpenSERP address {ip!r} is not a private IP; not patched")
 
     config_path = Path("/app/config.yaml")
     with open(config_path, "r", encoding="utf-8") as f:
@@ -2285,6 +2358,48 @@ def _start_item_attempts_run(phase_name: str) -> None:
     item_attempts.reset_run_state()
 
 
+def _download_inputs_or_hold(phase_script: str) -> None:
+    """``_download_inputs``; a stored record that cannot be read (RecordCorrupt) holds the book
+    exactly as a phase that exits EXIT_DATA_CORRUPT: no attempt is wasted on retries (a retry
+    cannot fix it) and the operator is told once. Never returns on corruption."""
+    from src.utils import stop_cause
+
+    try:
+        _download_inputs(phase_script)
+    except stop_cause.RecordCorrupt as e:
+        _hold_corrupt_inputs(phase_script, e)
+
+
+def _hold_corrupt_inputs(phase_script: str, error: BaseException) -> NoReturn:
+    """Hold the book for corrupt stored input (the parent task's twin of a child's exit 83):
+    queue it as held ("failure" = manual resume), count the attempt only if that fails, send ONE
+    failure notice naming the record, free the lock and the NAT demand, exit 83."""
+    global _current_resume_batch
+    from src.utils import stop_cause
+
+    _current_resume_batch = (
+        ""  # nothing is running: a SIGTERM must not re-queue a batch
+    )
+    cause = stop_cause.cause_for_exit(stop_cause.EXIT_DATA_CORRUPT) or "failure"
+    path = getattr(error, "path", "") or type(error).__name__
+    try:
+        # the one alert: _notify_failure (a log-only observe line, not a second error alert)
+        next_step = _queue_followup(
+            cause, f"data corruption: stored record {path} could not be read"
+        )
+        _attempt_counts()  # no-op when the deferral gave the attempt back
+        _notify_failure(
+            phase_script,
+            stop_cause.EXIT_DATA_CORRUPT,
+            f"DATA CORRUPTION: stored record {str(path)[:200]} could not be read, so the "
+            f"book is held (a retry cannot fix it). Repair or delete that record. {next_step}",
+        )
+    finally:
+        _remove_lock(phase_script)
+        _release_nat_lease()
+    sys.exit(stop_cause.EXIT_DATA_CORRUPT)
+
+
 def _prepare_task(phase_script: str) -> None:
     """Everything a phase run needs before its process starts - ONE sequence for run_phase and
     run_submit_only: the work dir, NAT (+ VPC endpoints) up FIRST (``_load_secrets`` needs the
@@ -2323,7 +2438,7 @@ def _prepare_task(phase_script: str) -> None:
         _prepare_phase1()
     _setup_symlinks()
     logger.info("[step] %s: downloading inputs from S3", phase_name)
-    _download_inputs(phase_script)
+    _download_inputs_or_hold(phase_script)
     if "phase3" in phase_script:
         _stamp_schema_versions()
 
@@ -2698,16 +2813,20 @@ def _indexed_keys(s3) -> set:
         try:
             index = json.loads(index_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as e:
-            observe_warn(
+            # continuing would hide this entity's records from Phase 3, which would then
+            # recreate them: stop the run (RecordCorrupt -> held for the operator)
+            observe_error(
                 "phase3",
                 "index_unreadable",
                 entity=subdir,
                 error=type(e).__name__,
-                note="An entity index could not be read, so this book-scoped Phase 3 "
-                "does NOT see that entity's records. Rebuild the index (re-run the Phase 2 "
-                "dedup step for the book), then re-run Phase 3",
+                note="An entity index could not be read, so this book-scoped Phase 3 stopped "
+                "(it would not see that entity's records and would recreate them). Rebuild "
+                "the index (re-run the Phase 2 dedup step for the book), then re-run Phase 3",
             )
-            continue
+            from src.utils.stop_cause import RecordCorrupt
+
+            raise RecordCorrupt(index_key, type(e).__name__) from e
         referenced.update(
             f"output/{subdir}/{fn}"
             for fn in (index or {}).values()
@@ -7528,6 +7647,11 @@ def run_submit_only(
         )
         _remove_lock(phase_script)
         sys.exit(2)
+    if not prepared and not _attempt_claimed and not _claim_enrich_attempt():
+        # called straight from `--submit-only`: run_phase's claim did not happen, so the attempt
+        # cap is enforced here (never twice: run_phase / the resume claim set _attempt_claimed)
+        _remove_lock(phase_script)
+        sys.exit(0)  # deliberately not run: alerted, nothing to retry
     _acquire_nat_lease()  # M3: register NAT demand
     phase_name = Path(phase_script).stem
     if "--batch" not in extra_args:
@@ -8417,7 +8541,7 @@ def _load_retrieved_answers(phase_script: str, batch_id: str) -> bool:
                 ""  # nothing is running: a SIGTERM must not re-queue it
             )
             return False
-        _download_inputs(phase_script)
+        _download_inputs_or_hold(phase_script)
         _stamp_schema_versions()
         return True
     _download_inputs(phase_script)

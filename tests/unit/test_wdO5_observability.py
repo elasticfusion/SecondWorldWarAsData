@@ -79,7 +79,7 @@ def test_outage_alerts(calls, monkeypatch):
         oe, "prefetch_search", MagicMock(side_effect=ServiceUnreachable("x"))
     )
     monkeypatch.setattr(oe, "reset_circuit", lambda: None)
-    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    monkeypatch.setattr(w._shutdown, "wait", lambda s: False)
     assert w.process_message({"entity_type": "person"}, "http://x") == "defer"
     assert calls[0][1] == ("openserp_worker", "openserp_down")
 

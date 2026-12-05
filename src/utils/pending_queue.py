@@ -43,8 +43,8 @@ from typing import Any, List, Optional, Tuple
 
 from src.utils.ddb_scan import scan_prefix
 from src.utils.record_lock import condition_failed as _condition_failed
-
-from src.utils.observe import observe, observe_error
+from src.utils.observe import observe, observe_error, observe_warn_counted
+from src.utils.text_controls import mask_secrets, scrub
 
 logger = logging.getLogger(__name__)
 
@@ -230,11 +230,16 @@ def remind_held(
             alert_window.release(table, key)
         return bool(sent)
     except Exception as e:  # noqa: BLE001 - a reminder must never stop the reconcile
-        observe(
+        observe_warn_counted(
             "queue",
             "held_reminder_failed",
-            status="warn",
+            key=(kind, type(e).__name__),
+            kind=kind,
             err=type(e).__name__,
+            count_held=len(held),
+            note=f"{len(held)} held book(s) were NOT reminded about ({_err_text(e)}); the held books "
+            "still wait for you. Check the task role's DynamoDB access to the api-cache table "
+            f"(alert_window row {key}) and run `{RESUME_COMMAND} list`",
         )
         return False
 
@@ -392,6 +397,12 @@ def claim_attempt(
     return attempts, True
 
 
+def _err_text(e: BaseException) -> str:
+    """An exception's text for an alert note: credentials masked, control characters scrubbed,
+    capped at 200 characters."""
+    return scrub(mask_secrets(e))[:200]
+
+
 def defer(
     table: Any,
     book: str,
@@ -404,6 +415,12 @@ def defer(
     the cause it was deferred with, or '' if the book has no row (it finished, or was never
     queued): a finished book is never re-queued. ``reason`` is stored one-line and capped.
 
+    An automatic deferral (funding / connectivity / source_outage) never replaces a row already
+    held (``HELD``): the write is refused by a ConditionExpression, nothing on the row changes
+    (``attempts`` included), a counted warn says so, and the HOLD's cause is returned (it differs
+    from ``cause``, so a caller does not report the book as deferred). An operator hold
+    (``failure`` / ``config`` / ...) may replace a transient deferral.
+
     ``connectivity`` and ``funding`` stops give the attempt back and resume on their own, so a
     book that keeps stopping that way (a bug, one book's own request, a mid-run 402 after paid
     work) would retry forever. They are counted since the last resume; past ``max_connectivity``
@@ -414,29 +431,91 @@ def defer(
     reason = " ".join(str(reason).split())[:500]
     field = f"{cause}_stops"
     counted = cause in AUTO_RESUME
-    expr, values = _defer_update(cause, field, counted)
-    try:
-        resp = table.update_item(
-            Key={"cache_key": row_key("enrich", book)},
-            UpdateExpression=expr,
-            ConditionExpression="attribute_exists(cache_key)",
-            ExpressionAttributeValues={
-                ":t": int(time.time()),
-                ":c": cause,
-                ":r": reason,
-                **values,
-            },
-            ReturnValues="UPDATED_NEW",
-        )
-    except Exception as e:  # noqa: BLE001 - re-raised unless it is the guard
-        if _condition_failed(e):
-            return ""
-        raise
+    resp = _write_defer(table, book, cause, reason, field, counted)
+    if isinstance(resp, str):  # '' no row, or the cause of the hold that was kept
+        return resp
     stops = int((resp.get("Attributes") or {}).get(field, 0))
     cap = max_connectivity if cause == "connectivity" else max_funding
     if counted and stops > max(1, int(cap)):
         return _hold(table, book, cause, stops, reason)
     return cause
+
+
+def _write_defer(
+    table: Any, book: str, cause: str, reason: str, field: str, counted: bool
+) -> Any:
+    """The conditional deferral write. Its response, or a str when it was refused: '' (no row) or
+    the kept hold's cause (``_kept_hold``). One retry if a resume raced the refusal."""
+    expr, values = _defer_update(cause, field, counted)
+    condition, cond_values = _defer_condition(cause)
+    for _ in range(2):
+        try:
+            return table.update_item(
+                Key={"cache_key": row_key("enrich", book)},
+                UpdateExpression=expr,
+                ConditionExpression=condition,
+                ExpressionAttributeValues={
+                    ":t": int(time.time()),
+                    ":c": cause,
+                    ":r": reason,
+                    **values,
+                    **cond_values,
+                },
+                ReturnValues="UPDATED_NEW",
+            )
+        except Exception as e:  # noqa: BLE001 - re-raised unless it is the guard
+            if not _condition_failed(e):
+                raise
+            kept = _kept_hold(table, book, cause, reason)
+            if kept is not None:
+                return kept
+    raise RuntimeError(f"deferral of {book!r} for {cause} was refused twice")
+
+
+def _defer_condition(cause: str) -> Tuple[str, dict]:
+    """The deferral's ConditionExpression and values. The row must exist. An AUTOMATIC deferral
+    (funding / connectivity / source_outage: nothing wrong with the book) must never replace a hold
+    the operator or a release has to clear (``HELD``): a late stop would otherwise erase the hold,
+    reset ``attempts`` (source_outage) and let the book run. An operator hold may replace a
+    transient deferral."""
+    if cause in HELD:
+        return "attribute_exists(cache_key)", {}
+    names = {f":held{i}": c for i, c in enumerate(HELD)}
+    return (
+        "attribute_exists(cache_key) AND (attribute_not_exists(defer_cause) "
+        f"OR NOT (defer_cause IN ({', '.join(names)})))",
+        names,
+    )
+
+
+def _kept_hold(table: Any, book: str, cause: str, reason: str) -> Optional[str]:
+    """A deferral write was refused. '' when the book has no row (it finished). The hold's cause
+    when a hold was kept (counted warn: the late stop was not recorded). None when the row is no
+    longer held (a resume raced the write): the caller retries."""
+    item = (
+        table.get_item(
+            Key={"cache_key": row_key("enrich", book)}, ConsistentRead=True
+        ).get("Item")
+        or {}
+    )
+    if not item:
+        return ""
+    held = item.get("defer_cause")
+    if held not in HELD:
+        return None
+    observe_warn_counted(
+        "queue",
+        "defer_kept_hold",
+        key=(cause, str(held)),
+        book=book,
+        cause=cause,
+        held_cause=str(held),
+        reason=reason,
+        note=f"{book} is held ({held}) for the operator; a later {cause} stop was not recorded "
+        f"and the hold was kept (attempts untouched). Nothing to do for the {cause} stop; "
+        f"release the hold with `{RESUME_COMMAND} {book}` once its own cause is fixed",
+    )
+    return str(held)
 
 
 def _defer_update(cause: str, field: str, counted: bool) -> Tuple[str, dict]:
@@ -632,15 +711,33 @@ def source_outage_retry_hours(config: Optional[dict] = None) -> float:
             from src.utils.config import load_config
 
             config = load_config()
-        except Exception:  # noqa: BLE001 - the default
+        except Exception as e:  # noqa: BLE001 - the default, loudly
+            observe_warn_counted(
+                "queue",
+                "source_outage_config_unreadable",
+                key=(type(e).__name__,),
+                err=type(e).__name__,
+                note=f"the config could not be loaded ({_err_text(e)}), so queue.source_outage_retry_hours "
+                f"uses its default {DEFAULT_SOURCE_OUTAGE_RETRY_HOURS}h. Fix config.yaml / its "
+                "loader",
+            )
             config = {}
+    raw = ((config or {}).get("queue") or {}).get("source_outage_retry_hours", 24)
     try:
-        hours = float(
-            ((config or {}).get("queue") or {}).get("source_outage_retry_hours", 24)
-        )
+        hours = float(raw)
     except (TypeError, ValueError):
-        hours = DEFAULT_SOURCE_OUTAGE_RETRY_HOURS
-    return hours if hours > 0 else DEFAULT_SOURCE_OUTAGE_RETRY_HOURS
+        hours = 0.0
+    if not hours > 0 or hours == float("inf"):  # also nan / inf / zero / negative
+        observe_warn_counted(
+            "queue",
+            "bad_source_outage_retry_hours",
+            key=(str(raw),),
+            value=str(raw)[:50],
+            note=f"queue.source_outage_retry_hours={raw!r} is not a positive finite number of "
+            f"hours; using the default {DEFAULT_SOURCE_OUTAGE_RETRY_HOURS}h. Fix it in config.yaml",
+        )
+        return float(DEFAULT_SOURCE_OUTAGE_RETRY_HOURS)
+    return hours
 
 
 def max_attempts(config: Optional[dict] = None) -> int:

@@ -313,27 +313,6 @@ def test_credit_check_secret_failure_is_observe_error():
 # --- av_scan --------------------------------------------------------------------------------
 
 
-def test_drain_lock_read_error_is_said_but_a_missing_lock_is_not():
-    s3 = mock.MagicMock()
-    with mock.patch("src.utils.observe.observe_warn") as warn:
-        s3.head_object.side_effect = _client_error("404")
-        assert av_scan._acquire_drain_lock(s3, "b") is True
-        warn.assert_not_called()
-        s3.head_object.side_effect = _client_error("AccessDenied")
-        assert av_scan._acquire_drain_lock(s3, "b") is True  # fails open
-    assert warn.call_args.args[:2] == ("av", "drain_lock_check_failed")
-    assert warn.call_args.kwargs["note"]
-
-
-def test_drain_lock_release_failure_is_said():
-    s3 = mock.MagicMock()
-    s3.delete_object.side_effect = RuntimeError("denied")
-    with mock.patch("src.utils.observe.observe_warn") as warn:
-        av_scan._release_drain_lock(s3, "b")
-    assert warn.call_args.args[:2] == ("av", "drain_lock_release_failed")
-    assert av_scan._DRAIN_LOCK_KEY in warn.call_args.kwargs["note"]
-
-
 def test_infected_delete_and_marker_failures_are_observe_error():
     s3 = mock.MagicMock()
     s3.put_object.side_effect = RuntimeError("denied")

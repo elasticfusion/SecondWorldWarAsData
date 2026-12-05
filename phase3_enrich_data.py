@@ -791,22 +791,35 @@ def _process_intra_corpus_links(out) -> int:
     indexed = sum(
         _index_book(corpus_links, book, entry) for book, entry in books.items()
     )
-    links: list = []
-    listing = corpus_links.build_ingest_list(_corpus_volumes_present(out), links)
-    from src.extraction.bibliography_corpus import mark_held
+    present = _corpus_volumes_present(out)
+    pending = None
+    if present is not None:
+        links: list = []
+        listing = corpus_links.build_ingest_list(present, links)
+        from src.extraction.bibliography_corpus import mark_held
 
-    # the cited records whose work we hold say so; a stale mark is cleared only after a full read
-    mark_held(out, links, clear_stale=not listing.get("partial"))
+        # the cited records whose work we hold say so; a stale mark is cleared only after a full
+        # read
+        mark_held(out, links, clear_stale=not listing.get("partial"))
+        pending = listing["pending"]
+    # present None: the volume scan failed (intra_corpus.volumes_scan_failed already alerted);
+    # held volumes are unknown, so no ingest list or held mark is written this run
     observe(
         "phase3",
         "step",
-        status="ok",
+        status="ok" if present is not None else "warn",
         name="intra_corpus_links",
         books=indexed,
         edges=totals["edges"],
         anchors=totals["anchors"],
         cited=totals["cited"],
-        volumes_pending=listing["pending"],
+        volumes_pending=pending,
+        note=(
+            ""
+            if present is not None
+            else "volume scan failed (see intra_corpus.volumes_scan_failed): the ingest list "
+            "and held marks were skipped; they are rebuilt on the next Phase 3 run"
+        ),
     )
     return indexed
 

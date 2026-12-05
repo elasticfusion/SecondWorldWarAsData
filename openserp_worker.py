@@ -100,6 +100,15 @@ def _install_sigterm() -> None:
     signal.signal(signal.SIGTERM, _handler)
 
 
+_GONE_CODES = ("ReceiptHandleIsInvalid", "MessageNotInflight", "InvalidParameterValue")
+
+
+def _message_gone(exc: Exception) -> bool:
+    """The receipt handle is no longer valid (the message was redelivered or deleted)."""
+    code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code", "")
+    return code in _GONE_CODES
+
+
 class _Heartbeat:
     """Background visibility extender for one in-flight message."""
 
@@ -109,6 +118,9 @@ class _Heartbeat:
         self._receipt = receipt
         self._visibility = visibility
         self._stop = threading.Event()
+        # set when the visibility can no longer be kept (extension failed / 45-min cap): the
+        # message may already be with another worker, so the loop must not delete or requeue it
+        self.lost = threading.Event()
         self._started = time.monotonic()
         self._thread: Optional[threading.Thread] = None
 
@@ -121,22 +133,48 @@ class _Heartbeat:
         interval = max(5, self._visibility // _HEARTBEAT_FRACTION)
         while not self._stop.wait(interval):
             if time.monotonic() - self._started > _MAX_ENTITY_SECONDS:
-                logger.warning(
-                    "entity exceeded %ds — stop heartbeat (will redeliver)",
-                    _MAX_ENTITY_SECONDS,
+                self.lost.set()
+                observe_warn_counted(
+                    "openserp_worker",
+                    "entity_time_cap",
+                    key=(),
+                    note=f"one message ran over {_MAX_ENTITY_SECONDS}s; the heartbeat stopped "
+                    "and it redelivers (not deleted by this worker). Check the openserp sidecar "
+                    "for a stuck search",
+                    cap_s=_MAX_ENTITY_SECONDS,
                 )
                 return
+            if not self._extend():
+                return
+
+    def _extend(self) -> bool:
+        """Extend the visibility; one retry on a transient error. A gone message / invalid
+        receipt handle is lost at once. False (and ``lost`` set) when it cannot be kept.
+        """
+        err: Optional[Exception] = None
+        for _attempt in range(2):
             try:
                 self._sqs.change_message_visibility(
                     QueueUrl=self._queue_url,
                     ReceiptHandle=self._receipt,
                     VisibilityTimeout=self._visibility,
                 )
-            except (
-                Exception
-            ) as e:  # noqa: BLE001 - best-effort; redelivery is the fallback
-                logger.debug("heartbeat failed: %s", e)
-                return
+                return True
+            except Exception as e:  # noqa: BLE001 - retried once, then lost
+                err = e
+                if _message_gone(e):
+                    break
+        self.lost.set()
+        observe_warn_counted(
+            "openserp_worker",
+            "heartbeat_failed",
+            key=(type(err).__name__,),
+            note="the visibility extension failed; the message may redeliver to another "
+            "worker, so this worker will not delete it. Check the worker role's "
+            "sqs:ChangeMessageVisibility and SQS reachability",
+            err=type(err).__name__,
+        )
+        return False
 
     def __exit__(self, *_exc: Any) -> None:
         self._stop.set()
@@ -189,7 +227,7 @@ def process_message(body: dict, openserp_url: str) -> str:
             "Check the openserp sidecar's health and logs",
             pause_s=OUTAGE_PAUSE_S,
         )
-        time.sleep(OUTAGE_PAUSE_S)
+        _shutdown.wait(OUTAGE_PAUSE_S)  # a SIGTERM ends the pause at once
         oe.reset_circuit()
         return "defer"
     statuses = [q["status"] for q in trace["queries"]]
@@ -209,6 +247,24 @@ def process_message(body: dict, openserp_url: str) -> str:
     return "done"
 
 
+def _sqs_call(fn: Any, event: str, note: str, **kwargs: Any) -> tuple:
+    """One SQS call, retried once. Returns (True, response) or (False, None) after an
+    observe_error(event, note): a transient ClientError must not kill the worker unseen.
+    """
+    err: Optional[Exception] = None
+    for _attempt in range(2):
+        try:
+            return True, fn(**kwargs)
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - reported below; the caller decides what next
+            err = e
+    observe_error(
+        "openserp_worker", event, note=note, err=type(err).__name__ if err else "?"
+    )
+    return False, None
+
+
 DEFER_DELAY_S = 900  # SQS's longest per-message delay
 MAX_DEFERRALS = (
     96  # 24 h of 15-min deferrals; then ordinary retries (-> the alarmed DLQ)
@@ -222,6 +278,18 @@ def _deferrals(message: dict) -> int:
         return max(0, int(attr.get("StringValue", 0)))
     except (TypeError, ValueError):
         return 0
+
+
+def _delete(sqs: Any, queue_url: str, receipt: str) -> bool:
+    ok, _ = _sqs_call(
+        sqs.delete_message,
+        "delete_failed",
+        "the message was processed but not deleted: it redelivers (answers replay from the "
+        "cache). Check the worker role's sqs:DeleteMessage",
+        QueueUrl=queue_url,
+        ReceiptHandle=receipt,
+    )
+    return ok
 
 
 def _requeue(sqs: Any, queue_url: str, message: dict, receipt: str) -> None:
@@ -240,25 +308,31 @@ def _requeue(sqs: Any, queue_url: str, message: dict, receipt: str) -> None:
             deferrals=n,
         )
         return
-    try:
-        sqs.send_message(
-            QueueUrl=queue_url,
-            MessageBody=message.get("Body", ""),
-            DelaySeconds=DEFER_DELAY_S,
-            MessageAttributes={
-                _DEFERRALS_ATTR: {"DataType": "Number", "StringValue": str(n + 1)}
-            },
-        )
-    except Exception as e:  # noqa: BLE001 - kept: an ordinary, counted redelivery
-        observe_error(
-            "openserp_worker",
-            "requeue_failed",
-            note="the message redelivers and counts toward the DLQ; check the worker role's "
-            "sqs:SendMessage",
-            err=type(e).__name__,
-        )
+    sent, _ = _sqs_call(
+        sqs.send_message,
+        "requeue_failed",
+        "the message redelivers and counts toward the DLQ; check the worker role's "
+        "sqs:SendMessage",
+        QueueUrl=queue_url,
+        MessageBody=message.get("Body", ""),
+        DelaySeconds=DEFER_DELAY_S,
+        MessageAttributes={
+            _DEFERRALS_ATTR: {"DataType": "Number", "StringValue": str(n + 1)}
+        },
+    )
+    if not sent:
+        return  # kept: an ordinary, counted redelivery
+    deleted, _ = _sqs_call(
+        sqs.delete_message,
+        "requeue_delete_failed",
+        "the deferred copy was sent but the old message was not deleted: it redelivers once "
+        "more (a duplicate search, answered from the cache). Check the worker role's "
+        "sqs:DeleteMessage",
+        QueueUrl=queue_url,
+        ReceiptHandle=receipt,
+    )
+    if not deleted:
         return
-    sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
     observe(
         "openserp_worker",
         "deferred",
@@ -305,17 +379,47 @@ def _observe_cycle(tally: dict) -> None:
     )
 
 
+def _finish(
+    sqs: Any, queue_url: str, m: dict, receipt: str, verdict: str, lost: bool
+) -> int:
+    """Delete / requeue after processing. Returns 1 when a message completed (done+skip)."""
+    if lost:
+        # The visibility lapsed: another worker may hold the message now. Deleting (or
+        # requeueing) here could drop its work or duplicate it; leave it to redeliver.
+        # The searches are cached, so the replay is cheap.
+        observe_warn_counted(
+            "openserp_worker",
+            "visibility_lost",
+            key=(verdict,),
+            note="visibility lapsed while searching; the message was left for redelivery "
+            "(not deleted/requeued). If frequent, raise openserp.worker_visibility_seconds",
+            verdict=verdict,
+        )
+    elif verdict in ("done", "skip"):
+        return 1 if _delete(sqs, queue_url, receipt) else 0
+    elif verdict == "defer":
+        _requeue(sqs, queue_url, m, receipt)
+    return 0
+
+
 def _poll_loop(sqs, queue_url, openserp_url, visibility, idle_exit_polls, tally) -> int:
     completed = 0
     idle = 0
     while not _shutdown.is_set():
-        resp = sqs.receive_message(
+        ok, resp = _sqs_call(
+            sqs.receive_message,
+            "receive_failed",
+            "the worker exits on purpose after two failed receives and ECS restarts it; if it "
+            "keeps recurring check the worker role's sqs:ReceiveMessage and the queue URL",
             QueueUrl=queue_url,
             MaxNumberOfMessages=1,
             WaitTimeSeconds=20,
             VisibilityTimeout=visibility,
             MessageAttributeNames=[_DEFERRALS_ATTR],
         )
+        if not ok:
+            break
+        resp = resp or {}
         msgs = resp.get("Messages", [])
         if not msgs:
             idle += 1
@@ -347,21 +451,18 @@ def _poll_loop(sqs, queue_url, openserp_url, visibility, idle_exit_polls, tally)
                 note="message body is not JSON; deleted. Many of these: check what sends to "
                 "the openserp-work queue",
             )
-            sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
+            _delete(sqs, queue_url, receipt)
             continue
 
-        with _Heartbeat(sqs, queue_url, receipt, visibility):
+        with _Heartbeat(sqs, queue_url, receipt, visibility) as beat:
             verdict = process_message(body, openserp_url)
+        lost = beat.lost.is_set()
         tally[verdict] = tally.get(verdict, 0) + 1
 
         if _shutdown.is_set() and verdict != "done":
             # Interrupted mid-flight: leave the message for redelivery.
             break
-        if verdict in ("done", "skip"):
-            sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
-            completed += 1
-        elif verdict == "defer":
-            _requeue(sqs, queue_url, m, receipt)
+        completed += _finish(sqs, queue_url, m, receipt, verdict, lost)
     return completed
 
 

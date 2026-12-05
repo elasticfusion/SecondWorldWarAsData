@@ -22,8 +22,8 @@ class _ErrScanner:
 
 
 def _world(monkeypatch):
-    monkeypatch.setattr(av_scan, "_acquire_drain_lock", lambda c, b: True)
-    monkeypatch.setattr(av_scan, "_release_drain_lock", lambda c, b: None)
+    monkeypatch.setattr(av_scan, "_acquire_drain_lock", lambda c, b: object())
+    monkeypatch.setattr(av_scan, "_release_drain_lock", lambda c, b, lock: None)
     monkeypatch.setattr(av_scan, "_list_unscanned_keys", lambda c, b: list(KEYS))
     alerts = []
     import src.utils.observe as observe

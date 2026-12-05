@@ -134,7 +134,7 @@ def test_every_search_failing_with_openserp_up_is_left_to_phase3(searches, monke
 
 def test_openserp_down_pauses_and_looks_again(monkeypatch, caplog):
     resets = []
-    monkeypatch.setattr(w.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(w._shutdown, "wait", lambda *_: False)
     monkeypatch.setattr(oe, "reset_circuit", lambda: resets.append(1))
     monkeypatch.setattr(
         oe,

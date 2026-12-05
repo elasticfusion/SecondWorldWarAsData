@@ -24,11 +24,14 @@ module does not sleep. Best-effort + fail-safe: never raise into enrichment.
 from __future__ import annotations
 
 import logging
+import traceback
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 from src.utils import url_registry
+from src.utils.observe import observe_warn_counted
+from src.utils.text_controls import mask_secrets, scrub
 from src.utils.url_hygiene import (
     clean_url,
     has_secret_params,
@@ -38,6 +41,35 @@ from src.utils.url_hygiene import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_text(e: BaseException) -> str:
+    """An exception's text for a log line or a result detail: credentials masked (a requests error
+    quotes the URL), control characters scrubbed, capped."""
+    return scrub(mask_secrets(e))[:300]
+
+
+def _release_quietly(clean: str, stop: BaseException) -> Optional[bool]:
+    """Give the claim on ``clean`` back. A release failure must never mask ``stop`` (the error
+    being handled): it is a counted warn and None is returned."""
+    try:
+        return url_registry.release(clean)
+    except Exception as rel:  # noqa: BLE001 - the original stop must go on
+        observe_warn_counted(
+            "url_fetch",
+            "release_failed",
+            key=(type(rel).__name__,),
+            reason=type(rel).__name__,
+            stop=type(stop).__name__,
+            note="the claim on a URL could not be given back after its fetch stopped, so the URL "
+            "stays claimed until CLAIM_STALE_SECONDS and other tasks defer it meanwhile. A "
+            "repeating error: check the task role's DynamoDB access to the url registry table",
+        )
+        logger.warning(
+            "url claim release failed for %s: %s", redact_url(clean), _safe_text(rel)
+        )
+        return None
+
 
 _USER_AGENT = (
     "SecondWorldWarAsData/1.0 (WWII historical data pipeline; "
@@ -108,7 +140,7 @@ def _one_hop(session, url: str, timeout: int, read_body: bool = True):
             headers=dict(session.headers),
         )
     except Exception as e:  # noqa: BLE001 - transport error = transient/unreachable
-        logger.debug("live hop error for %s: %s", redact_url(url), e)
+        logger.debug("live hop error for %s: %s", redact_url(url), _safe_text(e))
         return None
     if read_body and not (
         resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308)
@@ -136,7 +168,7 @@ def _read_hop_text(resp, url: str) -> str:
                 break
         return body.decode(resp.encoding or "utf-8", "replace")
     except Exception as e:  # noqa: BLE001
-        logger.debug("body read error for %s: %s", redact_url(url), e)
+        logger.debug("body read error for %s: %s", redact_url(url), _safe_text(e))
         return ""
 
 
@@ -217,8 +249,34 @@ def fetch(url: str, timeout: int = _DEFAULT_TIMEOUT) -> FetchResult:
     try:
         return _do_fetch(clean, timeout, target)
     except Exception as e:  # noqa: BLE001 - never raise into enrichment
-        logger.error("central fetch unexpected error for %s: %s", clean, e)
-        return FetchResult(url=clean, source=DEFERRED, detail=f"error:{e}")
+        # give the claim back (only while it is still in_progress: ``release`` never touches a
+        # searched/dead record), or the URL stays claimed for CLAIM_STALE_SECONDS and every other
+        # task defers it
+        released = _release_quietly(clean, e)
+        observe_warn_counted(
+            "url_fetch",
+            "fetch_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            released=released,
+            note="the fetch of a URL raised, so it is deferred (not recorded as searched) and "
+            "retried next run. A repeating error type is a code bug: check the logs for the "
+            "traceback",
+        )
+        # frames only: the exception text (which can quote a credentialed URL) is masked below
+        logger.error(
+            "central fetch unexpected error for %s: %s: %s\n%s",
+            redact_url(clean),
+            type(e).__name__,
+            _safe_text(e),
+            "".join(traceback.format_tb(e.__traceback__)),
+        )
+        return FetchResult(url=clean, source=DEFERRED, detail=f"error:{_safe_text(e)}")
+    except BaseException as stop:
+        # a run STOP (GrokUnreachable / ServiceUnreachable, not an Exception) or a cancel: the
+        # claim must not outlive the run, then the stop goes on (the book is deferred)
+        _release_quietly(clean, stop)
+        raise
 
 
 def _identity_of(fetched: Optional[str], fallback: str) -> str:

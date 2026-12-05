@@ -42,7 +42,7 @@ import boto3
 
 from src.ingestion.review_reject import reject_to_review
 from src.utils.aws_clients import get_aws_region, is_s3_not_found
-from src.utils.observe import observe, observe_info, observe_warn
+from src.utils.observe import observe, observe_error, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -1008,71 +1008,144 @@ def _list_unscanned_keys(s3_client, bucket: str) -> list:
     return keys
 
 
-def _acquire_drain_lock(s3_client, bucket: str) -> bool:
-    """Single-drainer S3 lock: conditional-ish put of a lock marker. If a FRESH marker exists,
-    another drainer holds it -> skip (return False, loud). A marker older than the TTL is stale and
-    reclaimed. Best-effort; a lock error fails OPEN to not starve scanning (the disposition itself is
-    idempotent + fail-closed, so an overlap at worst double-moves which copy/delete tolerates).
-    """
-    from src.utils.observe import observe_warn
+@dataclass(frozen=True)
+class _DrainLock:
+    """A held drain lock: the token written in its body and the ETag S3 returned for that write
+    (the ``IfMatch`` value that proves the lock is still ours)."""
 
+    token: str
+    etag: str
+
+
+# S3 conditional-write refusals: 412 = the precondition (If-None-Match / If-Match) failed;
+# 409 ConditionalRequestConflict = a concurrent conditional write on the key won. Both mean
+# "another drainer holds the lock", never an error.
+_LOCK_HELD_CODES = frozenset(
+    {"PreconditionFailed", "412", "ConditionalRequestConflict", "409"}
+)
+
+
+def _lock_held_by_other(e: BaseException) -> bool:
+    error = (getattr(e, "response", None) or {}).get("Error") or {}
+    return str(error.get("Code", "")) in _LOCK_HELD_CODES
+
+
+def _lock_body(token: str) -> bytes:
+    return json.dumps({"token": token, "acquired_at": _time.time()}).encode()
+
+
+def _lock_error(e: BaseException, step: str) -> None:
+    """An unexpected lock failure (not a 412/409): loud, and the drain is SKIPPED, not run
+    unlocked. Nothing is lost: the staged files stay in unscanned/ and the next drain retries.
+    """
+    observe_error(
+        "av",
+        "drain_lock_failed",
+        step=step,
+        err=type(e).__name__,
+        note="the drain lock could not be taken, so this drain was skipped (the staged files "
+        "stay in unscanned/ and the next drain retries). Check the drainer role's "
+        "s3:GetObject/PutObject on unscanned/* and that the bucket accepts conditional "
+        f"writes (If-None-Match / If-Match); key {_DRAIN_LOCK_KEY}",
+    )
+
+
+def _skip_held(**fields: Any) -> None:
+    observe_info(
+        "av", "drain_locked", note="another drainer holds the lock; skipping", **fields
+    )
+
+
+def _take_over_stale(s3_client, bucket: str, token: str) -> "_DrainLock | None":
+    """The lock exists: skip when it is fresh; when older than the TTL replace it ONLY if it is
+    still the object we read (``IfMatch`` its ETag), so two takers cannot both win. The held lock's
+    ETag comes from the takeover put's response.
+
+    The lock lives under unscanned/, so any principal with PutObject on unscanned/* can hold it
+    (fails closed and loud: the drain is skipped with an alert, never run unlocked)."""
     try:
-        head = s3_client.head_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
-        age = _time.time() - head.get("LastModified").timestamp()
-        if age < _DRAIN_LOCK_TTL:
-            observe_info(
-                "av",
-                "drain_locked",
-                held_age_s=int(age),
-                note="another drainer active; skipping",
-            )
-            return False
-        observe_warn(
-            "av",
-            "drain_lock_stale",
-            age_s=int(age),
-            note="reclaiming a drain lock older than its TTL; the previous drainer died or "
-            "hung, so check its logs",
+        cur = s3_client.get_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
+        etag = cur["ETag"]
+        age = _time.time() - cur["LastModified"].timestamp()
+    except Exception as e:  # noqa: BLE001
+        if is_s3_not_found(
+            e
+        ):  # released between our put and read: the next drain takes it
+            _skip_held(reason="released_during_acquire")
+        else:
+            _lock_error(e, "read")
+        return None
+    if age < _DRAIN_LOCK_TTL:
+        _skip_held(held_age_s=int(age))
+        return None
+    try:
+        resp = s3_client.put_object(
+            Bucket=bucket, Key=_DRAIN_LOCK_KEY, Body=_lock_body(token), IfMatch=etag
         )
-    except Exception as e:  # noqa: BLE001 - no marker (expected) -> acquire; else said
-        if not is_s3_not_found(e):
+        new_etag = resp[
+            "ETag"
+        ]  # the put's own ETag: a separate head could see a third taker's
+    except Exception as e:  # noqa: BLE001
+        if _lock_held_by_other(e) or is_s3_not_found(e):
+            _skip_held(reason="lost_takeover_race")
+        else:
+            _lock_error(e, "takeover")
+        return None
+    observe_warn(
+        "av",
+        "drain_lock_stale",
+        age_s=int(age),
+        note="took over a drain lock older than its TTL; the previous drainer died or "
+        "hung, so check its logs",
+    )
+    return _DrainLock(token, new_etag)
+
+
+def _acquire_drain_lock(s3_client, bucket: str) -> "_DrainLock | None":
+    """Single-drainer S3 lock. ``put_object(IfNoneMatch="*")`` creates the lock atomically; a
+    412/409 means another drainer holds it. An existing lock older than the TTL is taken over
+    with ``IfMatch=<etag read>``. Returns the held lock, or None (skip this drain): either someone
+    else holds it (info, no alert) or the lock failed unexpectedly (observe_error; never runs
+    unlocked, since a double drain costs Fargate money and the staged files simply wait).
+    """
+    token = uuid.uuid4().hex
+    try:
+        resp = s3_client.put_object(
+            Bucket=bucket, Key=_DRAIN_LOCK_KEY, Body=_lock_body(token), IfNoneMatch="*"
+        )
+        return _DrainLock(token, resp["ETag"])
+    except Exception as e:  # noqa: BLE001
+        if not _lock_held_by_other(e):
+            _lock_error(e, "create")
+            return None
+    return _take_over_stale(s3_client, bucket, token)
+
+
+def _release_drain_lock(s3_client, bucket: str, lock: "_DrainLock") -> None:
+    """Delete the lock only if it is still ours: ``DeleteObject(IfMatch=<our etag>)`` (S3
+    supports a conditional delete on general-purpose buckets since Nov 2024). A 412 means
+    another drainer took the lock over after our TTL: leave it alone."""
+    try:
+        s3_client.delete_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY, IfMatch=lock.etag)
+    except Exception as e:  # noqa: BLE001 - best effort; the TTL reclaims it, but said
+        if _lock_held_by_other(e):
             observe_warn(
                 "av",
-                "drain_lock_check_failed",
-                err=type(e).__name__,
-                note="the drain lock could not be read, so this drain goes ahead without it "
-                "(an overlap only repeats a scan). Check the drainer role's s3:GetObject/"
-                "ListBucket on av-scan/",
+                "drain_lock_lost",
+                token=lock.token,
+                note=f"this drain ran past the {_DRAIN_LOCK_TTL // 60} min lock TTL and another "
+                "drainer took the lock over (it was left in place). Lower chunk_size or the "
+                "drain deadline so a drain finishes inside the TTL",
             )
-    try:
-        s3_client.put_object(
-            Bucket=bucket, Key=_DRAIN_LOCK_KEY, Body=str(_time.time()).encode()
-        )
-        return True
-    except Exception as e:  # noqa: BLE001 - fail OPEN (don't starve scanning)
-        observe(
-            "av",
-            "drain_lock_failed",
-            status="warn",
-            reason=type(e).__name__,
-        )
-        return True
-
-
-def _release_drain_lock(s3_client, bucket: str) -> None:
-    from src.utils.observe import observe_warn
-
-    try:
-        s3_client.delete_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
-    except Exception as e:  # noqa: BLE001 - best effort; the TTL reclaims it, but said
-        observe_warn(
-            "av",
-            "drain_lock_release_failed",
-            err=type(e).__name__,
-            note=f"the drain lock was not released: the next drains skip until it is "
-            f"{_DRAIN_LOCK_TTL // 60} min old. Delete {_DRAIN_LOCK_KEY} in the bucket, and "
-            "check the role's s3:DeleteObject on av-scan/",
-        )
+        elif not is_s3_not_found(e):
+            observe_warn(
+                "av",
+                "drain_lock_release_failed",
+                err=type(e).__name__,
+                note=f"the drain lock was not released: the next drains skip until it is "
+                f"{_DRAIN_LOCK_TTL // 60} min old. Delete {_DRAIN_LOCK_KEY} in the bucket, and "
+                "check the role's s3:DeleteObject on unscanned/*",
+            )
 
 
 def _rotated(keys: list) -> list:
@@ -1132,8 +1205,9 @@ def drain_unscanned(
 
     Returns an aggregate AvOutcome (clean/quarantined across all chunks)."""
     agg = AvOutcome()
-    if not _acquire_drain_lock(s3_client, bucket):
-        return agg  # another drainer is active
+    lock = _acquire_drain_lock(s3_client, bucket)
+    if lock is None:
+        return agg  # another drainer is active, or the lock failed (said)
     try:
         keys = _list_unscanned_keys(s3_client, bucket)
         step = max(
@@ -1185,7 +1259,7 @@ def drain_unscanned(
             unscanned=len(agg.unscanned_keys),
         )
     finally:
-        _release_drain_lock(s3_client, bucket)
+        _release_drain_lock(s3_client, bucket, lock)
     return agg
 
 

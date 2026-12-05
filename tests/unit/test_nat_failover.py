@@ -311,7 +311,7 @@ def test_a_second_no_egress_does_not_fail_over_again(task, monkeypatch):
 
 
 def test_the_egress_probe_needs_only_one_host(task, monkeypatch):
-    def get(url, timeout):
+    def get(url, timeout, **_kw):
         if "amazonaws" in url:
             raise OSError("down")
         return mock.Mock(status_code=200)

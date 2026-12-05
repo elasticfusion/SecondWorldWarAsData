@@ -1,6 +1,8 @@
 """Batch and parallel extraction for maximum performance."""
 
 import asyncio
+import concurrent.futures
+import contextlib
 import contextvars
 import json
 import logging
@@ -1051,7 +1053,7 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
         # unverifiable write alerts and raises IndexWriteVerifyFailed (the book is held), so the
         # entities just written are never silently left unindexed
         persist_index(index_file, index, base=index_base)
-    _enrich_each(to_enrich, enrich_record)
+    await _enrich_each(to_enrich, enrich_record)
     if post_process:
         post_process(response, entity_dir, index)
     return result
@@ -1939,13 +1941,103 @@ async def extract_places_batch_async(
 # its first mention; a transient failure leaves it unmarked for the next.
 
 
-def _enrich_each(
+_enrich_slots: (
+    "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]"
+) = weakref.WeakKeyDictionary()
+
+
+def _enrich_semaphore() -> asyncio.Semaphore:
+    """Per-loop cap on enrichments in flight. NOT ``_slots()``: that one is held by the caller
+    (``_per_sub_event``), and re-acquiring it here could deadlock. Same size setting."""
+    loop = asyncio.get_running_loop()
+    sem = _enrich_slots.get(loop)
+    if sem is None:
+        sem = _enrich_slots[loop] = asyncio.Semaphore(max(1, _SUB_EVENT_CONCURRENCY))
+    return sem
+
+
+_enrich_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_enrich_pool_lock = threading.Lock()
+
+
+def _enrich_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Dedicated, lazily created, bounded pool for the blocking enrichment lookups, so an
+    hours-long job never uses up the loop's default executor (other ``asyncio.to_thread`` users).
+    Size = the same concurrency setting as ``_enrich_semaphore``."""
+    global _enrich_pool
+    with _enrich_pool_lock:
+        if _enrich_pool is None:
+            _enrich_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, _SUB_EVENT_CONCURRENCY),
+                thread_name_prefix="enrich",
+            )
+        return _enrich_pool
+
+
+_enrich_serial_slots: (
+    "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]"
+) = weakref.WeakKeyDictionary()
+
+
+def _enrich_serial_semaphore() -> asyncio.Semaphore:
+    """Per-loop cap of ONE for enrichments that use a Grok client (``uses_grok_client``)."""
+    loop = asyncio.get_running_loop()
+    sem = _enrich_serial_slots.get(loop)
+    if sem is None:
+        sem = _enrich_serial_slots[loop] = asyncio.Semaphore(1)
+    return sem
+
+
+def _uses_grok_client(enrich_record: Callable[[Path], None]) -> bool:
+    """True for an ``enrich_record`` that calls a ``GrokClient`` (marked ``uses_grok_client``)."""
+    return bool(getattr(enrich_record, "uses_grok_client", False))
+
+
+def _in_context(
+    ctx: contextvars.Context, fn: Callable[[Path], None], entity_file: Path
+) -> Callable[[], None]:
+    """A no-argument job that runs ``fn(entity_file)`` inside ``ctx`` (for run_in_executor)."""
+
+    def job() -> None:
+        ctx.run(fn, entity_file)
+
+    return job
+
+
+async def _enrich_each(
     files: List[Path], enrich_record: Optional[Callable[[Path], None]]
 ) -> None:
-    """``enrich_record`` once per record written (each under its file lock only)."""
+    """``enrich_record`` once per record written (each under its file lock only).
+
+    The lookups are blocking HTTP (Wikipedia is paced to 1/s), so each runs in a worker thread
+    of a dedicated bounded pool (``_enrich_executor``) with this task's context copied in
+    (current_book, observe context); the event loop stays free for heartbeats and other chapters.
+    Records run one after another, bounded by a semaphore across concurrent callers.
+
+    Grok client: the place and group lookups touch no Grok client, only their own record file under
+    its file lock. The person enrichment (``_enrich_person_batch_apply``) does use one, and
+    ``GrokClient`` is not fully thread-safe: the cache, the collector (``BatchCollector.add``) and
+    the cache counters are under locks, but the ``_json_*`` parse counters
+    (``extract_json``) are bare ``+=``. So an ``enrich_record`` marked ``uses_grok_client = True``
+    runs at most ONE at a time (``_enrich_serial_semaphore``), in live and batch-collect mode alike.
+
+    ``BatchModeCollecting`` and Grok run-stop exceptions raised by ``enrich_record`` propagate out
+    of the await unchanged. Cancelling the await does NOT stop a lookup already running: its
+    worker thread finishes that one record (under its file lock) and ends; no later record starts.
+    """
+    if enrich_record is None:
+        return
+    loop = asyncio.get_running_loop()
+    serial = _uses_grok_client(enrich_record)
     for entity_file in dict.fromkeys(files):
-        if enrich_record is not None:
-            enrich_record(entity_file)
+        ctx = contextvars.copy_context()
+        async with contextlib.AsyncExitStack() as stack:
+            if serial:
+                await stack.enter_async_context(_enrich_serial_semaphore())
+            await stack.enter_async_context(_enrich_semaphore())
+            await loop.run_in_executor(
+                _enrich_executor(), _in_context(ctx, enrich_record, entity_file)
+            )
 
 
 def _enrich_in_place(
@@ -2148,9 +2240,18 @@ def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
     )
 
 
-def _people_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+def _person_enricher(grok_client: GrokClient) -> Callable[[Path], None]:
+    """The people ``enrich_record``, marked as using the Grok client (see ``_enrich_each``)."""
     from src.extraction.people import _enrich_person_batch_apply
 
+    def enrich(entity_file: Path) -> None:
+        _enrich_person_batch_apply(entity_file, grok_client)
+
+    enrich.uses_grok_client = True  # type: ignore[attr-defined]
+    return enrich
+
+
+def _people_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
     return dict(
         entity_type="people",
         cache_type="people",
@@ -2192,9 +2293,7 @@ def _people_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
         },
         id_field="PersonID",
         sub_event_key="people",
-        enrich_record=lambda entity_file: _enrich_person_batch_apply(
-            entity_file, grok_client
-        ),
+        enrich_record=_person_enricher(grok_client),
     )
 
 

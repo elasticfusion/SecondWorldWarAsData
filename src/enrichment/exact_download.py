@@ -48,7 +48,7 @@ from src.schemas import ULID_BODY, is_ulid
 from src.utils.aws_clients import is_s3_not_found, s3_and_bucket
 from src.utils.clock import utc_now_iso
 from src.utils.hashing import sha256_file
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +211,8 @@ def fetch(
     """Download ``url`` to ``dest`` (redirects followed hop by hop on the source's hosts), within
     ``max_bytes`` and ``DOWNLOAD_SECONDS``. Returns ``{"resolved_url", "bytes", "sha256",
     "content_type"}``. Raises Unavailable / Refused."""
+    from src.utils.link_safety import LinkFlagged
+
     deadline = time.monotonic() + DOWNLOAD_SECONDS
     current = url
     for _ in range(_MAX_HOPS + 1):
@@ -218,6 +220,8 @@ def fetch(
             resp = _hop(current, source)
         except Refused:
             raise
+        except LinkFlagged as e:  # known-malicious URL: terminal, never retried
+            raise Refused(f"link flagged: {_safe(e)}") from e
         except Exception as e:  # noqa: BLE001 - the network: try again next run
             raise Unavailable(type(e).__name__) from e
         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get(
@@ -678,26 +682,39 @@ def _gate(entry, finding, size, meta, name: str, fmt: str) -> None:
             **size,
         }
     )
-    observe(
-        "exact_download",
-        "gated",
-        status="ok",
-        source=finding.get("source"),
-        size=_size_text(size),
-        note="waits for the operator ("
-        + (
-            "approve it on the URL review page"
-            if meta.get("stored_key")
-            else "too many scans to take unasked"
-        )
-        + ")",
-    )
-    entry["download_status"] = "gated"
-    entry.setdefault("source_metadata", {})["download"] = {**meta, "ingested": False}
     origin = find_queue.entity_origin(
         "bibliography", entry, query=str(finding.get("url"))
     )
-    if origin is None or not meta.get("stored_key"):
+    approvable = origin is not None and bool(meta.get("stored_key"))
+    if approvable:
+        observe(
+            "exact_download",
+            "gated",
+            status="ok",
+            source=finding.get("source"),
+            size=_size_text(size),
+            note="waits for the operator (approve it on the URL review page)",
+        )
+    else:
+        # no approval item exists (NARA scans over the limit, or no origin): say how to release it
+        observe_warn_counted(
+            "exact_download",
+            "gated_no_approval",
+            key=(
+                finding.get("source"),
+                "no_origin" if meta.get("stored_key") else "too_many",
+            ),
+            source=finding.get("source"),
+            size=_size_text(size),
+            bib=str(entry.get("BibliographyID") or "")[:26],
+            note="held for the operator but NO approval item exists (too many NARA scans, or no "
+            "record origin): copy the wanted file to source_metadata.download.intake_key "
+            "(contentrepository/org-exact-downloads/) and the next run marks the record "
+            "downloaded, or raise NARA_MAX_SCANS in exact_download.py",
+        )
+    entry["download_status"] = "gated"
+    entry.setdefault("source_metadata", {})["download"] = {**meta, "ingested": False}
+    if not approvable or origin is None:
         return  # nothing kept to approve (NARA scans over the limit): the record says why
     find_queue.enqueue_find(
         provider=PROVIDER,

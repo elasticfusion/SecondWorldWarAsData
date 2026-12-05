@@ -57,7 +57,8 @@ def test_merge_generic_updates_index_and_blocks_on_index_failure(tmp_path):
         patch.object(merge, "_write_entity_guarded", return_value=True),
         patch.object(merge, "index_updated", side_effect=fake_index),
         patch.object(merge, "_rebase_refs_for_merge"),
-        patch.object(merge, "_backup_and_record", return_value=False),
+        patch.object(merge, "_backup_and_record", return_value=True),
+        patch.object(merge, "store_merge_pointer", return_value=False),
     ):
         (d / "prim.json").write_text(json.dumps(prim))
         (d / "sec.json").write_text(json.dumps(sec))
@@ -70,6 +71,7 @@ def test_merge_generic_updates_index_and_blocks_on_index_failure(tmp_path):
         patch.object(merge, "_write_entity_guarded", return_value=True),
         patch.object(merge, "index_updated", return_value=False),
         patch.object(merge, "_rebase_refs_for_merge") as rb,
+        patch.object(merge, "_backup_and_record", return_value=True),
     ):
         assert merge.merge_generic(d, rec, 0, "PlaceID") is None
     rb.assert_not_called()
