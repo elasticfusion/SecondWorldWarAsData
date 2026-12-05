@@ -21,7 +21,7 @@ from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
 logger = logging.getLogger(__name__)
 
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
 
 
 # Pydantic models
@@ -937,15 +937,24 @@ def _save_extraction(
             target = logistics_dir / filename
         from src.utils.file_lock import write_json_with_lock
 
-        write_json_with_lock(target, validated.model_dump(exclude_none=True))
+        if not write_json_with_lock(target, validated.model_dump(exclude_none=True)):
+            # refused by the schema guard (alerted centrally as update_refused): not written, so
+            # not remembered as deduped (a later identical extraction may succeed once fixed)
+            return False
         # Mark deduped ONLY after a confirmed write — adding before the write poisoned the key on a
         # validate/write failure, so a later identical extraction was silently dropped (data loss).
         existing_keys.add(dedup_key)
         logger.info("Extracted: %s", filename)
         return True
     except Exception as e:
-        logger.error(
-            "OBSERV logistics.save_failed key=%s err=%s", dedup_key, str(e)[:160]
+        observe_warn_counted(
+            "logistics",
+            "save_failed",
+            key=(type(e).__name__,),
+            note="a logistics record failed validation or could not be written and was NOT "
+            "saved; fix the error named and re-run Phase 2 logistics for the book",
+            dedup_key=str(dedup_key)[:80],
+            err=str(e)[:160],
         )
         return False
 

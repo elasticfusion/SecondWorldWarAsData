@@ -126,3 +126,13 @@ def test_a_base_type_named_as_its_own_variant_has_no_lineage(isolated):
 def test_the_lineage_carries_its_source(isolated):
     out = D.resolve_designation("M4A1", _client(ANSWER))
     assert out["lineage_source"] == "grok_disambiguation"
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.fixture(autouse=True)
+def _local_learned_store(monkeypatch):
+    """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
+    at import time); these tests exercise the local YAML store."""
+    monkeypatch.delenv("S3_BUCKET", raising=False)

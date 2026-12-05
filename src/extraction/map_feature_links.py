@@ -950,9 +950,10 @@ def _year_hint(map_rec: Dict[str, Any]) -> Optional[int]:
 
 
 def _mark_read(map_file: Path, map_rec: Dict[str, Any], fc: Dict[str, Any]) -> bool:
-    from src.utils.file_lock import write_json_with_lock
+    from src.utils.record_delta import persist_delta
 
     prov = fc.get("provenance") or {}
+    before = {k: v for k, v in map_rec.items() if k != "features_provenance"}
     map_rec["features_provenance"] = {
         "read_at": prov.get("read_at")
         or _dt.datetime.now(_dt.timezone.utc).isoformat(),
@@ -963,16 +964,10 @@ def _mark_read(map_file: Path, map_rec: Dict[str, Any], fc: Dict[str, Any]) -> b
         "image_url": prov.get("image_url"),
         "found_in": prov.get("found_in"),
     }
-    if write_json_with_lock(map_file, map_rec, entity="maps"):
-        return True
-    observe_error(
-        "map_features",
-        "mark_blocked",
-        note="the schema guard refused the Map record, so it is not marked read and its "
-        "interior is read again next run (from the cached answers); see the guard's log line",
-        map_id=fc["MapID"],
-    )
-    return False
+    # only features_provenance, onto the CURRENT record (the reading took minutes: a vision answer
+    # or a linked mention stored meanwhile must survive)
+    # a refused write was alerted centrally (update_refused); the map stays unread
+    return persist_delta(map_file, before, map_rec, map_file.parent.name)
 
 
 def persist(
@@ -1066,7 +1061,7 @@ def fill_coordinates(out: Path) -> int:
     if not features_dir.is_dir():
         return 0
     coords = place_coordinates(out / "places")  # after the geocoder: read again
-    changed = 0
+    changed = refused = 0
     for f in sorted(features_dir.glob("*.json")):
         if f.name == "index.json":
             continue
@@ -1081,6 +1076,18 @@ def fill_coordinates(out: Path) -> int:
             )
             continue
         if isinstance(fc, dict) and build_geometry(fc, coords):
-            changed += bool(write_json_with_lock(f, fc, entity="map_features"))
-    observe("map_features", "coordinates", files_changed=changed)
+            if write_json_with_lock(f, fc, entity="map_features"):
+                changed += 1
+            else:
+                refused += 1
+    if refused:
+        observe_error(
+            "map_features",
+            "coordinates_refused",
+            refused=refused,
+            note=f"{refused} map features files were refused by the schema guard, so their "
+            "geometry was not updated with the geocoded coordinates (the BLOCKED lines name "
+            "the files). Fix the files, then re-run the Phase 3 coordinates step",
+        )
+    observe("map_features", "coordinates", files_changed=changed, refused=refused)
     return changed

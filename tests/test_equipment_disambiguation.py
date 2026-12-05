@@ -89,3 +89,13 @@ def test_schema_declares_canonical_fields():
 
 def test_empty_input_returns_none():
     assert d.resolve_designation("", FakeGrok()) is None
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.fixture(autouse=True)
+def _local_learned_store(monkeypatch):
+    """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
+    at import time); these tests exercise the local YAML store."""
+    monkeypatch.delenv("S3_BUCKET", raising=False)

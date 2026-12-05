@@ -120,9 +120,11 @@ def apply_upgrades(storage, upgrade: List[Tuple[str, dict]]) -> List[Dict[str, s
     failed = []
     for key, record in upgrade:
         try:
-            storage.write_json(key, record)
-            back = storage.read_json(key)
-            landed = back.get("_schema_version") == entity_version(_entity_of(key))
+            wrote = storage.write_json(key, record) is not False
+            back = storage.read_json(key) if wrote else {}
+            landed = wrote and back.get("_schema_version") == entity_version(
+                _entity_of(key)
+            )
         except Exception as e:  # noqa: BLE001 - said in the report, the run exits 1
             landed, why = False, type(e).__name__
         else:

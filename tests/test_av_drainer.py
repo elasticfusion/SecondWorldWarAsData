@@ -40,6 +40,8 @@ class FakeS3:
     def head_object(self, **k):
         if k["Key"].endswith(".scan-lock") and self.lock_ts is not None:
             return {"LastModified": _Dt(self.lock_ts)}
+        if k["Key"] in self.objs:
+            return {"ContentLength": len(self.objs[k["Key"]])}
         raise RuntimeError("no key")
 
     def get_paginator(self, name):

@@ -1,7 +1,6 @@
 """A000: bibliography title derivation + in-place backfill (published + archival/military refs)."""
 
 import json
-from pathlib import Path
 
 from src.extraction.bibliography import _derive_bib_title, backfill_bib_titles
 
@@ -33,8 +32,9 @@ def test_backfill_repairs_in_place(tmp_path):
     (bib / "bib_aaa.json").write_text(
         json.dumps(
             {
-                "BibliographyID": "01A",
+                "BibliographyID": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "title": "Unknown",
+                "alt_title": "MS # B-810, Hans Schmidt",
                 "citation": {
                     "title": "Unknown",
                     "alt_title": "MS # B-810, Hans Schmidt",

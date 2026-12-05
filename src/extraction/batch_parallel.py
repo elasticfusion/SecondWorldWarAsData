@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.extraction import sub_events as per_sub_event
 from src.extraction import windows as _windows
-from src.extraction._entity_common import load_json_index
+from src.extraction._entity_common import load_json_index, persist_index
 from src.grok_client import (
     SOURCE_TEXT_INTRO,
     BatchModeCollecting,
@@ -972,6 +972,9 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
     lock = _get_index_lock(index_file)
     with lock:
         index = load_json_index(index_file, entity_type)
+        index_base = dict(
+            index
+        )  # persist_index writes only what this call adds or changes
 
         result = _process_batch_response(
             response,
@@ -992,7 +995,10 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
             to_enrich.append,  # collected; enriched once the lock is released
         )
 
-        write_json_with_lock(index_file, index)
+        # merged into the on-disk index under the cross-process lock and read back; a refused or
+        # unverifiable write alerts and raises IndexWriteVerifyFailed (the book is held), so the
+        # entities just written are never silently left unindexed
+        persist_index(index_file, index, base=index_base)
     _enrich_each(to_enrich, enrich_record)
     if post_process:
         post_process(response, entity_dir, index)
@@ -1880,12 +1886,14 @@ def _enrich_in_place(
     except (
         Exception
     ) as e:  # noqa: BLE001 - enrichment is additive; never block extraction
-        logger.warning(
-            "OBSERV %s.enrich_skipped file=%s err=%s: not saved - looked up again on the "
-            "record's next mention or run",
+        observe_warn_counted(
             entity,
-            entity_file.name,
-            type(e).__name__,
+            "enrich_skipped",
+            key=(type(e).__name__,),
+            note="a record's reference enrichment failed and was not saved (it is looked up "
+            "again on the record's next mention or run); if err repeats, fix its cause",
+            file=entity_file.name,
+            err=type(e).__name__,
         )
 
 

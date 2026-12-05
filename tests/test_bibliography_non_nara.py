@@ -259,11 +259,16 @@ def test_openserp_verify_budget_caps_grok_calls():
     assert calls["n"] <= 5, f"verify budget exceeded: {calls['n']} calls"
 
 
-def test_not_citation_relocates_to_narrative_notes(tmp_path):
+def test_not_citation_relocates_to_narrative_notes(tmp_path, monkeypatch):
     """A not_citation record (narrative footnote) is moved out of output/bibliography/ into
     output/narrative_notes/ — bib file removed, note written with text + provenance."""
     import json
 
+    from src.enrichment import bibliography_resolver as _br
+
+    monkeypatch.setattr(
+        _br, "data_bucket", lambda: ""
+    )  # local mode: never reach real S3
     bib = tmp_path / "output" / "bibliography"
     bib.mkdir(parents=True)
     f = bib / "bib_deadbeef00000000.json"

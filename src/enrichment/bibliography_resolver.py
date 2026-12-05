@@ -36,7 +36,11 @@ from src.extraction.bibliography import citation_key
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
+from src.utils.observe import (  # noqa: E402
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.url_hygiene import scrub
 
 # Untrusted-at-rest text goes through ``scrub`` before it enters a log line (OBSERV line forging).
@@ -3266,6 +3270,26 @@ def _observe_resolved(f: Path, data: Dict[str, Any]) -> None:
         _summary_line_failed("resolved", e)
 
 
+def _narrative_note(data: Dict[str, Any]) -> Dict[str, Any]:
+    """The narrative_notes record for a not_citation bibliography record (text + provenance)."""
+    mention = (data.get("mentions") or [{}])[0]
+    return {
+        "NarrativeNoteID": data.get("BibliographyID") or new_ulid(),
+        "text": mention.get("verbatim_reference")
+        or (data.get("citation") or {}).get("alt_title")
+        or data.get("alt_title")
+        or "",
+        "book": mention.get("book"),
+        "chapter": mention.get("chapter"),
+        "reference_type": mention.get("reference_type"),
+        "reference_number": mention.get("reference_number"),
+        "source_url": mention.get("source_url"),
+        "mentions": data.get("mentions") or [],
+        "origin": "footnote_narrative",
+        "_last_updated": data.get("_last_updated"),
+    }
+
+
 def _relocate_narrative_note(f: Path, data: Dict[str, Any]) -> None:
     """Move a not_citation record out of output/bibliography/ into output/narrative_notes/.
 
@@ -3277,45 +3301,67 @@ def _relocate_narrative_note(f: Path, data: Dict[str, Any]) -> None:
     try:
         from src.utils.file_lock import write_json_with_lock
 
-        mention = (data.get("mentions") or [{}])[0]
-        note = {
-            "NarrativeNoteID": data.get("BibliographyID") or new_ulid(),
-            "text": mention.get("verbatim_reference")
-            or (data.get("citation") or {}).get("alt_title")
-            or data.get("alt_title")
-            or "",
-            "book": mention.get("book"),
-            "chapter": mention.get("chapter"),
-            "reference_type": mention.get("reference_type"),
-            "reference_number": mention.get("reference_number"),
-            "source_url": mention.get("source_url"),
-            "mentions": data.get("mentions") or [],
-            "origin": "footnote_narrative",
-            "_last_updated": data.get("_last_updated"),
-        }
+        note = _narrative_note(data)
         notes_dir = f.parent.parent / "narrative_notes"
         notes_dir.mkdir(parents=True, exist_ok=True)
         # Deterministic filename: reuse the bib file's stem so re-runs are idempotent.
         out = notes_dir / f.name
-        write_json_with_lock(out, note, entity="narrative_notes")
-        # VERIFY the narrative note landed before removing the bibliography source — never delete
+        if not write_json_with_lock(out, note, entity="narrative_notes"):
+            # the schema guard refused (central update_refused alert already raised): keep the record
+            return
+        # VERIFY the narrative note landed before removing the bibliography source - never delete
         # the only copy on an unconfirmed write (HIGH#4).
         if not _narrative_note_written(out):
-            logger.warning(
-                "narrative relocate ABORTED for %s: narrative_notes write unconfirmed",
-                f.name,
+            observe_error(
+                "bibliography",
+                "relocate_unconfirmed",
+                note="narrative_notes write could not be read back; the bibliography record was "
+                "kept, check disk space/permissions under output/narrative_notes",
+                file=f.name,
             )
             return
+        # S3 FIRST (see _archive_relocated_s3): the local copy is unlinked only after it succeeded.
+        shards = sorted(f.parent.glob(f"{f.stem}__*.json"))
+        if not _archive_relocated_s3(f, shards):
+            return
+        for shard in shards:
+            shard.unlink(missing_ok=True)
         f.unlink(missing_ok=True)
-        # MOVE (not delete) the stale S3 object to a recoverable archive path, and clean sibling
-        # per-writer shards so the additive full-corpus reconcile cannot resurrect the zombie.
-        _archive_s3_bibliography_object(f.name)
-        _cleanup_bibliography_shards(f)
         logger.info(
             "OBSERV bib.relocated_narrative %s -> narrative_notes/ (archived)", f.name
         )
     except Exception as e:  # noqa: BLE001 - relocation must never break the resolver
-        logger.warning("narrative relocate failed for %s: %s", f.name, e)
+        observe_error(
+            "bibliography",
+            "relocate_failed",
+            note="the narrative-note relocation raised; the record was left in place, fix the "
+            "error and re-run",
+            file=f.name,
+            error=type(e).__name__,
+            detail=str(e)[:200],
+        )
+
+
+def _archive_relocated_s3(f: Path, shards: List[Path]) -> bool:
+    """Archive (relocated/) + delete the record's and its shards' S3 objects, local and S3-only.
+    True when all are gone from output/bibliography/. On a failure alert and return False: the
+    caller keeps the local record, so the next run retries instead of the note resurrecting as a
+    bibliography zombie on the next sync. The S3 delete is already done here, so no
+    notify_deletion (ECS final sync) is needed."""
+    names = [f.name] + [s.name for s in shards]
+    names += [n for n in _s3_shard_names(f.stem) if n not in names]
+    failed = [n for n in names if not _archive_s3_bibliography_object(n)]
+    if failed:
+        observe_error(
+            "bibliography",
+            "relocate_s3_failed",
+            note="the S3 archive/delete failed, so the local record was kept (the next run "
+            "retries); check the task role's s3:GetObject/PutObject/DeleteObject on "
+            "relocated/bibliography/ and output/bibliography/",
+            file=f.name,
+            failed=",".join(failed)[:200],
+        )
+    return not failed
 
 
 def _narrative_note_written(out: Path) -> bool:
@@ -3328,49 +3374,59 @@ def _narrative_note_written(out: Path) -> bool:
         return False
 
 
-def _cleanup_bibliography_shards(f: Path) -> None:
-    """Remove sibling per-writer shards for THIS record's hash (``<stem>__<writer>.json``) that also
-    carry the misfiled record, locally and in the archive, so the additive full-corpus reconcile
-    cannot re-materialize the relocated narrative note as a bibliography zombie. Scoped to this
-    record's stem so unrelated citations' shards are never collaterally removed. Best-effort, run
-    post-verify; a failure is logged at WARNING because a surviving shard can silently resurrect the
-    note on the next reconcile.
+def _s3_shard_names(stem: str) -> List[str]:
+    """Names of this record's per-writer shards that exist ONLY in S3 (not downloaded locally);
+    [] outside S3 mode. A listing failure raises, so the caller keeps the local record.
     """
-    try:
-        for shard in f.parent.glob(f"{f.stem}__*.json"):
-            shard.unlink(missing_ok=True)
-            _archive_s3_bibliography_object(shard.name)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("bib shard cleanup failed near %s: %s", f.name, e)
-
-
-def _archive_s3_bibliography_object(filename: str) -> None:
-    """MOVE the stale ``output/bibliography/<filename>`` S3 object to ``relocated/bibliography/``
-    (copy-then-delete) rather than deleting it, so a mis-relocation can be reconstructed. The
-    ``relocated/`` prefix has a 60-day expiration lifecycle (see cloudformation/storage.yaml) and is
-    outside ``output/`` so the additive output sync cannot pull it back as a zombie. No-op outside
-    S3 mode; best-effort and fail-safe."""
     bucket = data_bucket()
     if not bucket:
-        return  # local/test mode — nothing in S3 to move
-    # Defense-in-depth: reduce to a basename so a future/less-trusted caller cannot inject "/" or
-    # ".." into the S3 key (today callers always pass a Path.name, which is already safe).
+        return []
+    resp = get_s3().list_objects_v2(
+        Bucket=bucket, Prefix=f"output/bibliography/{stem}__"
+    )
+    return [
+        os.path.basename(o["Key"])
+        for o in resp.get("Contents", [])
+        if o["Key"].endswith(".json")
+    ]
+
+
+def _archive_s3_bibliography_object(filename: str) -> bool:
+    """MOVE the stale ``output/bibliography/<filename>`` S3 object to ``relocated/bibliography/``
+    (copy-then-delete) rather than deleting it, so a mis-relocation can be reconstructed. The
+    ``relocated/`` prefix is outside ``output/`` so the additive output sync cannot pull it back
+    as a zombie. Returns True when the object is gone from ``output/`` (moved, never existed, or
+    not S3 mode) and False when the move failed (the caller keeps the local record)."""
+    bucket = data_bucket()
+    if not bucket:
+        return True  # local/test mode - nothing in S3 to move
+    # Defense-in-depth: reduce to a basename so a caller cannot inject "/" or ".." into the key.
     filename = os.path.basename(str(filename))
     if not filename:
-        return
+        return True
     src_key = f"output/bibliography/{filename}"
     dst_key = f"relocated/bibliography/{filename}"
     try:
         s3 = get_s3()
-        # Copy to the archive path first; only delete the source if the copy succeeds (a move that
-        # never loses the object on a partial failure).
+        # Copy to the archive path first; only delete the source if the copy succeeds.
         s3.copy_object(
             Bucket=bucket, CopySource={"Bucket": bucket, "Key": src_key}, Key=dst_key
         )
         s3.delete_object(Bucket=bucket, Key=src_key)
-        logger.debug("Archived stale S3 bibliography object %s -> %s", src_key, dst_key)
-    except Exception as e:  # noqa: BLE001 - S3 archive is best-effort
-        logger.debug("S3 bibliography archive skipped for %s: %s", filename, e)
+        return True
+    except Exception as e:  # noqa: BLE001
+        code = str(getattr(e, "response", {}).get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return True  # not uploaded yet: nothing in S3 to archive
+        observe_warn_counted(
+            "bibliography",
+            "relocate_s3_object_failed",
+            key=(code or type(e).__name__,),
+            note="S3 archive of a relocated bibliography object failed; see relocate_s3_failed",
+            file=filename,
+            error=type(e).__name__,
+        )
+        return False
 
 
 def _account_bib_status(stats: Dict[str, int], status: str, was_deduped: bool) -> bool:

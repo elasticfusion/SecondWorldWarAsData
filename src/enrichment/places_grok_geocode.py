@@ -36,6 +36,7 @@ from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 from src.enrichment.places_geo import coords_verified, enrich_place, is_geocodable_name
+from src.utils.record_delta import snapshot
 from src.grok_client import BatchModeCollecting
 
 logger = logging.getLogger(__name__)
@@ -978,6 +979,26 @@ def cascade_geocoder(*geocoders: Any) -> Any:
     return geocode
 
 
+def _skip_geocode(
+    place: dict, name: Optional[str], force: bool, report: GeocodeRunReport
+) -> bool:
+    """True (and the skip counted, attributed to its reason as OBSERV rather than a black-box
+    "skipped") when this place is not geocoded this run."""
+    if not name:
+        reason = "skip_no_name"
+    elif not is_geocodable_name(name):
+        reason = "skip_non_geocodable"
+    elif not _needs_geocode(place):
+        reason = "skip_has_coords"
+    elif _already_attempted(place) and not force:
+        reason = "skip_already_attempted"
+    else:
+        return False
+    report.skipped += 1
+    setattr(report, reason, getattr(report, reason) + 1)
+    return True
+
+
 def _geocode_one_file(
     path: Path,
     grok_client: Any,
@@ -998,25 +1019,11 @@ def _geocode_one_file(
         return
 
     name = _place_name(place, stem=path.stem, person_names=person_names)
-    # Attribute each skip to a reason (OBSERV) instead of a black-box "skipped".
-    if not name:
-        report.skipped += 1
-        report.skip_no_name += 1
-        return
-    if not is_geocodable_name(name):
-        report.skipped += 1
-        report.skip_non_geocodable += 1
-        return
-    if not _needs_geocode(place):
-        report.skipped += 1
-        report.skip_has_coords += 1
-        return
-    if _already_attempted(place) and not force:
-        report.skipped += 1
-        report.skip_already_attempted += 1
+    if _skip_geocode(place, name, force, report):
         return
 
     report.attempted += 1
+    before = snapshot(place)
     try:
         result = resolve(name, place, grok_client)
     except BatchModeCollecting:
@@ -1032,6 +1039,12 @@ def _geocode_one_file(
         return
 
     status = _apply_result(place, result)
+    if write and not _write_place(path, before, place):
+        # refused (the writer alerted update_refused) or the record is gone: nothing was stored,
+        # so it is not counted as geocoded and is attempted again next run
+        report.errors += 1
+        report.details.append({"name": name, "error": "write refused"})
+        return
     _tally(report, status)
     report.details.append(
         {
@@ -1042,8 +1055,6 @@ def _geocode_one_file(
             "source": result.source,
         }
     )
-    if write:
-        _write_place(path, place)
 
 
 def _tally(report: GeocodeRunReport, status: str) -> None:
@@ -1058,15 +1069,11 @@ def _tally(report: GeocodeRunReport, status: str) -> None:
         report.retriable += 1
 
 
-def _write_place(path: Path, place: dict) -> None:
-    """Persist an updated place record via the durable writer."""
-    from src.schemas import inject_metadata
-    from src.utils.file_lock import write_json_with_lock
+def _write_place(path: Path, before: dict, place: dict) -> bool:
+    """Persist the geocode result onto the place's CURRENT record: only the fields this step
+    changed, under the file lock (the geocode ran for seconds on a copy; a whole-record write
+    would undo a concurrent writer's update). False when the record is gone or the schema guard
+    refused it (alerted by the writer)."""
+    from src.utils.record_delta import persist_delta
 
-    inject_metadata(place, entity="places")
-    if not write_json_with_lock(path, place, entity="places"):
-        logger.warning(
-            "OBSERV geocode.write_blocked place=%s status=%s — schema guard refused the write",
-            str(place.get("PlaceID") or place.get("name") or "?")[:40],
-            place.get("enrichment_status"),
-        )
+    return persist_delta(path, before, place, "geocode")

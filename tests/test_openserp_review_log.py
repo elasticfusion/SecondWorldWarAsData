@@ -162,21 +162,23 @@ def test_people_are_searched_and_written_one_at_a_time(corpus, monkeypatch):
         lambda f, name, data, url: events.append(("search", name)) or {"name": name},
     )
     monkeypatch.setattr(oe, "_verify_and_apply", lambda *a, **k: False)
-    real_write = oe.write_json_with_lock
+    from src.utils import record_delta
 
-    def write(f, data, **k):
+    real_write = record_delta.persist_delta
+
+    def write(f, before, data, scope):
         events.append(("write", data["name"]))
         if data["name"] == "Able":
-            return real_write(f, data, **k)
+            return real_write(f, before, data, scope)
         raise KeyboardInterrupt  # the task is killed while saving the second person
 
-    monkeypatch.setattr(oe, "write_json_with_lock", write)
+    monkeypatch.setattr(record_delta, "persist_delta", write)
     with pytest.raises(KeyboardInterrupt):
         oe.enrich_people_with_openserp(corpus / "people", "http://serp", object())
     assert events == [("search", "Able"), ("write", "Able"), ("search", "Baker"),
                       ("write", "Baker")]  # fmt: skip
     events.clear()
-    monkeypatch.setattr(oe, "write_json_with_lock", real_write)
+    monkeypatch.setattr(record_delta, "persist_delta", real_write)
     oe.enrich_people_with_openserp(corpus / "people", "http://serp", object())
     assert ("search", "Able") not in events and ("search", "Baker") in events
 

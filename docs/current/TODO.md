@@ -322,6 +322,7 @@ Second comprehensive review of the Phase 3 import closure (231 files, ~100k line
   >
   > - **Q4, US Copyright Office API:** there's no official live API for checking a work's
   >   status. There is bulk data:
+  >
   >   - The Office publishes its registration records from 1 Jan 1978 on as downloadable
   >     datasets (about 22 million records, copyright.gov "USCO datasets").
   >   - For 1923–1977 books, NYPL transcribed the Catalog of Copyright Entries: registrations
@@ -429,6 +430,7 @@ Second comprehensive review of the Phase 3 import closure (231 files, ~100k line
 >   Berne Convention. Question: on a conflict, the shorter or the longer term?
 >
 > **Answer on the Berne term (2026-12-04):** It depends on which country's law is applied.
+>
 > - **Berne itself:** each country protects foreign works under its own law. A country may
 >   choose to stop at the term of the country of origin, the "rule of the shorter term"
 >   (Art. 7(8)).
@@ -456,6 +458,7 @@ answered yet):**
    re-asked on every run at Grok/web cost. You answered "OpenSerp, stop after 30 days". I read
    that as: after OpenSERP has been down for 30 days in a row, stop re-running books for it
    and send one alert. **Questions:**
+
    - Is that the right reading?
    - Should the same idea apply to single items: after N failed runs (say 3) an item moves to
      `needs-review` with one alert and isn't re-asked until a person releases it? Book-level
@@ -466,6 +469,7 @@ answered yet):**
    minutes. OK? I'd also count a 401/403 from our own OpenSERP as an outage (it means
    OpenSERP is misconfigured), not as "no results". OK?
 4. **Translation:**
+
    - A section under 200 characters whose language can't be named takes its neighbour's
      language.
    - An answer under 25% of the source's length is rejected as too short.
@@ -494,6 +498,7 @@ answered yet):**
   > enrichment off. Also, it only reaches people enriched after it is switched on; people
   > already enriched would need a one-off backfill run (Grok + web cost, needs your OK).
   > **Question:** OK to switch it on in dev's `config.yaml` once fixed?
+  >
 - [ ]  src/enrichment/openserp_enrichment.py:2588-2596,2720-2746 - _openserp_recently_searched does time.time()-searched_at with no type guard; people/equipment schemas allow string openserp_searched_at (people_output.py:145, equipment_output.py:343, types.py:112,206): TypeError aborts whole driver - float() with try; observe_warn_counted; make schema one number type in all entities
 
   > What I read here is that an open search result, verified b grok, isn't isn't put into the human reviewable queue for Phase 0 processing.  Is that correct?
@@ -506,6 +511,7 @@ answered yet):**
   > the whole OpenSERP enrichment pass for every remaining record in the directory, not just
   > that one. Fix: read the value defensively (a bad value counts as "not searched", with an
   > alert) and make the schema a single number type in every entity.
+  >
 - [ ]  src/extraction/bibliography.py:931-1001,1140-1156 - _merge_bib_records keeps lowest ID (older "Unknown") record, drops citation author/publisher/date/type, license, copyright_status, license_origin, record_group, editions, copy_issues, source_qualification, held_in_corpus; citation.title stays "Unknown" - merge field by field, take whole citation/license/copyright block from furthest _resolution_rank; add _align_citation_title; test
 
   > Fix
@@ -521,11 +527,11 @@ answered yet):**
   > It is never guessed and never sent back to Grok. The range bug is deterministic too: the end
   > of a range will use the range's own end date, and fall back to the start's time only when
   > there is no end date.
+  >
 - [ ]  src/extraction/batch_parallel.py:295-307,1894-1898,238-270 - Phase 2 date records never get resolved_earliest/latest, resolution_method, normalized_datetime; weather_central._resolve_date_link and casualties.py:927 link by that interval so links lost - call _stamp_resolved_interval in _make_date_record or share one record builder
 
   > fix
   >
-
 - [ ]  src/extraction/batch_parallel.py:273-292,src/extraction/dates.py:163-192,238 - two date index-key schemes share dates/index.json ("summer-1942" vs "1942-summer", autumn vs fall): duplicate DateIDs; date_end/time_end in neither key - one key function extended with date_end
 
   > Can this be fixed deterministically?
@@ -537,7 +543,7 @@ answered yet):**
   > included. That stops new duplicates. Duplicates already stored need a one-off deterministic
   > repair: find the DateIDs whose new keys are equal, keep one, and repoint the events'
   > references. It writes data, so I'll ask before running it.
-
+  >
 - [ ]  src/extraction/batch_parallel.py:178-185,227-235,1996-2000,224 - _NOT_A_PERSON matches Fleet/Wing/Staff/Company anywhere: "James Van Fleet", "Maj. Gen. Leonard F. Wing" dropped, DEBUG only, auto_caught never read - match only whole-name designations; observe_warn_counted; list dropped names
 
   > I've seen numerous instances of this in the dedup process.  Does switching from one type to another fix the JSON schema
@@ -552,6 +558,7 @@ answered yet):**
   > the "reclassify" TODO covers. Fixing this filter stops real people being lost. Moving a
   > record that is the wrong type is the reclassify work, which needs the schema field and
   > version bump described in that TODO.
+  >
 - [ ]  src/extraction/image_person_link.py:72-90,34-60 - surname fallback fires for multi-token captions ("John Bradley" -> "Omar Bradley"); duplicate same-name records counted as ambiguous - allow fallback only for single-token names; test
 
   > fix
@@ -571,6 +578,7 @@ answered yet):**
   > that wrong value is stored, Grok's correct "France" is skipped, because the field isn't
   > empty, on this run and every later one. Fix: keep each value's source; let a more trusted
   > source replace a less trusted one; never take a category that isn't a real country.
+  >
 - [ ]  src/extraction/image_place_link.py:35-60,115-215,185-215 - new Place records minted from regex caption fragments after loose cues (up to 1000/run) then billed through geocoding; creation provenance discarded by _usable_place_mention; alias-only match makes duplicate place - require resolvable existing place; drop generic cues; summary alert of created names
 
   > Geocoding is free, right?  I'm not following what the issue is.
@@ -581,6 +589,7 @@ answered yet):**
   > creates new Place records from words in a caption. For example, "HEDGEROW COUNTRY" or
   > "TERRAIN NEAR THE" can become a "place" after only a loose cue word, up to 1,000 a run.
   > Those fake places then:
+  >
   > - pollute the places data and its search index;
   > - fail Nominatim and go on to a billed Grok geocode;
   > - lose the record of how they were created;
@@ -588,6 +597,7 @@ answered yet):**
   >
   > Fix: link a photo only to a place that already exists; drop the generic cue words; send one
   > summary alert listing any names that couldn't be linked.
+  >
 - [ ]  src/extraction/map_common.py:298-327,338-362 - link_map_entities stamps FIRST place/date/group sharing ANY sub-event as PlaceMentionID/place_name/DateMentionID/PeopleGroupID; re-reads three dirs per map - link only when exactly one candidate (count ambiguous) or use map_mentions/covered_places; one sub-event index per run
 
   > SO it doesn'r read all map entites?  If so thats a huge issue.
@@ -600,12 +610,14 @@ answered yet):**
   > re-reads all three directories for every map, which is slow. Fix: link only when exactly one
   > candidate matches (count the rest as ambiguous), or use the map's own depicted places;
   > build the sub-event index once per run.
+  >
 - [ ]  src/extraction/title_memberships.py:361-376,233-256,341 - state/party memberships from any "Washington"/"Georgia"/"Virginia"/"democratic" without title, iterate a set (hash-order), written implied_from_title True; \bca\b/ok/ma/pa; "virginia" in "west virginia"; governor/secretary rows have empty group - require title hit; state only from "from <State>"/"(ABBR)"; sorted tuple; drop ca/ok/ma/pa
 
   > West Viginia Democrat is an issue?  So the person falls into 2 catgories, West Virginia citizen and member of the Democrat Party.  Do I understand the issue correctly?
   >
   > **Answer (2026-12-04):** Not quite. "West Virginia citizen + Democratic Party" would be
   > right, if their title said so. The problems are in how the code reaches that.
+  >
   > - **Virginia vs West Virginia.** It checks the states in a random order (Python set
   >   order), and "virginia" also matches inside "west virginia". So the same West Virginian
   >   can come out as Virginia on one run and West Virginia on the next.
@@ -618,6 +630,7 @@ answered yet):**
   > Fix: take a state or party only from a title, or from a clear form like "Senator from West
   > Virginia" or "(D-WV)"; check longer names before shorter ones; drop the risky
   > abbreviations.
+  >
 - [ ]  src/notes.py:208-216,255-263,176,208-216 - _find_section cuts to first hr/EOF but _parse_section stops at next heading: appendix/next section after notes with no hr deleted from body, not in a note, no alert - end cut at parse stop; keep remainder in body; alert on heading break; test
 
   > I assume this is an HTML issue.  I want to understand the solution.
@@ -625,6 +638,7 @@ answered yet):**
   > **Answer (2026-12-04):** It's in our Markdown processing, after HTML has been converted
   > (`src/notes.py`), not HTML itself. To pull a chapter's notes out, two pieces of code each
   > decide where the notes section ends, and they disagree:
+  >
   > - the cut (`_section_end`) runs to the next horizontal rule or the end of the text;
   > - the reader (`_parse_section`) stops at the next heading.
   >
@@ -633,6 +647,7 @@ answered yet):**
   > reader never read it as notes. That text silently disappears from both, with no alert. Fix:
   > make the cut stop where the reader stopped, so anything after the notes stays in the body;
   > alert when a heading ended the notes; add a test with an appendix after the notes.
+  >
 - [ ]  src/utils/url_hygiene.py:36-53,254-272,549,563,src/utils/url_registry.py:97-98,455-482,503-520,src/utils/result_dedup.py:414-419,src/utils/url_fetch.py:162,179,206 - clean_url drops every query param outside a 16-name allowlist; result is registry key, result_dedup identity AND the URL fetched (and every redirect hop): viewtopic.php?t=1 and ?t=2 become one URL; one dead/searched verdict shared for 90 days/forever; two results merged (_safe_merge replaces url with longer); wrong page fetched and cited - identity via DENYLIST of tracking params (utm_*, fbclid, gclid, sid, sessionid, phpsessid, jsessionid, ref); fetch the original validated URL and redirect Location as given; test ?t=1 vs ?t=2
 
   > fix
@@ -651,6 +666,7 @@ answered yet):**
   >
   > **Noted (2026-12-04):** That's how the code behaves now, and I'll keep it. The fix already
   > committed (`87829c71`) separates two cases:
+  >
   > - **No licence stated:** the terms page loads and says nothing about a licence, so it is
   >   assumed public domain, as you say.
   > - **Couldn't check:** the terms page couldn't be fetched (timeout, server error). This was
@@ -664,46 +680,208 @@ answered yet):**
   > `.gov` is fine (US Government). Many `.edu` sites host copyrighted material, though, such as
   > university library scans of commercial maps. Should `.edu` go through the check like
   > everyone else?
+  >
 
 **Lost writes / concurrency**
 
-- [ ]  src/ecs_entrypoint.py:5828-5883 - _final_sync_phase23 deletes merged losers from S3 even when a shared-record upload raised RecordLockTimeout (lock_failed) - skip deletes when lock_failed and observe_error they were deferred
+- [x]  src/ecs_entrypoint.py:5828-5883 - _final_sync_phase23 deletes merged losers from S3 even when a shared-record upload raised RecordLockTimeout (lock_failed) - skip deletes when lock_failed and observe_error they were deferred
 
   > I'm wondering if deleting the losing merge is the correct path?  They should be saved by Bucket Version, but is the validation completed before the old version is deleted?  How do we fix bad merges?
   >
-- [ ]  src/enrichment/bibliography_resolver.py:3098-3202,3138,3163,3147,3172 - _relocate_narrative_note unlinks local record/shards first, S3 archive/delete failure debug-only; note resurrects as bibliography zombie next sync - S3 first, then local unlink; observe_error relocate_s3_failed
+  > **Answer (2026-12-05):** Deleting the loser is right. If it stayed, the next run would
+  > download it again and the duplicate would come back into every index. Versioning does keep
+  > it: old versions under `output/` are kept forever (moved to Glacier IR after 30 days).
+  >
+  > **Validation before delete.** On the task's disk, yes. `src/dedup/merge.py` writes the
+  > merged winner through the schema guard first. Only if that write lands does it back up the
+  > loser, store the merge pointer (old ID → winner ID, DynamoDB `id-aliases`), and delete the
+  > loser. The gap is on S3, at the end of the task (`_final_sync_phase23`). The uploads run
+  > first and the deletes after, but the deletes run even when the winner's upload failed on a
+  > lock timeout. S3 then has the old winner without the merged data, no loser, and a pointer
+  > from the loser's ID to that winner. The merged data is only on the task's disk, which is
+  > thrown away when the task ends. Nothing is gone for good (the loser is an old S3 version),
+  > but nothing puts it back either. The fix in this entry: skip the deletes whose winner did not
+  > upload, and alert that they were deferred; the next run redoes the merge.
+  >
+  > **Fixing a bad merge today:**
+  >
+  > - Merges made in the Dedup Review UI have an Undo (a snapshot is saved before the merge, and
+  >   the merge is refused if it can't be).
+  > - Merges made by the pipeline have no undo. Their backup goes to `dedup/backups/` on the
+  >   task's local disk, which is never uploaded, so it disappears with the task. The only copies
+  >   are S3 old versions. The only restore tool is `scripts/phase_snapshot.py`, which rolls the
+  >   whole data set back to a named snapshot; that is too blunt for one merge.
+  >
+  > **Proposal:** a per-merge undo script, given the winner and loser IDs:
+  >
+  > 1. restore the loser from its last S3 version;
+  > 2. restore the winner from its version before the merge (or, if the winner has changed
+  >    since, remove only the loser's names and mentions from it);
+  > 3. delete the merge pointer and point the event references back at the loser;
+  > 4. record a dedup exclusion for the pair so it isn't merged again.
+  >
+  > It would be a dry run by default and refuse to run while a pipeline task is running, like the
+  > S3 repair scripts. The pipeline's merge backups would also go to S3 (`dedup/` keeps old
+  > versions forever), so the script has the exact pre-merge copy. **Question:** should I build
+  > it?
+  >
+
+  > Proposal accepted
+  >
+- [x]  src/enrichment/bibliography_resolver.py:3098-3202,3138,3163,3147,3172 - _relocate_narrative_note unlinks local record/shards first, S3 archive/delete failure debug-only; note resurrects as bibliography zombie next sync - S3 first, then local unlink; observe_error relocate_s3_failed
 
   > fix
   >
-- [ ]  src/extraction/equipment_disambiguation.py:55-98,285-345 - _load_learned turns bad YAML into {} silently and _persist_learned rewrites file from it: all learned identities wiped; local file ephemeral on ECS, non-atomic; failures DEBUG; float(confidence null) raises; _write_suggestion local append lost - raise/observe_error and refuse to persist; atomic write + lock or move to DynamoDB/S3
+- [x]  src/extraction/equipment_disambiguation.py:55-98,285-345 - _load_learned turns bad YAML into {} silently and _persist_learned rewrites file from it: all learned identities wiped; local file ephemeral on ECS, non-atomic; failures DEBUG; float(confidence null) raises; _write_suggestion local append lost - raise/observe_error and refuse to persist; atomic write + lock or move to DynamoDB/S3
 
   > fix,  Do we need a generic mechanism to recover from bucket vversioning?
   >
-- [ ]  src/extraction/map_link_source.py:460-483,448,src/extraction/map_link_source.py:448,474-483 - corrupt maps/index.json read as {} (or non-dict) and overwritten: all URL links lost, every map recreated with new MapID, paid vision repeated; warning only - read_json on_corrupt RAISE/ALERT or rebuild from maps/*.json; never save over unreadable index; persist_index(base=); check write
+  > **Answer (2026-12-05):** For this entry, versioning can't help: the learned-alias file
+  > (`config/equipment_aliases_learned.yaml`) is never on S3. `.dockerignore` keeps it out of the
+  > image, so every ECS task starts with an empty store, and whatever it learns is lost when the
+  > task ends. The fix moves the store to S3 (or DynamoDB) with a conditional write, and refuses
+  > to save when the stored copy can't be read.
+  >
+  > **A generic recovery mechanism: yes, I'd add one, and keep it small.**
+  > `scripts/restore_s3_versions.py` would take a key or prefix and a time. It would list, for
+  > each key, the version that was current at that time, and with `--apply` copy that version
+  > back as the current one. Copying means the bad version is kept too. It would reuse
+  > `scripts/_s3_repair.py`: dry run by default, refuse while a pipeline task runs, refuse an
+  > unversioned bucket. It covers a corrupt index, a wiped store once it lives on S3, a mistaken
+  > delete, and it is the base for the merge undo above.
+  >
+  > Limits:
+  >
+  > - It only reaches what versioning keeps. `output/`, `contentrepository/`, `dedup/`,
+  >   `ocr-output/` and `artifacts/` keep old versions forever. `tmp/`, `cache/` and `scratch/`
+  >   keep them 7 days, and `manifests/` and `relocated/` 30 days.
+  > - It is recovery after the damage. The code fixes (never save over unreadable data) are
+  >   still needed, and their alerts would tell the operator when to run it.
+  >
+  > **Question:** build it?
+  >
+
+  > yes
+  >
+- [x]  src/extraction/map_link_source.py:460-483,448,src/extraction/map_link_source.py:448,474-483 - corrupt maps/index.json read as {} (or non-dict) and overwritten: all URL links lost, every map recreated with new MapID, paid vision repeated; warning only - read_json on_corrupt RAISE/ALERT or rebuild from maps/*.json; never save over unreadable index; persist_index(base=); check write
 
   > How can a corrrupt JSON be created?  Isn't every JSON validated for both entity complaince and JSON validity?  Let's assume both are true, but the JSON validity fails, what happens then? If we retrieved the data from grok are we rsubmitting to grok?  Is the grok prompt cached along side the result to fix error conditions?
   >
-- [ ]  src/extraction/weather_central.py:1242,1247-1252,448 - weather index.json saved once at the end as a full overwrite (people/places merge with persist_index(base=)): an exception in the loop or a concurrent chapter orphans created files, re-run duplicates them with new random WeatherIDs, keys fail forever ("in the index but missing") - persist_index(index_file,index,base=index_base); save the index in a finally or per created file; explicit entity=; deterministic WeatherID
+  > **Answer (2026-12-05):** `output/maps/index.json` is a lookup the code builds (map URL →
+  > MapID). It is not an entity, so the entity schema check doesn't apply. It is not a Grok
+  > answer either.
+  >
+  > **How it can go bad.** `write_json_with_lock` is crash-safe: it writes a temp file, fsyncs it
+  > and renames it, so a crash can't leave half a file through it. That leaves rarer ways in:
+  >
+  > - a writer that bypasses it (the gate counts 56 known raw writes);
+  > - valid JSON of the wrong shape (a list or `null` instead of an object);
+  > - a truncated download or copy;
+  > - a hand edit.
+  >
+  > These are rare, but the result is large, so the code must not trust a bad read.
+  >
+  > **What happens today when the read fails:**
+  >
+  > 1. The code logs a warning and treats the index as empty.
+  > 2. Every map's URL lookup misses, so each map in the book gets a new Map record with a new
+  >    random MapID. The old records stay behind as duplicates.
+  > 3. The new maps go through vision analysis again. Grok bills again unless the identical
+  >    prompt is still in the answer cache.
+  > 4. The index built from empty is saved over the bad one. The bad one survives only as an S3
+  >    old version.
+  >
+  > The fix: alert, rebuild the index from `maps/*.json` (each map record holds its URL), and
+  > never save over an index that couldn't be read.
+  >
+  > **When Grok's own answer isn't valid JSON** (`grok_client`): the client first tries to repair
+  > it. If that fails, it removes the answer from the cache, raises a `json_failed` alert, and
+  > the request fails. The next run asks Grok again, which is paid. An answer that is valid JSON
+  > but fails the entity schema is blocked at write and not kept as a good answer (the "errors
+  > recorded as answers" fix).
+  >
+  > **Is the prompt cached with the result?** No. The cache stores only the answer. Its key is a
+  > SHA-256 of the system prompt, prompt, temperature and model. The prompt is rebuilt from the
+  > source on every run, so the same request finds the same answer, but the prompt text can't be
+  > read back from the cache. If you want answers to be re-checkable later without re-asking
+  > Grok, storing the prompt (or its source record IDs) with the answer is a small change. It
+  > would add DynamoDB storage, mostly for chapter-length prompts.
+  >
+
+  > Index.json sholud be validated after every write.
+  >
+- [x]  src/extraction/weather_central.py:1242,1247-1252,448 - weather index.json saved once at the end as a full overwrite (people/places merge with persist_index(base=)): an exception in the loop or a concurrent chapter orphans created files, re-run duplicates them with new random WeatherIDs, keys fail forever ("in the index but missing") - persist_index(index_file,index,base=index_base); save the index in a finally or per created file; explicit entity=; deterministic WeatherID
 
   > fix
   >
-- [ ]  src/ingestion/av_scan.py:217-238,343-368 - _quarantine copy/delete failure only logger.warning: infected/unscannable upload stays at original key; copy_object cannot move >5 GB - observe_error with key and role fix; retry; use s3.copy multipart
+- [x]  src/ingestion/av_scan.py:217-238,343-368 - _quarantine copy/delete failure only logger.warning: infected/unscannable upload stays at original key; copy_object cannot move >5 GB - observe_error with key and role fix; retry; use s3.copy multipart
 
   > retry with bucket versioning?
   >
-- [ ]  src/utils/referential_integrity.py:359-410,441-445,449-501,504-549,538-549,src/utils/storage.py:113-124 - repair_dangling_subevents rewrites shared records of ALL books with unconditional S3 put_object (no record_lock/If-Match, bypasses shared_record_upload), irreversibly nulls Sub-eventID judged against event files existing at that moment, and after 90 s timeout keeps running as orphan daemon thread - report only, or repair one book's own records via shared_record_upload.upload_record with complete event listing; cancel flag per record; join thread
+  > **Answer (2026-12-05):** Retry, yes. Versioning isn't what makes the retry safe, though; the
+  > order is. The code copies to `quarantine/` first and deletes the original only after the copy
+  > succeeds, so a failure never loses the file. Plan:
+  >
+  > - retry the copy and delete a few times with backoff;
+  > - if they still fail, raise an actionable alert (key, error, the IAM permission to check);
+  > - the file stays where it was, so the next 15-minute drain tries again.
+  >
+  > A file over 5 GB always fails today, because `copy_object` can't copy it in one call, so
+  > retrying won't help. It needs the multipart copy (`s3.copy`).
+  >
+  > Versioning has a side effect here. Deleting a key in a versioned bucket only hides it: the
+  > infected bytes stay as an old version under the original key, and under `contentrepository/`
+  > old versions are kept forever. **Question:** should the quarantine also permanently delete
+  > that old version once the copy in `quarantine/` is confirmed? That delete can't be undone,
+  > but `quarantine/` keeps the copy.
+  >
+
+  > fix
+  >
+- [x]  src/utils/referential_integrity.py:359-410,441-445,449-501,504-549,538-549,src/utils/storage.py:113-124 - repair_dangling_subevents rewrites shared records of ALL books with unconditional S3 put_object (no record_lock/If-Match, bypasses shared_record_upload), irreversibly nulls Sub-eventID judged against event files existing at that moment, and after 90 s timeout keeps running as orphan daemon thread - report only, or repair one book's own records via shared_record_upload.upload_record with complete event listing; cancel flag per record; join thread
 
   > I don't understand this, is the outcome fixing the record?
   >
-- [ ]  src/extraction/bibliography.py:702-715,775,755,710 - _atomic_write_json (byte-identical copy of file_lock's) rewrites a bibliography ENTITY record with no schema guard, no record lock, no _last_updated; failure debug-only (not counted by raw-write gate) - write_json_with_lock(Path(f),rec,entity="bibliography") and honour False; observe_error title_backfill_failed
+  > **Answer (2026-12-05):** It is meant to fix the record, but it can also damage records.
+  >
+  > **What it does.** An entity's `event_mentions` point at an `EventID` and a `Sub-eventID`.
+  > When a chapter is re-extracted, its sub-events can get new IDs, and old mentions then point
+  > at sub-events that no longer exist. At the end of each phase, `repair_dangling_subevents`
+  > finds those and blanks the `Sub-eventID`, keeping the `EventID`. The mention then links to
+  > the event as a whole: still valid, less precise.
+  >
+  > **Why it is a risk:**
+  >
+  > - **All books.** It runs over every book's places, units, dates, people and equipment, not
+  >   just the book being processed.
+  > - **Overwrites.** It writes each record straight to S3 with no lock. If another task updated
+  >   the same shared record (another book adding a mention to the same place) in the meantime,
+  >   that update is lost.
+  > - **Judged on a moment.** "Stale" means "not in the event list at this moment". If another
+  >   book is mid-re-run (old events deleted, new ones not uploaded yet), or the listing is
+  >   incomplete, valid sub-event IDs are blanked. The old ID isn't saved anywhere, so the link
+  >   can't be restored, except from S3 old versions.
+  > - **Keeps running after the timeout.** The phase waits 90 seconds and moves on, but the
+  >   thread keeps writing in the background until the task exits, possibly mid-pass.
+  >
+  > **Fix:** report only by default. Or repair only the current book's records, through the
+  > locked shared-record upload, against a complete event listing, and stop the thread
+  > properly on timeout.
+  >
+
+- > fix
+  >
+
+  [x]  src/extraction/bibliography.py:702-715,775,755,710 - _atomic_write_json (byte-identical copy of file_lock's) rewrites a bibliography ENTITY record with no schema guard, no record lock, no _last_updated; failure debug-only (not counted by raw-write gate) - write_json_with_lock(Path(f),rec,entity="bibliography") and honour False; observe_error title_backfill_failed
 
   > fix
   >
-- [ ]  src/enrichment/enrich_groups.py:232-340,src/extraction/enrich_places.py:508-545,src/extraction/enrich_biographies.py:1229-1316,1548-1592,src/extraction/enrich_groups.py:232-340,src/extraction/image_map_vision.py:222-243,src/extraction/image_place_link.py:274-310, ... (+17 more, see reports) - record read (often loaded up front), then a Grok/network call of seconds to hours, then the whole record written back with write_json_with_lock from the stale snapshot (the lock covers only the write): concurrent writers across ECS tasks or threads lose updates (images, mentions, enrichment fields, a paid result); bibliography/people drivers also hold the snapshot in memory - do the final write inside locked_json (re-read, apply only the fields this step owns, save), as append_entity_image and _find_or_create_place do; load lazily per file; test two writers on one record
+
+- [x]  src/enrichment/enrich_groups.py:232-340,src/extraction/enrich_places.py:508-545,src/extraction/enrich_biographies.py:1229-1316,1548-1592,src/extraction/enrich_groups.py:232-340,src/extraction/image_map_vision.py:222-243,src/extraction/image_place_link.py:274-310, ... (+17 more, see reports) - record read (often loaded up front), then a Grok/network call of seconds to hours, then the whole record written back with write_json_with_lock from the stale snapshot (the lock covers only the write): concurrent writers across ECS tasks or threads lose updates (images, mentions, enrichment fields, a paid result); bibliography/people drivers also hold the snapshot in memory - do the final write inside locked_json (re-read, apply only the fields this step owns, save), as append_entity_image and _find_or_create_place do; load lazily per file; test two writers on one record
 
   > fix
   >
-- [ ]  src/utils/file_lock.py:798-882,824-831,969-973,686,src/extraction/map_common.py:186,215-216,src/extraction/map_link_source.py:479,611,src/extraction/images.py:855-866,src/extraction/equipment.py:1946-1971,3421,src/extraction/weather_central.py:378,509-515, ... (+17 more, see reports) - write_json_with_lock returns False for a schema-blocked record with only a raw logger.error; most of its 77 call sites ignore the result, so the record is silently lost while the caller indexes it, registers it in a manifest, counts it as written, or stamps the step done (dangling maps/images/equipment/weather references, orphaned downloads; merge infers "blocked" from mtime); only _guarded_save (locked_json) alerts - observe_error("write_json","update_refused",...) inside the block branch of _validate_entity; check the return at every listed call site (do not index/register/count on False; delete the downloaded file); S3Storage.write_json to
+- [x]  src/utils/file_lock.py:798-882,824-831,969-973,686,src/extraction/map_common.py:186,215-216,src/extraction/map_link_source.py:479,611,src/extraction/images.py:855-866,src/extraction/equipment.py:1946-1971,3421,src/extraction/weather_central.py:378,509-515, ... (+17 more, see reports) - write_json_with_lock returns False for a schema-blocked record with only a raw logger.error; most of its 77 call sites ignore the result, so the record is silently lost while the caller indexes it, registers it in a manifest, counts it as written, or stamps the step done (dangling maps/images/equipment/weather references, orphaned downloads; merge infers "blocked" from mtime); only _guarded_save (locked_json) alerts - observe_error("write_json","update_refused",...) inside the block branch of _validate_entity; check the return at every listed call site (do not index/register/count on False; delete the downloaded file); S3Storage.write_json to
 
   > fix
   >
@@ -711,8 +889,16 @@ answered yet):**
 **Orchestration**
 
 - [ ]  src/ecs_entrypoint.py:325-358,448-460 - SIGTERM emergency sync first attempt has no deadline (only retry is bounded); SIGKILL arrives before lock removal/NAT release/alert; _sigterm_running cleared before sys.exit(143) - run attempt 1 in the same deadline thread (EMERGENCY_SYNC_BUDGET_S); remove lock + alert after deadline regardless; do not clear the flag before exit
+
+  > fix
+  >
 - [ ]  src/ecs_entrypoint.py:6519-6572,6575-6586,6588-6628 - SIGTERM handler _remove_lock takes _lock_guard that BackgroundSync._refresh_lock holds across a DynamoDB call; handler blocks inside 30 s window - do DynamoDB call outside the guard or acquire guard with timeout
+
+  > fix
+  >
 - [ ]  src/ingestion/av_scan.py:666-672,743-746,894-907 - AV drain "no verdict" guard dead: ERROR keys appended to quarantined_keys; ClamAV outage keeps launching one Fargate task per chunk (10 min poll each), av.drain_no_verdict never fires; unscanned counted as quarantined; test stubs scan_staged_binaries - separate unscanned_keys; test not (clean or infected); test real scan_staged_binaries with ERROR scanner
+
+> fix
 
 **Observability**
 

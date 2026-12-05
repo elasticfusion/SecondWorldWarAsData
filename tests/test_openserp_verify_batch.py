@@ -171,7 +171,9 @@ def test_a_failed_verdict_leaves_the_place_unsearched(tmp_path, monkeypatch):
         MagicMock(side_effect=oe.VerifyFailed("no verdict")),
     )
     writes = []
-    monkeypatch.setattr(oe, "write_json_with_lock", lambda *a, **k: writes.append(a))
+    monkeypatch.setattr(
+        "src.utils.record_delta.persist_delta", lambda *a, **k: writes.append(a)
+    )
     assert oe.enrich_places_with_openserp(tmp_path, "http://serp", MagicMock()) == 0
     assert writes == []  # not marked searched, not written: the next run asks again
     assert "openserp_searched" not in json.loads(place.read_text())

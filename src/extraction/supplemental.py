@@ -13,7 +13,7 @@ from src.grok_client import BatchModeCollecting, GrokClient, for_chapter_book
 from src.json_schemas import SUPPLEMENTAL_SCHEMA
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_warn
+from src.utils.observe import observe_error, observe_warn
 from src.utils.prompt_loader import get_system_prompt
 
 logger = logging.getLogger(__name__)
@@ -915,8 +915,26 @@ def _append_to_file(
         return
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        _append_locked(file_path, new_subevents)
+    except Exception as e:  # noqa: BLE001 - one file must not stop the others
+        observe_error(
+            "supplemental",
+            "append_subevents_failed",
+            note="the supplemental sub-events were not added to the event file (unreadable file "
+            "or write failure); check the file and re-run the supplemental step",
+            file=file_path.name,
+            file_type=file_type,
+            error=type(e).__name__,
+            detail=str(e)[:200],
+        )
+
+
+def _append_locked(file_path: Path, new_subevents: list[Dict[str, Any]]) -> None:
+    """Add the sub-events not already present, as one locked read-modify-write (a concurrent
+    writer's change to the file survives). A guard-refused save is alerted centrally."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(file_path) as (data, save):
 
         def _dedup_key(se: dict) -> str:
             # Deterministic identity: prefer the Sub-eventID; else reference_source; else a stable
@@ -953,11 +971,9 @@ def _append_to_file(
             )
             return
 
-        # Append and write
         data["Event"]["Sub-events"].extend(to_add)
-        from src.utils.file_lock import write_json_with_lock
-
-        write_json_with_lock(file_path, data, entity="events")
+        if not save(data):
+            return  # refused by the guard (update_refused alerted): not added
 
         logger.info(
             "OBSERV supplemental.append file=%s candidates=%d added=%d",
@@ -965,9 +981,6 @@ def _append_to_file(
             len(new_subevents),
             len(to_add),
         )
-
-    except Exception as e:
-        logger.error("Error updating %s file: %s", file_type, e)
 
 
 def append_subevents_to_files(
@@ -1404,7 +1417,10 @@ def _write_notes_event(
 
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(notes_file, event_data, entity="events")
+    if not write_json_with_lock(notes_file, event_data, entity="events"):
+        return (
+            None  # refused by the schema guard (alerted centrally): no file, no count
+        )
 
     logger.info("Wrote %d factual items to %s", len(sub_events), notes_file.name)
     return notes_file

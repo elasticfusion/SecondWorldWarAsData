@@ -12,6 +12,7 @@ sub-event signal). The operation derivation + Grok/Wiki fetch (also Phase 2) are
 subsequent increments.
 """
 
+import copy
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -398,6 +399,20 @@ def _load_or_build_section_record(
     return build_source_section(event_data, source=source), None
 
 
+def _extras_failed(event: str, exc: Exception, event_id: str) -> None:
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "source_section",
+        event,
+        key=(type(exc).__name__,),
+        note="a section's Wikipedia lookup failed and is retried on the next run (its checked "
+        "stamp is not set); if err repeats every run, fix its cause",
+        event_id=event_id,
+        err=type(exc).__name__,
+    )
+
+
 def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: str):
     """Run the two fail-safe post-derive fetch steps (reference articles + Wikipedia media).
     Returns ``(fetched, media_written)``."""
@@ -405,7 +420,7 @@ def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: st
     try:
         fetched = fetch_section_articles(record)
     except Exception as e:  # noqa: BLE001
-        logger.warning("source_section article fetch failed for %s: %s", event_id, e)
+        _extras_failed("article_fetch_failed", e, event_id)
         fetched = False
     # Fetch Wikipedia media (photos/maps) -> first-class images records cross-linked.
     try:
@@ -413,7 +428,7 @@ def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: st
 
         media_written = fetch_section_media(record, output_dir)
     except Exception as e:  # noqa: BLE001
-        logger.warning("source_section media fetch failed for %s: %s", event_id, e)
+        _extras_failed("media_fetch_failed", e, event_id)
         media_written = 0
     return fetched, media_written
 
@@ -461,15 +476,26 @@ def _commit_section(
     output_dir: Path,
     event_id: str,
     enriched: bool,
+    snapshot: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Save the record where it lives (new ones next to their event, never into an unsynced
     ``output/source_section``). The idempotency gates (media_checked_at / wikipedia_checked_at) are
     stamped even when a lookup found nothing, so they are saved too. Returns the status.
+
+    An EXISTING record (``snapshot`` = a copy of it as first read) is updated by writing only the
+    fields this step changed onto the record as it is NOW, under its file lock: the Grok and
+    Wikipedia calls took minutes, and a whole-record write would undo a concurrent update.
     """
     target = rec_path or (
         event_file.parent / "source_section" / f"{record['SourceSectionID']}.json"
     )
-    if _save_source_section(output_dir, record, target) is not None:
+    if rec_path is not None and snapshot is not None:
+        from src.utils.record_delta import persist_delta
+
+        saved = persist_delta(rec_path, snapshot, record, rec_path.parent.name)
+    else:
+        saved = _save_source_section(output_dir, record, target) is not None
+    if saved:
         return "enriched" if enriched else "noop"
     from src.utils.observe import observe_warn
 
@@ -533,6 +559,7 @@ def _enrich_one_section(
     if rec_path is None:
         _note_record_rebuilt(event_id)
     gates_before = _gate_stamps(record)
+    snapshot = copy.deepcopy(record)
     enriched = _derive_and_fetch(
         record, event_data, event_id, output_dir, grok_client, confidence_threshold
     )
@@ -540,4 +567,6 @@ def _enrich_one_section(
         return "error"
     if not (enriched or _gate_stamps(record) != gates_before):
         return "noop"
-    return _commit_section(record, rec_path, event_file, output_dir, event_id, enriched)
+    return _commit_section(
+        record, rec_path, event_file, output_dir, event_id, enriched, snapshot
+    )

@@ -158,3 +158,13 @@ def test_case_and_spacing_do_not_make_a_new_designation(tmp_path, monkeypatch):
     assert (
         len(keys) == 2 and keys[0] == keys[1]
     )  # one cache entry: the second is a hit live
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.fixture(autouse=True)
+def _local_learned_store(monkeypatch):
+    """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
+    at import time); these tests exercise the local YAML store."""
+    monkeypatch.delenv("S3_BUCKET", raising=False)

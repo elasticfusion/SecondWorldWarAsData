@@ -231,17 +231,24 @@ def _not_now(record: Dict[str, Any], why: str) -> None:
 
 
 def write(output_dir: Path, record: Dict[str, Any]) -> bool:
-    """Write a map record through the schema guard (said when refused)."""
+    """Write a map record through the schema guard. When it is refused the image downloaded for it
+    is deleted (an orphan) and the operator told what to do: the item would otherwise be fetched
+    and refused again on every run."""
+    from src.extraction.map_common import remove_orphan_image
     from src.utils.file_lock import write_json_with_lock
 
     if write_json_with_lock(
         output_dir / f"{record['MapID']}.json", record, entity="maps"
     ):
         return True
-    logger.warning(
-        "OBSERV external_maps.write_blocked map=%s - the schema guard refused the record; "
-        "check it against MAPS_OUTPUT_SCHEMA",
-        record.get("MapID"),
+    remove_orphan_image(record)
+    observe_error(
+        "map_finds",
+        "write_refused",
+        map=str(record.get("MapID")),
+        note="the schema guard refused an approved map find, so it is not imported and is "
+        "tried (and refused) again every run. Check the record against MAPS_OUTPUT_SCHEMA "
+        "(the BLOCKED line names the field), or reject the review item",
     )
     return False
 

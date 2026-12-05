@@ -245,8 +245,10 @@ def _resolve_file(
     f: Path, output_root: Path, grok_client, download: bool
 ) -> Optional[str]:
     """Resolve one image file. Returns the outcome, 'unreadable', or None (not pending)."""
+    import copy
+
+    from src.utils.record_delta import persist_delta
     from src.utils.entity_records import is_record_file, load_record
-    from src.utils.file_lock import write_json_with_lock
 
     if not is_record_file(f):
         return None
@@ -255,6 +257,7 @@ def _resolve_file(
         return "unreadable"
     if not _needs_resolution(rec):
         return None
+    snapshot = copy.deepcopy(rec)
     try:
         outcome = _resolve_one(rec, output_root, grok_client, download)
     except BatchModeCollecting:
@@ -268,7 +271,9 @@ def _resolve_file(
         return "undecided"
     # Every outcome changes the record (verdict, attempt counter, needs_review) — persist it so
     # the next run neither loses the verdict nor re-asks Grok.
-    if not write_json_with_lock(f, rec, entity="images"):
+    # (only this step's fields, onto the CURRENT record: the vision call took long enough for
+    # another writer to add an image link or a mention)
+    if not persist_delta(f, snapshot, rec, f.parent.name):
         # The guarded write was refused: the verdict did not persist — count it as undecided so
         # the end-of-step alert fires (it would otherwise be re-asked silently next run).
         logger.warning(

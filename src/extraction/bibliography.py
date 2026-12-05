@@ -675,22 +675,6 @@ def _build_bib_entry(material: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _atomic_write_json(path: str, rec: dict) -> None:
-    """Write ``rec`` as JSON to ``path`` atomically (tempfile + os.replace) so an interrupted
-    write (e.g. ECS SIGTERM) can never leave a truncated/corrupt record."""
-    import tempfile
-
-    d = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(rec, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
 def backfill_bib_titles(bib_dir: Path) -> tuple:
     """Backfill titles on EXISTING bibliography records in place (A000 repair).
 
@@ -732,7 +716,15 @@ def _backfill_one_bib_file(f: str) -> tuple:
             return scanned, fixed  # already has a real title
         fixed += _repair_bib_title(f, rec, cur)
     except Exception as e:  # noqa: BLE001 - per-file best-effort
-        logger.debug("bib title backfill skipped %s: %s", f, e)
+        observe_error(
+            "bibliography",
+            "title_backfill_failed",
+            note="a bibliography record could not be read or rewritten while backfilling its "
+            "title; check the file (disk, permissions, JSON) and re-run the backfill",
+            file=os.path.basename(f),
+            error=type(e).__name__,
+            detail=str(e)[:200],
+        )
     return scanned, fixed
 
 
@@ -743,14 +735,30 @@ def _repair_bib_title(f: str, rec: Dict[str, Any], cur: Any) -> int:
     mention = (rec.get("mentions") or [{}])[0] or {}
     material = {"verbatim_reference": mention.get("verbatim_reference")}
     new_title = _derive_bib_title(citation, material)
-    if new_title and new_title != "Unknown" and new_title != cur:
-        rec["title"] = new_title
-        if not citation.get("title") or citation.get("title") == "Unknown":
-            citation["title"] = new_title
-            rec["citation"] = citation
-        _atomic_write_json(f, rec)
-        return 1
-    return 0
+    if not new_title or new_title in ("Unknown", cur):
+        return 0
+    return _set_title_locked(f, new_title)
+
+
+def _set_title_locked(f: str, new_title: str) -> int:
+    """Set the title under the record lock, re-reading first and changing ONLY the title fields,
+    so a concurrent writer's change survives; the schema guard refuses an invalid record.
+    Returns 1 when written."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(Path(f)) as (fresh, save):
+        if not isinstance(fresh, dict) or fresh.get("title") not in (
+            None,
+            "",
+            "Unknown",
+        ):
+            return 0  # changed meanwhile: nothing left to repair
+        fresh["title"] = new_title
+        fcit = fresh.get("citation") or {}
+        if not fcit.get("title") or fcit.get("title") == "Unknown":
+            fcit["title"] = new_title
+            fresh["citation"] = fcit
+        return 1 if save(fresh) else 0
 
 
 def _has_mention(mentions: List[Dict], mention: Dict) -> bool:
@@ -808,12 +816,16 @@ def store_bibliography_entry(
             return None  # left as it is (never rewritten): the book is held at the end of the run
         if not _has_mention(bib_data.get("mentions", []), mention):
             bib_data.setdefault("mentions", []).append(mention)
-            write_json_with_lock(shard_path, bib_data, entity="bibliography")
+            if not write_json_with_lock(shard_path, bib_data, entity="bibliography"):
+                return (
+                    None  # refused by the schema guard (alerted centrally): not stored
+                )
         return bib_data.get("BibliographyID")
 
     bib_data = _build_bib_entry(material)
     bib_data["mentions"].append(mention)
-    write_json_with_lock(shard_path, bib_data, entity="bibliography")
+    if not write_json_with_lock(shard_path, bib_data, entity="bibliography"):
+        return None  # refused by the schema guard (alerted centrally): no shard, no id
     logger.debug("New bibliography shard: %s", shard_name)
     return bib_data["BibliographyID"]
 

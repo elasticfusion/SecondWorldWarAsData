@@ -227,7 +227,8 @@ def _add_to_one(storage, key: str, names: List[str]) -> Any:
     new = [a for a in out.record["aliases"] if a not in before]
     if not new:
         return []
-    storage.write_json(key, out.record)
+    if storage.write_json(key, out.record) is False:
+        return "the write guard refused the write (see its log line)"
     back = _read(storage, key) or {}
     if not all(a in (back.get("aliases") or []) for a in new):
         return "the write guard refused the write (see its log line)"

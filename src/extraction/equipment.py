@@ -1593,6 +1593,44 @@ def _merge_related_equipment(existing: dict, equipment_data: dict) -> None:
     existing["related_equipment"] = merged
 
 
+def _enrichment_delta(
+    eq_file: Path,
+    new_mention: dict,
+    equipment_data: dict,
+    matched_name: str,
+    grok_client: Optional[GrokClient],
+) -> dict:
+    """The fields an enrichment RETRY would set on the stored record, worked out on a COPY with the
+    lock NOT held (the Grok / encyclopedia calls take seconds to minutes and must not block the
+    other writers of the record). {} when there is nothing to retry. A record whose first
+    enrichment FAILED was saved without an enrichment_status stamp; a later mention is our chance
+    to retry (idempotent: _enrich_on_identity no-ops once stamped). May raise BatchModeCollecting
+    before anything is written, as before."""
+    import copy
+
+    from src.schemas.schema_contract import read_for_update
+
+    if not grok_client:
+        return {}
+    try:
+        work = read_json(eq_file, default=None, on_corrupt=RAISE)
+    except Exception:  # noqa: BLE001 - locked_json reads it again and reports it
+        return {}
+    if not isinstance(work, dict):
+        return {}
+    work, skip = read_for_update(work, SCHEMA_TARGET, logger, matched_name)
+    if skip or work.get("enrichment_status"):
+        return {}
+    if not merge_mentions(work["event_mentions"], [copy.deepcopy(new_mention)]):
+        return (
+            {}
+        )  # the mention is already there: nothing is merged, so nothing is retried
+    _merge_equipment_fields(work, equipment_data)
+    before = copy.deepcopy(work)
+    _enrich_on_identity(work, grok_client)
+    return {k: v for k, v in work.items() if k not in before or before[k] != v}
+
+
 def _merge_into_existing(
     eq_file: Path,
     new_mention: dict,
@@ -1605,6 +1643,11 @@ def _merge_into_existing(
 
     # Load existing
     from src.schemas.schema_contract import read_for_update
+
+    # slow work first, on a copy: the lock below covers only the read-modify-write
+    enrichment = _enrichment_delta(
+        eq_file, new_mention, equipment_data, matched_name, grok_client
+    )
 
     with locked_json(eq_file) as (existing, save):
         # Read the historical record under this module's schema contract: a FUTURE-schema
@@ -1624,16 +1667,15 @@ def _merge_into_existing(
             # Update optional fields
             _merge_equipment_fields(existing, equipment_data)
 
-            # Enrichment RETRY: a record whose first enrichment FAILED was saved without an
-            # enrichment_status stamp. A later mention is our chance to retry (idempotent —
-            # _enrich_on_identity no-ops once stamped). Already-enriched records are untouched.
-            if grok_client and not existing.get("enrichment_status"):
-                _enrich_on_identity(existing, grok_client)
+            # Enrichment RETRY result: only the fields enrichment set, and only while no other
+            # writer has enriched the record in the meantime.
+            if enrichment and not existing.get("enrichment_status"):
+                existing.update(enrichment)
 
             # Stamp last-modified (equipment previously only set extracted_date on create).
             existing["_last_updated"] = utc_today_iso()
 
-            # Save
+            # Save (False: the write guard refused it; it alerted, and the mention is not stored)
             save(existing)
 
     return eq_file
@@ -1968,6 +2010,10 @@ def _enrich_on_identity(
         )
 
 
+class EquipmentWriteRefused(RuntimeError):
+    """The schema guard refused an equipment record (write_json_with_lock returned False)."""
+
+
 def _create_new_equipment(
     equipment_data: dict,
     new_mention: dict,
@@ -1975,8 +2021,11 @@ def _create_new_equipment(
     equipment_index: Dict[str, Path],
     grok_client: Optional[GrokClient],
     enable_enrichment: bool,
+    enrich_now: bool = True,
 ) -> Path:
-    """Create new equipment file."""
+    """Create new equipment file. ``enrich_now=False``: the caller has already enriched
+    ``equipment_data`` (outside its lock: the encyclopedia calls take seconds to minutes).
+    """
     common_name = equipment_data["common_name"]
     logger.debug("Creating new equipment file: %s", common_name)
 
@@ -1984,7 +2033,8 @@ def _create_new_equipment(
     # (M4 Sherman, M2 .50 cal), Grokipedia/Wikipedia text enrichment is the natural next step
     # — not an opt-in flag. Generic records (bare "tank") stay unenriched. Enriched once,
     # stamped (never re-enriched). Images: Phase 3 (vision-checked).
-    _enrich_on_identity(equipment_data, grok_client)
+    if enrich_now:
+        _enrich_on_identity(equipment_data, grok_client)
 
     equipment_id = new_ulid()
     equipment_data["EquipmentID"] = equipment_id
@@ -2009,7 +2059,12 @@ def _create_new_equipment(
 
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(eq_file, equipment_data, entity="equipment")
+    if not write_json_with_lock(eq_file, equipment_data, entity="equipment"):
+        # refused by the write guard (alerted there): nothing is indexed, so no mention points at
+        # a record that does not exist; _persist_equipment_item reports the item as not saved
+        raise EquipmentWriteRefused(
+            f"the equipment record for {common_name!r} was refused by the write guard"
+        )
 
     # Update index (prefer technical_identifier for stability)
     index_key = equipment_data.get("technical_identifier") or common_name
@@ -2057,27 +2112,37 @@ def merge_or_create_equipment(
     # Find matching equipment (canonical identity is the most stable key)
     technical_id = equipment_data.get("technical_identifier", "")
     canonical = equipment_data.get("canonical_name", "")
-    with _FIND_OR_CREATE_LOCK:
-        # chapters run in parallel threads, each with its own index snapshot: see the records
-        # the others created this run, and find + create as ONE step - else two chapters each
-        # created their own "M4 Sherman" (left to the dedup review)
-        _see_created_this_run(equipment_index, equipment_dir)
-        matched_name = _find_matching_equipment(
-            common_name, equipment_index, technical_id, canonical, canonical_only=vessel
-        )
-        if not matched_name:
-            known = set(equipment_index)
-            created = _create_new_equipment(
-                equipment_data,
-                new_mention,
-                equipment_dir,
+    enriched = False
+    while True:
+        with _FIND_OR_CREATE_LOCK:
+            # chapters run in parallel threads, each with its own index snapshot: see the records
+            # the others created this run, and find + create as ONE step - else two chapters each
+            # created their own "M4 Sherman" (left to the dedup review)
+            _see_created_this_run(equipment_index, equipment_dir)
+            matched_name = _find_matching_equipment(
+                common_name,
                 equipment_index,
-                grok_client,
-                enable_enrichment,
+                technical_id,
+                canonical,
+                canonical_only=vessel,
             )
-            for key in set(equipment_index) - known:
-                _CREATED_THIS_RUN[key] = equipment_index[key]
-            return created
+            if matched_name:
+                break
+            if enriched:
+                return _create_and_register(
+                    equipment_data,
+                    new_mention,
+                    equipment_dir,
+                    equipment_index,
+                    grok_client,
+                    enable_enrichment,
+                )
+        # Not found: enrich OUTSIDE the lock (the encyclopedia calls take seconds to minutes and
+        # must not hold up the other chapters), then look again under it - another chapter may
+        # have created the record meanwhile. BatchModeCollecting propagates: nothing is written.
+        _enrich_on_identity(equipment_data, grok_client)
+        canonical = equipment_data.get("canonical_name", "")
+        enriched = True
     return _merge_into_existing(
         equipment_index[matched_name],
         new_mention,
@@ -2085,6 +2150,30 @@ def merge_or_create_equipment(
         matched_name,
         grok_client,
     )
+
+
+def _create_and_register(
+    equipment_data: dict,
+    new_mention: dict,
+    equipment_dir: Path,
+    equipment_index: Dict[str, Path],
+    grok_client: Optional[GrokClient],
+    enable_enrichment: bool,
+) -> Path:
+    """Create the (already enriched) record; the caller holds _FIND_OR_CREATE_LOCK."""
+    known = set(equipment_index)
+    created = _create_new_equipment(
+        equipment_data,
+        new_mention,
+        equipment_dir,
+        equipment_index,
+        grok_client,
+        enable_enrichment,
+        enrich_now=False,
+    )
+    for key in set(equipment_index) - known:
+        _CREATED_THIS_RUN[key] = equipment_index[key]
+    return created
 
 
 def _see_created_this_run(
@@ -3223,7 +3312,13 @@ def _finalize_extraction(
         try:
             generate_equipment_index(output_dir)
         except Exception as e:
-            logger.warning("Failed to generate index: %s", e)
+            observe_error(
+                "equipment",
+                "index_generation_failed",
+                note="equipment/index.json was NOT rebuilt, so new records are missing from it; "
+                "fix the error named here and re-run Phase 2 equipment (or rebuild the index)",
+                error=f"{type(e).__name__}: {e}",
+            )
 
     processed[str(event_file)] = True
     save_processed_registry(output_dir, "equipment", {str(event_file): True})
@@ -3459,14 +3554,25 @@ def _autocreate_minimal_equipment(
             eq_file = output_dir / f"equipment_{equipment_id[-12:]}.json"
         from src.utils.file_lock import write_json_with_lock
 
-        write_json_with_lock(eq_file, record, entity="equipment")
+        if not write_json_with_lock(eq_file, record, entity="equipment"):
+            # refused by the write guard (alerted there): no record, so no index entry and no
+            # EquipmentID for the link to point at; it falls back to the name only
+            return None
         equipment_index[name] = eq_file
         logger.info("  ＋ Auto-created related equipment record: %s", name)
         return equipment_id
     except BatchModeCollecting:
         raise  # batch collect pass: the stub's enrichment is queued; it is created next round
     except Exception as e:  # noqa: BLE001 - best-effort; link falls back to name-only
-        logger.warning("Could not auto-create related equipment '%s': %s", name, e)
+        observe_warn_counted(
+            "equipment",
+            "autocreate_failed",
+            key=(type(e).__name__,),
+            name=name[:60],
+            error=f"{type(e).__name__}: {e}",
+            note="a related-equipment record could not be created, so the link holds the name "
+            "only; fix the error named here and re-run Phase 2 equipment for the book",
+        )
         return None
 
 
@@ -3861,29 +3967,44 @@ def _load_equipment_records(
     return records
 
 
+def _backfill_one(
+    data: Dict[str, Any], rel: Any, records: Dict[str, Any], stubs: set
+) -> bool:
+    """Give the stub ``rel`` names (if it is a still-mentionless one) the mention it was named in.
+    True when stored."""
+    eid = rel.get("EquipmentID") if isinstance(rel, dict) else None
+    if not isinstance(eid, str) or eid not in stubs:
+        return False
+    stub_file, stub = records[eid]
+    if stub.get("event_mentions"):
+        return False
+    src = _relation_source(data.get("event_mentions") or [], rel.get("original_text"))
+    mention = _stub_mention(
+        src, rel.get("original_text"), rel.get("relationship") or ""
+    )
+    if not (mention and _store_stub_mention(stub_file, mention)):
+        return False
+    stub["event_mentions"] = [mention]  # the in-memory copy follows what is stored
+    return True
+
+
 def _backfill_from(data: Dict[str, Any], records: Dict[str, Any], stubs: set) -> int:
     """Give each still-mentionless stub ``data`` relates to the mention it was named in."""
-    from src.utils.file_lock import write_json_with_lock
+    return sum(
+        _backfill_one(data, rel, records, stubs)
+        for rel in data.get("related_equipment") or []
+    )
 
-    repaired = 0
-    for rel in data.get("related_equipment") or []:
-        eid = rel.get("EquipmentID") if isinstance(rel, dict) else None
-        if not isinstance(eid, str) or eid not in stubs:
-            continue
-        if records[eid][1].get("event_mentions"):
-            continue
-        src = _relation_source(
-            data.get("event_mentions") or [], rel.get("original_text")
-        )
-        mention = _stub_mention(
-            src, rel.get("original_text"), rel.get("relationship") or ""
-        )
-        if mention:
-            stub_file, stub = records[eid]
-            stub["event_mentions"] = [mention]
-            write_json_with_lock(stub_file, stub, entity="equipment")
-            repaired += 1
-    return repaired
+
+def _store_stub_mention(stub_file: Path, mention: Dict[str, Any]) -> bool:
+    """Give the stub on disk its mention, under the record's lock (re-read: it may have changed
+    since the directory was loaded; only ``event_mentions`` is set, and only while it is empty).
+    True when stored."""
+    with locked_json(stub_file) as (stub, save):
+        if not stub or stub.get("event_mentions"):
+            return False
+        stub["event_mentions"] = [mention]
+        return bool(save(stub))  # False: refused by the write guard, which alerted
 
 
 def backfill_stub_mentions(equipment_dir: Path) -> int:
@@ -3929,6 +4050,7 @@ def _observe_stub_backfill(records: Dict[str, Any], stubs: set, repaired: int) -
 def generate_equipment_index(equipment_dir: Path) -> None:
     """Generate index.json mapping equipment names to files."""
     index = {}
+    unreadable = set()
 
     for eq_file in equipment_dir.glob("*.json"):
         if eq_file.name in ("index.json", ".processed_events.json"):
@@ -3939,6 +4061,7 @@ def generate_equipment_index(equipment_dir: Path) -> None:
         except (
             Exception
         ) as e:  # noqa: BLE001 - one unreadable record must not stop the rebuild
+            unreadable.add(eq_file.name)
             observe_warn_counted(
                 "equipment",
                 "index_record_skipped",
@@ -3950,7 +4073,10 @@ def generate_equipment_index(equipment_dir: Path) -> None:
             )
 
     # the rebuilt index replaces the old one, under the same lock as every other index writer
-    with locked_json(equipment_dir / "index.json") as (_, save):
+    with locked_json(equipment_dir / "index.json") as (old, save):
+        # a record that could not be read this time keeps the entries it had (they are not lost
+        # because the file is unreadable now)
+        index.update({k: v for k, v in old.items() if v in unreadable})
         save(dict(sorted(index.items())))
 
     logger.info("Generated index with %d equipment entries", len(index))

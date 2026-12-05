@@ -23,7 +23,7 @@ from src.json_schemas import CASUALTY_ITEM_SCHEMA
 from src.utils.entity_records import is_record_file
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe, observe_error, observe_warn
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +140,7 @@ def extract_casualties(
                 _observe_build_failed(chapter, sub_event_id, casualty_data, e)
 
     # Save casualties: each statement once
-    _save_new(casualties, casualties_dir)
+    unsaved = _save_new(casualties, casualties_dir)
 
     # #7 PATTERN-8: casualties had NO yield rollup, so a {}-batch -> [] (a dropped/empty extraction)
     # was invisible. Emit a canonical produced-count rollup so the per-event yield is always a loud,
@@ -150,7 +150,30 @@ def extract_casualties(
     # the answered chunks are saved above; a dropped chunk raises so the caller does not mark the
     # event processed for casualties (the next run retries it)
     raise_if_dropped(asked, "casualties", event_file.name)
+    _raise_if_unsaved(unsaved, event_file)
     return casualties
+
+
+def _raise_if_unsaved(unsaved: int, event_file: Path) -> None:
+    """A casualty that was not saved must not leave its event marked processed: raise (alerted),
+    so the next run extracts the event again."""
+    if not unsaved:
+        return
+    from src.utils.chunked_extract import ChunksDropped
+
+    observe_error(
+        "casualties",
+        "save_failed",
+        note=f"{unsaved} casualty record(s) of {event_file.name} were NOT saved (the schema "
+        "guard refused them, see the update_refused/BLOCKED lines, or the write failed), so the "
+        "event is not marked processed for casualties; fix the cause and re-run Phase 2",
+        unsaved=unsaved,
+        event_file=event_file.name,
+    )
+    raise ChunksDropped(
+        f"{unsaved} casualty record(s) of {event_file.name} were not saved; "
+        "the event is not marked processed for it"
+    )
 
 
 def _ask_casualties(
@@ -194,20 +217,35 @@ def _ask_casualties(
     return carry_dropped(found, windows.attribute_found(found, wev, real, "casualties"))
 
 
-def _save_new(casualties: List[Dict[str, Any]], casualties_dir: Path) -> None:
+def _save_new(casualties: List[Dict[str, Any]], casualties_dir: Path) -> int:
     """Save each casualty statement once (entity_records.mention_identity - the ONE statement
-    rule): a re-run of a chapter used to write every casualty again under a new id."""
+    rule): a re-run of a chapter used to write every casualty again under a new id. Returns how
+    many were NOT saved (a refused or failed write; a statement is only remembered once saved).
+    """
     seen = _existing_statements(casualties_dir)
+    unsaved = 0
     for casualty in casualties:
         key = _casualty_statement(casualty)
         if key in seen:
             continue
         try:
-            _save_casualty(casualty, casualties_dir)
-            seen.add(key)
+            if _save_casualty(casualty, casualties_dir):
+                seen.add(key)
+            else:
+                unsaved += 1
         except Exception as e:
+            unsaved += 1
             casualty_id = casualty.get("CasualtyID", "unknown")
-            logger.error("Failed to save casualty %s: %s", casualty_id, e)
+            observe_warn_counted(
+                "casualties",
+                "save_exception",
+                key=(type(e).__name__,),
+                note="a casualty record could not be written (see err); the event is not "
+                "marked processed, so fix the cause and re-run Phase 2",
+                casualty_id=str(casualty_id)[:40],
+                err=type(e).__name__,
+            )
+    return unsaved
 
 
 def _casualty_statement(casualty: Dict[str, Any]) -> tuple:
@@ -1197,8 +1235,8 @@ def _find_person_id(name: str, index: Dict[str, str]) -> Optional[str]:
     return index.get(name.lower())
 
 
-def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
-    """Save casualty to JSON file."""
+def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> bool:
+    """Save casualty to JSON file. False when the write guard refused it (alerted)."""
     casualty_id = casualty["CasualtyID"]
     # 'type' is UNTRUSTED LLM output used in the filename ({type}_{id}.json) — clamp it to the schema
     # enum so neither a traversal payload nor a junk value reaches the path, then sanitize+contain.
@@ -1239,6 +1277,7 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
 
     if write_json_with_lock(filepath, casualty):
         logger.info("Saved casualty: %s", filename)
+        return True
     else:
         # The write guard (schema-invalid) rejected it. Previously this return was IGNORED, so a
         # rejected casualty vanished with NO signal (silent data loss — the anti-swallow violation;
@@ -1252,3 +1291,4 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
             ctype=casualty_type,
             reason="schema_guard_rejected",
         )
+        return False

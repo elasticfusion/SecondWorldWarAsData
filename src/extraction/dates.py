@@ -9,7 +9,11 @@ from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.extraction._entity_common import load_book_metadata, load_json_index
+from src.extraction._entity_common import (
+    load_book_metadata,
+    load_json_index,
+    persist_index,
+)
 from src.extraction.starvation_signal import note_empty_fulltext_skip
 from src.grok_client import GrokClient
 from src.utils.entity_records import add_event_mention
@@ -267,10 +271,15 @@ def make_date_record(
     return record
 
 
+class DateRecordRefused(RuntimeError):
+    """The write guard refused a new date record: nothing was written or indexed."""
+
+
 def _find_or_create_date(
     mention: Dict[str, Any], dates_dir: Path, index: Dict[str, str]
 ) -> Path:
-    """Find existing date file or create new one."""
+    """Find existing date file or create new one. Raises ``DateRecordRefused`` (a RuntimeError)
+    when the schema guard refuses the new record."""
     date_start = mention.get("date_start", "")
     time_start = mention.get("time_start")
 
@@ -326,7 +335,12 @@ def _find_or_create_date(
     # Initialize date file
     date_data = make_date_record(mention, date_id)
 
-    write_json_with_lock(date_file, date_data)
+    if not write_json_with_lock(date_file, date_data):
+        # the schema guard refused the record (alerted centrally as update_refused): it is NOT
+        # indexed, and the caller must not link a mention to a file that does not exist
+        raise DateRecordRefused(
+            f"date record for {date_start!r} was refused by its schema"
+        )
 
     # Update index
     index[date_key] = filename
@@ -421,7 +435,10 @@ def _extract_dates_for_sub_event(
             # Process each date mention
             count = 0
             for mention in date_dict.get("Date_Mentions", []):
-                date_file = _find_or_create_date(mention, dates_dir, index)
+                try:
+                    date_file = _find_or_create_date(mention, dates_dir, index)
+                except DateRecordRefused:
+                    continue  # alerted centrally (update_refused); not indexed, not counted
                 _add_event_mention(
                     date_file,
                     mention,
@@ -489,6 +506,7 @@ def extract_dates(
 
     # Load index
     index = load_json_index(dates_dir / "index.json")
+    index_base = dict(index)  # persist_index writes only what this run adds or changes
 
     with open(event_file, "r", encoding="utf-8") as f:
         event_data = json.load(f)
@@ -527,7 +545,7 @@ def extract_dates(
 
     # Save index
     index_file = dates_dir / "index.json"
-    write_json_with_lock(index_file, index)
+    persist_index(index_file, index, base=index_base)
 
     logger.info("Updated %d date mentions in central repository", dates_updated)
     logger.info(

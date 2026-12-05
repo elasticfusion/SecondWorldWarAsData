@@ -1,5 +1,6 @@
 """Enrich places with hierarchy and historical names via Grok + Wikipedia fallback."""
 
+import copy
 import json
 import logging
 import threading
@@ -10,9 +11,8 @@ import requests
 
 from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
-from src.schemas import inject_metadata
+from src.utils.record_delta import persist_delta
 from src.utils.clock import utc_today_iso
-from src.utils.file_lock import write_json_with_lock
 from src.utils.http_pool import BROWSER_HEADERS
 from src.utils.observe import observe_warn_counted
 
@@ -788,10 +788,17 @@ def repair_legacy_hierarchy(data: dict, dry_run: bool = False) -> bool:
     return bool(outcomes)
 
 
-def _write_repaired(place_file: Path, data: dict) -> bool:
+def _commit_place(place_file: Path, base: dict, data: dict) -> bool:
+    """Save only what this step changed in ``data`` (vs ``base``, the snapshot it started from)
+    into the record on disk, re-read under the lock, so a concurrent writer's fields survive the
+    Grok/Wikipedia calls between the read and this write. False = not written (the guard alerts).
+    """
+    return persist_delta(place_file, base, data, "places", entity="places")
+
+
+def _write_repaired(place_file: Path, base: dict, data: dict) -> bool:
     """Write the legacy-repaired record through the normal write path (the S3 sync uploads it)."""
-    inject_metadata(data, entity="places")
-    if write_json_with_lock(place_file, data, entity="places"):
+    if _commit_place(place_file, base, data):
         return True
     observe_warn_counted(
         "places",
@@ -804,9 +811,12 @@ def _write_repaired(place_file: Path, data: dict) -> bool:
     return False
 
 
-def _repair_and_persist(place_file: Path, data: dict) -> None:
+def _repair_and_persist(place_file: Path, data: dict) -> bool:
+    """Repair ``data`` in place and persist the repair. False when the repair is not on disk."""
+    base = copy.deepcopy(data)
     if repair_legacy_hierarchy(data):
-        _write_repaired(place_file, data)
+        return _write_repaired(place_file, base, data)
+    return True
 
 
 def _alias_names(place: dict) -> str:
@@ -913,6 +923,17 @@ def _place_needs_work(place_file: Path) -> bool:
     return True
 
 
+def _stale_or_new(data: dict, name: str) -> bool:
+    """False when a fresh not_found stamp says this place was searched recently."""
+    if data.get("enrichment_status") != "not_found":
+        return True
+    if not should_re_search(data):
+        logger.debug("Previously searched, not found: %s", name)
+        return False
+    logger.info("Re-searching (stale not_found): %s", name)
+    return True
+
+
 def enrich_place(place_file: Path, grok_client: GrokClient) -> bool:
     """Enrich a single place file. Returns True if enriched."""
     try:
@@ -931,16 +952,16 @@ def enrich_place(place_file: Path, grok_client: GrokClient) -> bool:
 
     # persisted now: the repair is once per record even if Grok is not asked or errors
     _repair_and_persist(place_file, data)
+    base = copy.deepcopy(
+        data
+    )  # what is on disk now; the final write applies only the diff
 
     name = data.get("current_name") or data.get("name", "")
     if not name or not _needs_enrichment(data):
         return False
 
-    if data.get("enrichment_status") == "not_found":
-        if not should_re_search(data):
-            logger.debug("Previously searched, not found: %s", name)
-            return False
-        logger.info("Re-searching (stale not_found): %s", name)
+    if not _stale_or_new(data, name):
+        return False
 
     logger.info("Enriching place: %s", name)
     try:
@@ -950,8 +971,10 @@ def enrich_place(place_file: Path, grok_client: GrokClient) -> bool:
     status = _stamp_place_status(data, name, changed, errored)
     if status is False:
         return False
-    inject_metadata(data, entity="places")
-    write_json_with_lock(place_file, data, entity="places")
+    if not _commit_place(place_file, base, data):
+        return (
+            False  # refused (alerted by the guard) or gone: not enriched, not counted
+        )
     if changed:
         logger.info("  ✓ Enriched %s", name)
     return changed

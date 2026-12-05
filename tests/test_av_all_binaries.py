@@ -155,7 +155,11 @@ class _S3:
 
     def head_object(self, Bucket, Key):
         if Key not in self.present:
-            raise KeyError(Key)
+            err = KeyError(Key)
+            err.response = {
+                "Error": {"Code": "404"}
+            }  # what S3 answers for a missing key
+            raise err
 
 
 def _storage(monkeypatch, s3, prefix=""):

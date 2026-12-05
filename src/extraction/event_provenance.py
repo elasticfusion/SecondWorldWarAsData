@@ -97,10 +97,13 @@ def _apply_sid(event: Dict[str, Any], sid: str) -> bool:
 
 
 def _stamp_one_event(event_file: Path, index: Dict[str, str]) -> bool:
-    """Stamp SourceSectionID onto one content event + its sub-events. Returns True if changed.
+    """Stamp SourceSectionID onto one content event + its sub-events. Returns True if changed AND
+    saved (False when nothing changed or the write guard refused the save).
 
     Resolves the owning SourceSectionID via the event's own EventID. Fail-safe: leaves the field
-    untouched if the EventID is unknown to the index. Never raises into the caller.
+    untouched if the EventID is unknown to the index. The stamp is applied to the event as it is
+    UNDER the file lock (a concurrent writer's update to the event is kept), never to the copy
+    read first.
     """
     data, event = _load_event(event_file)
     if event is None:
@@ -109,17 +112,24 @@ def _stamp_one_event(event_file: Path, index: Dict[str, str]) -> bool:
     sid = index.get(eid) if isinstance(eid, str) else None
     if not sid:
         return False
-    if _apply_sid(event, sid):
-        _write_event(event_file, data)
-        return True
-    return False
+    if not _apply_sid(event, sid):
+        return False
+    return _write_event(event_file, sid)
 
 
-def _write_event(event_file: Path, data: Dict[str, Any]) -> None:
-    """Persist the event via the central guarded writer (schema-validated)."""
-    from src.utils.file_lock import write_json_with_lock
+def _write_event(event_file: Path, sid: str) -> bool:
+    """Stamp ``sid`` onto the event as it is now, under the file lock, via the central guarded
+    writer (schema-validated). False when nothing was saved (the guard's refusal is alerted by
+    ``locked_json``)."""
+    from src.utils.file_lock import locked_json
 
-    write_json_with_lock(event_file, data, entity="events")
+    with locked_json(event_file) as (data, save):
+        event = data.get("Event") if isinstance(data, dict) else None
+        if not isinstance(event, dict):
+            return False  # replaced by something unusable since the first read
+        if not _apply_sid(event, sid):
+            return False  # a concurrent writer already stamped it
+        return bool(save(data))
 
 
 def stamp_event_source_sections(out: Path) -> int:
@@ -141,8 +151,18 @@ def stamp_event_source_sections(out: Path) -> int:
         # sub-events that entities are extracted from, so their chain must reach the section too
         for ef in (Path(out) / "content").rglob("*-event.json"):
             scanned += 1
-            if _stamp_one_event(ef, index):
-                stamped += 1
+            try:
+                if _stamp_one_event(ef, index):
+                    stamped += 1
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - one bad event must not skip the rest
+                _prov_failed(
+                    "stamp_event",
+                    e,
+                    "an event could not be stamped with its source section (the others were); "
+                    "fix the error for the event file and re-run the stamping step",
+                )
     except Exception as e:  # noqa: BLE001 - stamping must never crash the phase
         _prov_failed(
             "stamp_walk",

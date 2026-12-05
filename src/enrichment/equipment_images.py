@@ -501,15 +501,80 @@ def _load_record(f: Path, counts: Dict[str, int]) -> Optional[Dict[str, Any]]:
     return rec if "EquipmentID" in rec else None
 
 
+def _image_key(img: Any) -> str:
+    """What names an image across copies of a record: its URL (else its whole content)."""
+    if isinstance(img, dict) and img.get("url"):
+        return str(img["url"])
+    return json.dumps(img, sort_keys=True, default=str)
+
+
+def _merged_images(stored: list, old: Dict[str, Any], new: Dict[str, Any]) -> list:
+    """``stored`` with the step's changes (``old`` -> ``new``, both keyed by _image_key) applied."""
+    kept = []
+    for img in stored:
+        k = _image_key(img)
+        if k in old and k not in new:
+            continue  # this step removed it
+        changed = k in new and new[k] != old.get(k)
+        kept.append(new[k] if changed else img)
+    seen = {_image_key(i) for i in kept}
+    return kept + [i for k, i in new.items() if k not in old and k not in seen]
+
+
+def _apply_image_changes(
+    fresh: Dict[str, Any], before: Dict[str, Any], after: Dict[str, Any]
+) -> None:
+    """Put this step's changes to ``images`` onto the stored list: an image it changed or added is
+    set, one it removed is removed, every other image (e.g. one another writer attached while the
+    vision calls ran) is left as stored."""
+    old = {_image_key(i): i for i in before.get("images") or []}
+    new = {_image_key(i): i for i in after.get("images") or []}
+    kept = _merged_images(list(fresh.get("images") or []), old, new)
+    if kept or "images" in after:
+        fresh["images"] = kept
+    else:
+        fresh.pop("images", None)
+
+
+def _apply_changes(
+    fresh: Dict[str, Any], before: Dict[str, Any], after: Dict[str, Any]
+) -> None:
+    """Set on ``fresh`` only what this step changed between ``before`` and ``after``."""
+    for key in set(before) | set(after):
+        if before.get(key) == after.get(key) and (key in before) == (key in after):
+            continue
+        if key == "images":
+            _apply_image_changes(fresh, before, after)
+        elif key in after:
+            fresh[key] = after[key]
+        else:
+            fresh.pop(key, None)
+
+
+def _store_changes(f: Path, before: Dict[str, Any], after: Dict[str, Any]) -> bool:
+    """Write this step's changes into the stored record under its lock (re-read: the vision calls
+    took minutes, and another writer may have changed the record since it was loaded). False when
+    the record is gone or the write guard refused it (that one alerted)."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(f) as (fresh, save):
+        if not fresh or fresh.get("EquipmentID") != after.get("EquipmentID"):
+            return False  # removed or replaced (a dedup merge) while we worked
+        _apply_changes(fresh, before, after)
+        return bool(save(fresh))
+
+
 def _process_file(
     f: Path, grok_client, images_per_record: int, counts: Dict[str, int]
 ) -> None:
+    import copy
+
     from src.grok_client import BatchModeCollecting
-    from src.utils.file_lock import write_json_with_lock
 
     rec = _load_record(f, counts)
     if rec is None:
         return
+    before = copy.deepcopy(rec)
     counts["records"] += 1
     try:
         changed = _process(rec, grok_client, images_per_record, counts)
@@ -524,5 +589,5 @@ def _process_file(
         )
         counts["undecided"] += 1
         return
-    if changed and not write_json_with_lock(f, rec, entity="equipment"):
+    if changed and not _store_changes(f, before, rec):
         counts["write_failed"] += 1

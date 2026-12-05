@@ -287,7 +287,9 @@ def test_openserp_drivers_search_every_entity_then_raise_once(
     monkeypatch.setattr(
         oe, "_search_entity", lambda *a, **k: searched.append(a[3]) or _raise()
     )
-    monkeypatch.setattr(oe, "write_json_with_lock", lambda *a, **k: written.append(a))
+    monkeypatch.setattr(
+        "src.utils.record_delta.persist_delta", lambda *a, **k: written.append(a)
+    )
     with pytest.raises(BatchModeCollecting):
         getattr(oe, driver)(tmp_path, "http://o", Q())
     assert len(searched) == 3 and written == []  # all visited, none stamped or written

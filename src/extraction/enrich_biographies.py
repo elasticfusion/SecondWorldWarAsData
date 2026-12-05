@@ -6,6 +6,7 @@ after person extraction. Follows references for deeper enrichment.
 Validates source URLs by fetching content and verifying relevance via Grok.
 """
 
+import copy
 import json
 import logging
 import threading
@@ -16,8 +17,9 @@ import requests
 
 from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
-from src.utils.clock import utc_today_iso
 from src.extraction._entity_common import load_json_index
+from src.utils.record_delta import persist_delta
+from src.utils.clock import utc_today_iso
 from src.utils.entity_records import is_record_file, load_record
 from src.utils.find_queue import FindNotStored
 from src.utils.http_pool import BROWSER_HEADERS
@@ -167,9 +169,9 @@ class _SerializedStorage:
         with self._locked(path):
             self._inner.write_bytes(path, data)
 
-    def write_json(self, path: str, data) -> None:
+    def write_json(self, path: str, data) -> bool:
         with self._locked(path):
-            self._inner.write_json(path, data)
+            return self._inner.write_json(path, data)
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -1321,6 +1323,9 @@ def enrich_person_biography(
         return False
 
     person_data, person_name, bio_profile = loaded
+    base = copy.deepcopy(
+        person_data
+    )  # what is on disk now; the final write applies the diff
     logger.info("Enriching: %s", person_name)
 
     try:
@@ -1345,9 +1350,9 @@ def enrich_person_biography(
         logger.info("  No new data found")
         person_data["enrichment_status"] = "not_found"
         person_data["last_enrichment_search"] = utc_today_iso()
-        from src.utils.file_lock import write_json_with_lock
-
-        write_json_with_lock(person_file, person_data, entity="people")
+        persist_delta(
+            person_file, base, person_data, "people", entity="people"
+        )  # refusal: guard alerts
         return False
 
     person_data["biographical_profile"] = bio_profile
@@ -1383,17 +1388,8 @@ def enrich_person_biography(
         )
         return False
 
-    from src.utils.file_lock import write_json_with_lock
-
-    if write_json_with_lock(person_file, person_data, entity="people") is False:
-        observe_error(
-            "biographies",
-            "write_blocked",
-            note="the schema guard blocked the enriched person record (see the BLOCKED line "
-            "above), so it is NOT saved; fix the cause and re-run Phase 3 biography enrichment",
-            file=getattr(person_file, "name", str(person_file)),
-        )
-        return False
+    if not persist_delta(person_file, base, person_data, "people", entity="people"):
+        return False  # refused (the guard alerted) or gone: not saved, not counted
     logger.info("  ✅ Enriched %s", person_name)
     return True
 
@@ -1628,18 +1624,10 @@ def _find_group_file(
     return None
 
 
-def _add_member_to_group(
-    group_file: Path, person_id: str, person_name: str, unit: Dict[str, Any]
-) -> bool:
-    """Add person as member to a group file. Returns True if added."""
-    group_data = load_record(group_file, "enrich_biographies")  # corrupt: alerted once
-    if group_data is None:
-        return False
-
-    members = group_data.setdefault("members", [])
-    if any(m.get("PersonID") == person_id for m in members):
-        return False
-
+def _member_entry(
+    person_id: str, person_name: str, unit: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The group-side member entry for a person (civilian memberships keep their provenance)."""
     member = {
         "PersonID": person_id,
         "name": person_name,
@@ -1657,22 +1645,29 @@ def _add_member_to_group(
     # A date-unverified membership is lower confidence on the group side.
     if unit.get("date_verified") is False and unit.get("implied_from_title"):
         member["confidence"] = 0.3
-    members.append(member)
+    return member
 
-    from src.utils.file_lock import write_json_with_lock
 
-    if write_json_with_lock(group_file, group_data, entity="people_groups") is False:
-        observe_warn_counted(
-            "biographies",
-            "member_link_blocked",
-            key=(group_file.name,),
-            note="the schema guard blocked a group write (see the BLOCKED line above), so the "
-            "person was NOT linked to this group; fix the group record and re-run Phase 3 "
-            "biography enrichment",
-            file=group_file.name,
-        )
+def _add_member_to_group(
+    group_file: Path, person_id: str, person_name: str, unit: Dict[str, Any]
+) -> bool:
+    """Add person as member to a group file. Returns True if added.
+
+    The read, the membership check and the write all happen under one ``locked_json`` (no slow
+    call between them), so a concurrent member add or enrichment of the group is not lost. A
+    refused write is alerted once by the guard; here it only means "not linked"."""
+    from src.utils.file_lock import locked_json
+
+    if load_record(group_file, "enrich_biographies") is None:  # corrupt: alerted once
         return False
-    return True
+    with locked_json(group_file) as (group_data, save):
+        if not isinstance(group_data, dict) or not group_data:
+            return False
+        members = group_data.setdefault("members", [])
+        if any(m.get("PersonID") == person_id for m in members):
+            return False
+        members.append(_member_entry(person_id, person_name, unit))
+        return bool(save(group_data))
 
 
 def _link_person_to_groups(

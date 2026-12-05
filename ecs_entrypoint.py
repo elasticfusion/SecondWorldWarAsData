@@ -5833,6 +5833,71 @@ def _final_sync(phase_script: str = ""):
         _final_sync_phase23(phase_script)
 
 
+def _upload_merge_backups() -> bool:
+    """Upload the pipeline's merge undo material (``src.dedup.merge``: WORKDIR/dedup/backups) to
+    S3 ``dedup/backups/`` (versioned, kept forever). True when there is none or all went up;
+    False (alerted) when the upload failed: the merged-away deletes must then wait."""
+    d = WORKDIR / "dedup" / "backups"
+    if not d.exists():
+        return True
+    try:
+        n, _ = s3_sync_up(d, "dedup/backups")
+    except Exception as e:  # noqa: BLE001 - alerted; the caller defers the deletes
+        observe_error(
+            "s3",
+            "merge_backup_upload_failed",
+            reason=type(e).__name__,
+            note="The merge undo backups did not reach S3, so the merged-away records were "
+            "NOT deleted from S3 (they stay there as duplicates). Check the task role's "
+            "s3:PutObject on dedup/backups/ and the bucket, then re-run the phase for the book: "
+            "it downloads the records again, and the sync that uploads the backups deletes them",
+        )
+        return False
+    if n:
+        logger.info("Final sync: uploaded %d merge backup files", n)
+    return True
+
+
+def _alert_merged_delete_deferred(
+    removed: set, lock_failed: bool, backups_ok: bool
+) -> None:
+    """Say the merged-away S3 deletes of this sync were skipped.
+
+    A record-lock timeout is alerted by the lock itself (``record_lock.timeout``) and the task
+    then fails (RecordLockTimeout), so the retry redoes the merge and deletes: only an OBSERV
+    info line here. When just the backup upload failed nothing raises and there is NO retry;
+    ``_upload_merge_backups`` alerted with the action (it names the cause), so this adds no
+    second alert. The records stay in S3 until a sync whose backup upload works deletes them:
+    the in-memory tracking dies with this task, so that needs the phase re-run for the book
+    (it downloads the records again, merges again and deletes)."""
+    pending = {
+        k for k in (set(_deleted_keys) | set(removed)) if _deletable_record_key(k)
+    }
+    if not pending:
+        return
+    logger.info(
+        "OBSERV s3.merged_delete_deferred status=ok count=%d lock_failed=%s backups_ok=%s "
+        "book=%s (%s)",
+        len(pending),
+        lock_failed,
+        backups_ok,
+        os.environ.get("BOOK_NAME", ""),
+        (
+            "deleted by the retry of this task"
+            if lock_failed
+            else "deleted by the next phase run for the book whose backup upload works"
+        ),
+    )
+
+
+def _delete_unless_deferred(removed: set, lock_failed: bool, backups_ok: bool) -> None:
+    """The merged-away S3 deletes, or (an upload failed) the alert that they wait."""
+    if lock_failed or not backups_ok:
+        _alert_merged_delete_deferred(removed, lock_failed, backups_ok)
+    else:
+        _delete_merged_from_s3(removed)
+
+
 def _final_sync_phase23(phase_script: str) -> None:
     """Phase 2/3 final sync: only the entity subdirs (not the book dirs with parsed/event files),
     the artifacts, the diagnostics cache, the S3 deletes of removed records, the manifest.
@@ -5878,11 +5943,14 @@ def _final_sync_phase23(phase_script: str) -> None:
             logger.info("Final sync: uploaded %d artifact files", n_art)
 
     _sync_diagnostics_cache()
+    backups_ok = _upload_merge_backups()
 
     # Delete merged/removed records from S3 (task 1.5): the ones tracked in this process
     # and every downloaded record the phase removed locally (a dedup merge, a narrative
-    # note moved out of bibliography/, a shard folded in)
-    _delete_merged_from_s3(removed)
+    # note moved out of bibliography/, a shard folded in). NOT when an upload failed on a
+    # record lock (the merge winner may be the one not uploaded: S3 would lose the loser and
+    # keep the winner without the merged data) or the undo backups did not reach S3.
+    _delete_unless_deferred(removed, bool(lock_failed), backups_ok)
 
     # Write manifest to DynamoDB so next phase only downloads changed files
     if all_uploaded and "phase2" in phase_script:

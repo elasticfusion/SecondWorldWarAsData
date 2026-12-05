@@ -29,7 +29,7 @@ class FakeS3:
         self.objs.pop(Key, None)
 
     def head_object(self, Bucket, Key):
-        return {"Metadata": {}}
+        return {"Metadata": {}, "ContentLength": len(self.objs.get(Key, b""))}
 
 
 class MockScanner:
@@ -170,7 +170,10 @@ class IdentityS3:
     def head_object(self, Bucket, Key):
         if Key not in self.objs:
             return {"Metadata": {}}  # deleted -> no identity (the bug would hit this)
-        return {"Metadata": self.meta.get(Key, {})}
+        return {
+            "Metadata": self.meta.get(Key, {}),
+            "ContentLength": len(self.objs[Key]),
+        }
 
 
 def test_infected_freeze_receives_identity_captured_before_delete(monkeypatch):

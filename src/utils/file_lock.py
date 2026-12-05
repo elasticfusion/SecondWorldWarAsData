@@ -101,19 +101,9 @@ def _guarded_save(filepath: Path, new_data: Any) -> bool:
     batch_parallel) previously called only _annotate_semantic_flags here, bypassing validation so a
     merge that dropped a required field was persisted unguarded."""
     if not _validate_entity(filepath, new_data):
-        from src.utils.observe import observe_error
-
         # loud HERE, whatever the caller does with False (most read-modify-write callers ignore
         # it): the record keeps its previous content and this update is lost
-        observe_error(
-            "locked_json",
-            "update_refused",
-            entity=filepath.parent.name,
-            file=filepath.name,
-            note="An update to a stored record was refused by the write guard, so the record "
-            "keeps its previous content and this update is lost. The BLOCKED line just before "
-            "names the field; fix the writer, then re-run the step",
-        )
+        _alert_refused("locked_json", filepath)
         return False
     # Stamp metadata ONLY for a KNOWN entity record (a non-entity bookkeeping/index file must
     # round-trip unchanged — the pre-guard save() never stamped). _resolve_entity_type returns the
@@ -527,6 +517,61 @@ def _prepare_record(entity_type: str, filepath: Path, data: Dict[str, Any]) -> N
         _advisory_failed("result_dedup", entity_type, e)
 
 
+_refusal = (
+    threading.local()
+)  # this thread's latest guard refusal: (reason, already_alerted)
+_refusal_alerted: set = (
+    set()
+)  # (entity, reason) already sent as an observe_error this process
+
+
+def _note_refusal(reason: str, alerted: bool = False) -> None:
+    """Remember why the guard just refused a record, for the caller's single `_alert_refused`.
+    ``alerted``: the refusing check already raised its own alert (guard_failed)."""
+    _refusal.value = (reason, alerted)
+
+
+def _alert_refused(scope: str, filepath: Path, entity: Optional[str] = None) -> None:
+    """The ONE alert for a record the write guard refused (write_json_with_lock and locked_json's
+    save share it, so a refusal is never alerted twice). Every refusal is a counted warning keyed
+    (entity, reason); the FIRST of each (entity, reason) per process is also an observe_error
+    (SNS/Slack; observe_error is itself limited to one per scope.event per window and a global
+    cap, so a 1000-record cluster is a handful of messages, and the count rides on the warning).
+    """
+    from src.utils.observe import _safe, observe_error, observe_warn_counted
+
+    reason, alerted = getattr(_refusal, "value", ("unknown", False))
+    _refusal.value = ("unknown", False)
+    entity = entity or _resolve_entity_type(filepath)
+    reason = _safe(reason, 160)
+    note = (
+        f"the record was NOT written: fix the producer of {_safe(entity, 60)} records (the "
+        "schema error names the field) and re-run the step for the book"
+    )
+    if alerted:
+        return  # the refusing check (guard_failed) already alerted with its own fix
+    observe_warn_counted(
+        scope,
+        "update_refused_count",
+        key=(entity, reason),
+        note=note,
+        entity=entity,
+        reason=reason,
+    )
+    with _file_locks_guard:
+        first = (entity, reason) not in _refusal_alerted
+        _refusal_alerted.add((entity, reason))
+    if first:
+        observe_error(
+            scope,
+            "update_refused",
+            entity=entity,
+            file=filepath.name,
+            reason=reason,
+            note=note,
+        )
+
+
 def _validate_entity(
     filepath: Path, data: Dict[str, Any], record_stats: bool = True
 ) -> bool:
@@ -542,12 +587,14 @@ def _validate_entity(
     ``record_stats``: when False, outcomes are NOT fed to the validation-stats catcher — used by
     pre-write checks so the subsequent real write is the single recording point (no double-count).
     """
+    _refusal.value = ("unknown", False)
     if _is_non_entity_file(filepath):
         return True
     entity_type = _resolve_entity_type(filepath)
     _prepare_record(entity_type, filepath, data)
     schema = _schema_for_entity(entity_type, filepath)
     if schema is _GUARD_BROKEN:
+        _note_refusal("guard_failed", alerted=True)
         if record_stats:
             _record_stat(entity_type, "block", "guard_failed", "unknown")
         return False
@@ -572,6 +619,7 @@ def _validate_entity(
 
     status, target = _version_status(data, entity_type, filepath)
     if status == "guard_failed":
+        _note_refusal("guard_failed", alerted=True)
         if record_stats:
             _record_stat(entity_type, "block", "guard_failed", "unknown")
         return False
@@ -803,6 +851,7 @@ def _run_schema_validation(
         Exception
     ) as e:  # noqa: BLE001 - the validator itself failed: refuse, never allow unchecked
         _guard_failed("validate", entity_type, filepath, e)
+        _note_refusal("guard_failed", alerted=True)
         if record_stats:
             _record_stat(entity_type, "block", "guard_failed", status)
         return False
@@ -826,6 +875,7 @@ def _bibliography_alt_title_ok(
                 entity_type,
                 filepath.name,
             )
+            _note_refusal("const at alt_title")
             if record_stats:
                 _record_stat(entity_type, "block", "const", status)
             return False
@@ -877,6 +927,7 @@ def _handle_schema_validation_error(
         filepath.name,
         _safe(reason, 300),
     )
+    _note_refusal(reason)
     if record_stats:
         _record_stat(entity_type, "block", str(e.validator), status)
     return False
@@ -902,7 +953,9 @@ def write_json_with_lock(
     # that logic (an old record would be judged against current and wrongly blocked). Only after
     # the guard approves do we stamp the current version + last-updated.
     if not _validate_entity(filepath, data):
-        # Schema-invalid record — do NOT persist it (guard logged the reason).
+        # Schema-invalid record — do NOT persist it. Most of the ~80 callers ignore this False,
+        # so the refusal is alerted HERE, once, for all of them.
+        _alert_refused("write_json", filepath)
         return False
     stamp = _stamp_entity(filepath, entity)
     if stamp:
@@ -917,6 +970,20 @@ def write_json_with_lock(
     with _exclusive(filepath):
         _atomic_write_json(filepath, data)
     return True
+
+
+class WriteRefused(RuntimeError):
+    """The write guard refused a record (already alerted centrally as write_json.update_refused)."""
+
+
+def write_json_or_raise(
+    filepath: Path, data: Dict[str, Any], entity: Optional[str] = None
+) -> None:
+    """write_json_with_lock for callers with no sensible way to continue after a refusal (report /
+    crosswalk / row files): a refused record raises WriteRefused instead of vanishing silently.
+    """
+    if not write_json_with_lock(filepath, data, entity=entity):
+        raise WriteRefused(f"write guard refused {filepath.name}; nothing was written")
 
 
 _MIN_FREE_BYTES = 50 * 1024 * 1024
@@ -970,6 +1037,8 @@ def guard_parsed_content(name: str, data: Dict[str, Any]) -> bool:
             "BLOCKED invalid parsed output (%s): %s at %s", name, e.validator, loc
         )
         _record_stat("parsed", "block", str(e.validator), "ok")
+        _note_refusal(f"{e.validator} at {loc}")
+        _alert_refused("write_json", Path(name), entity="parsed")
         return False
     except Exception as e:  # noqa: BLE001 - the guard could not check: refuse
         _guard_failed("parsed_validate", "parsed", Path(name), e)

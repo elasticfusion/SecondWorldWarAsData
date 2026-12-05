@@ -356,8 +356,8 @@ def test_the_step_counts_retries_outages_and_alerts_refusals(
     monkeypatch.setattr(ed, "_bucket", lambda: (object(), "data"))
     written = {}
     monkeypatch.setattr(
-        "src.utils.file_lock.write_json_with_lock",
-        lambda f, d, entity: written.__setitem__(Path(f).name, d) or True,
+        "src.utils.record_delta.persist_delta",
+        lambda f, before, d, scope: written.__setitem__(Path(f).name, d) or True,
     )
     with mock.patch("src.utils.observe.observe_error") as err:
         assert ed.run(tmp_path, {}) == 0
@@ -478,9 +478,7 @@ def test_at_most_a_set_number_of_downloads_start_in_a_run(tmp_path, monkeypatch)
     done = []
     monkeypatch.setattr(ed, "_attempt", lambda e, c, s, b: done.append(1) or "ingested")
     monkeypatch.setattr(ed, "_bucket", lambda: (object(), "data"))
-    monkeypatch.setattr(
-        "src.utils.file_lock.write_json_with_lock", lambda *a, **k: True
-    )
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", lambda *a, **k: True)
     ed.run(tmp_path, {})
     assert len(done) == 2
 
@@ -561,9 +559,7 @@ def test_a_failing_record_does_not_stop_the_others(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ed, "download_one", one)
     monkeypatch.setattr(ed, "_bucket", lambda: (object(), "data"))
-    monkeypatch.setattr(
-        "src.utils.file_lock.write_json_with_lock", lambda *a, **k: True
-    )
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", lambda *a, **k: True)
     with mock.patch("src.utils.observe.observe_error") as err:
         ed.run(tmp_path, {})
     assert len(calls) == 2 and err.call_args_list[0].args[:2] == (

@@ -485,7 +485,8 @@ def _refresh(force: bool) -> int:
     else:  # unchanged: the copies are the same, their fetch times are today's
         manifest.update(sources=sources, psl=new_psl)
     manifest["attempted_at"] = utc_now_iso()
-    store.write_json("manifest.json", manifest)  # last: it names the index
+    if store.write_json("manifest.json", manifest) is False:  # last: it names the index
+        return fetched  # refused (alerted centrally): not recorded, so not reported as current
     _say_if_stale(manifest)
     return fetched
 

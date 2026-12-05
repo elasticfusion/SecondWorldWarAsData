@@ -95,8 +95,10 @@ class ReadOnlyStorage:
     def write_bytes(self, path: str, data: bytes) -> None:
         return None
 
-    def write_json(self, path: str, data: Dict[str, Any]) -> None:
-        return None
+    def write_json(self, path: str, data: Dict[str, Any]) -> bool:
+        return (
+            True  # dry run: nothing is written, the planned write is treated as landed
+        )
 
 
 def build_sources(storage: Any) -> List[Any]:

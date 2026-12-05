@@ -22,10 +22,10 @@ class _Grok:
 def _io(monkeypatch):
     monkeypatch.setattr(
         ep,
-        "write_json_with_lock",
-        lambda p, d, **k: p.write_text(json.dumps(d)) or True,
+        "persist_delta",
+        lambda p, base, mine, scope, entity=None: p.write_text(json.dumps(mine))
+        or True,
     )
-    monkeypatch.setattr(ep, "inject_metadata", lambda d, entity: None)
     alerts = []
     monkeypatch.setattr(
         ep, "observe_warn_counted", lambda *a, **k: alerts.append((a, k))
@@ -176,7 +176,7 @@ def test_enrich_all_places_logs_summary(tmp_path, caplog):
 
 
 def test_repair_write_refused_alerts(tmp_path, monkeypatch, _io):
-    monkeypatch.setattr(ep, "write_json_with_lock", lambda p, d, **k: False)
+    monkeypatch.setattr(ep, "persist_delta", lambda *a, **k: False)
     f = _place(tmp_path, {"country": "France", "continent": "Asia"})
     ep.enrich_place(f, _Grok(None))
     assert any(k.get("key") == ("schema_guard",) for _, k in _io)

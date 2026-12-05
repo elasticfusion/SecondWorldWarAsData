@@ -112,7 +112,7 @@ def _openserp_iter(f):
 def _openserp_people(f):
     from src.enrichment import openserp_enrichment as oe
 
-    return oe._collect_people_candidates(f.parent, "http://x", None) or None
+    return list(oe._collect_people_candidates(f.parent, "http://x", None)) or None
 
 
 def _openserp_equipment(f):

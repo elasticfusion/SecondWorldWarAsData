@@ -298,8 +298,8 @@ def _list(store: Any, prefix: str) -> List[str]:
 
 def _write(store: Any, path: str, data: Dict[str, Any]) -> bool:
     try:
-        store.write_json(path, data)
-        return True
+        # False = the schema guard refused it (alerted centrally as update_refused): not written
+        return store.write_json(path, data) is not False
     except Exception as e:  # noqa: BLE001 - said; rewritten on the book's next run
         _write_failed("write", path, e)
         return False

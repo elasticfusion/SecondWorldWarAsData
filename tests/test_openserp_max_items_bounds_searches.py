@@ -16,7 +16,7 @@ def searches(monkeypatch):
     calls = []
     monkeypatch.setattr(OE, "_reset_and_check_reachable", lambda url: True)
     monkeypatch.setattr(OE, "_openserp_recently_searched", lambda d: False)
-    monkeypatch.setattr(OE, "write_json_with_lock", lambda *a, **k: True)
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", lambda *a, **k: True)
 
     def search_entity(entity, f, data, name, root, search):
         OE._metric("search_attempts")  # what the real _search_entity counts

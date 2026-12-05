@@ -282,6 +282,18 @@ def _check_duplicate(
     return False
 
 
+def _save_record(output_path: Path, record: Dict[str, Any]) -> tuple[bool, str]:
+    """Write a map record through the schema guard; (False, why) when it is refused."""
+    from src.utils.file_lock import write_json_with_lock
+
+    if not write_json_with_lock(output_path, record, entity="maps"):
+        return (
+            False,
+            f"✗ Schema guard refused {output_path.name} (see the BLOCKED line)",
+        )
+    return True, f"✓ Saved: {output_path.name}"
+
+
 def _process_single_map(
     map_data: Dict[str, Any],
     output_dir: Path,
@@ -344,11 +356,7 @@ def _process_single_map(
     )
 
     output_path = output_dir / f"{record['MapID']}.json"
-    from src.utils.file_lock import write_json_with_lock
-
-    write_json_with_lock(output_path, record)
-
-    return True, f"✓ Saved: {output_path.name}"
+    return _save_record(output_path, record)
 
 
 def import_maps(
@@ -424,20 +432,30 @@ def import_maps(
 
 
 def _rebuild_index(output_dir: Path) -> None:
-    """Rebuild index.json from all map files in output_dir."""
+    """Add every map file of output_dir to index.json (``persist_index``: merged under the lock,
+    read back and validated, never a full overwrite)."""
+    from src.extraction._entity_common import persist_index
+    from src.utils.observe import observe_warn_counted
+
     index = {}
     for f in output_dir.glob("*.json"):
         if f.name == "index.json":
             continue
         try:
-            data = json.load(f.open(encoding="utf-8"))
+            with f.open(encoding="utf-8") as fh:
+                data = json.load(fh)
             map_id = data.get("MapID", f.stem)
             index[map_id] = f.name
-        except (json.JSONDecodeError, OSError):
-            continue
-    index_file = output_dir / "index.json"
-    with open(index_file, "w", encoding="utf-8") as fh:
-        json.dump(index, fh, indent=2, ensure_ascii=False)
+        except (json.JSONDecodeError, OSError, AttributeError) as e:
+            observe_warn_counted(
+                "external_maps",
+                "index_skipped_unreadable",
+                key=(type(e).__name__,),
+                file=f.name,
+                note="a map file could not be read, so it is missing from index.json; repair "
+                "or delete the file, then re-run the import",
+            )
+    persist_index(output_dir / "index.json", index)
     logger.info(f"  Updated index.json ({len(index)} maps)")
 
 

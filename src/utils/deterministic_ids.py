@@ -218,6 +218,17 @@ def map_feature_id(map_id: str, kind: str, label: object, tile: object = "") -> 
     )
 
 
+def weather_id(weather_key: str) -> str:
+    """Deterministic ``WeatherID`` (ULID) of one weather record, from the extractor's dedup key
+    (date + canonical PlaceID or normalised place name + observation kind, + EventID when undated).
+    The same key names the same record on every run, so a re-run after a crash (record written, index
+    not) finds the file it made instead of creating a duplicate with a new random id. Records
+    created before this keep their ids: they are found through the index first."""
+    import json
+
+    return _ulid_from_key(json.dumps(["weather", _SCHEMA, str(weather_key)]))
+
+
 def image_id(source_section_id: Optional[str], url: str) -> str:
     """Deterministic ``ImageID`` (ULID) of one image of one source section: the same image URL for
     the same section is the same image on every run, so a re-run reuses the record instead of
