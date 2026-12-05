@@ -138,6 +138,15 @@ def test_counted_key_parts_and_size_bounded(monkeypatch):
 import time  # noqa: E402
 
 
+def _elapsed(text: str) -> float:
+    best = float("inf")
+    for _ in range(3):  # best of three: a busy CI runner adds noise, never removes it
+        t = time.perf_counter()
+        tc.mask_secrets(text)
+        best = min(best, time.perf_counter() - t)
+    return best
+
+
 @pytest.mark.parametrize(
     "adv",
     [
@@ -155,9 +164,12 @@ import time  # noqa: E402
     ],
 )
 def test_mask_secrets_is_linear_on_adversarial_input(adv):
-    t = time.perf_counter()
-    tc.mask_secrets(adv)
-    assert time.perf_counter() - t < 0.5
+    """No ReDoS: doubling the input at most ~doubles the time (quadratic would be 4x), and a
+    100k-character input stays far below a second-scale stall even on a slow runner."""
+    half = adv[: len(adv) // 2]
+    t_half, t_full = _elapsed(half), _elapsed(adv)
+    assert t_full < 5.0
+    assert t_full < 3.0 * max(t_half, 0.005)
 
 
 @pytest.mark.parametrize(
