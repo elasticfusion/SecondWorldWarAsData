@@ -80,8 +80,8 @@ Enriches extracted entities with external data.
 python3 phase3_enrich_data.py [--people-only] [--max-items 50]
 ```
 
-#### `phase2_retry.py` / `phase3_retry.py`
-Automatic retry wrappers for Phase 2 and Phase 3.
+#### `phase2_retry.py`
+Automatic retry wrapper for Phase 2. (`phase3_retry.py` was retired: Phase 3 retry is the pending queue, `src/utils/pending_queue.py`, with exit codes in `src/utils/stop_cause.py`; re-queue a held book with `scripts/resume_book.py`.)
 
 **Features:**
 - Runs the underlying phase script multiple times
@@ -92,7 +92,6 @@ Automatic retry wrappers for Phase 2 and Phase 3.
 **Usage:**
 ```bash
 python3 phase2_retry.py [--max-attempts 5]
-python3 phase3_retry.py [--max-attempts 5]
 ```
 
 ### Dedup detectors (`src/dedup/`, CLI wrappers in `scripts/`)
@@ -376,7 +375,11 @@ class GrokClient:
 
 ### JSON Schemas (`src/json_schemas.py`)
 
-JSON Schema definitions for validation of extracted entity files.
+Four extraction-time JSON schemas that validate the LLM's answer before records are built:
+`EVENT_SCHEMA`, `SUPPLEMENTAL_SCHEMA`, `CASUALTY_ITEM_SCHEMA`, `PEOPLE_GROUP_ITEM_SCHEMA`. The schemas of the stored
+entity records (the write guard's contract) are the `src/schemas/*_output.py` modules via
+`src/schemas/entity_registry`. The older per-entity schemas (`DATE_SCHEMA`, `PLACE_SCHEMA`, ...) were deleted; the
+generic validator tests keep fixtures in `tests/legacy_json_schemas.py`.
 
 ### Types (`src/types.py`)
 

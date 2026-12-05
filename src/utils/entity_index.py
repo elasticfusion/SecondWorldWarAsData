@@ -12,7 +12,10 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
+
+from src.schemas import ULID_CHARS
+from src.utils.aws_clients import is_s3_not_found
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +33,7 @@ _SKIP_FILES = frozenset(
 )
 
 # ULID pattern: 8+ chars from the ULID alphabet at end of stem
-_ULID_SUFFIX = re.compile(r"_([0-9A-HJKMNP-TV-Z]{8,26})$")
+_ULID_SUFFIX = re.compile(rf"_({ULID_CHARS}{{8,26}})$")
 
 
 def _parse_filename(stem: str) -> tuple[str, Optional[str]]:
@@ -108,28 +111,95 @@ def _build_from_contents(
     the filename stem (stems drop punctuation/casing and can be ambiguous).
     """
     index: Dict[str, str] = {}
+    failed: List[str] = []
     for f in sorted(entity_dir.glob("*.json")):
         if f.name in _SKIP_FILES:
             continue
-        name, entity_id = _name_and_id_from_file(f, id_field, name_field)
+        name, entity_id = _name_and_id_from_file(f, id_field, name_field, failed)
         if entity_id and name:
             index.setdefault(name.lower(), entity_id)
+    _say_failures(str(entity_dir), failed)
     logger.debug(
         "Built %s index from file contents: %d entries", entity_dir.name, len(index)
     )
     return index
 
 
-def _name_and_id_from_file(
-    filepath: Path, id_field: str, name_field: str
-) -> tuple[Optional[str], Optional[str]]:
-    """Return (name, id) for an entity file, falling back to the filename stem."""
+def _id_of(data: Any, id_field: str) -> Optional[str]:
+    """The entity id in a record (people groups also spell it ``GroupID``)."""
+    if not isinstance(data, dict):
+        return None
+    return data.get(id_field) or data.get("GroupID")
+
+
+def _read_json(filepath: Path, failed: List[str]) -> Any:
+    """A record's JSON object, or None (its name noted in ``failed``) when it cannot be read. A
+    corrupt stored record is also reported through the ONE corrupt-record path
+    (``entity_records.report_corrupt``), so the book is held at the end of the run."""
+    from src.utils.entity_records import is_record_file, read_record, report_corrupt
+    from src.utils.stop_cause import RecordCorrupt
+
     try:
-        data = json.loads(filepath.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        data = {}
-    entity_id = data.get(id_field) or data.get("GroupID")
-    name = data.get(name_field)
+        data = read_record(filepath)
+        if not isinstance(data, dict):
+            raise RecordCorrupt(filepath, "not a dict")
+        return data
+    except RecordCorrupt as e:
+        failed.append(f"{filepath.name}:corrupt")
+        if is_record_file(filepath):
+            report_corrupt(filepath, "entity_index", e)
+        return None
+    except OSError as e:
+        failed.append(f"{filepath.name}:{type(e).__name__}")
+        return None
+
+
+class EntityIndexIncomplete(RuntimeError):
+    """The name index has holes (records that could not be read): building on it would mint
+    duplicate ULIDs, so the build stops instead of returning a partial index."""
+
+
+def _say_failures(where: str, failed: List[str], fatal: bool = True) -> None:
+    """ONE alert per index build that could not read some records: those names are missing from
+    the index, so find-or-create would mint a DUPLICATE entity (a new ULID) for each of them.
+
+    ``fatal``: raise ``EntityIndexIncomplete`` after the alert when a record failed for a reason
+    other than corruption. A corrupt record is already reported through the corrupt-record path
+    (the book is held at the end of the run), so it keeps the partial index; a transient read
+    error (OSError, S3) has no such hold and would silently mint duplicates. ``fatal=False`` is
+    for the index.json read, which falls back to a complete rebuild from the listing.
+    """
+    if not failed:
+        return
+    from src.utils.observe import observe_error
+
+    observe_error(
+        "entity_index",
+        "read_failed",
+        where=where,
+        count=len(failed),
+        first=failed[0][:120],
+        note=(
+            "Records could not be read while building the name index, so they are missing "
+            "from it and a later find-or-create can create DUPLICATES of them. Repair or "
+            "remove the unreadable files (first one named), then re-run the step; run the "
+            "dedup step if duplicates were already created"
+        ),
+    )
+    if fatal and any(not f.endswith(":corrupt") for f in failed):
+        raise EntityIndexIncomplete(
+            f"{len(failed)} record(s) unreadable under {where}; first: {failed[0][:120]}"
+        )
+
+
+def _name_and_id_from_file(
+    filepath: Path, id_field: str, name_field: str, failed: List[str]
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (name, id) for an entity file, falling back to the filename stem (an unreadable
+    file is noted in ``failed``)."""
+    data = _read_json(filepath, failed)
+    entity_id = _id_of(data, id_field)
+    name = data.get(name_field) if isinstance(data, dict) else None
     if not entity_id or not name:
         stem_name, stem_id = _parse_filename(filepath.stem)
         name = name or stem_name
@@ -143,10 +213,14 @@ def _build_from_index_json(
     """Build name→ID from index.json + filename parsing."""
     try:
         raw = json.loads(index_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+        _say_failures(
+            str(index_file), [f"{index_file.name}:{type(e).__name__}"], fatal=False
+        )
         return _build_from_filenames(entity_dir, id_field)
 
     index: Dict[str, str] = {}
+    failed: List[str] = []
     for name, filename in raw.items():
         stem = Path(filename).stem
         _, file_id = _parse_filename(stem)
@@ -154,9 +228,10 @@ def _build_from_index_json(
             index[name.lower()] = file_id
         else:
             # ID not in filename — must read the file
-            entity_id = _read_id_from_file(entity_dir / filename, id_field)
+            entity_id = _id_of(_read_json(entity_dir / filename, failed), id_field)
             if entity_id:
                 index[name.lower()] = entity_id
+    _say_failures(str(entity_dir), failed)
 
     logger.debug(
         "Built %s index from index.json: %d entries", entity_dir.name, len(index)
@@ -179,10 +254,12 @@ def _build_from_filenames(entity_dir: Path, id_field: str) -> Dict[str, str]:
             needs_read.append((name, f))
 
     # Read files only for entries without IDs in filename
+    failed: List[str] = []
     for name, f in needs_read:
-        entity_id = _read_id_from_file(f, id_field)
+        entity_id = _id_of(_read_json(f, failed), id_field)
         if entity_id:
             index[name.lower()] = entity_id
+    _say_failures(str(entity_dir), failed)
 
     logger.debug(
         "Built %s index from filenames: %d entries (%d needed file read)",
@@ -191,15 +268,6 @@ def _build_from_filenames(entity_dir: Path, id_field: str) -> Dict[str, str]:
         len(needs_read),
     )
     return index
-
-
-def _read_id_from_file(filepath: Path, id_field: str) -> Optional[str]:
-    """Read just the ID field from a JSON file."""
-    try:
-        data = json.loads(filepath.read_text(encoding="utf-8"))
-        return data.get(id_field) or data.get("GroupID")
-    except (json.JSONDecodeError, OSError):
-        return None
 
 
 def build_name_index_s3(
@@ -228,10 +296,13 @@ def build_name_index_s3(
         resp = s3_client.get_object(Bucket=bucket, Key=index_key)
         raw = json.loads(resp["Body"].read())
         return _build_from_s3_index_json(raw, s3_client, bucket, prefix, id_field)
-    except s3_client.exceptions.NoSuchKey:
-        pass
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - fall back to the listing
+        if not is_s3_not_found(e):  # no index yet is normal: the listing is the index
+            _say_failures(
+                f"s3://{bucket}/{index_key}",
+                [f"index.json:{type(e).__name__}"],
+                fatal=False,  # the listing below rebuilds the index
+            )
 
     # Fall back to listing keys
     return _build_from_s3_listing(s3_client, bucket, prefix, id_field)
@@ -252,16 +323,7 @@ def _build_from_s3_index_json(
         else:
             needs_read.append((name, f"{prefix}{filename}"))
 
-    # Batch-read files that need ID extraction
-    for name, key in needs_read:
-        try:
-            resp = s3_client.get_object(Bucket=bucket, Key=key)
-            data = json.loads(resp["Body"].read())
-            entity_id = data.get(id_field) or data.get("GroupID")
-            if entity_id:
-                index[name.lower()] = entity_id
-        except Exception:
-            pass
+    _read_s3_ids(s3_client, bucket, prefix, needs_read, id_field, index)
 
     logger.debug(
         "Built S3 index from index.json: %d entries (%d needed file read)",
@@ -269,6 +331,24 @@ def _build_from_s3_index_json(
         len(needs_read),
     )
     return index
+
+
+def _read_s3_ids(
+    s3_client, bucket: str, prefix: str, needs_read: list, id_field: str, index: dict
+) -> None:
+    """Add the id of each (name, key) record that has none in its file name, reading it from
+    S3; the records that cannot be read are said once (``_say_failures``)."""
+    failed: List[str] = []
+    for name, key in needs_read:
+        try:
+            resp = s3_client.get_object(Bucket=bucket, Key=key)
+            entity_id = _id_of(json.loads(resp["Body"].read()), id_field)
+        except Exception as e:  # noqa: BLE001 - one record: noted, the build goes on
+            failed.append(f"{key.rsplit('/', 1)[-1]}:{type(e).__name__}")
+            continue
+        if entity_id:
+            index[name.lower()] = entity_id
+    _say_failures(f"s3://{bucket}/{prefix}", failed)
 
 
 def _build_from_s3_listing(
@@ -293,15 +373,7 @@ def _build_from_s3_listing(
             else:
                 needs_read.append((name, key))
 
-    for name, key in needs_read:
-        try:
-            resp = s3_client.get_object(Bucket=bucket, Key=key)
-            data = json.loads(resp["Body"].read())
-            entity_id = data.get(id_field) or data.get("GroupID")
-            if entity_id:
-                index[name.lower()] = entity_id
-        except Exception:
-            pass
+    _read_s3_ids(s3_client, bucket, prefix, needs_read, id_field, index)
 
     logger.debug(
         "Built S3 index from listing: %d entries (%d needed file read)",

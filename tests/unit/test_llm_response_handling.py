@@ -15,7 +15,9 @@ import json
 import pytest
 
 from src.grok_client import GrokClient
-from src.utils.json_validator import _fix_invalid_ulids, _is_ulid_field
+from src.utils.json_validator import _is_ulid_field, fix_invalid_ulids
+
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
 
 
 class TestMarkdownStripping:
@@ -86,8 +88,8 @@ class TestWrongSchemaFormat:
     def test_people_response_missing_required_field(self):
         """A people response without PersonID should be flagged by ULID fixer."""
         response = {"name": "Patton", "rank": "General"}
-        # _fix_invalid_ulids won't add missing fields, but won't crash
-        result = _fix_invalid_ulids(response)
+        # fix_invalid_ulids won't add missing fields, but won't crash
+        result = fix_invalid_ulids(response)
         assert "PersonID" not in result  # Doesn't invent fields
 
     def test_flat_event_detected_as_unwrapped(self):
@@ -123,7 +125,7 @@ class TestUlidValidation:
 
     def test_fix_replaces_invalid_ulid(self):
         data = {"PersonID": "INVALID", "name": "Test"}
-        result = _fix_invalid_ulids(data)
+        result = fix_invalid_ulids(data, own_key="PersonID")
         assert result["PersonID"] != "INVALID"
         assert len(result["PersonID"]) == 26
         assert result["name"] == "Test"  # Non-ID field untouched
@@ -131,7 +133,7 @@ class TestUlidValidation:
     def test_fix_preserves_valid_ulid(self):
         valid = "01HX7YZABCDEFGHJKMNPQRSTVW"
         data = {"EventID": valid, "name": "Test"}
-        result = _fix_invalid_ulids(data)
+        result = fix_invalid_ulids(data)
         assert result["EventID"] == valid
 
     def test_fix_handles_nested_ulids(self):
@@ -145,17 +147,17 @@ class TestUlidValidation:
                 ],
             }
         }
-        result = _fix_invalid_ulids(data)
+        result = fix_invalid_ulids(data)
         assert result["Event"]["EventID"] == "BAD_ULID"  # identity id preserved
         assert (
             result["Event"]["Sub-events"][0]["Sub-eventID"] == "ALSO_BAD"
         )  # preserved
         assert (
-            len(result["Event"]["Sub-events"][0]["DateMentionID"]) == 26
-        )  # mention id fixed
+            result["Event"]["Sub-events"][0]["DateMentionID"] is None
+        )  # a mention REFERENCE is dropped, never minted
 
     def test_fix_handles_list_of_dicts(self):
         data = [{"PersonID": "SHORT"}, {"PersonID": "01HX7YZABCDEFGHJKMNPQRSTVW"}]
-        result = _fix_invalid_ulids(data)
+        result = fix_invalid_ulids(data, own_key="PersonID")
         assert len(result[0]["PersonID"]) == 26
         assert result[1]["PersonID"] == "01HX7YZABCDEFGHJKMNPQRSTVW"

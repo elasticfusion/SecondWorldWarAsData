@@ -27,8 +27,10 @@ Parameters:
     Description: ECR image URI for the separate video-processing container (optional)
   AvImageUri:
     Type: String
-    Default: ''
-    Description: ECR image URI for the separate ClamAV scanning container (optional)
+    MinLength: 1
+    AllowedPattern: ".+/.+"
+    ConstraintDescription: REQUIRED - the ClamAV image URI (ClamAV is on for every binary object)
+    Description: ECR image URI for the separate ClamAV scanning container (REQUIRED)
   NotificationEmail:
     Type: String
     Default: ''
@@ -111,10 +113,11 @@ Resources:
         PrivateSubnet1Id: !GetAtt NetworkStack.Outputs.PrivateSubnet1Id
         PrivateSubnet2Id: !GetAtt NetworkStack.Outputs.PrivateSubnet2Id
         PublicSubnet1Id: !GetAtt NetworkStack.Outputs.PublicSubnet1Id
+        PublicSubnet2Id: !GetAtt NetworkStack.Outputs.PublicSubnet2Id
         LambdaSGId: !GetAtt NetworkStack.Outputs.LambdaSGId
         OpenSerpSGId: !GetAtt NetworkStack.Outputs.OpenSerpSGId
-        LambdaExecutionRoleArn: !GetAtt IAMStack.Outputs.LambdaExecutionRoleArn
         ECSTaskRoleArn: !GetAtt IAMStack.Outputs.ECSTaskRoleArn
+        OpenSerpWorkerTaskRoleArn: !GetAtt IAMStack.Outputs.OpenSerpWorkerTaskRoleArn
         ECSTaskExecutionRoleArn: !GetAtt IAMStack.Outputs.ECSTaskExecutionRoleArn
         DataBucketName: !GetAtt StorageStack.Outputs.DataBucketName
         CacheTableName: !GetAtt StorageStack.Outputs.CacheTableName
@@ -137,7 +140,7 @@ Resources:
         OpenSerpManagerFunctionArn: !GetAtt ComputeStack.Outputs.OpenSerpManagerFunctionArn
         NotificationEmail: !Ref NotificationEmail
         OcrMergeFunctionArn: !GetAtt ComputeStack.Outputs.OcrMergeFunctionArn
-        LambdaExecutionRoleArn: !GetAtt IAMStack.Outputs.LambdaExecutionRoleArn
+        SlackFormatterRoleArn: !GetAtt ComputeStack.Outputs.SlackFormatterRoleArn
 
   # M4.3 concurrency dispatcher (SFN Map). Deployed but NOT invoked while the
   # multi_doc kill-switch is off; start at MaxConcurrency=1 before raising the
@@ -153,6 +156,7 @@ Resources:
         Phase2TaskDefArn: !GetAtt ComputeStack.Outputs.Phase2TaskDefArn
         Phase3TaskDefArn: !GetAtt ComputeStack.Outputs.Phase3TaskDefArn
         CacheTableArn: !GetAtt StorageStack.Outputs.CacheTableArn
+        DataBucketName: !GetAtt StorageStack.Outputs.DataBucketName
         PrivateSubnetIds: !Sub
           - ${S1},${S2}
           - S1: !GetAtt NetworkStack.Outputs.PrivateSubnet1Id

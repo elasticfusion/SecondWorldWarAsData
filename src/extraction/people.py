@@ -9,21 +9,33 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import ulid
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.utils.entity_records import merge_mentions
-from src.grok_client import GrokClient, BatchModeCollecting
-from src.extraction.starvation_signal import (
-    note_empty_fulltext_skip,
-    warn_all_subevents_empty,
+from src.extraction._entity_common import (
+    load_book_metadata,
+    load_json_index,
+    event_registry_key,
+    is_event_processed,
+    load_processed_registry,
+    parsed_sibling,
+    persist_index,
+    save_processed_registry,
 )
-from src.extraction.recall_gap import record_people_recall_gaps, _text_from_sub_event
-from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.text_utils import normalize_name
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
-
+from src.extraction.recall_gap import _text_from_sub_event, record_people_recall_gaps
+from src.extraction.starvation_signal import note_empty_fulltext_skip
+from src.grok_client import BatchModeCollecting, GrokClient, current_book
+from src.utils.entity_records import canonical_event_mention, merge_mentions
+from src.utils.ids import new_ulid
+from src.utils.json_validator import fix_invalid_ulids
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_warn_counted,
+)
 from src.utils.prompt_loader import get_system_prompt
+from src.utils.text_utils import normalize_name, require_name_key
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
@@ -229,78 +241,112 @@ def _deduplicate_units(units: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     return result
 
 
+def _award_date_priority(x: Dict[str, Any]) -> tuple:
+    """Most specific date first: full date (YYYY-MM-DD) > year only > no date."""
+    date = x.get("date_awarded")
+    if not date:
+        return (0, "")
+    return (2 if "-" in date else 1, date)
+
+
+def _dates_compatible(a: Any, b: Any) -> bool:
+    """Two dates may name the same event: either is missing, or one is a prefix of the other
+    ("1944" and "1944-06-06")."""
+    a, b = str(a or "").strip(), str(b or "").strip()
+    return not a or not b or a.startswith(b) or b.startswith(a)
+
+
+def _same_award(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Two entries of one (award, class) are the SAME award unless their dates conflict or both
+    carry a different citation (a second Silver Star keeps its own date / citation)."""
+    if not _dates_compatible(a.get("date_awarded"), b.get("date_awarded")):
+        return False
+    ca = " ".join(str(a.get("citation_text") or "").lower().split())
+    cb = " ".join(str(b.get("citation_text") or "").lower().split())
+    return not ca or not cb or ca == cb
+
+
+def _fill_missing(best: Dict[str, Any], others: list[Dict[str, Any]]) -> Dict[str, Any]:
+    """``best`` (copied) with every empty key filled from the first ``others`` entry holding it."""
+    out = dict(best)
+    for o in others:
+        for k, v in o.items():
+            if v not in (None, "", [], {}) and out.get(k) in (None, "", [], {}):
+                out[k] = v
+    return out
+
+
+def _cluster_awards(entries: list[Dict[str, Any]]) -> list[list[Dict[str, Any]]]:
+    """Split the entries of one (award, class) into clusters of the same award."""
+    clusters: list[list[Dict[str, Any]]] = []
+    for a in entries:
+        for cluster in clusters:
+            if all(_same_award(a, m) for m in cluster):
+                cluster.append(a)
+                break
+        else:
+            clusters.append([a])
+    return clusters
+
+
 def _deduplicate_awards(awards: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     """Deduplicate military awards.
 
-    Priority: Award with full date > Award with partial date > Award no date
+    The same (award, class) with compatible dates and citations is ONE award (the most specific
+    date wins; fields another copy holds fill the gaps). Repeat awards with different dates or
+    citations stay distinct, so a second Silver Star is not lost.
     """
-    if not awards:
-        return []
-
-    # Group by (award, class)
     groups: Dict[tuple[str, Optional[str]], list[Dict[str, Any]]] = {}
-    for a in awards:
-        key = (a.get("award", ""), a.get("class"))
-        if key not in groups:
-            groups[key] = []
-        groups[key].append(a)
+    for a in awards or []:
+        groups.setdefault((a.get("award", ""), a.get("class")), []).append(a)
 
-    # For each group, keep best entry (most specific date)
     result = []
     for entries in groups.values():
-        # Sort by date specificity: full date (YYYY-MM-DD) > year only > no date
-        def date_priority(x):
-            date = x.get("date_awarded")
-            if not date:
-                return (0, "")
-            # Full date has dashes, year only doesn't
-            has_full_date = "-" in date
-            return (2 if has_full_date else 1, date)
-
-        best = max(entries, key=date_priority)
-        result.append(best)
-
+        for cluster in _cluster_awards(entries):
+            best = max(cluster, key=_award_date_priority)
+            result.append(_fill_missing(best, [c for c in cluster if c is not best]))
     return result
+
+
+def _best_rank_entry(dated: list[Dict[str, Any]]) -> Dict[str, Any]:
+    """The entry whose date wins: a date compatible with the others ("1944" / "1944-06-06") yields
+    the most specific one; only between conflicting dates is the earliest taken."""
+    best = dated[0]
+    for e in dated[1:]:
+        if _dates_compatible(best["date"], e["date"]):
+            if len(str(e["date"])) > len(str(best["date"])):
+                best = e
+        elif str(e["date"]) < str(best["date"]):
+            best = e
+    return best
 
 
 def _deduplicate_ranks(ranks: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     """Deduplicate and normalize ranks.
 
-    Priority: Rank with date > Abbreviated with date > Full no date > Abbreviated no date
+    One entry per (rank, branch). A rank is first held on its EARLIEST date (the promotion):
+    between conflicting dates the earliest wins; among compatible ones ("1944" / "1944-06-06")
+    the most specific; a dated entry beats an undated one. Other keys any copy
+    carries are kept.
     """
     if not ranks:
         return []
 
-    # Normalize all ranks
-    normalized = []
+    groups: Dict[tuple[str, Optional[str]], list[Dict[str, Any]]] = {}
     for r in ranks:
-        norm_rank = _normalize_rank(r.get("rank", ""))
-        norm_branch = (
+        entry = dict(r)
+        entry["rank"] = _normalize_rank(r.get("rank", ""))
+        entry["branch"] = (
             _normalize_branch(r.get("branch", "")) if r.get("branch") else None
         )
-        normalized.append(
-            {
-                "rank": norm_rank,
-                "date": r.get("date"),
-                "branch": norm_branch,
-            }
-        )
+        entry["date"] = r.get("date")
+        groups.setdefault((entry["rank"], entry["branch"]), []).append(entry)
 
-    # Group by (rank, branch)
-    groups: Dict[tuple[str, Optional[str]], list[Dict[str, Any]]] = {}
-    for r in normalized:
-        key = (r["rank"], r["branch"])
-        if key not in groups:
-            groups[key] = []
-        groups[key].append(r)
-
-    # For each group, keep best entry
     result = []
     for entries in groups.values():
-        # Sort by priority: has date (True first), then by date if both have dates
-        best = max(entries, key=lambda x: (x["date"] is not None, x["date"] or ""))
-        result.append(best)
-
+        dated = [e for e in entries if e["date"]]
+        best = _best_rank_entry(dated) if dated else entries[0]
+        result.append(_fill_missing(best, [e for e in entries if e is not best]))
     return result
 
 
@@ -578,7 +624,7 @@ def create_people_prompt(
         note_empty_fulltext_skip("people", sub_event_id, empty_counter)
         return ""
 
-    from src.utils.prompt_loader import get_system_prompt, render_prompt
+    from src.utils.prompt_loader import render_prompt
 
     prompt = render_prompt(
         "people",
@@ -595,21 +641,18 @@ def create_people_prompt(
     return prompt
 
 
-@lru_cache(maxsize=5000)
-def _normalize_name(name: str) -> str:
-    """Normalize person name for matching (deprecated - use text_utils.normalize_name)."""
-    return normalize_name(name)
-
-
 def _name_to_filename(name: str, person_id: str) -> str:
-    """Convert person name to safe filename."""
+    """Convert person name to safe filename ending in the ULID's random part (the timestamp head
+    made two same-millisecond people with alike names share a file; new files only)."""
+    from src.extraction.batch_parallel import entity_id_suffix
+
     # Remove special characters, keep alphanumeric and spaces
     safe_name = _SPECIAL_CHARS_PATTERN.sub("", name)
     # Replace spaces with underscores
     safe_name = _WHITESPACE_PATTERN.sub("_", safe_name)
-    # Limit length and add ULID suffix for uniqueness
+    # Limit length and add the ULID's random part for uniqueness
     safe_name = safe_name[:50]
-    return f"{safe_name}_{person_id[:12]}.json"
+    return f"{safe_name}_{entity_id_suffix(person_id)}.json"
 
 
 def _load_person_file(person_file: Path) -> Dict[str, Any]:
@@ -618,12 +661,66 @@ def _load_person_file(person_file: Path) -> Dict[str, Any]:
         return json.load(f)
 
 
-def _save_person_file(person_file: Path, person_data: Dict[str, Any]) -> None:
+def _save_person_file(person_file: Path, person_data: Dict[str, Any]) -> bool:
     """Save a person file (via write_json_with_lock: cross-host flock + dual-write
-    to DynamoEntityStore — #8, required for correct isolation under concurrency)."""
+    to DynamoEntityStore — #8, required for correct isolation under concurrency). False (alerted)
+    when the schema guard blocked it."""
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(person_file, person_data)
+    if write_json_with_lock(person_file, person_data) is False:
+        observe_error(
+            "people",
+            "save_blocked",
+            note="the schema guard blocked this person record (see the BLOCKED line above for "
+            "the field), so it is NOT saved; fix the cause and re-run Phase 2 people for the "
+            "book",
+            file=person_file.name,
+            book=current_book.get() or "",
+        )
+        return False
+    return True
+
+
+def _backfill_identity_locked(path: Path, name: str) -> Optional[bool]:
+    """Fill a missing ``name`` / ``PersonID`` on the record's CURRENT content under its file lock
+    (read-modify-write: a concurrent writer's update is kept). None: not a record (skipped);
+    False: nothing missing; True: repaired and saved. Raises ``_BackfillBlocked`` when the write
+    guard refused the repair (alerted centrally by ``locked_json``)."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(path) as (rec, save):
+        if not isinstance(rec, dict) or not rec:
+            return None
+        changed = False
+        if not rec.get("name"):
+            rec["name"] = name
+            changed = True
+            observe(
+                "person",
+                "repaired",
+                status="ok",
+                field="name",
+                name=name,
+            )
+        if not rec.get("PersonID"):
+            rec["PersonID"] = new_ulid()
+            changed = True
+            observe(
+                "person",
+                "repaired",
+                status="ok",
+                field="PersonID",
+                name=name,
+            )
+        if not changed:
+            return False
+        if not save(rec):
+            raise _BackfillBlocked(name)
+        return True
+
+
+class _BackfillBlocked(Exception):
+    """The schema guard refused an identity repair (the record stays as it was)."""
 
 
 def backfill_people_identity(people_dir: Path) -> tuple:
@@ -632,10 +729,10 @@ def backfill_people_identity(people_dir: Path) -> tuple:
     Legacy records (pre-HIGH#7 server-side mint) were persisted without a top-level name or
     PersonID — a commander-level entity with no primary key won't resolve in any cross-reference.
     Recover `name` from the filename stem (which IS the normalized name) and MINT a PersonID. Writes
-    only records that were missing a field, via the locked save path. Returns (scanned, fixed).
+    only records that were missing a field, via the locked read-modify-write path; a write the
+    schema guard refused is counted as blocked, not fixed. Returns (scanned, fixed).
     """
     import glob as _glob
-    from src.utils.file_lock import write_json_with_lock
 
     scanned = fixed = blocked = 0
     for f in _glob.glob(str(people_dir / "*.json")):
@@ -643,58 +740,45 @@ def backfill_people_identity(people_dir: Path) -> tuple:
         if name in ("index", "duplicate_report") or name.startswith("."):
             continue
         try:
-            with open(f, encoding="utf-8") as fh:
-                rec = json.load(fh)
-            if not isinstance(rec, dict):
-                continue
+            repaired = _backfill_identity_locked(Path(f), name)
+        except _BackfillBlocked:
             scanned += 1
-            changed = False
-            if not rec.get("name"):
-                rec["name"] = name
-                changed = True
-                logger.info("OBSERV person.repaired field=name name=%s", name)
-            if not rec.get("PersonID"):
-                rec["PersonID"] = str(ulid.new())
-                changed = True
-                logger.info("OBSERV person.repaired field=PersonID name=%s", name)
-            if changed:
-                # entity="people" stamps the correct schema version; honor the return so a
-                # schema-BLOCKED write is NOT counted as fixed (would leave a still-broken record).
-                if write_json_with_lock(Path(f), rec, entity="people"):
-                    fixed += 1
-                else:
-                    blocked += 1
-                    logger.warning(
-                        "OBSERV person.repair_blocked name=%s (schema guard rejected write)",
-                        name,
-                    )
+            blocked += 1
+            continue
         except Exception as e:  # noqa: BLE001 - per-file best-effort
-            logger.debug("people identity backfill skipped %s: %s", f, e)
-    logger.info(
-        "OBSERV person.identity_backfill scanned=%d fixed=%d blocked=%d",
-        scanned,
-        fixed,
-        blocked,
+            observe_warn_counted(
+                "people",
+                "identity_backfill_skipped",
+                key=(type(e).__name__,),
+                note="a person file could not be read or repaired (unreadable JSON or a disk "
+                "error); inspect the file named and restore it from S3 (versioned)",
+                file=Path(f).name,
+                err=type(e).__name__,
+            )
+            continue
+        if repaired is None:
+            continue
+        scanned += 1
+        if repaired:
+            fixed += 1
+    if blocked:
+        observe_error(
+            "people",
+            "identity_backfill_blocked",
+            note="the schema guard refused some person identity repairs (see the BLOCKED lines "
+            "above for the field); those records still lack name/PersonID: fix the schema "
+            "violation and re-run the backfill",
+            blocked=blocked,
+        )
+    observe(
+        "person",
+        "identity_backfill",
+        status="ok",
+        scanned=scanned,
+        fixed=fixed,
+        blocked=blocked,
     )
     return scanned, fixed
-
-
-def _update_index(index_file: Path, name: str, filename: str) -> None:
-    """Update the people index atomically."""
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            index = json.load(f)
-    else:
-        index = {}
-
-    name_key = _normalize_name(name)
-    index[name_key] = filename
-
-    # Atomic write: write to temp file, then rename
-    temp_file = index_file.with_suffix(".tmp")
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False)
-    temp_file.replace(index_file)
 
 
 def _merge_list_field(existing: list, new: list, dedupe_func=None) -> list:
@@ -732,21 +816,26 @@ def _merge_family(
     return existing_family
 
 
+# The single-value biographical_profile fields a later source may fill when they are missing
+# (people extraction and the biography enrichment merge the same list).
+BIO_SIMPLE_FIELDS = (
+    "birth_date",
+    "birth_place",
+    "death_date",
+    "death_place",
+    "nationality",
+    "nationality_served",
+    "role_type",
+    "primary_group_id",
+    "biographical_details",
+)
+
+
 def _update_missing_fields(
     existing_bio: Dict[str, Any], new_bio: Dict[str, Any]
 ) -> None:
     """Update biographical fields if new data exists and old doesn't."""
-    for field in [
-        "birth_date",
-        "birth_place",
-        "death_date",
-        "death_place",
-        "nationality",
-        "nationality_served",
-        "role_type",
-        "primary_group_id",
-        "biographical_details",
-    ]:
+    for field in BIO_SIMPLE_FIELDS:
         if new_bio.get(field) and not existing_bio.get(field):
             existing_bio[field] = new_bio[field]
 
@@ -757,6 +846,32 @@ def _merge_event_mentions(existing: Dict[str, Any], new_person: Dict[str, Any]) 
     existing_mentions = existing.get("event_mentions", [])
     merge_mentions(existing_mentions, new_person.get("event_mentions", []))
     existing["event_mentions"] = existing_mentions
+
+
+def _merge_one_affiliation(have: Dict[str, Any], aff: Dict[str, Any]) -> None:
+    """Fold ``aff`` into ``have`` (same group): fill its empty keys; when only ``aff`` is
+    date-verified, take its values."""
+    if aff.get("date_verified") and not have.get("date_verified"):
+        have.update({k: v for k, v in aff.items() if v is not None})
+        return
+    for k, v in aff.items():
+        if have.get(k) in (None, "") and v not in (None, ""):
+            have[k] = v
+
+
+def _merge_group_affiliations(existing: list, new: list) -> list:
+    """Union of two ``group_affiliations`` lists by group name (case-insensitive)."""
+    merged = [dict(a) for a in existing or [] if isinstance(a, dict)]
+    by_name = {str(a.get("group", "")).lower(): a for a in merged}
+    for aff in (a for a in new or [] if isinstance(a, dict)):
+        have = by_name.get(str(aff.get("group", "")).lower())
+        if have is None:
+            have = dict(aff)
+            merged.append(have)
+            by_name[str(aff.get("group", "")).lower()] = have
+        else:
+            _merge_one_affiliation(have, aff)
+    return merged
 
 
 def _merge_bio_lists(existing_bio: Dict[str, Any], new_bio: Dict[str, Any]) -> None:
@@ -780,6 +895,10 @@ def _merge_bio_lists(existing_bio: Dict[str, Any], new_bio: Dict[str, Any]) -> N
     )
     existing_bio["aliases"] = _merge_list_field(
         existing_bio.get("aliases", []), new_bio.get("aliases", [])
+    )
+    existing_bio["group_affiliations"] = _merge_group_affiliations(
+        existing_bio.get("group_affiliations", []),
+        new_bio.get("group_affiliations", []),
     )
     existing_bio["biography_sources"] = _merge_list_field(
         existing_bio.get("biography_sources", []),
@@ -817,44 +936,18 @@ def _merge_person(
 
 def _check_if_processed(event_file: Path, people_dir: Path) -> bool:
     """Check if event file has already been processed. Returns True if processed."""
-    processed_registry = people_dir / ".processed_events.json"
-    event_file_str = event_file.name
+    processed = load_processed_registry(people_dir, "people")
+    # the people registry lives in output/people/, shared by every book (not per-book)
+    if is_event_processed(processed, event_file, per_book=False):
+        from src.utils.config import should_reprocess
 
-    if processed_registry.exists():
-        with open(processed_registry, "r", encoding="utf-8") as f:
-            processed = json.load(f)
-        if event_file_str in processed:
-            from src.utils.config import should_reprocess
-
-            if not should_reprocess("people"):
-                logger.info(
-                    f"Event already processed for people extraction: {event_file.name}"
-                )
-                return True
+        if not should_reprocess("people"):
+            logger.info(
+                f"Event already processed for people extraction: {event_file.name}"
+            )
+            return True
 
     return False
-
-
-def _load_book_metadata(event_file: Path) -> tuple[str, str, str]:
-    """Load book metadata from the ``-parsed.json`` sibling. Returns (book, author, series)."""
-    from src.extraction._entity_common import load_book_metadata, parsed_sibling
-
-    return load_book_metadata(parsed_sibling(event_file))
-
-
-def _load_people_index(index_file: Path) -> dict:
-    """Load people index from file."""
-    from src.extraction._entity_common import load_json_index
-
-    return load_json_index(index_file)
-
-
-def _save_people_index(index_file: Path, index: dict) -> None:
-    """Save people index atomically."""
-    temp_file = index_file.with_suffix(".tmp")
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False)
-    temp_file.replace(index_file)
 
 
 # Phase-2 people-enrichment coverage counters (observability). A wholesale no-op (0 of N people
@@ -888,24 +981,31 @@ def _emit_enrich_summary(path: str) -> None:
     c = _enrich_counts.get(None)
     if c is None:  # summary called without a prior reset — nothing to report
         return
-    logger.info(
-        "OBSERV enrich.summary entity=person path=%s total=%d enriched=%d skipped_already=%d "
-        "collecting=%d errors=%d",
-        path,
-        c["total"],
-        c["enriched"],
-        c["skipped"],
-        c["collecting"],
-        c["errors"],
+    observe(
+        "enrich",
+        "summary",
+        status="ok",
+        entity="person",
+        path=path,
+        total=c["total"],
+        enriched=c["enriched"],
+        skipped_already=c["skipped"],
+        collecting=c["collecting"],
+        errors=c["errors"],
     )
     # Anomaly: people were extracted but NONE enriched and NONE merely collecting/skipped-as-fresh
     # -> the enrichment path is effectively dead (the class of bug that hid before). Flag loudly.
     if c["total"] > 0 and c["enriched"] == 0 and c["collecting"] == 0:
-        logger.warning(
-            "OBSERV enrich.anomaly entity=person path=%s: %d people extracted but 0 enriched "
-            "(0 collecting) — enrichment may be disabled/broken (fix upstream)",
-            path,
-            c["total"],
+        observe_anomaly(
+            "enrich",
+            "zero_enriched",
+            entity="person",
+            path=path,
+            extracted=c["total"],
+            enriched=0,
+            collecting=0,
+            note="people were extracted but none enriched or queued; enrichment may be "
+            "disabled or broken. Check the enrichment config and logs, then re-run",
         )
 
 
@@ -919,12 +1019,15 @@ def _observe_enrich_persisted(person_data: dict, enriched_now: bool) -> None:
     """
     bio = person_data.get("biographical_profile") or {}
     n_sources = len(bio.get("biography_sources", []) or []) if bio else 0
-    logger.info(
-        "OBSERV enrich.persisted entity=person name=%s enriched_now=%d has_bio=%d sources=%d",
-        person_data.get("name", "?"),
-        1 if enriched_now else 0,
-        1 if bio else 0,
-        n_sources,
+    observe(
+        "enrich",
+        "persisted",
+        status="ok",
+        entity="person",
+        name=person_data.get("name", "?"),
+        enriched_now=(1 if enriched_now else 0),
+        has_bio=(1 if bio else 0),
+        sources=n_sources,
     )
 
 
@@ -958,20 +1061,51 @@ def _enrich_person_phase2(
         # and persists biographical_profile. Swallowing this (broad except below) was why people bio
         # enrichment was 0/N (same class as the optional-entity-zero bug).
         _bump_enrich("collecting")
-        logger.info(
-            "OBSERV enrich.collecting entity=person name=%s",
-            person_data.get("name", "?"),
+        observe(
+            "enrich",
+            "collecting",
+            status="ok",
+            entity="person",
+            name=person_data.get("name", "?"),
         )
         raise
     except (
         Exception
     ) as e:  # noqa: BLE001 - enrichment is additive; never block extraction
         _bump_enrich("errors")
-        logger.warning(
-            "  Phase-2 enrichment skipped for %s: %s",
-            person_data.get("name", "?"),
-            e,
+        observe_warn_counted(
+            "people",
+            "enrich_skipped",
+            key=(type(e).__name__,),
+            note="a person's Phase-2 enrichment failed, so the record is saved without it (it "
+            "is enriched on its next mention); if err repeats, fix its cause",
+            person=str(person_data.get("name", "?"))[:60],
+            err=type(e).__name__,
         )
+
+
+def _validate_person_or_alert(record: dict, where: str, file: str) -> bool:
+    """True when ``record`` is a valid Person; otherwise alert (what to do) and False, so the
+    caller does not save it."""
+    try:
+        Person(**record)
+        return True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - pydantic ValidationError or a bad field type
+        observe_error(
+            "people",
+            "person_invalid",
+            note="the person record failed validation after merge/enrichment, so it was NOT "
+            "saved (the stored record is unchanged); fix the field named in err or the Person "
+            "model, then re-run Phase 2 people for the book",
+            where=where,
+            file=file,
+            person_id=str(record.get("PersonID") or ""),
+            err=f"{type(e).__name__}: {str(e)[:300]}",
+            book=current_book.get() or "",
+        )
+        return False
 
 
 def _enrich_person_batch_apply(
@@ -981,44 +1115,59 @@ def _enrich_person_batch_apply(
     RETRIEVE/apply path (batch_parallel._process_entity_obj). The generic batch path
     creates/saves the person record without enrichment — unlike the synchronous
     ``_process_person`` path which enriches via ``_enrich_person_phase2`` before save.
-    This re-reads the just-persisted record under the central write guard, enriches it
-    IN PLACE (reusing ``_enrich_person_phase2`` / ``enrich_person_from_sources`` — no
-    duplicated logic, same ``_is_already_enriched`` gate so a person is never enriched
-    twice), re-validates, and commits via ``write_json_with_lock``.
+
+    The record is read WITHOUT a lock and enriched on a copy (the network lookups take minutes
+    and must not block other writers of the file); the fields enrichment changed are then written
+    onto the CURRENT record under the file lock (``persist_delta``), so a concurrent
+    writer's update is kept. Same ``_is_already_enriched`` gate, so a person is never enriched
+    twice.
 
     Fail-safe: any enrichment error (including a batch-mode collect) must NEVER abort
     extraction — the already-saved (un-enriched) record is left intact.
     """
     if grok_client is None:
         return
-    from src.utils.file_lock import locked_json
+    from src.utils.record_delta import persist_delta
     from src.schemas.schema_contract import read_for_update
 
     try:
-        with locked_json(entity_file) as (data, save):
-            data, skip = read_for_update(data, SCHEMA_TARGET, logger, entity_file.name)
-            if skip or not data.get("name"):
-                return
-            # _enrich_person_phase2 is itself fail-safe (swallows fetch errors) and
-            # re-raises BatchModeCollecting; catch that here so a collect never aborts
-            # the batch apply — the un-enriched record stays saved.
-            try:
-                _enrich_person_phase2(data, grok_client)
-            except BatchModeCollecting:
-                logger.info(
-                    "OBSERV enrich.collecting entity=person path=batch name=%s",
-                    data.get("name", "?"),
-                )
-                return
-            Person(**data)  # Validate before committing the enriched record.
-            save(data)
+        try:
+            data = _load_person_file(entity_file)
+        except FileNotFoundError:
+            return  # merged away since it was written; nothing to enrich
+        data, skip = read_for_update(data, SCHEMA_TARGET, logger, entity_file.name)
+        if skip or not isinstance(data, dict) or not data.get("name"):
+            return
+        before = copy.deepcopy(data)
+        # _enrich_person_phase2 is itself fail-safe (swallows fetch errors) and
+        # re-raises BatchModeCollecting; catch that here so a collect never aborts
+        # the batch apply — the un-enriched record stays saved.
+        try:
+            _enrich_person_phase2(data, grok_client)
+        except BatchModeCollecting:
+            observe(
+                "enrich",
+                "collecting",
+                status="ok",
+                entity="person",
+                path="batch",
+                name=data.get("name", "?"),
+            )
+            return
+        if not _validate_person_or_alert(data, "batch_apply", entity_file.name):
+            return
+        persist_delta(entity_file, before, data, entity_file.parent.name)
     except (
         Exception
     ) as e:  # noqa: BLE001 - enrichment is additive; never block extraction
-        logger.warning(
-            "  Phase-2 batch enrichment skipped for %s: %s",
-            entity_file.name,
-            e,
+        observe_warn_counted(
+            "people",
+            "batch_enrich_skipped",
+            key=(type(e).__name__,),
+            note="a person's Phase-2 enrichment failed and was not saved (the record is "
+            "unchanged and is enriched again on its next mention); if err repeats, fix its cause",
+            file=entity_file.name,
+            err=type(e).__name__,
         )
 
 
@@ -1028,18 +1177,57 @@ def _mint_person_ids(person: dict, person_id: str) -> None:
     llm_person_id = person.get("PersonID")
     person["PersonID"] = person_id
     if llm_person_id and llm_person_id != person_id:
-        logger.info(
-            "OBSERV id.minted entity=person field=PersonID replaced_llm_value=1"
+        observe(
+            "id",
+            "minted",
+            status="ok",
+            entity="person",
+            field="PersonID",
+            replaced_llm_value="1",
         )
     # HIGH#7a: mint the per-mention MentionID server-side too (consistent with places/dates/weather).
     for _m in person.get("event_mentions", []) or []:
         if isinstance(_m, dict):
             _llm_mid = _m.get("MentionID")
-            _m["MentionID"] = str(ulid.new())
+            _m["MentionID"] = new_ulid()
             if _llm_mid and _llm_mid != _m["MentionID"]:
-                logger.info(
-                    "OBSERV id.minted entity=person field=MentionID replaced_llm_value=1"
+                observe(
+                    "id",
+                    "minted",
+                    status="ok",
+                    entity="person",
+                    field="MentionID",
+                    replaced_llm_value="1",
                 )
+
+
+def _merge_with_identity(
+    existing: dict, person: dict, name: str, person_id: str
+) -> dict:
+    """``_merge_person`` plus the integrity guard (MED fix): a person record MUST have name +
+    PersonID. Legacy records (pre-HIGH#7) and the merge path could leave the survivor without
+    them (merge keeps ``existing``, which may predate the server-side mint); backfill from the
+    known name + minted id so no nameless/ID-less person persists."""
+    merged = _merge_person(existing, person)
+    if not merged.get("name"):
+        merged["name"] = name
+        observe(
+            "person",
+            "repaired",
+            status="ok",
+            field="name",
+            name=name,
+        )
+    if not merged.get("PersonID"):
+        merged["PersonID"] = person_id
+        observe(
+            "person",
+            "repaired",
+            status="ok",
+            field="PersonID",
+            name=name,
+        )
+    return merged
 
 
 def _update_existing_person(
@@ -1049,43 +1237,47 @@ def _update_existing_person(
     person_id: str,
     grok_client: Optional[GrokClient],
     prefetched: bool = False,
-) -> None:
-    """Merge ``person`` into the existing locked record, backfill integrity fields, enrich,
-    validate, and save (native people save path).
+) -> bool:
+    """Merge ``person`` into the existing record, enrich, validate, and save (native people save
+    path). True when the record was saved; False (alerted) when it was not.
 
-    ``prefetched``: the bounded-parallel fetch already enriched ``person``; the
-    merge carries that bio into ``merged`` and ``_enrich_person_phase2`` is a
-    no-op (already counted), so only the serial locked save runs here.
+    The slow Phase-2 network enrichment (~3 min/person) runs on a COPY of the merged record with
+    NO lock held. The save then re-reads the record under the file lock, re-merges ``person`` and
+    sets only the fields the enrichment changed (stale-snapshot fix: a concurrent writer's update
+    survives). BatchModeCollecting from the enrichment propagates before anything is written.
+
+    ``prefetched``: the bounded-parallel fetch already enriched ``person``; the merge carries that
+    bio into the record and ``_enrich_person_phase2`` is a no-op (already counted).
     """
-    from src.utils.file_lock import locked_json
     from src.schemas.schema_contract import read_for_update
+    from src.utils.file_lock import locked_json
+    from src.utils.record_delta import apply_delta
 
-    with locked_json(person_file) as (existing_person, save):
-        # Read the historical record under this module's schema contract: a
-        # FUTURE-schema record is skipped gracefully (code not built for it);
-        # older records merge best-effort (upgrade case-by-case if registered).
-        existing_person, skip = read_for_update(
-            existing_person, SCHEMA_TARGET, logger, name
-        )
-        if not skip:
-            merged = _merge_person(existing_person, person)
-            # Integrity guard (MED fix): a person record MUST have name + PersonID. Legacy
-            # records (pre-HIGH#7) and the merge path could leave the survivor without them
-            # (merge keeps `existing`, which may predate the server-side mint). Backfill from
-            # the known name + minted id so no nameless/ID-less person persists.
-            if not merged.get("name"):
-                merged["name"] = name
-                logger.info("OBSERV person.repaired field=name name=%s", name)
-            if not merged.get("PersonID"):
-                merged["PersonID"] = person_id
-                logger.info("OBSERV person.repaired field=PersonID name=%s", name)
-            # Phase-2 Grokipedia/Wikipedia enrichment on the merged dict BEFORE
-            # save, so the native people save path commits the enriched record.
-            # When prefetched, the parallel pass already enriched `person` and the
-            # merge carried that bio into `merged`, so this is a no-op.
-            _enrich_person_phase2(merged, grok_client, prefetched=prefetched)
-            Person(**merged)  # Validate
-            save(merged)
+    # Read the historical record under this module's schema contract: a FUTURE-schema record is
+    # skipped gracefully (code not built for it); older records merge best-effort.
+    snapshot, skip = read_for_update(
+        _load_person_file(person_file), SCHEMA_TARGET, logger, name
+    )
+    if skip:
+        return False
+    # Enrichment sees the merged view (so an already-enriched person is skipped) but only its
+    # delta is applied under the lock. Deep copies: the merge shares nested objects with `person`.
+    view = _merge_with_identity(
+        copy.deepcopy(snapshot), copy.deepcopy(person), name, person_id
+    )
+    before = copy.deepcopy(view)
+    _enrich_person_phase2(view, grok_client, prefetched=prefetched)
+
+    with locked_json(person_file) as (fresh, save):
+        fresh, skip = read_for_update(fresh, SCHEMA_TARGET, logger, name)
+        if skip:
+            return False
+        merged = _merge_with_identity(fresh, person, name, person_id)
+        apply_delta(merged, before, view)
+        if not _validate_person_or_alert(merged, "update_existing", person_file.name):
+            return False
+        # a refused save is alerted centrally (file_lock update_refused): not counted as updated
+        return bool(save(merged))
 
 
 def _create_new_person(
@@ -1097,8 +1289,9 @@ def _create_new_person(
     person_id: str,
     grok_client: Optional[GrokClient],
     prefetched: bool = False,
-) -> None:
+) -> bool:
     """Create a brand-new person file + index entry (enrich before save). Mutates ``index``.
+    False when the file was not saved (alerted): it is then not indexed.
 
     ``prefetched``: the bounded-parallel fetch already enriched ``person`` (and
     counted it), so ``_enrich_person_phase2`` is a no-op and only the serial save
@@ -1107,9 +1300,11 @@ def _create_new_person(
     filename = _name_to_filename(name, person_id)
     person_file = people_dir / filename
     _enrich_person_phase2(person, grok_client, prefetched=prefetched)
-    _save_person_file(person_file, person)
+    if not _save_person_file(person_file, person):
+        return False
     index[name_key] = filename
     logger.debug("  Created: %s", name)
+    return True
 
 
 def _process_person(
@@ -1129,9 +1324,13 @@ def _process_person(
     # HIGH#7a: PersonID is a NEW entity id — MINT it server-side, never trust the LLM's value.
     # (A PersonID is not embedded in the prompt as a reference, so there is nothing to honor; a
     # hallucinated/colliding LLM id would otherwise become a cross-reference target.)
-    person_id = str(ulid.new())
+    person_id = new_ulid()
     _mint_person_ids(person, person_id)
-    name_key = _normalize_name(name)
+    name_key = require_name_key(name, "people", "person")
+    if (
+        not name_key
+    ):  # alerted; never index a person under "" (would merge distinct people)
+        return False, False
 
     # Check in-memory index for existing person
     existing_filename = index.get(name_key)
@@ -1140,14 +1339,14 @@ def _process_person(
         # Update existing person
         person_file = people_dir / existing_filename
         if person_file.exists():
-            _update_existing_person(
+            updated = _update_existing_person(
                 person_file, person, name, person_id, grok_client, prefetched
             )
-            logger.debug("  Updated: %s", name)
-            return False, True
+            logger.debug("  Updated: %s (saved=%s)", name, updated)
+            return False, updated
         else:
             # Index points to missing file, create new
-            _create_new_person(
+            created = _create_new_person(
                 person,
                 people_dir,
                 index,
@@ -1157,10 +1356,10 @@ def _process_person(
                 grok_client,
                 prefetched,
             )
-            return True, False
+            return created, False
     else:
         # New person
-        _create_new_person(
+        created = _create_new_person(
             person,
             people_dir,
             index,
@@ -1170,7 +1369,7 @@ def _process_person(
             grok_client,
             prefetched,
         )
-        return True, False
+        return created, False
 
 
 def _extract_people_for_sub_event(
@@ -1205,7 +1404,7 @@ def _extract_people_for_sub_event(
             )
 
             people_dict: Dict[str, Any] = people_output.model_dump(by_alias=True)
-            people_dict = _fix_invalid_ulids(people_dict)  # type: ignore
+            people_dict = fix_invalid_ulids(people_dict, "PersonID")  # type: ignore
 
             # HIGH#7b: verify Grok honored the embedded Sub-eventID echo (observability only).
             from src.utils.deterministic_ids import observe_embedded_ulid
@@ -1215,6 +1414,12 @@ def _extract_people_for_sub_event(
             )
 
             extracted_people = people_dict.get("People", [])
+            # The model keeps the LLM-facing alias spelling (Sub-eventID); the stored mention
+            # uses the schema's (Sub_eventID).
+            for _p in extracted_people:
+                _p["event_mentions"] = [
+                    canonical_event_mention(_m) for _m in _p.get("event_mentions") or []
+                ]
             logger.info("  ✓ Processed %d people", len(extracted_people))
             return extracted_people
 
@@ -1228,7 +1433,17 @@ def _extract_people_for_sub_event(
                 if os.environ.get("PIPELINE_PHASE"):
                     logger.info("  ⊘ Sync people fallback skipped (batch mode): %s", e)
                 else:
-                    logger.error(f"  ✗ All {max_retries} attempts failed: {e}")
+                    observe_error(
+                        "people",
+                        "extract_failed",
+                        note="every attempt to extract this sub-event's people failed and none "
+                        "were saved; re-run Phase 2 people for the book",
+                        event_id=event_id,
+                        sub_event_id=sub_event_id,
+                        attempts=max_retries,
+                        reason=type(e).__name__,
+                        book=book,
+                    )
                 return None
 
     return None
@@ -1242,23 +1457,17 @@ def _mark_event_processed(
     updated_people_count: int,
 ) -> None:
     """Mark event file as processed in registry."""
-    processed_registry = people_dir / ".processed_events.json"
-    event_file_str = event_file.name
-
-    if processed_registry.exists():
-        with open(processed_registry, "r", encoding="utf-8") as f:
-            processed = json.load(f)
-    else:
-        processed = {}
-
-    processed[event_file_str] = {
-        "processed_at": event_data.get("extracted_date", ""),
-        "new_people": new_people_count,
-        "updated_people": updated_people_count,
-    }
-
-    with open(processed_registry, "w", encoding="utf-8") as f:
-        json.dump(processed, f, indent=2)
+    save_processed_registry(
+        people_dir,
+        "people",
+        {
+            event_registry_key(event_file): {
+                "processed_at": event_data.get("extracted_date", ""),
+                "new_people": new_people_count,
+                "updated_people": updated_people_count,
+            }
+        },
+    )
 
 
 def _record_recall_gaps_safe(
@@ -1295,7 +1504,7 @@ def _already_enriched_on_disk_view(person: dict, people_dir: Path, index: dict) 
     ``_merge_bio_lists`` folded new data in and the CONTENT could differ from serial.
 
     This resolves each person against the people index exactly as
-    ``_process_person`` does (``_normalize_name`` -> index -> existing file), builds
+    ``_process_person`` does (``normalize_name`` -> index -> existing file), builds
     the SAME merged view as ``_merge_person`` on a THROWAWAY copy (so the real
     person dict and the serial persist's authoritative re-merge are untouched), and
     returns whether that view is already-enriched. Evaluating the gate on the merged
@@ -1312,7 +1521,8 @@ def _already_enriched_on_disk_view(person: dict, people_dir: Path, index: dict) 
     name = person.get("name")
     if not name:
         return False
-    existing_filename = index.get(_normalize_name(name))
+    name_key = normalize_name(name)
+    existing_filename = index.get(name_key) if name_key else None
     if not existing_filename:
         return False
     person_file = people_dir / existing_filename
@@ -1440,7 +1650,7 @@ def extract_people(
         event_data = json.load(f)
 
     # Get book metadata
-    book, author, series = _load_book_metadata(event_file)
+    book, author, series = load_book_metadata(parsed_sibling(event_file))
 
     event_name = event_data.get("Chapter", "")
     event_obj = event_data.get("Event", {})
@@ -1452,9 +1662,11 @@ def extract_people(
 
     # Load index
     index_file = people_dir / "index.json"
-    index = _load_people_index(index_file)
+    index = load_json_index(index_file)
+    index_base = dict(index)  # persist_index writes only what this run adds or changes
 
     empty_counter: dict = {"empty": 0}
+    failed_sub_events = 0
 
     # Pass 1 — extract people for every sub-event (serial Grok extraction + recall-gap
     # surfacing). Collect the people so the slow per-person Phase-2 network enrichment
@@ -1473,6 +1685,11 @@ def extract_people(
             max_retries,
             empty_counter,
         )
+
+        if (
+            extracted_people is None
+        ):  # every attempt failed (already alerted): retry next run
+            failed_sub_events += 1
 
         # RECALL-GAP (fail-safe): surface rank-anchored names in the source that extraction missed.
         _record_recall_gaps_safe(
@@ -1501,27 +1718,32 @@ def extract_people(
             updated_people_count += 1
 
     # Save index
-    _save_people_index(index_file, index)
+    persist_index(index_file, index, base=index_base)
 
     _emit_enrich_summary("sync")
 
-    # Mark as processed
-    _mark_event_processed(
-        event_file, people_dir, event_data, new_people_count, updated_people_count
-    )
+    if failed_sub_events:
+        # Deferred, not dropped: an event with a failed sub-event is NOT marked processed, so the
+        # next run extracts it again (the successful sub-events merge idempotently).
+        observe_error(
+            "people",
+            "event_not_marked_processed",
+            note=f"{failed_sub_events} sub-event(s) failed to extract, so this event is not "
+            "marked processed; fix the cause and re-run Phase 2 people for the book",
+            event_id=event_id,
+            failed=failed_sub_events,
+            book=book,
+        )
+    else:
+        _mark_event_processed(
+            event_file, people_dir, event_data, new_people_count, updated_people_count
+        )
 
     logger.info(
         "People directory: %d new, %d updated", new_people_count, updated_people_count
     )
-    observe_yield(
-        "people",
-        event_id or "?",
-        len(sub_events),
-        count_nonempty_fulltext(event_data),
-        new_people_count + updated_people_count,
-    )
-    warn_all_subevents_empty(
-        "people", event_id or "?", len(sub_events), int(empty_counter.get("empty", 0))
+    observe_extraction(
+        "people", event_data, new_people_count + updated_people_count, empty_counter
     )
 
     return people_dir

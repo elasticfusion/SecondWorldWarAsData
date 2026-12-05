@@ -27,6 +27,26 @@ PROCESSED_SOURCE_DIRS = (
     Path("output/content"),
 )
 UNPROCESSED_SOURCE_DIRS = (Path("unprocesseddocs"),)
+# where a copy we hold lives (a local holding, a NARA visit scan under contentrepository/nara-scans)
+HELD_ROOTS = tuple(
+    f"{d.as_posix()}/" for d in (*PROCESSED_SOURCE_DIRS, *UNPROCESSED_SOURCE_DIRS)
+)
+_HELD_PATH = re.compile(r"[A-Za-z0-9._/ -]{1,300}")
+
+
+def is_held_path(text: object) -> bool:
+    """``text`` is the path of a copy we hold: under a holdings root, plain characters, no ``..``,
+    ``//`` or ``/./`` segment (a held copy beats every other source, D7: only a real one counts).
+    """
+    s = text if isinstance(text, str) else ""
+    return bool(
+        s.startswith(HELD_ROOTS)
+        and _HELD_PATH.fullmatch(s)
+        and ".." not in s
+        and "//" not in s
+        and "/./" not in s
+    )
+
 
 # MS-number series identifiers: "MS #B-405", "MS # A-105", "B-405", "M-502".
 _MS_ID = re.compile(r"\bMS\s*#?\s*([A-Z])\s*-?\s*(\d{2,4})\b", re.IGNORECASE)

@@ -26,7 +26,7 @@ def test_search_iterates_non_nara_repositories():
             r.json.return_value = {"results": []}
         return r
 
-    br._openserp_down = False
+    br._openserp_open_until = 0.0
     with (
         patch(
             "src.enrichment.bibliography_resolver.get_session",
@@ -80,13 +80,16 @@ def test_collect_verified_candidates_no_grok_accepts_all():
     assert out == ["https://archive.org/details/a", "https://archive.org/details/b"]
 
 
-def test_search_online_sources_aggregates_multiple_findings():
-    """multiple findings per entry is OK: archive.org + gutenberg verified hits BOTH land in
-    resource_urls + source_metadata.findings (not first-source short-circuit).
+def test_the_book_order_queues_every_verified_copy(queued_finds):
+    """multiple findings per entry is OK: archive.org + gutenberg verified hits are BOTH queued for
+    human review (not first-source short-circuit), and neither is written to the record.
 
     Also proves DECOUPLING: with use_openserp=False, archive.org AND gutenberg still run
     (they are independent of OpenSERP) and both produce findings."""
-    entry = {"citation": {"title": "The Lorraine Campaign", "author": "Cole"}}
+    entry = {
+        "BibliographyID": "01HX7YZABCDEFGHJKMNPQRSTVW",
+        "citation": {"title": "The Lorraine Campaign", "author": "Cole"},
+    }
     config = {
         "nara_api_key": "",  # NARA off
         "use_openserp": False,  # OpenSERP OFF — archive.org + gutenberg must still run
@@ -97,17 +100,34 @@ def test_search_online_sources_aggregates_multiple_findings():
         patch.object(br, "_is_nara_searchable", return_value=False),
         patch.object(br, "_search_openserp_archive", return_value=None),
         patch(
-            "src.extraction.supplemental_search.search_archive_org_candidates",
-            return_value=[("https://archive.org/details/a", "The Lorraine Campaign")],
+            "src.extraction.supplemental_search.search_archive_org_records",
+            return_value=[
+                {
+                    "url": "https://archive.org/details/a",
+                    "title": "The Lorraine Campaign",
+                    "creator": "",
+                    "year": "",
+                }
+            ],
         ),
         patch(
-            "src.extraction.supplemental_search.search_gutenberg_candidates",
-            return_value=[("https://gutenberg.org/ebooks/1", "Lorraine")],
+            "src.extraction.supplemental_search.search_gutenberg_records",
+            return_value=[
+                {
+                    "url": "https://gutenberg.org/ebooks/1",
+                    "title": "Lorraine",
+                    "creator": "",
+                    "year": "",
+                }
+            ],
         ),
         patch.object(br, "_verify_openserp_match", return_value=True),
+        patch.object(br, "_page_verdict", return_value=True),  # D14: the page matches
+        patch.object(br, "_archive_meta", return_value=None),
     ):
-        primary = br._search_online_sources(
+        primary = br._search_in_order(
             entry,
+            br.BOOK,
             "The Lorraine Campaign",
             "",
             "The Lorraine Campaign",
@@ -116,12 +136,18 @@ def test_search_online_sources_aggregates_multiple_findings():
         )
 
     assert primary == ("https://archive.org/details/a", "archive_org")
-    assert entry["resource_urls"] == [
+    assert (
+        "resource_urls" not in entry
+    )  # held in the review queue until a human approves
+    assert entry.get("_finds_pending") is True
+    queued = queued_finds("archive-org-find") + queued_finds("gutenberg-find")
+    assert {e["endpoint"] for e in queued} == {
         "https://archive.org/details/a",
         "https://gutenberg.org/ebooks/1",
-    ]
-    findings = entry["source_metadata"]["findings"]
-    assert {f["source"] for f in findings} == {"archive_org", "gutenberg"}
+    }
+    assert {e["request_params"]["origin_entity_id"] for e in queued} == {
+        "01HX7YZABCDEFGHJKMNPQRSTVW"
+    }
 
 
 def test_unknown_title_feeds_verbatim_not_placeholder_to_sources():
@@ -145,16 +171,16 @@ def test_unknown_title_feeds_verbatim_not_placeholder_to_sources():
     with (
         patch.object(br, "_is_nara_searchable", return_value=False),
         patch(
-            "src.extraction.supplemental_search.search_archive_org_candidates",
+            "src.extraction.supplemental_search.search_archive_org_records",
             side_effect=fake_archive,
         ),
         patch(
-            "src.extraction.supplemental_search.search_gutenberg_candidates",
+            "src.extraction.supplemental_search.search_gutenberg_records",
             side_effect=fake_gutenberg,
         ),
     ):
-        br._search_online_sources(
-            entry, "Ltr, Cole to OCMH, 1954", "", "Unknown", None, config
+        br._search_in_order(
+            entry, br.BOOK, "Ltr, Cole to OCMH, 1954", "", "Unknown", None, config
         )
 
     # alt_title preferred over the 'Unknown' placeholder
@@ -212,7 +238,7 @@ def test_openserp_verify_budget_caps_grok_calls():
         }
         return r
 
-    br._openserp_down = False
+    br._openserp_open_until = 0.0
     with (
         patch(
             "src.enrichment.bibliography_resolver.get_session",
@@ -233,11 +259,16 @@ def test_openserp_verify_budget_caps_grok_calls():
     assert calls["n"] <= 5, f"verify budget exceeded: {calls['n']} calls"
 
 
-def test_not_citation_relocates_to_narrative_notes(tmp_path):
+def test_not_citation_relocates_to_narrative_notes(tmp_path, monkeypatch):
     """A not_citation record (narrative footnote) is moved out of output/bibliography/ into
     output/narrative_notes/ — bib file removed, note written with text + provenance."""
     import json
 
+    from src.enrichment import bibliography_resolver as _br
+
+    monkeypatch.setattr(
+        _br, "data_bucket", lambda: ""
+    )  # local mode: never reach real S3
     bib = tmp_path / "output" / "bibliography"
     bib.mkdir(parents=True)
     f = bib / "bib_deadbeef00000000.json"

@@ -19,6 +19,10 @@ import threading
 from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional
 
+from src.utils.clock import utc_now_iso
+from src.utils.config import get_aws_region
+from src.utils.observe import observe
+
 logger = logging.getLogger(__name__)
 
 # Outcomes recorded for every guarded write.
@@ -147,6 +151,23 @@ def reset_stats() -> None:
         _counts.clear()
 
 
+def _stat_failed(where: str, exc: Exception) -> None:
+    """A guard outcome that could not be counted: the systematic-failure alert reads these counts,
+    so a lost stat can hide a cluster. One counted warning per call site and error type.
+    """
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "validation_stats",
+        "record_failed",
+        key=(where, type(exc).__name__),
+        where=where,
+        reason=type(exc).__name__,
+        note="validation counts are incomplete, so the systematic-failure alert may miss a "
+        "cluster; this is a code defect in src/utils/validation_stats.py, report the error type",
+    )
+
+
 def record_validation(
     entity: str,
     outcome: str,
@@ -158,8 +179,8 @@ def record_validation(
     try:
         with _lock:
             _counts[(entity, outcome, keyword or "-", version_state)] += 1
-    except Exception:  # noqa: BLE001 - telemetry must never break the guard
-        pass
+    except Exception as e:  # noqa: BLE001 - telemetry must never break the guard
+        _stat_failed("record_validation", e)
 
 
 def record_record_quality(
@@ -184,8 +205,8 @@ def record_record_quality(
                 # so never let a future/foreign producer put record-derived text into it (PII-safe).
                 if isinstance(code, str) and code in _KNOWN_FLAG_CODES:
                     record_validation(entity, OUTCOME_FLAGGED, code, version_state)
-    except Exception:  # noqa: BLE001 - telemetry must never break the guard
-        pass
+    except Exception as e:  # noqa: BLE001 - telemetry must never break the guard
+        _stat_failed("record_record_quality", e)
 
 
 def _entity_totals() -> Dict[str, int]:
@@ -284,11 +305,10 @@ def write_validation_stats(
     JSON breakdown).
     """
     import json as _json
-    from datetime import datetime, timezone
     from pathlib import Path
 
     snap = get_stats(deferred_flags)
-    snap["generated_at"] = datetime.now(timezone.utc).isoformat()
+    snap["generated_at"] = utc_now_iso()
     try:
         mdir = Path(output_dir) / "metrics"
         mdir.mkdir(parents=True, exist_ok=True)
@@ -296,7 +316,15 @@ def write_validation_stats(
             _json.dumps(snap, indent=2), encoding="utf-8"
         )
     except Exception as e:  # noqa: BLE001
-        logger.debug("Could not write validation stats: %s", e)
+        from src.utils.observe import observe_warn
+
+        observe_warn(
+            "validation_stats",
+            "write_failed",
+            reason=type(e).__name__,
+            note="output/metrics/validation_stats.json was not written; check disk space and "
+            "permissions on the output dir (the counts are still in this run's log)",
+        )
 
     t = snap["totals"]
     logger.info(
@@ -312,14 +340,16 @@ def write_validation_stats(
     # Canonical, greppable OBSERV rollup (the human "Validation stats:" line above is not matched by
     # OBSERV-keyed monitors). block_rate is *1000 as an int permille to keep the line int-only (no
     # float-format log-forging surface, per repo convention).
-    logger.info(
-        "OBSERV validation.summary allow=%d block=%d warn=%d empty=%d flagged=%d block_permille=%d",
-        t.get(OUTCOME_ALLOW, 0),
-        t.get(OUTCOME_BLOCK, 0),
-        t.get(OUTCOME_WARN, 0),
-        t.get(OUTCOME_EMPTY, 0),
-        t.get(OUTCOME_FLAGGED, 0),
-        int(snap["block_rate"] * 1000),
+    observe(
+        "validation",
+        "summary",
+        status="ok",
+        allow=t.get(OUTCOME_ALLOW, 0),
+        block=t.get(OUTCOME_BLOCK, 0),
+        warn=t.get(OUTCOME_WARN, 0),
+        empty=t.get(OUTCOME_EMPTY, 0),
+        flagged=t.get(OUTCOME_FLAGGED, 0),
+        block_permille=int(snap["block_rate"] * 1000),
     )
     for c in snap["systematic_clusters"]:
         logger.warning(
@@ -337,14 +367,16 @@ def write_validation_stats(
         # ERRORs) raises ONE greppable OBSERV anomaly. entity/outcome/keyword are bounded vocab
         # (entity names, OUTCOME_* constants, jsonschema validator keywords / known flag codes) —
         # no record-derived text, so this is log-forging/PII safe.
-        logger.warning(
-            "OBSERV validation.systematic entity=%s outcome=%s keyword=%s count=%d total=%d permille=%d",
-            c["entity"],
-            c.get("outcome", OUTCOME_BLOCK),
-            c["keyword"],
-            c.get("count", c.get("blocks", 0)),
-            c["entity_total"],
-            int(c["rate"] * 1000),
+        observe(
+            "validation",
+            "systematic",
+            status="warn",
+            entity=c["entity"],
+            outcome=c.get("outcome", OUTCOME_BLOCK),
+            keyword=c["keyword"],
+            count=c.get("count", c.get("blocks", 0)),
+            total=c["entity_total"],
+            permille=int(c["rate"] * 1000),
         )
     # Systematic clusters are an UPSTREAM-CODE-BUG signal — alert the operator, don't just log.
     # Publish free-form text to the {env}-wwii-phase2-complete SNS topic, which fans out to
@@ -383,10 +415,7 @@ def _alert_systematic(clusters: List[Dict[str, Any]], block_rate: float) -> None
     try:
         import boto3
 
-        region = os.environ.get(
-            "AWS_REGION", os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-        )
-        boto3.client("sns", region_name=region).publish(
+        boto3.client("sns", region_name=get_aws_region()).publish(
             TopicArn=topic,
             Subject="WWII Pipeline: DATA QUALITY — systematic validation failures",
             Message="\n".join(lines),
@@ -395,4 +424,14 @@ def _alert_systematic(clusters: List[Dict[str, Any]], block_rate: float) -> None
             "Sent systematic-failure data-quality alert (%d cluster(s))", len(clusters)
         )
     except Exception as e:  # noqa: BLE001 - alerting is best-effort
-        logger.warning("Failed to send data-quality alert: %s", e)
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "validation_stats",
+            "alert_failed",
+            reason=type(e).__name__,
+            clusters=len(clusters),
+            note="the systematic-failure alert was NOT delivered; read "
+            "output/metrics/validation_stats.json for the clusters and check the SNS topic "
+            "(NOTIFICATION_TOPIC_ARN) and the task role's sns:Publish permission",
+        )

@@ -25,9 +25,15 @@ from urllib.parse import urlparse
 
 import yaml
 
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.observe import observe_error
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_BLACKLIST = Path("config/domain_blacklist.yaml")
+# Resolved from the repo root (this file is src/enrichment/), never the working directory.
+DEFAULT_BLACKLIST = (
+    Path(__file__).resolve().parents[2] / "config" / "domain_blacklist.yaml"
+)
 # Quarantine holding area — deliberately NOT under content/ or contentrepository/
 # so Phase 1 discovery can never auto-ingest a retrieved-but-unreviewed source.
 QUARANTINE_PREFIX = "bibliography/retrieved/pending_review"
@@ -36,10 +42,7 @@ QUARANTINE_PREFIX = "bibliography/retrieved/pending_review"
 # human-paced rate limiting below. We identify as a normal browser, but we do
 # NOT hammer: one request per domain every few seconds, honoring Retry-After.
 BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": BROWSER_USER_AGENT,
     "Accept": (
         "text/html,application/xhtml+xml,application/xml;q=0.9,"
         "application/pdf,*/*;q=0.8"
@@ -78,13 +81,30 @@ class _DomainPacer:
 _PACER = _DomainPacer()
 
 
+class BlacklistUnavailable(RuntimeError):
+    """The licence blacklist could not be read; nothing may be downloaded without it."""
+
+
 def load_blacklist(path: Path = DEFAULT_BLACKLIST) -> List[str]:
-    """Load blacklisted domains (license-rejected) from the shared config."""
+    """Load blacklisted domains (license-rejected) from the shared config.
+
+    Fails CLOSED: an unreadable or malformed file raises ``BlacklistUnavailable`` (after an
+    alert), because returning [] would switch the licence gate off and let rejected domains be
+    downloaded."""
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as e:
-        logger.warning("Could not load blacklist %s: %s", path, e)
-        return []
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a mapping")
+    except (OSError, yaml.YAMLError, ValueError) as e:
+        observe_error(
+            "source_retrieval",
+            "blacklist_unreadable",
+            path=str(path)[:200],
+            error=type(e).__name__,
+            note="the licence blacklist could not be read, so NO download is made (the gate "
+            "fails closed). Restore/fix config/domain_blacklist.yaml",
+        )
+        raise BlacklistUnavailable(f"{path}: {type(e).__name__}") from e
     return [str(d).strip().lower() for d in (data.get("blacklist") or []) if d]
 
 
@@ -113,7 +133,12 @@ def retrieve_source(
     Non-blocking: any failure returns a status, does not raise.
     """
     if blacklist is None:
-        blacklist = load_blacklist()
+        try:
+            blacklist = load_blacklist()
+        except (
+            BlacklistUnavailable
+        ) as e:  # alerted there; fail closed: download nothing
+            return {"status": "error", "reason": f"blacklist unavailable: {e}"[:200]}
 
     urls = entry.get("resource_urls") or []
     if not urls:
@@ -149,7 +174,7 @@ def _download_to_quarantine(
     # resolved_host_is_safe (resolve + reject non-public IPs, DNS-rebinding). We do NOT rewrite url
     # to the normalized form (clean_url strips query params for dedup; a resource URL's query can be
     # significant). Redirects refused on the GETs below (a redirect can bounce to an internal addr).
-    from src.utils.url_hygiene import vet_url_for_fetch, _pinned_get
+    from src.utils.url_hygiene import _pinned_get, vet_url_for_fetch
 
     vet = vet_url_for_fetch(url, scope="source.download")
     if vet is None:
@@ -160,13 +185,8 @@ def _download_to_quarantine(
     # DNS rebind between the resolved_host_is_safe check and connect cannot reach an internal
     # address (§1.0d). Pass the ORIGINAL url (not clean_url's normalized form) so a significant
     # query string is preserved — _pinned_get only rewrites the netloc to the vetted IP.
+    # a 429 / 5xx / network error is retried by _pinned_get's shared policy (Retry-After)
     resp = _pinned_get(url, host, vetted, timeout=60, headers=BROWSER_HEADERS)
-    if resp.status_code == 429:
-        # Rate-limited: wait the server-requested delay once, then retry.
-        retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-        logger.info("429 from %s — honoring Retry-After=%.0fs", host, retry_after)
-        time.sleep(retry_after)
-        resp = _pinned_get(url, host, vetted, timeout=60, headers=BROWSER_HEADERS)
     if resp.status_code != 200:
         return {"status": "error", "url": url, "reason": f"HTTP {resp.status_code}"}
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -193,15 +213,3 @@ def _download_to_quarantine(
     entry["retrieved_path"] = str(out)
     logger.info("Retrieved (pending review, not processed): %s -> %s", url, out)
     return {"status": "retrieved_pending_review", "url": url, "path": str(out)}
-
-
-def _parse_retry_after(
-    value: Optional[str], default: float = 10.0, cap: float = 120.0
-) -> float:
-    """Parse a Retry-After header (seconds form). Falls back to a sane default."""
-    if not value:
-        return default
-    try:
-        return min(float(value), cap)
-    except (TypeError, ValueError):
-        return default

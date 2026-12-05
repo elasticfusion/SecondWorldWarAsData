@@ -6,18 +6,36 @@ after person extraction. Follows references for deeper enrichment.
 Validates source URLs by fetching content and verifying relevance via Grok.
 """
 
+import copy
 import json
 import logging
+import math
+import re
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import requests
 
+from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
-from src.schemas import inject_metadata
-from src.utils.entity_records import is_record_file
+from src.extraction._entity_common import load_json_index
+from src.utils.record_delta import persist_delta
+from src.utils.clock import utc_today_iso
+from src.utils.entity_records import (
+    canonical_event_mention,
+    is_record_file,
+    load_record,
+)
+from src.utils.find_queue import FindNotStored
+from src.utils.http_pool import BROWSER_HEADERS
+from src.utils.ids import new_ulid
+from src.utils.observe import (
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +43,8 @@ logger = logging.getLogger(__name__)
 def _source_award_citations(person_data: Dict[str, Any]) -> None:
     """Fill authoritative award citations + provenance for people in an award
     context, routed by AWARDING POWER through the YAML source registry
-    (config/award_sources.yaml). Opt-in via AWARD_CITATIONS_ENABLED (default off;
+    (config/award_sources.yaml). Opt-in via config ``enrichment.award_citations``
+    (default false; env AWARD_CITATIONS_ENABLED=true/false overrides;
     makes polite network calls). Behaviour:
 
       * each award routes to the record system of the power that issued it
@@ -37,21 +56,11 @@ def _source_award_citations(person_data: Dict[str, Any]) -> None:
 
     Fail-safe: any error leaves awards unchanged.
     """
-    import os
-
-    if os.getenv("AWARD_CITATIONS_ENABLED", "false").lower() != "true":
+    if not _award_citations_enabled():
         return
-    # THREAD-SAFETY (PR #640): this runs inside the per-person bounded-parallel
-    # enrichment worker (bio_enrich_parallel.prefetch_enrichment). The award
-    # fetch/preserve below writes primary-source pages + error records to
-    # storage (local/S3) via _award_storage()/_persist_award_errors — that write
-    # path is NOT verified thread-safe under parallel workers. It is OFF by
-    # default (opt-in via AWARD_CITATIONS_ENABLED), so the default parallel path
-    # never hits it; if you enable it, either confirm the storage backend is
-    # concurrency-safe or set concurrency.bio_enrichment_parallel=false to force
-    # the serial path first. Do not enable both without that review.
     try:
-        from src.enrichment.award_registry import make_selector
+        from src.enrichment.award_hall_of_valor import reverify_person_citations
+        from src.enrichment.award_registry import make_selector, sources_for
         from src.enrichment.award_sources import (
             enrich_person_awards,
             should_source_awards,
@@ -60,6 +69,9 @@ def _source_award_citations(person_data: Dict[str, Any]) -> None:
         if not should_source_awards(person_data):
             return
         storage = _award_storage()
+        # Older Hall of Valor citations (first-initial rule) are re-verified BEFORE sourcing, so a
+        # removed one is re-sourced with the full-name rule in this same pass.
+        reverify_person_citations(person_data, sources_for("USA", storage=storage))
         selector = make_selector(storage=storage)
         n = enrich_person_awards(person_data, selector)
         if n:
@@ -137,6 +149,70 @@ def _persist_one_award_attempt(persist_sourcing_errors, storage, pid, pname, awa
         persist_sourcing_errors(storage, pid, pname, award.get("award", ""), attempts)
 
 
+_AWARD_STORAGE_LOCK_PREFIX = "award_storage"
+
+
+class _SerializedStorage:
+    """Storage wrapper that serializes access per PATH, so the bounded-parallel enrichment workers
+    (bio_enrich_parallel) cannot interleave on one key. The shared keys are the content-addressed
+    preserved pages (``award_sources/<source>/<sha>.<ext>``: two persons citing one page) and the
+    day-keyed error records (``award_sourcing_errors/<person>/<award>-<date>-<hash>.json``, the hash of the (source, error type) pairs). ``exists``,
+    ``write_bytes`` and ``write_json`` each take the path's lock on their own, so two writes to one
+    path never interleave their bytes and ``exists`` never sees a half-written file. Any other
+    method (reads) passes through unlocked. ``exists`` then ``write_bytes`` (preserve_page) is NOT
+    one locked check-then-write: two writers may both see "absent" and both write the same
+    content-addressed page, a duplicate write with the same result. Different paths never contend.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def _locked(self, path: str):
+        from src.utils.file_lock import _get_file_lock
+
+        return _get_file_lock(Path(_AWARD_STORAGE_LOCK_PREFIX) / str(path))
+
+    def exists(self, path: str) -> bool:
+        with self._locked(path):
+            return self._inner.exists(path)
+
+    def write_bytes(self, path: str, data: bytes) -> None:
+        with self._locked(path):
+            self._inner.write_bytes(path, data)
+
+    def write_json(self, path: str, data) -> bool:
+        with self._locked(path):
+            return self._inner.write_json(path, data)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _award_citations_enabled() -> bool:
+    """Award-citation sourcing switch: env AWARD_CITATIONS_ENABLED (true/false) when set, else
+    config ``enrichment.award_citations`` (default false). Same env-over-config order as the
+    other operator switches (e.g. WINDOW_PARAGRAPHS)."""
+    import os
+
+    env = os.getenv("AWARD_CITATIONS_ENABLED", "").strip().lower()
+    if env:
+        return env == "true"
+    try:
+        from src.utils.config import load_config
+
+        return bool((load_config().get("enrichment") or {}).get("award_citations"))
+    except Exception as e:  # noqa: BLE001 - a missing config means the default: off
+        observe_warn_counted(
+            "enrich_biographies",
+            "award_config_unreadable",
+            key=(type(e).__name__,),
+            error=str(e),
+            note="config.yaml could not be read, so award-citation sourcing stays OFF. Fix the "
+            "config file, or set AWARD_CITATIONS_ENABLED=true to force it on",
+        )
+        return False
+
+
 def _award_storage():
     """Build the storage backend for award-page preservation (local/S3) from config.
     Returns None on any failure (preservation is best-effort, never fatal)."""
@@ -148,22 +224,20 @@ def _award_storage():
 
         config = load_config()
         base = Path(os.getenv("AWARD_PAGES_DIR", "output"))
-        return create_storage(config, base)
+        return _SerializedStorage(create_storage(config, base))
     except Exception as e:  # noqa: BLE001
         logger.debug("award page storage unavailable (%s); pages not preserved", e)
         return None
 
 
-_URL_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-}
+# Award pages and Grokipedia are not Wikimedia sites: many public sources answer a plain client
+# only with a browser profile (see src.utils.http_pool.BROWSER_HEADERS), so they keep that one
+# shared browser User-Agent. Wikipedia calls use src.utils.wikimedia_client.USER_AGENT.
+_URL_HEADERS = {"User-Agent": BROWSER_HEADERS["User-Agent"]}
 
 
 _GROKIPEDIA_PAGE = "https://grokipedia.com/page/"
-_GROKIPEDIA_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+_GROKIPEDIA_UA = BROWSER_HEADERS["User-Agent"]
 # A cached article carries the page it came from on its first line (citation provenance that
 # survives across runs; the in-memory slug map does not).
 _SOURCE_HEADER = "SOURCE_URL: "
@@ -192,11 +266,27 @@ def _as_text(result) -> Optional[str]:
     return result if isinstance(result, str) and result else None
 
 
+def _grokipedia_outcome(person_name: str, result, reason: str = "unavailable"):
+    """The article text or None for a fetch outcome. ``search_cache.TRANSIENT`` (429 / 5xx /
+    timeout / transport error) is an OUTAGE, not an answer: report it (service_outage) and mark the
+    person's lookup deferred so the caller leaves them unstamped (no ``not_found``) and the next
+    pass re-asks. Grokipedia is a website fetched over HTTP, not the xAI API."""
+    from src.utils import service_outage
+    from src.utils.search_cache import TRANSIENT
+
+    if result is TRANSIENT:
+        _mark_transient_miss(person_name, f"grokipedia:{reason}")
+        service_outage.failed("grokipedia", "search", reason)
+        return None
+    service_outage.ok("grokipedia")
+    return _as_text(result)
+
+
 def _from_grokipedia_cache(person_name: str, cached: str, timeout: int):
-    """(handled, text) for a cached value. Article text is served directly; a legacy SEARCH
+    """(handled, result) for a cached value. Article text is served directly; a legacy SEARCH
     page HTML value (its first 5000 chars are <head>/script, so it never yielded a bio) has
-    its matched slug re-derived and the article fetched. Unmatched legacy HTML is not handled
-    (the caller runs the live search)."""
+    its matched slug re-derived and the article fetched (``result`` may then be TRANSIENT).
+    Unmatched legacy HTML is not handled (the caller runs the live search)."""
     if cached == "NOT_FOUND":
         return True, None
     if not _is_search_page_html(cached):
@@ -204,7 +294,7 @@ def _from_grokipedia_cache(person_name: str, cached: str, timeout: int):
     last_name, first_initial = _name_match_tokens(person_name)
     slug = _match_grokipedia_page(cached, last_name.lower(), first_initial.lower())
     if slug:
-        return True, _as_text(_grokipedia_article(person_name, slug, timeout))
+        return True, _grokipedia_article(person_name, slug, timeout)
     return False, None
 
 
@@ -212,34 +302,43 @@ def search_grokipedia(
     person_name: str, timeout: int = 30, max_retries: int = 2
 ) -> Optional[str]:
     """Search Grokipedia for a person and return the matched ARTICLE TEXT (not the search page).
-    Genuine misses are negative-cached; transient failures (429 / 5xx / network) are not.
+    Genuine misses are negative-cached; transient failures (429 / 5xx / timeout / network) are
+    not: they are reported as a ``grokipedia`` outage and the person's lookup is marked deferred
+    (still returns None, but the caller does not stamp ``not_found``).
     """
     from src.utils.search_cache import get_cached
 
     cached = get_cached("grokipedia", person_name)
     if cached:
-        handled, text = _from_grokipedia_cache(person_name, cached, timeout)
+        handled, result = _from_grokipedia_cache(person_name, cached, timeout)
         if handled:
-            return text
+            return _grokipedia_outcome(person_name, result, "article")
 
+    reason = "error"
     for attempt in range(max_retries):
         try:
-            return _as_text(_grokipedia_query_scan(person_name, timeout))
+            result = _grokipedia_query_scan(person_name, timeout)
+            return _grokipedia_outcome(person_name, result, "http_status")
         except requests.Timeout as e:
-            if attempt < max_retries - 1:
-                logger.debug(
-                    "Grokipedia timeout for %s, retrying (%d/%d)...",
-                    person_name,
-                    attempt + 2,
-                    max_retries,
-                )
-            else:
-                logger.debug("Grokipedia timeout for %s: %s", person_name, e)
-        except Exception as e:
+            reason = "timeout"
+            logger.debug(
+                "Grokipedia timeout for %s (%d/%d): %s",
+                person_name,
+                attempt + 1,
+                max_retries,
+                e,
+            )
+        except (
+            requests.RequestException,
+            OSError,
+        ) as e:  # network/transport: an outage, not a miss. A code bug (TypeError...) propagates
+            reason = f"error:{type(e).__name__}"
             logger.debug("Grokipedia search failed for %s: %s", person_name, e)
-            return None
+            break
 
-    return None
+    from src.utils.search_cache import TRANSIENT
+
+    return _grokipedia_outcome(person_name, TRANSIENT, reason)
 
 
 def _grokipedia_query_scan(person_name: str, timeout: int):
@@ -269,10 +368,11 @@ def _grokipedia_query_scan(person_name: str, timeout: int):
         )
         if response.status_code != 200:
             transient = True
-            logger.info(
-                "OBSERV grokipedia.transient status=%d person=%r",
-                response.status_code,
-                person_name[:60],
+            observe_info(
+                "grokipedia",
+                "transient",
+                http_status=response.status_code,
+                person=person_name[:60],
             )
             continue
         from src.enrichment.grokipedia import response_text
@@ -309,11 +409,15 @@ def _grokipedia_article(person_name: str, slug: str, timeout: int):
     url = grokipedia_page_url(slug)
     if url is None:
         # the slug comes from scraped HTML: never splice an unusable value into a URL
-        logger.warning(
-            "OBSERV grokipedia.unclean_slug status=warn person=%r slug=%r (search-result "
-            "markup changed; check src/extraction/enrich_biographies._match_grokipedia_page)",
-            person_name[:60],
-            slug[:80],
+        observe_warn(
+            "grokipedia",
+            "unclean_slug",
+            person=person_name[:60],
+            slug=slug[:80],
+            note=(
+                "search-result markup changed; check "
+                "src/extraction/enrich_biographies._match_grokipedia_page"
+            ),
         )
         return None
     with _bio_cache_lock:
@@ -357,25 +461,20 @@ def _match_grokipedia_page(
     return None
 
 
-def _build_wikipedia_request(person_name: str) -> tuple[str, dict, dict]:
-    """Build Wikipedia API request parameters. Returns (url, params, headers)."""
+def _build_wikipedia_request(person_name: str) -> tuple[str, dict]:
+    """Build Wikipedia API request parameters. Returns (url, params)."""
     api_url = "https://en.wikipedia.org/w/api.php"
     params = {
         "action": "query",
-        "format": "json",
         "titles": person_name,
-        "prop": "extracts|pageimages",
+        "prop": "extracts|pageimages|info",
+        "inprop": "url",
         "exintro": "True",
         "explaintext": "True",
         "redirects": "1",
         "piprop": "original",
     }
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    return api_url, params, headers
+    return api_url, params
 
 
 def _extract_page_content(response_data: dict) -> Optional[str]:
@@ -386,6 +485,15 @@ def _extract_page_content(response_data: dict) -> Optional[str]:
         if page_id != "-1":  # Page exists
             return page_data.get("extract", "")
 
+    return None
+
+
+def _extract_page(response_data: dict) -> Optional[dict]:
+    """The (single) existing page object of a Wikipedia API response, or None."""
+    pages = response_data.get("query", {}).get("pages", {})
+    for page_id, page_data in pages.items():
+        if page_id != "-1":
+            return page_data
     return None
 
 
@@ -430,7 +538,11 @@ _wikipedia_images: dict = {}
 # Grokipedia slug for each person (used to hint Wikipedia lookup)
 _grokipedia_slugs: dict = {}
 
-# Guards the two per-person module caches above. Each worker in the bounded-parallel
+# Citation metadata of the Wikipedia page each person's accepted text came from
+# (title, permalink URL, revision, retrieved_at, confidence + its basis).
+_wikipedia_pages: dict = {}
+
+# Guards the per-person module caches above. Each worker in the bounded-parallel
 # Phase-2 fetch writes/reads its OWN person key (distinct keys never collide), but a
 # concurrent insert can still resize the dict while another thread iterates/reads it;
 # this lock makes those mutations atomic so parallel fetch can never corrupt the cache.
@@ -483,8 +595,11 @@ def _preserve_person_photo(person_name: str, img_url: str) -> Optional[str]:
 
     resp = safe_get(img_url, headers=browser_headers(), timeout=30)
     if resp is None:
-        logger.info(
-            "OBSERV bio.photo_blocked ssrf_or_fetch_fail url=%s", str(img_url)[:120]
+        observe_info(
+            "bio",
+            "photo_blocked",
+            url=str(img_url)[:120],
+            note="ssrf_or_fetch_fail",
         )
         return None
     if resp.status_code != 200 or not resp.content:
@@ -541,7 +656,7 @@ def _is_military_relevant(text: str) -> bool:
     return sum(1 for kw in _MILITARY_KEYWORDS if kw in lower) >= 2
 
 
-def _search_wikipedia_fallback(person_name: str, headers: dict, timeout: int) -> Any:
+def _search_wikipedia_fallback(person_name: str, timeout: int) -> Any:
     """Fall back to Wikipedia search API when direct title lookup misses.
 
     Returns the content, None (genuine miss) or ``search_cache.TRANSIENT`` (rate limit / block /
@@ -559,32 +674,33 @@ def _search_wikipedia_fallback(person_name: str, headers: dict, timeout: int) ->
             # this search fallback — funnels through the same _wikipedia_rate_limit lock, so
             # TOTAL Wikipedia request rate stays <= the politeness bound across all threads.
             _wikipedia_rate_limit()
-            from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+            from src.utils.wikimedia_client import (
+                TRANSIENT,
+                wikimedia_json_or_transient,
+            )
 
-            resp = wikimedia_get(
+            data = wikimedia_json_or_transient(
                 "wikipedia",
                 "https://en.wikipedia.org/w/api.php",
-                params={
+                {
                     "action": "query",
-                    "format": "json",
                     "list": "search",
                     "srsearch": srsearch,
                     "srlimit": "3",
                 },
-                headers=headers,
+                person_name,
                 timeout=timeout,
-                subject=person_name,
-                result_summary_fn=lambda r: f"search status={r.status_code}",
+                summary="search",
             )
-            if resp is TRANSIENT:
+            if data is TRANSIENT:
                 return TRANSIENT
-            if resp.status_code != 200:
+            if data is None:
                 return None
-            results = resp.json().get("query", {}).get("search", [])
+            results = data.get("query", {}).get("search", [])
             if not results:
                 continue
             content = _wiki_fallback_match(
-                results, person_name, last_name, first_initial, headers, timeout
+                results, person_name, last_name, first_initial, timeout
             )
             if (
                 content
@@ -614,9 +730,18 @@ def _name_match_tokens(person_name: str) -> "tuple[str, str]":
     return last_name, first_initial
 
 
+def _has_word(title: str, word: str) -> bool:
+    """Does ``title`` contain ``word`` as a whole word (case-insensitive)? 'lee' is not in 'Leeds'."""
+    if not word:
+        return False
+    return (
+        re.search(rf"(?<!\w){re.escape(word)}(?!\w)", title, re.IGNORECASE) is not None
+    )
+
+
 def _title_matches_person(title: str, last_name: str, first_initial: str) -> bool:
     """Search-hit title must contain the last name and (if known) start with the first initial."""
-    if not last_name or last_name.lower() not in title.lower():
+    if not _has_word(title, last_name):
         return False
     if first_initial:
         title_words = title.split()
@@ -630,7 +755,6 @@ def _wiki_fallback_match(
     person_name: str,
     last_name: str,
     first_initial: str,
-    headers: dict,
     timeout: int,
 ) -> Any:
     """For each Wikipedia search hit, require last-name + first-initial agreement, then fetch the
@@ -639,32 +763,27 @@ def _wiki_fallback_match(
     for result in results:
         if not _title_matches_person(result.get("title", ""), last_name, first_initial):
             continue
-        from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
-
-        resp2 = wikimedia_get(
-            "wikipedia",
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "format": "json",
-                "titles": result["title"],
-                "prop": "extracts|pageimages",
-                "exintro": "True",
-                "explaintext": "True",
-                "redirects": "1",
-                "piprop": "original",
-            },
-            headers=headers,
-            timeout=timeout,
-            subject=person_name,
-            result_summary_fn=lambda r: f"extract status={r.status_code}",
+        from src.utils.wikimedia_client import (
+            TRANSIENT,
+            wikimedia_json_or_transient,
         )
-        if resp2 is TRANSIENT:
+
+        api_url, params = _build_wikipedia_request(result["title"])
+        data = wikimedia_json_or_transient(
+            "wikipedia",
+            api_url,
+            params,
+            person_name,
+            timeout=timeout,
+            summary="extract",
+        )
+        if data is TRANSIENT:
             return TRANSIENT
-        if resp2.status_code == 200:
-            content = _extract_page_content(resp2.json())
+        if data is not None:
+            content = _extract_page_content(data)
             if content and _is_military_relevant(content):
-                _store_wikipedia_image(person_name, resp2.json())
+                _store_wikipedia_image(person_name, data)
+                _record_wikipedia_page(person_name, data, "search")
                 return content
     return None
 
@@ -676,14 +795,18 @@ def search_wikipedia(person_name: str, timeout: int = 30) -> Optional[str]:
     # the cache first: a cached answer costs no request, so it waits for no rate-limit slot (the
     # 5 s wait ran before it, under a lock - every repeat mention of a person paid it)
     cached = get_cached("wikipedia", person_name)
+    with _bio_cache_lock:
+        _wikipedia_pages.pop(person_name, None)  # never carry a previous page forward
     if cached == "NOT_FOUND":
         return None
     if cached:
-        return cached
+        text = _unpack_wikipedia(person_name, cached)
+        if text is not None:
+            return text
+        # old-format / invalid entry: a miss, re-fetched below (and overwritten with metadata)
     _wikipedia_rate_limit()
 
     # If Grokipedia already found a page, use slug as Wikipedia title hint
-    grok_info = get_wikipedia_image(person_name)  # check if already populated
     with _bio_cache_lock:
         grok_slug = _grokipedia_slugs.get(person_name)
     if grok_slug:
@@ -709,27 +832,21 @@ def _fetch_wikipedia_bio(
     person_name: str, wiki_title: str, timeout: int
 ) -> Optional[str]:
     """Direct-title lookup (then search fallback) through the shared Wikimedia client."""
-    from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
+    from src.utils.wikimedia_client import TRANSIENT, wikimedia_json_or_transient
 
-    api_url, params, headers = _build_wikipedia_request(wiki_title)
+    api_url, params = _build_wikipedia_request(wiki_title)
     # 429 / 503 / 403 / 5xx / transport errors are handled once, in the shared client (polite
     # back-off, loud OBSERV); here they mean "unknown, try next run", never "not found".
-    response = wikimedia_get(
-        "wikipedia",
-        api_url,
-        params=params,
-        headers=headers,
-        timeout=timeout,
-        subject=person_name,
-        result_summary_fn=lambda r: f"status={r.status_code}",
+    data = wikimedia_json_or_transient(
+        "wikipedia", api_url, params, person_name, timeout=timeout, summary="bio"
     )
-    if response is TRANSIENT:
+    if data is TRANSIENT:
         _mark_transient_miss(person_name, "lookup")
         return None
-    if response.status_code == 200:
-        return _handle_wikipedia_200(person_name, response, timeout)
-    logger.debug("Wikipedia returned %d for %s", response.status_code, person_name)
-    return None
+    if data is None:
+        logger.debug("Wikipedia returned no usable answer for %s", person_name)
+        return None
+    return _handle_wikipedia_200(person_name, data, timeout)
 
 
 def _mark_transient_miss(person_name: str, reason: str) -> None:
@@ -756,30 +873,183 @@ def _wikipedia_rate_limit() -> None:
         search_wikipedia._last_call = time.time()  # type: ignore[attr-defined]
 
 
-def _handle_wikipedia_200(person_name: str, response, timeout: int) -> Optional[str]:
-    """Handle a 200 Wikipedia API response: extract content, preserve the photo
-    (image + license), cache, and fall back to the search API on a direct-title
-    miss. Extracted verbatim from search_wikipedia — the photo-preserve path
-    (_store_wikipedia_image) and BOTH cache_result writes are unchanged."""
+_WIKI_META_HEADER = "WIKI_META: "
+_WIKI_PAGE_URL = "https://en.wikipedia.org/"
+_CONF_EXACT_TITLE, _CONF_NAME_INITIAL, _CONF_SEARCH, _CONF_SURNAME = 0.9, 0.8, 0.7, 0.6
+
+
+def _norm_title(title: str) -> str:
+    """Casefolded title without a trailing disambiguation, e.g. 'Omar Bradley (general)'."""
+    return title.split(" (")[0].strip().casefold()
+
+
+def _wikipedia_match(person_name: str, title: str, via: str) -> "tuple[float, str]":
+    """(confidence, basis) from how well the page title matches the person. The page already
+    passed the military-relevance check. Rule: exact title == name 0.9; surname + first initial
+    0.8 (direct title); found through the search API (surname + initial) 0.7; surname only 0.6.
+    """
+    if _norm_title(title) == person_name.strip().casefold():
+        return _CONF_EXACT_TITLE, "exact title match; military-relevant extract"
+    last_name, first_initial = _name_match_tokens(person_name)
+    if _title_matches_person(title, last_name, first_initial):
+        if via == "search":
+            return (
+                _CONF_SEARCH,
+                "search hit, surname+initial title match; military-relevant",
+            )
+        return _CONF_NAME_INITIAL, "surname+initial title match; military-relevant"
+    return _CONF_SURNAME, "surname-only title match; military-relevant"
+
+
+def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
+    """Remember which page (title, permalink, revision) the accepted text came from; returns
+    the recorded metadata (callers use it instead of re-reading the shared dict)."""
+    from urllib.parse import quote
+
+    page = _extract_page(data) or {}
+    title = str(page.get("title") or "")
+    try:
+        revision: Optional[int] = int(page.get("lastrevid"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        revision = None
+    slug = quote(title.replace(" ", "_"), safe="_-.,()'")
+    url: Optional[str] = None  # no title, no citation to nowhere
+    if title.strip():
+        url = f"{_WIKI_PAGE_URL}wiki/{slug}"
+        if revision:
+            url = f"{_WIKI_PAGE_URL}w/index.php?title={slug}&oldid={revision}"
+    confidence, basis = _wikipedia_match(person_name, title, via)
+    meta = {
+        "title": title,
+        "url": url,
+        "revision": revision,
+        "retrieved_at": utc_today_iso(),
+        "confidence": confidence,
+        "confidence_basis": basis,
+    }
+    with _bio_cache_lock:
+        _wikipedia_pages[person_name] = meta
+    return meta
+
+
+def _pack_wikipedia(meta: dict, text: str) -> str:
+    """Cache value: page metadata on the first line (survives across runs) + the extract.
+    ALWAYS packed (``{}`` when no page is known), so an extract that itself starts with the
+    header marker is only ever read as text, after the header line this function wrote.
+    """
+    return f"{_WIKI_META_HEADER}{json.dumps(meta, sort_keys=True)}\n{text}"
+
+
+def _valid_wikipedia_meta(meta: Any) -> bool:
+    """Is a cached page-metadata dict complete and sane (str title/url/retrieved_at/basis, url
+    on Wikipedia, int-or-absent revision, finite 0 <= confidence <= 1)?"""
+    if not isinstance(meta, dict):
+        return False
+    strs = [meta.get(k) for k in ("title", "url", "retrieved_at", "confidence_basis")]
+    if not all(isinstance(v, str) and v for v in strs):
+        return False
+    return (
+        meta["url"].startswith(_WIKI_PAGE_URL)
+        and _valid_revision(meta.get("revision"))
+        and _valid_confidence(meta.get("confidence"))
+    )
+
+
+def _valid_revision(revision: Any) -> bool:
+    return revision is None or (
+        isinstance(revision, int) and not isinstance(revision, bool)
+    )
+
+
+def _valid_confidence(conf: Any) -> bool:
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)):
+        return False
+    return math.isfinite(conf) and 0 <= conf <= 1
+
+
+def _unpack_wikipedia(person_name: str, cached: str) -> Optional[str]:
+    """Extract text from a cache value and restore its page metadata. None = a cache MISS:
+    a value without a valid header (the old unvetted direct-title format, a ``{}`` header, or
+    malformed metadata) is not served; the caller re-fetches (Wikipedia is free)."""
+    if not cached.startswith(_WIKI_META_HEADER):
+        return None
+    header, _, text = cached.partition("\n")
+    try:
+        meta = json.loads(header[len(_WIKI_META_HEADER) :])
+    except ValueError:
+        return None
+    if not _valid_wikipedia_meta(meta) or not text:
+        return None
+    with _bio_cache_lock:
+        _wikipedia_pages[person_name] = meta
+    return text
+
+
+def _direct_hit_rejection(person_name: str, title: str, content: str) -> Optional[str]:
+    """Why a direct-title hit is not this person's biography (None = accept): the title must
+    carry the surname and the extract must read as military (same checks as a search hit).
+    """
+    last_name, _ = _name_match_tokens(person_name)
+    if not _has_word(title, last_name):
+        return "name_mismatch"
+    if not _is_military_relevant(content):
+        return "not_military"
+    return None
+
+
+def _handle_wikipedia_200(person_name: str, data: dict, timeout: int) -> Optional[str]:
+    """Handle a 200 Wikipedia API response: vet a direct-title page (surname + military
+    relevance), preserve its photo (image + license), cache it with its page metadata, and fall
+    back to the search API on a direct-title miss or rejection."""
     from src.utils.search_cache import cache_result
 
-    _, _, headers = _build_wikipedia_request(person_name)
-    content = _extract_page_content(response.json())
-    # Store image + license + preserve the photo itself.
-    _store_wikipedia_image(person_name, response.json())
+    page = _extract_page(data) or {}
+    content = page.get("extract") or ""
+    title = str(page.get("title") or "")
     if content:
-        cache_result("wikipedia", person_name, content)
-        return content
-    # Direct title miss — try search API
-    content = _search_wikipedia_fallback(person_name, headers, timeout)
+        reason = _direct_hit_rejection(person_name, title, content)
+        if reason is None:
+            _store_wikipedia_image(person_name, data)
+            meta = _record_wikipedia_page(person_name, data, "direct")
+            cache_result("wikipedia", person_name, _pack_wikipedia(meta, content))
+            return content
+        observe_warn_counted(
+            "enrich_biographies",
+            "wikipedia_direct_hit_rejected",
+            key=(reason,),
+            note="a direct-title Wikipedia page was not accepted as this person (name or "
+            "military check failed); the search fallback ran. If many, review the person's "
+            "name or add the right title",
+            person=person_name,
+            page_title=title,
+        )
+    # Direct title miss or rejection: try search API
+    content = _search_wikipedia_fallback(person_name, timeout)
     from src.utils.search_cache import TRANSIENT
 
     if content is TRANSIENT:
         # Unknown, not a miss: do NOT write NOT_FOUND (the next run would stamp not_found).
         _mark_transient_miss(person_name, "search_fallback")
         return None
-    cache_result("wikipedia", person_name, content)
+    with _bio_cache_lock:
+        page_meta = _wikipedia_pages.get(person_name)
+    if content:
+        cache_result(
+            "wikipedia", person_name, _pack_wikipedia(page_meta or {}, content)
+        )
+    else:
+        cache_result("wikipedia", person_name, content)
     return content
+
+
+# Provenance keys only this module sets (from the fetched page, never from Grok's JSON).
+_PRIVATE_SOURCE_KEYS = (
+    "_source_url",
+    "_page_title",
+    "_retrieved_at",
+    "_confidence",
+    "_confidence_basis",
+)
 
 
 def extract_biographical_data(
@@ -812,7 +1082,8 @@ def extract_biographical_data(
                 # Add source tracking
                 # Grok's JSON comes from untrusted page text: it may never set our private
                 # provenance keys (a "_source_url" there would become a citation)
-                result.pop("_source_url", None)
+                for private in _PRIVATE_SOURCE_KEYS:
+                    result.pop(private, None)
                 result["_source"] = source_name
                 return result
 
@@ -859,9 +1130,7 @@ def search_references(
                 ref, text, f"Grokipedia: {ref}", grok_client
             )
             if data:
-                page = _source_page_url(ref, "Grokipedia")
-                if page:
-                    data["_source_url"] = page
+                _attach_source_meta(data, ref, "Grokipedia")
                 enrichment_data.append(data)
                 continue
 
@@ -877,6 +1146,7 @@ def search_references(
                 ref, text, f"Wikipedia: {ref}", grok_client
             )
             if data:
+                _attach_source_meta(data, ref, "Wikipedia")
                 enrichment_data.append(data)
 
     return enrichment_data
@@ -909,7 +1179,9 @@ def _fetch_url_content(
 
     live_html, status = fetch_text_safe(url, timeout=timeout, headers=_URL_HEADERS)
     if status is None and live_html is None:
-        logger.info("OBSERV bio.url_blocked ssrf_or_fetch_fail url=%s", str(url)[:120])
+        observe_info(
+            "bio", "url_blocked", url=str(url)[:120], note="ssrf_or_fetch_fail"
+        )
     elif status is not None and status != 200:
         logger.debug("  URL returned %d: %s", status, url)
         live_html = None
@@ -960,6 +1232,8 @@ def _validate_url_relevance(
                 result.get("reason", "")[:80],
             )
             return relevant
+    except BatchModeCollecting:
+        raise  # queued for the batch: not an answer (the next round asks again)
     except Exception as exc:
         logger.debug("  URL relevance check failed: %s", exc)
     return False
@@ -973,26 +1247,39 @@ def validate_source_urls(
 ) -> list[dict]:
     """Fetch each URL, verify it exists and is relevant via Grok.
 
-    Returns list of validated source dicts with url, status, and reason.
+    Returns list of validated source dicts with url, status and relevance; a relevant one also
+    carries the fetched ``page`` and its ``provenance`` (live, or the Internet Archive copy), so the
+    find keeps the page it was judged on.
     """
+    from src.utils.batch_pending import Pending
+
     validated = []
+    pending = Pending()  # batch rounds: every URL's check is queued in the same round
     for url in urls[:max_urls]:
         if not url or not url.startswith("http"):
             continue
 
         logger.info("  Validating URL: %s", url)
 
-        page_text = _fetch_url_content(url)
+        prov: Dict[str, Any] = {}
+        page_text = _fetch_url_content(url, provenance=prov)
         if page_text is None:
             logger.info("    ❌ URL unreachable")
             validated.append({"url": url, "status": "broken", "relevant": False})
             continue
 
-        relevant = _validate_url_relevance(url, page_text, person_name, grok_client)
+        try:
+            relevant = _validate_url_relevance(url, page_text, person_name, grok_client)
+        except BatchModeCollecting as e:
+            pending.note(e)
+            continue
         status = "validated" if relevant else "irrelevant"
         logger.info("    %s %s", "✅" if relevant else "❌", status)
-        validated.append({"url": url, "status": status, "relevant": relevant})
-
+        found = {"url": url, "status": status, "relevant": relevant}
+        if relevant:
+            found.update(page=page_text, provenance=prov)
+        validated.append(found)
+    pending.raise_if_queued()
     return validated
 
 
@@ -1010,12 +1297,39 @@ def _search_and_enrich(
     if text:
         data = extract_biographical_data(person_name, text, source_name, grok_client)
         if data:
-            page = _source_page_url(person_name, source_name)
-            if page:
-                data["_source_url"] = page
+            _attach_source_meta(data, person_name, source_name)
             return _merge_enrichment(bio_profile, data)
 
     return False
+
+
+def _attach_source_meta(
+    data: Dict[str, Any], person_name: str, source_name: str
+) -> None:
+    """Stamp the page the text came from (URL, title, retrieved date, match confidence + basis)
+    onto the extracted data so _merge_enrichment can cite it."""
+    if source_name == "Wikipedia":
+        with _bio_cache_lock:
+            meta = _wikipedia_pages.get(person_name)
+        if not meta:
+            observe_warn_counted(
+                "enrich_biographies",
+                "wikipedia_text_without_page",
+                key=("no_page_recorded",),
+                note="Wikipedia text arrived with no recorded page, so its facts are "
+                "uncitable; check _record_wikipedia_page ran for this person's fetch path",
+                person=person_name,
+            )
+            return
+        data["_source_url"] = meta.get("url")
+        data["_page_title"] = meta.get("title")
+        data["_retrieved_at"] = meta.get("retrieved_at")
+        data["_confidence"] = meta.get("confidence")
+        data["_confidence_basis"] = meta.get("confidence_basis")
+        return
+    page = _source_page_url(person_name, source_name)
+    if page:
+        data["_source_url"] = page
 
 
 def _source_page_url(person_name: str, source_name: str) -> Optional[str]:
@@ -1041,48 +1355,151 @@ def _follow_references(bio_profile: Dict[str, Any], grok_client: GrokClient) -> 
     return enriched
 
 
-def _validate_and_store_urls(
+_FIND_PROVIDER = "llm-find"
+
+
+def _find_not_stored(person_name: str, error: Exception) -> None:
+    """The review queue refused a write: the person is left unstamped (not enriched, not
+    ``not_found``), so the next run asks again."""
+    observe_warn(
+        "enrich_biographies",
+        "find_not_stored",
+        person=str(person_name)[:60],
+        err=str(error)[:120],
+        note=(
+            "left unstamped; the next run asks again. Check the task role's DynamoDB access "
+            "to the api-cache table"
+        ),
+    )
+
+
+_MAX_SUGGESTED_URLS = 5  # the most URLs Grok may suggest per person that are looked at
+
+
+def _fresh_suggested_urls(bio_profile: Dict[str, Any], origin: Any) -> "list[str]":
+    """The suggested URLs (popped from the profile; at most ``_MAX_SUGGESTED_URLS``, strings only)
+    that no earlier run queued, whatever its review status: those cost no fetch and no Grok request.
+    """
+    from src.utils import find_queue
+
+    suggested = bio_profile.pop("source_urls", [])
+    urls = [
+        u
+        for u in (suggested if isinstance(suggested, list) else [])[
+            :_MAX_SUGGESTED_URLS
+        ]
+        if isinstance(u, str)
+    ]
+    return [
+        u
+        for u in urls
+        if find_queue.is_queueable(
+            u
+        )  # a malformed or unsafe URL is never logged or fetched
+        and not find_queue.already_queued(_FIND_PROVIDER, u, origin)
+    ]
+
+
+def _queue_suggested_urls(
     bio_profile: Dict[str, Any],
+    person_data: Dict[str, Any],
     person_name: str,
     grok_client: GrokClient,
-) -> bool:
-    """Validate source URLs from Grok and store validated ones."""
-    source_urls = bio_profile.pop("source_urls", [])
-    if not source_urls:
-        return False
-    logger.info("  Validating %d source URL(s)...", len(source_urls))
-    results = validate_source_urls(source_urls, person_name, grok_client)
-    validated = [r for r in results if r["relevant"]]
-    if not validated:
-        return False
-    sources = bio_profile.get("biography_sources", [])
-    for r in validated:
-        sources.append(
-            {
-                "source": r["url"],
-                "page": None,
-                "confidence": 0.9,
-                "fields_sourced": ["url_validated"],
-            }
+) -> int:
+    """Validate the source URLs Grok suggested and queue each relevant page for human review
+    (provider ``llm-find``, origin: the person record's ULID). Nothing is written to
+    ``biography_sources[]``: a find is held in the queue until a human approves it, so the record is
+    not changed by it. The same-site links on each relevant page are followed first (D20). Returns
+    the number of finds queued. Raises ``find_queue.FindNotStored`` when the queue refused a write:
+    the caller leaves the person unstamped, so the next run asks again (Grok's answer is cached, so
+    nothing is paid twice)."""
+    from src.utils import find_queue
+
+    origin = find_queue.entity_origin("person", person_data, query=person_name)
+    if origin is None:
+        bio_profile.pop("source_urls", None)
+        return 0
+    fresh = _fresh_suggested_urls(bio_profile, origin)
+    if not fresh:
+        return 0
+    logger.info("  Validating %d source URL(s)...", len(fresh))
+    from src.utils.batch_pending import Pending
+
+    queued = 0
+    pending = Pending()  # batch rounds: every page's link checks go in the same round
+    for r in validate_source_urls(fresh, person_name, grok_client):
+        if r["relevant"]:
+            try:
+                queued += _follow_and_queue(
+                    r, origin, person_name, grok_client, skip=set(fresh)
+                )
+            except BatchModeCollecting as e:
+                pending.note(e)
+    pending.raise_if_queued()
+    return queued
+
+
+def _follow_and_queue(
+    r: Dict[str, Any],
+    origin: Any,
+    person_name: str,
+    grok_client: GrokClient,
+    followed_from: Optional[str] = None,
+    skip: Optional[set] = None,
+) -> int:
+    """Queue one relevant page (1 when newly queued). D20: a suggested page's same-site links are
+    followed BEFORE it is queued (Grok checks each; a yes is validated like a suggested URL and
+    queued with ``followed_from``); a followed page is not followed again (one hop)."""
+    from src.enrichment import followed_links
+    from src.utils import find_pages, find_queue
+
+    if followed_from is None:
+        followed_links.follow(
+            r["url"],
+            followed_links.cleaned_html(r["url"], r.get("page") or ""),
+            context=person_name,
+            grok_client=grok_client,
+            handle=lambda u, _text: _followed_page(
+                u, r["url"], origin, person_name, grok_client
+            ),
+            skip=lambda u: u in (skip or set())
+            or find_queue.already_queued(_FIND_PROVIDER, u, origin),
         )
-    bio_profile["biography_sources"] = sources
-    return True
+    page = find_pages.keep(r["url"], r.get("page") or "", r.get("provenance"))
+    params = {"suggested_by": "grok", "validation": r["status"], **page}
+    if followed_from:
+        params["followed_from"] = followed_from
+    status = find_queue.enqueue_find(
+        provider=_FIND_PROVIDER,
+        url=r["url"],
+        verdict=find_queue.RELEVANT,  # fetched, and Grok called the page relevant
+        origin=origin,
+        summary=f"Grok-suggested source for {person_name}"
+        + (" (linked from a verified page)" if followed_from else ""),
+        params=params,
+    )
+    if status == find_queue.FAILED:
+        raise find_queue.FindNotStored(find_queue.clean_for_log(r["url"]))
+    return 1 if status == find_queue.ENQUEUED else 0
 
 
-def _should_re_search(data: dict) -> bool:
-    """Check if a not_found entity should be re-searched based on age."""
-    from src.enrichment.enrichment_gate import should_re_search
-
-    return should_re_search(data)
+def _followed_page(
+    url: str, parent: str, origin: Any, person_name: str, grok_client: GrokClient
+) -> int:
+    """Grok's page check of a followed link (the suggested-URL check) and, when relevant, its queue."""
+    for r in validate_source_urls([url], person_name, grok_client, max_urls=1):
+        if r["relevant"]:
+            return _follow_and_queue(r, origin, person_name, grok_client, parent)
+    return 0
 
 
 def _load_person_for_enrichment(person_file: Path) -> Optional[tuple]:
     """Load person file, return (data, name, bio_profile) or None if skip."""
-    try:
-        with open(person_file, encoding="utf-8") as f:
-            person_data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.error("Failed to load %s: %s", person_file.name, e)
+    from src.utils.entity_records import load_record
+
+    # a corrupt record is alerted (record.corrupt) and the book held at the end of the run
+    person_data = load_record(person_file, "enrich_biographies")
+    if person_data is None:
         return None
 
     person_name = person_data.get("name", "")
@@ -1108,8 +1525,11 @@ def _run_enrichment_steps(
     bio_profile: Dict[str, Any],
     grok_client: GrokClient,
     search_references_flag: bool,
+    person_data: Dict[str, Any],
 ) -> bool:
-    """Run all enrichment steps, return True if any data added."""
+    """Run all enrichment steps, return True if any data added. Pages Grok suggested are queued
+    for review (``person_data``'s ULID is their origin) and do not count as data added.
+    """
     added = _search_and_enrich(
         person_name, "Grokipedia", search_grokipedia, bio_profile, grok_client
     )
@@ -1121,7 +1541,7 @@ def _run_enrichment_steps(
     )
     if search_references_flag:
         added = _follow_references(bio_profile, grok_client) or added
-    added = _validate_and_store_urls(bio_profile, person_name, grok_client) or added
+    _queue_suggested_urls(bio_profile, person_data, person_name, grok_client)
     return added
 
 
@@ -1137,14 +1557,20 @@ def enrich_person_biography(
         return False
 
     person_data, person_name, bio_profile = loaded
+    base = copy.deepcopy(
+        person_data
+    )  # what is on disk now; the final write applies the diff
     logger.info("Enriching: %s", person_name)
 
     try:
         enriched = _run_enrichment_steps(
-            person_name, bio_profile, grok_client, search_references_flag
+            person_name, bio_profile, grok_client, search_references_flag, person_data
         )
     except BatchModeCollecting:
         # Batch mode — request collected, don't mark as not_found
+        return False
+    except FindNotStored as e:
+        _find_not_stored(person_name, e)
         return False
 
     from src.utils.wikimedia_client import PEOPLE, lookup_was_transient
@@ -1157,19 +1583,15 @@ def enrich_person_biography(
     if not enriched:
         logger.info("  No new data found")
         person_data["enrichment_status"] = "not_found"
-        person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
-        from src.utils.file_lock import write_json_with_lock
-
-        write_json_with_lock(person_file, person_data, entity="people")
+        person_data["last_enrichment_search"] = utc_today_iso()
+        persist_delta(
+            person_file, base, person_data, "people", entity="people"
+        )  # refusal: guard alerts
         return False
 
     person_data["biographical_profile"] = bio_profile
     person_data["enrichment_status"] = "enriched"
-    person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-        "%Y-%m-%d"
-    )
+    person_data["last_enrichment_search"] = utc_today_iso()
 
     # Authoritative award citations (US personnel in an award context): fill
     # verbatim citation text + provenance from Hall of Valor (direct, polite,
@@ -1189,12 +1611,19 @@ def enrich_person_biography(
 
         Person(**person_data)
     except Exception as e:
-        logger.error("  ❌ Validation failed for %s: %s", person_name, e)
+        observe_error(
+            "biographies",
+            "validation_failed",
+            note="the enriched person record failed validation and was NOT saved; the person "
+            "is retried next run. If it repeats, fix the field the error type points at and "
+            "re-run Phase 3 biography enrichment",
+            file=getattr(person_file, "name", str(person_file)),
+            err=type(e).__name__,
+        )
         return False
 
-    from src.utils.file_lock import write_json_with_lock
-
-    write_json_with_lock(person_file, person_data, entity="people")
+    if not persist_delta(person_file, base, person_data, "people", entity="people"):
+        return False  # refused (the guard alerted) or gone: not saved, not counted
     logger.info("  ✅ Enriched %s", person_name)
     return True
 
@@ -1209,7 +1638,7 @@ def _is_already_enriched(person_data: Dict[str, Any]) -> bool:
     bio_profile = person_data.get("biographical_profile") or {}
     if bio_profile.get("birth_date") or bio_profile.get("biographical_details"):
         return True
-    if person_data.get("enrichment_status") == "not_found" and not _should_re_search(
+    if person_data.get("enrichment_status") == "not_found" and not should_re_search(
         person_data
     ):
         return True
@@ -1229,7 +1658,7 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
 
     GATED: skips (returns False) when the record is already enriched or is a fresh
     ``not_found`` (same staleness logic as ``enrich_all_people`` via
-    ``_load_person_for_enrichment`` / ``_should_re_search``). On a genuine
+    ``_load_person_for_enrichment`` / ``enrichment_gate.should_re_search``). On a genuine
     ``BatchModeCollecting`` the request is collected and False is returned (not marked
     not_found).
     """
@@ -1246,11 +1675,18 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
 
     try:
         enriched = _run_enrichment_steps(
-            person_name, bio_profile, grok_client, search_references_flag=True
+            person_name,
+            bio_profile,
+            grok_client,
+            search_references_flag=True,
+            person_data=person_data,
         )
     except BatchModeCollecting:
         # Batch mode — request collected; leave record untouched (don't mark not_found).
         raise
+    except FindNotStored as e:
+        _find_not_stored(person_name, e)
+        return False
 
     from src.utils.wikimedia_client import PEOPLE, lookup_was_transient
 
@@ -1261,18 +1697,14 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
 
     if not enriched:
         person_data["enrichment_status"] = "not_found"
-        person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
+        person_data["last_enrichment_search"] = utc_today_iso()
         return True
 
     person_data["biographical_profile"] = bio_profile
     person_data["enrichment_status"] = "enriched"
-    person_data["last_enrichment_search"] = datetime.now(timezone.utc).strftime(
-        "%Y-%m-%d"
-    )
+    person_data["last_enrichment_search"] = utc_today_iso()
 
-    # Authoritative award citations (opt-in via AWARD_CITATIONS_ENABLED). Fail-safe.
+    # Authoritative award citations (opt-in via enrichment.award_citations). Fail-safe.
     _source_award_citations(person_data)
 
     # Title/alias-implied civilian memberships (date-unverified; opt-in Grok temporal
@@ -1286,20 +1718,10 @@ def _merge_simple_fields(
     bio_profile: Dict[str, Any], enrichment: Dict[str, Any]
 ) -> bool:
     """Merge simple fields. Returns True if modified."""
-    modified = False
-    simple_fields = [
-        "birth_date",
-        "birth_place",
-        "death_date",
-        "death_place",
-        "nationality",
-        "nationality_served",
-        "role_type",
-        "primary_group_id",
-        "biographical_details",
-    ]
+    from src.extraction.people import BIO_SIMPLE_FIELDS
 
-    for field in simple_fields:
+    modified = False
+    for field in BIO_SIMPLE_FIELDS:
         if enrichment.get(field) and not bio_profile.get(field):
             bio_profile[field] = enrichment[field]
             modified = True
@@ -1364,37 +1786,66 @@ def _merge_family(bio_profile: Dict[str, Any], enrichment: Dict[str, Any]) -> bo
     return modified
 
 
+def _pop_source_provenance(enrichment: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove and validate the private provenance keys. Only a page URL this module builds
+    (Grokipedia article / Wikipedia permalink) is accepted; a missing/invalid confidence falls
+    back to the documented default with its basis recorded."""
+    page = enrichment.pop("_source_url", None)
+    if not (
+        isinstance(page, str) and page.startswith((_GROKIPEDIA_PAGE, _WIKI_PAGE_URL))
+    ):
+        page = None
+    confidence = enrichment.pop("_confidence", None)
+    basis = enrichment.pop("_confidence_basis", None)
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
+        confidence, basis = (
+            _DEFAULT_EXTERNAL_CONFIDENCE,
+            "default for an external source",
+        )
+    return {
+        "page": page,
+        "page_title": enrichment.pop("_page_title", None),
+        "retrieved_at": enrichment.pop("_retrieved_at", None),
+        "confidence": confidence,
+        "confidence_basis": basis,
+    }
+
+
 def _merge_enrichment(bio_profile: Dict[str, Any], enrichment: Dict[str, Any]) -> bool:
     """Merge enrichment data into biographical profile.
 
     Returns True if any new data was added.
     """
     source = enrichment.pop("_source", "Unknown")
-    # the exact page the facts came from (e.g. the Grokipedia article URL) - citation provenance;
-    # only a URL this module built is accepted
-    page = enrichment.pop("_source_url", None)
-    if not (isinstance(page, str) and page.startswith("https://grokipedia.com/page/")):
-        page = None
+    prov = _pop_source_provenance(enrichment)
 
-    # Merge different field types
+    before = copy.deepcopy(bio_profile)
     modified = _merge_simple_fields(bio_profile, enrichment)
     modified = _merge_list_fields(bio_profile, enrichment) or modified
     modified = _merge_family(bio_profile, enrichment) or modified
 
-    # Add source tracking if data was added
     if modified:
-        sources = bio_profile.get("biography_sources", [])
-        sources.append(
-            {
-                "source": source,
-                "page": page,
-                "confidence": 0.8,  # External sources get lower confidence
-                "fields_sourced": list(enrichment.keys()),
-            }
-        )
-        bio_profile["biography_sources"] = sources
+        entry: Dict[str, Any] = {
+            "source": source,
+            "page": prov["page"],
+            "confidence": prov["confidence"],
+            "confidence_basis": prov["confidence_basis"],
+            # only the keys that actually changed the record, not everything Grok returned
+            "fields_sourced": [
+                k for k in enrichment if bio_profile.get(k) != before.get(k)
+            ],
+        }
+        for key in ("page_title", "retrieved_at"):
+            if prov[key]:
+                entry[key] = prov[key]
+        bio_profile.setdefault("biography_sources", []).append(entry)
 
     return modified
+
+
+_DEFAULT_EXTERNAL_CONFIDENCE = (
+    0.8  # non-Wikipedia external sources: no match quality known
+)
 
 
 def _find_group_file(
@@ -1416,6 +1867,17 @@ def _find_group_file(
                 return path
 
     # Canonical-key path (unify linker with deduper).
+    return _find_group_file_by_key(unit_name, group_index, groups_dir)
+
+
+def _find_group_file_by_key(
+    unit_name: str, group_index: Dict[str, str], groups_dir: Path
+) -> Optional[Path]:
+    """The group whose canonical unit key matches ``unit_name``'s. A missing/corrupt nickname
+    table (``NicknameTableError``) propagates so the step holds; any other failure is a miss.
+    """
+    from src.dedup.unit_key import NicknameTableError
+
     try:
         from src.dedup.unit_key import derive_unit_key, unit_keys_match
 
@@ -1431,22 +1893,17 @@ def _find_group_file(
                 path = groups_dir / filename
                 if path.exists():
                     return path
+    except NicknameTableError:
+        raise  # the table is missing/corrupt (alerted once): hold the step, never link blindly
     except Exception:  # noqa: BLE001 - linking is best-effort; never block enrichment
         return None
     return None
 
 
-def _add_member_to_group(
-    group_file: Path, person_id: str, person_name: str, unit: Dict[str, Any]
-) -> bool:
-    """Add person as member to a group file. Returns True if added."""
-    with open(group_file, "r", encoding="utf-8") as f:
-        group_data = json.load(f)
-
-    members = group_data.setdefault("members", [])
-    if any(m.get("PersonID") == person_id for m in members):
-        return False
-
+def _member_entry(
+    person_id: str, person_name: str, unit: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The group-side member entry for a person (civilian memberships keep their provenance)."""
     member = {
         "PersonID": person_id,
         "name": person_name,
@@ -1464,12 +1921,29 @@ def _add_member_to_group(
     # A date-unverified membership is lower confidence on the group side.
     if unit.get("date_verified") is False and unit.get("implied_from_title"):
         member["confidence"] = 0.3
-    members.append(member)
+    return member
 
-    from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(group_file, group_data, entity="people_groups")
-    return True
+def _add_member_to_group(
+    group_file: Path, person_id: str, person_name: str, unit: Dict[str, Any]
+) -> bool:
+    """Add person as member to a group file. Returns True if added.
+
+    The read, the membership check and the write all happen under one ``locked_json`` (no slow
+    call between them), so a concurrent member add or enrichment of the group is not lost. A
+    refused write is alerted once by the guard; here it only means "not linked"."""
+    from src.utils.file_lock import locked_json
+
+    if load_record(group_file, "enrich_biographies") is None:  # corrupt: alerted once
+        return False
+    with locked_json(group_file) as (group_data, save):
+        if not isinstance(group_data, dict) or not group_data:
+            return False
+        members = group_data.setdefault("members", [])
+        if any(m.get("PersonID") == person_id for m in members):
+            return False
+        members.append(_member_entry(person_id, person_name, unit))
+        return bool(save(group_data))
 
 
 def _link_person_to_groups(
@@ -1479,8 +1953,11 @@ def _link_person_to_groups(
     if not people_groups_dir.exists():
         return 0
 
-    with open(person_file, "r", encoding="utf-8") as f:
-        person_data = json.load(f)
+    person_data = load_record(
+        person_file, "enrich_biographies"
+    )  # corrupt: alerted once
+    if person_data is None:
+        return 0
 
     bio = person_data.get("biographical_profile", {})
     units = bio.get("units_served", [])
@@ -1496,8 +1973,9 @@ def _link_person_to_groups(
     index_file = people_groups_dir / "index.json"
     if not index_file.exists():
         return 0
-    with open(index_file, "r", encoding="utf-8") as f:
-        group_index = json.load(f)
+    group_index = load_json_index(
+        index_file, "people_groups"
+    )  # unreadable: raises, holds
 
     linked = _link_units(
         units,
@@ -1548,7 +2026,20 @@ def _validate_and_canonicalize_unit(
             "canonical": canonical,
             "echelon": str(parsed.get("echelon") or "").strip(),
         }
-    except Exception:  # noqa: BLE001 - validation is best-effort; never block linking
+    except BatchModeCollecting:
+        raise  # queued for the batch: not an answer, not a failure
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - validation is best-effort; never block linking
+        observe_warn_counted(
+            "biographies",
+            "unit_validation_failed",
+            key=(type(e).__name__,),
+            note="Grok's unit validation errored, so the unit got no group and the person is "
+            "not linked to it; check the Grok errors in this log and re-run Phase 3 biography "
+            "enrichment",
+            err=type(e).__name__,
+        )
         return None
 
 
@@ -1556,17 +2047,17 @@ def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
     """Carry the person's event/source lineage onto a minted group so the group is traceable
     back to WHERE it came from ("track the event source"). Fresh MentionID per item; the
     EventID/Sub_eventID references are preserved verbatim (never re-minted)."""
-    from ulid import new as new_ulid
 
     out = []
     for em in person_data.get("event_mentions", []) or []:
         if not isinstance(em, dict):
             continue
+        em = canonical_event_mention(em)  # an old record may still spell Sub-eventID
         # Build omitting falsy keys: the GROUPS event_mentions schema makes EventID NON-nullable,
         # while a person's EventID is nullable — so a None/absent reference must be OMITTED, never
         # written as null (the item has no `required` list, so omission is schema-valid).
         item: Dict[str, Any] = {
-            "MentionID": str(new_ulid()),
+            "MentionID": new_ulid(),
             "context": "Unit membership derived from a person's service record",
         }
         for key in (
@@ -1603,8 +2094,6 @@ def _create_provisional_group(
     """
     try:
         from src.extraction.people_groups import (
-            _name_to_filename,
-            _normalize_name,
             _save_group,
         )
 
@@ -1658,14 +2147,12 @@ def _resolve_saved_group_path(
 ) -> Optional[Path]:
     """Resolve the path _save_group wrote (via index.json), update the in-memory index, and
     verify the file actually exists (a blocked write must NOT yield a phantom path)."""
-    from src.extraction.people_groups import _name_to_filename, _normalize_name
+    from src.extraction.people_groups import _name_to_filename
+    from src.utils.text_utils import normalize_name
 
     index_file = people_groups_dir / "index.json"
-    norm = _normalize_name(canonical)
-    filename = None
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            filename = json.load(f).get(norm)
+    norm = normalize_name(canonical)
+    filename = load_json_index(index_file, "people_groups").get(norm)
     if not filename:
         filename = _name_to_filename(canonical, str(group.get("GroupID", "")))
     group_index[norm] = filename
@@ -1673,16 +2160,19 @@ def _resolve_saved_group_path(
     if not created_path.exists():
         # _save_group's write was blocked (schema guard). Do NOT hand back a phantom path —
         # that would make _add_member_to_group open() a nonexistent file and crash linking.
-        logger.warning(
-            "OBSERV group.provisional_create_blocked unit=%r (write not persisted)",
-            unit_name,
+        observe_warn(
+            "group",
+            "provisional_create_blocked",
+            unit=unit_name,
+            note="write not persisted; the schema guard or lock refused it, rerun after fixing the group file",
         )
         return None
-    logger.info(
-        "OBSERV group.provisional_created unit=%r canonical=%r derived_from_person=%s",
-        unit_name,
-        canonical,
-        person_data.get("PersonID", ""),
+    observe_info(
+        "group",
+        "provisional_created",
+        unit=unit_name,
+        canonical=canonical,
+        derived_from_person=person_data.get("PersonID", ""),
     )
     return created_path
 
@@ -1744,8 +2234,17 @@ def _link_units(
             added = _add_member_to_group(group_file, person_id, person_name, unit)
         except (
             Exception
-        ):  # noqa: BLE001 - one bad group file must not abort linking others
-            logger.debug("skip member-link for %r (group read/write failed)", unit_name)
+        ) as e:  # noqa: BLE001 - one bad group file must not abort linking others
+            observe_warn_counted(
+                "biographies",
+                "member_link_failed",
+                key=(type(e).__name__,),
+                note="a person was NOT linked to a group because its file could not be read or "
+                "written; fix the group file named in the next errors and re-run Phase 3 "
+                "biography enrichment",
+                file=getattr(group_file, "name", ""),
+                err=type(e).__name__,
+            )
             continue
         if added:
             linked += 1
@@ -1835,6 +2334,10 @@ def enrich_all_people(
     logger.info(
         "Enrichment complete: %d/%d people enriched", enriched, len(person_files)
     )
+    if _award_citations_enabled():
+        from src.enrichment.award_hall_of_valor import log_run_summary
+
+        log_run_summary()  # the run's Hall of Valor match counts (one line, not per person)
 
     return enriched
 

@@ -172,7 +172,8 @@ def _citation_identified(record: Dict[str, Any]) -> bool:
         has_archive
         or has_url
         or bool(sm.get("canonical_title"))
-        or record.get("search_status") == "reference_identified"
+        # pending: copies were found and wait in the URL-review queue (Group 3)
+        or record.get("search_status") in ("reference_identified", "pending")
     )
 
 
@@ -224,6 +225,23 @@ _OWNED_FLAGS = {
 }
 
 
+def _flag_failed(step: str, entity: str, exc: Exception) -> None:
+    """A semantic-flag step failed (the write is unaffected): the record goes unflagged. One
+    counted warning per step, entity and error type."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "semantic_flags",
+        "flag_failed",
+        key=(step, entity, type(exc).__name__),
+        step=step,
+        entity=entity,
+        reason=type(exc).__name__,
+        note="records of this entity are written without semantic quality flags; this is a "
+        "code defect in src/utils/semantic_flags.py, fix it and re-run the step",
+    )
+
+
 def flags_for(entity: str, record: Dict[str, Any]) -> List[str]:
     """Pure: return the semantic quality-flag codes for a record (no mutation). Unknown entities
     and any internal error yield no flags (fail-safe — must never affect a write)."""
@@ -233,7 +251,7 @@ def flags_for(entity: str, record: Dict[str, Any]) -> List[str]:
             return []
         return validator(record)
     except Exception as e:  # noqa: BLE001
-        logger.debug("semantic flag check skipped for %s: %s", entity, e)
+        _flag_failed("check", entity, e)
         return []
 
 
@@ -260,5 +278,5 @@ def annotate(entity: str, record: Dict[str, Any]) -> Dict[str, Any]:
             # All owned flags cleared and nothing else remains -> drop the empty field.
             del record[QUALITY_FLAGS_FIELD]
     except Exception as e:  # noqa: BLE001
-        logger.debug("semantic flag annotate skipped for %s: %s", entity, e)
+        _flag_failed("annotate", entity, e)
     return record

@@ -1,9 +1,9 @@
 """Regression tests: 4 CRITICAL schema-invalid-write bugs + the central write guard."""
 
 import json
+from unittest.mock import patch
 
 import jsonschema
-import pytest
 
 from src.schemas.bibliography_output import BIBLIOGRAPHY_OUTPUT_SCHEMA
 from src.schemas.casualties_output import CASUALTIES_OUTPUT_SCHEMA
@@ -63,20 +63,32 @@ def test_guard_blocks_schema_invalid_record(tmp_path):
     assert not (pdir / "bad.json").exists()
 
 
-def test_guard_repairs_empty_ulid_then_writes(tmp_path):
+def test_guard_never_invents_an_empty_reference_id(tmp_path):
+    """An empty EventID is a REFERENCE: a random ULID there would point at nothing. The guard
+    leaves it as it is (the schema refuses the write) and says which field it was."""
     from src.utils.file_lock import write_json_with_lock
 
     idir = tmp_path / "images"
     idir.mkdir()
-    write_json_with_lock(
-        idir / "i.json",
-        {"ImageID": "01HX7YZABCDEFGHJKMNPQRSTVW", "EventID": ""},
-        entity="images",
-    )
-    saved = json.loads((idir / "i.json").read_text())
-    # empty-string ID repaired to a real ULID (not left "")
-    assert saved["EventID"] and saved["EventID"] != ""
-    jsonschema.validate(saved, IMAGES_OUTPUT_SCHEMA)
+    with patch("src.utils.observe.observe_warn_counted") as warn:
+        written = write_json_with_lock(
+            idir / "i.json",
+            {"ImageID": "01HX7YZABCDEFGHJKMNPQRSTVW", "EventID": ""},
+            entity="images",
+        )
+    assert written is False and not (idir / "i.json").exists()
+    assert any(c.kwargs.get("field") == "EventID" for c in warn.call_args_list)
+
+
+def test_guard_fills_an_empty_mention_id(tmp_path):
+    """A mention id is the mention's own identity, so an empty one is filled."""
+    from src.utils.file_lock import _repair_empty_ulids
+
+    rec = {"event_mentions": [{"MentionID": "", "EventID": ""}]}
+    left = _repair_empty_ulids(rec)
+    mention = rec["event_mentions"][0]
+    assert mention["MentionID"] and mention["EventID"] == ""
+    assert left == ["EventID"]
 
 
 def test_guard_preserves_existing_valid_ulid(tmp_path):

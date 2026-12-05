@@ -32,3 +32,52 @@ def haversine_km_opt(
         return haversine_km(float(lat1), float(lon1), float(lat2), float(lon2))
     except (ValueError, TypeError):
         return None
+
+
+COMPASS_16 = (
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+)  # fmt: skip
+
+
+def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Initial compass bearing from point 1 to point 2, in degrees clockwise from north [0, 360)."""
+    from math import atan2, degrees
+
+    p1, p2 = radians(lat1), radians(lat2)
+    dlon = radians(lon2 - lon1)
+    x = sin(dlon) * cos(p2)
+    y = cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dlon)
+    return degrees(atan2(x, y)) % 360.0
+
+
+def compass16(bearing: float) -> str:
+    """The 16-point compass name (N, NNE, NE, ...) of a bearing in degrees."""
+    return COMPASS_16[int(((bearing % 360.0) + 11.25) // 22.5) % 16]
+
+
+_MAX_LAT, _MAX_LON = 90.0, 180.0
+
+
+def bounding_box(lat: float, lon: float, half_deg: float = 0.9) -> dict:
+    """A new bounding box (+-``half_deg`` degrees, 0.9 by default) around a coordinate.
+
+    The box is ``half_deg`` wide in LONGITUDE at every latitude too, so it is narrower in km away
+    from the equator (the size every stored place box already has; widening it needs a backfill,
+    see docs/current/TODO.md). Edges are clamped to +-90 / +-180. A fresh dict on every call:
+    callers store it into records, so it must never be a shared (cached) object.
+    """
+    return {
+        "north": round(min(lat + half_deg, _MAX_LAT), 4),
+        "south": round(max(lat - half_deg, -_MAX_LAT), 4),
+        "east": round(min(lon + half_deg, _MAX_LON), 4),
+        "west": round(max(lon - half_deg, -_MAX_LON), 4),
+    }
+
+
+def map_urls(lat: float, lon: float) -> dict:
+    """Map-service URLs (Google Maps, OpenStreetMap) for a coordinate."""
+    return {
+        "google_maps": f"https://www.google.com/maps?q={lat},{lon}",
+        "openstreetmap": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}&zoom=12",
+    }

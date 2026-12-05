@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Tuple
 
 from src.ingestion.oob_markdown._common import UNKNOWN_DIVISION
 from src.ingestion.oob_markdown.persist import OOB_OUTPUT_SUBDIR
-from src.utils.file_lock import write_json_with_lock
+from src.utils.file_lock import write_json_or_raise
 
 logger = logging.getLogger(__name__)
 
@@ -376,6 +376,6 @@ def write_reconcile_report(output_root: Path, report: ReconcileReport) -> Path:
         The path written.
     """
     out_path = output_root / OOB_OUTPUT_SUBDIR / "reconcile" / "report.json"
-    write_json_with_lock(out_path, report.to_dict())
+    write_json_or_raise(out_path, report.to_dict())
     logger.info("Wrote OOB reconciliation report to %s", out_path)
     return out_path

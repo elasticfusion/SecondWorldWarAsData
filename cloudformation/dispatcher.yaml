@@ -33,6 +33,9 @@ Parameters:
   ExecutionRoleArn:
     Type: String
     Description: ECS task execution role (passed to RunTask)
+  DataBucketName:
+    Type: String
+    Description: The pipeline data bucket (a Phase 1 dispatch resets the dedup review status in it)
   LambdaCodeBucket:
     Type: String
     Description: S3 bucket holding the dispatcher Lambda deployment package
@@ -43,12 +46,14 @@ Parameters:
 Resources:
   # ---------------------------------------------------------------------------
   # Thin Lambdas: enumerate pending docs, clamp the pool, human-gate token store.
-  # All three share one small deployment package (handlers in lambda_handlers/).
+  # All three share one small deployment package (handlers in lambda_handlers/), each has its own role.
   # ---------------------------------------------------------------------------
-  DispatcherLambdaRole:
+  # One least-privilege role per function (owner 2026-12-02: "Each Lambda should have a separate
+  # role, least privileged"). The three functions still ship in one package.
+  EnumeratePendingRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub ${EnvironmentName}-wwii-dispatcher-lambda-role
+      RoleName: !Sub ${EnvironmentName}-wwii-enumerate-pending-role
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -58,32 +63,145 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: dispatcher-lambda
+        - PolicyName: enumerate-pending
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:Query
-                  - dynamodb:Scan
+              - Sid: ScanDocs
+                # _scan_ready_candidates: a Scan cannot be limited by key
+                Effect: Allow
+                Action: dynamodb:Scan
                 Resource: !Ref CacheTableArn
-              - Effect: Allow
-                # clamp_pool queries the live Fargate vCPU quota (§5.0)
-                Action:
-                  - servicequotas:GetServiceQuota
-                  - ecs:ListTasks
+              - Sid: ClaimDocs
+                # _claim_doc: status -> running on the doc# lifecycle rows only
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ['doc#*']
+              - Sid: ReadCreditBalance
+                # credit_hold._cached reads the cached xAI balance
+                Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: [credit#balance]
+              - Sid: HoldAlertMarker
+                # alert_window.claim: the one-alert-per-window marker
+                Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: [credit#hold_alerted]
+              - Sid: NoCreditGateWrites
+                # task 1.1e: enumerate_pending reads the balance and writes only the hold alert marker
+                Effect: Deny
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchWriteItem]
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - credit#holds#*
+                      - credit#balance
+              - Sid: NoRoundApprovalWrites
+                # Group 2: operator-only batch-round approval rows (scripts/approve_batch_rounds.py)
+                Effect: Deny
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchWriteItem]
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - rounds#*
+                      # D27: record locks belong to the phase tasks (ECS task role)
+                      - reclock#*
+                      # NARA pull-list statuses and added-scan provenance: a person's rows
+                      - pull#*
+                      - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
+              - Sid: ResetDedupReview
+                # a Phase 1 dispatch resets the dedup review status (src/dedup.reset_review_status)
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${DataBucketName}/dedup/review_status.json
+              - Sid: InvokeCreditCheck
+                # task 1.1e: asks the credit-check Lambda before dispatching Phase 2/3 work
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-credit-check
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  ClampPoolRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-clamp-pool-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: clamp-pool
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadFargateQuota
+                # '*' is required: the Service Quotas authorization reference lists no resource type
+                # for GetServiceQuota (the quota ARN type is not accepted by it). Read-only, one
+                # quota (L-3032A538). clamp_pool calls no ecs: action, so none is granted.
+                Effect: Allow
+                Action: servicequotas:GetServiceQuota
                 Resource: '*'
-              - Effect: Allow
-                # human_gate resumes a parked Map branch
-                Action:
-                  - states:SendTaskSuccess
-                  - states:SendTaskFailure
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  HumanGateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-human-gate-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: human-gate
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: GateTokens
+                # human_gate stores / reads / deletes only gate#<doc> rows
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:DeleteItem]
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ['gate#*']
+              - Sid: ResumeBranch
+                # '*' is required: SendTaskSuccess authorizes on the task token, which has no ARN.
+                # Only SendTaskSuccess is granted: human_gate never calls SendTaskFailure.
+                Effect: Allow
+                Action: states:SendTaskSuccess
                 Resource: '*'
-              - Effect: Allow
-                # clamp_pool §5.0 quota-ceiling warning
+              - Sid: Alerts
+                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
+                Effect: Allow
                 Action: sns:Publish
                 Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
@@ -93,8 +211,10 @@ Resources:
       FunctionName: !Sub ${EnvironmentName}-wwii-enumerate-pending
       Runtime: python3.12
       Handler: lambda_handlers.dispatcher_handlers.enumerate_pending
-      Role: !GetAtt DispatcherLambdaRole.Arn
-      Timeout: 60
+      Role: !GetAtt EnumeratePendingRole.Arn
+      # the scan plus the credit-check invoke (task 1.1e: up to ~45 s when xAI is slow) must not
+      # time out, or Phase 1 dispatch would stall with it
+      Timeout: 120
       MemorySize: 256
       Code:
         S3Bucket: !Ref LambdaCodeBucket
@@ -103,6 +223,8 @@ Resources:
         Variables:
           ENV_NAME: !Ref EnvironmentName
           CACHE_TABLE: !Sub ${EnvironmentName}-wwii-api-cache
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+          S3_BUCKET: !Ref DataBucketName
 
   ClampPoolFunction:
     Type: AWS::Lambda::Function
@@ -110,7 +232,7 @@ Resources:
       FunctionName: !Sub ${EnvironmentName}-wwii-clamp-pool
       Runtime: python3.12
       Handler: lambda_handlers.dispatcher_handlers.clamp_pool
-      Role: !GetAtt DispatcherLambdaRole.Arn
+      Role: !GetAtt ClampPoolRole.Arn
       Timeout: 30
       MemorySize: 256
       Code:
@@ -129,7 +251,7 @@ Resources:
       FunctionName: !Sub ${EnvironmentName}-wwii-human-gate
       Runtime: python3.12
       Handler: lambda_handlers.dispatcher_handlers.human_gate
-      Role: !GetAtt DispatcherLambdaRole.Arn
+      Role: !GetAtt HumanGateRole.Arn
       Timeout: 30
       MemorySize: 256
       Code:
@@ -139,6 +261,7 @@ Resources:
         Variables:
           ENV_NAME: !Ref EnvironmentName
           CACHE_TABLE: !Sub ${EnvironmentName}-wwii-api-cache
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
   # ---------------------------------------------------------------------------
   # State machine execution role
@@ -198,6 +321,33 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Scan]
                 Resource: !Ref CacheTableArn
+              - Sid: NoCreditGateWrites
+                # task 1.1e: the trigger trusts these items for launch decisions; the state machine never writes them
+                Effect: Deny
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchWriteItem]
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - credit#holds#*
+                      - credit#balance
+                      - credit#hold_alerted
+              - Sid: NoRoundApprovalWrites
+                # Group 2: operator-only batch-round approval rows (scripts/approve_batch_rounds.py)
+                Effect: Deny
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchWriteItem]
+                Resource: !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - rounds#*
+                      # D27: record locks belong to the phase tasks (ECS task role)
+                      - reclock#*
+                      # NARA pull-list statuses and added-scan provenance: a person's rows
+                      - pull#*
+                      - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
 
   # ---------------------------------------------------------------------------
   # The state machine (Standard). One execution = one looping drain pass (§17.5).

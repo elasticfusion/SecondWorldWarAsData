@@ -15,6 +15,7 @@ phase0_convert (media-type mismatch) so every off-ramp is identical and auditabl
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,8 @@ import os
 import boto3
 
 from src.ingestion.book_slug import _SAFE_SLUG_RE
+from src.utils.config import get_aws_region
+from src.utils.observe import observe, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,17 @@ _CORE_MARKER_KEYS = frozenset(
         "disposition",
     }
 )
+# Categories whose marker is the book's CURRENT state (one per book, deleted when resolved, read
+# by name: clear_metadata_gap, the Phase 3 quarantine alerts). Every other category records an
+# EVENT: two rejects of one book (or of unnamed uploads, which all share "unknown") must not
+# overwrite each other's evidence, so its marker name carries a hash of the rejected key.
+METADATA_CATEGORY = "metadata"
+QUARANTINE_CATEGORY = "phase3-validation"
+RECORD_QUARANTINE_CATEGORY = "phase3-records"
+_STATE_CATEGORIES = frozenset(
+    {METADATA_CATEGORY, QUARANTINE_CATEGORY, RECORD_QUARANTINE_CATEGORY}
+)
+_MARKER_HASH_LEN = 10
 _SNS_SUBJECT_MAX = (
     100  # SNS rejects a longer Subject, which would silently lose the alert
 )
@@ -62,13 +76,25 @@ def _sanitize_segment(value: str, fallback: str) -> str:
     needs-review prefix / traverse the key space. Fall back to a safe constant."""
     v = (value or "").strip().replace(" ", "_")
     if v in ("", ".", "..") or not _SAFE_SLUG_RE.fullmatch(v):
-        logger.warning(
-            "OBSERV review.segment_rejected value=%r -> %r (unsafe for S3 key path)",
-            value,
-            fallback,
+        observe_warn(
+            "review",
+            "segment_rejected",
+            value=value,
+            fallback=fallback,
+            note="unsafe for an S3 key path: the fallback is used; rename the upload",
         )
         return fallback
     return v
+
+
+def marker_name(category: str, safe_book: str, key: str) -> str:
+    """The marker's file name (without ``.json``): ``<book>`` for a state category with a real
+    book name, else ``<book>-<hash of key>`` so distinct rejects never share a marker.
+    """
+    if category in _STATE_CATEGORIES and safe_book != "unknown":
+        return safe_book
+    digest = hashlib.sha256((key or "").encode("utf-8")).hexdigest()[:_MARKER_HASH_LEN]
+    return f"{safe_book}-{digest}"
 
 
 def reject_to_review(
@@ -91,7 +117,8 @@ def reject_to_review(
     situation needs different action (e.g. mark_metadata_gap) must say what to DO. ``extra`` adds
     fields to the marker body.
 
-    Writes ``needs-review/{category}/{book}.json`` (NOT under contentrepository/,
+    Writes ``needs-review/{category}/{book}-{hash of key}.json`` (``{book}.json`` for the
+    state categories, see ``marker_name``) (NOT under contentrepository/,
     so it never triggers parse) and publishes an operator alert to the
     phase2-complete SNS topic (email + Slack). Best-effort: marker/alert failures
     are logged, not raised — rejecting must never itself crash the handler.
@@ -102,10 +129,10 @@ def reject_to_review(
     needs-review prefix. The ORIGINAL (unsanitized) book/category are preserved in
     the marker BODY for auditability.
     """
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     safe_book = _sanitize_segment(book, "unknown")
     safe_category = _sanitize_segment(category, "intake")
-    marker_key = f"needs-review/{safe_category}/{safe_book}.json"
+    marker_key = f"needs-review/{safe_category}/{marker_name(safe_category, safe_book, key)}.json"
     body = json.dumps(
         {
             "source_key": key,
@@ -119,23 +146,28 @@ def reject_to_review(
         | {k: v for k, v in (extra or {}).items() if k not in _CORE_MARKER_KEYS}
     )
     logger.warning("REJECT-TO-REVIEW [%s] %s: %s", category, key, reason)
-    logger.warning(
-        "OBSERV review.queued category=%s book=%s key=%s reason=%s",
-        category,
-        book,
-        key,
-        str(reason)[:160],
+    observe(
+        "review",
+        "queued",
+        status="warn",
+        category=category,
+        book=book,
+        key=key,
+        reason=str(reason)[:160],
     )
     try:
         s3_client.put_object(Bucket=bucket, Key=marker_key, Body=body.encode("utf-8"))
     except Exception as e:  # pragma: no cover - best-effort marker
         logger.warning("Could not write needs-review marker for %s: %s", key, e)
-        logger.warning(
-            "OBSERV review.queue_failed category=%s key=%s detail=%s "
-            "(reject NOT durably recorded)",
-            category,
-            key,
-            str(e)[:120],
+        observe_warn_counted(
+            "review",
+            "queue_failed",
+            key=(category,),
+            category=category,
+            object_key=key,
+            detail=str(e)[:120],
+            note="reject NOT durably recorded: check the role's s3:PutObject on "
+            "needs-review/ and re-reject the upload",
         )
 
     topic = os.getenv("NOTIFICATION_TOPIC_ARN", "")
@@ -262,7 +294,11 @@ def clear_metadata_gap(s3_client, bucket: str, book: str) -> None:
     re-drive after the metadata was filled, or a better OCR of the title page): an open marker
     for a resolved gap would send a person to fix what is already fixed. Bucket versioning keeps
     the old marker. Fail-safe: never raises into the caller's import."""
-    marker_key = f"needs-review/metadata/{_sanitize_segment(book, 'unknown')}.json"
+    safe_book = _sanitize_segment(book, "unknown")
+    marker_key = (
+        f"needs-review/{METADATA_CATEGORY}/"
+        f"{marker_name(METADATA_CATEGORY, safe_book, '')}.json"
+    )
     try:
         s3_client.head_object(Bucket=bucket, Key=marker_key)
     except (
@@ -271,12 +307,20 @@ def clear_metadata_gap(s3_client, bucket: str, book: str) -> None:
         return
     try:
         s3_client.delete_object(Bucket=bucket, Key=marker_key)
-        logger.info("OBSERV metadata_gap.cleared book=%s key=%s", book, marker_key)
+        observe(
+            "metadata_gap",
+            "cleared",
+            status="ok",
+            book=book,
+            key=marker_key,
+        )
     except (
         Exception
     ) as e:  # noqa: BLE001 - a stale marker is no reason to fail an import
-        logger.warning(
-            "OBSERV metadata_gap.clear_failed status=warn book=%s err=%s",
-            book,
-            type(e).__name__,
+        observe(
+            "metadata_gap",
+            "clear_failed",
+            status="warn",
+            book=book,
+            err=type(e).__name__,
         )

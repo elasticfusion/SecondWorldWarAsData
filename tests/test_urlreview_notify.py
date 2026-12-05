@@ -16,7 +16,7 @@ def test_zero_pending_no_publish(monkeypatch):
     monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:aws:sns:us-east-1:1:t")
     monkeypatch.setattr("src.enrichment.fetch_review.list_pending", lambda: [])
     published = {}
-    monkeypatch.setattr(E, "boto3", _fake_boto3(published))
+    monkeypatch.setattr(E, "publish_alert", _fake_publish(published))
     E._notify_url_review_pending()
     assert "msg" not in published  # nothing published when zero pending
 
@@ -29,7 +29,7 @@ def test_pending_publishes_with_link(monkeypatch):
         lambda: [{"fetch_event_id": "e1"}, {"fetch_event_id": "e2"}],
     )
     published = {}
-    monkeypatch.setattr(E, "boto3", _fake_boto3(published))
+    monkeypatch.setattr(E, "publish_alert", _fake_publish(published))
     E._notify_url_review_pending()
     assert "2 URL(s)" in published["subject"]
     assert "https://api/app/urlreview" in published["msg"]
@@ -45,15 +45,15 @@ def test_failsafe_on_error(monkeypatch):
     E._notify_url_review_pending()
 
 
-def _fake_boto3(published):
-    class _C:
-        def publish(self, TopicArn, Subject, Message):
-            published["subject"] = Subject
-            published["msg"] = Message
+def _fake_publish(published):
+    """The one publisher (observe.publish_alert), recorded."""
 
-    class _B:
-        @staticmethod
-        def client(*a, **k):
-            return _C()
+    def publish(subject, message, topic_arn="", attempts=1):
+        published["subject"], published["msg"], published["topic"] = (
+            subject,
+            message,
+            topic_arn,
+        )
+        return True
 
-    return _B()
+    return publish

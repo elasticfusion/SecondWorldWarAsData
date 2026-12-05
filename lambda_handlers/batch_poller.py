@@ -12,18 +12,18 @@ import os
 from typing import Any
 
 import boto3
-import requests
 
-from src.utils.observe import observe_error
+from src.utils.record_lock import condition_failed
+from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-GROK_API_BASE = "https://api.x.ai/v1"
 ENV_NAME = os.getenv("ENV_NAME", "dev")
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 CLUSTER = os.getenv("ECS_CLUSTER", f"{ENV_NAME}-wwii-pipeline")
-CACHE_TABLE = os.getenv("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
+CACHE_TABLE = cache_table_name()
 NOTIFICATION_TOPIC_ARN = os.getenv("NOTIFICATION_TOPIC_ARN", "")
 # A completed batch with an error fraction >= this % triggers an operator alert (the batch still
 # proceeds on its successful fraction, but the lost fraction must not vanish silently).
@@ -60,6 +60,9 @@ def handler(event, _context):
     results = {"checked": len(jobs), "complete": 0, "pending": 0, "failed": 0}
 
     for job in jobs:
+        if results.get("xai_unavailable"):
+            results["pending"] += 1  # xAI is away: the rest wait for the next poll
+            continue
         _poll_one_job(job, api_key, results)
 
     logger.info("Results: %s", results)
@@ -87,6 +90,9 @@ def _poll_one_job(job: dict, api_key: str, results: dict) -> None:
                 results["pending"] += 1  # retrieve failed, will retry next poll
         else:
             results["pending"] += 1  # another invocation handling it
+    elif status == "unavailable":
+        results["pending"] += 1
+        results["xai_unavailable"] = True
     elif status == "failed":
         _mark_failed(job["batch_id"])
         _notify(f"Batch {job['batch_id']} FAILED ({job.get('book', '?')})")
@@ -102,6 +108,9 @@ def _handle_submit(event: dict) -> dict:
     phase = event.get("phase", "phase3")
     book = event.get("book", "unknown")
     phase_script = "phase2_extract.py" if phase == "phase2" else "phase3_enrich_data.py"
+    held = _credit_hold_reply(phase, book)
+    if held:
+        return held
 
     # Create networking first
     try:
@@ -163,6 +172,51 @@ def _handle_submit(event: dict) -> dict:
         return {"error": str(e)}
 
 
+def _credit_hold_reply(phase: str, book: str) -> dict:
+    """Task 1.1e: a submit task spends Grok credit, so under the floor it is not started (it
+    would only stop at its preflight). This is a direct operator invoke with no queue, so the
+    reply says so and what to do; the alert goes out too. {} = go ahead (also when the balance
+    cannot be read, or the gate itself fails: the task's preflight decides)."""
+    try:
+        from src.utils import credit_hold
+        from src.utils.aws_clients import get_dynamo_table
+        from src.utils.config import load_config
+
+        table = get_dynamo_table(region=REGION)
+        allowed, usd, floor = credit_hold.launch_allowed(
+            table, credit_hold.lambda_client(), load_config() or {}
+        )
+        if allowed or usd is None:
+            return {}
+        credit_hold.alert_held(table, usd, floor, f"batch submit {phase} {book}")
+    except Exception as e:  # noqa: BLE001 - the gate only saves cost
+        observe(
+            "credit",
+            "submit_gate_failed",
+            status="warn",
+            err=type(e).__name__,
+            note="starting the submit task; its preflight decides",
+        )
+        return {}
+    observe(
+        "credit",
+        "submit_held",
+        status="ok",
+        phase=phase,
+        book=book,
+        usd=round(usd, 2),
+    )
+    return {
+        "status": "held",
+        "phase": phase,
+        "book": book,
+        "balance_usd": round(usd, 2),
+        "floor_usd": floor,
+        "message": "xAI credit is under the floor: no submit task was started. Top up at "
+        "https://console.x.ai, then invoke this submit again",
+    }
+
+
 def _get_api_key() -> str:
     """Get Grok API key from Secrets Manager."""
     secret_id = os.getenv("SECRETS_ID", "")
@@ -174,7 +228,7 @@ def _get_api_key() -> str:
 
 def _get_pending_jobs() -> list:
     """Scan DynamoDB for pending or ready batch jobs, and adopt orphaned in-task ones."""
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     items = []
     kwargs = {
         "FilterExpression": (
@@ -234,18 +288,43 @@ def _pollable(job: dict, table: Any) -> bool:
     return True
 
 
+POLL_TRIES = 2
+
+
+def _note_xai_unavailable(batch_id: str, stop: Exception) -> None:
+    """xAI did not answer the poll (an outage or no credit): the batch is NOT failed. Logged per
+    batch; the operator alert comes once per hour from the counted warning."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "batch",
+        "xai_unavailable",
+        key=("funding" if getattr(stop, "funding", False) else "outage",),
+        every=4,
+        note=(
+            "xAI did not answer the batch status check (outage or no credit): the batch is "
+            "kept pending and polled again. Check status.x.ai and the xAI credit balance"
+        ),
+        batch_id=batch_id,
+        reason=str(stop)[:80],
+    )
+
+
 def _check_batch_status(api_key: str, batch_id: str, submitted_at: int = 0) -> str:
     """Check batch status via Grok API. Returns 'complete', 'pending', or 'failed'."""
-    import time
+
+    from src.utils import batch_api
 
     try:
-        resp = requests.get(
-            f"{GROK_API_BASE}/batches/{batch_id}",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        batch = resp.json()
+        try:
+            # the shared xAI outage policy (task 1.2f); 2 tries: this Lambda polls again soon.
+            # stop=False: no process-wide Grok stop in a warm Lambda
+            batch = batch_api.get_batch(
+                api_key, batch_id, timeout=15, tries=POLL_TRIES, stop=False
+            )
+        except batch_api.XaiUnavailable as away:
+            _note_xai_unavailable(batch_id, away)
+            return "unavailable"  # the batch lives on at xAI: polled again next time
         state = batch.get("state", {})
         total = state.get("num_requests", 0)
         success = state.get("num_success", 0)
@@ -273,9 +352,12 @@ def _check_batch_status(api_key: str, batch_id: str, submitted_at: int = 0) -> s
                 submitted_at=int(submitted_at) if submitted_at else None,
             )
         except Exception as stats_err:  # noqa: BLE001
-            logger.warning(
-                "OBSERV batch_stats.write_failed op=poller err=%s",
-                type(stats_err).__name__,
+            observe(
+                "batch_stats",
+                "write_failed",
+                status="warn",
+                op="poller",
+                err=type(stats_err).__name__,
             )
 
         if total > 0 and success + error >= total:
@@ -312,12 +394,14 @@ def _classify_complete_batch(
         return "failed"
     if error > 0:
         err_pct = 100.0 * error / total
-        logger.warning(
-            "OBSERV batch.partial_failure batch=%s error=%d/%d (%.0f%%)",
-            batch_id[:12],
-            error,
-            total,
-            err_pct,
+        observe(
+            "batch",
+            "partial_failure",
+            status="warn",
+            batch=batch_id[:12],
+            error=error,
+            total=total,
+            error_pct=round(err_pct),
         )
         if err_pct >= _PARTIAL_FAILURE_ALERT_PCT:
             _alert_partial_batch_failure(batch_id, success, error, total)
@@ -339,13 +423,16 @@ def _force_complete_if_stuck(
     if age_hours <= 24:
         return None
     missing = max(total - (success + error), 0)
-    logger.warning(
-        "OBSERV batch.force_complete_stuck batch=%s age=%.0fh got=%d/%d missing=%d",
-        batch_id[:12],
-        age_hours,
-        success + error,
-        total,
-        missing,
+    observe(
+        "batch",
+        "force_complete_stuck",
+        status="warn",
+        batch=batch_id[:12],
+        age_h=round(age_hours),
+        got=success + error,
+        total=total,
+        missing=missing,
+        note="the batch is force-completed; the missing results are re-requested",
     )
     if missing > 0:
         _notify(
@@ -361,7 +448,7 @@ def _mark_ready(batch_id: str) -> bool:
     """Atomically update job status to ready. Returns True if this invocation claimed it."""
     import time
 
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     try:
         table.update_item(
             Key={"cache_key": f"batch_job#{batch_id}"},
@@ -375,7 +462,9 @@ def _mark_ready(batch_id: str) -> bool:
             },
         )
         return True
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only the lost-claim case is expected
+        if not condition_failed(e):
+            raise
         logger.info("Job %s already claimed by another invocation", batch_id)
         return False
 
@@ -384,7 +473,7 @@ def _mark_failed(batch_id: str) -> None:
     """Update job status to failed."""
     import time
 
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     table.update_item(
         Key={"cache_key": f"batch_job#{batch_id}"},
         UpdateExpression="SET #s = :status, completed_at = :ts",
@@ -420,7 +509,7 @@ def _claim_retrieve(batch_id: str) -> bool:
     books' retrievals behind one task and falsely reported success (§3.4)."""
     import time as _t
 
-    table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    table = get_dynamo_table(CACHE_TABLE, region=REGION)
     now = int(_t.time())
     try:
         table.put_item(
@@ -434,7 +523,9 @@ def _claim_retrieve(batch_id: str) -> bool:
             ExpressionAttributeValues={":now": now},
         )
         return True
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only the held-claim case is expected
+        if not condition_failed(e):
+            raise
         return False
 
 
@@ -447,8 +538,7 @@ def _hold_retrieve(batch_id: str, attempts: int = 3) -> bool:
     last = "unknown"
     for attempt in range(attempts):
         try:
-            ddb: Any = boto3.resource("dynamodb", region_name=REGION)
-            ddb.Table(CACHE_TABLE).update_item(
+            get_dynamo_table(CACHE_TABLE, region=REGION).update_item(
                 Key={"cache_key": f"retrieve#{batch_id}"},
                 UpdateExpression="SET #ttl = :ttl",
                 ExpressionAttributeNames={"#ttl": "ttl"},
@@ -475,7 +565,7 @@ def _hold_retrieve(batch_id: str, attempts: int = 3) -> bool:
 def _release_retrieve(batch_id: str) -> None:
     """Release a per-batch retrieve claim (on launch failure, so it retries)."""
     try:
-        boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE).delete_item(
+        get_dynamo_table(CACHE_TABLE, region=REGION).delete_item(
             Key={"cache_key": f"retrieve#{batch_id}"}
         )
     except Exception as e:
@@ -656,17 +746,15 @@ def _check_stalled(job: dict, api_key: str) -> None:
     # Get current progress from API
     total = int(job.get("request_count", 0))
     completed = 0
+    from src.utils import batch_api
+
     try:
-        resp = requests.get(
-            f"{GROK_API_BASE}/batches/{job['batch_id']}",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=10,
-        )
-        if resp.ok:
-            state = resp.json().get("state", {})
-            completed = state.get("num_success", 0) + state.get("num_error", 0)
-    except Exception:
-        pass
+        state = batch_api.get_batch(
+            api_key, job["batch_id"], timeout=10, tries=1, stop=False
+        ).get("state", {})
+        completed = state.get("num_success", 0) + state.get("num_error", 0)
+    except Exception as e:  # noqa: BLE001 - progress is optional here
+        logger.info("stall notice without progress: %s", type(e).__name__)
 
     _notify(
         f"⏳ Batch still waiting ({age_hours:.1f}h elapsed)\n"
@@ -677,8 +765,7 @@ def _check_stalled(job: dict, api_key: str) -> None:
     )
     # Record the notified hour so a different poll cadence can't re-alert within the same hour.
     try:
-        ddb: Any = boto3.resource("dynamodb", region_name=REGION)
-        ddb.Table(CACHE_TABLE).update_item(
+        get_dynamo_table(CACHE_TABLE, region=REGION).update_item(
             Key={"cache_key": f"batch_job#{job['batch_id']}"},
             UpdateExpression="SET last_stall_notify_hour = :h",
             ExpressionAttributeValues={":h": cur_hour},

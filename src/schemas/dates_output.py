@@ -1,6 +1,7 @@
 """Strict output schema for dates files (output/dates/*.json)."""
 
 from src.schemas import (
+    MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
     QUALITY_FLAGS_PROPERTY,
     entity_version,
@@ -18,6 +19,8 @@ DATES_OUTPUT_SCHEMA = {
     "additionalProperties": False,
     "properties": {
         **METADATA_PROPERTIES,
+        # Maps whose vision-read features show this record (D23; unioned by MapID + MapFeatureID).
+        "map_mentions": MAP_MENTIONS_FIELD,
         **QUALITY_FLAGS_PROPERTY,
         "DateID": ulid_field(),
         "date_start": {"type": "string"},

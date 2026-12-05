@@ -33,7 +33,19 @@ checks again, plus
   its source (``entity_records.has_source_link``, the P3-A5 predicate) - hard;
 * ``P3-C1`` citations resolve: every note a sub-event cites (``Footnote_References`` /
   ``Endnote_References``) that names a source (not a stub, which the extractor skips) has a
-  bibliography mention - one warning per chapter, with counts.
+  bibliography mention - one warning per chapter, with counts;
+* the per-entity source fields (``record_gaps``: each names the record and the missing field, with a
+  ``fix``; one list shared with ``validate_phase3``):
+  ``P3-G1`` a geocoded place has ``geocode_source`` (hard; coordinates with none = an unverified
+  Phase-2 guess, warn); ``P3-W1`` an ``images`` / ``web_results`` / ``veterans_associations`` entry
+  has a url (hard), and a capture date + licence (hard for an OpenSERP photo, which the writer
+  always stamps; warn for older / Wikipedia entries); ``P3-N1`` ``noaa_observed`` names its
+  ``station_id``, ``source``, ``source_url`` and, for the pinned copy, ``ghcnd_version`` +
+  ``pinned_key`` (hard; the live CDO API has no dataset version: warn); ``P3-S1`` a resolved
+  bibliography entry has ``search_source`` (hard when it also has no ``resource_urls`` /
+  ``download_path`` to attribute; warn otherwise: a held or earlier-resolved copy);
+  ``P3-M1`` a map's feature file has its ``MapID`` and ``provenance`` (model; hard) with
+  ``request_ids`` and ``image_url`` (warn).
 
 A mention is in this book when its EventID is one of the book's events
 (``output/content/<book>/*-event.json``); records are shared across books, so the check is per
@@ -54,13 +66,20 @@ import os
 import re
 import sys
 from collections import Counter
+from functools import lru_cache
 from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
-from src.schemas import entity_registry as _er
-from src.utils.entity_records import (
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.schemas import entity_registry as _er  # noqa: E402
+from src.schemas import is_ulid  # noqa: E402
+from src.enrichment.ghcnd import SOURCE as GHCND_SOURCE  # noqa: E402
+from src.enrichment.places_geo import coords_verified  # noqa: E402
+from src.utils.entity_records import (  # noqa: E402
     ENRICHED_ENTITIES,
     entity_files,
     has_source_link,
@@ -69,8 +88,8 @@ from src.utils.entity_records import (
     load_json,
     mention_sub_event,
 )
-from src.utils.paragraph_numbers import coerce_paragraph_numbers
-from src.utils.quote_match import (
+from src.utils.paragraph_numbers import coerce_paragraph_numbers  # noqa: E402
+from src.utils.quote_match import (  # noqa: E402
     EXACT,
     NEAR,
     Index,
@@ -80,6 +99,8 @@ from src.utils.quote_match import (
     normalize,
     too_short,
 )
+from src.utils.observe import observe, observe_error  # noqa: E402
+from src.utils.file_lock import atomic_write_bytes  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +130,10 @@ class Book:
     degraded: set = field(default_factory=set)  # Sub-eventIDs with no source paragraphs
     # Sub-eventID -> the note numbers it cites (Footnote_References / Endnote_References)
     cited_notes: Dict[str, set] = field(default_factory=dict)
+    # EventID -> the event file that registered it (to compare a duplicate against)
+    event_files: Dict[str, Path] = field(default_factory=dict)
+    # chapters NOT validated (their mentions are skipped): level, file, reason + how to fix it
+    skipped: List[Dict[str, str]] = field(default_factory=list)
 
 
 def _notes(
@@ -173,6 +198,108 @@ def _note_sub_events(
     return index, owned
 
 
+def _same_bytes(a: Path, b: Path) -> bool:
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def _skip_unreadable(
+    book: Book, ev_file: Path, parsed_stem: str, event_ok: bool
+) -> None:
+    """Record a chapter that cannot be validated (its mentions are skipped) as a HARD finding."""
+    observe(
+        "provenance",
+        "chapter_unreadable",
+        status="warn",
+        book=book.slug,
+        file=ev_file.name,
+    )
+    if event_ok:
+        fix = f"repair or regenerate {parsed_stem}-parsed.json (a JSON object), then rerun"
+    else:
+        fix = f"repair or regenerate {ev_file.name} (a JSON object with an 'Event'), then rerun"
+    book.skipped.append(
+        {
+            "level": HARD,
+            "file": ev_file.name,
+            "reason": "chapter unreadable: its mentions are not validated",
+            "fix": fix,
+        }
+    )
+
+
+def _skip_bad_event_id(book: Book, ev_file: Path, event_id: Any) -> None:
+    """A chapter whose event has no valid ULID ``EventID`` cannot be keyed (no mention could
+    match it, and ``str(None)`` would make a shared "None" key): HARD finding."""
+    observe(
+        "provenance",
+        "event_id_invalid",
+        status="error",
+        escalate=False,  # the gate reports the matching P2-SRC finding (with its fix)
+        book=book.slug,
+        file=ev_file.name,
+        note="the event has a missing or malformed EventID; its mentions are not validated",
+    )
+    book.skipped.append(
+        {
+            "level": HARD,
+            "file": ev_file.name,
+            "reason": f"missing or invalid EventID ({_snippet(event_id)!r}): not validated",
+            "fix": f"regenerate {ev_file.name} (Phase 1 stamps a ULID EventID), then rerun",
+        }
+    )
+
+
+def _skip_duplicate(book: Book, ev_file: Path, event_id: str) -> None:
+    """A second event file with a known EventID is not validated: WARN if byte-identical, else HARD."""
+    first = book.event_files[event_id]
+    same = _same_bytes(first, ev_file)
+    observe(
+        "provenance",
+        "duplicate_event_id",
+        status="warn" if same else "error",
+        escalate=False,  # the gate reports the matching P2-SRC finding (with its fix)
+        book=book.slug,
+        file=ev_file.name,
+        EventID=event_id,
+        note="two event files share an EventID; the later one is not validated",
+    )
+    book.skipped.append(
+        {
+            "level": WARN if same else HARD,
+            "file": ev_file.name,
+            "reason": f"duplicate EventID {event_id} of {first.name}"
+            + (" (byte-identical)" if same else " (content differs): not validated"),
+            "fix": (
+                f"delete {ev_file.name}"
+                if same
+                else f"give {ev_file.name} or {first.name} its own EventID "
+                "(or delete the stale one), then rerun"
+            ),
+        }
+    )
+
+
+def _chapter_index(
+    book: Book, ev: Dict[str, Any], parsed: Dict[str, Any], notes_event: bool
+) -> Tuple[Index, Dict[str, FrozenSet[int]]]:
+    """The chapter's paragraph index and the paragraphs each sub-event owns (a notes event: its
+    notes as pseudo-paragraphs); registers the notes the event cites on ``book``."""
+    index = build_index(parsed.get("paragraphs") or [])
+    if notes_event:
+        extra, owned = _note_sub_events(ev, start=0)
+        return index + extra, owned
+    owned = {
+        str(se["Sub-eventID"]): _sub_event_paragraphs(se)
+        for se in ev.get("Sub-events") or []
+        if isinstance(se, dict) and se.get("Sub-eventID")
+    }
+    book.cited_notes.update(_cited_notes(ev))
+    return index, owned
+
+
 def _add_chapter(book: Book, folder: Path, ev_file: Path) -> None:
     stem = ev_file.name[: -len("-event.json")]
     notes_event = stem.endswith("-notes")
@@ -180,31 +307,17 @@ def _add_chapter(book: Book, folder: Path, ev_file: Path) -> None:
     event, parsed = load_json(ev_file), load_json(folder / f"{parsed_stem}-parsed.json")
     ev = event.get("Event") if isinstance(event, dict) else None
     if not isinstance(ev, dict) or not isinstance(parsed, dict):
-        logger.warning(
-            "OBSERV provenance.chapter_unreadable book=%s file=%s", book.slug, stem
-        )
+        _skip_unreadable(book, ev_file, parsed_stem, isinstance(ev, dict))
         return
-    event_id = str(ev.get("EventID"))
+    event_id = ev.get("EventID")
+    if not is_ulid(event_id):
+        _skip_bad_event_id(book, ev_file, event_id)
+        return
     if event_id in book.chapters:
-        logger.warning(
-            "OBSERV provenance.duplicate_event_id status=warn book=%s file=%s EventID=%s "
-            "(two event files share an EventID; the later one is not validated)",
-            book.slug,
-            stem,
-            event_id,
-        )
+        _skip_duplicate(book, ev_file, event_id)
         return
-    index = build_index(parsed.get("paragraphs") or [])
-    if notes_event:
-        extra, owned = _note_sub_events(ev, start=0)
-        index += extra
-    else:
-        owned = {
-            str(se["Sub-eventID"]): _sub_event_paragraphs(se)
-            for se in ev.get("Sub-events") or []
-            if isinstance(se, dict) and se.get("Sub-eventID")
-        }
-        book.cited_notes.update(_cited_notes(ev))
+    book.event_files[event_id] = ev_file
+    index, owned = _chapter_index(book, ev, parsed, notes_event)
     endnotes = load_json(folder / f"{parsed_stem}-endnotes.json")
     book.chapters[event_id] = Chapter(
         stem,
@@ -464,9 +577,9 @@ def _check_record(
 def _is_stub(text: str) -> bool:
     """A note / title that names no source: the extractor's own test (``ibid.``, ``op. cit.``,
     ``see n. 5``, under four characters), plus the placeholder title ``Unknown``."""
-    from src.extraction.bibliography import _is_stub_citation
+    from src.extraction.bibliography import is_stub_citation
 
-    return _is_stub_citation(text) or text.strip().lower() == "unknown"
+    return is_stub_citation(text) or text.strip().lower() == "unknown"
 
 
 def is_nara_source(rec: Dict[str, Any]) -> bool:
@@ -562,6 +675,372 @@ def _phase3_record(
         )
     elif entity in ENRICHED_ENTITIES:
         check_attribution(f, f"{entity}/{name}", rec)
+    _safe_source_fields(f, f"{entity}/{name}", entity, rec)
+
+
+# --- Phase-3 per-entity source fields ------------------------------------------------------------
+@dataclass(frozen=True)
+class Gap:
+    """One missing source field of one record: what the gate reports (and how to fix it)."""
+
+    level: str
+    check: str
+    reason: str
+    fix: str
+    detail: Dict[str, Any] = field(default_factory=dict)
+
+
+def _has(value: Any) -> bool:
+    if isinstance(value, (list, dict)):
+        return bool(value)
+    return value is not None and str(value).strip().lower() not in ("", "none", "null")
+
+
+def _missing(d: Dict[str, Any], keys: Iterable[str]) -> List[str]:
+    return [k for k in keys if not _has(d.get(k))]
+
+
+def geocode_gaps(rec: Dict[str, Any]) -> List[Gap]:
+    """P3-G1: a geocoded place names the geocoder that placed it (``geocode_source``; every
+    ``places_grok_geocode`` outcome sets it). Coordinates with no source at all are the Phase-2
+    extraction's guess, which Phase 3 should have geocoded or dropped (warn)."""
+    if _has(rec.get("geocode_source")):
+        return []
+    if rec.get("enrichment_status") == "geocoded":
+        return [
+            Gap(
+                HARD,
+                "P3-G1",
+                "geocoded place without geocode_source",
+                "re-run the place geocode for this place (it stamps geocode_source), or clear "
+                "its coordinates",
+                {"field": "geocode_source"},
+            )
+        ]
+    coords = rec.get("coordinates")
+    lat = coords.get("latitude") if isinstance(coords, dict) else None
+    if lat not in (None, 0, 0.0) and not coords_verified(rec):
+        return [
+            Gap(
+                WARN,
+                "P3-G1",
+                "coordinates without geocode_source (an unverified Phase-2 guess)",
+                "run the Phase 3 geocode for this place",
+                {"field": "geocode_source"},
+            )
+        ]
+    return []
+
+
+_WEB_KEYS = ("images", "web_results", "veterans_associations")
+_CAPTURE_KEYS = (
+    "candidate_added_at",
+    "url_capture_date",
+    "retrieved_at",
+    "captured_at",
+    "fetched_at",  # OpenSERP web_results: when the page was fetched (find_pages / _fetch)
+    "page_fetched_at",
+    "archive_capture_date",  # a Wayback-sourced page: the archive's capture date
+)
+_LICENCE_KEYS = ("copyright_status", "license", "creditText")
+
+
+def _any(entry: Dict[str, Any], keys: Iterable[str]) -> bool:
+    return any(_has(entry.get(k)) for k in keys)
+
+
+def _entry_fields_missing(entry: Dict[str, Any], source: str, key: str) -> List[str]:
+    """Capture date (not for Wikipedia) and, for IMAGES only, a licence: ``web_results`` /
+    ``veterans_associations`` are text pages cited by URL, no writer stores a licence for them.
+    """
+    missing = []
+    if source != "wikipedia" and not _any(entry, _CAPTURE_KEYS):
+        missing.append("capture date")
+    if key == "images" and not _any(entry, _LICENCE_KEYS):
+        missing.append("licence")
+    return missing
+
+
+def _entry_missing(key: str, entry: Any) -> Tuple[str, List[str]]:
+    """(level, missing fields) of one web entry. ``HARD`` for no url, or (an OpenSERP photo, whose
+    writer ``web_photos`` always stamps both) no capture date / licence; ``WARN`` for the rest
+    (older, Wikipedia-sourced and bare-URL entries). A book's own image (``document:<book>``) is
+    attributed by its SourceSectionID and is not checked."""
+    if not isinstance(entry, dict):
+        bare = ["capture date"] + (["licence"] if key == "images" else [])
+        return (WARN, bare) if _has(entry) else (HARD, ["url"])
+    source = str(entry.get("source") or "")
+    if source.startswith("document"):
+        return WARN, []
+    if not _has(entry.get("url")):
+        return HARD, ["url"]
+    missing = _entry_fields_missing(entry, source, key)
+    strict = key == "images" and "openserp" in (source, entry.get("candidate_source"))
+    return (HARD if strict else WARN), missing
+
+
+def web_gaps(rec: Dict[str, Any]) -> List[Gap]:
+    """P3-W1: every ``images`` / ``web_results`` / ``veterans_associations`` entry has its url,
+    capture date and licence. One gap per list and level, with the count per missing field.
+    """
+    gaps: List[Gap] = []
+    for key in _WEB_KEYS:
+        items = rec.get(key)
+        if not isinstance(items, list):
+            continue
+        found: Dict[str, Counter] = {HARD: Counter(), WARN: Counter()}
+        for entry in items:
+            level, missing = _entry_missing(key, entry)
+            found[level].update(missing)
+        for level, counts in found.items():
+            if counts:
+                gaps.append(
+                    Gap(
+                        level,
+                        "P3-W1",
+                        f"{key} entries without " + ", ".join(sorted(counts)),
+                        f"re-run the OpenSERP / photo enrichment for this record, or retract "
+                        f"the {key} entries that name no source",
+                        {"list": key, "entries": len(items), "missing": dict(counts)},
+                    )
+                )
+    return gaps
+
+
+def noaa_gaps(rec: Dict[str, Any]) -> List[Gap]:
+    """P3-N1: ``noaa_observed`` names its station, source and URL; the pinned GHCN-Daily copy
+    also its dataset version and pinned key (``ghcnd.observed``). The live CDO API (``noaa_cdo``)
+    has no dataset version to pin: warn, the pinned copy replaces it."""
+    obs = rec.get("noaa_observed")
+    if not isinstance(obs, dict) or not obs:
+        return []
+    need = ["station_id", "source", "source_url"]
+    if obs.get("source") == GHCND_SOURCE:
+        need += ["ghcnd_version", "pinned_key"]
+    missing = _missing(obs, need)
+    if missing:
+        # ``source`` is stamped only by the current writers: an observation cached in noaa_data
+        # before it existed (served as-is) is legacy -> warn; a record that names its source but
+        # not the rest was produced by the current writer -> hard.
+        legacy = not _has(obs.get("source"))
+        return [
+            Gap(
+                WARN if legacy else HARD,
+                "P3-N1",
+                "noaa_observed without "
+                + ", ".join(missing)
+                + (" (cached before the source fields existed)" if legacy else ""),
+                "re-run the NOAA weather enrichment for this record (the pinned GHCN-Daily "
+                "step stamps all of them)",
+                {"missing": missing},
+            )
+        ]
+    if obs.get("source") == "noaa_cdo":
+        return [
+            Gap(
+                WARN,
+                "P3-N1",
+                "noaa_observed from the live CDO API: dataset version not pinned",
+                "run the pinned GHCN-Daily step for this date",
+                {"station_id": obs.get("station_id")},
+            )
+        ]
+    return []
+
+
+def bibliography_gaps(rec: Dict[str, Any]) -> List[Gap]:
+    """P3-S1: a resolved bibliography entry says where the resolution came from
+    (``search_source``). A held copy and entries resolved before the field existed carry the
+    copy itself (``resource_urls`` / ``download_path``): warn. Resolved with neither: hard.
+    """
+    if rec.get("search_status") != "resolved" or _has(rec.get("search_source")):
+        return []
+    held = (
+        _has(rec.get("resource_urls"))
+        or _has(rec.get("download_path"))
+        or _has(
+            rec.get("archive_reference_number")
+        )  # NARA RG-IDENTIFY alone (legacy resolve)
+    )
+    return [
+        Gap(
+            WARN if held else HARD,
+            "P3-S1",
+            "resolved bibliography entry without search_source"
+            + (
+                " (names its copy / NARA reference only)"
+                if held
+                else " (and no resource_urls / download_path / archive_reference_number)"
+            ),
+            "re-run the bibliography resolver for this entry (it stamps search_source), or "
+            "set search_status back to unresolved",
+            {"field": "search_source"},
+        )
+    ]
+
+
+def map_feature_gaps(rec: Dict[str, Any]) -> List[Gap]:
+    """P3-M1: a map's feature file names its source map (``MapID``, ``provenance.image_url``)
+    and the read that produced it (``provenance.model`` + ``request_ids``)."""
+    prov = rec.get("provenance")
+    prov = prov if isinstance(prov, dict) else {}
+    hard = _missing(rec, ("MapID",)) + (
+        _missing(prov, ("model",)) if prov else ["provenance"]
+    )
+    warn = _missing(prov, ("request_ids", "image_url")) if prov else []
+    fix = "delete this map_features file so the Phase 3 map read runs again"
+    gaps = []
+    if hard:
+        reason = "map features without " + ", ".join(hard)
+        gaps.append(Gap(HARD, "P3-M1", reason, fix, {"missing": hard}))
+    if warn:
+        reason = "map features provenance without " + ", ".join(warn)
+        gaps.append(Gap(WARN, "P3-M1", reason, fix, {"missing": warn}))
+    return gaps
+
+
+# entity name (from ENTITY_REGISTRY) -> (check code, its checker); ``web_gaps`` (P3-W1) runs on every
+# entity whose schema carries a web list (see ``_web_entities``)
+ENTITY_GAP_CHECKS = {
+    "places": (("P3-G1", geocode_gaps),),
+    "weather": (("P3-N1", noaa_gaps),),
+    "bibliography": (("P3-S1", bibliography_gaps),),
+    "map_features": (("P3-M1", map_feature_gaps),),
+}
+
+
+@lru_cache(maxsize=1)
+def web_entities() -> FrozenSet[str]:
+    """The registry entities whose output schema declares a web list (images / web_results /
+    veterans_associations): read from the schemas (lazily, once), so a new entity is covered
+    automatically. A schema that cannot be loaded alerts and is left out; ``schema_problems``
+    names it so every validation run reports it as a HARD finding.
+    """
+    found = set()
+    for spec in _er.ENTITY_REGISTRY:
+        try:
+            props = (_er.load_schema(spec) or {}).get("properties") or {}
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - one bad schema must not stop the validators
+            _BAD_SCHEMAS[spec.name] = f"{type(exc).__name__}: {exc}"[:200]
+            observe_error(
+                "provenance",
+                "schema_unloadable",
+                note="fix this entity's output schema; its web-list source checks are skipped",
+                entity=spec.name,
+                error=_BAD_SCHEMAS[spec.name],
+            )
+            continue
+        if any(k in props for k in _WEB_KEYS) and spec.name not in ("images",):
+            found.add(spec.name)
+    return frozenset(found)
+
+
+_BAD_SCHEMAS: Dict[str, str] = {}
+
+
+def schema_problems() -> Dict[str, str]:
+    """entity -> why its schema could not be read (after ``web_entities`` ran)."""
+    web_entities()
+    return dict(_BAD_SCHEMAS)
+
+
+def __getattr__(name: str) -> Any:  # ``WEB_ENTITIES`` kept as a lazy module attribute
+    if name == "WEB_ENTITIES":
+        return web_entities()
+    raise AttributeError(name)
+
+
+def _checkers(entity: str) -> List[Tuple[str, Any]]:
+    out = list(ENTITY_GAP_CHECKS.get(entity, ()))
+    if entity in web_entities():
+        out.append(("P3-W1", web_gaps))
+    return out
+
+
+def record_gaps(entity: str, rec: Dict[str, Any]) -> List[Gap]:
+    """Every Phase-3 source-field gap of one ``entity`` record (the one list both gates use)."""
+    return [g for _code, check in _checkers(entity) for g in check(rec)]
+
+
+def check_source_fields(
+    f: Findings, where: str, entity: str, rec: Dict[str, Any]
+) -> None:
+    """Phase-3 source-field checks of one record, as findings of this book."""
+    for code, check in _checkers(entity):
+        f.checked[code] += 1
+        for g in check(rec):
+            f.add(g.level, g.check, where, g.reason, fix=g.fix, **g.detail)
+
+
+def _spec(name: str) -> Any:
+    return next((s for s in _er.ENTITY_REGISTRY if s.name == name), None)
+
+
+@lru_cache(maxsize=8)
+def _all_map_sources(root: str) -> Dict[str, Any]:
+    """MapID (file stem) -> its ``source_book``, for every map under ``root`` (read once)."""
+    spec = _spec("maps")
+    out: Dict[str, Any] = {}
+    for path in entity_files(Path(root), spec.output_glob) if spec else ():
+        rec = load_json(path)
+        if isinstance(rec, dict):
+            out[path.stem] = rec.get("source_book")
+    return out
+
+
+def _safe_source_fields(
+    f: Findings, where: str, entity: str, rec: Dict[str, Any]
+) -> None:
+    """``check_source_fields`` that turns a checker exception into a HARD finding naming the
+    record (one bad record must not abort the run)."""
+    try:
+        check_source_fields(f, where, entity, rec)
+    except Exception as exc:  # noqa: BLE001
+        f.add(
+            HARD,
+            "P3-CHK",
+            where,
+            f"source-field check crashed: {type(exc).__name__}: {str(exc)[:120]}",
+            fix="fix the record (or the checker) and re-run the validation",
+        )
+        observe_error(
+            "provenance",
+            "check_crashed",
+            note="a record crashed the Phase-3 source-field check; see the P3-CHK finding",
+            where=where,
+            error=type(exc).__name__,
+        )
+
+
+def _book_map_ids(root: Path, slug: str) -> set:
+    """The MapIDs (file stems) of the maps whose ``source_book`` is the book."""
+    return {m for m, book in _all_map_sources(str(root)).items() if book == slug}
+
+
+def check_map_features(f: Findings, root: Path, slug: str) -> None:
+    """P3-M1 over the book's map feature files: those of its maps (``source_book`` == the book)
+    and any whose own ``provenance.found_in`` names it."""
+    spec = _spec("map_features")
+    if spec is None or _spec("maps") is None:
+        f.add(
+            HARD,
+            "P3-M1",
+            f"content/{slug}",
+            "the entity registry has no maps / map_features: map provenance cannot be checked",
+            fix="restore the maps and map_features entries in src/schemas/entity_registry.py",
+        )
+        return
+    ours = _book_map_ids(root, slug)
+    for path in entity_files(root, spec.output_glob):
+        rec = load_json(path)
+        if not isinstance(rec, dict):
+            continue
+        prov = rec.get("provenance")
+        found_in = prov.get("found_in") if isinstance(prov, dict) else None
+        if path.stem in ours or found_in == slug:
+            _safe_source_fields(f, f"map_features/{path.name}", "map_features", rec)
 
 
 PHASE_CHECKS = {"2": "P2", "3": "P3"}
@@ -593,10 +1072,32 @@ def gate_mode() -> str:
     return mode if mode in GATE_MODES else "warn"
 
 
+def _unreadable_record(f: Findings, entity: str, name: str, rec: Any) -> None:
+    """A record file that is not a JSON object (or is unreadable: ``load_json`` alerted) is
+    counted and reported, never skipped silently."""
+    f.checked["P2-REC"] += 1
+    f.add(
+        HARD,
+        "P2-REC",
+        f"{entity}/{name}",
+        f"record is not a JSON object ({type(rec).__name__}): its mentions are not validated",
+        fix="repair or regenerate the record file, then rerun",
+    )
+
+
 def validate(root: Path, slug: str, phase: str = "2") -> Findings:
     """Every check for ``phase`` over one book's records. Never raises on a bad record."""
     f = Findings(slug, phase)
+    _all_map_sources.cache_clear()  # the map files may have changed since the last run
     book = load_book(Path(root), slug)
+    for sk in book.skipped:  # a skipped chapter must never let the book PASS silently
+        f.add(
+            sk["level"],
+            "P2-SRC",
+            f"content/{slug}/{sk['file']}",
+            sk["reason"],
+            fix=sk["fix"],
+        )
     if not book.chapters:
         f.add(
             HARD,
@@ -612,20 +1113,30 @@ def validate(root: Path, slug: str, phase: str = "2") -> Findings:
         for path in entity_files(Path(root), spec.output_glob):
             rec = load_json(path)
             if not isinstance(rec, dict):
+                _unreadable_record(f, spec.name, path.name, rec)
                 continue
             _check_record(f, book, spec.name, path.name, rec)  # Phase 2: in every phase
             if phase == "3":
                 _phase3_record(f, book, spec.name, path.name, rec, bib_mentions)
     if phase == "3":
+        for ent, why in schema_problems().items():
+            f.add(
+                HARD,
+                "P3-CHK",
+                f"schema/{ent}",
+                f"output schema unreadable: {why}",
+                fix="fix the entity schema; its web-list checks were skipped",
+            )
         check_citations_resolve(f, book, bib_mentions)
+        check_map_features(f, Path(root), slug)
     return f
 
 
 def write_report(root: Path, f: Findings) -> Path:
     out = Path(root) / report_key(f.book, f.phase)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps(f.to_json(), indent=1, ensure_ascii=False), encoding="utf-8"
+    atomic_write_bytes(
+        out, json.dumps(f.to_json(), indent=1, ensure_ascii=False).encode("utf-8")
     )
     return out
 
@@ -653,7 +1164,7 @@ def summary_lines(f: Findings) -> List[str]:
 
 
 def validate_and_record(
-    root: Path, book: str, phase: str = "2"
+    root: Path, book: str, phase: str = "2", log_summary: bool = True
 ) -> Tuple[Findings, Path]:
     """Validate, write the report, log the summary and emit ``OBSERV provenance.validation``
     (status=error on a hard failure: escalated to the operator, with the report's location).
@@ -661,29 +1172,40 @@ def validate_and_record(
     from src.utils.observe import observe
 
     f = validate(Path(root), book, phase)
-    report = write_report(Path(root), f)
-    for line in summary_lines(f):
-        logger.info(line)
+    report: Optional[Path] = None
+    write_error = ""
+    try:
+        report = write_report(Path(root), f)
+    except OSError as e:
+        write_error = f"{type(e).__name__}: {e}"
+    if log_summary:
+        for line in summary_lines(f):
+            logger.info(line)
+    failed_note = "records whose cited source content is wrong - see the report"
+    if write_error:
+        failed_note = (
+            f"the report could not be written ({write_error}); free disk space / fix "
+            "permissions on the output root, then rerun. " + failed_note
+        )
     observe(
         "provenance",
         "validation",
-        status="ok" if f.ok else "error",
-        note=(
-            ""
-            if f.ok
-            else "records whose cited source content is wrong - see the report"
-        ),
+        status="ok" if f.ok and not write_error else "error",
+        note="" if f.ok and not write_error else failed_note,
         book=book,
         phase=phase,
         failed=sum(f.failed.values()),
         warned=sum(f.warned.values()),
         report=f"output/{report_key(book, phase)}",
+        report_written=not write_error,
     )
+    if report is None:
+        raise OSError(f"provenance report not written: {write_error}")
     return f, report
 
 
 def run(output_root: str, book: str, phase: str = "2") -> int:
-    f, _ = validate_and_record(Path(output_root), book, phase)
+    f, _ = validate_and_record(Path(output_root), book, phase, log_summary=False)
     for line in summary_lines(f):
         print(line)
     return 0 if f.ok else 1

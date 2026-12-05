@@ -1,14 +1,11 @@
 """Performance tests for validation features."""
 
 import json
-import tempfile
 import time
-from pathlib import Path
 
-import pytest
 import ulid
 
-from src.json_schemas import PEOPLE_SCHEMA
+from tests.legacy_json_schemas import PEOPLE_SCHEMA
 from src.utils.json_validator import (
     register_post_validation_hook,
     register_pre_validation_hook,
@@ -282,8 +279,8 @@ class TestHookPerformance:
         elapsed = time.perf_counter() - start
 
         time_per_validation = elapsed / 100 * 1000  # ms
-        print(f"\n  Hooks: 10 (5 pre + 5 post)")
-        print(f"  Validations: 100")
+        print("\n  Hooks: 10 (5 pre + 5 post)")
+        print("  Validations: 100")
         print(f"  Total time: {elapsed*1000:.2f}ms")
         print(f"  Time per validation: {time_per_validation:.3f}ms")
 
@@ -335,7 +332,7 @@ class TestSchemaRegistryPerformance:
         elapsed = time.perf_counter() - start
 
         time_per_lookup = elapsed / 10000 * 1000000  # microseconds
-        print(f"\n  Lookups: 10,000")
+        print("\n  Lookups: 10,000")
         print(f"  Total time: {elapsed*1000:.3f}ms")
         print(f"  Time per lookup: {time_per_lookup:.3f}µs")
 
@@ -346,7 +343,7 @@ class TestSchemaRegistryPerformance:
 class TestValidationPerformanceSummary:
     """Summary performance test."""
 
-    def test_performance_summary(self, tmp_path):
+    def test_performance_summary(self, tmp_path, untraced):
         """Generate performance summary report."""
         print("\n" + "=" * 60)
         print("VALIDATION PERFORMANCE SUMMARY")
@@ -370,7 +367,7 @@ class TestValidationPerformanceSummary:
         elapsed = time.perf_counter() - start
         throughput = results["total"] / elapsed
 
-        print(f"\n1. Batch Validation (100 files)")
+        print("\n1. Batch Validation (100 files)")
         print(f"   Time: {elapsed*1000:.2f}ms")
         print(f"   Throughput: {throughput:.0f} files/second")
 
@@ -394,7 +391,7 @@ class TestValidationPerformanceSummary:
 
         overhead = (with_hook - baseline) / 100 * 1000
 
-        print(f"\n2. Hook Overhead (per validation)")
+        print("\n2. Hook Overhead (per validation)")
         print(f"   Overhead: {overhead:.3f}ms")
 
         # 3. Schema registry
@@ -405,7 +402,7 @@ class TestValidationPerformanceSummary:
         elapsed = time.perf_counter() - start
         per_lookup = elapsed / 1000 * 1000000
 
-        print(f"\n3. Schema Registry (cached lookup)")
+        print("\n3. Schema Registry (cached lookup)")
         print(f"   Time per lookup: {per_lookup:.3f}µs")
 
         print("\n" + "=" * 60)

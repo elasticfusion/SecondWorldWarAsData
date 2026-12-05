@@ -27,7 +27,7 @@ from src.ingestion.oob_markdown.higher_units import parse_higher_units
 from src.ingestion.oob_markdown.organic_units import parse_organic_units
 from src.ingestion.oob_markdown.persist import persist_parse_result
 from src.ingestion.oob_markdown.statistics import parse_statistics
-from src.utils.file_lock import write_json_with_lock
+from src.utils.file_lock import write_json_or_raise
 
 logger = logging.getLogger(__name__)
 
@@ -112,4 +112,4 @@ def run_oob_markdown_file(
 
 def _write_crosswalk(path: Path, data: Dict[str, Any]) -> None:
     """Persist the crosswalk JSON via the durable writer (metadata-stamped)."""
-    write_json_with_lock(path, data)
+    write_json_or_raise(path, data)

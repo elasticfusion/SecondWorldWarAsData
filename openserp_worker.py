@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""SQS-driven OpenSERP sidecar worker (SQS scaling design, step 3 — consumer).
+"""SQS-driven OpenSERP sidecar worker (D22): search only, no Grok.
 
-Runs alongside its own OpenSERP/Chromium sidecar (reached at localhost:7001). Drains the
-OpenSERP work queue one entity at a time:
+Runs alongside its own OpenSERP/Chromium sidecar (reached at localhost:7001). Drains the OpenSERP
+work queue one entity at a time. Each message (``phase3_enqueue_openserp``, schema 2) carries the
+searches one entity's Phase 3 enrichment will send; the worker sends them, so every answer lands in
+the shared search cache (``openserp_search_v1`` / ``openserp_image_v1``, keyed on query, limit and
+start). Phase 3 then reads them from the cache and Grok judges the results in batched rounds:
+nothing is judged, stamped or written to a record here.
 
-    receive (entity invisible for VisibilityTimeout)
-      -> start heartbeat (ChangeMessageVisibility) so a slow entity is never prematurely redelivered
-      -> read entity file; if already openserp_searched within TTL -> delete + skip (idempotent)
-      -> enrich_one_<type>(data, localhost:7001, grok)  (search + verify + apply)
-      -> mark openserp_searched + persist the entity file (atomic, schema-guarded)
-      -> DELETE the message  (authoritative "done")
+    receive (invisible for VisibilityTimeout; a heartbeat extends it while searching)
+      -> send each search (a cached one costs nothing)
+      -> DELETE the message  (done; also when searches failed with OpenSERP up: Phase 3 sends
+         those itself)
+      -> every search failed and OpenSERP is down: sent again later as a new, delayed message
 
-Crash / Spot interruption before the delete -> visibility lapses -> the message reappears and
-another worker retries (already-done URLs replay free from the 90-day cache). After
-maxReceiveCount redeliveries SQS routes the message to the DLQ. A SIGTERM (Spot reclaim) stops
-the heartbeat and exits WITHOUT deleting the in-flight message so it is redelivered cleanly.
+Crash / Spot interruption before the delete -> visibility lapses -> another worker retries (the
+searches already answered replay from the cache). A SIGTERM (Spot reclaim) stops the heartbeat
+and exits WITHOUT deleting the in-flight message so it is redelivered cleanly.
 """
 
 import json
@@ -23,20 +25,23 @@ import os
 import signal
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, List, Optional
 
 logger = logging.getLogger("openserp_worker")
 
-# entity_type -> (enrich_one callable name, write-guard entity label)
-_DISPATCH = {
-    "people": ("enrich_one_person", "people"),
-    "equipment": ("enrich_one_equipment", "equipment"),
-    "people_groups": ("enrich_one_group", "people_groups"),
-    "places": ("enrich_one_place", "places"),
-    "source_section": ("enrich_one_source_section", "source_section"),
-}
+from src.utils.observe import (  # noqa: E402
+    observe,
+    observe_error,
+    observe_warn_counted,
+)
+from src.enrichment.openserp_plan import (  # noqa: E402
+    ENTITY_TYPES,
+    MAX_SEARCHES,
+    Search,
+)
 
-_RECHECK_SECONDS = 90 * 86400
+MAX_QUERY_CHARS = 500
+
 _HEARTBEAT_FRACTION = 3  # extend visibility every VT/3 seconds
 _MAX_ENTITY_SECONDS = (
     45 * 60
@@ -45,23 +50,42 @@ _MAX_ENTITY_SECONDS = (
 _shutdown = threading.Event()
 
 
-def _safe_entity_path(entity_path: str, entity_label: str) -> bool:
-    """Validate an UNTRUSTED entity_path from an SQS message against path-traversal.
-
-    Must be a relative, normalized path under the dispatched type's own subdirectory and end
-    in .json — e.g. 'people/bruce c clarke.json' for entity_label 'people'. Rejects absolute
-    paths, '..' segments, backslashes, and anything that would escape output/<type>/.
+def _valid_search(s: Any, limit: int, pages: int) -> Optional[Search]:
+    """One UNTRUSTED [query, images, start, limit] from a message, or None. ``limit`` and the
+    result offsets must be what this deployment's config makes (``openserp.results_per_query``,
+    ``openserp.max_result_pages``): any other value is a cache key Phase 3 never reads.
     """
-    import posixpath
+    if not isinstance(s, list) or len(s) != 4:
+        return None
+    query, images, start, n = s
+    if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY_CHARS:
+        return None
+    if not isinstance(images, bool) or isinstance(n, bool) or n != limit:
+        return None
+    if isinstance(start, bool) or not isinstance(start, int):
+        return None
+    if not 0 <= start <= (pages - 1) * limit or start % limit:
+        return None
+    return query, images, start, n
 
-    if not entity_path or os.path.isabs(entity_path) or "\\" in entity_path:
-        return False
-    if ".." in entity_path.split("/"):
-        return False
-    norm = posixpath.normpath(entity_path)
-    if norm != entity_path:  # any normalization change => suspicious
-        return False
-    return norm.startswith(entity_label + "/") and norm.endswith(".json")
+
+def parse_searches(body: Any) -> Optional[List[Search]]:
+    """The message's searches, or None when the message is not a schema-2 search message (any
+    bad entry rejects the whole message: it was not written by the producer)."""
+    import src.enrichment.openserp_enrichment as oe
+
+    if not isinstance(body, dict) or body.get("schema") != 2:
+        return None
+    if body.get("entity_type") not in ENTITY_TYPES:
+        return None
+    raw = body.get("searches")
+    if not isinstance(raw, list) or not 0 < len(raw) <= MAX_SEARCHES:
+        return None
+    limit, pages = oe._paging_limits()
+    searches = [_valid_search(s, limit, pages) for s in raw]
+    if any(s is None for s in searches):
+        return None
+    return [s for s in searches if s is not None]
 
 
 def _install_sigterm() -> None:
@@ -120,90 +144,168 @@ class _Heartbeat:
             self._thread.join(timeout=2)
 
 
-def process_message(
-    body: dict,
-    storage: Any,
-    openserp_url: str,
-    grok_client: Any,
-) -> str:
-    """Process one work message. Returns 'done' (delete), 'skip' (delete), or 'retry' (do NOT delete)."""
-    entity_type = body.get("entity_type", "")
-    entity_path = body.get("entity_path", "")
-    dispatch = _DISPATCH.get(entity_type)
-    if not dispatch or not entity_path:
-        logger.warning(
-            "unknown/empty message (type=%s path=%s) -> skip", entity_type, entity_path
-        )
-        return "skip"  # malformed: delete so it doesn't loop to DLQ forever
-    fn_name, entity_label = dispatch
+# pause after an OpenSERP outage stop for the shared stop window
+from src.utils.grok_models import (  # noqa: E402
+    TRANSIENT_STOP_SECONDS as OUTAGE_PAUSE_S,
+)
 
-    # SECURITY: entity_path is UNTRUSTED (from the SQS body). Bind it to the dispatched type's
-    # own subdirectory and reject anything that could escape the output tree (absolute paths,
-    # '..', backslashes, non-.json). Prevents path-traversal read/overwrite of arbitrary files.
-    if not _safe_entity_path(entity_path, entity_label):
-        logger.warning(
-            "rejecting out-of-tree/invalid entity_path=%s (type=%s) -> skip",
-            entity_path,
-            entity_type,
-        )
-        return "skip"
 
-    try:
-        data = storage.read_json(entity_path)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("cannot read %s (%s) -> retry", entity_path, e)
-        return "retry"
-
-    # Idempotent backstop: already searched within the window -> nothing to do.
-    searched_at = data.get("openserp_searched_at", 0)
-    if (
-        data.get("openserp_searched")
-        and searched_at
-        and (time.time() - searched_at) < _RECHECK_SECONDS
-    ):
-        return "skip"
-
+def process_message(body: dict, openserp_url: str) -> str:
+    """Send one message's searches. Returns 'done' (delete: answered, or partly - Phase 3 sends
+    the failed ones itself), 'skip' (delete: not a search message) or 'defer' (OpenSERP is down:
+    nothing answered; re-queued as a fresh, delayed message so an outage never fills the DLQ).
+    """
     import src.enrichment.openserp_enrichment as oe
+    from src.utils.grok_models import ServiceUnreachable
 
-    enrich_one = getattr(oe, fn_name)
-    try:
-        changed = enrich_one(data, openserp_url, grok_client)
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - a transient OpenSERP/Grok error -> redeliver
-        logger.warning("enrich failed for %s (%s) -> retry", entity_path, e)
-        return "retry"
+    searches = parse_searches(body)
+    from src.utils.find_queue import clean_for_log
 
-    # Mark + persist (write-then-delete: the message is deleted only after a successful write).
-    data["openserp_searched"] = True
-    data["openserp_searched_at"] = int(time.time())
-    oe._metric("entities_searched")
-    if not oe._validate_before_write(data, entity_label):
-        # Never silently drop a record that fails the schema guard: do NOT delete the message.
-        # It redelivers and, after maxReceiveCount, lands in the DLQ for operator inspection.
-        logger.warning(
-            "schema validation FAILED for %s (%s) -> retry (will DLQ)",
-            entity_path,
-            entity_label,
+    raw_type = body.get("entity_type", "") if isinstance(body, dict) else ""
+    entity = clean_for_log(raw_type, 40)  # untrusted: one log token
+    if searches is None:
+        observe_warn_counted(
+            "openserp_worker",
+            "bad_message",
+            key=(entity or "?",),
+            note="not a search message (schema 2); deleted. Many of these: check what sends "
+            "to the openserp-work queue",
+            entity_type=entity or "?",
         )
-        return "retry"
-    storage.write_json(entity_path, data)
-    if changed:
-        oe._metric("entities_enriched")
-        logger.info("  ✓ OpenSERP enriched: %s", entity_path)
+        return "skip"
+    trace = oe._new_trace(entity, "", {}, "")
+    try:
+        with oe._tracing(trace):
+            for query, images, start, limit in searches:
+                # the answer only (no link-safety or site filter: Phase 3 applies them)
+                oe.prefetch_search(query, openserp_url, limit, start, images)
+    except ServiceUnreachable:
+        # the breaker opened (OpenSERP down): pause, then look again (an open breaker would
+        # stop every later message too)
+        observe_error(
+            "openserp_worker",
+            "openserp_down",
+            note=f"pausing {OUTAGE_PAUSE_S}s; the message is sent again later. "
+            "Check the openserp sidecar's health and logs",
+            pause_s=OUTAGE_PAUSE_S,
+        )
+        time.sleep(OUTAGE_PAUSE_S)
+        oe.reset_circuit()
+        return "defer"
+    statuses = [q["status"] for q in trace["queries"]]
+    failed = statuses.count("error")
+    if failed == len(statuses) and not oe._openserp_reachable(openserp_url):
+        oe._metric("entities_unavailable")
+        return "defer"  # OpenSERP is down: send them again later
+    # with OpenSERP up, a failed search is this query's problem: Phase 3 sends it itself
+    observe(
+        "openserp_worker",
+        "searched",
+        status=("warn" if failed else "ok"),
+        type=entity,
+        searches=len(statuses),
+        failed=failed,
+    )
     return "done"
+
+
+DEFER_DELAY_S = 900  # SQS's longest per-message delay
+MAX_DEFERRALS = (
+    96  # 24 h of 15-min deferrals; then ordinary retries (-> the alarmed DLQ)
+)
+_DEFERRALS_ATTR = "deferrals"
+
+
+def _deferrals(message: dict) -> int:
+    attr = (message.get("MessageAttributes") or {}).get(_DEFERRALS_ATTR) or {}
+    try:
+        return max(0, int(attr.get("StringValue", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _requeue(sqs: Any, queue_url: str, message: dict, receipt: str) -> None:
+    """Task 1.2f: an OpenSERP outage is not this message's fault. Send it again as a
+    new, delayed message (receive count 0) and delete the old one, so an outage cannot move the
+    queue into the DLQ. Bounded: after MAX_DEFERRALS (24 h) the message is kept as an ordinary,
+    counted retry, so one that ALWAYS stops the service ends in the alarmed DLQ. If the send
+    fails, the old message is kept the same way."""
+    n = _deferrals(message)
+    if n >= MAX_DEFERRALS:
+        observe_error(
+            "openserp_worker",
+            "defer_cap",
+            note="deferred for 24 h; now counted toward the DLQ. Check the openserp sidecar "
+            "health and logs, then redrive the DLQ",
+            deferrals=n,
+        )
+        return
+    try:
+        sqs.send_message(
+            QueueUrl=queue_url,
+            MessageBody=message.get("Body", ""),
+            DelaySeconds=DEFER_DELAY_S,
+            MessageAttributes={
+                _DEFERRALS_ATTR: {"DataType": "Number", "StringValue": str(n + 1)}
+            },
+        )
+    except Exception as e:  # noqa: BLE001 - kept: an ordinary, counted redelivery
+        observe_error(
+            "openserp_worker",
+            "requeue_failed",
+            note="the message redelivers and counts toward the DLQ; check the worker role's "
+            "sqs:SendMessage",
+            err=type(e).__name__,
+        )
+        return
+    sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
+    observe(
+        "openserp_worker",
+        "deferred",
+        status="ok",
+        delay_s=DEFER_DELAY_S,
+    )
 
 
 def run_worker(
     sqs: Any,
     queue_url: str,
-    storage: Any,
     openserp_url: str,
-    grok_client: Any,
     visibility: int = 900,
     idle_exit_polls: int = 5,
 ) -> int:
     """Receive-process-delete loop. Returns the number of messages completed (done+skip)."""
+    tally = {"done": 0, "skip": 0, "defer": 0, "bad_envelope": 0}
+    try:
+        return _poll_loop(
+            sqs, queue_url, openserp_url, visibility, idle_exit_polls, tally
+        )
+    finally:
+        _observe_cycle(tally)
+
+
+def _observe_cycle(tally: dict) -> None:
+    """One summary per poll cycle (a run of the receive loop): counted, never per message."""
+    degraded = tally["skip"] or tally["defer"] or tally["bad_envelope"]
+    observe(
+        "openserp_worker",
+        "cycle",
+        status="warn" if degraded else "ok",
+        note=(
+            "some messages were skipped/deferred/unreadable; see the earlier "
+            "openserp_worker lines for the cause"
+            if degraded
+            else ""
+        ),
+        completed=tally["done"] + tally["skip"],
+        done=tally["done"],
+        skipped=tally["skip"],
+        deferred=tally["defer"],
+        bad_envelope=tally["bad_envelope"],
+    )
+
+
+def _poll_loop(sqs, queue_url, openserp_url, visibility, idle_exit_polls, tally) -> int:
     completed = 0
     idle = 0
     while not _shutdown.is_set():
@@ -212,6 +314,7 @@ def run_worker(
             MaxNumberOfMessages=1,
             WaitTimeSeconds=20,
             VisibilityTimeout=visibility,
+            MessageAttributeNames=[_DEFERRALS_ATTR],
         )
         msgs = resp.get("Messages", [])
         if not msgs:
@@ -224,17 +327,32 @@ def run_worker(
         m = msgs[0]
         receipt = m.get("ReceiptHandle")
         if not receipt:
-            logger.warning("message missing ReceiptHandle -> skip envelope")
+            tally["bad_envelope"] += 1
+            observe_warn_counted(
+                "openserp_worker",
+                "no_receipt_handle",
+                key=(),
+                note="SQS returned a message without a ReceiptHandle; it was skipped and will "
+                "redeliver. If repeated, check the queue/SDK versions",
+            )
             continue
         try:
             body = json.loads(m.get("Body", ""))
         except Exception:  # noqa: BLE001
-            logger.warning("undecodable message body -> delete")
+            tally["bad_envelope"] += 1
+            observe_warn_counted(
+                "openserp_worker",
+                "undecodable_body",
+                key=(),
+                note="message body is not JSON; deleted. Many of these: check what sends to "
+                "the openserp-work queue",
+            )
             sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
             continue
 
         with _Heartbeat(sqs, queue_url, receipt, visibility):
-            verdict = process_message(body, storage, openserp_url, grok_client)
+            verdict = process_message(body, openserp_url)
+        tally[verdict] = tally.get(verdict, 0) + 1
 
         if _shutdown.is_set() and verdict != "done":
             # Interrupted mid-flight: leave the message for redelivery.
@@ -242,7 +360,8 @@ def run_worker(
         if verdict in ("done", "skip"):
             sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt)
             completed += 1
-        # 'retry' -> do NOT delete; visibility lapses -> redelivery (-> DLQ after maxReceiveCount)
+        elif verdict == "defer":
+            _requeue(sqs, queue_url, m, receipt)
     return completed
 
 
@@ -250,72 +369,50 @@ def main() -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(message)s")
     _install_sigterm()
 
-    from pathlib import Path
+    from src.utils.config import enable_aws_mode, load_config
 
-    from src.grok_client import GrokClient
-    from src.utils.backends import create_storage
-    from src.utils.config import load_config
-
-    config = load_config()
     queue_url = os.environ.get("OPENSERP_WORK_QUEUE_URL", "")
-    if not queue_url:
-        logger.error("OPENSERP_WORK_QUEUE_URL not set")
+    cache_table = os.environ.get("CACHE_TABLE", "")
+    if not queue_url or not cache_table:
+        # without the shared table the answers would be cached in this container and lost
+        observe_error(
+            "openserp_worker",
+            "misconfigured",
+            note="OPENSERP_WORK_QUEUE_URL and CACHE_TABLE must both be set (the worker task "
+            "definition); nothing searched",
+            queue_set=bool(queue_url),
+            cache_table_set=bool(cache_table),
+        )
         return 2
+    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    enable_aws_mode(
+        region, cache_table=cache_table
+    )  # the search cache is the api-cache table
+    config = load_config()
     openserp_url = os.environ.get("OPENSERP_URL", "http://localhost:7001")
 
-    # The worker runs as a bare container command (it does NOT go through ecs_entrypoint's
-    # runtime config patching), so derive storage from the env the task def provides: when
-    # S3_BUCKET is set, read/write entities in S3 under the 'output' prefix; otherwise local.
-    region = config.get("aws", {}).get(
-        "region", os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-    )
-    s3_bucket = os.environ.get("S3_BUCKET", "")
-    if s3_bucket:
-        from src.utils.storage import S3Storage
-
-        storage: Any = S3Storage(bucket=s3_bucket, prefix="output", region=region)
-        logger.info("storage: S3 s3://%s/output", s3_bucket)
-    else:
-        storage = create_storage(config, Path("output"))
-        logger.info("storage: local output/")
-
-    # The worker bypasses ecs_entrypoint, which normally resolves SECRETS_ID -> GROK_API_KEY.
-    # Do that fetch here so GrokClient can authenticate.
-    if not os.environ.get("GROK_API_KEY") and os.environ.get("SECRETS_ID"):
-        try:
-            import boto3
-
-            sm = boto3.client("secretsmanager", region_name=region)
-            os.environ["GROK_API_KEY"] = sm.get_secret_value(
-                SecretId=os.environ["SECRETS_ID"]
-            )["SecretString"]
-            logger.info("loaded GROK_API_KEY from Secrets Manager")
-        except Exception as e:  # noqa: BLE001
-            logger.error(
-                "failed to load SECRETS_ID %s: %s", os.environ.get("SECRETS_ID"), e
-            )
-
-    grok_client = GrokClient(Path(os.environ.get("CACHE_DIR", ".cache")))
+    import boto3
 
     import src.enrichment.openserp_enrichment as oe
 
     oe.reset_metrics()
-
-    import boto3
-
-    sqs = boto3.client(
-        "sqs", region_name=config.get("aws", {}).get("region", "us-east-1")
-    )
+    sqs = boto3.client("sqs", region_name=region)
     vt = int(config.get("openserp", {}).get("worker_visibility_seconds", 900))
 
     logger.info(
         "OpenSERP worker starting (queue=%s, openserp=%s)", queue_url, openserp_url
     )
-    completed = run_worker(
-        sqs, queue_url, storage, openserp_url, grok_client, visibility=vt
+    completed = run_worker(sqs, queue_url, openserp_url, visibility=vt)
+    m = oe.get_metrics()
+    observe(
+        "openserp_worker",
+        "done",
+        status="ok",
+        messages=completed,
+        queries_issued=m.get("queries_issued", 0),
+        queries_cached=m.get("queries_cached", 0),
+        unavailable=m.get("entities_unavailable", 0),
     )
-    oe.write_metrics(Path("output"))
-    logger.info("OpenSERP worker done: %d messages completed", completed)
     return 0
 
 

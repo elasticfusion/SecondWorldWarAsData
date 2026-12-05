@@ -11,7 +11,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_warn  # noqa: E402
+from src.utils.config import get_aws_region  # noqa: E402
 
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
@@ -30,16 +31,23 @@ def _safe_book_name(key: str) -> str:
     """
     segments = key.split("/")
     if len(segments) < 2 or not segments[1]:
-        logger.warning(
-            "OBSERV phase1.book_rejected key=%s reason=too_few_segments", key
+        observe(
+            "phase1",
+            "book_rejected",
+            status="warn",
+            key=key,
+            reason="too_few_segments",
         )
         return "_unknown_book"
     book_name = segments[1]
     if not _BOOK_NAME_RE.fullmatch(book_name):
-        logger.warning(
-            "OBSERV phase1.book_rejected key=%s book=%s reason=invalid_charset",
-            key,
-            book_name,
+        observe(
+            "phase1",
+            "book_rejected",
+            status="warn",
+            key=key,
+            book=book_name,
+            reason="invalid_charset",
         )
         return "_unknown_book"
     return book_name
@@ -51,7 +59,7 @@ def handler(event, _context):
     from src.utils.storage import S3Storage
 
     config = load_config()
-    region = config.get("aws", {}).get("region", "us-east-1")
+    region = get_aws_region(config)
 
     records = _extract_s3_records(event)
     results = {"processed": 0, "failed": 0}
@@ -96,11 +104,13 @@ def _download_book(storage, book_name: str, tmpdir: Path) -> None:
         resolved = local.resolve()
         # Containment check BEFORE any read/write. is_relative_to (3.9+).
         if resolved != tmp_root and not resolved.is_relative_to(tmp_root):
-            logger.warning(
-                "OBSERV phase1.path_traversal_blocked book=%s key=%s resolved=%s",
-                book_name,
-                path,
-                resolved,
+            observe(
+                "phase1",
+                "path_traversal_blocked",
+                status="warn",
+                book=book_name,
+                key=path,
+                resolved=resolved,
             )
             continue
         data = storage.read_bytes(path)
@@ -131,17 +141,22 @@ def _run_parse(tmpdir: Path, book_name: str, storage) -> None:
                 parsed_files += 1
 
     if parsed_files:
-        logger.info(
-            "OBSERV phase1.parsed book=%s chapters=%d parsed_files=%d",
-            book_name,
-            len(chapters),
-            parsed_files,
+        observe(
+            "phase1",
+            "parsed",
+            status="ok",
+            book=book_name,
+            chapters=len(chapters),
+            parsed_files=parsed_files,
         )
     else:
-        logger.warning(
-            "OBSERV phase1.skipped book=%s reason=no_parsed_output chapters=%d",
-            book_name,
-            len(chapters),
+        observe(
+            "phase1",
+            "skipped",
+            status="warn",
+            book=book_name,
+            reason="no_parsed_output",
+            chapters=len(chapters),
         )
 
 
@@ -158,10 +173,12 @@ def _doc_to_output(doc) -> dict:
 
         return _doc_to_dict(doc)
     except Exception as e:  # noqa: BLE001 - never crash the Lambda on an import quirk
-        logger.warning(
-            "OBSERV phase1.doc_serializer_fallback reason=%s — using minimal shape "
-            "(quote provenance may be omitted)",
-            type(e).__name__,
+        observe(
+            "phase1",
+            "doc_serializer_fallback",
+            status="warn",
+            reason=type(e).__name__,
+            note="using minimal shape (quote provenance may be omitted)",
         )
         return _doc_to_output_minimal(doc)
 

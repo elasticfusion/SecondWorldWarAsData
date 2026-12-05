@@ -60,7 +60,7 @@ def test_noaa_called_once_per_station_date(tmp_path, monkeypatch):
     # the nw._get patch below (get_session is not used by noaa_weather).
     import src.utils.search_cache as sc
 
-    monkeypatch.setattr(sc, "_cache_backend", sc._LocalBackend(tmp_path / "cache"))
+    monkeypatch.setitem(sc._backend, "b", sc._LocalBackend(tmp_path / "cache"))
 
     _fake_get.data_calls = Counter()
     monkeypatch.setattr(nw, "_get", _fake_get)
@@ -88,7 +88,7 @@ def test_noaa_skips_already_enriched_file(tmp_path, monkeypatch):
     """Per-file guard: a file already carrying noaa_observed triggers no new call."""
     import src.utils.search_cache as sc
 
-    monkeypatch.setattr(sc, "_cache_backend", sc._LocalBackend(tmp_path / "cache"))
+    monkeypatch.setitem(sc._backend, "b", sc._LocalBackend(tmp_path / "cache"))
     _fake_get.data_calls = Counter()
     monkeypatch.setattr(nw, "_get", _fake_get)
     monkeypatch.setattr(nw, "_rate_limit", lambda: None)

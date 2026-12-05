@@ -1,8 +1,7 @@
 """Prompt template loader — S3 override with local fallback."""
 
-import re
 import logging
-import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -107,21 +106,21 @@ def get_system_prompt(name: str) -> Optional[str]:
 
 def _load_from_s3(name: str) -> Optional[Dict[str, Any]]:
     """Try to load prompt from S3. Returns None if not available."""
-    bucket = os.environ.get("S3_BUCKET", "")
+    from src.utils.aws_clients import data_bucket
+
+    bucket = data_bucket()
     if not bucket:
         return None
 
     try:
+        from src.utils.aws_clients import aws_mode, get_aws_region, get_s3
         from src.utils.config import load_config
 
         cfg = load_config()
-        if not cfg.get("aws", {}).get("enabled"):
+        if not aws_mode(cfg):
             return None
 
-        import boto3
-
-        region = cfg["aws"].get("region", "us-east-1")
-        s3 = boto3.client("s3", region_name=region)
+        s3 = get_s3(region=get_aws_region(cfg))
         key = f"prompts/{name}.yaml"
         resp = s3.get_object(Bucket=bucket, Key=key)
         content = resp["Body"].read().decode("utf-8")

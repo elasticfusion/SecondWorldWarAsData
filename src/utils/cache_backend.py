@@ -3,7 +3,7 @@
 import logging
 import time
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Optional, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,15 @@ class DiskCacheBackend:
     """diskcache-backed cache (current default). Wraps diskcache.Cache with the CacheBackend interface."""
 
     def __init__(self, cache_dir: Path):
-        from diskcache import Cache  # type: ignore[import-untyped]
+        try:
+            from diskcache import Cache  # type: ignore[import-untyped]
+        except (
+            ImportError
+        ) as e:  # the Lambda package has no diskcache (owner 2026-11-26)
+            raise RuntimeError(
+                "diskcache is not installed: in AWS the cache is DynamoDB - set CACHE_TABLE "
+                "(src/utils/backends.create_cache_backend)"
+            ) from e
 
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -60,29 +68,32 @@ class DynamoCacheBackend:
         self,
         table_name: str,
         prefix: str = "",
-        region: str = "us-east-1",
+        region: Optional[str] = None,
         ttl_days: int = 90,
     ):
-        import boto3
+        from src.utils.aws_clients import get_dynamo_table
 
         self.table_name = table_name
         self.prefix = prefix
         self.ttl_days = ttl_days
-        self._dynamo = boto3.resource("dynamodb", region_name=region)
-        self._table = self._dynamo.Table(table_name)
+        # region None: the one region rule (config.get_aws_region)
+        self._table = get_dynamo_table(table_name, region=region)
         self._local: dict = {}  # Preloaded cache entries
         self._preloaded = False
 
     def preload(self) -> int:
-        """Scan all entries with this prefix into memory. Returns count loaded."""
-        self._local = {}
+        """Scan all entries with this prefix into memory. Returns count loaded. Refilled IN PLACE:
+        sub-caches share this dict (``get_sub_cache``), so a new dict would leave them stale.
+        """
+        self._local.clear()
         kwargs: dict = {
             "ProjectionExpression": "cache_key, #r",
             "ExpressionAttributeNames": {"#r": "response"},
         }
         if self.prefix:
+            # "#" boundary, as clear(): prefix "a" must not load the sibling prefix "ab"
             kwargs["FilterExpression"] = "begins_with(cache_key, :prefix)"
-            kwargs["ExpressionAttributeValues"] = {":prefix": self.prefix}
+            kwargs["ExpressionAttributeValues"] = {":prefix": self._pk("")}
         while True:
             resp = self._table.scan(**kwargs)
             for item in resp.get("Items", []):
@@ -145,19 +156,25 @@ class DynamoCacheBackend:
         return False
 
     def pop(self, key: str, default: Any = None) -> Any:
+        """Remove ``key`` from DynamoDB AND this process's preloaded copy: an evicted answer (a
+        mismatch, a truncation, a poisoned entry) that stayed in ``_local`` was served again by
+        the next read, so "evict and re-ask" re-used the bad answer."""
         try:
             value = self[key]
-            self._table.delete_item(Key={"cache_key": self._pk(key)})
-            return value
         except KeyError:
             return default
+        self._table.delete_item(Key={"cache_key": self._pk(key)})
+        self._local.pop(self._pk(key), None)
+        return value
 
     def clear(self) -> None:
         """Delete all items with this prefix. Use with caution."""
         scan_kwargs: dict = {}  # type: ignore[type-arg]
         if self.prefix:
+            # "#" boundary: prefix "a" must not delete the sibling prefix "ab" (keys are
+            # f"{prefix}#{key}", see _pk)
             scan_kwargs["FilterExpression"] = "begins_with(cache_key, :prefix)"
-            scan_kwargs["ExpressionAttributeValues"] = {":prefix": self.prefix}
+            scan_kwargs["ExpressionAttributeValues"] = {":prefix": self._pk("")}
         with self._table.batch_writer() as batch:
             while True:
                 resp = self._table.scan(**scan_kwargs)
@@ -166,6 +183,9 @@ class DynamoCacheBackend:
                 if "LastEvaluatedKey" not in resp:
                     break
                 scan_kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+        prefix = self._pk("")  # "<prefix>#": the same boundary as the scan above
+        for pk in [k for k in self._local if not self.prefix or k.startswith(prefix)]:
+            del self._local[pk]
 
     def get_sub_cache(self, name: str) -> "DynamoCacheBackend":
         new_prefix = f"{self.prefix}/{name}" if self.prefix else name
@@ -173,7 +193,6 @@ class DynamoCacheBackend:
         backend.table_name = self.table_name
         backend.prefix = new_prefix
         backend.ttl_days = self.ttl_days
-        backend._dynamo = self._dynamo
         backend._table = self._table
         backend._local = self._local  # Share parent's preloaded data
         backend._preloaded = self._preloaded

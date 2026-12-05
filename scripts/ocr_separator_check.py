@@ -17,8 +17,6 @@ import argparse
 import os
 import sys
 
-import boto3
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.ingestion.separator_check import check_separators  # noqa: E402
@@ -77,7 +75,9 @@ def main() -> int:
     else:
         ap.error("provide an s3://.../Book.pdf path or --book NAME")
 
-    s3 = boto3.client("s3", region_name=args.region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=args.region)
     chunks = _collect_chunks(s3, bucket, book)
     if not chunks:
         print(f"No OCR chunk markdown under ocr-output/{book}/ — nothing to check")

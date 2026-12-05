@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 
 from src.enrichment.places_geo import coords_verified as _coords_verified
 from src.utils.name_start import MIN_START_MATCH, distinctive_start, starts_match
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -224,12 +225,13 @@ def find_duplicate_places(places_dir: Path) -> List[Dict]:
     filtered = _filter_excluded(duplicates, excluded_pairs, excluded_names)
 
     filtered = _drop_fully_reviewed(filtered)
-    logger.info(
-        "OBSERV place_dedup.summary status=ok places=%d weak_suppressed_unverified=%d "
-        "start_gated_near_identical=%d",
-        len(places),
-        _SUPPRESSED_UNVERIFIED[0],
-        _GATED_HIGH_SIM[0],
+    observe(
+        "place_dedup",
+        "summary",
+        status="ok",
+        places=len(places),
+        weak_suppressed_unverified=_SUPPRESSED_UNVERIFIED[0],
+        start_gated_near_identical=_GATED_HIGH_SIM[0],
     )
     return filtered
 
@@ -323,11 +325,9 @@ def _load_coords_cache(places_dir: Path) -> Dict[str, Dict]:
 
         cfg = load_config()
         if cfg.get("aws", {}).get("enabled"):
-            import boto3
+            from src.utils.aws_clients import get_dynamo_table
 
-            table_name = cfg["aws"].get("cache_table", "")
-            region = cfg["aws"].get("region", "us-east-1")
-            table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+            table = get_dynamo_table(config=cfg)
             coords: Dict[str, Dict] = {}
             kwargs = {
                 "FilterExpression": "begins_with(cache_key, :prefix)",
@@ -467,7 +467,7 @@ def _evaluate_match(sim: float, dist, near: bool, verified: bool = True):
         return True, reasons
     if near and sim >= 0.4 and not verified:
         # Countable, not silent: re-evaluated once Phase 3 geocoding verifies the coords.
-        logger.debug("OBSERV place_dedup.weak_suppressed_unverified sim=%.2f", sim)
+        logger.debug("place_dedup.weak_suppressed_unverified sim=%.2f", sim)
         _SUPPRESSED_UNVERIFIED[0] += 1
         return False, set()
     if near and sim >= 0.4:

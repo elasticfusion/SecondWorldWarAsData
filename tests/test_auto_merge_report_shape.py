@@ -24,6 +24,27 @@ def _write_report(entity_dir: Path, report: dict) -> None:
     )
 
 
+_PK = {"people": "PersonID", "places": "PlaceID", "equipment": "EquipmentID"}
+_PK["people_groups"] = "GroupID"
+_NAME = {"people": "name", "places": "current_name", "equipment": "canonical_name"}
+_NAME["people_groups"] = "group_name"
+
+
+def _members(entity_dir: Path, *names):
+    """Real record files for a duplicate-report group (the merge reads them: owner D2-7)."""
+    entity_dir.mkdir(parents=True, exist_ok=True)
+    out = []
+    for i, name in enumerate(names, 1):
+        fn = f"r{i}.json"
+        rec = {
+            _PK[entity_dir.name]: f"01M0000000000000000000000{i}",
+            _NAME[entity_dir.name]: name,
+        }
+        (entity_dir / fn).write_text(json.dumps(rec), encoding="utf-8")
+        out.append({"filename": fn, "name": name})
+    return out
+
+
 def test_auto_merge_reads_duplicates_list_not_int_count(tmp_path):
     """The real report shape: duplicate_groups is an INT, the list is 'duplicates'.
     Must not raise 'int' object is not iterable."""
@@ -34,7 +55,7 @@ def test_auto_merge_reads_duplicates_list_not_int_count(tmp_path):
             "total_people": 2,
             "duplicate_groups": 1,  # INT count — must NOT be iterated
             "duplicates": [
-                {"people": [{"name": "John Smith"}, {"name": "John Smith"}]}
+                {"people": _members(entity_dir, "John Smith", "John Smith")}
             ],
         },
     )
@@ -59,7 +80,7 @@ def test_auto_merge_legacy_groups_key_still_works(tmp_path):
     entity_dir = tmp_path / "equipment"
     _write_report(
         entity_dir,
-        {"groups": [{"people": [{"name": "M4 Sherman"}, {"name": "M4 Sherman"}]}]},
+        {"groups": [{"people": _members(entity_dir, "M4 Sherman", "M4 Sherman")}]},
     )
     with patch("src.dedup.merge.merge_generic"):
         merged = ee._auto_merge_entity_type(entity_dir, "EquipmentID")
@@ -83,16 +104,15 @@ def test_auto_merge_recomputes_duplicate_groups_count(tmp_path, monkeypatch):
             "total_groups": 2,
             "duplicate_groups": 1,
             "duplicates": [
-                {"people": [{"name": "28th Division"}, {"name": "28th Division"}]}
+                {"people": _members(entity_dir, "28th Division", "28th Division")}
             ],
         },
     )
     # merge_generic is the real merger; stub it so the test is hermetic (we only assert the
     # report-count bookkeeping, not the merge mechanics).
-    monkeypatch.setattr(ee, "merge_generic", lambda *a, **k: None, raising=False)
     import src.dedup.merge as _m
 
-    monkeypatch.setattr(_m, "merge_generic", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(_m, "merge_generic", lambda *a, **k: "merged", raising=False)
     merged = ee._auto_merge_entity_type(entity_dir, "GroupID")
     report = json.loads((entity_dir / "duplicate_report.json").read_text())
     assert merged == 1

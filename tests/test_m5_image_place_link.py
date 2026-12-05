@@ -1,4 +1,4 @@
-"""M5: terrain/aerial image -> PlaceID linkage (caption-first, Grok fallback, create-when-new)."""
+"""M5: terrain/aerial image -> PlaceID linkage (caption-first, Grok fallback, link-existing-only)."""
 
 import json
 import pathlib
@@ -98,34 +98,65 @@ def test_link_appends_to_existing_place(tmp_path):
         }
     ]
     s = IPL.link_images_to_places(docs, d, grok_client=None)
-    assert s["terrain"] == 1 and s["linked"] == 1 and s["created"] == 0
+    assert s["terrain"] == 1 and s["linked"] == 1 and s["unlinked"] == 0
     rec = json.loads((d / "p0.json").read_text())
     assert rec["images"][0]["url"].endswith("terrain.jpg")
     assert rec["images"][0]["source"] == "document:XChannel"
 
 
-def test_link_creates_new_place_when_described(tmp_path):
-    # steer: a described-but-unindexed place is routed to the place pipeline (created), then linked
+def test_link_never_creates_a_place_and_reports_it(tmp_path, monkeypatch):
     d = _places(tmp_path, ["Omaha Beach"])
+    alerts = []
+    monkeypatch.setattr(
+        IPL, "observe_warn_counted", lambda *a, **k: alerts.append((a, k))
+    )
     docs = [
         {
             "book": "X",
             "images": [
-                {"url": "https://x/a.jpg", "caption": "AERIAL VIEW OF CARENTAN."}
+                {"url": "https://x/a.jpg", "caption": "AERIAL VIEW OF CARENTAN."},
+                {"url": "https://x/b.jpg", "caption": "AERIAL VIEW OF CARENTAN."},
             ],
         }
     ]
     s = IPL.link_images_to_places(docs, d, grok_client=None)
-    assert s["created"] == 1 and s["linked"] == 1
-    # a new place file now exists for Carentan with the image linked
-    hits = []
-    for pf in d.glob("*.json"):
-        if pf.name == "index.json":
-            continue
-        rec = json.loads(pf.read_text())
-        if rec.get("current_name", "").lower() == "carentan":
-            hits.append(rec)
-    assert len(hits) == 1 and hits[0]["images"][0]["url"] == "https://x/a.jpg"
+    assert s["linked"] == 0 and s["unlinked"] == 2
+    assert sorted(p.name for p in d.glob("*.json")) == ["index.json", "p0.json"]
+    assert len(alerts) == 1  # one alert per run, not per image
+    assert alerts[0][1]["names"] == "CARENTAN" and alerts[0][1]["distinct"] == 1
+
+
+def test_alias_matches_the_existing_place_not_a_duplicate(tmp_path):
+    d = _places(tmp_path, ["Omaha Beach"])
+    rec = json.loads((d / "p0.json").read_text())
+    rec["aliases"] = ["Easy Red"]
+    (d / "p0.json").write_text(json.dumps(rec))
+    docs = [
+        {
+            "book": "X",
+            "images": [{"url": "https://x/a.jpg", "caption": "TERRAIN ON EASY RED."}],
+        }
+    ]
+    s = IPL.link_images_to_places(docs, d, grok_client=None)
+    assert s["linked"] == 1 and s["unlinked"] == 0
+    assert len(list(d.glob("p*.json"))) == 1
+    assert (
+        json.loads((d / "p0.json").read_text())["images"][0]["url"] == "https://x/a.jpg"
+    )
+
+
+def test_loose_cue_words_are_not_place_cues():
+    for caption in ("Troops at dawn.", "Smoke over the field.", "A view of the hills"):
+        assert IPL.parse_caption_place_names(caption) == []
+
+
+def test_unlinked_report_is_bounded(monkeypatch):
+    alerts = []
+    monkeypatch.setattr(IPL, "observe_warn_counted", lambda *a, **k: alerts.append(k))
+    names = {f"Place{i}": None for i in range(IPL.MAX_REPORTED_NAMES + 10)}
+    IPL._report_unlinked(names, 99)
+    assert alerts[0]["names"].count(";") == IPL.MAX_REPORTED_NAMES - 1
+    assert alerts[0]["truncated"] is True
 
 
 def test_link_dedup_by_url(tmp_path):

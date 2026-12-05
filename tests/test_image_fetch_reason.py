@@ -21,7 +21,7 @@ def test_not_an_image_reason(monkeypatch):
             return [b"<html>" + b"x" * 2000 + b"</html>"]
 
     monkeypatch.setattr(
-        IM, "_safe_image_response_with_reason", lambda c: (_Resp(), "ok")
+        IM, "_safe_image_response_with_reason", lambda c, *_timeout: (_Resp(), "ok")
     )
     monkeypatch.setattr("src.utils.url_hygiene.clean_url", lambda u: u)
     b, e, r = IM.fetch_image_bytes_with_reason(

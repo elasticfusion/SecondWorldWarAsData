@@ -23,11 +23,13 @@ from typing import Any, Dict
 from urllib.parse import unquote_plus
 
 import boto3
+from src.utils import record_quarantine
+from src.utils.aws_clients import get_aws_region, get_s3
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 ENV_NAME = os.getenv("ENV_NAME", "dev")
 # No fallback ARN: a malformed/placeholder topic would make sns:Publish fail silently and defeat
 # the fail-LOUD contract. If unset, _alert logs an error (visible in CloudWatch) instead.
@@ -42,27 +44,12 @@ def _rel_key(key: str) -> str:
 
 
 def _already_quarantined(s3: Any, bucket: str, key: str) -> bool:
-    try:
-        tags = s3.get_object_tagging(Bucket=bucket, Key=key).get("TagSet", [])
-        return any(
-            t.get("Key") == "quarantine" and t.get("Value") == "true" for t in tags
-        )
-    except Exception:  # noqa: BLE001
-        return False
+    return record_quarantine.is_quarantined(s3, bucket, key)
 
 
 def _quarantine(s3: Any, bucket: str, key: str, reason: str) -> None:
     """Tag the object in place — NEVER move it (a move orphans the unique mentions it holds)."""
-    s3.put_object_tagging(
-        Bucket=bucket,
-        Key=key,
-        Tagging={
-            "TagSet": [
-                {"Key": "quarantine", "Value": "true"},
-                {"Key": "quarantine_reason", "Value": reason[:256]},
-            ]
-        },
-    )
+    record_quarantine.quarantine(s3, bucket, key, reason)
 
 
 def _alert(key: str, reason: str) -> None:
@@ -140,7 +127,7 @@ def handler(event: Dict[str, Any], _context: Any = None) -> Dict[str, Any]:
     """EventBridge 'Object Created' entrypoint (also accepts raw S3 notifications). Fail-LOUD on an
     invalid record (quarantine+alert). On an INTERNAL error, re-raise so it surfaces in CloudWatch
     and the bounded async retry/DLQ applies — it must never silently pass."""
-    s3 = boto3.client("s3", region_name=REGION)
+    s3 = get_s3(region=REGION)
     checked = 0
     for bucket, key in _iter_bucket_keys(event):
         _handle_object(s3, bucket, key)

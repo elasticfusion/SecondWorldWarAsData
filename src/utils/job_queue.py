@@ -4,8 +4,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
-
-import boto3
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -27,92 +26,14 @@ class BatchJob:
 
 
 def _get_table():
-    """Get DynamoDB table resource."""
-    import os
+    """The cache table the jobs live in (the ONE name rule: ``aws_clients.cache_table_name``)."""
+    from src.utils.aws_clients import get_dynamo_table
 
-    table_name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
-    from src.utils.config import get_aws_region
-
-    return boto3.resource("dynamodb", region_name=get_aws_region()).Table(table_name)
+    return get_dynamo_table()
 
 
-def enqueue_job(job: BatchJob) -> None:
-    """Add a batch job to the queue. A Phase 2 job carries its run's chapter scope
-    (``PHASE2_CHAPTERS``) so the task that resumes it processes the same chapters."""
-    import os
-
-    chapters = job.chapters or (
-        os.environ.get("PHASE2_CHAPTERS", "") if job.phase == "phase2" else ""
-    )
-    table = _get_table()
-    table.put_item(
-        Item={
-            "cache_key": f"batch_job#{job.batch_id}",
-            "batch_id": job.batch_id,
-            "phase": job.phase,
-            "book": job.book,
-            "batch_name": job.batch_name,
-            "submitted_at": job.submitted_at,
-            "status": job.status,
-            "completed_at": job.completed_at,
-            "request_count": job.request_count,
-            "ttl": job.submitted_at + 30 * 86400,
-            **({"chapters": chapters} if chapters else {}),
-        }
-    )
-    logger.info("Enqueued batch job %s (%s/%s)", job.batch_id, job.phase, job.book)
-
-
-def get_active_jobs() -> List[BatchJob]:
-    """Get all jobs with status 'pending'."""
-    table = _get_table()
-    resp = table.scan(
-        FilterExpression="begins_with(cache_key, :prefix) AND #s = :status",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":prefix": "batch_job#", ":status": "pending"},
-    )
-    jobs = []
-    for item in resp.get("Items", []):
-        jobs.append(
-            BatchJob(
-                batch_id=item["batch_id"],
-                phase=item["phase"],
-                book=item["book"],
-                batch_name=item.get("batch_name", ""),
-                submitted_at=int(item["submitted_at"]),
-                status=item["status"],
-                completed_at=int(item.get("completed_at", 0)),
-                request_count=int(item.get("request_count", 0)),
-                chapters=item.get("chapters", ""),
-            )
-        )
-    return jobs
-
-
-def update_job_status(batch_id: str, status: str) -> None:
-    """Update a job's status."""
-    table = _get_table()
-    update_expr = "SET #s = :status"
-    expr_values: Dict = {":status": status}
-    if status in ("complete", "failed"):
-        update_expr += ", completed_at = :ts"
-        expr_values[":ts"] = int(time.time())
-    table.update_item(
-        Key={"cache_key": f"batch_job#{batch_id}"},
-        UpdateExpression=update_expr,
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues=expr_values,
-    )
-    logger.info("Updated job %s → %s", batch_id, status)
-
-
-def get_job(batch_id: str) -> Optional[BatchJob]:
-    """Get a specific job by batch_id."""
-    table = _get_table()
-    resp = table.get_item(Key={"cache_key": f"batch_job#{batch_id}"})
-    item = resp.get("Item")
-    if not item:
-        return None
+def _job_from_item(item: dict) -> BatchJob:
+    """A ``batch_job#`` row as a BatchJob (the one reader of the row shape)."""
     return BatchJob(
         batch_id=item["batch_id"],
         phase=item["phase"],
@@ -124,6 +45,171 @@ def get_job(batch_id: str) -> Optional[BatchJob]:
         request_count=int(item.get("request_count", 0)),
         chapters=item.get("chapters", ""),
     )
+
+
+def enqueue_job(job: BatchJob) -> bool:
+    """Add a batch job to the queue. A Phase 2 job carries its run's chapter scope
+    (``PHASE2_CHAPTERS``) so the task that resumes it processes the same chapters.
+
+    Returns False (nothing written) when the batch already has a row that is not ``in_task``: the
+    put is conditional, so two tasks enqueueing one batch cannot overwrite a ``complete`` or
+    ``retrieved`` row with ``pending`` (the poller would retrieve and process it again). An
+    ``in_task`` row is the submitting task's own placeholder and is replaced."""
+    import os
+
+    from src.utils.record_lock import condition_failed
+
+    chapters = job.chapters or (
+        os.environ.get("PHASE2_CHAPTERS", "") if job.phase == "phase2" else ""
+    )
+    table = _get_table()
+    item = {
+        "cache_key": f"batch_job#{job.batch_id}",
+        "batch_id": job.batch_id,
+        "phase": job.phase,
+        "book": job.book,
+        "batch_name": job.batch_name,
+        "submitted_at": job.submitted_at,
+        "status": job.status,
+        "completed_at": job.completed_at,
+        "request_count": job.request_count,
+        "ttl": job.submitted_at + 30 * 86400,
+        **({"chapters": chapters} if chapters else {}),
+    }
+    try:
+        table.put_item(
+            Item=item,
+            ConditionExpression="attribute_not_exists(cache_key) OR #s = :in_task",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":in_task": IN_TASK},
+        )
+    except Exception as e:  # noqa: BLE001 - only "already enqueued" is handled here
+        if not condition_failed(e):
+            raise
+        logger.info("Batch job %s already enqueued (not overwritten)", job.batch_id)
+        return False
+    logger.info("Enqueued batch job %s (%s/%s)", job.batch_id, job.phase, job.book)
+    return True
+
+
+def get_active_jobs() -> List[BatchJob]:
+    """Get all jobs with status 'pending', across EVERY scan page (``ddb_scan.scan_prefix``): one
+    Scan call reads 1 MB of the whole cache table, so a single page saw a few percent of the job
+    rows and the callers that count / de-duplicate live batches could submit (and pay for) one
+    twice."""
+    from src.utils.ddb_scan import scan_prefix
+
+    jobs = []
+    for item in scan_prefix(
+        _get_table(),
+        "batch_job#",
+        names={"#s": "status"},
+        extra_filter="#s = :status",
+        values={":status": "pending"},
+    ):
+        jobs.append(_job_from_item(item))
+    return jobs
+
+
+LIVE_STATUSES = ("pending", "ready", "in_task")
+# A batch xAI answers within a day (most within hours). A row still live after this is not trusted
+# to block its book: the batch is gone or never settles (the 30-day row TTL is the only other exit)
+LIVE_MAX_AGE_S = 36 * 3600
+
+
+def live_batch_for(table, phase: str, book: Optional[str]) -> Optional[str]:
+    """The id of a batch of ``phase`` for ``book`` (any book when None) that is still being
+    answered or waiting to be retrieved (pending / ready / in_task) and younger than
+    LIVE_MAX_AGE_S, else None. While one exists the book must not be launched again: a second run
+    would collect the same requests and submit (and pay for) them twice. An OLDER live row is
+    reported once (actionable: look at the batch, delete the row) and does not block. Errors
+    propagate: the caller decides how to fail."""
+    from src.utils.ddb_scan import scan_prefix
+
+    values = {
+        ":a": LIVE_STATUSES[0],
+        ":b": LIVE_STATUSES[1],
+        ":c": LIVE_STATUSES[2],
+        ":ph": phase,
+    }
+    flt = "#s IN (:a, :b, :c) AND phase = :ph"
+    if book:
+        flt += " AND book = :bk"
+        values[":bk"] = book
+    now = time.time()
+    for item in scan_prefix(
+        table,
+        "batch_job#",
+        projection="batch_id, phase, book, #s, submitted_at, #t",
+        names={"#s": "status", "#t": "ttl"},
+        extra_filter=flt,
+        values=values,
+    ):
+        age = now - float(item.get("submitted_at", 0) or 0)
+        if age > LIVE_MAX_AGE_S or float(item.get("ttl", now + 1) or 0) < now:
+            _report_stale_live(item, age)
+            continue
+        return str(item.get("batch_id", "")) or "?"
+    return None
+
+
+def _report_stale_live(item: dict, age: float) -> None:
+    from src.utils.observe import observe_warn
+
+    observe_warn(
+        "batch",
+        "live_row_ignored",
+        batch=str(item.get("batch_id", ""))[:40],
+        book=str(item.get("book", ""))[:80],
+        age_h=int(age // 3600),
+        note="a batch job row is still pending/ready/in_task after more than "
+        f"{LIVE_MAX_AGE_S // 3600} h: it no longer blocks its book. Check the batch in the xAI "
+        "console; if it is gone, delete the batch_job# row",
+    )
+
+
+def update_job_status(batch_id: str, status: str) -> None:
+    """Update an EXISTING job's status. A job with no row (removed, or never enqueued) is not
+    created by the update: a bare row (no phase/book/submitted_at) broke every reader of it.
+    """
+    from src.utils.observe import observe_warn
+    from src.utils.record_lock import condition_failed
+
+    update_expr = "SET #s = :status"
+    expr_values: Dict = {":status": status}
+    if status in ("complete", "failed"):
+        update_expr += ", completed_at = :ts"
+        expr_values[":ts"] = int(time.time())
+    try:
+        _get_table().update_item(
+            Key={"cache_key": f"batch_job#{batch_id}"},
+            UpdateExpression=update_expr,
+            ConditionExpression="attribute_exists(cache_key)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues=expr_values,
+        )
+    except Exception as e:  # noqa: BLE001 - only a missing row is handled here
+        if not condition_failed(e):
+            raise
+        observe_warn(
+            "batch",
+            "job_row_missing",
+            batch=batch_id,
+            job_status=status,
+            note="The batch's job row is gone, so its status was not recorded (no row is "
+            "created). The poller only retrieves batches that have a row: if this batch is "
+            "still unretrieved at xAI, re-create its row with job_queue.enqueue_job",
+        )
+        return
+    logger.info("Updated job %s → %s", batch_id, status)
+
+
+def get_job(batch_id: str) -> Optional[BatchJob]:
+    """Get a specific job by batch_id."""
+    table = _get_table()
+    resp = table.get_item(Key={"cache_key": f"batch_job#{batch_id}"})
+    item = resp.get("Item")
+    return _job_from_item(item) if item else None
 
 
 def remove_job(batch_id: str) -> None:
@@ -141,21 +227,23 @@ IN_TASK = "in_task"
 
 
 def record_in_task(batch_id: str, batch_name: str, request_count: int) -> None:
-    """Record a just-submitted Phase 2 batch as ``in_task`` (ECS only; best-effort - the hand-off
-    and in-task retrieve update it)."""
+    """Record a just-submitted Phase 2 or Phase 3 batch as ``in_task`` (ECS only; best-effort -
+    the hand-off and in-task retrieve update it). A task that dies during its wait (a Spot
+    reclaim) leaves this row: the poller adopts it, and the trigger does not relaunch the book
+    while it is live (else the same requests would be submitted and paid for twice)."""
     import os
 
-    phase = os.environ.get("PIPELINE_PHASE", "")
+    phase = _rounds_phase()
     in_ecs = bool(
         os.environ.get("ECS_CONTAINER_METADATA_URI_V4") or os.environ.get("ECS_TASK_ID")
     )
-    if not (in_ecs and phase.startswith("phase2") and batch_id):
+    if not (in_ecs and phase and batch_id):
         return
     try:
         enqueue_job(
             BatchJob(
                 batch_id=batch_id,
-                phase="phase2",
+                phase=phase,
                 book=os.environ.get("BOOK_NAME", "unknown") or "unknown",
                 batch_name=batch_name,
                 submitted_at=int(time.time()),
@@ -166,9 +254,28 @@ def record_in_task(batch_id: str, batch_name: str, request_count: int) -> None:
     except (
         Exception
     ) as e:  # noqa: BLE001 - never a batch failure: it is already submitted
-        logger.warning(
-            "OBSERV batch.in_task_record_failed batch=%s err=%s", batch_id, e
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "batch",
+            "in_task_record_failed",
+            batch=batch_id,
+            err=type(e).__name__,
+            note="the batch was submitted but its in_task row was not written: if this task is "
+            "stopped now the book is launched again and submits the SAME requests (paid twice). "
+            "Check dynamodb access; the batch is retrieved by the task's own wait",
         )
+
+
+def _rounds_phase() -> str:
+    """ "phase2" / "phase3" when this process is one of the phases that run batch rounds, else ""."""
+    import os
+
+    name = os.environ.get("PIPELINE_PHASE", "")
+    for phase in ("phase2", "phase3"):
+        if name.startswith(phase):
+            return phase
+    return ""
 
 
 def mark_retrieved_in_task(batch_id: str) -> None:
@@ -177,7 +284,7 @@ def mark_retrieved_in_task(batch_id: str) -> None:
 
 
 def mark_in_task(batch_id: str, status: str) -> None:
-    """Settle this task's ``in_task`` record (best-effort; Phase 2 in ECS only, and only an
+    """Settle this task's ``in_task`` record (best-effort; Phase 2 and 3 in ECS only, and only an
     EXISTING row - an update must never create a bare row for another phase's batch)."""
     import os
 
@@ -187,7 +294,7 @@ def mark_in_task(batch_id: str, status: str) -> None:
         os.environ.get("ECS_CONTAINER_METADATA_URI_V4") or os.environ.get("ECS_TASK_ID")
     ):
         return
-    if not os.environ.get("PIPELINE_PHASE", "").startswith("phase2"):
+    if not _rounds_phase():
         return
     try:
         _get_table().update_item(
@@ -198,6 +305,10 @@ def mark_in_task(batch_id: str, status: str) -> None:
             ExpressionAttributeValues={":status": status},
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV batch.in_task_update_failed batch=%s err=%s", batch_id, e
+        observe(
+            "batch",
+            "in_task_update_failed",
+            status="warn",
+            batch=batch_id,
+            err=e,
         )

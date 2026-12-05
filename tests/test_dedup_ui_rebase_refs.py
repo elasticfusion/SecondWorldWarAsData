@@ -34,6 +34,9 @@ class FakeStorage:
     def delete(self, path):
         self.data.pop(path, None)
 
+    def exists(self, path):
+        return path in self.data
+
     def list_files(self, prefix, pattern="*.json"):
         from fnmatch import fnmatch
 
@@ -49,9 +52,8 @@ class FakeStorage:
 
 @pytest.fixture(autouse=True)
 def _no_manifest(monkeypatch):
-    # _append_to_manifest / _sync_entity_to_dynamo hit AWS — stub them out.
+    # _append_to_manifest hits AWS — stub it out.
     monkeypatch.setattr(ui, "_append_to_manifest", lambda keys: None)
-    monkeypatch.setattr(ui, "_sync_entity_to_dynamo", lambda t, d: None)
     monkeypatch.setattr(ui, "_lambda_context", None)
 
 

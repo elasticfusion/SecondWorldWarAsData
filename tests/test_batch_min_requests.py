@@ -7,6 +7,8 @@ import pytest
 from src.grok_client import GrokClient
 from src.utils.batch_api import BatchCollector, BatchRequest, batch_min_requests
 
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
+
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):

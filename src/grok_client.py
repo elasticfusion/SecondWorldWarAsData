@@ -3,13 +3,15 @@
 import contextlib
 import contextvars
 import json
-import re
 import logging
 import os
+import re
 import threading
 import time as _time
+from collections import Counter
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -17,7 +19,6 @@ from typing import (
     NoReturn,
     Optional,
     Tuple,
-    TYPE_CHECKING,
 )
 
 if TYPE_CHECKING:
@@ -26,11 +27,6 @@ if TYPE_CHECKING:
 import requests
 from dotenv import load_dotenv
 from pydantic import BaseModel
-
-# Context variable for per-book cache routing (thread/async safe)
-current_book: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "current_book", default=None
-)
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -40,7 +36,12 @@ from tenacity import (
 
 from src.utils import grok_models, request_identity
 from src.utils.http_pool import get_session
-from src.utils.observe import observe_error, observe_warn
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
+
+# Context variable for per-book cache routing (thread/async safe)
+current_book: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "current_book", default=None
+)
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -67,11 +68,11 @@ class _Ask(NamedTuple):
         )
 
 
-_WORKING_FOLDERS = frozenset({"_supplemental_tmp", "_system"})
+_WORKING_FOLDERS = frozenset({"_system"})
 
 
 def _in_working_folder(chapter_file: Any) -> bool:
-    """A file in an internal working folder (``_supplemental_tmp``, ``_system``) - never a book's
+    """A file in an internal working folder (``_system``) - never a book's
     own folder. Named explicitly: a slug may itself start with ``_``."""
     try:
         return Path(chapter_file).parent.name in _WORKING_FOLDERS
@@ -92,7 +93,7 @@ def for_chapter_book(fn):
 
         chapter_file = kwargs.get("event_file", args[0] if args else None)
         if _in_working_folder(chapter_file):
-            # a caller's scratch copy (e.g. <root>/_supplemental_tmp/): the CALLER's book
+            # a caller's scratch copy (e.g. <root>/_system/): the CALLER's book
             return fn(*args, **kwargs)
         # set even when None: a file in no book's folder must not inherit another book
         token = current_book.set(chapter_file_book(chapter_file))
@@ -355,6 +356,64 @@ class _RateLimiter:
             logger.info("Rate limiter: backing off %.0fs after 429", seconds)
 
 
+def _retry_after_seconds(headers: Any, default: int = 60) -> int:
+    """A 429's Retry-After in seconds: a number or an HTTP date (RFC 9110); ``default`` when it
+    is absent or unreadable (an HTTP date made ``int()`` raise and lose the 429 handling).
+    """
+    import email.utils
+
+    value = str((headers or {}).get("Retry-After") or "").strip()
+    if value.isdigit():
+        return int(value)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return default
+    import datetime as _dt
+
+    if when.tzinfo is None:  # "-0000" parses naive: it means UTC (RFC 5322)
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    now = _dt.datetime.now(_dt.timezone.utc)
+    return max(0, int((when - now).total_seconds()))
+
+
+def _parse_cached_json(raw: Any) -> Any:
+    """A cached answer as JSON (a dict as stored, or the JSON in its text), None if it is none."""
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        return json.loads(json_payload(str(raw)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _identity_fields(bid: str, rid: str) -> Dict[str, str]:
+    """The identity fields an answer carries: BookID (when the request has a book) + RequestID."""
+    return {"BookID": bid, "RequestID": rid} if bid else {"RequestID": rid}
+
+
+# A vision message's image counts as this many characters (~1500 tokens) in the credit estimate; its
+# base64 data URL (megabytes) is not text and is never counted or logged as such.
+_IMAGE_CHARS = 6000
+
+
+def _message_text(message: Dict[str, Any]) -> str:
+    """The text of a chat message: a string, or the text parts of a vision message."""
+    content = message.get("content", "")
+    if isinstance(content, list):
+        return " ".join(
+            str(p.get("text", "")) for p in content if p.get("type") == "text"
+        )
+    return str(content)
+
+
+def _message_images(message: Dict[str, Any]) -> int:
+    content = message.get("content", "")
+    if not isinstance(content, list):
+        return 0
+    return sum(1 for p in content if p.get("type") == "image_url")
+
+
 class BatchModeCollecting(Exception):
     """Raised in batch mode when a request is queued instead of sent."""
 
@@ -376,12 +435,10 @@ def _save_metrics(metrics: Any) -> None:
         from src.utils.config import load_config
 
         cfg = load_config()
-        if cfg.get("aws", {}).get("enabled"):
-            import boto3
+        from src.utils.aws_clients import cache_table_or_none
 
-            table_name = cfg["aws"].get("cache_table", "wwii-api-cache")
-            region = cfg["aws"].get("region", "us-east-1")
-            table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+        table = cache_table_or_none(cfg)  # the one AWS-mode rule, name and region
+        if table is not None:
             table.put_item(
                 Item={
                     "cache_key": f"metrics#{metrics.batch_id}",
@@ -391,12 +448,43 @@ def _save_metrics(metrics: Any) -> None:
                 }
             )
             logger.info("Saved metrics to DynamoDB: metrics#%s", metrics.batch_id)
-    except Exception as e:
-        logger.warning("Failed to save metrics to DynamoDB: %s", e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - metrics are kept on disk too; never fail a batch
+        observe_warn(
+            "batch",
+            "metrics_not_saved",
+            batch=metrics.batch_id,
+            error=type(e).__name__,
+            note="The batch's metrics are on local disk only (output/metrics); the poller and "
+            "batch reports will not see them. Check DynamoDB access to the cache table",
+        )
 
 
 class GrokClient:
     """Client for Grok API with caching and retry logic."""
+
+    def _preload_cache(self) -> None:
+        """Load every cache entry in one scan (an ECS task; a backend without ``preload`` is
+        read item by item). A failed preload costs DynamoDB reads, never a Grok call: said.
+        """
+        preload = getattr(self._cache_backend, "preload", None)
+        if preload is None:
+            return
+        try:
+            n = preload()
+        except Exception as e:  # noqa: BLE001 - read item by item instead
+            observe_warn(
+                "grok",
+                "cache_preload_failed",
+                error=type(e).__name__,
+                note="The Grok cache was not preloaded, so each answer is read from DynamoDB "
+                "one by one (slower, no extra Grok spend). Check DynamoDB access to the cache "
+                "table",
+            )
+            return
+        if n:
+            logger.info("Preloaded %d cache entries", n)
 
     def __init__(
         self,
@@ -411,36 +499,24 @@ class GrokClient:
             api_key: Grok API key (falls back to GROK_API_KEY env var).
             batch_mode: If True, collect requests for xAI Batch API.
         """
-        from src.utils.cache_backend import CacheBackend as _CB, DiskCacheBackend
+        from src.utils.cache_backend import CacheBackend as _CB
 
         self.cache_dir: Optional[Path] = None
         self._cache_backend: _CB
 
         if isinstance(cache_dir, Path):
-            # Check if AWS mode is enabled — use DynamoDB cache instead of disk
+            # One cache rule (src/utils/backends.create_cache_backend): DynamoDB in AWS (aws.enabled,
+            # or CACHE_TABLE in a Lambda), disk locally. cache_dir is kept for batch JSONL writes.
+            from src.utils.backends import create_cache_backend
             from src.utils.config import load_config
 
             cfg = load_config()
-            aws_cfg = cfg.get("aws", {})
-            if aws_cfg.get("enabled"):
-                from src.utils.cache_backend import DynamoCacheBackend
-
-                self.cache_dir = cache_dir  # keep for batch JSONL writes
-                self._cache_backend = DynamoCacheBackend(
-                    table_name=aws_cfg.get("cache_table", "wwii-api-cache"),
-                    region=aws_cfg.get("region", "us-east-1"),
-                    ttl_days=aws_cfg.get("cache_ttl_days", 90),
-                )
-                # Preload all cache entries into memory (one scan vs 1600+ gets)
-                try:
-                    n = self._cache_backend.preload()
-                    if n:
-                        logger.info("Preloaded %d cache entries", n)
-                except Exception:
-                    pass
-            else:
-                self.cache_dir = cache_dir
-                self._cache_backend = DiskCacheBackend(cache_dir)
+            self.cache_dir = cache_dir
+            self._cache_backend = create_cache_backend(cfg, cache_dir)
+            if cfg.get("aws", {}).get("enabled"):
+                # an ECS task: preload all cache entries (one scan vs 1600+ gets); a Lambda reads
+                # item by item (a whole-table scan would not fit its budget)
+                self._preload_cache()
         else:
             self._cache_backend = cache_dir  # type: ignore[assignment]
         self.api_key: str = api_key or os.getenv("GROK_API_KEY") or ""
@@ -452,12 +528,8 @@ class GrokClient:
 
         config = load_config()
         self._config = config
-        self.base_url = os.getenv(
-            "GROK_API_BASE_URL",
-            config.get("api", {})
-            .get("grok", {})
-            .get("base_url", "https://api.x.ai/v1/chat/completions"),
-        )
+        self.base_url = chat_url(config)
+        require_https(self.base_url, "chat calls")  # the key goes in the header
         self.model = grok_models.default_model(config)
         self._model_map = (
             config.get("api", {}).get("grok", {}).get("model_map", {}) or {}
@@ -576,10 +648,12 @@ class GrokClient:
         )
         # identical concurrent requests answered by one call (single_flight); a waiter whose
         # first request failed asked itself (asked_itself) - both are counted, never alerted
-        logger.info(
-            "OBSERV grok.single_flight shared=%d asked_itself=%d",
-            getattr(self, "_flight_shared", 0),
-            getattr(self, "_flight_retried", 0),
+        observe(
+            "grok",
+            "single_flight",
+            status="ok",
+            shared=getattr(self, "_flight_shared", 0),
+            asked_itself=getattr(self, "_flight_retried", 0),
         )
         json_total = (
             self._json_clean
@@ -630,18 +704,19 @@ class GrokClient:
             def _fp(s: str) -> str:
                 return f"{len(s)}:{_h.sha256(s.encode()).hexdigest()[:8]}"
 
-            logger.info(
-                "OBSERV cachekey.%s type=%s key=%s model=%s temp=%s sys=%s prompt=%s",
+            observe(
+                "cachekey",
                 event,
-                cache_type,
-                cache_key[:16],
-                model or self.model,
-                temperature,
-                _fp(system_prompt),
-                _fp(prompt),
+                status="ok",
+                type=cache_type,
+                key=cache_key[:16],
+                model=model or self.model,
+                temp=temperature,
+                sys=_fp(system_prompt),
+                prompt=_fp(prompt),
             )
         except Exception:  # noqa: BLE001 - traceability must never break a call
-            pass
+            logger.debug("cache-key trace line failed", exc_info=True)
 
     def cache_key_for(
         self,
@@ -654,6 +729,12 @@ class GrokClient:
         """The key ``extract_json``/``chat_completion`` store this request's answer under: prompt
         (with its identity block, for a book-bound kind), system prompt, temperature and the cache
         type's model. The one way to name an entry to evict or replace."""
+        if cache_type in request_identity.REQUEST_BOUND:
+            # a request-only kind keeps the key of the UNSTAMPED request (see extract_json), so
+            # answers cached before it carried an identity are still hits
+            return self._make_cache_key(
+                prompt, temperature, self._get_model(cache_type), system_prompt or ""
+            )
         prompt = self._identity(prompt, system_prompt, cache_type, book)[0]
         return self._make_cache_key(
             prompt, temperature, self._get_model(cache_type), system_prompt or ""
@@ -668,11 +749,62 @@ class GrokClient:
         basis: Optional[str] = None,
     ) -> Tuple[str, str, str]:
         """(the prompt as asked, BookID, RequestID) - the prompt is stamped for a book-bound kind
-        (``request_identity``); otherwise returned unchanged with empty ids."""
+        (``request_identity``; a request-only kind carries just its RequestID, BookID ""); otherwise
+        returned unchanged with empty ids."""
         book = book or current_book.get()
-        if not book or not request_identity.is_bound(cache_type, book):
-            return prompt, "", ""
-        return request_identity.stamp(prompt, system_prompt, cache_type, book, basis)
+        if book and request_identity.is_bound(cache_type, book):
+            return request_identity.stamp(
+                prompt, system_prompt, cache_type, book, basis
+            )
+        if request_identity.is_request_bound(
+            cache_type
+        ):  # no single book: RequestID only
+            return request_identity.stamp(
+                prompt, system_prompt, cache_type, None, basis
+            )
+        return prompt, "", ""
+
+    def _stored_identity(
+        self,
+        prompt: str,
+        system_prompt: Optional[str],
+        cache_type: str,
+        temperature: float,
+        cache_key: Optional[str],
+    ) -> Tuple[str, str, str]:
+        """(cache key, BookID, RequestID) ``extract_json`` uses for this request (in the current
+        book scope). The ONE derivation for the readers/writers of a stored answer."""
+        if cache_key is None and cache_type in request_identity.REQUEST_BOUND:
+            # the key (and so the RequestID) extract_json gives a request-only kind
+            cache_key = self.cache_key_for(
+                prompt, system_prompt, cache_type, temperature
+            )
+        _, bid, rid = self._identity(prompt, system_prompt, cache_type, None, cache_key)
+        key = cache_key or self.cache_key_for(
+            prompt, system_prompt, cache_type, temperature
+        )
+        return key, bid, rid
+
+    def answer_was_proven(
+        self,
+        prompt: str,
+        system_prompt: Optional[str],
+        cache_type: str,
+        temperature: float = 0.1,
+        book: Optional[str] = None,
+    ) -> bool:
+        """Whether the cached answer to this request ECHOED its own identity (``ok``), as opposed
+        to one accepted without proof or none cached. Read only; nothing is asked."""
+        with book_scope(book):
+            key, bid, rid = self._stored_identity(
+                prompt, system_prompt, cache_type, temperature, None
+            )
+            try:
+                raw = self._get_cache(cache_type)[key]
+            except KeyError:
+                return False
+        body = _parse_cached_json(raw)
+        return bool(rid) and request_identity.verify(body, bid, rid)[1] == "ok"
 
     def store_json_answer(
         self,
@@ -683,24 +815,55 @@ class GrokClient:
         temperature: float = 0.1,
         book: Optional[str] = None,
         cache_key: Optional[str] = None,
+        proven: bool = False,
     ) -> None:
         """Cache ``answer`` as THE answer to ``prompt`` (under ``cache_key`` when the request has a
-        stable key override) (e.g. an answer obtained by a re-ask, kept
-        for the original request), carrying the original request's identity so a later read
-        verifies. Respects the cache kill-switch."""
+        stable key override) (e.g. an answer obtained by a re-ask, kept for the original
+        request), with the original request's identity: STAMPED only when ``proven`` (the re-ask's
+        own answer echoed its identity: ``answer_was_proven``), else MARKED unproven
+        (``_restamp``). Respects the cache kill-switch."""
         if _cache_globally_disabled():
             return
         with book_scope(book):
-            _, bid, rid = self._identity(
-                prompt, system_prompt, cache_type, None, cache_key
+            key, bid, rid = self._stored_identity(
+                prompt, system_prompt, cache_type, temperature, cache_key
             )
-            body: Any = dict(answer) if isinstance(answer, dict) else answer
-            if bid and isinstance(body, dict):
-                body.update({"BookID": bid, "RequestID": rid})
-            key = cache_key or self.cache_key_for(
-                prompt, system_prompt, cache_type, temperature
-            )
+            body: Any = answer
+            if rid and isinstance(answer, dict):
+                body = self._restamp(answer, bid, rid, proven)
             self._get_cache(cache_type)[key] = json.dumps(body, ensure_ascii=False)
+
+    @staticmethod
+    def _restamp(
+        answer: Dict[str, Any], bid: str, rid: str, proven: bool
+    ) -> Dict[str, Any]:
+        """``answer`` re-keyed to the request ``rid``: stamped with its identity when the answer
+        was ``proven`` for the request it was asked as (the re-ask is the original plus
+        feedback, so the proof carries over), else MARKED unproven - never stamped as if it had
+        echoed. Any identity fields it carries are dropped first (they name another request).
+        """
+        body = {
+            k: v for k, v in answer.items() if k not in request_identity.IDENTITY_FIELDS
+        }
+        if proven:
+            return {**body, **_identity_fields(bid, rid)}
+        return request_identity.mark_unproven(body, rid)
+
+    def evict_completion(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        cache_type: str = "default",
+        temperature: float = 0.1,
+    ) -> bool:
+        """Drop the cached ``chat_completion`` answer to exactly this request (same key as
+        ``chat_completion`` computes: the prompt as given, no identity block), so the next ask
+        is live. For a caller whose cached reply could not be parsed (task 1.2f: an unusable
+        answer is never kept as THE answer). Returns True if one was removed."""
+        key = self._make_cache_key(
+            prompt, temperature, self._get_model(cache_type), system_prompt or ""
+        )
+        return self._get_cache(cache_type).pop(key, None) is not None
 
     def clear_cache_entry(
         self,
@@ -728,24 +891,41 @@ class GrokClient:
         """
         if not self._batch_collector:
             return 0.0
-        from src.utils import credit_gate
-
-        # Per-request output allowance (tokens). Conservative default; extractions
-        # are structured JSON, typically well under this.
-        out_allowance = int(os.getenv("GROK_EST_OUTPUT_TOKENS", "2000"))
-        total = 0.0
-        for req in self._batch_collector.requests:
-            chars = sum(len(str(m.get("content", ""))) for m in (req.messages or []))
-            in_tokens = max(chars // 4, 1)
-            model = self._get_model(getattr(req, "cache_type", "default"))
-            total += credit_gate.estimate_cost_usd(
-                in_tokens,
-                out_allowance,
-                model=model,
+        total = sum(
+            self._estimate_request_cost(
+                req.messages or [],
+                self._get_model(getattr(req, "cache_type", "default")),
                 is_batch=True,
-                config=self._config,
             )
+            for req in self._batch_collector.requests
+        )
         return round(total, 6)
+
+    def _estimate_request_cost(
+        self, messages: list, model: str, is_batch: bool
+    ) -> float:
+        """One request's estimated USD cost (``estimate_chat_usd``, the ONE estimate)."""
+        return estimate_chat_usd(messages, model, self._config, is_batch=is_batch)
+
+    def _release_live(self, reserved: float) -> None:
+        """Give back a live call's reservation (``_reserve_live``) when it was not billed."""
+        release_reservation(reserved, getattr(self, "_config", None))
+
+    def _reserve_live(self, messages: list, model: str) -> float:
+        """The credit gate for a LIVE call (the batch gate is in ``submit_batch``): reserve the
+        call's estimated cost against the same cluster-wide budget before it is made. Over budget
+        (or a budget that cannot be confirmed) stops the run as out of funds
+        (``GrokFundsExhausted``: the book is held and resumes after a top-up), like an xAI 402.
+        No-op (no AWS call) unless the operator enabled ``cost.credit_gating``. Returns the amount
+        reserved (0.0 when not gating), for the caller to release if the call is not billed.
+        """
+        return reserve_or_stop(
+            lambda config: estimate_chat_usd(
+                messages, model or self.model, config, is_batch=False
+            ),
+            getattr(self, "_config", None),
+            "a live call",
+        )
 
     def submit_batch(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self, batch_name: str = "pipeline", max_wait_minutes: Optional[float] = None
@@ -766,10 +946,6 @@ class GrokClient:
 
         from src.utils.batch_api import (
             BatchMetrics,
-            BatchSubmissionError,
-            RequestDetail,
-            submit_batch,
-            poll_batch,
         )
 
         # Write JSONL
@@ -777,7 +953,7 @@ class GrokClient:
 
         # Index requests by id for retry lookup
         # non-empty: _answer_without_batch returned otherwise
-        collector: Any = self._batch_collector
+        collector = self._collector()
         requests_by_id = {r.request_id: r for r in collector.requests}
         self._batch_meta = {r.request_id: r.cache_type for r in collector.requests}
 
@@ -790,10 +966,14 @@ class GrokClient:
         from src.utils import credit_gate
 
         if not credit_gate.reserve(est_cost, config=self._config):
-            raise BatchSubmissionError(
-                f"Credit gate: estimated batch cost ${est_cost:.4f} would exceed "
-                f"the remaining budget — holding {count} requests (not submitting). "
-                f"Top up credit / raise cost.budget_usd and resubmit."
+            # the same run stop as a held live call (never a plain error the phase would count
+            # as a failure and retry): over budget defers the book, no budget holds it
+            grok_models.stop_run(
+                credit_gate.held_stop_class(self._config),
+                "credit_gate",
+                f"the credit gate held a batch of {count} requests (est ${est_cost:.4f}): over "
+                "cost.budget_usd, no or an unreadable budget, or the spend counter unreachable "
+                "- see the credit_gate alert for which",
             )
 
         # Submit + poll + retrieve under ONE try: a failure in ANY post-reserve step must release
@@ -804,9 +984,17 @@ class GrokClient:
         )
         submitted = [(r.request_id, r.cache_type) for r in collector.requests]
         # each answer to its own request (the API returns them out of order: batch_api)
-        from src.utils.batch_api import align_by_request_id, alignment_degraded
+        from src.utils.batch_api import (
+            align_by_request_id,
+            alignment_degraded,
+            strict_alignment,
+        )
 
-        ordered = align_by_request_id(submitted, ordered, batch_id=batch_id)
+        strict = strict_alignment()
+        ordered = align_by_request_id(
+            submitted, ordered, batch_id=batch_id, strict=strict
+        )
+        served = Counter(br.model for br in ordered if getattr(br, "model", ""))
 
         # Build metrics
         metrics = BatchMetrics(
@@ -816,6 +1004,8 @@ class GrokClient:
             poll_seconds=batch_state.get("_poll_seconds", 0.0),
         )
         metrics.submitted_request_ids = [[rid, ct] for rid, ct in submitted]
+        metrics.served_models = dict(served)
+        metrics.submitted_at = int(_time.time())
         state = batch_state.get("state", {})
         metrics.api_successes = state.get("num_success", 0)
         metrics.api_errors = state.get("num_error", 0)
@@ -829,10 +1019,9 @@ class GrokClient:
 
         # Retry failed requests via real-time API. A count mismatch forces retry past the
         # 20%-systemic guard (it's an envelope problem, not per-request model failure).
-        if failed_ids:
-            self._retry_failed_batch(
-                failed_ids, requests_by_id, metrics, count, force=count_mismatch
-            )
+        self._retry_unless_unproven(
+            strict, ordered, failed_ids, requests_by_id, metrics, count, count_mismatch
+        )
 
         metrics.log_summary()
         _save_metrics(metrics)
@@ -848,6 +1037,29 @@ class GrokClient:
         self.batch_mode = False
 
         return batch_id
+
+    def _retry_unless_unproven(
+        self, strict, ordered, failed_ids, requests_by_id, metrics, count, force
+    ) -> None:
+        """Retry the failed requests live - except in Phase 3 when answers could not be proven to
+        belong to their requests: those are neither used nor answered live (every Grok submission
+        is batched), the next round asks again."""
+        from src.utils.batch_api import RESULT_UNALIGNABLE
+
+        if strict and any(br.error == RESULT_UNALIGNABLE for br in ordered):
+            observe_error(
+                "batch",
+                "unproven",
+                batch=getattr(metrics, "batch_id", ""),
+                requests=len(failed_ids),
+                note="Answers could not be matched to their requests, so none was used or "
+                "retried live; the next round asks again (paid again). If this repeats, check "
+                "the batch's result ids (batch_api.align_by_request_id)",
+            )
+        elif failed_ids:
+            self._retry_failed_batch(
+                failed_ids, requests_by_id, metrics, count, force=force
+            )
 
     def _submitted_ids(self) -> list:
         return [
@@ -867,8 +1079,18 @@ class GrokClient:
             )
             metrics.submitted_request_ids = self._submitted_ids()
             _save_metrics(metrics)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("OBSERV batch.in_flight_metrics_failed err=%s", e)
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - the in-task record below still names the batch
+            observe_warn(
+                "batch",
+                "in_flight_metrics_failed",
+                batch=batch_id,
+                error=type(e).__name__,
+                note="The submitted batch's metrics were not saved; if this task dies, the "
+                "poller finds the batch through its in-task job row only. Check the disk and "
+                "DynamoDB access",
+            )
         record_in_task(batch_id, batch_name, count)
 
     def _hand_off(
@@ -900,15 +1122,20 @@ class GrokClient:
         self.batch_mode = False
         raise BatchPending(batch_id, batch_name)
 
+    def _collector(self) -> Any:
+        """The batch collector of this batch-mode client (an error outside batch mode)."""
+        if self._batch_collector is None:
+            raise GrokAPIError("no batch is being collected (not in batch mode)")
+        return self._batch_collector
+
     def _write_batch_jsonl(self) -> tuple[Any, int]:
         """Write collected batch requests to JSONL and log the type breakdown."""
         if not self.cache_dir:
             raise GrokAPIError("cache_dir required for batch mode")
         jsonl_path = self.cache_dir / "batch_requests.jsonl"
-        count = self._batch_collector.write_jsonl(jsonl_path)  # type: ignore[union-attr]
-        from collections import Counter
-
-        type_counts = Counter(r.cache_type for r in self._batch_collector.requests)  # type: ignore[union-attr]
+        collector = self._collector()
+        count = collector.write_jsonl(jsonl_path)
+        type_counts = Counter(r.cache_type for r in collector.requests)
         logger.info(
             "Wrote %d requests to %s — breakdown: %s (identical requests folded: %d)",
             count,
@@ -936,8 +1163,8 @@ class GrokClient:
         Not answered within ``max_wait_minutes`` -> handed off (``_hand_off`` raises
         ``BatchPending``; the reservation stays: the batch is still being answered and billed).
         """
-        from src.utils.batch_api import BatchPending, submit_batch, poll_batch
         from src.utils import credit_gate
+        from src.utils.batch_api import BatchPending, poll_batch, submit_batch
 
         submitted_id = ""
         try:
@@ -969,13 +1196,33 @@ class GrokClient:
             verify_served_models(ordered, "batch_retrieve")
         except BatchPending:
             raise
+        except (grok_models.GrokUnreachable, grok_models.GrokFundsExhausted):
+            if submitted_id:
+                # xAI outage AFTER the submit (task 1.2f): the batch lives on at xAI and is
+                # billed. Hand it to the poller like an unanswered batch (BatchPending: the
+                # reservation stays, the poller retrieves it and resumes the book) - a re-run
+                # would pay for the same requests again
+                observe_error(
+                    "batch",
+                    "outage_after_submit",
+                    batch=submitted_id,
+                    note="Grok became unreachable after the batch was submitted (it is billed): "
+                    "it was handed to the batch poller, which retrieves it and resumes the book. "
+                    "Nothing is resubmitted; check status.x.ai if the poller cannot retrieve it",
+                )
+                self._hand_off(submitted_id, batch_name, count, jsonl_path)
+            credit_gate.release(est_cost, config=self._config)
+            raise
         except (Exception, grok_models.GrokModelUnavailable) as _batch_exc:
             credit_gate.release(est_cost, config=self._config)
-            logger.warning(
-                "OBSERV credit.released reason=batch_failed est_cost=%.4f err=%s "
-                "(reservation returned to budget)",
-                est_cost,
-                _batch_exc,
+            observe_warn(
+                "credit",
+                "released",
+                reason="batch_failed",
+                est_cost=f"{est_cost:.4f}",
+                error=type(_batch_exc).__name__,
+                note="The batch failed before it was answered, so its reservation went back "
+                "to the budget; the failure itself is reported where it is raised",
             )
             if isinstance(_batch_exc, grok_models.GrokModelUnavailable):
                 # a deliberate stop: the in_task job must not be adopted and retried forever
@@ -990,15 +1237,13 @@ class GrokClient:
     ) -> None:
         """Timing statistics (src/utils/batch_stats): the batch, its size and request kinds."""
         try:
-            from collections import Counter
-
             from src.utils import batch_stats
 
-            requests = getattr(self._batch_collector, "requests", None) or []
+            collected = getattr(self._batch_collector, "requests", None) or []
             batch_stats.record_submitted(
                 batch_id,
                 requests=count,
-                by_type=dict(Counter(getattr(r, "cache_type", "?") for r in requests)),
+                by_type=dict(Counter(getattr(r, "cache_type", "?") for r in collected)),
                 name=batch_name,
                 model=str(getattr(self, "model", "") or ""),
                 phase=os.getenv("PIPELINE_PHASE", ""),
@@ -1006,8 +1251,14 @@ class GrokClient:
         except (
             Exception
         ) as e:  # noqa: BLE001 - never a batch failure: it is already submitted
-            logger.warning(
-                "OBSERV batch_stats.write_failed op=submitted err=%s", type(e).__name__
+            observe_warn(
+                "batch_stats",
+                "write_failed",
+                op="submitted",
+                batch=batch_id,
+                error=type(e).__name__,
+                note="The batch timing statistics miss this batch (the batch itself is fine). "
+                "Check DynamoDB access to the cache table",
             )
 
     @staticmethod
@@ -1018,20 +1269,14 @@ class GrokClient:
             return ""
         for msg in reversed(req.messages):
             if msg.get("role") == "user":
-                return str(msg.get("content", ""))[:200]
+                return _message_text(msg)[:200]
         return ""
 
     def _sanitize_content(self, content: str) -> str:
         """Remove control chars and fix invalid JSON escapes. The control-char strip delegates to
         the shared ``src.utils.batch_api.strip_control_chars`` (single source of truth, also used by
         the retrieve-only mapper) so the two batch paths sanitize identically."""
-        import re  # pylint: disable=import-outside-toplevel
-
-        from src.utils.batch_api import strip_control_chars
-
-        content = strip_control_chars(content)
-        content = re.sub(r'\\(?!["\\/bfnrtu]|u[0-9a-fA-F]{4})', r"\\\\", content)
-        return content
+        return self._sanitize_completion_content(content)
 
     def _map_ordered_results(
         self, submitted, ordered, metrics, requests_by_id, batch_id
@@ -1059,12 +1304,15 @@ class GrokClient:
         from src.utils.batch_api import RequestDetail
 
         if len(ordered) != len(submitted):
-            logger.error(
-                "Batch %s: result count (%d) != submitted (%d) — cannot positionally map; "
-                "forcing real-time retry for all (count mismatch, not systemic model failure).",
-                batch_id,
-                len(ordered),
-                len(submitted),
+            observe_warn(
+                "batch",
+                "count_mismatch",
+                batch=batch_id,
+                results=len(ordered),
+                submitted=len(submitted),
+                note="The batch returned a different number of results than were submitted, "
+                "so none can be mapped and ALL are retried live (paid again). Check the batch's "
+                "results at xAI if this repeats",
             )
             metrics.empty += len(submitted)
             return [rid for rid, _ in submitted], True
@@ -1204,12 +1452,15 @@ class GrokClient:
         metrics.retried = len(failed_ids)
 
         if failure_pct > 20 and not force:
-            logger.error(
-                "Batch failure rate %.0f%% (%d/%d) exceeds 20%% threshold — "
-                "skipping real-time retry, likely systemic issue",
-                failure_pct,
-                len(failed_ids),
-                count,
+            observe_error(
+                "batch",
+                "systemic_failure",
+                failed=len(failed_ids),
+                requests=count,
+                pct=f"{failure_pct:.0f}",
+                note="Over 20% of the batch failed, so nothing was retried live (a systemic "
+                "fault would pay for every retry). Read the batch_result_failed lines for the "
+                "cause, fix it, then re-run the phase",
             )
             metrics.retry_failed = len(failed_ids)
             return
@@ -1234,7 +1485,15 @@ class GrokClient:
             except Exception as e:  # pylint: disable=broad-exception-caught
                 metrics.retry_failed += 1
                 self._update_detail(metrics, rid, "retry_fail", error=str(e)[:200])
-                logger.error("✗ Retry failed for %s: %s", rid, e)
+                observe_warn_counted(
+                    "batch",
+                    "retry_failed",
+                    key=(str(getattr(requests_by_id.get(rid), "cache_type", "?")),),
+                    request=rid,
+                    error=type(e).__name__,
+                    note="A failed batch request was retried live and failed again; it stays "
+                    "unanswered and the next run asks again. Check the error if it repeats",
+                )
 
     def _answer_without_batch(self, batch_name: str) -> tuple:
         """(True, answer) when no batch is submitted: nothing queued (None) or fewer requests than
@@ -1274,22 +1533,25 @@ class GrokClient:
         """
         from src.utils.batch_api import batch_min_requests
 
-        requests = list(self._batch_collector.requests)  # type: ignore[union-attr]
+        queued = list(self._collector().requests)
         self._batch_collector = None
         self.batch_mode = False
         failed = []
-        for req in requests:
+        for req in queued:
             try:
                 self._answer_live(req, req.request_id)
             except Exception as e:  # pylint: disable=broad-exception-caught
                 failed.append(req.request_id)
-                logger.error("✗ Live answer failed for %s: %s", req.request_id, e)
-        logger.info(
-            "OBSERV batch.answered_live batch=%s requests=%d failed=%d min_requests=%d",
-            batch_name,
-            len(requests),
-            len(failed),
-            batch_min_requests(self._config),
+                # the detail for the one batch-level live_answer_failed alert below
+                logger.warning("Live answer failed for %s: %s", req.request_id, e)
+        observe(
+            "batch",
+            "answered_live",
+            status="ok",
+            batch=batch_name,
+            requests=len(queued),
+            failed=len(failed),
+            min_requests=batch_min_requests(self._config),
         )
         if failed:
             observe_warn(
@@ -1297,12 +1559,12 @@ class GrokClient:
                 "live_answer_failed",
                 batch=batch_name,
                 failed=len(failed),
-                requests=len(requests),
+                requests=len(queued),
                 example=failed[0],
                 note="these requests got no answer; the re-run queues them again - if they "
                 "keep failing, check the Grok API errors logged above for these request ids",
             )
-        return f"live-{len(requests)}reqs-{int(_time.time())}"
+        return f"live-{len(queued)}reqs-{int(_time.time())}"
 
     @staticmethod
     def _update_detail(
@@ -1323,8 +1585,6 @@ class GrokClient:
     ) -> None:
         """Validate prompt before sending to API (the size cap counts the system message too: the
         chapter-entity requests carry the chapter text there)."""
-        import re
-
         if not prompt or not prompt.strip():
             raise ValueError("Empty prompt — nothing to send to API")
         size = len(prompt) + len(system_prompt or "")
@@ -1438,13 +1698,20 @@ class GrokClient:
         """Handle API error responses (a model that does not exist stops the run:
         grok_models)."""
         if response.status_code == 429:
-            retry_after = int(response.headers.get("Retry-After", 60))
-            self._rate_limiter.backoff(retry_after)
+            self._rate_limiter.backoff(_retry_after_seconds(response.headers))
             response.raise_for_status()
 
         if response.status_code >= 500:
             response.raise_for_status()
 
+        # 402 only: mid-run, a 403 whose text happens to say "credit" must not stop the whole
+        # run (the preflight still treats a 403-credit as no funds, before any spend)
+        if response.status_code == 402:
+            grok_models.stop_run(
+                grok_models.GrokFundsExhausted,
+                "grok_client",
+                f"HTTP {response.status_code}: no API credits",
+            )
         if response.status_code != 200:
             if grok_models.is_model_missing(response.status_code, response.text):
                 grok_models.model_unavailable(
@@ -1455,7 +1722,10 @@ class GrokClient:
             raise GrokAPIError(f"API error {response.status_code}: {response.text}")
 
     def _post_with_deadline(self, session, headers, payload):
-        """POST with hard wall-clock deadline to prevent indefinite hangs."""
+        """POST with a hard wall-clock deadline to prevent indefinite hangs. A missed deadline is
+        a ``requests.Timeout`` (task 1.2f): the shared retries apply, then the run stops as a
+        Grok outage (``GrokUnreachable``, deferred connectivity) - a hung connection is never
+        handed to a caller as an ordinary error it might count as "no answer"."""
         import concurrent.futures
 
         def _do_post():
@@ -1463,23 +1733,65 @@ class GrokClient:
                 self.base_url, headers=headers, json=payload, timeout=(10, self.timeout)
             )
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(_do_post)
-            try:
-                return future.result(timeout=self.timeout)
-            except concurrent.futures.TimeoutError as err:
-                future.cancel()
-                raise GrokAPIError(
-                    f"API call exceeded {self.timeout}s wall-clock deadline"
-                ) from err
+        # not a `with` block: its exit WAITS for the hung thread, which made the deadline moot
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(_do_post)
+        try:
+            return future.result(timeout=self.timeout)
+        except concurrent.futures.TimeoutError as err:
+            future.cancel()
+            observe(
+                "grok",
+                "deadline_exceeded",
+                status="warn",
+                seconds=self.timeout,
+                note=(
+                    "retried; repeated misses stop the run as a Grok outage (check "
+                    "status.x.ai and the network)"
+                ),
+            )
+            raise requests.Timeout(
+                f"API call exceeded {self.timeout}s wall-clock deadline"
+            ) from err
+        finally:
+            pool.shutdown(wait=False)
+
+    def _call_api(
+        self, messages: list, temperature: float = 0.1, model: str = ""
+    ) -> Dict[str, Any]:
+        """Make an API call; the shared retries (5 tries, exponential backoff) are in
+        ``_call_api_retrying``. When they are used up on a network error, a timeout, an xAI 5xx
+        or 429, the run STOPS (``grok_models.GrokUnreachable``, D8): an outage is never handed
+        to a caller as an error it might count as "no answer" (owner rule 3, 2026-11-18).
+        """
+        try:
+            return self._call_api_retrying(messages, temperature, model)
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.RetryError,
+        ) as e:
+            grok_models.stop_run(
+                grok_models.GrokUnreachable, "grok_client", type(e).__name__
+            )
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else 0
+            if status >= 500 or status == 429:
+                grok_models.stop_run(
+                    grok_models.GrokUnreachable, "grok_client", f"HTTP {status}"
+                )
+            raise
+        raise AssertionError("unreachable")  # stop_run always raises
 
     @retry(
         stop=stop_after_attempt(5),
         wait=wait_exponential(multiplier=2, min=4, max=60),
-        retry=retry_if_exception_type((requests.HTTPError, requests.ConnectionError)),
+        retry=retry_if_exception_type(
+            (requests.HTTPError, requests.ConnectionError, requests.Timeout)
+        ),
         reraise=True,
     )
-    def _call_api(
+    def _call_api_retrying(
         self, messages: list, temperature: float = 0.1, model: str = ""
     ) -> Dict[str, Any]:
         """Make API call with retry logic."""
@@ -1505,9 +1817,21 @@ class GrokClient:
             "stream": False,
         }
 
+        # the credit gate, per ATTEMPT (each retry is a separate, possibly billed, POST)
+        reserved = self._reserve_live(messages, requested)
         session = get_session()
-        response = self._post_with_deadline(session, headers, payload)
+        try:
+            response = self._post_with_deadline(session, headers, payload)
+        except requests.RequestException as e:
+            # never sent (``never_sent``): nothing was billed. Anything else - a read timeout, a
+            # connection dropped after the request went out - keeps its reservation: it may
+            # have been answered and billed (over, never under)
+            if never_sent(e):
+                self._release_live(reserved)
+            raise
         logger.debug(f"API Response: {response.status_code}")
+        if response.status_code != 200:
+            self._release_live(reserved)  # an error response is not a billed answer
 
         self._handle_api_errors(response, requested)
         result = response.json()
@@ -1670,6 +1994,67 @@ class GrokClient:
 
         return content
 
+    def chat_completion_with_finish(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.1,
+        use_cache: bool = True,
+        cache_type: str = "default",
+        accept: Optional[Callable[[str], bool]] = None,
+    ) -> Tuple[str, Optional[str]]:
+        """Like :meth:`chat_completion`, but also returns the API's ``finish_reason`` and caches
+        ONLY an answer that was not cut off (``finish_reason != "length"``) and that ``accept``
+        (when given) approves, so a truncated or rejected answer is never persisted.
+
+        Returns ``(content, finish_reason)``; ``finish_reason`` is ``"cached"`` for a cache hit
+        and ``None`` in batch mode (the batch path queues / retrieves exactly as
+        ``chat_completion`` does, and does not expose it).
+        """
+        if self.batch_mode:
+            return (
+                self.chat_completion(
+                    prompt, system_prompt, temperature, use_cache, cache_type
+                ),
+                None,
+            )
+        use_cache = use_cache and not _cache_globally_disabled()
+        self._validate_prompt(prompt, system_prompt)
+        cache = self._get_cache(cache_type)
+        model_used = self._get_model(cache_type)
+        cache_key = self._make_cache_key(
+            prompt, temperature, model_used, system_prompt or ""
+        )
+        if use_cache and cache_key in cache:
+            return self._handle_cache_hit(cache, cache_key, cache_type), "cached"
+        with self._cache_lock:
+            self._cache_misses += 1
+        self._log_api_call(cache_type, cache_key, temperature, prompt)
+        response = self._call_api(
+            self._build_messages(prompt, system_prompt), temperature, model_used
+        )
+        choice = response["choices"][0]
+        content = self._sanitize_completion_content(choice["message"]["content"])
+        finish = choice.get("finish_reason")
+        if use_cache and finish != "length" and (accept is None or accept(content)):
+            cache[cache_key] = content
+        return content, finish
+
+    def discard_cached_completion(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.1,
+        cache_type: str = "default",
+    ) -> bool:
+        """Remove the cached answer of this exact request (a caller found it unusable, so a
+        later run must ask again). True when an entry was removed."""
+        cache = self._get_cache(cache_type)
+        key = self._make_cache_key(
+            prompt, temperature, self._get_model(cache_type), system_prompt or ""
+        )
+        return cache.pop(key, None) is not None
+
     @staticmethod
     def _build_messages(prompt: str, system_prompt: Optional[str]) -> list:
         """Build the chat messages array (optional system prompt + user prompt)."""
@@ -1690,8 +2075,9 @@ class GrokClient:
             cache_key[:16],
             temperature,
         )
-        if hasattr(logger, "trace"):
-            logger.trace("[API] Prompt (%s): %s", cache_type, prompt[:500])  # type: ignore[attr-defined]
+        trace = getattr(logger, "trace", None)  # src/utils/logger adds it when imported
+        if trace is not None:
+            trace("[API] Prompt (%s): %s", cache_type, prompt[:500])
 
     def _handle_cache_hit(self, cache: Any, cache_key: str, cache_type: str) -> str:
         """Return a cached completion, updating hit counters/logging."""
@@ -1717,12 +2103,30 @@ class GrokClient:
         model_used: str,
     ) -> None:
         """Queue a request for batch submission. Always raises BatchModeCollecting."""
+        self._queue_messages(
+            self._build_messages(prompt, system_prompt),
+            (prompt, system_prompt),
+            temperature,
+            cache_type,
+            cache_key,
+            model_used,
+        )
+
+    def _queue_messages(
+        self,
+        messages: list,
+        asked: Tuple[str, Optional[str]],
+        temperature: float,
+        cache_type: str,
+        cache_key: str,
+        model_used: str,
+    ) -> NoReturn:
+        """Queue ready-made chat ``messages`` (text or vision) under ``cache_key``; ``asked`` is
+        (prompt, system prompt) for the cache-key log. Always raises BatchModeCollecting.
+        """
         from src.utils.batch_api import BatchRequest
 
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        prompt, system_prompt = asked
         self._observe_cache_key(
             "submit",
             cache_type,
@@ -1732,7 +2136,7 @@ class GrokClient:
             system_prompt or "",
             prompt,
         )
-        self._batch_collector.add(  # type: ignore[union-attr]
+        self._collector().add(
             BatchRequest(
                 request_id=cache_key,
                 messages=messages,
@@ -1745,18 +2149,10 @@ class GrokClient:
 
     @staticmethod
     def _sanitize_completion_content(content: str) -> str:
-        """Strip control chars + fix invalid escapes before caching."""
-        import re
+        """Strip control chars + fix invalid escapes before caching (the shared repairs)."""
+        from src.utils.batch_api import clean_model_text
 
-        from src.utils.batch_api import strip_control_chars
-
-        # Remove control characters (0x00-0x1f except whitespace) — shared single source of truth
-        content = strip_control_chars(content)
-        # Fix invalid escape sequences - more aggressive approach
-        # Valid JSON escapes: \" \\ \/ \b \f \n \r \t \uXXXX
-        # Replace any backslash not followed by valid escape with double backslash
-        content = re.sub(r'\\(?!["\\/bfnrtu]|u[0-9a-fA-F]{4})', r"\\\\", content)
-        return content
+        return clean_model_text(content)
 
     def _detect_image_type(self, image_base64: str) -> str:
         """Detect image MIME type from base64 header."""
@@ -1799,6 +2195,9 @@ class GrokClient:
         """
         Get JSON response from Grok API with base64 image input (vision).
 
+        In batch mode a cache miss is queued (``BatchModeCollecting``): the answer comes back as
+        text through the batch and is parsed when it is read from the cache.
+
         Args:
             prompt: User prompt
             image_base64: Base64-encoded image data
@@ -1810,49 +2209,15 @@ class GrokClient:
         Returns:
             Parsed JSON response
         """
-        use_cache = use_cache and not _cache_globally_disabled()
-        # Get cache for this type
-        cache = self._get_cache(cache_type)
-
-        # Check cache (use hash of image data in cache key)
-        import hashlib
-
-        image_hash = hashlib.sha256(image_base64.encode()).hexdigest()[:16]
-        cache_key = self._make_cache_key(
-            f"{prompt}:img_{image_hash}", temperature, self._get_model(cache_type)
+        return self._vision_json(
+            prompt,
+            self._base64_key_basis(prompt, image_base64),
+            lambda: f"data:{self._detect_image_type(image_base64)};base64,{image_base64}",
+            system_prompt,
+            temperature,
+            use_cache,
+            cache_type,
         )
-
-        if use_cache and cache_key in cache:
-            logger.info("Cache hit for image analysis")
-            return cache[cache_key]  # type: ignore[return-value]
-
-        # Build image data URL
-        content_type = self._detect_image_type(image_base64)
-        image_data_url = f"data:{content_type};base64,{image_base64}"
-
-        # Build and send messages
-        messages = self._build_vision_messages(prompt, image_data_url, system_prompt)
-        response = self._call_api(messages, temperature)
-
-        # Extract and parse content
-        content = response["choices"][0]["message"]["content"]
-        content = self._strip_markdown_wrapper(content)
-        content = self._sanitize_json_response(content)
-
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError as e:
-            clear_cmd = self._make_cache_clear_command(cache_type, prompt, temperature)
-            logger.error(f"💡 Clear cache: {clear_cmd}")
-            raise GrokAPIError(
-                f"Failed to parse JSON response: {e}\nContent: {content[:500]}"
-            ) from e
-
-        # Cache result
-        if use_cache:
-            cache[cache_key] = result
-
-        return result
 
     def extract_json_with_image(
         self,
@@ -1867,6 +2232,9 @@ class GrokClient:
         """
         Get JSON response from Grok API with image input (vision).
 
+        In batch mode a cache miss is queued (``BatchModeCollecting``), see
+        ``extract_json_with_image_base64``.
+
         Args:
             prompt: User prompt
             image_url: URL of image to analyze (will be downloaded and sent as base64)
@@ -1874,64 +2242,188 @@ class GrokClient:
             temperature: Sampling temperature
             use_cache: Whether to use cache
             cache_type: Cache type
+            image_timeout: seconds to wait for the image download
 
         Returns:
             Parsed JSON response
         """
+        return self._vision_json(
+            prompt,
+            f"{prompt}:{image_url}",
+            lambda: self._fetch_image_as_data_url(image_url, image_timeout),
+            system_prompt,
+            temperature,
+            use_cache,
+            cache_type,
+        )
+
+    def _vision_json(
+        self,
+        prompt: str,
+        key_basis: str,
+        image_data_url: Callable[[], str],
+        system_prompt: Optional[str],
+        temperature: float,
+        use_cache: bool,
+        cache_type: str,
+    ) -> Dict[str, Any]:
+        """The one vision path: cache, else queue (batch mode) or ask live, then parse and cache.
+
+        A live answer is cached as the parsed object; a BATCH answer is cached by the batch as text
+        under the same key (``request_id`` = key), so a cached string is parsed here, on read. An
+        unparseable batch answer is evicted (the next pass asks again) and raises like a live one.
+
+        A kind in ``request_identity.REQUEST_BOUND`` / ``DOC_BOUND`` is asked with its RequestID
+        (and BookID, with a book in scope) and the answer must echo it - live or cached - or it is
+        never used (``_vision_proof``). The RequestID comes from ``key_basis`` (prompt + image),
+        the same stable value the cache key uses.
+        """
         use_cache = use_cache and not _cache_globally_disabled()
-        # Get cache for this type
         cache = self._get_cache(cache_type)
-
-        # Check cache (include image URL in cache key)
-        cache_key = self._make_cache_key(
-            f"{prompt}:{image_url}", temperature, self._get_model(cache_type)
+        model = self._get_model(cache_type)
+        key_basis = self._vision_key_basis(key_basis, cache_type)
+        cache_key = self._make_cache_key(key_basis, temperature, model)
+        asked, bid, rid = self._identity(
+            prompt, system_prompt, cache_type, None, key_basis
         )
-
         if use_cache and cache_key in cache:
-            logger.info(f"Cache hit for image analysis")
-            return cache[cache_key]  # type: ignore[return-value]
+            logger.info("Cache hit for image analysis")
+            cached = self._vision_read(cache, cache_key, cache_type, asked, temperature)
+            return self._vision_proof(
+                cached, (bid, rid), cache, cache_key, cache_type, use_cache
+            )
 
-        # Download image and convert to base64.
-        image_data_url = self._fetch_image_as_data_url(image_url)
-
-        # Build messages with image
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-
-        # User message with image (base64 data URL)
-        messages.append(
-            {
-                "role": "user",
-                "content": [  # type: ignore[dict-item]
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": image_data_url}},
-                ],
-            }
+        messages = self._build_vision_messages(asked, image_data_url(), system_prompt)
+        if self.batch_mode:
+            self._queue_messages(
+                messages,
+                (prompt, system_prompt),
+                temperature,
+                cache_type,
+                cache_key,
+                model,
+            )
+        response = self._call_api(messages, temperature, model)
+        content = self._sanitize_json_response(
+            self._strip_markdown_wrapper(response["choices"][0]["message"]["content"])
+        )
+        result = self._parse_image_json(content, cache_type, asked, temperature)
+        if use_cache and not isinstance(
+            result, str
+        ):  # a cached str is read as batch text
+            cache[cache_key] = result
+        return self._vision_proof(
+            result, (bid, rid), cache, cache_key, cache_type, use_cache
         )
 
-        # Call API
-        response = self._call_api(messages, temperature, self._get_model(cache_type))
+    @staticmethod
+    def _vision_key_basis(key_basis: str, cache_type: str) -> str:
+        """The key basis (cache key and RequestID) of a vision request in the current book scope."""
+        book = current_book.get()
+        if book and cache_type in request_identity.DOC_BOUND:
+            # the answer is stamped with THIS document's BookID, so it is cached per document: one
+            # shared entry would be read by another document and refused as another's answer
+            return f"{key_basis}|book:{book}"
+        return key_basis
 
-        # Extract content
-        content = response["choices"][0]["message"]["content"]
+    @staticmethod
+    def _base64_key_basis(prompt: str, image_base64: str) -> str:
+        """What a base64 vision request is keyed on: the prompt and a short hash of the image."""
+        import hashlib
 
-        # Parse JSON
-        content = self._strip_markdown_wrapper(content)
+        return f"{prompt}:img_{hashlib.sha256(image_base64.encode()).hexdigest()[:16]}"
 
-        # Sanitize
-        content = self._sanitize_json_response(content)
+    def vision_base64_request_id(
+        self,
+        prompt: str,
+        image_base64: str,
+        cache_type: str,
+        system_prompt: Optional[str] = None,
+    ) -> Optional[str]:
+        """The RequestID ``extract_json_with_image_base64(prompt, image_base64, cache_type=...)``
+        asks with (see ``vision_request_id`` for the URL variant): for provenance."""
+        basis = self._vision_key_basis(
+            self._base64_key_basis(prompt, image_base64), cache_type
+        )
+        _, _, rid = self._identity(prompt, system_prompt, cache_type, None, basis)
+        return rid or None
 
-        result = self._parse_image_json(content, cache_type, prompt, temperature)
+    def vision_request_id(
+        self,
+        prompt: str,
+        image_url: str,
+        cache_type: str,
+        system_prompt: Optional[str] = None,
+    ) -> Optional[str]:
+        """The RequestID ``extract_json_with_image(prompt, image_url, cache_type=...)`` asks with
+        and checks its answer against (``_vision_proof``), or None for a kind that carries none.
+        The answer comes back WITHOUT the echoed id (``request_identity.verify`` removes it), so a
+        caller recording provenance asks here. Deterministic: the same request, same id, in the
+        same book scope as the call. Only for ``extract_json_with_image`` (URL): the base64 variant
+        keys its request differently, so its id is not this one."""
+        basis = self._vision_key_basis(f"{prompt}:{image_url}", cache_type)
+        _, _, rid = self._identity(prompt, system_prompt, cache_type, None, basis)
+        return rid or None
 
-        # Cache result
-        if use_cache:
-            cache[cache_key] = result
+    def _vision_proof(
+        self,
+        result: Any,
+        ids: Tuple[str, str],
+        cache: Any,
+        cache_key: str,
+        cache_type: str,
+        use_cache: bool = True,
+    ) -> Any:
+        """The answer without its identity fields, once it is proven to be THIS request's.
 
-        return result
+        * ``mismatch`` (it belongs to another request): evicted, never used (GrokIdentityError);
+        * ``missing`` (not echoed): accepted, said so once, and cached MARKED unproven
+          (``request_identity.mark_unproven``) so a re-read is ``unproven`` - not re-alerted, and
+          never mistaken for an answer that echoed;
+        * ``unverifiable`` (not an object) / ``unproven``: accepted.
+        A kind with no identity (ids empty) is returned as read."""
+        bid, rid = ids
+        if not rid or not isinstance(result, dict):
+            return result
+        shown, status = request_identity.verify(dict(result), bid, rid)
+        if status in ("ok", "unproven"):
+            return shown
+        self._observe_identity(status, cache_type, rid, retried=True)
+        if status == "mismatch":
+            cache.pop(cache_key, None)  # never read again: the next pass asks afresh
+            raise GrokIdentityError(
+                f"Answer identity mismatch for a {cache_type} vision request "
+                f"(RequestID {rid}): the answer belongs to another request"
+            )
+        if use_cache and not _cache_globally_disabled():  # status == "missing"
+            cache[cache_key] = request_identity.mark_unproven(shown, rid)
+        return shown
 
-    def _fetch_image_as_data_url(self, image_url: str) -> str:
-        """SSRF-safe download of an image, returned as a base64 data URL."""
+    def _vision_read(
+        self,
+        cache: Any,
+        cache_key: str,
+        cache_type: str,
+        prompt: str,
+        temperature: float,
+    ) -> Any:
+        """A cached vision answer: the parsed object (a live answer), or text (a batch answer),
+        parsed now."""
+        value = cache[cache_key]
+        if not isinstance(value, str):
+            return value
+        content = self._sanitize_json_response(self._strip_markdown_wrapper(value))
+        try:
+            return self._parse_image_json(content, cache_type, prompt, temperature)
+        except GrokAPIError:
+            cache.pop(cache_key, None)  # never read again; the next pass asks again
+            raise
+
+    def _fetch_image_as_data_url(
+        self, image_url: str, timeout: Optional[float] = None
+    ) -> str:
+        """SSRF-safe download of an image (``timeout`` seconds, default the image fetcher's),
+        returned as a base64 data URL."""
         import base64
 
         # SSRF-safe fetch: image_url is UNTRUSTED (built from scraped page HTML / LLM / search
@@ -1941,15 +2433,17 @@ class GrokClient:
         # clean host to 169.254.169.254) + byte cap + image content-type/magic-byte validation.
         from src.extraction.images import fetch_image_bytes_with_reason
 
-        img_bytes, ext, reason = fetch_image_bytes_with_reason(image_url)
+        img_bytes, ext, reason = fetch_image_bytes_with_reason(image_url, timeout)
         if not img_bytes:
             # Specific reason (ssrf_blocked / not_an_image / fetch_error / too_large / bad_status)
             # instead of the old conflated 'ssrf_or_invalid' — so a real SSRF block is
             # distinguishable from a benign not-an-image page URL (the common OpenSERP case).
-            logger.warning(
-                "OBSERV vision.image_blocked reason=%s url=%s",
-                reason,
-                str(image_url)[:120],
+            observe(
+                "vision",
+                "image_blocked",
+                status="warn",
+                reason=reason,
+                url=str(image_url)[:120],
             )
             raise GrokAPIError(
                 f"Image fetch blocked or not a valid image (reason={reason}): {image_url}"
@@ -2045,7 +2539,10 @@ class GrokClient:
         ):
             result.append(response[i : i + 6])
             return i + 6, True
-        # Invalid escape — skip the backslash
+        # Invalid escape: keep it as a literal backslash (escaped), the same policy as the shared
+        # batch_api.fix_json_escapes - it used to DROP the backslash here ("C:\dir" -> "C:dir")
+        # while the other readers kept it, so one answer read two ways
+        result.append("\\\\")
         return i + 1, True
 
     def _make_cache_clear_command(
@@ -2127,10 +2624,12 @@ class GrokClient:
                 response_len,
                 evicted,
             )
-        logger.info(
-            "OBSERV grok.truncation_cache_evicted len=%d evicted=%s",
-            response_len,
-            evicted,
+        observe(
+            "grok",
+            "truncation_cache_evicted",
+            status="ok",
+            len=response_len,
+            evicted=evicted,
         )
 
         logger.debug("JSON error: %s", error_msg)
@@ -2165,6 +2664,20 @@ class GrokClient:
             idx = end
         return objects, truncated
 
+    @staticmethod
+    def _concat_lost(what: str, reason: str, response: str, **fields: Any) -> None:
+        """A concatenated Grok answer that could not be recovered was dropped: say so loudly."""
+        observe_error(
+            "grok",
+            "concat_json_unrecoverable",
+            note=f"a concatenated Grok answer {what} and was dropped; the caller's own alert "
+            "names the event. Re-run the phase for the book (the answer is asked again)",
+            reason=reason,
+            length=len(response),
+            book=current_book.get() or "",
+            **fields,
+        )
+
     def _merge_concatenated_json(self, response: str) -> Optional[Dict[str, Any]]:
         """Parse a response containing MULTIPLE concatenated top-level JSON objects and merge them
         into one dict. For each key, list values are concatenated (the common case: one
@@ -2177,51 +2690,41 @@ class GrokClient:
         """
         try:
             objects, truncated = self._decode_all_objects(response)
-            # Only engage on genuine concatenation: >=2 objects, OR 1 object + trailing garbage
-            # (a single clean object is the normal path and must fall through to the caller).
-            if not objects or (len(objects) < 2 and not truncated):
-                # PATTERN-8: `not objects AND truncated` means the response HAD extra/trailing data
-                # (so it was meant to be concatenated JSON) yet NOTHING decoded — a total loss, not
-                # a normal single-object fall-through. Make that loud. The recoverable-partial path
-                # already warns via grok.concat_json_truncated (do NOT duplicate).
-                if not objects and truncated:
-                    observe_error(
-                        "grok",
-                        "concat_json_unrecoverable",
-                        reason="no_objects_decoded",
-                        length=len(response),
-                    )
-                return None
-            if truncated:
-                logger.warning(
-                    "OBSERV grok.concat_json_truncated recovered_objects=%d "
-                    "(a later concatenated object was malformed/truncated; recovered the valid "
-                    "earlier ones instead of dropping all)",
-                    len(objects),
-                )
-            merged = self._merge_object_list(objects)
-            if not merged:
-                # Objects decoded but merged to nothing usable — a total concat-JSON loss. Loud.
-                observe_error(
-                    "grok",
-                    "concat_json_unrecoverable",
-                    reason="merged_empty",
-                    length=len(response),
-                    objects=len(objects),
-                )
-                return None
-            return merged
         except (
             Exception
         ) as merge_exc:  # noqa: BLE001 - repair must never raise; caller falls through
-            # Fail-safe total loss: emit a LOUD OBSERV before swallowing so the drop is greppable.
-            observe_error(
-                "grok",
-                "concat_json_unrecoverable",
-                reason=type(merge_exc).__name__,
-                length=len(response),
+            self._concat_lost(
+                "could not be decoded", type(merge_exc).__name__, response
             )
             return None
+        # Only engage on genuine concatenation: >=2 objects, OR 1 object + trailing garbage
+        # (a single clean object is the normal path and must fall through to the caller).
+        if not objects or (len(objects) < 2 and not truncated):
+            # PATTERN-8: `not objects AND truncated` means the response HAD extra/trailing data
+            # (so it was meant to be concatenated JSON) yet NOTHING decoded — a total loss, not
+            # a normal single-object fall-through. Make that loud. The recoverable-partial path
+            # already warns via grok.concat_json_truncated (do NOT duplicate).
+            if truncated:
+                self._concat_lost(
+                    "could not be recovered", "no_objects_decoded", response
+                )
+            return None
+        if truncated:
+            observe_warn(
+                "grok",
+                "concat_json_truncated",
+                recovered_objects=len(objects),
+                note="a later concatenated object was malformed/truncated; recovered the "
+                "valid earlier ones instead of dropping all",
+            )
+        merged = self._merge_object_list(objects)
+        if not merged:
+            # Objects decoded but merged to nothing usable — a total concat-JSON loss. Loud.
+            self._concat_lost(
+                "merged to nothing", "merged_empty", response, objects=len(objects)
+            )
+            return None
+        return merged
 
     def _merge_object_list(self, objects: list) -> Dict[str, Any]:
         """Merge a list of dict objects: list-valued keys concatenated, scalars keep-first."""
@@ -2240,8 +2743,6 @@ class GrokClient:
         self, response: str, error_msg: str
     ) -> Optional[Dict[str, Any]]:
         """Attempt to repair malformed JSON response."""
-        import re
-
         # Fix 0: concatenated top-level objects (Grok sometimes emits one {...} PER sub-event
         # instead of a single doc -> json.loads raises "Extra data"). Decode every object and MERGE
         # list-valued keys (e.g. {"people":[..]}{"people":[..]} -> {"people":[.. ..]}). This was a
@@ -2257,8 +2758,10 @@ class GrokClient:
 
         logger.debug("Attempting to fix invalid escape sequences...")
 
+        from src.utils.batch_api import fix_json_escapes
+
         # Fix 1: Double-escape invalid backslashes
-        repaired = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", response)
+        repaired = fix_json_escapes(response)
         try:
             result = json.loads(repaired)
             logger.info("✓ JSON repaired (double-escaped invalid backslashes)")
@@ -2268,7 +2771,7 @@ class GrokClient:
 
         # Fix 2: Remove invalid backslashes entirely
         try:
-            ultra_clean = re.sub(r'\\([^"\\/bfnrtu])', r"\1", response)
+            ultra_clean = fix_json_escapes(response, drop=True)
             result = json.loads(ultra_clean)
             logger.info("✓ JSON repaired (removed invalid backslashes)")
             return result
@@ -2280,15 +2783,6 @@ class GrokClient:
             cleaned = response.replace(r"\[", "[").replace(r"\]", "]")
             result = json.loads(cleaned)
             logger.info("✓ JSON repaired (removed escaped brackets)")
-            return result
-        except json.JSONDecodeError:
-            pass
-
-        # Fix 4: Nuclear - remove ALL backslashes except valid JSON escapes
-        try:
-            nuclear = re.sub(r'\\(?!["\\/bfnrtu])', "", response)
-            result = json.loads(nuclear)
-            logger.info("✓ JSON repaired (stripped all invalid backslashes)")
             return result
         except json.JSONDecodeError:
             pass
@@ -2345,6 +2839,18 @@ class GrokClient:
         Other arguments: see ``_extract_json``.
         """
         with book_scope(book):
+            if cache_key is None and cache_type in request_identity.REQUEST_BOUND:
+                # A request-only kind (Phase 3, task 1.7) is cached under the key of the request
+                # AS IT WAS before it carried an identity: its prompt now ends in the identity
+                # block, which would change the key and make every answer cached so far (the
+                # equipment disambiguations and source re-checks of Phase 2 among them) a paid
+                # miss. The RequestID is derived from this key, so it stays stable.
+                cache_key = self._make_cache_key(
+                    prompt,
+                    temperature,
+                    self._get_model(cache_type),
+                    system_prompt or "",
+                )
             asked, bid, rid = self._identity(
                 prompt, system_prompt, cache_type, None, cache_key
             )
@@ -2352,10 +2858,12 @@ class GrokClient:
                 asked, system_prompt, temperature, use_cache, cache_type, cache_key
             )
             result = self._extract_json(*ask.args, cache_key=cache_key)
-            if not bid:
+            if not rid:
                 return result
             result, status = request_identity.verify(result, bid, rid)
-            if status in ("mismatch", "missing") and self._reask_on(status, ask, rid):
+            if status in ("mismatch", "missing") and self._reask_on(
+                status, ask, rid, bool(bid)
+            ):
                 result = self._extract_json(*ask.args, cache_key=cache_key)
                 result, status = request_identity.verify(result, bid, rid)
             return self._settle_identity(result, status, ask, (bid, rid))
@@ -2365,13 +2873,19 @@ class GrokClient:
             ask.prompt, ask.system_prompt, ask.cache_type, ask.temperature
         )
 
-    def _reask_on(self, status: str, ask: "_Ask", rid: str) -> bool:
+    def _reask_on(
+        self, status: str, ask: "_Ask", rid: str, ids_have_book: bool = True
+    ) -> bool:
         """Evict an unproven answer to ask again - once (True) - or not (False).
 
         In BATCH mode an evicted answer is re-queued (the re-ask raises BatchModeCollecting) and a
         paid answer is lost, so: a ``missing`` echo is not re-asked there (accepted, below), and a
         ``mismatch`` is re-asked once per key across cycles - a second one raises."""
         key = self._ask_key(ask)
+        if status == "missing" and not ids_have_book:
+            # a request-only kind (Phase 3): an answer that did not echo is accepted at once -
+            # asking again would double the spend of a kind the model may never echo
+            return False
         if self.batch_mode:
             if status == "missing":
                 return False
@@ -2385,17 +2899,18 @@ class GrokClient:
     def _settle_identity(
         self, result: Any, status: str, ask: "_Ask", ids: Tuple[str, str]
     ) -> Any:
-        """The final verdict: raise on a mismatch; accept anything else, and keep an accepted
-        answer that did not echo its identity STAMPED in the cache, so a re-run reads it as ``ok``
-        instead of re-asking (and paying) every time."""
+        """The final verdict: raise on a mismatch; accept anything else. An accepted answer that
+        did not echo its identity is cached MARKED unproven (``request_identity.mark_unproven``),
+        so a re-run reads it as ``unproven`` without re-asking (and paying) - never stamped with
+        the echo fields, which would make it read as proven."""
         rid = ids[1]
         if status == "ok":
             self._identity_reasked.discard(self._ask_key(ask))
             return result
-        if (
-            status == "unverifiable"
-        ):  # a non-object answer: permanent, so not an alert per read
-            logger.debug("identity unverifiable: %s request %s", ask.cache_type, rid)
+        if status in ("unverifiable", "unproven"):
+            # a non-object answer, or one accepted unproven before (alerted then): not an alert
+            # per read
+            logger.debug("identity %s: %s request %s", status, ask.cache_type, rid)
             return result
         self._observe_identity(status, ask.cache_type, rid, retried=True)
         if status == "mismatch":
@@ -2406,7 +2921,7 @@ class GrokClient:
                 "the answer belongs to another request"
             )
         if ask.use_cache and not _cache_globally_disabled():  # status == "missing"
-            body = {**result, "BookID": ids[0], "RequestID": ids[1]}
+            body = request_identity.mark_unproven(result, rid)
             self._get_cache(ask.cache_type)[self._ask_key(ask)] = json.dumps(
                 body, ensure_ascii=False
             )
@@ -2574,9 +3089,13 @@ class GrokClient:
         observe_error(
             "grok",
             "json_failed",
+            note="Grok's answer was not valid JSON even after repair and was evicted from the "
+            "cache; the caller's own alert names the event. Re-run the phase for the book, and "
+            "check the Grok model if it repeats",
             reason=type(e).__name__,
             length=len(response),
             cache_type=cache_type,
+            book=current_book.get() or "",
         )
         raise _parse_error(
             f"Failed to parse JSON response: {e}\n"
@@ -2647,3 +3166,223 @@ class GrokClient:
             cache[cache_key] = json.dumps(parsed.model_dump())
 
         return parsed
+
+
+# --- The credit gate for EVERY billed xAI call (owner 2026-12-03) --------------------------------
+# GrokClient's live calls (``_reserve_live``) and batches (``submit_batch``) and the billed calls
+# made without a GrokClient (the start-up model probes, speech-to-text, the trigger Lambda's
+# sameness question: ``one_shot_chat`` / ``billed_post``) reserve here, so cost.credit_gating
+# holds all Grok spend. tests/unit/test_billed_xai_calls.py fails on a billed endpoint called
+# from anywhere else.
+
+# The one xAI host setting lives in a light module (no pydantic/tenacity) so the batch poller
+# Lambda can build a URL without importing this one; re-exported here for every caller.
+from src.utils.xai_host import (  # noqa: E402
+    DEFAULT_CHAT_URL,  # noqa: F401 - re-exported
+    api_root,  # noqa: F401 - re-exported
+    chat_url,
+    require_https,
+)
+
+
+def never_sent(error: BaseException) -> bool:
+    """The request certainly never reached xAI, so nothing can have been billed: a connect
+    timeout, a refused connection or failed DNS, a TLS/proxy failure, or a request that could not
+    be built. Any other failure may have been answered (and billed) after it was sent.
+    """
+    if isinstance(
+        error,
+        (
+            requests.ConnectTimeout,
+            requests.exceptions.SSLError,
+            requests.exceptions.ProxyError,
+            requests.exceptions.InvalidURL,
+            requests.exceptions.MissingSchema,
+            requests.exceptions.InvalidSchema,
+            requests.exceptions.InvalidHeader,
+        ),
+    ):
+        return True
+    if isinstance(error, requests.ConnectionError):
+        from urllib3.exceptions import NewConnectionError  # NameResolutionError is one
+
+        reason = getattr(error.args[0], "reason", None) if error.args else None
+        return isinstance(reason, NewConnectionError)
+    return False
+
+
+def _gate_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The config the gate reads; loaded when the caller has none (a config that cannot be read
+    raises, so nothing billed is sent unchecked)."""
+    if config is not None:
+        return config
+    from src.utils.config import load_config
+
+    try:
+        return load_config()
+    except Exception as e:
+        observe_error(
+            "credit_gate",
+            "config_unreadable",
+            error=type(e).__name__,
+            note="a billed Grok call was not sent: config.yaml (cost.credit_gating, the budget) "
+            "could not be read, so the credit gate cannot check it. Fix config.yaml in the "
+            "image / Lambda package, then re-run the step",
+        )
+        raise
+
+
+def estimate_chat_usd(
+    messages: list,
+    model: str,
+    config: Optional[Dict[str, Any]],
+    *,
+    is_batch: bool = False,
+    output_tokens: Optional[int] = None,
+) -> float:
+    """One chat request's estimated USD cost (the ONE estimate for every gate): input tokens ~
+    characters / 4 (an image counts ``_IMAGE_CHARS``), plus the output allowance - the request's
+    own ``max_tokens`` when it sets one, else ``GROK_EST_OUTPUT_TOKENS`` (default 2000;
+    extractions are structured JSON, typically well under it)."""
+    from src.utils import credit_gate
+
+    if output_tokens is None:
+        output_tokens = int(os.getenv("GROK_EST_OUTPUT_TOKENS", "2000"))
+    chars = sum(
+        len(_message_text(m)) + _IMAGE_CHARS * _message_images(m) for m in messages
+    )
+    return credit_gate.estimate_cost_usd(
+        max(chars // 4, 1),
+        output_tokens,
+        model=model,
+        is_batch=is_batch,
+        config=config,
+    )
+
+
+def reserve_or_stop(
+    estimate: Callable[[Optional[Dict[str, Any]]], float],
+    config: Optional[Dict[str, Any]],
+    what: str,
+) -> float:
+    """Reserve a billed call's estimated cost against the cluster-wide budget before it is made.
+    Over budget (or a budget that cannot be confirmed) stops the run as out of funds
+    (``credit_gate.held_stop_class``: the book is held and resumes after a top-up), like an xAI
+    402. No-op (no AWS call, no estimate) unless ``cost.credit_gating`` is on. Returns the amount
+    reserved (0.0 when not gating), for ``release_reservation`` if the call is not billed.
+    """
+    from src.utils import credit_gate
+
+    if not credit_gate.gating_configured(config):
+        return 0.0
+    est = estimate(config)
+    if not credit_gate.reserve(est, config=config):
+        grok_models.stop_run(
+            credit_gate.held_stop_class(config),
+            "credit_gate",
+            f"the credit gate held {what} (est ${est:.4f}): over cost.budget_usd, no or an "
+            "unreadable budget, or the spend counter unreachable - see the credit_gate alert "
+            "for which",
+        )
+    return est
+
+
+def release_reservation(reserved: float, config: Optional[Dict[str, Any]]) -> None:
+    """Give back a reservation whose call was not billed (not connected, or an error answer)."""
+    if reserved:
+        from src.utils import credit_gate
+
+        credit_gate.release(reserved, config=config)
+
+
+def billed_post(
+    url: str,
+    *,
+    api_key: str,
+    estimate: Callable[[Optional[Dict[str, Any]]], float],
+    what: str,
+    config: Optional[Dict[str, Any]] = None,
+    timeout: float = 30.0,
+    **body: Any,
+) -> requests.Response:
+    """ONE billed xAI POST made without a GrokClient, through the credit gate: reserved before it
+    is sent, given back when it never connected or xAI answered with an error (an error answer is
+    not billed); a read timeout keeps the reservation (it may have been answered and billed).
+    ``body``: ``json=`` or ``data=``/``files=`` for ``requests.post``. Returns the response for the
+    caller to read (status checks are the caller's)."""
+    require_https(url, what)
+    grok_models.ensure_running()  # a stopped run makes no more billed calls
+    config = _gate_config(config)
+    reserved = reserve_or_stop(estimate, config, what)
+    try:
+        resp = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+            **body,
+        )
+    except Exception as e:
+        # released only when the request certainly never left; a read timeout or a connection
+        # dropped after a (large) upload may have been answered and billed: kept (over, never
+        # under)
+        unsent = never_sent(e)
+        if unsent:
+            release_reservation(reserved, config)
+        _billed_call_said(
+            what, reserved, type(e).__name__, released=unsent and bool(reserved)
+        )
+        raise
+    released = resp.status_code >= 400  # an error answer is not billed
+    if released:
+        release_reservation(reserved, config)
+    _billed_call_said(
+        what, reserved, resp.status_code, released=released and bool(reserved)
+    )
+    return resp
+
+
+def _billed_call_said(what: str, est: float, status: Any, released: bool) -> None:
+    """One OBSERV line per billed call made outside GrokClient, so its spend is traceable."""
+    observe(
+        "credit_gate",
+        "billed_call",
+        status="ok",
+        http_status=status,
+        what=str(what)[:80],
+        est_usd=round(est, 6),
+        released=released,
+    )
+
+
+def one_shot_chat(
+    api_key: str,
+    model: str,
+    messages: list,
+    *,
+    max_tokens: int,
+    what: str,
+    config: Optional[Dict[str, Any]] = None,
+    timeout: float = 30.0,
+    temperature: Optional[float] = None,
+) -> requests.Response:
+    """One uncached chat request outside GrokClient (a probe, a classification), gated like every
+    billed call; estimated with its own ``max_tokens`` as the output allowance."""
+    config = _gate_config(config)
+    payload: Dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    return billed_post(
+        chat_url(config),
+        api_key=api_key,
+        estimate=lambda c: estimate_chat_usd(
+            messages, model, c, output_tokens=max_tokens
+        ),
+        what=what,
+        config=config,
+        timeout=timeout,
+        json=payload,
+    )

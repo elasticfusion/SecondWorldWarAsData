@@ -44,34 +44,6 @@ def _determine_map_extension(response, url: str) -> str:
     return norm if norm in ("jpg", "png", "gif", "tif", "pdf") else "jpg"
 
 
-def _download_map_image(
-    url: str, output_path: Path, timeout: int = 30
-) -> Optional[str]:
-    """Download map image from URL (SSRF-safe). ``timeout`` is retained for signature
-    compatibility but ignored — fetch_image_bytes owns its own download timeout."""
-    from src.extraction.images import fetch_image_bytes
-
-    # Check if already downloaded
-    existing = _check_existing_download(output_path)
-    if existing:
-        return existing
-
-    body, ext = fetch_image_bytes(
-        url
-    )  # SSRF-safe (clean_url + resolved IP + no redirect)
-    if body is None:
-        return None
-    try:
-        output_file = output_path.with_suffix(f".{ext}")
-        with open(output_file, "wb") as f:
-            f.write(body)
-        logger.debug("    Downloaded: %s", output_file.name)
-        return str(output_file.relative_to(output_file.parents[2]))
-    except Exception as e:  # noqa: BLE001 - write failure must be non-fatal
-        logger.warning("    Failed to save %s: %s", url, e)
-        return None
-
-
 def _classify_map_type(
     description: str, sub_event_name: Optional[str], keywords: Dict[str, List[str]]
 ) -> Optional[str]:

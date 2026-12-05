@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -57,22 +58,26 @@ _CAP_MAX_BYTES = 10 * 1024 * 1024  # 10MB cap on a fetched (untrusted) source pa
 
 def _cap_body(resp, name: str, url: str) -> bool:
     """Materialize a BYTE-CAPPED body onto a streamed response so .text is bounded (an untrusted
-    award source must not OOM the task with a multi-GB response). 10MB is ample for source HTML.
-    """
-    body = b""
+    award source must not OOM the task). Uses the shared ``stream_capped`` reader. An over-cap,
+    bomb or too-slow body is a FAILURE (False): a truncated page is never cached or preserved as
+    the complete source."""
+    from src.utils.observe import observe_warn_counted
+    from src.utils.url_hygiene import stream_capped
+
     try:
-        for chunk in resp.iter_content(8192):
-            body += chunk
-            if len(body) > _CAP_MAX_BYTES:
-                logger.warning(
-                    "%s body exceeded %d bytes, truncating [url=%s]",
-                    name,
-                    _CAP_MAX_BYTES,
-                    url,
-                )
-                break
+        body, why = stream_capped(resp, _CAP_MAX_BYTES)
     except Exception as exc:  # noqa: BLE001 - mid-stream transport error -> transient
         logger.warning("%s body read failed [url=%s]: %s", name, url, exc)
+        return False
+    if why != "ok":
+        observe_warn_counted(
+            "award_polite_source",
+            "body_truncated",
+            key=(name, why),
+            note=f"{name} body rejected ({why}, cap {_CAP_MAX_BYTES} bytes); not cached. "
+            "Check the source page size or raise the cap.",
+            url=url,
+        )
         return False
     resp._content = body  # noqa: SLF001 - intentional: cap the body
     return True
@@ -180,7 +185,10 @@ class PoliteSource:
             return None
         text = resp.text
         try:
-            key.write_text(text, encoding="utf-8")
+            # atomic (temp + replace): a parallel reader never sees a half-written cache file
+            tmp = key.with_name(f"{key.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, key)
         except Exception as e:  # noqa: BLE001 - cache best-effort
             logger.debug("cache write skipped for %s: %s", url, e)
 

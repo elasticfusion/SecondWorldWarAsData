@@ -5,6 +5,8 @@ import time
 
 import requests
 
+from src.utils.config import get_aws_region
+
 logger = logging.getLogger(__name__)
 
 
@@ -30,7 +32,7 @@ def get_openserp_url(config: dict) -> str:
     openserp_cfg = aws.get("openserp", {})
     cluster = openserp_cfg["cluster"]
     service = openserp_cfg["service"]
-    region = aws.get("region", "us-east-1")
+    region = get_aws_region(config)
     timeout = openserp_cfg.get("startup_timeout", 120)
 
     ecs = _get_ecs_client(region)
@@ -104,7 +106,7 @@ def stop_openserp(config: dict) -> None:
     if not aws.get("enabled"):
         return
     openserp_cfg = aws.get("openserp", {})
-    ecs = _get_ecs_client(aws.get("region", "us-east-1"))
+    ecs = _get_ecs_client(get_aws_region(config))
     ecs.update_service(
         cluster=openserp_cfg["cluster"],
         service=openserp_cfg["service"],

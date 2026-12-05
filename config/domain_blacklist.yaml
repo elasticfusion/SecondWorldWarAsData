@@ -18,52 +18,6 @@ blacklist:
 - www.ebay.ca
 - www.ebay.co.uk
 - youtube.com
-- curtiswrightmaps.com
-# Blacklisted: https://curtiswrightmaps.com/terms-and-conditions/ (license rejected)
-- www.alexandria-louisiana.com
-# Blacklisted: https://www.alexandria-louisiana.com/terms-of-use.htm (license rejected)
-- photorientalist.org
-# Blacklisted: https://photorientalist.org/exhibitions/alexandria-1882-the-british-bombardment/article/ (license rejected)
-- www.britannica.com
-# Blacklisted: https://www.britannica.com/place/Anjou (license rejected)
-- www.ideararemaps.com
-# Blacklisted: https://www.ideararemaps.com/en/terms-and-conditions (license rejected)
-- sanderusmaps.com
-# Blacklisted: https://sanderusmaps.com/legal-information/terms-conditions (license rejected)
-- premierrelics.com
-# Blacklisted: https://premierrelics.com/new-products-96/march-1944-aaf-us-army-air-force-life-raft-current-map-south-atlantic-ocean-limited-print-edition (license rejected)
-- www.geographicus.com
-# Blacklisted: https://www.geographicus.com/P/termsconditions (license rejected)
-- omniatlas.com
-# Blacklisted: https://omniatlas.com/maps/australasia/19400710/ (license rejected)
-- brilliantmaps.com
-# Blacklisted: https://brilliantmaps.com/fair-use-attribution-copyright/ (license rejected)
-- www.emersonkent.com
-# Blacklisted: https://www.emersonkent.com/map_archive/pacific_feb_1945.htm (license rejected)
-- thecitizensoldier.org
-# Blacklisted: https://thecitizensoldier.org/avranches-france-maps-1944/ (license rejected)
-- www.uswarmemorials.org
-# Blacklisted: https://www.uswarmemorials.org/html/copyright_info.php (license rejected)
-- www.map-france.com
-# Blacklisted: https://www.map-france.com/terms.html (license rejected)
-- en-bw.topographic-map.com
-# Blacklisted: https://en-bw.topographic-map.com/place-h735gp/Bain-de-Bretagne/ (license rejected)
-- encyclopedia.ushmm.org
-# Blacklisted: https://www.ushmm.org/copyright-and-legal-information/terms-of-use (license rejected)
-- wwii-netherlands-escape-lines.com
-# Blacklisted: https://wwii-netherlands-escape-lines.com/netherlands-map-1940-45/belgium-1940-map/ (license rejected)
-- www.ww2talk.com
-# Blacklisted: https://www.ww2talk.com/index.php?help/terms (license rejected)
-- www.onwar.com
-# Blacklisted: https://www.onwar.com/wwii/maps/wfront/14wfront.html (license rejected)
-- www.icollector.com
-# Blacklisted: https://www.icollector.com/WWII-MAP-OF-CASABLANCA_i45948329 (license rejected)
-- www.normandy1944.info
-# Blacklisted: https://www.normandy1944.info/contact/terms-and-privacy (license rejected)
-- www.asiabookroom.com
-# Blacklisted: https://www.asiabookroom.com/terms.php (license rejected)
-- www.forgottenairfields.com
-# Blacklisted: https://www.forgottenairfields.com/terms (license rejected)
 source_material_paths:
 - ibiblio.org/hyperwar/USA/USA-E-Breakout/
 - ibiblio.org/hyperwar/USA/USA-E-XChannel/
@@ -80,10 +34,6 @@ whitelist:
 # moved from blacklist 2026-10-27: ibiblio.org is the HyperWar corpus host (see source_material_paths),
 # a trusted source, not a license-rejected domain.
 
-# link_relevancy_whitelist (M4): domains whose OUTBOUND links in parsed HTML are trusted as
-# corpus-relevant and therefore SKIP the Grok relevancy gate before being enqueued for human review.
-# Human-editable. A domain match is host-or-subdomain (ibiblio.org matches www./hyperwar.ibiblio.org).
-# This is DECOUPLED from the maps `whitelist:` above (different use-case) on purpose.
-link_relevancy_whitelist:
-- ibiblio.org
+# The trusted sources whose outbound document links skip the Grok relevancy gate are now
+# `trusted_sources` in config.yaml (task 1.9, owner 2026-11-17: one list, src/utils/link_policy).
 

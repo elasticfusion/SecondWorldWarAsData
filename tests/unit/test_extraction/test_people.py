@@ -1,10 +1,10 @@
 """Unit tests for people extraction and deduplication."""
 
 from src.extraction.people import (
-    _normalize_name,
     _name_to_filename,
     _normalize_rank,
 )
+from src.utils.text_utils import normalize_name as _normalize_name
 
 
 class TestPeopleNormalization:

@@ -9,6 +9,21 @@ from src.schemas import (
     ulid_field,
 )
 
+# The ONLY form a bookseller listing may take (published on the site; the resolver builds it from
+# the ASIN alone). (?![\s\S]) rather than $: Python's $ also matches before a trailing newline.
+_BOOKSELLER_URL = r"^https://www\.amazon\.com/dp/[A-Z0-9]{10}(?![\s\S])"
+
+# what can be wrong with a copy (D7: copy_issues; src/enrichment/copy_issues)
+COPY_ISSUES = (
+    "missing_pages",
+    "illegible",
+    "incomplete",
+    "damaged",
+    "wrong_edition",
+    "wrong_document",
+    "other",
+)
+
 BIBLIOGRAPHY_OUTPUT_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "version": entity_version("bibliography"),
@@ -20,6 +35,13 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
         **METADATA_PROPERTIES,
         **QUALITY_FLAGS_PROPERTY,
         "BibliographyID": ulid_field(),
+        # 2.31: the BibliographyIDs of records combined into this one (they cited the same
+        # footnote text); a reference to one of them resolves to this record
+        "merged_from": {
+            "type": ["array", "null"],
+            "items": ulid_field(),
+            "uniqueItems": True,
+        },
         "title": {"type": "string"},
         "alt_title": make_nullable("string"),
         "citation": {
@@ -49,12 +71,60 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
         "availability": enum_field(
             ["online", "offline", "archive", "local", "unknown"], nullable=True
         ),
-        # Free-form provenance bag written by the resolver: prov keys from the biblio-note resolver
-        # + a structured findings list ({url, source}). additionalProperties:true because the prov
-        # keys vary by source type; this is internal provenance metadata, not user-facing content.
+        # Provenance bag written by the resolver: prov keys from the biblio-note resolver + a
+        # structured findings list. additionalProperties:true because the prov keys vary by source
+        # type; this is internal provenance metadata. The keys that are PUBLISHED or relied on are
+        # modeled: a bookseller listing (a pointer to buy, never an online copy; the URL is the
+        # canonical https://www.amazon.com/dp/<ASIN> only, so a malformed or foreign URL cannot
+        # reach the site) and when the listing search last ran.
         "source_metadata": {
             "type": ["object", "null"],
             "additionalProperties": True,
+            "properties": {
+                "findings": {
+                    "type": ["array", "null"],
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": True,
+                        "properties": {
+                            "url": make_nullable("string"),
+                            "source": make_nullable("string"),
+                            "kind": enum_field(["bookseller"], nullable=True),
+                            # an Internet Archive copy: fully downloadable, or borrow-only
+                            "access": enum_field(["download", "borrow"], nullable=True),
+                        },
+                        # a bookseller finding is held to the same URL rule as bookseller[]
+                        "if": {
+                            "properties": {"kind": {"const": "bookseller"}},
+                            "required": ["kind"],
+                        },
+                        "then": {
+                            "properties": {
+                                "url": {"type": "string", "pattern": _BOOKSELLER_URL},
+                                "source": {"enum": ["amazon"]},
+                            },
+                            "required": ["url", "source"],
+                        },
+                    },
+                },
+                "bookseller": {
+                    "type": ["array", "null"],
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["url", "source", "kind"],
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "pattern": _BOOKSELLER_URL,
+                            },
+                            "source": {"type": "string", "enum": ["amazon"]},
+                            "kind": {"type": "string", "enum": ["bookseller"]},
+                        },
+                    },
+                },
+                "bookseller_searched_at": make_nullable("integer"),
+            },
         },
         "resource_urls": {
             "type": ["array", "null"],
@@ -62,8 +132,89 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
         },
         "archive_reference_number": make_nullable("string"),
         "archive_physical_address": make_nullable("string"),
+        # the NARA record group number (D12, owner 2026-11-25); archive_reference_number keeps the
+        # full reference (the entry / box / file a pull needs)
+        "record_group": {"type": ["integer", "null"], "minimum": 1, "maximum": 999},
+        # a person's notes on a copy's problems (D7, src/enrichment/copy_issues): which copy (an
+        # online URL or the held copy's key), what is wrong, who noted it and when (the note_id is
+        # its copynote# row: the note's provenance)
+        "copy_issues": {
+            "type": ["array", "null"],
+            "maxItems": 100,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["note_id", "copy", "issues", "noted_by", "noted_on"],
+                "properties": {
+                    "note_id": {"type": "string"},
+                    "copy": {"type": "string", "maxLength": 2000},
+                    "issues": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "enum": list(COPY_ISSUES)},
+                    },
+                    "pages": {"type": ["string", "null"], "maxLength": 40},
+                    "note": {"type": ["string", "null"], "maxLength": 500},
+                    "noted_by": {"type": "string", "maxLength": 60},
+                    "noted_on": {"type": "string"},
+                },
+            },
+        },
+        # every edition of the cited work found (D13-Q4 / D13-Q5, src/enrichment/book_editions): an
+        # ISBN belongs to the edition it was found on; cited = the edition of the citation's year
+        "editions": {
+            "type": ["array", "null"],
+            "maxItems": 60,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["found_in", "found_at"],
+                "properties": {
+                    "found_in": {
+                        "type": "string",
+                        "enum": ["held", "online", "open_library", "amazon"],
+                    },
+                    "source_url": {"type": ["string", "null"], "maxLength": 500},
+                    "title": {"type": ["string", "null"], "maxLength": 300},
+                    "publisher": {"type": ["string", "null"], "maxLength": 300},
+                    "year": {
+                        "type": ["integer", "null"],
+                        "minimum": 1500,
+                        "maximum": 2100,
+                    },
+                    "publish_date": {"type": ["string", "null"], "maxLength": 300},
+                    "isbn_10": {
+                        "type": ["array", "null"],
+                        "maxItems": 5,
+                        "items": {"type": "string", "pattern": "^[0-9]{9}[0-9X]$"},
+                    },
+                    "isbn_13": {
+                        "type": ["array", "null"],
+                        "maxItems": 5,
+                        "items": {"type": "string", "pattern": "^[0-9]{13}$"},
+                    },
+                    "edition_name": {"type": ["string", "null"], "maxLength": 300},
+                    "physical_format": {"type": ["string", "null"], "maxLength": 300},
+                    "pages": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": 100000,
+                    },
+                    "found_at": {"type": "integer"},
+                    "cited": {"type": ["boolean", "null"]},
+                },
+            },
+        },
+        # how it was found: written in the citation's reference, or inferred by a pattern
+        "record_group_source": {
+            "type": ["string", "null"],
+            "enum": ["cited", "pattern", None],
+        },
         "license": make_nullable("string"),
         "license_notes": make_nullable("string"),
+        # "rule": copyright_calculator wrote the licence (a re-run may replace it); else decided
+        # elsewhere (a person, the title pages, extraction) and never replaced by the rule
+        "license_origin": enum_field(["rule"], nullable=True),
         "copyright_status": {
             "type": ["object", "null"],
             "properties": {
@@ -71,6 +222,19 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                 "author_death_date": make_nullable("string"),
                 "determination_basis": make_nullable("string"),
                 "jurisdiction": make_nullable("string"),
+                # where the author's death date came from: Open Library (url of the author
+                # record) or Grok (model); "asked_at" says when
+                "death_date_source": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "source": enum_field(["open_library", "grok"], nullable=True),
+                        "url": make_nullable("string"),
+                        "model": make_nullable("string"),
+                        "cache_type": make_nullable("string"),
+                        "death_date": make_nullable("string"),
+                        "asked_at": make_nullable("string"),
+                    },
+                },
             },
         },
         "source_qualification": {
@@ -124,7 +288,7 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                 # Statuses the resolver legitimately produces (were missing -> blocked at write):
                 "held_unprocessed",  # raw source on hand, not yet ingested
                 "not_citation",  # the "citation" was prose, not a real source reference
-                "reference_identified",  # archival ref resolved (e.g. NARA RG) but no online URL yet
+                "reference_identified",  # archival ref known (a NARA RG, or a NARA entry with no scans), no copy online
             ],
             nullable=True,
         ),
@@ -134,6 +298,45 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
             nullable=True,
         ),
         "download_path": make_nullable("string"),
+        # 2.32: the cited work is in the corpus (src/extraction/bibliography_corpus): the defining
+        # copy we hold (a PDF first) and the notes whose links matched it
+        "held_in_corpus": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["BookID", "book", "volume", "linked_at"],
+            "properties": {
+                "BookID": ulid_field(),
+                "book": {"type": "string", "maxLength": 300},
+                "volume": {"type": "string", "maxLength": 300},
+                "format": {"type": ["string", "null"], "maxLength": 300},
+                # plain text from the book's title pages: escape it wherever it is shown
+                "edition": {"type": ["string", "null"], "maxLength": 300},
+                "copyright_date": {"type": ["string", "null"], "maxLength": 300},
+                "linked_at": {"type": "string", "maxLength": 64},
+                "evidence": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "book": {"type": ["string", "null"], "maxLength": 300},
+                            "chapter": {"type": ["string", "null"], "maxLength": 300},
+                            "reference_number": {
+                                "type": ["string", "null"],
+                                "maxLength": 40,
+                            },
+                            # the link as found in the note: a web URL only
+                            "url": {
+                                "type": ["string", "null"],
+                                "maxLength": 2048,
+                                "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://",
+                            },
+                        },
+                    },
+                },
+            },
+        },
         "mentions": {
             "type": ["array", "null"],
             "items": {
@@ -143,6 +346,8 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                     "MentionID": ulid_field(),
                     "EventID": ulid_field(),
                     "Sub-eventID": ulid_field(),
+                    # 2.39: deterministic_ids.book_id(book): the citing book's identity
+                    "BookID": ulid_field(),
                     "book": make_nullable("string"),
                     "chapter": make_nullable("string"),
                     "reference_type": make_nullable("string"),

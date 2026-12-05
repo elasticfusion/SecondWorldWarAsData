@@ -34,6 +34,7 @@ from src.utils.quote_match import (
     normalize,
     source_passage,
 )
+from src.utils.observe import observe, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,9 @@ def window_size() -> int:
     try:
         return max(1, int(raw)) if raw not in (None, "") else DEFAULT_WINDOW_PARAGRAPHS
     except (TypeError, ValueError):
-        logger.warning("OBSERV windows.size_invalid value=%r: using default", raw)
+        observe_warn(
+            "windows", "size_invalid", value=raw, note="using the default window size"
+        )
         return DEFAULT_WINDOW_PARAGRAPHS
 
 
@@ -60,10 +63,12 @@ def _configured_size() -> Any:
 
         config = load_config()
     except Exception as e:  # noqa: BLE001 - the default then, said out loud
-        logger.warning(
-            "OBSERV windows.config_unreadable err=%s: window size %d",
-            type(e).__name__,
-            DEFAULT_WINDOW_PARAGRAPHS,
+        observe_warn(
+            "windows",
+            "config_unreadable",
+            err=type(e).__name__,
+            window_size=DEFAULT_WINDOW_PARAGRAPHS,
+            note="using the default window size; fix config.yaml",
         )
         return None
     return ((config or {}).get("extraction") or {}).get("window_paragraphs")
@@ -147,9 +152,11 @@ def window_event_for(event_file: Path, size: int) -> Optional[Dict[str, Any]]:
     such sibling: a file not named ``*-event.json`` has none - never read the event file itself).
     """
     if not event_file.name.endswith("-event.json"):
-        logger.warning(
-            "OBSERV windows.no_parsed_file file=%s: not an *-event.json",
-            event_file.name,
+        observe_warn(
+            "windows",
+            "no_parsed_file",
+            file=event_file.name,
+            note="not an *-event.json; asked per sub-event",
         )
         return None
     parsed_file = event_file.with_name(
@@ -171,11 +178,13 @@ def chapter_windows(
     except (
         Exception
     ) as e:  # noqa: BLE001 - unreadable or malformed: the caller's legacy path
-        logger.warning(
-            "OBSERV windows.no_parsed_file file=%s err=%s: %s",
-            getattr(parsed_file, "name", parsed_file),
-            type(e).__name__,
-            e,
+        observe_warn(
+            "windows",
+            "no_parsed_file",
+            file=getattr(parsed_file, "name", parsed_file),
+            err=type(e).__name__,
+            detail=e,
+            note="asked per sub-event",
         )
         return None
 
@@ -187,10 +196,11 @@ def unusable(wev: Dict[str, Any], real_event: Dict[str, Any], entity: str) -> bo
     text."""
     event = (real_event or {}).get("Event") or {}
     if not event.get("Sub-events"):
-        logger.info(
-            "OBSERV %s.skipped reason=no_sub_events event_id=%s",
+        observe_info(
             entity,
-            event.get("EventID", "?"),
+            "skipped",
+            reason="no_sub_events",
+            event_id=event.get("EventID", "?"),
         )
         return True
     if (wev.get("Event") or {}).get("Sub-events"):
@@ -223,11 +233,13 @@ def own_answer(window_id: str, found: Dict[str, Any], entity: str) -> Dict[str, 
     if not found:
         return found
     if set(found) != {window_id}:
-        logger.info(
-            "OBSERV windows.echo_rekeyed entity=%s window=%s echoed=%s",
-            entity,
-            window_id,
-            ",".join(map(str, found))[:120],
+        observe(
+            "windows",
+            "echo_rekeyed",
+            status="ok",
+            entity=entity,
+            window=window_id,
+            echoed=",".join(map(str, found))[:120],
         )
     return {window_id: [m for v in found.values() if isinstance(v, list) for m in v]}
 
@@ -266,8 +278,9 @@ def settle(
     * ``REPAIRED``: a near match (OCR noise or a model's rewording, ``quote_match.NEAR``) - the
       source's own sentence(s) instead (``source_passage``);
     * ``NAMED``: the first sentence naming the item (an entity's name, never a statement's);
-    * ``UNQUOTED``: no quote given (or no words in it: "...") and no name in the text - kept as
-      before, on all the paragraphs (a quote-less statement is still a statement of them).
+    * ``UNQUOTED``: no quote given (or no words in it: "...") and no name in the text - kept, with
+      the window's paragraphs (used to attribute it only: ``settle_item`` records them as the
+      item's ``window``, never as the paragraphs it cites - no paragraph is its source).
     """
     raw = _paragraph_texts(fulltext)
     nums, how = locate(quote, [(n, normalize(t)) for n, t in sorted(raw.items())], raw)
@@ -325,18 +338,50 @@ def settle_item(
         return None
     quote, nums, how = settled
     _put(item, "original_text", quote or answered)
+    unquoted = how == UNQUOTED
     for key in _PARAGRAPH_KEYS:
-        _put(item, key, list(nums))
+        _put(item, key, [] if unquoted else list(nums))
+    if unquoted:
+        _mark_unquoted(item, nums, entity, where)
     if how in (REPAIRED, NAMED):
-        logger.info(
-            "OBSERV windows.quote_settled entity=%s how=%s where=%s answered=%r stored=%r",
-            entity,
-            how,
-            where,
-            str(answered or "")[:120],
-            quote[:120],
+        observe_info(
+            "windows",
+            "quote_settled",
+            entity=entity,
+            how=how,
+            where=where,
+            answered=str(answered or "")[:120],
+            stored=quote[:120],
         )
     return nums
+
+
+# entities whose schema carries ``quote_status`` / ``window`` (src/schemas/weather_output.py); the
+# others' items are left without them (their schemas forbid unknown keys, so the write guard would
+# refuse the record) - they still get no paragraph credit and the counted warning
+_RECORDS_QUOTE_STATUS = frozenset({"weather"})
+
+
+def _mark_unquoted(item: Any, nums: List[int], entity: str, where: str) -> None:
+    """An item the source gives no verbatim quote for: ``quote_status`` "unquoted" and the
+    ``window`` (first/last paragraph) it was found in - the range it was asked about, NOT a
+    paragraph that states it. Written only to a dict item (a model without the fields is left
+    alone, like ``_put``); one counted warning per entity type."""
+    from src.utils.observe import observe_warn_counted
+
+    if isinstance(item, dict) and entity in _RECORDS_QUOTE_STATUS:
+        item["quote_status"] = UNQUOTED
+        item["window"] = {"start": min(nums), "end": max(nums)} if nums else None
+    observe_warn_counted(
+        "windows",
+        "settled_unquoted",
+        key=(entity,),
+        entity=entity,
+        where=where,
+        note="an observation was kept WITHOUT a verbatim quote (original_text empty, "
+        "quote_status unquoted, window = the paragraph range it was found in); review those "
+        "records against the source paragraphs of the window",
+    )
 
 
 def _put(item: Any, key: str, value: Any) -> None:

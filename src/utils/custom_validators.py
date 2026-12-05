@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
+from src.utils.text_utils import strip_control_chars
+
 # Compiled regex patterns for performance
-_CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f]")
 _JSON_BLOCK_PATTERN = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
 _CODE_BLOCK_PATTERN = re.compile(r"```\s*\n(.*?)\n```", re.DOTALL)
 # ULID pattern: single source of truth (src.schemas.ULID_REGEX).
@@ -29,7 +30,7 @@ def sanitize_json_response(response: str) -> str:
         Sanitized JSON string
     """
     # Remove null bytes and control characters
-    response = _CONTROL_CHARS_PATTERN.sub("", response)
+    response = strip_control_chars(response)
 
     # Extract JSON from markdown code blocks if present
     if "```json" in response:

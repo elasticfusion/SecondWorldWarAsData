@@ -26,7 +26,7 @@ def test_bibliography_summary_and_anomaly(tmp_path, monkeypatch, caplog):
         n = S.enrich_bibliography(tmp_path, {}, object())
     assert n == 0
     msgs = "\n".join(r.getMessage() for r in caplog.records)
-    assert "OBSERV bibliography.summary total=2 enriched=0 skipped=2" in msgs
+    assert "OBSERV bibliography.summary status=ok total=2 enriched=0 skipped=2" in msgs
     assert (
         "bibliography.anomaly" not in msgs
     )  # 0-of-N is NOT an anomaly here (was a false alarm)
@@ -40,7 +40,7 @@ def test_bibliography_summary_no_anomaly_when_enriched(tmp_path, monkeypatch, ca
     with caplog.at_level(logging.INFO):
         S.enrich_bibliography(tmp_path, {}, object())
     msgs = "\n".join(r.getMessage() for r in caplog.records)
-    assert "OBSERV bibliography.summary total=1 enriched=1 skipped=0" in msgs
+    assert "OBSERV bibliography.summary status=ok total=1 enriched=1 skipped=0" in msgs
     assert "bibliography.anomaly" not in msgs
 
 
@@ -48,13 +48,16 @@ def test_weather_summary_and_anomaly(tmp_path, monkeypatch, caplog):
     import src.enrichment.noaa_weather as N
 
     _mk(tmp_path, "w1.json", {"WeatherID": "a", "date": "1944-12-16"})
-    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t: False)
+    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t, *a: False)
     monkeypatch.setattr(N, "_request_count", 5, raising=False)
     with caplog.at_level(logging.INFO):
         N.enrich_weather_with_noaa(tmp_path, "token")
     msgs = "\n".join(r.getMessage() for r in caplog.records)
-    assert "OBSERV weather.summary scanned=1 enriched=0 api_calls=5" in msgs
-    assert "OBSERV weather.anomaly 0-of-1" in msgs
+    assert "OBSERV weather.summary status=ok scanned=1 enriched=0 api_calls=5" in msgs
+    assert (
+        "OBSERV weather.anomaly status=error kind=zero_enriched scanned=1 enriched=0"
+        in msgs
+    )
 
 
 def test_weather_no_anomaly_when_no_api_calls(tmp_path, monkeypatch, caplog):
@@ -62,10 +65,10 @@ def test_weather_no_anomaly_when_no_api_calls(tmp_path, monkeypatch, caplog):
     import src.enrichment.noaa_weather as N
 
     _mk(tmp_path, "w1.json", {"WeatherID": "a"})
-    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t: False)
+    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t, *a: False)
     monkeypatch.setattr(N, "_request_count", 0, raising=False)
     with caplog.at_level(logging.INFO):
         N.enrich_weather_with_noaa(tmp_path, "token")
     msgs = "\n".join(r.getMessage() for r in caplog.records)
-    assert "OBSERV weather.summary scanned=1 enriched=0 api_calls=0" in msgs
+    assert "OBSERV weather.summary status=ok scanned=1 enriched=0 api_calls=0" in msgs
     assert "weather.anomaly" not in msgs

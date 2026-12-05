@@ -99,7 +99,7 @@ def test_infected_image_quarantined():
         ScanResult("c/evil.jpg", Verdict.INFECTED, signature="Exploit.JPEG")
     ]
     s3 = MagicMock()
-    s3.head_object.return_value = {"Metadata": {}}
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     with patch("boto3.client", return_value=MagicMock()):
         out = scan_and_gate(s3, "buck", ["c/evil.jpg"], scanner)
     assert out.quarantined_keys == ["c/evil.jpg"]
@@ -110,6 +110,7 @@ def test_text_only_batch_launches_no_scan():
     """Text-only -> scanner never called, nothing scanned, all keys clear."""
     scanner = MagicMock()
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(
         s3, "buck", ["contentrepository/a/notes.md", "x/y.txt"], scanner
     )
@@ -126,6 +127,7 @@ def test_clean_binary_proceeds():
     scanner = MagicMock()
     scanner.scan.return_value = [ScanResult("c/book.pdf", Verdict.CLEAN)]
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(s3, "buck", ["c/book.pdf", "c/notes.md"], scanner)
     assert out.scanned is True
     assert out.all_clear is True
@@ -143,8 +145,12 @@ def test_infected_quarantined_and_freeze_hook_fires():
         ScanResult("c/evil.pdf", Verdict.INFECTED, signature="Eicar-Test")
     ]
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     # submitter identity present -> freeze marker written
-    s3.head_object.return_value = {"Metadata": {"api-key-id": "key-123"}}
+    s3.head_object.return_value = {
+        "ContentLength": 1,
+        "Metadata": {"api-key-id": "key-123"},
+    }
     with patch("boto3.client", return_value=MagicMock()):
         out = scan_and_gate(s3, "buck", ["c/evil.pdf"], scanner)
     assert "c/evil.pdf" in out.quarantined_keys
@@ -163,6 +169,7 @@ def test_infected_quarantined_and_freeze_hook_fires():
 def test_freeze_noop_without_identity():
     """S3-event upload (no principal) -> freeze hook records nothing, never raises."""
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     freeze_submitter(s3, "buck", "", key="c/evil.pdf", signature="X")
     s3.put_object.assert_not_called()
 
@@ -176,8 +183,10 @@ def test_scanner_error_fails_closed():
         ScanResult("c/x.pdf", Verdict.ERROR, detail="engine down")
     ]
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(s3, "buck", ["c/x.pdf"], scanner)
-    assert "c/x.pdf" in out.quarantined_keys  # unscannable -> quarantined
+    assert "c/x.pdf" in out.unscanned_keys  # unscannable, never "infected"
+    assert out.quarantined_keys == []
     assert out.all_clear is False
     s3.copy_object.assert_called_once()  # moved to quarantine
 
@@ -186,8 +195,9 @@ def test_scanner_raises_fails_closed():
     scanner = MagicMock()
     scanner.scan.side_effect = RuntimeError("boom")
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(s3, "buck", ["c/x.pdf"], scanner)
-    assert "c/x.pdf" in out.quarantined_keys
+    assert "c/x.pdf" in out.unscanned_keys
     assert out.all_clear is False
 
 
@@ -196,9 +206,10 @@ def test_unreported_binary_fails_closed():
     scanner = MagicMock()
     scanner.scan.return_value = [ScanResult("c/a.pdf", Verdict.CLEAN)]
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(s3, "buck", ["c/a.pdf", "c/b.pdf"], scanner)
     assert "c/a.pdf" in out.clean_keys
-    assert "c/b.pdf" in out.quarantined_keys
+    assert "c/b.pdf" in out.unscanned_keys
 
 
 def test_mixed_batch_partitions_correctly():
@@ -208,6 +219,7 @@ def test_mixed_batch_partitions_correctly():
         ScanResult("c/bad.docx", Verdict.INFECTED, signature="Trojan"),
     ]
     s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     s3.head_object.return_value = {"Metadata": {}}
     with patch("boto3.client", return_value=MagicMock()):
         out = scan_and_gate(
@@ -239,7 +251,10 @@ def test_gate_result_upload_identity_captured_before_delete():
         def head_object(self, Bucket, Key):
             if Key not in self.objs:
                 return {"Metadata": {}}  # deleted -> blinded (the bug)
-            return {"Metadata": self.meta.get(Key, {})}
+            return {
+                "Metadata": self.meta.get(Key, {}),
+                "ContentLength": len(self.objs[Key]),
+            }
 
         def put_object(self, Bucket, Key, Body=b""):
             self.put_keys.append(Key)

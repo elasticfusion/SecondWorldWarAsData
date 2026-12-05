@@ -162,7 +162,9 @@ def test_an_unreadable_gate_mode_is_closed(monkeypatch):
 def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
     monkeypatch.setenv("PROVENANCE_GATE", mode)
     calls = []
-    monkeypatch.setattr(ee, "_phase3_durable_referential_fix", lambda: refreshed)
+    monkeypatch.setattr(
+        ee, "_phase3_durable_referential_fix", lambda: ee._PostSyncCheck(refreshed)
+    )
     for name in (
         "_remove_lock",
         "_notify_url_review_pending",
@@ -172,6 +174,7 @@ def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
         monkeypatch.setattr(ee, name, mock.Mock())
     monkeypatch.setattr(ee, "_get_next_pending_enrich", lambda: "")
     monkeypatch.setattr(ee, "_get_next_pending_book", lambda: "")
+    monkeypatch.setattr(ee, "_finish_own_enrich_row", lambda **k: None)
     monkeypatch.setattr(
         ee,
         "_provenance_gate",
@@ -186,7 +189,7 @@ def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
         ee, "_offramp_doc_needs_review", lambda r: calls.append(("held", r))
     )
     monkeypatch.setattr(ee, "publish_alert", mock.Mock())
-    ee._post_process("phase3_enrich_data.py", {})
+    ee._post_process("phase3_enrich_data.py")
     return calls
 
 

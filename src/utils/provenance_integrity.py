@@ -21,6 +21,7 @@ import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,19 @@ def _record_has_populated_provenance(rec: Dict[str, Any]) -> bool:
         items = rec.get(arr)
         if isinstance(items, list) and any(_mention_traces(m) for m in items):
             return True
-    return False
+    return _traces_to_a_map(rec)
+
+
+def _traces_to_a_map(rec: Dict[str, Any]) -> bool:
+    """A record a map's features created or show traces to that map (``map_mentions``: the MapID
+    leads to the map's own source_url / source_book, D23)."""
+    items = rec.get("map_mentions")
+    return isinstance(items, list) and any(
+        isinstance(m, dict)
+        and _nonempty_str(m.get("MapID"))
+        and _nonempty_str(m.get("MapFeatureID"))
+        for m in items
+    )
 
 
 def _has_direct_event_ref(obj: Dict[str, Any]) -> bool:
@@ -233,28 +246,40 @@ def run_for_phase(out: Path, phase: str = "") -> Dict[str, Any]:
     try:
         report = audit(out)
     except Exception as e:  # noqa: BLE001 - enforcement must never crash a phase
-        logger.debug("provenance audit skipped (%s): %s", phase, e)
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "provenance",
+            "audit_failed",
+            phase=phase or "?",
+            reason=type(e).__name__,
+            note="the provenance audit did not run; re-run it with "
+            "`python scripts/validate_provenance.py --book <slug> --phase <2|3>`",
+        )
         return {}
 
-    logger.info(
-        "OBSERV provenance.audit phase=%s missing=%d placeholders=%d structural_gaps=%s",
-        phase or "?",
-        report["total_missing_provenance"],
-        report["total_placeholder_records"],
-        ",".join(report["structural_gaps"]) or "none",
+    observe(
+        "provenance",
+        "audit",
+        status="ok",
+        phase=(phase or "?"),
+        missing=report["total_missing_provenance"],
+        placeholders=report["total_placeholder_records"],
+        structural_gaps=(",".join(report["structural_gaps"]) or "none"),
     )
     for r in report["entities"]:
         if r["missing_provenance"] or r["placeholder_records"] or r["kind"] == "none":
-            logger.warning(
-                "OBSERV provenance.entity entity=%s kind=%s total=%d missing=%d "
-                "indirect_only=%d placeholders=%d sample=%s",
-                r["entity"],
-                r["kind"],
-                r["total"],
-                r["missing_provenance"],
-                r["indirect_only"],
-                r["placeholder_records"],
-                ",".join(r["sample_missing"]) or "-",
+            observe(
+                "provenance",
+                "entity",
+                status="warn",
+                entity=r["entity"],
+                kind=r["kind"],
+                total=r["total"],
+                missing=r["missing_provenance"],
+                indirect_only=r["indirect_only"],
+                placeholders=r["placeholder_records"],
+                sample=(",".join(r["sample_missing"]) or "-"),
             )
     # ALERT PARITY with referential_integrity: provenance anomalies were previously ONLY logged and
     # never surfaced to the operator. A missing-provenance record or a kind=='none' structural gap
@@ -282,19 +307,32 @@ def _maybe_alert_provenance(report: Dict[str, Any], phase: str) -> None:
     try:
         if _provenance_anomaly_total(report) <= 0:
             return
-        logger.warning(
-            "OBSERV provenance.alert phase=%s missing=%d placeholders=%d structural_gaps=%s "
-            "(provenance anomalies detected — data cannot be traced to its source)",
-            phase or "?",
-            int(report.get("total_missing_provenance", 0)),
-            int(report.get("total_placeholder_records", 0)),
-            ",".join(report.get("structural_gaps", [])) or "none",
+        observe(
+            "provenance",
+            "alert",
+            status="warn",
+            phase=phase or "?",
+            missing=int(report.get("total_missing_provenance", 0)),
+            placeholders=int(report.get("total_placeholder_records", 0)),
+            structural_gaps=",".join(report.get("structural_gaps", [])) or "none",
+            note="provenance anomalies detected: data cannot be traced to its source; "
+            "run the provenance audit and fix the listed entities",
         )
         _alert(report, phase)
     except (
         Exception
     ) as e:  # noqa: BLE001 - alerting is best-effort; never crash a phase
-        logger.debug("provenance alert skipped (%s): %s", phase, e)
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "provenance",
+            "audit_failed",
+            phase=phase or "?",
+            stage="alert",
+            reason=type(e).__name__,
+            note="the provenance alert failed; re-run the audit with "
+            "`python scripts/validate_provenance.py --book <slug> --phase <2|3>`",
+        )
 
 
 def _alert(report: Dict[str, Any], phase: str) -> None:

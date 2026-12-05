@@ -23,11 +23,16 @@ and orchestration here are unit-testable with a fake client and no network.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import logging
+import os
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+from src.utils import item_attempts
+from src.utils.observe import observe_error, observe_info, observe_warn_counted
 from src.utils.prompt_loader import get_system_prompt, render_prompt
 
 logger = logging.getLogger(__name__)
@@ -44,6 +49,78 @@ _GROK_DETECT_CHARS = 1500
 _TRANSLATE_CHUNK_CHARS = 12000
 
 _ENGLISH_NAMES = {"english", "en", "eng"}
+
+# A translation shorter than this share of its source is a refusal / summary / cut-off, not a
+# translation (English runs longer than German or French; CJK prose is shorter in characters
+# but never a quarter).
+_MIN_TRANSLATION_SHARE = 0.25
+# A rejected chunk is asked again once, uncached and at this temperature (a different cache
+# key, so a batch run cannot re-serve the bad answer), then split in halves; a half that fails
+# is split again, down to this depth (2**3 = 8 pieces at most) before the run stops.
+_RETRY_TEMPERATURE = 0.2
+_MAX_SPLIT_DEPTH = 3
+_REFUSAL = re.compile(
+    r"^\W*(?:i['\u2019]?m sorry|i am sorry|sorry|i apologi[sz]e|i cannot|i can['\u2019]?t|"
+    r"i['\u2019]?m unable|i am unable|i won['\u2019]?t|as an ai)\b",
+    re.IGNORECASE,
+)
+# A real translation may open like a refusal (a letter or diary: "I cannot go on", "Sorry, Mother").
+# An opening alone is therefore not enough: the answer must be short against its source, or a
+# short note that talks about the task itself.
+_REFUSAL_MAX_SHARE = 0.5
+_REFUSAL_NOTE_CHARS = 600
+_REFUSAL_TASK_WORDS = re.compile(
+    r"\b(?:help|assist|comply|translat\w*|polic(?:y|ies)|guidelines?|appropriate|"
+    r"language model|fulfil\w*)\b",
+    re.IGNORECASE,
+)
+
+# Languages Grok may name for a source page (English names). Anything else is not a detection.
+_KNOWN_LANGUAGES = {
+    name.lower()
+    for name in (
+        "English German French Italian Spanish Dutch Polish Czech Portuguese Danish Norwegian "
+        "Swedish Finnish Icelandic Hungarian Romanian Bulgarian Serbian Croatian Slovak "
+        "Slovenian Slovene Ukrainian Russian Belarusian Lithuanian Latvian Estonian Greek "
+        "Turkish Latin Catalan Albanian Macedonian Bosnian Yiddish Hebrew Arabic Persian "
+        "Hindi Japanese Chinese Korean Vietnamese Thai Indonesian Malay Tagalog Filipino "
+        "Afrikaans Flemish Luxembourgish Esperanto"
+    ).split()
+} | _ENGLISH_NAMES
+# Multi-word and hyphenated names Grok gives (matched as the whole answer).
+_KNOWN_LANGUAGES |= {
+    "serbo-croatian",
+    "classical latin",
+    "old english",
+    "middle english",
+    "old french",
+    "middle high german",
+    "low german",
+    "swiss german",
+    "ancient greek",
+    "church slavonic",
+    "old norse",
+    "scottish gaelic",
+    "brazilian portuguese",
+    "simplified chinese",
+    "traditional chinese",
+}
+
+
+_ATTEMPT_KIND = "translation"
+
+
+class TranslationRejected(RuntimeError):
+    """A chunk could not be translated into an acceptable answer after the bounded retries.
+    Callers keep the source untranslated (never labelled English), do NOT promote it, and leave
+    the document for the next run; the run is alerted.
+    """
+
+
+class LanguageUndetected(TranslationRejected):
+    """Grok named no known language for a page that is not clearly English. The page's language
+    is unknown, so it is neither translated nor recorded as English: the caller defers it.
+    """
 
 
 @dataclass
@@ -159,30 +236,80 @@ def _function_word_shares(words: List[str]) -> "tuple[float, float]":
     return english, max(share.values())
 
 
-def detect_language(markdown: str, grok, *, use_cache: bool = True) -> str:
-    """The primary language of a Markdown document: "English" at no cost when it is
-    :func:`clearly_english`, else Grok's answer.
+def _language_name(answer: str) -> Optional[str]:
+    """The known language ``answer`` names, capitalised ("serbo-croatian." -> "Serbo-Croatian"),
+    or None. The WHOLE first line is matched against the set (after dropping a parenthetical and
+    punctuation), so "Old English" is not read as "Old"."""
+    lines = (answer or "").strip().splitlines()
+    text = re.sub(r"\([^)]*\)", " ", lines[0] if lines else "")
+    name = " ".join(re.sub(r"[^A-Za-z\- ]+", " ", text).lower().split()).strip("- ")
+    return name.title() if name in _KNOWN_LANGUAGES else None
 
-    Returns the English name of the language (e.g. "German"). Falls back to
-    "English" on an empty document or an unusable response, so a detection
-    hiccup never diverts an English-looking doc into translation.
-    """
+
+def _detect_name(markdown: str, grok, use_cache: bool) -> "tuple[Optional[str], str]":
+    """(language name or None, Grok's last answer). "English" at no cost when the text is
+    :func:`clearly_english` (or empty). An answer naming no known language is asked again once
+    (at a different temperature, so a different cache key); no alert is raised here."""
     sample = markdown.strip()[:_DETECT_SAMPLE_CHARS]
     if not sample or clearly_english(sample):
-        return "English"
+        return "English", ""
     # Grok names a language from a short sample; the whole block is not needed
     prompt = render_prompt("language_detect", sample=sample[:_GROK_DETECT_CHARS])
     system = get_system_prompt("language_detect")
-    resp = grok.chat_completion(
-        prompt,
-        system_prompt=system,
-        temperature=0.0,
-        use_cache=use_cache,
-        cache_type="translation",
+    resp = ""
+    for temperature in (0.0, _RETRY_TEMPERATURE):
+        resp, finish = _ask(
+            grok,
+            prompt,
+            system,
+            temperature,
+            use_cache,
+            accept=lambda a: _language_name(a) is not None,
+        )
+        name = _language_name(resp)
+        if name:
+            return name, resp
+        _drop_rejected(grok, prompt, system, temperature, finish)
+    return None, resp
+
+
+def _undetected(answer: str) -> LanguageUndetected:
+    """Alert (actionable) that a page/document/section's language is unknown and return the
+    exception to raise: it is neither translated nor recorded as English; the caller defers.
+    """
+    observe_error(
+        "translation",
+        "language_undetected",
+        note="Grok named no known language for a page that is not clearly English, so the "
+        "document is deferred (not translated, not recorded as English). Re-run the book; if "
+        "it repeats, check the page's text and the language_detect prompt, or add the "
+        "language to _KNOWN_LANGUAGES.",
+        answer=(answer or "")[:60],
     )
-    # The prompt asks for one word; take the first alphabetic token defensively.
-    match = re.search(r"[A-Za-z]+", resp or "")
-    return match.group(0).capitalize() if match else "English"
+    return LanguageUndetected(
+        f"no known language in Grok's answer: {(answer or '')[:60]!r}"
+    )
+
+
+def detect_language(
+    markdown: str, grok, *, use_cache: bool = True, required: bool = True
+) -> str:
+    """The primary language of a Markdown document: "English" at no cost when it is
+    :func:`clearly_english` (or empty), else Grok's answer.
+
+    Returns the English name of the language (e.g. "German"). When Grok names no known language
+    (after one retry) and ``required`` (the language of a whole page/document is needed),
+    :class:`LanguageUndetected` is raised after an alert. It is NOT answered "English": that
+    would record a failure as a finding and let a foreign page through untranslated. With
+    ``required=False`` (a fragment inside text already judged) it returns "" with no alert: the
+    caller decides what an unknown language means for that fragment and warns once.
+    """
+    name, answer = _detect_name(markdown, grok, use_cache)
+    if name:
+        return name
+    if not required:
+        return ""
+    raise _undetected(answer)
 
 
 def split_markdown_chunks(
@@ -220,13 +347,10 @@ def translate_markdown(
     rejoined with blank lines. Proper nouns are rendered in conventional English
     forms per the prompt.
     """
-    system = get_system_prompt("translation")
+    system = get_system_prompt("translation") or ""
     out: List[str] = []
     chunks = split_markdown_chunks(markdown)
     for i, chunk in enumerate(chunks):
-        prompt = render_prompt(
-            "translation", source_language=source_language, markdown=chunk
-        )
         logger.info(
             "Translating chunk %d/%d (%d chars) from %s",
             i + 1,
@@ -234,15 +358,178 @@ def translate_markdown(
             len(chunk),
             source_language,
         )
-        translated = grok.chat_completion(
+        out.append(_translate_tracked(chunk, source_language, grok, system, use_cache))
+    return "\n\n".join(out)
+
+
+def _chunk_attempt_key(chunk: str) -> str:
+    """The held-item key of a chunk: the book (``BOOK_NAME``) + the chunk's text hash."""
+    digest = hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
+    return f"{os.environ.get('BOOK_NAME', '') or 'unknown'}/{digest}"
+
+
+def _translate_tracked(
+    chunk: str, language: str, grok, system: str, use_cache: bool
+) -> str:
+    """``_translate_chunk`` with the bounded-retry rule: a chunk rejected in
+    ``item_attempts.max_failed_runs`` runs is held for review (no more Grok calls until a person
+    releases it) and still raises :class:`TranslationRejected`, so the document stays deferred.
+    """
+    key = _chunk_attempt_key(chunk)
+    if item_attempts.is_held(_ATTEMPT_KIND, key):
+        logger.info("Translation chunk %s is held for review: not asked again", key)
+        raise TranslationRejected(
+            f"{len(chunk)}-char {language} chunk is held for review (failed repeatedly); "
+            f"release it with: python -m src.utils.item_attempts release {_ATTEMPT_KIND} {key}"
+        )
+    try:
+        answer = _translate_chunk(chunk, language, grok, system, use_cache, 0)
+    except TranslationRejected as e:
+        item_attempts.record_failure(
+            _ATTEMPT_KIND,
+            key,
+            str(e),
+            details={"book": key.split("/", 1)[0], "language": language},
+        )
+        raise
+    item_attempts.record_success(_ATTEMPT_KIND, key)
+    return answer
+
+
+def _has_method(grok, name: str) -> bool:
+    """True when ``grok`` really implements ``name`` (a bound method). A Mock invents every
+    attribute, but its invented ones are not methods, so it falls back to ``chat_completion``.
+    """
+    return inspect.ismethod(getattr(grok, name, None))
+
+
+def _ask(
+    grok, prompt, system, temperature, use_cache, accept=None
+) -> "tuple[str, Optional[str]]":
+    """One completion and its finish_reason (None when the client cannot say). A real
+    GrokClient caches the answer only when it was not cut off and ``accept`` approves it, so a
+    rejected answer is never persisted. A client without ``chat_completion_with_finish`` (a
+    fake) is asked through ``chat_completion``."""
+    if _has_method(grok, "chat_completion_with_finish"):
+        return grok.chat_completion_with_finish(
             prompt,
             system_prompt=system,
-            temperature=0.1,
+            temperature=temperature,
             use_cache=use_cache,
             cache_type="translation",
+            accept=accept,
         )
-        out.append((translated or "").strip())
-    return "\n\n".join(out)
+    return (
+        grok.chat_completion(
+            prompt,
+            system_prompt=system,
+            temperature=temperature,
+            use_cache=use_cache,
+            cache_type="translation",
+        ),
+        None,
+    )
+
+
+def _drop_rejected(grok, prompt, system, temperature, finish) -> None:
+    """Remove the cached copy of a rejected answer so a later run asks again. Needed only when
+    the answer came FROM the cache (finish ``cached``, written before this check existed) or
+    from a client that caches without ``accept`` (finish None); a live answer from
+    ``chat_completion_with_finish`` was never written. Batch mode keeps its cache."""
+    if finish not in ("cached", None) or getattr(grok, "batch_mode", False) is True:
+        return
+    if _has_method(grok, "discard_cached_completion"):
+        grok.discard_cached_completion(
+            prompt,
+            system_prompt=system,
+            temperature=temperature,
+            cache_type="translation",
+        )
+
+
+def _is_refusal(text: str, source: str) -> bool:
+    """A refusal opening AND (short against the source, or a short note about the task):
+    a long answer that merely starts "I cannot ..." is a translated letter."""
+    if not _REFUSAL.match(text):
+        return False
+    if len(text) < _REFUSAL_MAX_SHARE * len(source):
+        return True
+    return len(text) < _REFUSAL_NOTE_CHARS and bool(
+        _REFUSAL_TASK_WORDS.search(text[:200])
+    )
+
+
+def _rejection(answer: str, finish: Optional[str], source: str) -> str:
+    """Why ``answer`` is not a usable translation of ``source`` ("" when it is)."""
+    text = (answer or "").strip()
+    source = source.strip()
+    if not text:
+        return "empty answer"
+    if finish == "length":
+        return "cut off (finish_reason=length)"
+    if len(text) < _MIN_TRANSLATION_SHARE * len(source):
+        return f"too short ({len(text)} of {len(source)} source chars)"
+    if _is_refusal(text, source):
+        return "refusal"
+    return ""
+
+
+def _translate_chunk(
+    chunk: str, language: str, grok, system: str, use_cache: bool, depth: int
+) -> str:
+    """Translate one chunk, never accepting a bad answer. Rejected: ask once more (own cache
+    key, so it is cached when it passes), then translate the two halves (paragraph boundaries)
+    so 100% of the chunk is covered; a piece that still fails raises
+    :class:`TranslationRejected` after an alert."""
+    prompt = render_prompt("translation", source_language=language, markdown=chunk)
+    reason = ""
+    for attempt, temperature in enumerate((0.1, _RETRY_TEMPERATURE)):
+        answer, finish = _ask(
+            grok,
+            prompt,
+            system,
+            temperature,
+            use_cache,
+            accept=lambda a: not _rejection(a, None, chunk),
+        )
+        reason = _rejection(answer, finish, chunk)
+        if not reason:
+            return answer.strip()
+        logger.warning(
+            "Translation rejected (%s); %s",
+            reason,
+            "retrying" if not attempt else "splitting",
+        )
+        _drop_rejected(grok, prompt, system, temperature, finish)
+    halves = _halve(chunk) if depth < _MAX_SPLIT_DEPTH else None
+    if halves is None:
+        observe_error(
+            "translation",
+            "chunk_rejected",
+            note=f"Grok's translation was rejected ({reason}) after a retry and splitting "
+            f"to depth {depth}; the document is deferred (not promoted, NOT labelled English). "
+            "Check the chunk's text (OCR garbage? content filter?) and re-run the book.",
+            language=language,
+            chunk_chars=len(chunk),
+        )
+        raise TranslationRejected(f"{reason}: {len(chunk)}-char {language} chunk")
+    return "\n\n".join(
+        _translate_chunk(part, language, grok, system, use_cache, depth + 1)
+        for part in halves
+    )
+
+
+def _halve(text: str) -> Optional["tuple[str, str]"]:
+    """Two parts of ``text`` that join back to all of it: cut at the paragraph boundary
+    nearest the middle (else the line break nearest it). None when it cannot be cut."""
+    for pattern in (r"\n\s*\n", r"\n"):
+        cuts = [(m.start(), m.end()) for m in re.finditer(pattern, text.strip())]
+        if cuts:
+            body = text.strip()
+            start, end = min(cuts, key=lambda c: abs(c[0] - len(body) / 2))
+            if body[:start].strip() and body[end:].strip():
+                return body[:start], body[end:]
+    return None
 
 
 # --- Foreign passages inside an English page / section --------------------------------------
@@ -347,12 +634,30 @@ def _one_paragraph(text: str) -> str:
     return re.sub(r"\n\s*\n", "\n", (text or "").strip())
 
 
+def _warn_run_undetected(passage: str) -> None:
+    """One counted warning (keyed, not per passage) for a foreign-looking run whose language
+    Grok could not name; the run stays as written."""
+    observe_warn_counted(
+        "translation",
+        "embedded_run_undetected",
+        key=("embedded",),
+        note="A foreign-looking passage (inside an English page, or a short section) had no "
+        "determinable language: it was left as written / took its neighbour's language. If "
+        "these recur, spot-check the book's pages for real foreign text, or add the language "
+        "to _KNOWN_LANGUAGES.",
+        sample=passage.strip()[:60],
+    )
+
+
 def translate_embedded(
     markdown: str, grok, *, tag: str = "grok", use_cache: bool = True
 ) -> Tuple[str, List[str]]:
     """``markdown`` (judged English) with each foreign passage translated in place (marked);
     returns (text, the languages translated). No foreign-looking sentence: unchanged, no call.
-    A passage Grok calls English after all is left as it is."""
+    A passage Grok calls English after all, or names no known language for (a name, quote or
+    table inside an English page), is left as it is: the page's own language is already known,
+    so one unclear fragment must not defer the whole book (:func:`_warn_run_undetected`).
+    """
     out: List[str] = []
     languages: List[str] = []
     for block in re.split(r"(\n\s*\n)", markdown):
@@ -360,7 +665,10 @@ def translate_embedded(
         runs = [] if _NOTE_DEFINITION.match(block) else _foreign_runs(block)
         for start, end in runs:
             passage = block[start:end]
-            lang = detect_language(passage, grok, use_cache=use_cache)
+            lang = detect_language(passage, grok, use_cache=use_cache, required=False)
+            if not lang:
+                _warn_run_undetected(passage)
+                continue
             if is_english(lang):
                 continue
             english = _one_paragraph(
@@ -374,19 +682,57 @@ def translate_embedded(
     return "".join(out), list(dict.fromkeys(languages))
 
 
+_SHORT_SECTION_CHARS = 200  # below this a section is too little text to name a language
+
+
+def _inherit_short(names: List[Optional[str]]) -> List[str]:
+    """Fill the sections with no language (each too short to judge) from their neighbours: the
+    previous section's, or the first known one for leading gaps. Nothing known at all: the
+    document's language is undetermined, so it is deferred (:class:`LanguageUndetected`).
+    """
+    known = [n for n in names if n]
+    if not known:
+        raise _undetected("")
+    out: List[str] = []
+    prev = known[0]
+    for n in names:
+        prev = n or prev
+        out.append(prev)
+    return out
+
+
+def _section_names(blocks: List[str], grok, use_cache: bool) -> List[Optional[str]]:
+    """Each section's language (None for a short one that names none, with one warning);
+    a long section that names none raises :class:`LanguageUndetected`."""
+    names: List[Optional[str]] = []
+    for block in blocks:
+        name, answer = _detect_name(block, grok, use_cache)
+        if name is None:
+            if len(block.strip()) >= _SHORT_SECTION_CHARS:
+                raise _undetected(answer)
+            _warn_run_undetected(block)
+        names.append(name)
+    return names
+
+
 def _language_runs(
     markdown: str, grok, use_cache: bool
 ) -> "tuple[List[str], List[str]]":
     """(sections, their languages): the document's blocks in detection-sized sections (each at
     most ``_DETECT_SAMPLE_CHARS``, so every character is looked at), neighbouring sections of
-    one language merged - a translation request is one run of one language."""
+    one language merged - a translation request is one run of one language.
+
+    A section of at least ``_SHORT_SECTION_CHARS`` whose language cannot be named defers the
+    document (``LanguageUndetected``). A SHORT one (a tail fragment, a heading) is too little
+    text to judge, so it takes its neighbour's language, with one counted warning; only a
+    document with no determinable section at all defers."""
     blocks = split_markdown_chunks(markdown, max_chars=_DETECT_SAMPLE_CHARS) or [
         markdown
     ]
+    names = _section_names(blocks, grok, use_cache)
     sections: List[str] = []
     languages: List[str] = []
-    for block in blocks:
-        lang = detect_language(block, grok, use_cache=use_cache)
+    for block, lang in zip(blocks, _inherit_short(names)):
         lang = "English" if is_english(lang) else lang
         if languages and languages[-1] == lang:
             sections[-1] += "\n\n" + block
@@ -642,14 +988,13 @@ def normalize_pages_to_english(  # pylint: disable=too-many-locals
 # markdown and must normalize it to English BEFORE promote-to-parse, so the
 # English-centric Phase 1-3 stack never sees a non-English document. This adapter
 # is the single reuse point: config-gated, builds its own Grok client, picks
-# per-document vs per-page, and is FAIL-SAFE — disabled, English, or any error
-# returns the markdown unchanged (never block/garble a doc on a translation hiccup).
+# per-document vs per-page. Disabled or English returns the markdown unchanged; a FAILED
+# translation raises (the caller defers the document, never promotes foreign text).
 
 
 # --- Observability (fail-safe; never raises into the phase) ------------------
 # Canonical Phase-0 OBSERV: one greppable line per normalization decision.
-# Anti-swallow rule — the fail-safe 'unchanged on error' CONTRACT is preserved
-# (we still return the original markdown), but the error is LOUD, never silent.
+# Anti-swallow rule — an error is LOUD, never silent (and is re-raised by the adapter).
 def _observe_translation(lang: str, action: str, *, reason: str = "") -> None:
     """Emit ``OBSERV translation.normalized lang=<> action=<>``.
 
@@ -657,18 +1002,20 @@ def _observe_translation(lang: str, action: str, *, reason: str = "") -> None:
     ``disabled`` (a configured choice) are info; ``error`` and any unexpected
     action are LOUD. Fail-safe: never raises into the phase.
     """
-    try:
-        base = "OBSERV translation.normalized lang=%s action=%s" % (lang, action)
-        if reason:
-            base += " reason=%s" % (str(reason)[:200],)
-        if action in ("translated", "unchanged", "disabled"):
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks the phase  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    fields: Dict[str, Any] = {"lang": lang, "action": action}
+    if reason:
+        fields["reason"] = str(reason)[:200]
+    if action in ("translated", "unchanged", "disabled"):
+        observe_info("translation", "normalized", **fields)
+    else:
+        observe_warn_counted(
+            "translation",
+            "normalized",
+            key=(action,),
+            note="the document could not be normalised to English: check the 'reason' field "
+            "and the Grok translation settings, then re-run Phase 0 for it",
+            **fields,
+        )
 
 
 def translation_enabled(config: Optional[dict] = None) -> bool:
@@ -699,12 +1046,18 @@ def normalize_markdown_to_english(
     config: Optional[dict] = None,
 ) -> str:
     """Normalize produced markdown to English for ANY track. Returns the English
-    markdown (== input when disabled / already English / on any error).
+    markdown (== input when disabled / already English).
 
     per_page=True uses physical-page detection (Chandra multi-page OCR); False
     uses whole-document detection (a single converted/transcript document).
     English pages/docs pass through untouched; translated output carries the
-    inert provenance marker. Never raises.
+    inert provenance marker.
+
+    A FAILED translation raises (``TranslationRejected`` / ``LanguageUndetected`` / any other
+    error, after an alert): returning the foreign text would promote it into the English-only
+    Phase 1-3 stack. The caller must not write or promote the document and leaves it for the
+    next run. (A Grok funding / connectivity stop is a ``BaseException`` and passes through to
+    ``stop_cause.run_main``, which defers the book.)
     """
     if not markdown or not markdown.strip():
         return markdown
@@ -727,11 +1080,10 @@ def normalize_markdown_to_english(
         if per_page:
             return _normalize_per_page(markdown, grok, model_name)
         return _normalize_whole_doc(markdown, grok, model_name)
-    except Exception as e:  # noqa: BLE001 - fail-safe: keep original on any error
-        logger.warning("Translation normalization skipped (keeping original): %s", e)
-        # CONTRACT preserved (return original) but the error is LOUD, never silent.
+    except Exception as e:
+        logger.error("Translation normalization FAILED (document deferred): %s", e)
         _observe_translation("unknown", "error", reason=str(e))
-        return markdown
+        raise
 
 
 def _normalize_per_page(markdown: str, grok, model_name) -> str:

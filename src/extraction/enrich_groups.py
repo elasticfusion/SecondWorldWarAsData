@@ -1,28 +1,23 @@
 """Enrich people_groups with external data (Wikipedia/Grokipedia)."""
 
+import copy
 import json
 import logging
 from pathlib import Path
 from typing import Optional
 
+from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
-from src.schemas import inject_metadata
-
-
-def _today():
-    from datetime import datetime, timezone
-
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
-def _should_re_search(data: dict) -> bool:
-    """Check if a not_found entity should be re-searched based on age."""
-    from src.enrichment.enrichment_gate import should_re_search
-
-    return should_re_search(data)
-
-
-from src.utils.file_lock import write_json_with_lock
+from src.utils.record_delta import persist_delta
+from src.utils.clock import utc_today_iso
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_info,
+    observe_warn_counted,
+)
+from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
 
@@ -104,15 +99,15 @@ def _build_enrichment_query(data: dict) -> tuple[str, str]:
     Falls back to the plain name when no disambiguators are available.
     """
     name = data.get("name") or data.get("group_name") or ""
-    try:
-        from src.dedup.unit_key import resolve_nickname
+    from src.dedup.unit_key import NicknameTableError, resolve_nickname
 
+    try:
         canonical = resolve_nickname(name) or name
+    except NicknameTableError:
+        raise  # the table is required: the step must hold, not guess a name
     except Exception:
         canonical = name
-    nat = (
-        (data.get("nationality") or data.get("country_of_origin") or "").strip().upper()
-    )
+    nat = _text(data.get("nationality") or data.get("country_of_origin")).upper()
     country = _COUNTRY_NAME.get(nat)
     query = canonical
     if country and country.lower() not in canonical.lower():
@@ -120,13 +115,27 @@ def _build_enrichment_query(data: dict) -> tuple[str, str]:
     return query, canonical
 
 
+def _text(value) -> str:
+    """A stripped string, or "" for anything that is not a string (a dict/list/None from a
+    hand-edited or LLM-written record must not raise)."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _canonical_nat(raw) -> str:
+    """Canonical nationality code ("UK"/"United Kingdom"/"GBR" all -> "GBR"), reusing the award
+    registry's normaliser; an unrecognised value falls back to its upper-cased text."""
+    from src.enrichment.award_sources import canonical_nationality
+
+    text = _text(raw)
+    return canonical_nationality(text) or text.upper()
+
+
 def _nationality_contradiction(data: dict, enrich: dict) -> Optional[str]:
-    """Return a reason string if record + enrichment nationalities are BOTH known and differ,
-    else None (unknown on either side is permissive)."""
-    rec_nat = (
-        (data.get("nationality") or data.get("country_of_origin") or "").strip().upper()
-    )
-    got_nat = (enrich.get("nationality") or "").strip().upper()
+    """Return a reason string if record + enrichment nationalities are BOTH known and differ
+    (after normalising spellings, so GBR == UK), else None (unknown on either side is
+    permissive)."""
+    rec_nat = _canonical_nat(data.get("nationality") or data.get("country_of_origin"))
+    got_nat = _canonical_nat(enrich.get("nationality"))
     if rec_nat and got_nat and rec_nat != got_nat:
         return f"nationality contradiction (record {rec_nat} vs enrichment {got_nat})"
     return None
@@ -135,8 +144,8 @@ def _nationality_contradiction(data: dict, enrich: dict) -> Optional[str]:
 def _echelon_contradiction(data: dict, enrich: dict) -> Optional[str]:
     """Return a reason string if record echelon/hierarchy + enrichment unit_type are BOTH known
     and differ, else None (unknown on either side is permissive)."""
-    rec_ech = (data.get("military_hierarchy") or "").strip().lower()
-    got_ech = (enrich.get("unit_type") or "").strip().lower()
+    rec_ech = _text(data.get("military_hierarchy")).lower()
+    got_ech = _text(enrich.get("unit_type")).lower()
     if rec_ech and got_ech and rec_ech != got_ech:
         return f"echelon contradiction (record {rec_ech} vs enrichment {got_ech})"
     return None
@@ -158,24 +167,13 @@ def _enrichment_agrees(data: dict, enrich: dict) -> tuple[bool, str]:
     return True, "agrees"
 
 
-def _infer_alliance(data, enrich):
-    """Set alliance_membership from nationality if not already set."""
-    nat = enrich.get("nationality", "")
-    if nat and not data.get("alliance_membership"):
-        alliance = _ALLIANCE_MAP.get(nat)
-        if alliance:
-            data["alliance_membership"] = [alliance]
-
-
-def _promote_enrichment(data):
-    """Promote enrichment_data fields to spec-level top-level fields."""
-    enrich = data.get("enrichment_data")
-    if not enrich or not isinstance(enrich, dict):
-        return
-
+def _promoted(enrich: dict) -> dict:
+    """The top-level fields an enrichment fills (only where empty): ONE mapping for the promotion
+    and for undoing it (``reset_book_prior``)."""
     # unit_type is the hierarchy (division, corps, etc.) — group_type is the spec enum
     unit_type = enrich.get("unit_type")
-    mapping = {
+    nat = enrich.get("nationality")
+    return {
         "group_type": "military_unit" if unit_type else None,
         "country_of_origin": enrich.get("nationality"),
         "description": enrich.get("description"),
@@ -184,13 +182,100 @@ def _promote_enrichment(data):
         "common_name": enrich.get("full_name"),
         "sub_organizations": enrich.get("sub_organizations"),
         "member_countries": enrich.get("member_countries"),
+        "alliance_membership": (
+            [_ALLIANCE_MAP[nat]]
+            if isinstance(nat, str) and nat in _ALLIANCE_MAP
+            else None
+        ),
     }
 
-    for key, value in mapping.items():
+
+_ENRICHMENT_STAMPS = (
+    "enrichment_data",
+    "enrichment_status",
+    "enrichment_ambiguity_reason",
+    "last_enrichment_search",
+)
+
+
+# never undone by reset_book_prior: always "military_unit" for a unit, whoever set it
+_KEPT_ON_RESET = frozenset({"group_type"})
+
+
+def reset_book_prior(data: dict, file_name: str = "") -> bool:
+    """A nationality taken from the source book's title (removed 2026-12-03) is dropped, with the
+    enrichment looked up under it (its query carried that country) and the fields that enrichment
+    filled, so Grok judges the unit from its text and it is enriched again. A field is undone only
+    when it still equals the enrichment's value and has no provenance of its own (``group_type`` is
+    never undone); the enrichment refills what was right. True when the record changed.
+    """
+    from src.extraction.group_source_recheck import from_book_prior
+
+    if not from_book_prior(data):
+        return False
+    data.pop("nationality", None)
+    provenance = data["_provenance"]
+    provenance.pop("nationality", None)
+    dropped = []
+    enrich = data.get("enrichment_data")
+    if isinstance(enrich, dict):
+        for key, value in _promoted(enrich).items():
+            if key in _KEPT_ON_RESET or key in provenance:
+                continue
+            if value and data.get(key) == value:
+                data.pop(key, None)
+                dropped.append(key)
+    for key in _ENRICHMENT_STAMPS:
+        data.pop(key, None)
+    observe(
+        "groups",
+        "book_prior_reset",
+        status="ok",
+        file=scrub(str(file_name))[:80],
+        dropped=(",".join(dropped) or "-"),
+        note=(
+            "a nationality taken from the source book's title was dropped with the "
+            "enrichment looked up under it; Grok re-judges the unit"
+        ),
+    )
+    return True
+
+
+def _commit_group(group_file: Path, base: dict, data: dict) -> bool:
+    """Save only what this step changed in ``data`` (vs ``base``, the snapshot it started from)
+    into the record on disk, re-read under the lock, so a concurrent writer's fields survive the
+    Grok call between the read and this write. False = not written (the guard alerts).
+    """
+    return persist_delta(
+        group_file, base, data, "people_groups", entity="people_groups"
+    )
+
+
+def _saved_book_prior_reset(data: dict, group_file: Path) -> None:
+    """Reset a book-prior record and save it at once, so the wrong nationality leaves the stored
+    record even when the enrichment that follows fails or is not reached this run."""
+    base = copy.deepcopy(data)
+    if not reset_book_prior(data, group_file.name):
+        return
+    if not _commit_group(group_file, base, data):
+        observe_error(
+            "groups",
+            "book_prior_reset_not_saved",
+            file=scrub(group_file.name)[:80],
+            note="the reset of a book-title nationality was refused by the schema guard, so the "
+            "stored record still carries it; check the record against the people_groups schema",
+        )
+
+
+def _promote_enrichment(data):
+    """Promote enrichment_data fields to spec-level top-level fields."""
+    enrich = data.get("enrichment_data")
+    if not enrich or not isinstance(enrich, dict):
+        return
+
+    for key, value in _promoted(enrich).items():
         if value and not data.get(key):
             data[key] = value
-
-    _infer_alliance(data, enrich)
 
     if not data.get("source_language"):
         data["source_language"] = "English"
@@ -211,6 +296,8 @@ def _maybe_source_recheck(data, grok_client) -> None:
         n = recheck_group_from_source(data, grok_client)
         if n:
             logger.info("  ✓ Source-recheck recovered %d critical field(s)", n)
+    except BatchModeCollecting:
+        raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - never block enrichment
         logger.warning("source-recheck skipped: %s", e)
 
@@ -223,29 +310,61 @@ def _load_enrichable_group(group_file: Path):
         with open(group_file, encoding="utf-8") as f:
             data = json.load(f)
     except Exception as e:  # noqa: BLE001
-        logger.debug("Failed to load %s: %s", group_file.name, e)
+        observe_warn_counted(
+            "groups",
+            "enrich_group_unreadable",
+            key=(type(e).__name__,),
+            note="a people_group file could not be read or parsed, so it was not enriched; "
+            "fix or restore the file and re-run group enrichment",
+            file=scrub(group_file.name)[:80],
+            err=type(e).__name__,
+        )
+        return None
+    if not isinstance(data, dict):
+        observe_warn_counted(
+            "groups",
+            "enrich_group_not_object",
+            key=(type(data).__name__,),
+            note="a people_group file is not a JSON object, so it was not enriched; "
+            "fix the file and re-run group enrichment",
+            file=scrub(group_file.name)[:80],
+        )
         return None
     name = data.get("name") or data.get("group_name") or ""
     if not name:
-        logger.info("OBSERV groups.enrich_skip_no_name file=%s", group_file.name)
+        observe(
+            "groups",
+            "enrich_skip_no_name",
+            status="ok",
+            file=group_file.name,
+        )
         return None
+    # before the skips: an enriched record is reset too
+    _saved_book_prior_reset(data, group_file)
     if data.get("enrichment_data"):
         logger.debug("Already enriched: %s", name)
         return None
-    if data.get("enrichment_status") == "not_found":
-        if not _should_re_search(data):
-            logger.debug("Previously searched, not found: %s", name)
+    status = data.get("enrichment_status")
+    if status in ("not_found", "ambiguous"):
+        # ambiguous is gated like not_found: re-sent to Grok only once the stamp is stale
+        if not should_re_search(data):
+            logger.debug("Previously searched (%s): %s", status, name)
             return None
-        logger.info("Re-searching (stale not_found): %s", name)
+        logger.info("Re-searching (stale %s): %s", status, name)
     return data, name
 
 
-def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
-    """Enrich a single people_group file. Returns True if enriched."""
-    loaded = _load_enrichable_group(group_file)
+def enrich_group(group_file: Path, grok_client: GrokClient, loaded=None) -> bool:
+    """Enrich a single people_group file. Returns True if enriched. ``loaded`` is the
+    ``_load_enrichable_group`` result when the caller already read the file (read once).
+    """
+    loaded = loaded or _load_enrichable_group(group_file)
     if loaded is None:
         return False
     data, name = loaded
+    base = copy.deepcopy(
+        data
+    )  # what is on disk now; the final write applies only the diff
 
     logger.info("Enriching: %s", name)
     _maybe_source_recheck(data, grok_client)
@@ -263,7 +382,7 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
             cache_type="group_enrichment",
         )
     except BatchModeCollecting:
-        return False
+        raise  # queued for the batch: not an answer; the pass is repeated on the answer
     except Exception as e:
         # M3: a transient error is NOT a clean negative — do NOT stamp not_found
         # (that suppresses retries for the whole re-search window). Leave the
@@ -273,10 +392,9 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
 
     if not isinstance(enrichment, dict):
         data["enrichment_status"] = "not_found"
-        data["last_enrichment_search"] = _today()
-        inject_metadata(data, entity="people_groups")
-        write_json_with_lock(group_file, data, entity="people_groups")
-        return False
+        data["last_enrichment_search"] = utc_today_iso()
+        _commit_group(group_file, base, data)  # a refusal is alerted by the guard
+        return False  # not_found is no enrichment either way
 
     # Wrong-article GUARD: if the returned enrichment CONTRADICTS the record's known
     # nationality/echelon, it is almost certainly a mis-resolved disambiguation (wrong
@@ -284,24 +402,68 @@ def enrich_group(group_file: Path, grok_client: GrokClient) -> bool:
     ok, reason = _enrichment_agrees(data, enrichment)
     if not ok:
         logger.warning("  ⚠ Enrichment rejected for %s — %s", name, reason)
+        observe_warn_counted(
+            "groups",
+            "enrichment_rejected",
+            key=(reason.split(" (")[0],),
+            note="the looked-up article contradicts the record, so it was not applied and the "
+            "group is marked ambiguous (retried after the re-search window); check the record's "
+            "nationality/echelon and the unit name",
+            group=scrub(name)[:80],
+            reason=reason[:120],
+        )
         data["enrichment_status"] = "ambiguous"
         data["enrichment_ambiguity_reason"] = reason
-        data["last_enrichment_search"] = _today()
-        inject_metadata(data, entity="people_groups")
-        write_json_with_lock(group_file, data, entity="people_groups")
+        data["last_enrichment_search"] = utc_today_iso()
+        _commit_group(group_file, base, data)
         return False
 
-    _apply_group_enrichment(data, enrichment, group_file, name)
-    return True
+    return _apply_group_enrichment(data, enrichment, group_file, name, base)
+
+
+def _stamp_group_source(enrichment: dict, name: str) -> None:
+    """Stamp the enrichment's provenance + the OBSERV line (never blocks the write)."""
+    # Provenance: stamp the SOURCE of these derived facts so a historian can cite them (owner
+    # 2026-10-19 — enrichment_data was previously unsourced). The group enrichment is produced by
+    # the Grok model (cache_type=group_enrichment), grounded on its WWII/Grokipedia knowledge.
+    try:
+
+        if isinstance(enrichment, dict) and "_source" not in enrichment:
+            enrichment["_source"] = {
+                "type": "grok",
+                "query": name,
+                "retrieved_at": utc_today_iso(),
+            }
+        observe_info(
+            "enrich",
+            "persisted",
+            entity="people_group",
+            name=name,
+            source="grok",
+            fields=(
+                len([k for k in enrichment if not k.startswith("_")])
+                if isinstance(enrichment, dict)
+                else 0
+            ),
+        )
+    except Exception:  # noqa: BLE001 - attribution/OBSERV must never block the write
+        pass
 
 
 def _apply_group_enrichment(
-    data: dict, enrichment: dict, group_file: Path, name: str
-) -> None:
+    data: dict,
+    enrichment: dict,
+    group_file: Path,
+    name: str,
+    base: Optional[dict] = None,
+) -> bool:
     """Apply group enrichment with a DIFF guard: if byte-identical to what we already
     hold, refresh only the staleness stamp (limit updates); else rewrite + promote.
     Groups previously overwrote enrichment_data unconditionally on every re-search.
-    (The wrong-article guard already ran in enrich_group.)"""
+    (The wrong-article guard already ran in enrich_group.) ``base`` is the snapshot ``data`` was
+    read as; only the fields changed since are written, onto the record re-read under the lock.
+    Returns True iff the record was written (a guard refusal is alerted centrally, not counted).
+    """
     from src.enrichment.enrichment_gate import diff_enrichment
 
     # Compare only the real facts — exclude the "_source" provenance meta so a stored record
@@ -319,42 +481,22 @@ def _apply_group_enrichment(
         {"enrichment_data": _facts_only(enrichment)},
     )
     data["enrichment_status"] = "enriched"
-    data["last_enrichment_search"] = _today()
+    data["last_enrichment_search"] = utc_today_iso()
     if not data.get("group_name") and data.get("name"):
         data["group_name"] = data["name"]  # alias of name per spec
+    base = {} if base is None else base
     if unchanged:
-        inject_metadata(data, entity="people_groups")
-        write_json_with_lock(group_file, data, entity="people_groups")
-        logger.debug("  = Enrichment unchanged for %s (stamp refreshed only)", name)
-        return
+        saved = _commit_group(group_file, base, data)
+        if saved:
+            logger.debug("  = Enrichment unchanged for %s (stamp refreshed only)", name)
+        return saved
     data["enrichment_data"] = enrichment
-    # Provenance: stamp the SOURCE of these derived facts so a historian can cite them (owner
-    # 2026-10-19 — enrichment_data was previously unsourced). The group enrichment is produced by
-    # the Grok model (cache_type=group_enrichment), grounded on its WWII/Grokipedia knowledge.
-    try:
-        from datetime import datetime, timezone
-
-        if isinstance(enrichment, dict) and "_source" not in enrichment:
-            enrichment["_source"] = {
-                "type": "grok",
-                "query": name,
-                "retrieved_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            }
-        logger.info(
-            "OBSERV enrich.persisted entity=people_group name=%s source=grok fields=%d",
-            name,
-            (
-                len([k for k in enrichment if not k.startswith("_")])
-                if isinstance(enrichment, dict)
-                else 0
-            ),
-        )
-    except Exception:  # noqa: BLE001 - attribution/OBSERV must never block the write
-        pass
+    _stamp_group_source(enrichment, name)
     _promote_enrichment(data)
-    inject_metadata(data, entity="people_groups")
-    write_json_with_lock(group_file, data, entity="people_groups")
+    if not _commit_group(group_file, base, data):
+        return False
     logger.info("  ✓ Enriched %s", name)
+    return True
 
 
 def _collect_group_enrichments(futures, total: int) -> int:
@@ -363,6 +505,31 @@ def _collect_group_enrichments(futures, total: int) -> int:
     from src.extraction._entity_common import drain_enrichment_futures
 
     return drain_enrichment_futures(futures, total, "group")
+
+
+def _report_group_summary(total: int, needed: int, enriched: int) -> None:
+    """Canonical coverage rollup + anomaly, gated on how many files actually NEEDED enrichment."""
+    # Canonical coverage rollup + anomaly. Gate the anomaly on how many files actually NEEDED
+    # enrichment (not already-enriched / fresh-not_found) so a benign re-run of an already-enriched
+    # corpus — where every enrich_group returns False legitimately — does NOT raise a false anomaly.
+    observe(
+        "groups",
+        "summary",
+        status="ok",
+        total=total,
+        needed=needed,
+        enriched=enriched,
+        skipped=(total - enriched),
+    )
+    if needed > 0 and enriched == 0:
+        observe_anomaly(
+            "groups",
+            "zero_enriched",
+            needed=needed,
+            enriched=0,
+            note="no enrichable group was enriched; Grok or Wikipedia enrichment is failing or "
+            "unreachable. Check their logs and re-run group enrichment",
+        )
 
 
 def enrich_all_groups(
@@ -379,6 +546,12 @@ def enrich_all_groups(
         logger.error("Directory not found: %s", groups_dir)
         return 0
 
+    # Fail the step up front: a NicknameTableError raised inside a worker would be swallowed by
+    # drain_enrichment_futures (one failure must not abort the drain) and the step would pass.
+    from src.extraction.group_resolver import require_nickname_table
+
+    require_nickname_table()
+
     group_files = [f for f in groups_dir.glob("*.json") if f.name not in SKIP_FILES]
 
     if max_groups:
@@ -389,29 +562,18 @@ def enrich_all_groups(
     total = len(group_files)
     # Snapshot how many groups NEED enrichment BEFORE the loop — _load_enrichable_group returns None
     # for a just-enriched record, so counting it AFTER the loop always yields ~0 (misleading summary).
-    needed = sum(1 for gf in group_files if _load_enrichable_group(gf) is not None)
+    loaded = {gf: _load_enrichable_group(gf) for gf in group_files}
+    todo = [gf for gf in group_files if loaded[gf] is not None]
+    needed = len(todo)
 
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(enrich_group, gf, grok_client): gf for gf in group_files}
-        enriched = _collect_group_enrichments(futures, total)
+        futures = {
+            pool.submit(enrich_group, gf, grok_client, loaded[gf]): gf for gf in todo
+        }
+        enriched = _collect_group_enrichments(futures, needed)
 
     logger.info("Group enrichment complete: %d/%d enriched", enriched, len(group_files))
-    # Canonical coverage rollup + anomaly. Gate the anomaly on how many files actually NEEDED
-    # enrichment (not already-enriched / fresh-not_found) so a benign re-run of an already-enriched
-    # corpus — where every enrich_group returns False legitimately — does NOT raise a false anomaly.
-    logger.info(
-        "OBSERV groups.summary total=%d needed=%d enriched=%d skipped=%d",
-        total,
-        needed,
-        enriched,
-        total - enriched,
-    )
-    if needed > 0 and enriched == 0:
-        logger.warning(
-            "OBSERV groups.anomaly 0-of-%d enrichable groups enriched "
-            "(Grok/Wikipedia enrichment failed/unreachable?)",
-            needed,
-        )
+    _report_group_summary(total, needed, enriched)
     return enriched

@@ -18,8 +18,9 @@ Validation rules:
 """
 
 import re
-from datetime import date
 from typing import Any, Dict, Optional
+
+from src.utils.clock import utc_today_iso
 
 # ---------------------------------------------------------------------------
 # Per-entity schema versions, CENTRALLY MANAGED.
@@ -34,24 +35,30 @@ from typing import Any, Dict, Optional
 #     fingerprint. NO reprocessing: existing records remain valid (the consistency test
 #     confirms it).
 #   • BREAKING change (new REQUIRED field, removed/renamed field, tightened type) -> bump
-#     that entity AND either register_upgrade(old,new) or run a TARGETED reprocess of that
+#     that entity AND either declare it breaking in version_steps (the upgrade release does it) or run
+#     a TARGETED reprocess of that
 #     one entity. Never a global reprocess; other entities are untouched.
+#   • Either way, declare the step in src/schemas/version_steps.py (forward / breaking): merges and
+#     updates bring older records forward through it (schema_contract.bring_forward).
 # ---------------------------------------------------------------------------
+# 2026-12-01 every entity +1 (review fix 4): the shared ULID_PATTERN is tightened (first character
+# 0-7, no trailing newline). Every id ulid-py or deterministic_ids makes already matches it, so the
+# step is FORWARD; a stored record with a malformed id now reads "invalid" (it was always wrong).
 ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
-    "events": "2.25",
-    "dates": "2.25",
-    "places": "2.30",
-    "people": "2.27",
-    "people_groups": "2.29",
-    "equipment": "2.30",
-    "weather": "2.25",
-    "logistics": "2.25",
-    "casualties": "2.27",
-    "maps": "2.26",
-    "map_features": "2.24",
-    "bibliography": "2.29",
-    "images": "2.28",
-    "source_section": "2.26",
+    "events": "2.26",
+    "dates": "2.27",
+    "places": "2.34",
+    "people": "2.31",  # 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID
+    "people_groups": "2.32",
+    "equipment": "2.32",
+    "weather": "2.29",  # 2.28 quote_status/window on unquoted observations; 2.29 mention Sub_eventID
+    "logistics": "2.26",
+    "casualties": "2.28",
+    "maps": "2.32",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict; 2.32 features_truncated
+    "map_features": "2.27",  # 2.27 provenance.features_truncated/features_dropped
+    "bibliography": "2.39",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID
+    "images": "2.30",
+    "source_section": "2.27",
 }
 
 
@@ -77,10 +84,24 @@ def entity_version(entity: Optional[str]) -> str:
 SCHEMA_VERSION = max(ENTITY_SCHEMA_VERSIONS.values(), key=_version_tuple)
 
 # Shared patterns
-ULID_PATTERN = "^[0-9A-HJKMNP-TV-Z]{26}$"
+# A ULID: 26 Crockford base32 characters encoding 128 bits, so the FIRST character is 0-7 (a
+# higher one overflows 128 bits and ``ulid.from_str`` rejects it). ``ULID_CHARS`` / ``ULID_BODY``
+# are for composite patterns (an S3 key, a "rg<n>-<ULID>" id) - never re-type the class.
+ULID_CHARS = "[0-9A-HJKMNP-TV-Z]"
+ULID_BODY = f"[0-7]{ULID_CHARS}{{25}}"
+# Anchored with ``(?![\s\S])`` (nothing follows), not ``$``: Python's ``$`` also matches before a
+# trailing newline, and jsonschema applies ``pattern`` with ``re.search``, so "<ULID>\n" passed
+# every check and could reach a file name. The lookahead means "end of string" in Python and in
+# ECMA-262 (the JSON Schema regex dialect) alike.
+ULID_PATTERN = rf"^{ULID_BODY}(?![\s\S])"
 # The single compiled form of ULID_PATTERN — import this instead of re-compiling the literal
 # (one source of truth for every runtime ULID check across the project).
 ULID_REGEX = re.compile(ULID_PATTERN)
+
+
+def is_ulid(value: Any) -> bool:
+    """True for a well-formed ULID string (the ONE runtime ULID check)."""
+    return isinstance(value, str) and ULID_REGEX.match(value) is not None
 
 
 def strip_unmodeled_keys(
@@ -136,7 +157,7 @@ def inject_metadata(
     per-entity version; when omitted, falls back to the max version (safe default — write
     paths thread the entity in incrementally)."""
     data["_schema_version"] = entity_version(entity)
-    data["_last_updated"] = date.today().isoformat()
+    data["_last_updated"] = utc_today_iso()
     return data
 
 
@@ -187,11 +208,13 @@ EVENT_MENTIONS_SCHEMA = {
         "type": "object",
         "properties": {
             "EventID": ulid_field(),
-            # Nullable: a mention may be DOWN-BOUND to event level (Sub-eventID blanked) when a
+            # Nullable: a mention may be DOWN-BOUND to event level (Sub_eventID blanked) when a
             # stale sub-event ref is repaired against re-extracted events — the valid EventID is
-            # kept, the unresolvable Sub-eventID becomes null (mirrors the per-entity inline
-            # event_mention schemas, which already allow null here).
-            "Sub-eventID": ulid_field(nullable=True),
+            # kept, the unresolvable Sub_eventID becomes null (mirrors the per-entity inline
+            # event_mention schemas, which already allow null here). ONE spelling in every
+            # entity's event_mentions: ``Sub_eventID`` (people 2.31 / weather 2.29 renamed the
+            # old ``Sub-eventID``; version_steps.rename_mention_sub_event brings stored ones).
+            "Sub_eventID": ulid_field(nullable=True),
             "book": {"type": ["string", "null"]},
             "chapter": {"type": ["string", "null"]},
             # Fields the extractors actually emit on a mention (previously accepted only
@@ -200,6 +223,7 @@ EVENT_MENTIONS_SCHEMA = {
             "MentionID": ulid_field(nullable=True),
             "Event_Name": {"type": ["string", "null"]},
             "Sub-event_Name": {"type": ["string", "null"]},
+            "Sub_event_Name": {"type": ["string", "null"]},
             "author": {"type": ["string", "null"]},
             "series": {"type": ["string", "null"]},
             "date": {"type": ["string", "null"]},
@@ -210,3 +234,53 @@ EVENT_MENTIONS_SCHEMA = {
         },
     },
 }
+
+
+# What a map shows (Grok vision), linked to the entity records it names (D23, owner 2026-12-01).
+MAP_FEATURE_KINDS = [
+    "place",
+    "unit_position",
+    "unit_boundary",
+    "route",
+    "movement",
+    "fortification",
+    "river",
+    "road",
+    "railroad",
+    "elevation",
+    "front_line",
+    "area",
+]
+
+# A place, unit (people_group) or date record's link BACK to a map feature that shows it. Added to
+# places 2.32, people_groups 2.31 and dates 2.26. Unioned by (MapID, MapFeatureID) on a merge.
+MAP_MENTION_ITEM = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["MapID", "MapFeatureID"],
+    "properties": {
+        "MapID": {"type": "string", "pattern": ULID_PATTERN},
+        "MapFeatureID": {"type": "string", "pattern": ULID_PATTERN},
+        "feature_kind": {
+            "type": ["string", "null"],
+            "enum": MAP_FEATURE_KINDS + [None],
+        },
+        "original_label": {"type": ["string", "null"]},
+        "confidence": {"type": ["number", "null"]},
+        "date_text": {"type": ["string", "null"]},
+        # what the feature ties together, so each record says it in full: on a place, the unit
+        # shown there and when; on a unit, the places (a movement's in order) and when; on a date,
+        # the unit and the places. ``sequence`` is the place's position along a movement or line.
+        "GroupID": {"type": ["string", "null"], "pattern": ULID_PATTERN},
+        "PlaceIDs": {
+            "type": ["array", "null"],
+            "items": {"type": "string", "pattern": ULID_PATTERN},
+        },
+        "DateIDs": {
+            "type": ["array", "null"],
+            "items": {"type": "string", "pattern": ULID_PATTERN},
+        },
+        "sequence": {"type": ["integer", "null"]},
+    },
+}
+MAP_MENTIONS_FIELD = {"type": ["array", "null"], "items": MAP_MENTION_ITEM}

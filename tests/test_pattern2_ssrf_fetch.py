@@ -141,7 +141,7 @@ def test_safe_get_pins_connection_to_vetted_ip(monkeypatch):
     Assert the URL handed to the transport uses the vetted IP as host + sends the real Host header.
     """
     monkeypatch.setattr(
-        "src.utils.url_hygiene.resolved_host_is_safe", lambda host: ["93.184.216.34"]
+        "src.utils.url_hygiene.resolve_host", lambda host: (["93.184.216.34"], "ok")
     )
     captured = {}
 
@@ -244,7 +244,8 @@ def test_clean_url_rejects_hex_and_mixed_radix_loopback():
 
 def test_safe_get_caps_compressed_body_gzip_bomb(monkeypatch):
     """A small highly-compressing body (huge resp.raw.tell()) must bail on the COMPRESSED cap, not
-    only after decompressing to max_bytes."""
+    only after decompressing to max_bytes - and is no body at all (review fix 2026-12-01: half a
+    page is never handed to a caller as the page)."""
     monkeypatch.setattr(
         "src.utils.url_hygiene.resolved_host_is_safe", lambda host: ["93.184.216.34"]
     )
@@ -256,8 +257,7 @@ def test_safe_get_caps_compressed_body_gzip_bomb(monkeypatch):
     resp.raw.tell = lambda: 99_999_999  # far over the cap
     with mock.patch("requests.Session.get", return_value=resp):
         out = safe_get("https://ex.org/p", max_bytes=1500)
-        assert out is not None
-        assert len(out._content) <= 200  # bailed early on the compressed cap
+        assert out is None  # bailed early on the compressed cap: a failed fetch
 
 
 def test_clean_url_rejects_unicode_homograph_loopback():

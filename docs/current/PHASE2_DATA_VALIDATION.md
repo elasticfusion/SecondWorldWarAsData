@@ -132,7 +132,7 @@ Phase-2 already logs these; the validator asserts thresholds:
 
 1. **Exit code:** the validator exits non-zero on any **A-level** failure (schema/version/traceback/
    enrichment-anomaly) → fails the pipeline step / CI.
-2. **Explicit summary line:** `OBSERV phase2.validation result=FAIL checks=N failed=M` with a
+2. **Explicit summary line:** `OBSERV phase2.validation result=FAIL schema_files_checked=N failures=M warnings=W` (`scripts/_validate_common.py`; Phase 3 prints `phase3.validation` the same way) with a
    per-check breakdown; `result=PASS` only when all A-checks pass.
 3. **SNS data-quality alert:** reuse the existing `validation_stats` systematic-failure alert channel
    (`validation_stats._alert_systematic`) so a FAIL pages the operator. Not implemented for validate_phase2 FAIL.

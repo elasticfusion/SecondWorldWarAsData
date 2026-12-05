@@ -45,6 +45,7 @@ from src.ingestion.paddle_structure import (
     RecoveredTable,
     is_available,
 )
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -157,12 +158,14 @@ def recover_page_tables(
                 pdf_path,
                 exc,
             )
-            logger.warning(
-                "OBSERV table_recovery.degraded reason=render_failed page=%s "
-                "spans=%d detail=%s",
-                page_number,
-                len(spans),
-                str(exc)[:120],
+            observe(
+                "table_recovery",
+                "degraded",
+                status="warn",
+                reason="render_failed",
+                page=page_number,
+                spans=len(spans),
+                detail=str(exc)[:120],
             )
             return PageTableRecovery(
                 routed=False,

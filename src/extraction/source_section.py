@@ -12,17 +12,17 @@ sub-event signal). The operation derivation + Grok/Wiki fetch (also Phase 2) are
 subsequent increments.
 """
 
+import copy
+import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import logging
-from datetime import date
-
-import ulid
-
 from src.grok_client import for_chapter_book
 from src.schemas import entity_version, inject_metadata
+from src.utils.clock import utc_today_iso
 from src.utils.file_lock import write_json_with_lock
+from src.utils.ids import new_ulid
+from src.utils.observe import observe, observe_warn
 
 # This module is the contract writer for the source_section entity: the version of the
 # schema it targets must equal the entity's current version (enforced by the target guard).
@@ -60,7 +60,7 @@ def build_source_section(
     if not event_id:
         return None
     record = {
-        "SourceSectionID": str(ulid.new()),
+        "SourceSectionID": new_ulid(),
         "section_title": _coerce_section_title(event_data.get("Chapter")),
         "section_summary": None,  # synthesized with the operation label in the LLM pass
         "source": source,
@@ -238,24 +238,45 @@ def derive_summary_and_operation(
     return True
 
 
+def _merge_articles(record: Dict[str, Any], articles: list) -> None:
+    """Append ``articles`` to ``record['reference_articles']``, skipping a (source, url) already there."""
+    existing = list(record.get("reference_articles") or [])
+    seen = {(a.get("source"), a.get("url")) for a in existing if isinstance(a, dict)}
+    existing += [a for a in articles if (a.get("source"), a.get("url")) not in seen]
+    record["reference_articles"] = existing
+
+
 def fetch_section_articles(record: Dict[str, Any]) -> bool:
     """When an operation is present, fetch Grokipedia + Wikipedia articles as additive
-    reference material (text + inline references). Gated on wikipedia_checked_at (stamped even
-    on a miss, so it is never re-fetched). Mutates the record IN PLACE; returns True if it ran
-    the fetch step (whether or not articles were found)."""
+    reference material (text + inline references). Gated on wikipedia_checked_at, which is stamped
+    ONLY when the lookup answered (articles found, or a genuine miss, or no operation to look up):
+    a transient failure leaves it unstamped so the next run retries (deferred, never dropped).
+    Mutates the record IN PLACE; returns True if the record changed."""
     if record.get("wikipedia_checked_at"):
         return False
     operation = record.get("operation")
-    # Stamp the gate marker up front so a miss (or no-operation) is never re-attempted.
-    record["wikipedia_checked_at"] = date.today().isoformat()
-    if not operation:
-        return True
-    from src.extraction.source_section_articles import fetch_reference_articles
+    if operation:
+        from src.extraction.source_section_articles import (
+            fetch_reference_articles_status,
+        )
 
-    articles = fetch_reference_articles(operation)
-    if articles:
-        existing = record.get("reference_articles") or []
-        record["reference_articles"] = existing + articles
+        articles, transient = fetch_reference_articles_status(operation)
+        if transient:
+            from src.utils.observe import observe_warn_counted
+
+            observe_warn_counted(
+                "source_section",
+                "articles_deferred",
+                key=(str(record.get("SourceSectionID")),),
+                section=record.get("SourceSectionID"),
+                note="Wikipedia/Grokipedia could not answer; the section is NOT marked checked "
+                "and is retried next run. If it repeats every run, check the outage alerts "
+                "from src.utils.wikimedia_client",
+            )
+            return False
+        if articles:
+            _merge_articles(record, articles)
+    record["wikipedia_checked_at"] = utc_today_iso()
     return True
 
 
@@ -285,12 +306,13 @@ def _record_event_id(p: Path, wanted: str = "?") -> Optional[str]:
     try:
         return _json.loads(p.read_text()).get("EventID")
     except Exception as _e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV source_section.record_read_failed file=%s event_id=%s "
-            "reason=%s (duplicate-ULID risk: existing record may be missed)",
-            p.name,
-            wanted,
-            type(_e).__name__,
+        observe_warn(
+            "source_section",
+            "record_read_failed",
+            file=p.name,
+            event_id=wanted,
+            reason=type(_e).__name__,
+            note="duplicate-ULID risk: existing record may be missed; repair or remove the file",
         )
         return None
 
@@ -313,7 +335,6 @@ def enrich_all_source_sections(
     """Separate Phase-2 pass: for each event section, find-or-create its source_section record,
     derive section_summary + operation via one LLM call, and native-commit. Returns the count
     enriched. Fail-safe per section (one failure never aborts the pass)."""
-    import json as _json
 
     enriched = 0
     attempted = 0
@@ -331,12 +352,14 @@ def enrich_all_source_sections(
         elif status == "error":
             errors += 1
     logger.info("source_section: enriched %d section(s)", enriched)
-    logger.info(
-        "OBSERV source_section.enrich attempted=%d enriched=%d skipped_no_eventid=%d errors=%d",
-        attempted,
-        enriched,
-        skipped,
-        errors,
+    observe(
+        "source_section",
+        "enrich",
+        status="ok",
+        attempted=attempted,
+        enriched=enriched,
+        skipped_no_eventid=skipped,
+        errors=errors,
     )
     return enriched
 
@@ -369,15 +392,30 @@ def _load_or_build_section_record(
                 "series": pd.get("series"),
             }
         except Exception as _e:  # noqa: BLE001
-            logger.warning(
-                "OBSERV source_section.record_read_failed file=%s event_id=%s "
-                "reason=%s (parsed sibling unreadable; building record without source)",
-                parsed.name,
-                event_id,
-                type(_e).__name__,
+            observe_warn(
+                "source_section",
+                "record_read_failed",
+                file=parsed.name,
+                event_id=event_id,
+                reason=type(_e).__name__,
+                note="parsed sibling unreadable; building record without source",
             )
             source = None
     return build_source_section(event_data, source=source), None
+
+
+def _extras_failed(event: str, exc: Exception, event_id: str) -> None:
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "source_section",
+        event,
+        key=(type(exc).__name__,),
+        note="a section's Wikipedia lookup failed and is retried on the next run (its checked "
+        "stamp is not set); if err repeats every run, fix its cause",
+        event_id=event_id,
+        err=type(exc).__name__,
+    )
 
 
 def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: str):
@@ -387,7 +425,7 @@ def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: st
     try:
         fetched = fetch_section_articles(record)
     except Exception as e:  # noqa: BLE001
-        logger.warning("source_section article fetch failed for %s: %s", event_id, e)
+        _extras_failed("article_fetch_failed", e, event_id)
         fetched = False
     # Fetch Wikipedia media (photos/maps) -> first-class images records cross-linked.
     try:
@@ -395,7 +433,7 @@ def _fetch_section_extras(record: Dict[str, Any], output_dir: Path, event_id: st
 
         media_written = fetch_section_media(record, output_dir)
     except Exception as e:  # noqa: BLE001
-        logger.warning("source_section media fetch failed for %s: %s", event_id, e)
+        _extras_failed("media_fetch_failed", e, event_id)
         media_written = 0
     return fetched, media_written
 
@@ -443,15 +481,26 @@ def _commit_section(
     output_dir: Path,
     event_id: str,
     enriched: bool,
+    snapshot: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Save the record where it lives (new ones next to their event, never into an unsynced
     ``output/source_section``). The idempotency gates (media_checked_at / wikipedia_checked_at) are
     stamped even when a lookup found nothing, so they are saved too. Returns the status.
+
+    An EXISTING record (``snapshot`` = a copy of it as first read) is updated by writing only the
+    fields this step changed onto the record as it is NOW, under its file lock: the Grok and
+    Wikipedia calls took minutes, and a whole-record write would undo a concurrent update.
     """
     target = rec_path or (
         event_file.parent / "source_section" / f"{record['SourceSectionID']}.json"
     )
-    if _save_source_section(output_dir, record, target) is not None:
+    if rec_path is not None and snapshot is not None:
+        from src.utils.record_delta import persist_delta
+
+        saved = persist_delta(rec_path, snapshot, record, rec_path.parent.name)
+    else:
+        saved = _save_source_section(output_dir, record, target) is not None
+    if saved:
         return "enriched" if enriched else "noop"
     from src.utils.observe import observe_warn
 
@@ -515,6 +564,7 @@ def _enrich_one_section(
     if rec_path is None:
         _note_record_rebuilt(event_id)
     gates_before = _gate_stamps(record)
+    snapshot = copy.deepcopy(record)
     enriched = _derive_and_fetch(
         record, event_data, event_id, output_dir, grok_client, confidence_threshold
     )
@@ -522,4 +572,6 @@ def _enrich_one_section(
         return "error"
     if not (enriched or _gate_stamps(record) != gates_before):
         return "noop"
-    return _commit_section(record, rec_path, event_file, output_dir, event_id, enriched)
+    return _commit_section(
+        record, rec_path, event_file, output_dir, event_id, enriched, snapshot
+    )

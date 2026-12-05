@@ -8,7 +8,6 @@ isinstance. These tests pin the consistent safe behavior across every entity pat
 import json
 from pathlib import Path
 
-import pytest
 
 from src.extraction._entity_common import load_book_metadata, parsed_sibling
 
@@ -58,31 +57,22 @@ def test_all_entity_loaders_agree(tmp_path):
     event = tmp_path / "ch-event.json"
     event.write_text("{}", encoding="utf-8")
 
-    from src.extraction.people import _load_book_metadata as people_loader
-    from src.extraction.people_groups import (
-        _load_book_metadata_for_groups as groups_loader,
-    )
-    from src.extraction.places import _load_book_metadata as places_loader
-    from src.extraction.dates import _load_book_metadata_for_dates as dates_loader
-    from src.extraction.weather_central import (
-        _load_book_metadata_for_weather as weather_loader,
-    )
+    from src.extraction._entity_common import load_book_metadata, parsed_sibling
 
     expected = ("Lorraine", "Cole", "Green")
     # event_file-based loaders derive the -parsed.json sibling:
-    assert people_loader(event) == expected
-    assert groups_loader(event) == expected
-    # parsed_file-based loaders take it directly:
-    assert places_loader(parsed) == expected
-    assert dates_loader(parsed) == expected
-    assert weather_loader(parsed) == expected
+    assert load_book_metadata(parsed_sibling(event)) == expected
+    # parsed_file-based callers take it directly:
+    assert load_book_metadata(parsed) == expected
 
 
 def test_non_dict_does_not_crash_any_loader(tmp_path):
     # The previously-divergent crash case: all parsed_file loaders must tolerate a non-dict.
     bad = _write(tmp_path / "b-parsed.json", ["not", "a", "dict"])
-    from src.extraction.places import _load_book_metadata as places_loader
-    from src.extraction.dates import _load_book_metadata_for_dates as dates_loader
+    from src.extraction._entity_common import load_book_metadata
 
-    assert places_loader(bad) == ("", "", "")  # would AttributeError on origin/main
-    assert dates_loader(bad) == ("", "", "")  # would AttributeError on origin/main
+    assert load_book_metadata(bad) == (
+        "",
+        "",
+        "",
+    )  # would AttributeError on origin/main

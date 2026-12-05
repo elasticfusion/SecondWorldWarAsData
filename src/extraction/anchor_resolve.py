@@ -18,6 +18,7 @@ import logging
 from typing import Any, Dict, List, Tuple
 
 from src.utils.quote_match import build_index, find_quote, normalize
+from src.utils.observe import observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +28,13 @@ def _observe_unresolved(sub_event_id: str, unresolved: List[str], total: int) ->
     if not unresolved:
         return
     try:
-        logger.warning(
-            "OBSERV events.anchor_unresolved sub_event=%s unresolved=%d/%d samples=%s "
-            "(anchor quote(s) not found in source — hallucinated/paraphrased; NOT fabricating "
-            "a paragraph number)",
-            sub_event_id,
-            len(unresolved),
-            total,
-            [u[:50] for u in unresolved[:3]],
+        observe_warn(
+            "events",
+            "anchor_unresolved",
+            sub_event=sub_event_id,
+            unresolved=f"{len(unresolved)}/{total}",
+            samples=[u[:50] for u in unresolved[:3]],
+            note="anchor quote(s) not found in source (hallucinated/paraphrased); NOT fabricating a paragraph number",
         )
     except Exception:  # noqa: BLE001 - observability must never raise
         pass

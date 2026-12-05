@@ -3,32 +3,44 @@
 import asyncio
 import contextvars
 import json
+import logging
 import math
 import os
-import logging
 import re
 import threading
 import weakref
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import ulid as ulid_mod
-
+from src.extraction import sub_events as per_sub_event
+from src.extraction import windows as _windows
+from src.extraction._entity_common import load_json_index, persist_index
 from src.grok_client import (
     SOURCE_TEXT_INTRO,
     BatchModeCollecting,
     GrokClient,
     current_book,
 )
+from src.utils.deterministic_ids import _normalize_ulid
+from src.utils.entity_records import (
+    add_event_mention,
+    entity_target_for,
+    is_record_file,
+)
 from src.utils.file_lock import write_json_with_lock
-from src.utils.entity_records import merge_mentions
-from src.extraction import sub_events as per_sub_event
-from src.extraction import windows as _windows
-from src.utils.quote_match import QUOTE_RULE
 from src.utils.grok_models import GrokModelUnavailable, raise_if_unavailable
-from src.utils.observe import observe_error, observe_warn
-from src.utils.json_validator import _fix_invalid_ulids, _ULID_PATTERN
-from src.utils.entity_records import is_record_file
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, read_json
+from src.utils.json_validator import _ULID_PATTERN, fix_invalid_ulids
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
+from src.utils.quote_match import QUOTE_RULE
+from src.utils.text_utils import normalize_name
 
 _book_manifest = None
 
@@ -59,14 +71,6 @@ def _register_entity(book: str, entity_type: str, filename: str) -> None:
 logger = logging.getLogger(__name__)
 
 
-def _normalize_ulid(value: str) -> str:
-    """Normalize a (possibly LLM-mangled) ULID for near-match recovery: lowercase + drop any
-    non-alphanumeric chars. Recovers only COSMETIC noise (case, stray dashes/spaces/quotes a model
-    may introduce); it does NOT fuzzy-match distinct ids, so a near-match is used only when it maps
-    to exactly one real Sub-eventID."""
-    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
-
-
 def _safe_entity_filename(filename: str, entity_id: str) -> str:
     """Path-traversal guard for entity filenames derived from untrusted LLM output. Reduces to the
     basename, keeps only a safe charset, preserves a .json extension, and falls back to the entity
@@ -91,6 +95,19 @@ def _safe_entity_filename(filename: str, entity_id: str) -> str:
     return f"{safe}.json"
 
 
+def entity_id_suffix(
+    entity_id: str, directory: Optional[Path] = None, stem: str = ""
+) -> str:
+    """The id part of a new entity's filename: the ULID's last 8 characters (its random part).
+    The first 8 are the timestamp, so two entities created in the same second with names that
+    sanitise alike got one filename and the second record overwrote the first (task 1.8). With
+    ``directory`` and ``stem``, the full id is used if that name is somehow taken."""
+    tail = str(entity_id)[-8:]
+    if directory is not None and (directory / f"{stem}_{tail}.json").exists():
+        return str(entity_id)
+    return tail
+
+
 def _contained_entity_path(entity_dir: Path, safe_name: str):
     """Return ``entity_dir/safe_name`` only if its REAL (symlink-resolved) path stays inside the
     real ``entity_dir`` — else None (#450 defense-in-depth). ``_safe_entity_filename`` already blocks
@@ -105,45 +122,40 @@ def _contained_entity_path(entity_dir: Path, safe_name: str):
         # target must be the dir itself's child: base must be an ancestor of target.
         if base == target or base in target.parents:
             return entity_dir / safe_name
-        logger.warning(
-            "OBSERV entity.path_escape_blocked dir=%s name=%s resolved_outside=%s",
-            entity_dir.name,
-            safe_name,
-            str(target),
+        observe(
+            "entity",
+            "path_escape_blocked",
+            status="warn",
+            dir=entity_dir.name,
+            name=safe_name,
+            resolved_outside=str(target),
         )
         return None
     except Exception as e:  # noqa: BLE001 - fail-closed
-        logger.warning("entity path containment check failed for %s: %s", safe_name, e)
+        observe_error(
+            "entity",
+            "path_check_failed",
+            note="the entity path could not be checked, so the entity was NOT written/read; "
+            "check the output directory (permissions, symlinks, disk) and re-run Phase 2 for "
+            "the book",
+            dir=entity_dir.name,
+            name=safe_name,
+            err=type(e).__name__,
+            book=current_book.get() or "",
+        )
         return None
 
 
 # Schema version this module targets — derived from the central per-entity map.
 from src.schemas import entity_version as _entity_version
+from src.schemas.places_output import GEOGRAPHY_TYPES
 
 # This writer EMITS event-mention records, so its own output contract targets the 'events' entity
 # version (asserted by tests/test_schema_target_guard.py). NOTE: when READING an existing record of
-# ANOTHER entity to add a mention, use _entity_target_for(file) below — NOT this constant — because
+# ANOTHER entity to add a mention, use entity_records.entity_target_for(file) — NOT this constant — because
 # the record belongs to that other entity (places 2.29, groups 2.28, ...), and gating it on the
 # events version (2.24) wrongly classified it 'future' and skipped it -> dangling cross-references.
 SCHEMA_TARGET = _entity_version("events")
-
-
-def _entity_target_for(entity_file: Path) -> str:
-    """The schema-version target for the entity that OWNS this file, from its output/<entity>/ dir
-    (same dir->entity resolution the write-guard uses). Falls back to the events version if the
-    entity is unknown (keeps the prior conservative behavior for unrecognized dirs)."""
-    try:
-        from src.utils.file_lock import _resolve_entity_type
-        from src.schemas import ENTITY_SCHEMA_VERSIONS
-
-        resolved = _resolve_entity_type(entity_file)
-        # _resolve_entity_type echoes the dir name verbatim for unrecognized dirs; entity_version
-        # would then MIN-fallback. Honor the documented contract: unknown -> events version.
-        if resolved not in ENTITY_SCHEMA_VERSIONS:
-            return _entity_version("events")
-        return _entity_version(resolved)
-    except Exception:  # noqa: BLE001 - never block a mention-add on target resolution
-        return _entity_version("events")
 
 
 _RANK_PREFIX = re.compile(
@@ -171,12 +183,65 @@ def _strip_rank(name: str) -> str:
     return result.strip() or name
 
 
+# A unit/staff designation is matched ONLY as the WHOLE name (a number/ordinal/letter designator
+# plus a unit word, or the name IS the unit phrase). A unit word inside a personal name is a
+# surname ("James Van Fleet", "Maj. Gen. Leonard F. Wing") and must never drop the person.
+_UNIT_WORD = (
+    r"(?:Corps|Army(?:\s+Group)?|Division|Regiment|Battalion|Brigade|Group|Command|HQ|"
+    r"Headquarters|Section|Staff|Squadron|Company|Platoon|Fleet|Wing|Task\s+Force|"
+    r"Air\s+Force|Air\s+Fleet)"
+)
+_DESIGNATOR = (
+    r"(?:\d+(?:st|nd|rd|th|d)?|[IVXLC]{1,5}|[A-Z]|"
+    r"(?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth|Eleventh|Twelfth|"
+    r"Fifteenth|Twentieth))"
+)
+_RANK_WORD = (
+    r"(?!(?:Lt|Sgt|Cpl|Pvt|Pfc|Capt|Maj|Col|Gen|Cmdr|Lieutenant|Sergeant|Corporal|Private|"
+    r"Captain|Major|Colonel|General)\b)"
+)
+# one filler word between designator and unit word: a plain word or a dotted national
+# abbreviation ("U.S.", "US", "U.S.A.") - "Third U.S. Army", "1st U.S. Infantry Division"
+_FILLER = r"(?:U\.?S\.?A?\.?|[A-Za-z\-]+)"
+_NATIONALITY = (
+    r"(?:U\.?S\.?A?\.?|German|British|American|Allied|Soviet|Canadian|Free\s+French|French|"
+    r"Polish)"
+)
+_UNIT_ALTERNATIVES = (
+    # staff/section codes: G-3, S-2 ...
+    r"(?:G-[1-4]|S-[1-4]|J-[1-6]|A-[1-4])",
+    # "3rd Fleet", "9th Wing", "VII Corps", "Eighth Air Force Staff", "12th Army Group HQ"
+    r"(?:(?:HQ|Headquarters),?\s+)?"
+    + _DESIGNATOR
+    + r"\s+"
+    + _RANK_WORD
+    + r"(?:"
+    + _FILLER
+    + r"\s+){0,2}?"
+    + _UNIT_WORD
+    + r"(?:\s+(?:Headquarters|HQ|Staff))?(?:\s+"
+    + _DESIGNATOR
+    + r")?(?:\s+[GSJA]-\d)?",
+    # "Company B", "Army Group B"
+    _UNIT_WORD + r"\s+" + _DESIGNATOR,
+    # "Task Force Baum"
+    r"(?:Task\s+Force|Army\s+Group)\s+\S+",
+    # named formations: "Panzer Group West", "Panzer Army Africa", "Afrika Korps", SHAEF/AEAF
+    r"Panzer\s+(?:Group|Army|Corps)\s+\S+",
+    r"(?:Deutsches\s+)?Afrika\s*Korps",
+    r"Supreme\s+Headquarters,?\s+Allied\s+Expeditionary\s+Forces?",
+    r"Allied\s+Expeditionary\s+(?:Air\s+)?Forces?",
+    # the bare, unambiguous unit word ("Headquarters")
+    r"(?:SHAEF\s+)?(?:Headquarters|HQ|Command|Group)",
+    r"SHAEF",
+    r"(?:Corps|Army|Division|Regiment|Battalion|Brigade|Squadron|Platoon)",
+)
 _NOT_A_PERSON = re.compile(
-    r"(?:G-[1-4]|S-[1-4]|J-[1-6]|A-[1-4]"
-    r"|\bCorps\b|\bArmy\b|\bDivision\b|\bRegiment\b|\bBattalion\b"
-    r"|\bBrigade\b|\bGroup\b|\bCommand\b|\bHQ\b|\bHeadquarters\b"
-    r"|\bSection\b|\bStaff\b|\bSquadron\b|\bCompany\b|\bPlatoon\b"
-    r"|\bFleet\b|\bWing\b|\bTask\s+Force\b)",
+    r"^(?:the\s+)?(?:"
+    + _NATIONALITY
+    + r"\s+)?(?:"
+    + "|".join(_UNIT_ALTERNATIVES)
+    + r")$",
     re.IGNORECASE,
 )
 
@@ -189,8 +254,15 @@ def _load_people_exclusions(people_dir: Path) -> None:
     """Load persistent exclusion patterns from people directory."""
     global _people_exclusion_patterns, _people_exclusions_file  # pylint: disable=global-statement
     _people_exclusions_file = people_dir / "not_people.json"
-    if _people_exclusions_file.exists():
-        data = json.loads(_people_exclusions_file.read_text(encoding="utf-8"))
+    data = read_json(
+        _people_exclusions_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="people_exclusions",
+        note="not_people.json cannot be read, so its exclusion patterns are not applied and "
+        "non-person names may become people; repair it or restore it from S3, then re-run Phase 2",
+    )
+    if isinstance(data, dict):
         _people_exclusion_patterns = [
             re.compile(p, re.IGNORECASE) for p in data.get("patterns", [])
         ]
@@ -199,39 +271,23 @@ def _load_people_exclusions(people_dir: Path) -> None:
         )
 
 
-def _add_people_exclusion(name: str) -> None:
-    """Add a name to the persistent exclusion list (logged for manual pattern creation)."""
-    if not _people_exclusions_file:
-        return
-    data: dict = {"patterns": [], "auto_caught": []}
-    if _people_exclusions_file.exists():
-        data = json.loads(_people_exclusions_file.read_text(encoding="utf-8"))
-    caught = data.setdefault("auto_caught", [])
-    if name not in caught:
-        caught.append(name)
-        _people_exclusions_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    logger.debug("Excluded non-person: %s", name)
-
-
 def _is_not_a_person(name: str) -> bool:
     """Return True if name looks like an organization, not a person."""
     for pat in _people_exclusion_patterns:
         if pat.search(name):
             return True
-    if _NOT_A_PERSON.search(name):
-        _add_people_exclusion(name)
+    if _NOT_A_PERSON.match(name.strip()):
+        observe_warn_counted(
+            "people",
+            "dropped_unit_designation",
+            key=("whole_name_unit",),
+            note="this whole name looks like a unit/staff designation and was NOT stored as a "
+            "person. If it is a real person, report the name so the whole-name pattern "
+            "(_NOT_A_PERSON in batch_parallel.py) is tightened and re-run Phase 2",
+            name=name[:80],
+        )
         return True
     return False
-
-
-def _load_index(index_file: Path, entity_type: str) -> dict:
-    """Load a JSON index file, returning empty dict on failure."""
-    try:
-        if index_file.exists():
-            return json.loads(index_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        logger.warning("Failed to load %s index, starting fresh: %s", entity_type, e)
-    return {}
 
 
 def _build_date_id_lookup(dates_dir: Path) -> Dict[str, str]:
@@ -258,8 +314,13 @@ def _build_date_id_lookup(dates_dir: Path) -> Dict[str, str]:
         if ds and did:
             lookup[ds] = did
     if dropped > 0:
-        logger.warning(
-            "OBSERV date_index.load_skipped dropped=%d dir=%s", dropped, dates_dir.name
+        observe_warn(
+            "date_index",
+            "load_skipped",
+            note="unreadable date files were skipped, so events lose their DateID backfill; "
+            "restore or delete the corrupt files in the directory named and re-run Phase 2",
+            dropped=dropped,
+            dir=dates_dir.name,
         )
     return lookup
 
@@ -276,33 +337,33 @@ def _make_date_key(obj: dict) -> str:
     if year_match:
         year = int(year_match.group())
         if year < 1700 or year > 2100:
-            logger.warning(
-                "OBSERV dates.filter dropped=garbage_year year=%d key=%s", year, key
+            observe(
+                "dates",
+                "filter",
+                status="warn",
+                dropped="garbage_year",
+                year=year,
+                key=key,
             )
             return ""
-    time_start = obj.get("time_start")
-    if time_start:
-        return f"{key}T{time_start}"
-    return key
+    from src.extraction.dates import _normalize_date_key
+
+    return _normalize_date_key(
+        key, obj.get("time_start"), obj.get("date_end"), obj.get("time_end")
+    )
 
 
 def _make_date_record(obj: dict) -> dict:
-    """Create spec-compliant date record from LLM output."""
-    return {
-        "date_start": obj.get("date_start") or obj.get("date", ""),
-        "date_end": obj.get("date_end"),
-        "time_start": obj.get("time_start"),
-        "time_end": obj.get("time_end"),
-        "time_precision": obj.get("time_precision"),
-        "date_precision": obj.get("date_precision"),
-        "time_source": obj.get("time_source"),
-        "original_text": obj.get("original_text", ""),
-        "normalized_datetime": None,
-    }
+    """Date record from LLM output: the SAME builder the per-sub-event extractor uses (resolved
+    interval stamped, so weather/casualty links by interval work for Phase 2 dates too).
+    """
+    from src.extraction.dates import make_date_record
+
+    return make_date_record(obj)
 
 
 def _make_date_filename(key: str, entity_id: str) -> str:
-    """Create spec-compliant date filename: YYYYMMDD[_HHMM]_ULID8.json"""
+    """Create spec-compliant date filename: YYYYMMDD[_HHMM]_<last 8 of the ULID>.json"""
     date_part = key.split("T")[0] if "T" in key else key
     time_part = key.split("T")[1] if "T" in key else None
 
@@ -316,10 +377,144 @@ def _make_date_filename(key: str, entity_id: str) -> str:
         .replace("fall", "FA")
         .replace("autumn", "AU")
         .replace("winter", "WI")
+        .replace("..", "_")  # a range end
     )
     if time_part:
         safe += f"_{time_part.replace(':', '')}"
-    return f"{safe}_{entity_id[:8]}.json"
+    # the ULID's random tail, not its timestamp head (task 1.8: same-second records collided)
+    return f"{safe}_{entity_id_suffix(entity_id)}.json"
+
+
+def _entity_lost(
+    event: str, note: str, file: str, entity_dir: Path, **fields: Any
+) -> None:
+    """An entity record was not written or read: say which, where, and for which book."""
+    observe_error(
+        "entity",
+        event,
+        note=note,
+        file=file,
+        dir=entity_dir.name,
+        book=current_book.get() or "",
+        **fields,
+    )
+
+
+def _create_entity(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    key: str,
+    obj: dict,
+    index: dict,
+    entity_dir: Path,
+    make_record: Callable[[dict], dict],
+    id_field: str,
+    make_filename: Optional[Callable[[str, str], str]],
+) -> tuple:
+    """Write a new entity file and index it. (entity_file, entity_id, record), or three Nones
+    (alerted) when it was not written."""
+    entity_id = new_ulid()
+    record = make_record(obj)
+    if id_field:
+        record[id_field] = entity_id
+        record["event_mentions"] = []
+    filename = make_filename(key, entity_id) if make_filename else f"{key}.json"
+    # Harden against path traversal: the key/filename derives from untrusted LLM output (an
+    # entity NAME), and the default f"{key}.json" does not strip "/" or ".." — a name like
+    # "/abs/x" or "../../x" would escape entity_dir. Reduce to the basename, whitelist chars,
+    # and fall back to the ULID if nothing safe remains.
+    filename = _safe_entity_filename(filename, entity_id)
+    entity_file = _contained_entity_path(entity_dir, filename)
+    if entity_file is None:
+        _entity_lost(
+            "write_refused_path_escape",
+            "the entity was NOT written: its path resolves outside the entity directory (a "
+            "symlink?). Remove the symlink in the directory named, then re-run Phase 2 for the book",
+            filename,
+            entity_dir,
+        )
+        return None, None, None
+    try:
+        written = write_json_with_lock(entity_file, record)
+    except Exception as e:
+        _entity_lost(
+            "write_failed",
+            "an entity record was NOT written; check disk space and permissions on the "
+            "directory named, then re-run Phase 2 for the book",
+            filename,
+            entity_dir,
+            err=type(e).__name__,
+        )
+        return None, None, None
+    if written is False:
+        # the schema guard blocked it (BLOCKED line above): never index a file not written
+        _entity_lost(
+            "write_blocked",
+            "the schema guard blocked this entity record (see the BLOCKED line above for the "
+            "field); fix the schema/extraction and re-run Phase 2 for the book",
+            filename,
+            entity_dir,
+        )
+        return None, None, None
+    index[key] = str(entity_file.name)
+    # Register in book manifest
+    book = current_book.get()
+    if book:
+        _register_entity(book, entity_dir.name, filename)
+    return entity_file, entity_id, record
+
+
+def _read_indexed_entity(
+    key: str, index: dict, entity_dir: Path, id_field: str
+) -> tuple:
+    """(entity_file, entity_id, record) of an indexed entity; an unreadable one is alerted and
+    read as an empty record."""
+    # Read-side path-traversal guard (HIGH#3): index[key] may have been written by PRE-FIX code (or
+    # tampered with) and could contain "../" or an absolute path, which would escape entity_dir on
+    # read and on any subsequent relationship-write. Reduce the stored value to a safe basename the
+    # same way the write path does. If the stored value was unsafe, self-heal the index entry so the
+    # bad path is not propagated.
+    stored = index[key]
+    safe_name = _safe_entity_filename(str(stored), key)
+    if safe_name != str(stored):
+        observe_warn(
+            "entity",
+            "index_sanitized",
+            dir=entity_dir.name,
+            key=key,
+            stored=str(stored)[:80],
+            sanitized=safe_name,
+            note="an index key was not a safe file name and was replaced; check the writer of that entry",
+        )
+        index[key] = safe_name
+    entity_file = _contained_entity_path(entity_dir, safe_name)
+    if entity_file is None:
+        _entity_lost(
+            "read_refused_path_escape",
+            "an indexed entity was NOT read: its path resolves outside the entity directory (a "
+            "symlink?). Remove the symlink in the directory named, then re-run Phase 2 for the book",
+            safe_name,
+            entity_dir,
+        )
+        return None, "", {}
+    try:
+        with open(entity_file, "r", encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        # An INDEXED entity whose file is corrupt/missing is a real drop (the key resolves but the
+        # record is lost -> empty record propagates downstream). Keep the fail-safe empty-record
+        # behavior, but make the drop LOUD + greppable instead of silent. Never raises.
+        observe_error(
+            "entity_index",
+            "load_skipped",
+            note="an indexed entity file is missing or corrupt, so its mention was dropped; "
+            "restore the file named or delete its index entry, then re-run Phase 2 for the book",
+            dropped=1,
+            dir=entity_dir.name,
+            key=str(key)[:80],
+            err=type(e).__name__,
+            book=current_book.get() or "",
+        )
+        record = {}
+    return entity_file, record.get(id_field, ""), record
 
 
 def _get_or_create_entity(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -333,76 +528,10 @@ def _get_or_create_entity(  # pylint: disable=too-many-arguments,too-many-positi
 ) -> tuple:
     """Get existing or create new entity file. Returns (entity_file, entity_id, record)."""
     if key not in index:
-        entity_id = str(ulid_mod.new())
-        record = make_record(obj)
-        if id_field:
-            record[id_field] = entity_id
-            record["event_mentions"] = []
-        filename = make_filename(key, entity_id) if make_filename else f"{key}.json"
-        # Harden against path traversal: the key/filename derives from untrusted LLM output (an
-        # entity NAME), and the default f"{key}.json" does not strip "/" or ".." — a name like
-        # "/abs/x" or "../../x" would escape entity_dir. Reduce to the basename, whitelist chars,
-        # and fall back to the ULID if nothing safe remains.
-        filename = _safe_entity_filename(filename, entity_id)
-        entity_file = _contained_entity_path(entity_dir, filename)
-        if entity_file is None:
-            logger.error(
-                "Refusing to write entity %s: path escapes %s (symlink?)",
-                filename,
-                entity_dir.name,
-            )
-            return None, None, None
-        try:
-            write_json_with_lock(entity_file, record)
-        except Exception as e:
-            logger.error("Failed to write entity file %s: %s", filename, e)
-            return None, None, None
-        index[key] = str(entity_file.name)
-        # Register in book manifest
-        book = current_book.get()
-        if book:
-            _register_entity(book, entity_dir.name, filename)
-        return entity_file, entity_id, record
-
-    # Read-side path-traversal guard (HIGH#3): index[key] may have been written by PRE-FIX code (or
-    # tampered with) and could contain "../" or an absolute path, which would escape entity_dir on
-    # read and on any subsequent relationship-write. Reduce the stored value to a safe basename the
-    # same way the write path does. If the stored value was unsafe, self-heal the index entry so the
-    # bad path is not propagated.
-    stored = index[key]
-    safe_name = _safe_entity_filename(str(stored), key)
-    if safe_name != str(stored):
-        logger.warning(
-            "OBSERV entity.index_sanitized dir=%s key=%s stored=%r -> %s",
-            entity_dir.name,
-            key,
-            str(stored)[:80],
-            safe_name,
+        return _create_entity(
+            key, obj, index, entity_dir, make_record, id_field, make_filename
         )
-        index[key] = safe_name
-    entity_file = _contained_entity_path(entity_dir, safe_name)
-    if entity_file is None:
-        logger.error(
-            "Refusing to read entity %s: path escapes %s (symlink?)",
-            safe_name,
-            entity_dir.name,
-        )
-        return None, "", {}
-    try:
-        with open(entity_file, "r", encoding="utf-8") as fh:
-            record = json.load(fh)
-    except (OSError, json.JSONDecodeError) as e:
-        # An INDEXED entity whose file is corrupt/missing is a real drop (the key resolves but the
-        # record is lost -> empty record propagates downstream). Keep the fail-safe empty-record
-        # behavior, but make the drop LOUD + greppable instead of silent. Never raises.
-        logger.warning(
-            "OBSERV entity_index.load_skipped dropped=1 dir=%s key=%s err=%s",
-            entity_dir.name,
-            str(key)[:80],
-            e,
-        )
-        record = {}
-    return entity_file, record.get(id_field, ""), record
+    return _read_indexed_entity(key, index, entity_dir, id_field)
 
 
 def _enrich_mention_from_source(
@@ -441,41 +570,23 @@ def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-pos
     date_id_lookup: Optional[Dict[str, str]] = None,
 ) -> None:
     """Add event_mention to entity record if not already present (thread-safe)."""
-    from src.utils.file_lock import locked_json
-    from src.schemas.schema_contract import read_for_update
 
-    with locked_json(entity_file) as (data, save):
-        # Read the historical record under ITS OWN entity's schema contract. Previously this used a
-        # single module-level SCHEMA_TARGET = events-version (2.24) for every entity, so a record of
-        # a newer entity (places 2.29, people_groups 2.28, ...) was wrongly seen as "future schema"
-        # and SKIPPED -> its event_mention backlink was never added -> dangling cross-references.
-        # Resolve the target from the record's own directory (output/<entity>/) instead.
-        _target = _entity_target_for(entity_file)
-        data, skip = read_for_update(data, _target, logger, entity_file.name)
-        if not skip:
-            mentions = data.get("event_mentions", [])
-            mention = {
-                "MentionID": str(ulid_mod.new()),
-                "Event_Name": event_name,
-                "EventID": event_id,
-                "Sub_event_Name": se_name,
-                "Sub_eventID": seid,
-                "book": meta.get("book", ""),
-                "author": meta.get("author", ""),
-                "series": meta.get("series", ""),
-            }
-            if source_obj:
-                _enrich_mention_from_source(mention, data, source_obj, date_id_lookup)
-            # The ONE mention rule (entity_records.merge_mentions): the same statement of the same
-            # sub-event is a repeat; every other statement is its own mention. This used
-            # to dedup on (EventID, book, Sub_event_Name) - the sub-event's SUMMARY text - so two
-            # sub-events with the same (or no) summary kept only the first one's mention. A
-            # re-extraction mints new Sub-eventIDs: purge the chapter first
-            # (scripts/purge_chapter_event.py), or its mentions are kept beside the new ones.
-            if not merge_mentions(mentions, [mention]):
-                return
-            data["event_mentions"] = mentions
-            save(data)
+    def _fields(data: dict) -> dict:
+        fields = {
+            "Event_Name": event_name,
+            "EventID": event_id,
+            "Sub_event_Name": se_name,
+            "Sub_eventID": seid,
+            "book": meta.get("book", ""),
+            "author": meta.get("author", ""),
+            "series": meta.get("series", ""),
+        }
+        if source_obj:
+            # backfills the locked record (rank, nationality) as well as the mention
+            _enrich_mention_from_source(fields, data, source_obj, date_id_lookup)
+        return fields
+
+    data, _ = add_event_mention(entity_file, _fields)
     # Update the in-memory record to reflect the change
     record["event_mentions"] = data.get("event_mentions", [])
 
@@ -537,6 +648,63 @@ def _process_entity_obj(  # pylint: disable=too-many-arguments,too-many-position
     return True
 
 
+def _resolve_seid(
+    raw_seid: str,
+    se_by_id: dict,
+    norm_index: Dict[str, list],
+    seid_stats: Dict[str, int],
+) -> Optional[str]:
+    """The real Sub-eventID the model echoed: exact, else a UNIQUE normalized near-match, else
+    None (dropped). Counts the outcome in ``seid_stats``."""
+    if raw_seid in se_by_id:
+        seid_stats["exact"] += 1
+        return raw_seid
+    cand = norm_index.get(_normalize_ulid(raw_seid), [])
+    if len(cand) == 1:  # unambiguous cosmetic-noise recovery only
+        seid_stats["recovered"] += 1
+        return cand[0]
+    seid_stats["dropped"] += 1
+    return None
+
+
+def _report_seid_stats(
+    response_key: str, event_id: str, seid_stats: Dict[str, int]
+) -> None:
+    """The per-response sub-event id outcome line, and a counted warning when items were dropped."""
+    if seid_stats["dropped"]:
+        observe_warn_counted(
+            "xref",
+            "seid_dropped",
+            key=(response_key,),
+            note="items whose sub_event_id matched no real sub-event were DROPPED (the model "
+            "mangled the id); re-run Phase 2 for the book if the count is large",
+            entity=response_key,
+            event_id=event_id,
+            dropped=seid_stats["dropped"],
+            book=current_book.get() or "",
+        )
+    try:
+        observe(
+            "xref",
+            "seid",
+            status="ok",
+            entity=response_key,
+            event_=event_id,
+            exact=seid_stats["exact"],
+            recovered=seid_stats["recovered"],
+            dropped=seid_stats["dropped"],
+        )
+    except Exception:  # noqa: BLE001 - observability must never break extraction
+        pass
+
+
+def _list_or_empty(value: Any) -> list:
+    """``value`` when it is a list, else ``[]``: a JSON ``null`` (or a string/number) where the model
+    should have sent a list must not crash the response after entities were already written.
+    """
+    return value if isinstance(value, list) else []
+
+
 def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     response: dict,
     response_key: str,
@@ -572,24 +740,17 @@ def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-posi
         norm_index.setdefault(_normalize_ulid(rid), []).append(rid)
     seid_stats = {"exact": 0, "recovered": 0, "dropped": 0}
 
-    for item in response.get(response_key, []):
+    for item in _list_or_empty(response.get(response_key)):
         if not isinstance(item, dict):
             continue
-        raw_seid = item.get("sub_event_id", "")
-        if raw_seid in se_by_id:
-            seid = raw_seid
-            seid_stats["exact"] += 1
-        else:
-            cand = norm_index.get(_normalize_ulid(raw_seid), [])
-            if len(cand) == 1:  # unambiguous cosmetic-noise recovery only
-                seid = cand[0]
-                seid_stats["recovered"] += 1
-            else:
-                seid_stats["dropped"] += 1
-                continue  # ambiguous/unknown -> drop rather than write a dangling/mis-attributed mention
+        seid = _resolve_seid(
+            item.get("sub_event_id", ""), se_by_id, norm_index, seid_stats
+        )
+        if seid is None:
+            continue  # ambiguous/unknown -> drop rather than write a dangling/mis-attributed mention
         se_name = se_by_id.get(seid, {}).get("Sub-event_summary", "")
 
-        for obj in item.get(inner_key, []):
+        for obj in _list_or_empty(item.get(inner_key)):
             if isinstance(obj, dict) and _process_entity_obj(
                 obj,
                 make_key,
@@ -610,17 +771,7 @@ def _process_batch_response(  # pylint: disable=too-many-arguments,too-many-posi
             ):
                 count += 1
 
-    try:
-        logger.info(
-            "OBSERV xref.seid entity=%s event=%s exact=%d recovered=%d dropped=%d",
-            response_key,
-            event_id,
-            seid_stats["exact"],
-            seid_stats["recovered"],
-            seid_stats["dropped"],
-        )
-    except Exception:  # noqa: BLE001 - observability must never break extraction
-        pass
+    _report_seid_stats(response_key, event_id, seid_stats)
     return {"count": count, "links": links}
 
 
@@ -629,7 +780,7 @@ def _count_preserved_seids(response: dict, response_key: str) -> int:
     it for the resolver). Makes the LLM ULID-mangling rate observable."""
     return sum(
         1
-        for it in response.get(response_key, [])
+        for it in _list_or_empty(response.get(response_key))
         if isinstance(it, dict)
         and (sid := it.get("sub_event_id"))
         and not _ULID_PATTERN.match(str(sid))
@@ -681,10 +832,12 @@ def _observe_preserved_seids(response, response_key: str) -> None:
     try:
         preserved = _count_preserved_seids(response, response_key)
         if preserved:
-            logger.info(
-                "OBSERV xref.seid_preserved entity=%s invalid_echoed=%d (kept for resolver)",
-                response_key,
-                preserved,
+            observe_info(
+                "xref",
+                "seid_preserved",
+                entity=response_key,
+                invalid_echoed=preserved,
+                note="kept for the resolver",
             )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass
@@ -725,6 +878,58 @@ def _attributed(
     return regroup(
         response, response_key, inner_key, asked[0], attribute_to, entity_type
     )
+
+
+_QUEUED = object()  # batch mode: the request was queued (answered next round)
+_DROPPED = object()  # the request failed: a lost batch, never a legitimate empty
+
+
+async def _ask_batch(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    grok_client: GrokClient,
+    prompt: str,
+    source: str,
+    cache_type: str,
+    meta: Dict[str, str],
+    entity_type: str,
+    event_id: Any,
+) -> Any:
+    """Ask the batch prompt in a worker thread. Returns the parsed answer, ``_QUEUED`` (batch mode)
+    or ``_DROPPED`` (the call failed, alerted here)."""
+    loop = asyncio.get_event_loop()
+    # the folder slug (set as current_book per chapter) is the book; the parsed `book` (enforced
+    # equal to it by Phase 1) is the fallback
+    book = current_book.get() or meta.get("book") or None
+    ctx = contextvars.copy_context()
+    try:
+        response = await loop.run_in_executor(
+            None,
+            lambda: ctx.run(
+                grok_client.extract_json,
+                prompt,
+                system_prompt=source,  # the shared chapter text: the cacheable first message
+                cache_type=cache_type,
+                book=book,
+            ),
+        )
+    except BatchModeCollecting:
+        return _QUEUED
+    except Exception as e:  # pylint: disable=broad-except
+        # LOUD canonical anomaly via the generic observability sink (anti-swallow): a dropped batch
+        # is NOT a legitimate empty. observe_error emits a greppable OBSERV ... status=error at the
+        # point of loss so it surfaces immediately instead of only via the end-of-phase yield gate
+        # hours later (groups=0 fail_stop, XChannel-8 2026-10-29). Fail-safe: never raises.
+        observe_error(
+            entity_type,
+            "batch_error",
+            reason=type(e).__name__,
+            produced=0,
+            event_id=event_id,
+            note="batch DROPPED — not a legitimate empty; downstream count=0 is a FAILURE",
+        )
+        logger.error("%s batch extraction failed: %s", entity_type, e)
+        return _DROPPED
+
+    return response
 
 
 async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -778,51 +983,25 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
     # The call runs in a worker thread: copy this task's context into it (a bare run_in_executor
     # starts the thread with an EMPTY context, so current_book was lost and every book-scoped cache
     # lookup missed - chapter 8's cached events re-asked, 2026-11-11), and name the book explicitly.
-    loop = asyncio.get_event_loop()
-    # the folder slug (set as current_book per chapter) is the book; the parsed `book` (enforced
-    # equal to it by Phase 1) is the fallback
-    book = current_book.get() or meta.get("book") or None
-    ctx = contextvars.copy_context()
-    try:
-        response = await loop.run_in_executor(
-            None,
-            lambda: ctx.run(
-                grok_client.extract_json,
-                prompt,
-                system_prompt=source,  # the shared chapter text: the cacheable first message
-                cache_type=cache_type,
-                book=book,
-            ),
-        )
-    except BatchModeCollecting:
-        # In batch mode, request was queued — not a failure
-        return empty
-    except Exception as e:  # pylint: disable=broad-except
-        # LOUD canonical anomaly via the generic observability sink (anti-swallow): a dropped batch
-        # is NOT a legitimate empty. observe_error emits a greppable OBSERV ... status=error at the
-        # point of loss so it surfaces immediately instead of only via the end-of-phase yield gate
-        # hours later (groups=0 fail_stop, XChannel-8 2026-10-29). Fail-safe: never raises.
-        observe_error(
-            entity_type,
-            "batch_error",
-            reason=type(e).__name__,
-            produced=0,
-            event_id=event_id,
-            note="batch DROPPED — not a legitimate empty; downstream count=0 is a FAILURE",
-        )
-        logger.error("%s batch extraction failed: %s", entity_type, e)
+    response = await _ask_batch(
+        grok_client, prompt, source, cache_type, meta, entity_type, event_id
+    )
+    if response is _DROPPED:
         return {
             **empty,
             "failed": 1,
         }  # counted by _per_sub_event: a lost request, not a zero
+    if response is _QUEUED:
+        return empty  # batch mode: the request was queued, not a failure
 
-    # sub_event_id is a REFERENCE to an event's Sub-eventID — _fix_invalid_ulids now skips it (and
+    # sub_event_id is a REFERENCE to an event's Sub-eventID — fix_invalid_ulids skips it (and
     # all EventID/Sub-eventID spellings) BY DEFAULT per the identity-id invariant, so the mangled
     # echo survives for _process_batch_response to resolve (exact/unique-recover/drop). We still pass
     # it explicitly (self-documenting) and count how many invalid ones were preserved so the
     # LLM ULID-mangling rate is observable.
     _observe_preserved_seids(response, response_key)
-    response = _fix_invalid_ulids(response, skip_keys={"sub_event_id"})
+    # no own key: the records sit nested in the wrapper, and _create_entity mints their id
+    response = fix_invalid_ulids(response, None, skip_keys={"sub_event_id"})
     if ask_only:
         return empty  # asked (and cached, live): processed once the chapter's events are in
     response = _attributed(
@@ -844,7 +1023,10 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
     to_enrich: List[Path] = []
     lock = _get_index_lock(index_file)
     with lock:
-        index = _load_index(index_file, entity_type)
+        index = load_json_index(index_file, entity_type)
+        index_base = dict(
+            index
+        )  # persist_index writes only what this call adds or changes
 
         result = _process_batch_response(
             response,
@@ -865,7 +1047,10 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
             to_enrich.append,  # collected; enriched once the lock is released
         )
 
-        write_json_with_lock(index_file, index)
+        # merged into the on-disk index under the cross-process lock and read back; a refused or
+        # unverifiable write alerts and raises IndexWriteVerifyFailed (the book is held), so the
+        # entities just written are never silently left unindexed
+        persist_index(index_file, index, base=index_base)
     _enrich_each(to_enrich, enrich_record)
     if post_process:
         post_process(response, entity_dir, index)
@@ -893,11 +1078,13 @@ async def prefetch_windows(
     except (
         Exception
     ) as e:  # noqa: BLE001 - an unreadable chapter is the later pass's to report
-        logger.warning(
-            "OBSERV windows.prefetch_skipped file=%s err=%s: %s",
-            parsed_file.name,
-            type(e).__name__,
-            e,
+        observe_warn(
+            "windows",
+            "prefetch_skipped",
+            file=parsed_file.name,
+            err=type(e).__name__,
+            detail=e,
+            note="the file is asked again at its own turn; check the parsed file if it repeats",
         )
         return
     if not wev["Event"]["Sub-events"]:
@@ -934,10 +1121,12 @@ async def prefetch_windows(
     raise_if_unavailable(results)
     for r in results:
         if isinstance(r, Exception) and not isinstance(r, BatchModeCollecting):
-            logger.warning(
-                "OBSERV windows.prefetch_failed file=%s err=%s (asked again later)",
-                parsed_file.name,
-                type(r).__name__,
+            observe_warn(
+                "windows",
+                "prefetch_failed",
+                file=parsed_file.name,
+                err=type(r).__name__,
+                note="asked again later; check the parsed file if it repeats",
             )
 
 
@@ -1047,8 +1236,12 @@ def _soft_deadline(env: str, default: float) -> float:
     except ValueError:
         val = 0.0
     if not math.isfinite(val) or val <= 0:
-        logger.warning(
-            "OBSERV phase2.bad_soft_deadline status=warn env=%s value=%r", env, raw
+        observe_warn(
+            "phase2",
+            "bad_soft_deadline",
+            env=env,
+            value=raw,
+            note="not a number; the default soft deadline is used. Fix the environment variable",
         )
         return default
     return val
@@ -1086,8 +1279,11 @@ async def _observe_slow(label: str, coro, soft_deadline_s: float):
     except (
         RuntimeError
     ):  # observability must never fail the chapter (thread exhaustion)
-        logger.warning(
-            "OBSERV phase2.slow_watch_unavailable status=warn task=%s", label
+        observe(
+            "phase2",
+            "slow_watch_unavailable",
+            status="warn",
+            task=label,
         )
     try:
         return await coro
@@ -1133,11 +1329,12 @@ def _process_batch_results(
             # Batch collect pass: the chapter's request was QUEUED for the Grok Batch API (by
             # design every chapter "raises" here); the retrieve re-run processes it. Not a
             # failure - counting it as one sent a false error alert on every batch run.
-            logger.info(
-                "OBSERV phase2.chapter_collecting status=ok book=%s chapter=%s "
-                "(request queued for the batch; processed on the retrieve pass)",
-                book_name,
-                name,
+            observe_info(
+                "phase2",
+                "chapter_collecting",
+                book=book_name,
+                chapter=name,
+                note="request queued for the batch; processed on the retrieve pass",
             )
             results["collecting"] = results.get("collecting", 0) + 1
             continue
@@ -1150,6 +1347,8 @@ def _process_batch_results(
             observe_error(
                 "phase2",
                 "chapter_failed",
+                note=f"this chapter's Phase 2 extraction failed and is not marked done; re-run "
+                f"Phase 2 for the book: python phase2_extract.py --book {book_name}",
                 book=book_name,
                 chapter=name,
                 error=type(result).__name__,
@@ -1249,6 +1448,38 @@ async def process_chapters_parallel(
     return results
 
 
+class EntityTasksFailed(Exception):
+    """An entity task (or the event-file write) of a chapter failed: the chapter is not processed
+    and is retried on the next run."""
+
+
+def _entity_failures(
+    results: Sequence[Any], key_map: Dict[int, str], event_file: Path
+) -> List[str]:
+    """Alert once per entity task that did not return a result dict; return their names.
+    ANY other outcome is a failure, including a BaseException such as asyncio.CancelledError
+    (stored by gather(return_exceptions=True)): the chapter must be retried, not reported done.
+    Run-stops (GrokModelUnavailable) were re-raised by the caller already, and BatchModeCollecting
+    is the expected queued outcome of a batch COLLECT pass."""
+    failed: List[str] = []
+    for idx, res in enumerate(results):
+        if isinstance(res, (dict, BatchModeCollecting)):
+            continue
+        entity = key_map[idx]
+        failed.append(entity)
+        observe_error(
+            "phase2",
+            "entity_failed",
+            note=f"the {entity} extraction of {event_file.name} raised; the chapter is not marked "
+            "done and is retried: re-run Phase 2 for the book",
+            entity=entity,
+            error=type(res).__name__,
+            reason=_failure_reason(res),
+            event_file=event_file.name,
+        )
+    return failed
+
+
 async def extract_all_async(
     event_file: Path,
     parsed_file: Path,
@@ -1335,13 +1566,28 @@ async def extract_all_async(
         for idx, se_key in key_map.items():
             res = results[idx]
             if isinstance(res, dict):
-                new_ids = res.get("links", {}).get(seid, [])
-                existing = set(se.get(se_key, []))
+                new_ids = _list_or_empty((res.get("links") or {}).get(seid))
+                existing = set(_list_or_empty(se.get(se_key)))
                 se[se_key] = list(existing | set(new_ids))
 
-    write_json_with_lock(event_file, event_data)
+    saved = write_json_with_lock(event_file, event_data)
+    if not saved:
+        observe_error(
+            "phase2",
+            "event_write_refused",
+            note="the schema guard refused the event file write, so the entity links were not "
+            f"saved; fix the event file's schema and re-run Phase 2: {event_file.name}",
+            event_file=event_file.name,
+        )
     # the completed entity types' links are saved: now stop if a model is gone
     raise_if_unavailable(results)
+    failed = _entity_failures(results, key_map, event_file)
+    if not saved:
+        failed.append("event_file_write")
+    if failed:
+        raise EntityTasksFailed(
+            f"{event_file.name}: {', '.join(failed)} failed; the chapter is not marked done"
+        )
 
     def _count(res):
         if isinstance(res, dict):
@@ -1365,83 +1611,20 @@ async def extract_dates_batch_async(
     windows_event: Optional[Dict[str, Any]] = None,
     ask_only: bool = False,
 ) -> Dict[str, Any]:
-    """Extract dates one sub-event - or one paragraph window (``windows``) - at a time."""
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "dates")
-    return await _per_sub_event(
-        lambda one: _extract_dates(one, grok_client, output_root, book_meta, **window),
-        asked,
+    """Extract dates one sub-event - or one paragraph window (``windows``) - at a time.
+    ``parsed_data`` is unused (kept: callers pass it positionally)."""
+    return await _run_entity(
         "dates",
-    )
-
-
-async def _extract_dates(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One dates request for the sub-event(s) in ``event_data``."""
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
         event_data,
         grok_client,
         output_root,
-        entity_type="dates",
-        cache_type="dates",
-        prompt_header=(
-            f"Extract all dates and times from {what}. Return JSON:\n"
-            '{"dates": [{"sub_event_id": "ID", "dates": ['
-            '{"date_start": "YYYY-MM-DD", "date_end": null, '
-            '"time_start": "HH:MM or null", "time_end": null, '
-            '"time_precision": "exact|approximate|null", '
-            '"date_precision": "exact|early|mid|late|spring|summer|fall|winter", '
-            '"time_source": "German|Allied|Zulu|Local|null", '
-            '"original_text": "ONE passage copied exactly from the text"}'
-            "]}]}\n"
-            f"original_text: {QUOTE_RULE}\n"
-            "For approximate dates use prefix: mid-1944-07, early-1944, summer-1942\n"
-            "Sub-events:"
-        ),
-        response_key="dates",
-        inner_key="dates",
-        make_key=_make_date_key,
-        make_record=_make_date_record,
-        id_field="DateID",
-        sub_event_key="dates",
-        book_meta=book_meta,
-        include_fulltext=True,
-        make_filename=_make_date_filename,
-        **window,
+        book_meta,
+        windows_event,
+        ask_only,
     )
 
 
-_VALID_GEO_TYPES = frozenset(
-    [
-        "city",
-        "town",
-        "village",
-        "country",
-        "region",
-        "province",
-        "state",
-        "sea",
-        "ocean",
-        "river",
-        "lake",
-        "mountain",
-        "island",
-        "peninsula",
-        "continent",
-        "military_base",
-        "battlefield",
-        "fortification",
-        "bridge",
-        "port",
-        "airfield",
-        "other",
-    ]
-)
+_VALID_GEO_TYPES = frozenset(GEOGRAPHY_TYPES)
 
 
 def _make_place_record(obj: dict) -> dict:
@@ -1474,33 +1657,41 @@ def _sanitize_rel_index_entry(entity_dir, index, key, stored_file):
     """
     safe = _safe_entity_filename(str(stored_file), key)
     if safe != str(stored_file):
-        logger.warning(
-            "OBSERV entity.index_sanitized dir=%s key=%s stored=%r -> %s",
-            entity_dir.name,
-            key,
-            str(stored_file)[:80],
-            safe,
+        observe_warn(
+            "entity",
+            "index_sanitized",
+            dir=entity_dir.name,
+            key=key,
+            stored=str(stored_file)[:80],
+            sanitized=safe,
+            note="an index key was not a safe file name and was replaced; check the writer of that entry",
         )
         index[key] = safe
     return safe
 
 
-def _process_one_relationship(rel, entity_dir, index):
-    """Resolve + write a single place relationship (containment-guarded). No-op on invalid
-    type, missing endpoints, or a path that escapes ``entity_dir``."""
+def _rel_endpoint_key(value: Any) -> str:
+    """The place index key of a relationship endpoint (THE name rule, same as the index writer)."""
+    return normalize_name(value) if isinstance(value, str) else ""
+
+
+def _process_one_relationship(rel, entity_dir, index) -> bool:
+    """Resolve + write a single place relationship (containment-guarded). Returns True when it was
+    handed to the writer; False (after a counted alert) for an invalid type, a missing/unmatched
+    endpoint, or a path that escapes ``entity_dir``."""
     if not isinstance(rel, dict):
-        return
-    rel_type = rel.get("type", "")
+        return _skip_relationship("not_an_object")
+    rel_type = rel.get("type")
     if rel_type not in _VALID_RELATIONSHIPS:
-        return
-    from_key = rel.get("from", "").lower().replace(" ", "_")
-    to_key = rel.get("to", "").lower().replace(" ", "_")
+        return _skip_relationship("invalid_type")
+    from_key = _rel_endpoint_key(rel.get("from"))
+    to_key = _rel_endpoint_key(rel.get("to"))
     if not from_key or not to_key:
-        return
+        return _skip_relationship("missing_endpoint")
     from_file = index.get(from_key)
     to_file = index.get(to_key)
     if not from_file or not to_file:
-        return
+        return _skip_relationship("unmatched_endpoint")
     # Read-side path-traversal guard (HIGH#3): index values may be pre-fix/tampered and
     # contain "../" or an absolute path. Joining them verbatim to entity_dir and then
     # reading+writing would be an arbitrary-file read/write outside entity_dir. Sanitize to a
@@ -1510,22 +1701,41 @@ def _process_one_relationship(rel, entity_dir, index):
     from_path = _contained_entity_path(entity_dir, safe_from)
     to_path = _contained_entity_path(entity_dir, safe_to)
     if from_path is None or to_path is None:
-        logger.error(
-            "Skipping relationship %s->%s: path escapes %s (symlink?)",
-            from_key,
-            to_key,
-            entity_dir.name,
+        observe_error(
+            "entity",
+            "relationship_path_escape",
+            note="a place relationship was skipped: an endpoint path resolves outside the "
+            "entity directory (a symlink?). Remove the symlink, then re-run Phase 2 for the book",
+            dir=entity_dir.name,
+            rel=rel_type,
+            book=current_book.get() or "",
         )
-        return
+        return False
     _add_relationship(from_path, to_path, rel_type)
+    return True
+
+
+def _skip_relationship(reason: str) -> bool:
+    """Count a place relationship that was not written (one alert per reason, not per item)."""
+    observe_warn_counted(
+        "entity",
+        "relationship_skipped",
+        key=(reason,),
+        note="place relationships from the model were NOT recorded (reason shown): an endpoint "
+        "name matched no place of this chapter, or the type/shape was invalid; if the count is "
+        "large, re-run Phase 2 places for the book",
+        reason=reason,
+        book=current_book.get() or "",
+    )
+    return False
 
 
 def _process_place_relationships(response, entity_dir, index):
     """Write related_places from LLM response into place files."""
-    for item in response.get("places", []):
+    for item in _list_or_empty(response.get("places")):
         if not isinstance(item, dict):
             continue
-        for rel in item.get("relationships", []):
+        for rel in _list_or_empty(item.get("relationships")):
             _process_one_relationship(rel, entity_dir, index)
 
 
@@ -1534,7 +1744,18 @@ def _add_relationship(from_path, to_path, rel_type):
     try:
         data = json.loads(from_path.read_text(encoding="utf-8"))
         to_data = json.loads(to_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as e:
+        observe_warn_counted(
+            "entity",
+            "relationship_endpoint_unreadable",
+            key=(type(e).__name__,),
+            note="a place relationship was NOT recorded: an endpoint place file is missing or "
+            "corrupt. Restore the file named, then re-run Phase 2 for the book",
+            file=from_path.name,
+            to=to_path.name,
+            err=type(e).__name__,
+            book=current_book.get() or "",
+        )
         return
     to_id = to_data.get("PlaceID", "")
     if not to_id:
@@ -1544,7 +1765,16 @@ def _add_relationship(from_path, to_path, rel_type):
         return
     related.append({"PlaceID": to_id, "relationship": rel_type})
     data["related_places"] = related
-    write_json_with_lock(from_path, data)
+    if write_json_with_lock(from_path, data) is False:
+        observe_warn_counted(
+            "entity",
+            "relationship_write_blocked",
+            key=(rel_type,),
+            note="the schema guard blocked a place relationship write (see the BLOCKED line "
+            "above); fix the schema violation and re-run Phase 2 for the book",
+            file=from_path.name,
+            book=current_book.get() or "",
+        )
 
 
 # Sub-event requests in flight per process: each holds an executor thread while it waits for the
@@ -1669,10 +1899,7 @@ def _sub_events_phrase(event_data: Dict[str, Any]) -> str:
     return "this sub-event" if n == 1 else f"these {n} sub-events"
 
 
-_GEO_TYPES = (
-    "city|town|village|country|region|province|state|sea|ocean|river|lake|mountain|island|"
-    "peninsula|continent|military_base|battlefield|fortification|bridge|port|airfield|other"
-)
+_GEO_TYPES = "|".join(GEOGRAPHY_TYPES)
 # original_text is the provenance anchor and the key a windowed answer is attributed by: the ONE
 # quote rule (quote_match.QUOTE_RULE, imported above) for every extractor's prompt.
 # Shapes the groups answer (the model reads every echelon as in scope); make_record does not store
@@ -1692,54 +1919,16 @@ async def extract_places_batch_async(
     windows_event: Optional[Dict[str, Any]] = None,
     ask_only: bool = False,
 ) -> Dict[str, Any]:
-    """Extract places one sub-event - or one paragraph window (``windows``) - at a time."""
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "places")
-    return await _per_sub_event(
-        lambda one: _extract_places(one, grok_client, output_root, book_meta, **window),
-        asked,
+    """Extract places one sub-event - or one paragraph window (``windows``) - at a time.
+    ``parsed_data`` is unused (kept: callers pass it positionally)."""
+    return await _run_entity(
         "places",
-    )
-
-
-async def _extract_places(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One places request for the sub-event(s) in ``event_data``. No coordinates: Phase 3
-    geocodes (asking for them was a guess, and it cut the answer short)."""
-    from src.utils.text_utils import normalize_name
-
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
         event_data,
         grok_client,
         output_root,
-        entity_type="places",
-        cache_type="places",
-        prompt_header=(
-            f"Extract EVERY place named in {what}: each town, village, hamlet, region, river, "
-            "beach, height, bridge, port or other location the text names, even once - a long "
-            "passage names many. Return JSON:\n"
-            f'{{"places": [{{"sub_event_id": "ID", "places": [{{"name": "Name", "type": '
-            f'"{_GEO_TYPES}", "date_context": "YYYY-MM-DD or null", "role_in_event": '
-            '"role or null", "original_text": "exact quote"}], "relationships": [{"from": '
-            '"Place A", "to": "Place B", "type": "part_of|near|contains|connected_by_route"}]}]}'
-            "\n\nSub-events:"
-        ),
-        response_key="places",
-        inner_key="places",
-        make_key=lambda obj: normalize_name(obj.get("name", "")),
-        make_record=_make_place_record,
-        id_field="PlaceID",
-        sub_event_key="places",
-        book_meta=book_meta,
-        include_fulltext=True,
-        post_process=_process_place_relationships,
-        enrich_record=_enrich_place_record,
-        **window,
+        book_meta,
+        windows_event,
+        ask_only,
     )
 
 
@@ -1766,15 +1955,15 @@ def _enrich_in_place(
     changed. HTTP lookups only (no Grok): never fails extraction."""
     import os
 
-    from src.utils.file_lock import locked_json
     from src.schemas.schema_contract import read_for_update
+    from src.utils.file_lock import locked_json
 
     if os.environ.get("PHASE2_REFERENCE_LOOKUPS", "1") == "0":
         return  # off (tests: no network)
     try:
         with locked_json(entity_file) as (data, save):
             data, skip = read_for_update(
-                data, _entity_target_for(entity_file), logger, entity_file.name
+                data, entity_target_for(entity_file), logger, entity_file.name
             )
             if skip or not isinstance(data, dict):
                 return
@@ -1785,12 +1974,14 @@ def _enrich_in_place(
     except (
         Exception
     ) as e:  # noqa: BLE001 - enrichment is additive; never block extraction
-        logger.warning(
-            "OBSERV %s.enrich_skipped file=%s err=%s: not saved - looked up again on the "
-            "record's next mention or run",
+        observe_warn_counted(
             entity,
-            entity_file.name,
-            type(e).__name__,
+            "enrich_skipped",
+            key=(type(e).__name__,),
+            note="a record's reference enrichment failed and was not saved (it is looked up "
+            "again on the record's next mention or run); if err repeats, fix its cause",
+            file=entity_file.name,
+            err=type(e).__name__,
         )
 
 
@@ -1822,31 +2013,107 @@ async def extract_people_groups_batch_async(
     ask_only: bool = False,
 ) -> Dict[str, Any]:
     """Extract people groups one sub-event - or one paragraph window - at a time."""
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "people_groups")
-    return await _per_sub_event(
-        lambda one: _extract_people_groups(
-            one, grok_client, output_root, book_meta, **window
-        ),
-        asked,
+    return await _run_entity(
         "people_groups",
-    )
-
-
-async def _extract_people_groups(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One people-groups request for the sub-event(s) in ``event_data``."""
-    from src.extraction.people_groups import _normalize_name
-
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
         event_data,
         grok_client,
         output_root,
+        book_meta,
+        windows_event,
+        ask_only,
+    )
+
+
+async def extract_people_batch_async(
+    event_data: Optional[Dict[str, Any]],
+    grok_client: GrokClient,
+    output_root: Path,
+    book_meta: Optional[Dict[str, str]] = None,
+    windows_event: Optional[Dict[str, Any]] = None,
+    ask_only: bool = False,
+) -> Dict[str, Any]:
+    """Extract people one sub-event - or one paragraph window - at a time — includes fulltext.
+    The people-enrichment coverage is counted around the apply pass (not when only asking:
+    nothing is recorded then, and the counts are shared state)."""
+    from src.extraction.people import _emit_enrich_summary, _reset_enrich_counts
+
+    _load_people_exclusions(output_root / "people")
+    return await _run_entity(
+        "people",
+        event_data,
+        grok_client,
+        output_root,
+        book_meta,
+        windows_event,
+        ask_only,
+        before=_reset_enrich_counts,
+        after=lambda: _emit_enrich_summary("batch"),
+    )
+
+
+# --- the per-entity requests: ONE table (adding an entity is one entry) -------------------------
+# Each spec returns the ``_batch_extract`` keyword arguments of one request for ``what`` (the
+# sub-event phrase). Naming is kept as stored/cached: ``people_groups`` is the entity and dir,
+# ``peoplegroups`` its cache type and sub-event key, ``groups`` its response key.
+
+
+def _dates_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    return dict(
+        entity_type="dates",
+        cache_type="dates",
+        prompt_header=(
+            f"Extract all dates and times from {what}. Return JSON:\n"
+            '{"dates": [{"sub_event_id": "ID", "dates": ['
+            '{"date_start": "YYYY-MM-DD", "date_end": null, '
+            '"time_start": "HH:MM or null", "time_end": null, '
+            '"time_precision": "exact|approximate|null", '
+            '"date_precision": "exact|early|mid|late|spring|summer|fall|winter", '
+            '"time_source": "German|Allied|Zulu|Local|null", '
+            '"original_text": "ONE passage copied exactly from the text"}'
+            "]}]}\n"
+            f"original_text: {QUOTE_RULE}\n"
+            "For approximate dates use prefix: mid-1944-07, early-1944, summer-1942\n"
+            "Sub-events:"
+        ),
+        response_key="dates",
+        inner_key="dates",
+        make_key=_make_date_key,
+        make_record=_make_date_record,
+        id_field="DateID",
+        sub_event_key="dates",
+        make_filename=_make_date_filename,
+    )
+
+
+def _places_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    """No coordinates: Phase 3 geocodes (asking for them was a guess, and it cut the answer
+    short)."""
+    return dict(
+        entity_type="places",
+        cache_type="places",
+        prompt_header=(
+            f"Extract EVERY place named in {what}: each town, village, hamlet, region, river, "
+            "beach, height, bridge, port or other location the text names, even once - a long "
+            "passage names many. Return JSON:\n"
+            f'{{"places": [{{"sub_event_id": "ID", "places": [{{"name": "Name", "type": '
+            f'"{_GEO_TYPES}", "date_context": "YYYY-MM-DD or null", "role_in_event": '
+            '"role or null", "original_text": "exact quote"}], "relationships": [{"from": '
+            '"Place A", "to": "Place B", "type": "part_of|near|contains|connected_by_route"}]}]}'
+            "\n\nSub-events:"
+        ),
+        response_key="places",
+        inner_key="places",
+        make_key=lambda obj: normalize_name(obj.get("name", "")),
+        make_record=_make_place_record,
+        id_field="PlaceID",
+        sub_event_key="places",
+        post_process=_process_place_relationships,
+        enrich_record=_enrich_place_record,
+    )
+
+
+def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    return dict(
         entity_type="people_groups",
         cache_type="peoplegroups",
         prompt_header=(
@@ -1865,7 +2132,7 @@ async def _extract_people_groups(
         ),
         response_key="groups",
         inner_key="groups",
-        make_key=lambda obj: _normalize_name(
+        make_key=lambda obj: normalize_name(
             obj.get("group_name") or obj.get("name") or ""
         ),
         make_record=lambda obj: {
@@ -1877,61 +2144,14 @@ async def _extract_people_groups(
         },
         id_field="GroupID",
         sub_event_key="peoplegroups",
-        book_meta=book_meta,
-        include_fulltext=True,
         enrich_record=_enrich_group_record,
-        **window,
     )
 
 
-async def extract_people_batch_async(
-    event_data: Optional[Dict[str, Any]],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]] = None,
-    windows_event: Optional[Dict[str, Any]] = None,
-    ask_only: bool = False,
-) -> Dict[str, Any]:
-    """Extract people one sub-event - or one paragraph window - at a time — includes fulltext."""
-    from src.extraction.people import _reset_enrich_counts, _emit_enrich_summary
+def _people_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
+    from src.extraction.people import _enrich_person_batch_apply
 
-    _load_people_exclusions(output_root / "people")
-    asked, window = _window_kwargs(event_data, windows_event, ask_only, "people")
-    if (
-        ask_only
-    ):  # nothing is recorded: no enrichment to count (and the counts are shared state)
-        return await _per_sub_event(
-            lambda one: _extract_people(
-                one, grok_client, output_root, book_meta, **window
-            ),
-            asked,
-            "people",
-        )
-    _reset_enrich_counts()  # batch-path people-enrichment coverage (summary after the apply pass)
-    result = await _per_sub_event(
-        lambda one: _extract_people(one, grok_client, output_root, book_meta, **window),
-        asked,
-        "people",
-    )
-    _emit_enrich_summary("batch")
-    return result
-
-
-async def _extract_people(
-    event_data: Dict[str, Any],
-    grok_client: GrokClient,
-    output_root: Path,
-    book_meta: Optional[Dict[str, str]],
-    **window: Any,
-) -> Dict[str, Any]:
-    """One people request for the sub-event(s) in ``event_data``."""
-    from src.extraction.people import _normalize_name, _enrich_person_batch_apply
-
-    what = _sub_events_phrase(event_data)
-    return await _batch_extract(
-        event_data,
-        grok_client,
-        output_root,
+    return dict(
         entity_type="people",
         cache_type="people",
         prompt_header=(
@@ -1962,7 +2182,7 @@ async def _extract_people(
         make_key=lambda obj: (
             ""
             if _is_not_a_person(obj.get("name", ""))
-            else _normalize_name(_strip_rank(obj.get("name", "")))
+            else normalize_name(_strip_rank(obj.get("name", "")))
         ),
         make_record=lambda obj: {
             "name": _strip_rank(obj.get("name", "")),
@@ -1972,10 +2192,66 @@ async def _extract_people(
         },
         id_field="PersonID",
         sub_event_key="people",
-        book_meta=book_meta,
-        include_fulltext=True,
         enrich_record=lambda entity_file: _enrich_person_batch_apply(
             entity_file, grok_client
         ),
+    )
+
+
+ENTITY_SPECS: Dict[str, Callable[[str, GrokClient], Dict[str, Any]]] = {
+    "dates": _dates_spec,
+    "places": _places_spec,
+    "people_groups": _people_groups_spec,
+    "people": _people_spec,
+}
+
+
+async def _extract_entity(
+    entity: str,
+    event_data: Dict[str, Any],
+    grok_client: GrokClient,
+    output_root: Path,
+    book_meta: Optional[Dict[str, str]],
+    **window: Any,
+) -> Dict[str, Any]:
+    """One ``entity`` request for the sub-event(s) in ``event_data`` (``ENTITY_SPECS``)."""
+    spec = ENTITY_SPECS[entity](_sub_events_phrase(event_data), grok_client)
+    return await _batch_extract(
+        event_data,
+        grok_client,
+        output_root,
+        book_meta=book_meta,
+        include_fulltext=True,
+        **spec,
         **window,
     )
+
+
+async def _run_entity(
+    entity: str,
+    event_data: Optional[Dict[str, Any]],
+    grok_client: GrokClient,
+    output_root: Path,
+    book_meta: Optional[Dict[str, str]],
+    windows_event: Optional[Dict[str, Any]],
+    ask_only: bool,
+    *,
+    before: Optional[Callable[[], None]] = None,
+    after: Optional[Callable[[], None]] = None,
+) -> Dict[str, Any]:
+    """The ONE entity runner: one ``_extract_entity`` request per sub-event - or per paragraph
+    window (``windows``) - merged. ``before``/``after`` run around it, except when only asking
+    (``ask_only``: nothing is recorded)."""
+    asked, window = _window_kwargs(event_data, windows_event, ask_only, entity)
+    if before and not ask_only:
+        before()
+    result = await _per_sub_event(
+        lambda one: _extract_entity(
+            entity, one, grok_client, output_root, book_meta, **window
+        ),
+        asked,
+        entity,
+    )
+    if after and not ask_only:
+        after()
+    return result

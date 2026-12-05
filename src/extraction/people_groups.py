@@ -9,19 +9,31 @@ with central index for lookups.
 import json
 import logging
 import re
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from ulid import new as new_ulid
-
-from src.grok_client import for_chapter_book
-from src.grok_client import GrokClient
+from src.extraction._entity_common import (
+    load_book_metadata,
+    event_registry_key,
+    is_event_processed,
+    load_processed_registry,
+    parsed_sibling,
+    save_processed_registry,
+)
+from src.grok_client import GrokClient, current_book, for_chapter_book
 from src.json_schemas import PEOPLE_GROUP_ITEM_SCHEMA
-from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error, observe_warn
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
-from src.utils.text_utils import normalize_name
+from src.utils.entity_records import merge_mentions
+from src.utils.ids import new_ulid
+from src.utils.json_validator import fix_invalid_ulids
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
+from src.utils.text_utils import require_name_key
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
@@ -35,42 +47,36 @@ from src.schemas import entity_version as _entity_version
 SCHEMA_TARGET = _entity_version("people_groups")
 
 
-@lru_cache(maxsize=5000)
-def _normalize_name(name: str) -> str:
-    """Normalize group name for index lookup (deprecated - use text_utils.normalize_name)."""
-    return normalize_name(name)
-
-
 def _name_to_filename(name: str, group_id: str) -> str:
-    """Convert group name to safe filename with ULID prefix."""
-    # Take first 8 chars of ULID for uniqueness
-    prefix = group_id[:8]
-    # Sanitize name for filename
+    """Convert group name to a safe filename ending in the ULID's random part (task 1.8: the
+    timestamp head made two same-second groups share a file). The name part is capped in bytes
+    (a long non-Latin name raised ENAMETOOLONG)."""
+    from src.extraction.batch_parallel import entity_id_suffix
+
     safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in name)
     safe_name = safe_name.replace(" ", "_")
-    return f"{safe_name}_{prefix}.json"
-
-
-def _update_index(index_file: Path, name: str, filename: str):
-    """Update index.json with name -> filename mapping."""
-    index = {}
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            index = json.load(f)
-
-    normalized = _normalize_name(name)
-    index[normalized] = filename
-
-    with open(index_file, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False)
+    while len(safe_name.encode("utf-8")) > 150:
+        safe_name = safe_name[:-1]
+    return f"{safe_name or 'group'}_{entity_id_suffix(group_id)}.json"
 
 
 def _merge_list_by_id(existing: list, new_items: list, id_key: str) -> list:
     """Merge lists, deduplicating by ID key."""
     existing_ids = {item.get(id_key) for item in existing if item.get(id_key)}
     for item in new_items:
-        if item.get(id_key) and item[id_key] not in existing_ids:
+        if not item.get(id_key):
+            observe_warn_counted(
+                "groups",
+                "merge_item_without_id",
+                key=(id_key,),
+                note=f"a merged item had no {id_key} and was dropped; the extraction minted no id "
+                "for it, so check the answer's shape and re-run Phase 2 people_groups",
+                id_key=id_key,
+            )
+            continue
+        if item[id_key] not in existing_ids:
             existing.append(item)
+            existing_ids.add(item[id_key])
     return existing
 
 
@@ -79,37 +85,48 @@ def _merge_string_sets(existing: list, new_items: list) -> list:
     return sorted(set(existing) | set(new_items))
 
 
+def _fill_scalars(merged: Dict, new_group: Dict) -> None:
+    """Fill the single-value fields ``merged`` lacks from ``new_group``."""
+    for field in ("nationality", "group_type", "parent_organization"):
+        if new_group.get(field) and not merged.get(field):
+            merged[field] = new_group[field]
+
+
+def _merge_string_fields(merged: Dict, new_group: Dict) -> None:
+    """Union the string-list fields of ``new_group`` into ``merged``."""
+    for field in (
+        "member_countries",
+        "sub_organizations",
+        "aliases",
+        "constituent_units",
+    ):
+        if new_group.get(field):
+            merged[field] = _merge_string_sets(
+                merged.get(field) or [], new_group[field]
+            )
+
+
 def _merge_group(existing: Dict, new_group: Dict) -> Dict:
     """Merge new group data into existing group."""
     merged = existing.copy()
 
-    # Merge event mentions
-    merged["event_mentions"] = _merge_list_by_id(
-        merged.get("event_mentions", []),
-        new_group.get("event_mentions", []),
-        "MentionID",
-    )
+    # Merge event mentions by what they say (MentionIDs are minted per run, so an id match
+    # would duplicate every mention on a re-process).
+    merged["event_mentions"] = list(merged.get("event_mentions") or [])
+    merge_mentions(merged["event_mentions"], new_group.get("event_mentions"))
 
     # Update description if new one is longer
     if len(new_group.get("description", "")) > len(existing.get("description", "")):
         merged["description"] = new_group["description"]
 
-    # Merge member countries and sub-organizations
-    if "member_countries" in new_group:
-        merged["member_countries"] = _merge_string_sets(
-            merged.get("member_countries", []), new_group["member_countries"]
-        )
-
-    if "sub_organizations" in new_group:
-        merged["sub_organizations"] = _merge_string_sets(
-            merged.get("sub_organizations", []), new_group["sub_organizations"]
-        )
-
     # Merge members (people)
-    if "members" in new_group:
+    if new_group.get("members"):
         merged["members"] = _merge_list_by_id(
             merged.get("members", []), new_group["members"], "PersonID"
         )
+
+    _merge_string_fields(merged, new_group)
+    _fill_scalars(merged, new_group)
 
     # PROMOTION: a provisional group (bootstrapped from a person's units_served) that is now
     # confirmed by a REAL narrative extraction is no longer ambiguous — clear the provisional
@@ -128,29 +145,28 @@ def _merge_group(existing: Dict, new_group: Dict) -> Dict:
 
 def _is_already_processed(groups_dir: Path, event_file: Path) -> bool:
     """Check if event file was already processed."""
-    processed_registry = groups_dir / ".processed_events.json"
-    if not processed_registry.exists():
-        return False
-    with open(processed_registry, "r", encoding="utf-8") as f:
-        processed = json.load(f)
-    return str(event_file.resolve()) in processed
+    processed = load_processed_registry(groups_dir, "people_groups")
+    # Legacy: the absolute-path key of the old scheme names this exact file, so it is trusted.
+    return (
+        is_event_processed(processed, event_file, per_book=False)
+        or str(event_file.resolve()) in processed
+    )
 
 
 def _mark_as_processed(
     groups_dir: Path, event_file: Path, groups_count: int, extracted_date: str
 ):
     """Mark event file as processed."""
-    processed_registry = groups_dir / ".processed_events.json"
-    processed = {}
-    if processed_registry.exists():
-        with open(processed_registry, "r", encoding="utf-8") as f:
-            processed = json.load(f)
-    processed[str(event_file.resolve())] = {
-        "processed_at": extracted_date,
-        "groups_extracted": groups_count,
-    }
-    with open(processed_registry, "w", encoding="utf-8") as f:
-        json.dump(processed, f, indent=2)
+    save_processed_registry(
+        groups_dir,
+        "people_groups",
+        {
+            event_registry_key(event_file): {
+                "processed_at": extracted_date,
+                "groups_extracted": groups_count,
+            }
+        },
+    )
 
 
 def _build_extraction_prompt(event_data: dict) -> str:
@@ -200,17 +216,19 @@ def _parse_groups_response(response: Any) -> list:
     else:
         groups, shape = [], "unknown"
     if not groups:
-        logger.info(
-            "OBSERV people_groups.parse shape=%s groups=0 (keys=%s)",
-            shape,
-            list(data.keys()) if isinstance(data, dict) else type(data).__name__,
+        observe_info(
+            "people_groups",
+            "parse",
+            shape=shape,
+            groups=0,
+            keys=list(data.keys()) if isinstance(data, dict) else type(data).__name__,
         )
     return groups
 
 
 def _validate_group_items(items: list) -> list:
     """Validate group items against schema, dropping invalid ones."""
-    from jsonschema import validate, ValidationError
+    from jsonschema import ValidationError, validate
 
     valid = []
     for item in items:
@@ -218,7 +236,18 @@ def _validate_group_items(items: list) -> list:
             validate(instance=item, schema=PEOPLE_GROUP_ITEM_SCHEMA)
             valid.append(item)
         except ValidationError as e:
-            logger.warning("Dropping invalid group item: %s", e.message)
+            observe_warn_counted(
+                "groups",
+                "invalid_item_dropped",
+                key=("/".join(str(p) for p in e.absolute_path) or e.validator,),
+                note="a group item failed the schema and was NOT saved; check the answer for "
+                "that field and re-run Phase 2 people_groups for the book if groups are missing",
+                group=str(
+                    item.get("group_name", "?") if isinstance(item, dict) else "?"
+                )[:60],
+                reason=str(e.message)[:120],
+                book=current_book.get() or "",
+            )
     return valid
 
 
@@ -245,14 +274,24 @@ def _coerce_group_schema_keys(group: dict) -> None:
 
         strip_unmodeled_keys(group, GROUPS_OUTPUT_SCHEMA, _obs)
     except Exception as e:  # noqa: BLE001 - normalization must never break extraction
-        logger.debug("group schema-key coercion skipped: %s", e)
+        observe_warn_counted(
+            "groups",
+            "key_coercion_failed",
+            key=(type(e).__name__,),
+            note="stray keys could not be stripped, so the schema guard may refuse this group; "
+            "fix the cause and re-run Phase 2 people_groups for the book",
+            group=str(group.get("group_name", "?"))[:60],
+            err=type(e).__name__,
+        )
 
 
-def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> None:
-    """Merge `group` into an existing group file under its own lock (add-to-it)."""
-    from src.utils.file_lock import locked_json
+def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> bool:
+    """Merge `group` into an existing group file under its own lock (add-to-it). True when saved;
+    False when the record was skipped (future schema) or the guard refused the save (alerted by
+    ``locked_json``): the caller must not count it as updated."""
     from src.schemas import inject_metadata
     from src.schemas.schema_contract import read_for_update
+    from src.utils.file_lock import locked_json
 
     with locked_json(group_file) as (existing_group, save):
         # Older records merge best-effort (upgrade case-by-case if registered); a FUTURE-schema
@@ -260,19 +299,22 @@ def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> Non
         existing_group, skip = read_for_update(
             existing_group, SCHEMA_TARGET, logger, group_name
         )
-        if not skip:
-            merged = _merge_group(existing_group, group)
-            inject_metadata(merged)
-            save(merged)
-    logger.info("    Updated: %s", group_name)
+        if skip:
+            return False
+        merged = _merge_group(existing_group, group)
+        inject_metadata(merged)
+        saved = bool(save(merged))
+    if saved:
+        logger.info("    Updated: %s", group_name)
+    return saved
 
 
 def _create_new_group(
     groups_dir: Path, group: dict, group_id: str, group_name: str
 ) -> Optional[str]:
     """Create a new group file. Returns the filename on success, None if write-blocked."""
-    from src.utils.file_lock import write_json_with_lock
     from src.schemas import inject_metadata
+    from src.utils.file_lock import write_json_with_lock
 
     filename = _name_to_filename(group_name, group_id)
     inject_metadata(group)
@@ -293,7 +335,7 @@ def _create_new_group(
 
 def _save_group(
     groups_dir: Path, index_file: Path, group: dict, book: str, author: str, series: str
-):
+) -> Optional[Path]:
     """Save or merge a group file — conflict-safe WITHOUT a queue.
 
     The find-vs-create decision is serialised on the shared group ``index_file`` under
@@ -309,11 +351,16 @@ def _save_group(
     _coerce_group_schema_keys(group)
     # HIGH#7a: GroupID is a NEW entity id — MINT it server-side, never trust the LLM's value.
     llm_group_id = group.get("GroupID")
-    group_id = str(new_ulid())
+    group_id = new_ulid()
     group["GroupID"] = group_id
     if llm_group_id and llm_group_id != group_id:
-        logger.info(
-            "OBSERV id.minted entity=people_group field=GroupID replaced_llm_value=1"
+        observe(
+            "id",
+            "minted",
+            status="ok",
+            entity="people_group",
+            field="GroupID",
+            replaced_llm_value="1",
         )
 
     # Add book metadata to event mentions
@@ -324,45 +371,57 @@ def _save_group(
 
     from src.utils.file_lock import locked_json
 
-    normalized = _normalize_name(group_name)
+    normalized = require_name_key(str(group_name), "people_groups", "group")
+    if (
+        not normalized
+    ):  # alerted; "" would collide every unkeyable group onto one record
+        return None
     with locked_json(index_file) as (index, save_index):
         existing_filename = index.get(normalized)
         if existing_filename and (groups_dir / existing_filename).exists():
-            _merge_existing_group(groups_dir / existing_filename, group, group_name)
-        else:
-            filename = _create_new_group(groups_dir, group, group_id, group_name)
-            if filename:
-                index[normalized] = filename
-                save_index(index)
+            if not _merge_existing_group(
+                groups_dir / existing_filename, group, group_name
+            ):
+                return None
+            return groups_dir / existing_filename
+        filename = _create_new_group(groups_dir, group, group_id, group_name)
+        if not filename:
+            return None
+        index[normalized] = filename
+        if not save_index(
+            index
+        ):  # refused (alerted by locked_json): never report it indexed
+            return None
+        return groups_dir / filename
 
 
-def _observe_groups_yield(event_data: dict, produced: int) -> None:
-    """Emit the expected-yield baseline for groups (fail-safe): distinguishes a starved event
-    (sub-events had no resolved fulltext) from a genuinely group-free section."""
-    try:
-        event_obj = event_data.get("Event", {}) if isinstance(event_data, dict) else {}
-        sub_events = event_obj.get("Sub-events", []) or []
-        event_id = event_obj.get("EventID", "") or "?"
-        observe_yield(
-            "groups",
-            event_id,
-            len(sub_events),
-            count_nonempty_fulltext(event_data),
-            produced,
-        )
-    except Exception as e:  # noqa: BLE001 - observability must never break extraction
-        logger.debug("groups yield observe skipped: %s", e)
+def _groups_ids(event_data: Any, event_file: Path) -> Dict[str, Any]:
+    """The ``event_id`` / ``book`` / ``file`` fields a groups alert carries so it names what to
+    re-run (never raises)."""
+    event = event_data.get("Event") if isinstance(event_data, dict) else None
+    event_id = event.get("EventID", "") if isinstance(event, dict) else ""
+    return {
+        "event_id": event_id,
+        "book": current_book.get() or "",
+        "file": getattr(event_file, "name", str(event_file)),
+    }
 
 
-def _load_book_metadata_for_groups(event_file: Path) -> tuple[str, str, str]:
-    """Load (book, author, series) from the ``-parsed.json`` sibling of ``event_file``.
-
-    Delegates to the shared entity-common loader (same safe isinstance-dict guard as every other
-    entity extractor). Returns empty strings when the sibling is absent/empty (caller fails loud).
-    """
-    from src.extraction._entity_common import load_book_metadata, parsed_sibling
-
-    return load_book_metadata(parsed_sibling(event_file))
+def _alert_groups_unsaved(
+    unsaved: int, groups: list, event_data: Any, event_file: Path
+) -> None:
+    """Groups were not saved: the event is NOT marked processed (the Grok answer is cached, so the
+    next run extracts it again without paying twice)."""
+    observe_error(
+        "groups",
+        "save_failed",
+        note=f"{unsaved} of {len(groups)} groups were NOT saved (schema guard refusal, see the "
+        "update_refused/BLOCKED lines above), so this event is not marked processed; fix the "
+        "cause and re-run Phase 2 people_groups for the book",
+        unsaved=unsaved,
+        **_groups_ids(event_data, event_file),
+    )
+    observe_extraction("people_groups", event_data, len(groups) - unsaved)
 
 
 def _call_groups_grok(prompt, event_file, event_data, grok_client):
@@ -387,19 +446,64 @@ def _call_groups_grok(prompt, event_file, event_data, grok_client):
             # #16 PATTERN-8: truncation bypassed the yield observer -> loud canonical OBSERV + run
             # the yield observer (produced=0) so the whole-event drop is visible, not silent.
             observe_error(
-                "groups", "truncation_error", produced=0, reason="GrokTruncationError"
+                "groups",
+                "truncation_error",
+                note="the event was too large for one answer and its groups were NOT extracted; "
+                "re-run Phase 2 people_groups for the book after splitting the event (smaller "
+                "windows)",
+                produced=0,
+                reason="GrokTruncationError",
+                **_groups_ids(event_data, event_file),
             )
-            _observe_groups_yield(event_data, 0)
+            observe_extraction("people_groups", event_data, 0)
             return None
         raise
 
     if response is None or response == "":
         logger.error("  Failed to get response from Grok API")
         # Empty response is also a point-of-loss drop that bypassed the yield observer.
-        observe_error("groups", "empty_response", produced=0, reason="empty_response")
-        _observe_groups_yield(event_data, 0)
+        observe_error(
+            "groups",
+            "empty_response",
+            note="Grok returned nothing for this event and its groups were NOT extracted; "
+            "re-run Phase 2 people_groups for the book",
+            produced=0,
+            reason="empty_response",
+            **_groups_ids(event_data, event_file),
+        )
+        observe_extraction("people_groups", event_data, 0)
         return None
     return response
+
+
+def _enrich_and_save_groups(
+    groups: list, groups_dir: Path, book: str, author: str, series: str
+) -> int:
+    """Enrich (Wikipedia, best-effort) and save each group; returns how many were NOT saved."""
+    index_file = groups_dir / "index.json"
+    unsaved = 0
+    for group in groups:
+        # Phase-2 Wikipedia enrichment (text + images). Phase 2 owns ALL
+        # Grokipedia/Wikipedia enrichment; this augments in place before the native
+        # save. Fail-safe: enrichment must never block extraction.
+        try:
+            from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
+
+            enrich_group_from_wikipedia(group)
+        except Exception as e:  # noqa: BLE001 - enrichment is best-effort
+            observe_warn_counted(
+                "groups",
+                "enrich_failed",
+                key=(type(e).__name__,),
+                note="a group's Wikipedia enrichment failed, so it is saved without it; if err "
+                "repeats, fix its cause and re-run enrichment",
+                group=str(group.get("group_name", "Unknown"))[:60],
+                err=type(e).__name__,
+            )
+        if _save_group(groups_dir, index_file, group, book, author, series) is None:
+            unsaved += 1
+
+    return unsaved
 
 
 @for_chapter_book
@@ -427,7 +531,7 @@ def extract_people_groups(
     # {Chapter, Event}). Load it the same way people/places/dates do and FAIL LOUD on missing —
     # the previous event_data.get("book", "Unknown") silently stamped every group with "Unknown"
     # (mandatory-provenance corruption), diverging from the batch path which threads real metadata.
-    book, author, series = _load_book_metadata_for_groups(event_file)
+    book, author, series = load_book_metadata(parsed_sibling(event_file))
     from src.extraction._entity_common import require_book_provenance
 
     require_book_provenance(
@@ -450,37 +554,32 @@ def extract_people_groups(
         # #8 PATTERN-8: the JSONDecodeError path returned groups_dir BEFORE the yield observer ran,
         # so a parse-failure was indistinguishable from a legitimate zero. Emit a canonical
         # point-of-loss OBSERV and run the yield observer (produced=0) AHEAD of the early return.
-        observe_error("groups", "parse_error", produced=0, reason=type(e).__name__)
-        _observe_groups_yield(event_data, 0)
+        observe_error(
+            "groups",
+            "parse_error",
+            note="Grok's answer could not be parsed and this event's groups were NOT extracted; "
+            "re-run Phase 2 people_groups for the book",
+            produced=0,
+            reason=type(e).__name__,
+            **_groups_ids(event_data, event_file),
+        )
+        observe_extraction("people_groups", event_data, 0)
         return groups_dir
 
     if not groups:
         logger.info("  No people groups found")
-        _observe_groups_yield(event_data, 0)
+        observe_extraction("people_groups", event_data, 0)
         return groups_dir
 
-    groups = _fix_invalid_ulids(groups)
+    groups = fix_invalid_ulids(groups, "GroupID")
     groups = _validate_group_items(groups)
 
-    index_file = groups_dir / "index.json"
-    for group in groups:
-        # Phase-2 Wikipedia enrichment (text + images). Phase 2 owns ALL
-        # Grokipedia/Wikipedia enrichment; this augments in place before the native
-        # save. Fail-safe: enrichment must never block extraction.
-        try:
-            from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
-
-            enrich_group_from_wikipedia(group)
-        except Exception as e:  # noqa: BLE001 - enrichment is best-effort
-            logger.warning(
-                "  Wikipedia enrichment failed for group %s: %s",
-                group.get("group_name", "Unknown"),
-                e,
-            )
-        _save_group(groups_dir, index_file, group, book, author, series)
-
+    unsaved = _enrich_and_save_groups(groups, groups_dir, book, author, series)
+    if unsaved:
+        _alert_groups_unsaved(unsaved, groups, event_data, event_file)
+        return groups_dir  # deferred, not dropped: not marked processed, so re-run next time
     _mark_as_processed(
         groups_dir, event_file, len(groups), event_data.get("extracted_date", "")
     )
-    _observe_groups_yield(event_data, len(groups))
+    observe_extraction("people_groups", event_data, len(groups))
     return groups_dir

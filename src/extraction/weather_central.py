@@ -1,36 +1,46 @@
 """Weather extraction with central repository and API integration."""
 
-import json
 import logging
 import math
 import re
-from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
-import ulid
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.grok_client import for_chapter_book
-from src.grok_client import GrokClient, BatchModeCollecting, GrokTruncationError
-from src.extraction.starvation_signal import (
-    note_empty_fulltext_skip,
-    warn_all_subevents_empty,
+from src.extraction._entity_common import (
+    load_book_metadata,
+    load_json_index,
+    event_registry_key,
+    is_event_processed,
+    load_processed_registry,
+    persist_index,
+    save_processed_registry,
 )
-from src.utils.entity_records import is_record_file, merge_mentions
-from src.utils.file_lock import write_json_with_lock
+from src.extraction.starvation_signal import note_empty_fulltext_skip
+from src.grok_client import (
+    BatchModeCollecting,
+    GrokClient,
+    GrokTruncationError,
+    for_chapter_book,
+)
+from src.utils.entity_records import add_event_mention, is_record_file
 from src.utils.fetch_provenance import STRUCTURED, recorded_fetch
-from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
-
+from src.utils.file_lock import write_json_with_lock
+from src.utils.ids import new_ulid
+from src.utils.json_io import RAISE, read_json
+from src.utils.json_validator import fix_invalid_ulids
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 from src.utils.prompt_loader import get_system_prompt
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
 # Schema version this module targets — derived from the central per-entity map.
 from src.schemas import entity_version as _entity_version
+from src.utils.clock import utc_now_iso
 
 SCHEMA_TARGET = _entity_version("weather")
 
@@ -88,7 +98,7 @@ def _is_valid_weather_mention(mention: dict) -> tuple[bool, str]:
     if not mention.get("weather_description"):
         return False, "null description"
 
-    if not mention.get("original_text"):
+    if not mention.get("original_text") and mention.get("quote_status") != "unquoted":
         return False, "null original_text"
 
     return True, ""
@@ -218,8 +228,19 @@ def _build_date_id_lookup(dates_dir: Path) -> Dict[str, Dict[str, Any]]:
         if not is_record_file(f):
             continue
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = read_json(f, default=None, on_corrupt=RAISE)
+        except (OSError, ValueError, RecursionError) as e:
+            observe_warn_counted(
+                "weather",
+                "date_record_unreadable",
+                key=(type(e).__name__,),
+                note="a date record cannot be read, so weather mentions on it carry no DateID; "
+                "fix or restore that file in output/dates and re-run Phase 2 weather",
+                file=f.name,
+                err=type(e).__name__,
+            )
+            continue
+        if data is None:  # merged away since the listing
             continue
         ds = data.get("date_start")
         did = data.get("DateID")
@@ -271,7 +292,14 @@ def _lookup_coordinates(
         from src.extraction.places import _build_place_name_index
 
         name_to_id, file_data = _build_place_name_index(places_dir)
-    except Exception:  # noqa: BLE001 - places unavailable
+    except Exception as e:  # noqa: BLE001 - places unavailable
+        observe_error(
+            "weather",
+            "place_index_failed",
+            note="the places index could not be built, so weather is written WITHOUT PlaceIDs; "
+            "fix output/places and re-run Phase 2 weather for the book",
+            err=type(e).__name__,
+        )
         return None, None, None, None
 
     pid = _match_place_id(place_name, name_to_id)
@@ -324,7 +352,7 @@ def _create_api_data_dict(api_response: dict) -> dict:
     return {
         "provider": "open-meteo",
         "data_type": "reanalysis",
-        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "retrieved_at": utc_now_iso(),
         "temperature_max_c": daily_data.get("temperature_2m_max", [None])[0],
         "temperature_min_c": daily_data.get("temperature_2m_min", [None])[0],
         "precipitation_mm": daily_data.get("precipitation_sum", [None])[0],
@@ -343,15 +371,23 @@ def _update_existing_weather(
     fetch_api: bool,
     date: str,
 ) -> bool:
-    """Update existing weather file if needed. Returns True if updated."""
+    """Update existing weather file if needed. Returns True if updated (written)."""
+    import copy
+
+    from src.utils.record_delta import persist_delta
+
+    snapshot = copy.deepcopy(weather_data)
     updated_coords = _maybe_update_coordinates(
         weather_data, mention, place_name, places_dir, weather_file
     )
     updated_api = _maybe_fetch_api_data(weather_data, fetch_api, date, weather_file)
 
     if updated_coords or updated_api:
-        write_json_with_lock(weather_file, weather_data)
-        return True
+        # only what this step changed, onto the CURRENT record (the API call above took seconds:
+        # a mention another writer added meanwhile must survive); False = refused (alerted)
+        return persist_delta(
+            weather_file, snapshot, weather_data, weather_file.parent.name
+        )
     return False
 
 
@@ -410,6 +446,46 @@ def _maybe_fetch_api_data(
     return True
 
 
+def _weather_path(
+    weather_dir: Path, weather_id: str, date: str, place_name: str, named_by_id: bool
+) -> tuple[Path, str]:
+    """(file, file name) of a new weather record. ``named_by_id`` (a deterministic WeatherID): the
+    name is the id alone, so the same record is the same file however the place was spelled this
+    time, and a file an interrupted run left is found. Otherwise date + place + the id's random
+    tail (records are located only through index.json, never by recomputing the name).
+    """
+    from src.extraction.batch_parallel import (
+        _contained_entity_path,
+        _safe_entity_filename,
+    )
+
+    if named_by_id:
+        return weather_dir / f"{weather_id}.json", f"{weather_id}.json"
+    safe_date = (date or "undated").replace("-", "")
+    safe_place = (place_name or "unknown").replace(" ", "_").replace(",", "")
+    # place_name is UNTRUSTED (LLM-extracted) — a '/' or '..' survives the .replace() above and would
+    # escape weather_dir. Route the composed name through the shared path-traversal sanitizer +
+    # symlink-containment guard (same discipline as the other entity writers).
+    # The ULID RANDOM tail, not its timestamp prefix: two records for the same place and date
+    # created in the same millisecond (observed + forecast) got the same name and one overwrote the
+    # other.
+    proposed = f"{safe_date}_{safe_place}_{weather_id[-8:]}.json"
+    filename = _safe_entity_filename(proposed, weather_id)
+    weather_file = _contained_entity_path(weather_dir, filename)
+    if weather_file is None:
+        # Containment blocked (symlink escape) — fall back to a pure-ULID name under the dir.
+        observe_warn(
+            "weather",
+            "filename_contained_fallback",
+            place=str(place_name)[:60],
+            weather_id=weather_id,
+            note="matched by a contained file name, not an exact one; check the weather index",
+        )
+        filename = f"{weather_id}.json"
+        weather_file = weather_dir / filename
+    return weather_file, filename
+
+
 def _create_new_weather_file(
     mention: Dict[str, Any],
     date: str,
@@ -418,34 +494,24 @@ def _create_new_weather_file(
     places_dir: Path,
     fetch_api: bool,
     date_id_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> tuple[Path, str]:
-    """Create new weather file. Returns (weather_file, filename)."""
-    weather_id = str(ulid.new())
-    safe_date = (date or "undated").replace("-", "")
-    safe_place = (place_name or "unknown").replace(" ", "_").replace(",", "")
-    # place_name is UNTRUSTED (LLM-extracted) — a '/' or '..' survives the .replace() above and would
-    # escape weather_dir. Route the composed name through the shared path-traversal sanitizer +
-    # symlink-containment guard (same discipline as the other entity writers).
-    from src.extraction.batch_parallel import (
-        _safe_entity_filename,
-        _contained_entity_path,
+    weather_key: Optional[str] = None,
+) -> Optional[tuple[Path, str]]:
+    """Create new weather file. Returns (weather_file, filename), or None when the schema guard
+    refused the record (nothing is written; the caller must not index it).
+
+    The WeatherID is derived from ``weather_key`` (the dedup key) when given, so a re-run finds
+    the file an earlier, interrupted run made: a file that already exists is adopted, never
+    overwritten (it may hold mentions)."""
+    from src.utils.deterministic_ids import weather_id as _weather_id
+
+    weather_id = _weather_id(weather_key) if weather_key else new_ulid()
+    weather_file, filename = _weather_path(
+        weather_dir, weather_id, date, place_name, named_by_id=bool(weather_key)
     )
 
-    # The ULID RANDOM tail, not its timestamp prefix: two records for the same place and date
-    # created in the same millisecond (observed + forecast) got the same name and one overwrote the
-    # other. Records are located only through index.json, never by recomputing this name.
-    proposed = f"{safe_date}_{safe_place}_{weather_id[-8:]}.json"
-    filename = _safe_entity_filename(proposed, weather_id)
-    weather_file = _contained_entity_path(weather_dir, filename)
-    if weather_file is None:
-        # Containment blocked (symlink escape) — fall back to a pure-ULID name under the dir.
-        logger.warning(
-            "OBSERV weather.filename_contained_fallback place=%r weather_id=%s",
-            str(place_name)[:60],
-            weather_id,
-        )
-        filename = f"{weather_id}.json"
-        weather_file = weather_dir / filename
+    if weather_key and weather_file.exists():
+        logger.info("    Adopted weather file left by an earlier run: %s", filename)
+        return weather_file, filename
 
     # Look up coordinates
     latitude, longitude, place_id, _country = _lookup_coordinates(
@@ -481,28 +547,23 @@ def _create_new_weather_file(
             weather_data["source_type"] = "api_only"
             weather_data["api_data"] = _create_api_data_dict(api_response)
 
-    write_json_with_lock(weather_file, weather_data)
+    if not write_json_with_lock(weather_file, weather_data, entity="weather"):
+        return (
+            None  # refused (central update_refused alert): not created, so not indexed
+        )
     logger.info("    Created weather file: %s", filename)
 
     return weather_file, filename
 
 
-def _find_or_create_weather(
+def _weather_keys(
     mention: Dict[str, Any],
-    weather_dir: Path,
-    index: Dict[str, str],
+    date: str,
+    place_name: str,
     places_dir: Path,
-    fetch_api: bool = True,
-    date_id_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
-    event_id: str = "",
-) -> Path:
-    """Find existing weather file or create new one, updating if needed."""
-    date = _exact_date(
-        mention.get("date")
-    )  # "" = undated: kept, never dropped for its date
-    mention["date"] = date
-    place_name = _clean_text(mention.get("place_name")) or ""
-
+    event_id: str,
+) -> tuple:
+    """(legacy name key, canonical key) of a weather statement."""
     # Dedup key: prefer the CANONICAL PlaceID (so 'Saint-Lô' / 'St Lo' / an alias collapse
     # to ONE weather file per place+date); fall back to the normalized name when the place
     # can't be resolved. Index entries created before this used the name key — tolerate
@@ -523,6 +584,60 @@ def _find_or_create_weather(
     if kind != "observed":
         # observed keys are unchanged (existing records); others get their own record
         name_key, weather_key = f"{name_key}_{kind}", f"{weather_key}_{kind}"
+    return name_key, weather_key
+
+
+def _update_weather_record(
+    weather_file: Path,
+    mention: Dict[str, Any],
+    place_name: str,
+    places_dir: Path,
+    fetch_api: bool,
+    date: str,
+) -> None:
+    """Add a statement to an indexed weather record (an unreadable one raises; the per-event
+    handler counts it; a missing one too)."""
+    weather_data = read_json(weather_file, default=None, on_corrupt=RAISE)
+    if weather_data is None:
+        raise FileNotFoundError(
+            f"weather record {weather_file.name} is in the index but missing"
+        )
+    # Read the historical record under this module's schema contract: a FUTURE-schema
+    # record is skipped gracefully (code not built for it); older records update
+    # best-effort (upgrade case-by-case if registered).
+    from src.schemas.schema_contract import read_for_update
+
+    weather_data, skip = read_for_update(
+        weather_data, SCHEMA_TARGET, logger, weather_file.name
+    )
+    if not skip:
+        _update_existing_weather(
+            weather_file, weather_data, mention, place_name, places_dir, fetch_api, date
+        )
+
+
+def _find_or_create_weather(
+    mention: Dict[str, Any],
+    weather_dir: Path,
+    index: Dict[str, str],
+    places_dir: Path,
+    fetch_api: bool = True,
+    date_id_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
+    event_id: str = "",
+) -> Optional[Path]:
+    """Find existing weather file or create new one, updating if needed. The index entry of a
+    new record is saved at once (``persist_index``, read back), so a crash later in the run cannot
+    leave the file without its index entry. None when the schema guard refused a new record.
+    """
+    date = _exact_date(
+        mention.get("date")
+    )  # "" = undated: kept, never dropped for its date
+    mention["date"] = date
+    place_name = _clean_text(mention.get("place_name")) or ""
+
+    name_key, weather_key = _weather_keys(
+        mention, date, place_name, places_dir, event_id
+    )
 
     # Check if file exists (canonical key, then legacy name key)
     existing_key = (
@@ -531,42 +646,32 @@ def _find_or_create_weather(
         else (name_key if name_key in index else None)
     )
     if existing_key:
-        weather_file = weather_dir / index[existing_key]
         # keep both keys pointing at the survivor (so later aliases find it)
-        index.setdefault(weather_key, index[existing_key])
-
-        # Load existing file
-        with open(weather_file, "r", encoding="utf-8") as f:
-            weather_data = json.load(f)
-
-        # Read the historical record under this module's schema contract: a FUTURE-schema
-        # record is skipped gracefully (code not built for it); older records update
-        # best-effort (upgrade case-by-case if registered).
-        from src.schemas.schema_contract import read_for_update
-
-        weather_data, skip = read_for_update(
-            weather_data, SCHEMA_TARGET, logger, weather_file.name
+        if weather_key not in index:
+            index[weather_key] = index[existing_key]
+            persist_index(weather_dir / "index.json", {weather_key: index[weather_key]})
+        weather_file = weather_dir / index[existing_key]
+        _update_weather_record(
+            weather_file, mention, place_name, places_dir, fetch_api, date
         )
-        if not skip:
-            # Update if needed
-            _update_existing_weather(
-                weather_file,
-                weather_data,
-                mention,
-                place_name,
-                places_dir,
-                fetch_api,
-                date,
-            )
-
         return weather_file
 
     # Create new weather file
-    weather_file, filename = _create_new_weather_file(
-        mention, date, place_name, weather_dir, places_dir, fetch_api, date_id_lookup
+    created = _create_new_weather_file(
+        mention,
+        date,
+        place_name,
+        weather_dir,
+        places_dir,
+        fetch_api,
+        date_id_lookup,
+        weather_key=weather_key,
     )
-
+    if created is None:
+        return None
+    weather_file, filename = created
     index[weather_key] = filename
+    persist_index(weather_dir / "index.json", {weather_key: filename})
     return weather_file
 
 
@@ -584,12 +689,22 @@ def _extracted_data(mention: Dict[str, Any], book: str, author: str) -> Dict[str
         "precipitation_unit": _normalize_precip_unit(mention.get("precipitation_unit")),
         "precipitation_type": _normalize_precip_type(mention.get("precipitation_type")),
         "notable_impact": _clean_text(mention.get("notable_impact")),
-        "original_text": mention.get("original_text", ""),
+        "original_text": mention.get("original_text") or None,
         "book": book,
         "author": author,
         "observation_type": _observation_type(mention.get("observation_type")),
+        **_quote_provenance(mention),
         **_condition_fields(mention),
     }
+
+
+def _quote_provenance(mention: Dict[str, Any]) -> Dict[str, Any]:
+    """``quote_status`` / ``window`` of an unquoted mention (windows.settle_item): the record says
+    its original_text is absent and the paragraph range it was found in. {} for a quoted one.
+    """
+    if mention.get("quote_status") != "unquoted":
+        return {}
+    return {"quote_status": "unquoted", "window": mention.get("window")}
 
 
 def _mention_statement(mention: Dict[str, Any]) -> Dict[str, Any]:
@@ -599,6 +714,7 @@ def _mention_statement(mention: Dict[str, Any]) -> Dict[str, Any]:
         "weather_description": mention.get("weather_description") or None,
         "original_text": mention.get("original_text") or None,
         "observation_type": _observation_type(mention.get("observation_type")),
+        **_quote_provenance(mention),
         **_condition_fields(mention),
     }
 
@@ -615,47 +731,38 @@ def _add_event_mention(
     series: str,
 ) -> None:
     """Add event mention and extracted data to weather file."""
-    from src.utils.file_lock import locked_json
-    from src.schemas.schema_contract import read_for_update
 
-    with locked_json(weather_file) as (weather_data, save):
-        # Read the historical record under this module's schema contract: a FUTURE-schema
-        # record is skipped gracefully (code not built for it); older records merge
-        # best-effort (upgrade case-by-case if registered).
-        weather_data, skip = read_for_update(
-            weather_data, SCHEMA_TARGET, logger, weather_file.name
+    def _add_extracted(weather_data: Dict[str, Any]) -> None:
+        # Add extracted data if not present. Specifics (temperature, precipitation
+        # amount/unit/type) are populated ONLY when the SOURCE TEXT states them - the
+        # prompt forbids inferring/inventing numbers. Unstated quantitative values come
+        # from the deterministic weather APIs in `api_data` (Open-Meteo/NOAA).
+        if not weather_data.get("extracted_data"):
+            weather_data["extracted_data"] = _extracted_data(mention, book, author)
+            if weather_data.get("api_data"):
+                weather_data["source_type"] = "hybrid"
+
+    _, added = add_event_mention(
+        weather_file,
+        {
+            "Event_Name": event_name,
+            "EventID": event_id,
+            "Sub_event_Name": sub_event_name,
+            "Sub_eventID": sub_event_id or None,
+            "book": book,
+            "author": author,
+            "series": series,
+            **_mention_statement(mention),
+        },
+        target=SCHEMA_TARGET,
+        after=_add_extracted,
+    )
+    if not added:
+        logger.info(
+            "    Weather mention not added to %s (repeat or skipped)", weather_file.name
         )
-        if not skip:
-            event_mention = {
-                "MentionID": str(ulid.new()),
-                "Event_Name": event_name,
-                "EventID": event_id,
-                "Sub_event_Name": sub_event_name,
-                "Sub_eventID": sub_event_id,
-                "book": book,
-                "author": author,
-                "series": series,
-                **_mention_statement(mention),
-            }
-            mentions = weather_data.setdefault("event_mentions", [])
-            # The ONE mention rule (entity_records.merge_mentions): the same statement of the same
-            # sub-event is a repeat; every other statement - another wording, sub-event, chapter
-            # or book, or one without a quote - is kept.
-            if not merge_mentions(mentions, [event_mention]):
-                logger.info("    Weather already has this statement, skipping")
-                return
-
-            # Add extracted data if not present. Specifics (temperature, precipitation
-            # amount/unit/type) are populated ONLY when the SOURCE TEXT states them — the
-            # prompt forbids inferring/inventing numbers. Unstated quantitative values come
-            # from the deterministic weather APIs in `api_data` (Open-Meteo/NOAA).
-            if not weather_data.get("extracted_data"):
-                weather_data["extracted_data"] = _extracted_data(mention, book, author)
-                if weather_data.get("api_data"):
-                    weather_data["source_type"] = "hybrid"
-            save(weather_data)
-
-    logger.info("    Added mention to %s", weather_file.name)
+    else:
+        logger.info("    Added mention to %s", weather_file.name)
 
 
 def _build_places_section(
@@ -773,22 +880,6 @@ IMPORTANT:
     return prompt
 
 
-def _load_weather_index(weather_dir: Path) -> dict:
-    """Load weather index from file."""
-    from src.extraction._entity_common import load_json_index
-
-    return load_json_index(weather_dir / "index.json")
-
-
-def _load_book_metadata_for_weather(
-    parsed_file: Optional[Path],
-) -> tuple[str, str, str]:
-    """Load book metadata from parsed file. Returns (book, author, series)."""
-    from src.extraction._entity_common import load_book_metadata
-
-    return load_book_metadata(parsed_file)
-
-
 def _batch_extract_weather(
     sub_events: list,
     event_id: str,
@@ -841,7 +932,7 @@ def _batch_extract_weather(
     from src.utils.chunked_extract import extend_lists, extract_with_chunk_halving
 
     def _extract_weather_chunk(chunk):
-        from src.utils.prompt_loader import get_system_prompt, render_prompt as _rp
+        from src.utils.prompt_loader import render_prompt as _rp
 
         prompt = _rp(
             "weather_batch",
@@ -864,9 +955,22 @@ def _batch_extract_weather(
             _count_failure(failures)
             raise
 
-    return extract_with_chunk_halving(
+    found = extract_with_chunk_halving(
         chunks, _extract_weather_chunk, "weather", merge=extend_lists
     )
+    _count_dropped(found, failures)
+    return found
+
+
+def _count_dropped(found: Any, failures: Optional[dict]) -> None:
+    """A chunk lost to a failure the chunk function did not count (e.g. a prompt-render error)
+    counts as a failed call, so the caller raises and does not mark the event processed.
+    Never lowers a count the chunk function already made (max, not overwrite: those calls are
+    usually the same chunks, so adding would double-count).
+    """
+    dropped = getattr(found, "dropped", 0)
+    if dropped and failures is not None:
+        failures["calls"] = max(failures.get("calls", 0), dropped)
 
 
 def _count_failure(failures: Optional[dict]) -> None:
@@ -951,9 +1055,11 @@ def _call_and_parse_weather(
         except GrokTruncationError:
             # Propagate to extract_with_chunk_halving (recursive halving, #488) instead of
             # swallowing to {} (which dropped the whole chunk on truncation).
-            logger.warning(
-                "OBSERV weather.truncated -> propagating to chunk halver (attempt %d)",
-                attempt + 1,
+            observe_warn(
+                "weather",
+                "truncated",
+                attempt=attempt + 1,
+                note="propagating to the chunk halver",
             )
             raise
         except Exception as e:  # noqa: BLE001 - retried; the last failure is raised
@@ -1108,7 +1214,7 @@ def _parse_weather_response(
     for seid, mentions in response.items():
         if not isinstance(mentions, list):
             continue
-        fixed = _fix_invalid_ulids(mentions)
+        fixed = fix_invalid_ulids(mentions)
         if isinstance(fixed, list):
             mentions = fixed
         result[seid] = _normalize_weather_mentions(mentions)
@@ -1147,22 +1253,31 @@ def extract_weather_central(
     # latency). Mirrors equipment. The mark (end of this fn) only runs on the ANSWERED pass — the
     # batch COLLECT pass re-raises BatchModeCollecting before reaching it, so the event stays unmarked
     # until its results are actually retrieved.
-    _processed = _load_weather_processed(weather_dir)
-    if str(event_file) in _processed:
+    _processed = load_processed_registry(weather_dir, "weather")
+    # Legacy str(path) key (old scheme) names this exact file, so it is trusted. The registry is
+    # shared across books, hence per_book=False.
+    if (
+        is_event_processed(_processed, event_file, per_book=False)
+        or str(event_file) in _processed
+    ):
         from src.utils.config import should_reprocess
 
         if not should_reprocess("weather"):
-            logger.info(
-                "OBSERV weather.extract skipped=already_processed event_file=%s",
-                getattr(event_file, "name", event_file),
+            observe(
+                "weather",
+                "extract",
+                status="ok",
+                skipped="already_processed",
+                event_file=getattr(event_file, "name", event_file),
             )
             return None
 
     # Load index
-    index = _load_weather_index(weather_dir)
+    index = load_json_index(weather_dir / "index.json")
+    index_base = dict(index)
 
-    with open(event_file, "r", encoding="utf-8") as f:
-        event_data = json.load(f)
+    # unreadable: raises (as before); missing: None, rejected as invalid event data below
+    event_data = read_json(event_file, default=None, on_corrupt=RAISE)
 
     # Validate event_data
     if not isinstance(event_data, dict):
@@ -1174,7 +1289,7 @@ def extract_weather_central(
         return None
 
     # Get book metadata
-    book, author, series = _load_book_metadata_for_weather(parsed_file)
+    book, author, series = load_book_metadata(parsed_file)
 
     from src.extraction._entity_common import require_book_provenance
 
@@ -1216,9 +1331,9 @@ def extract_weather_central(
         (event_name, event_id, book, author, series),
     )
 
-    # Save index
-    index_file = weather_dir / "index.json"
-    write_json_with_lock(index_file, index)
+    # Save index: each new record was indexed when it was made; this merges (never overwrites) any
+    # remaining entry added since the snapshot, under the lock, read back
+    persist_index(weather_dir / "index.json", index, base=index_base)
 
     if failures["calls"]:
         # The answered windows are saved (a re-run de-duplicates them by statement); the event
@@ -1228,23 +1343,20 @@ def extract_weather_central(
         )
 
     # Mark processed (ANSWERED pass only — collect re-raises before here). Idempotent.
-    _processed[str(event_file)] = True
-    _save_weather_processed(weather_dir, _processed)
+    save_processed_registry(
+        weather_dir, "weather", {event_registry_key(event_file): True}
+    )
 
     logger.info("Updated %d weather mentions in central repository", weather_updated)
-    logger.info(
-        "OBSERV weather.extract event_id=%s sub_events=%d weather_updated=%d",
-        event_id or "?",
-        len(sub_events),
-        weather_updated,
+    observe(
+        "weather",
+        "extract",
+        status="ok",
+        event_id=(event_id or "?"),
+        sub_events=len(sub_events),
+        weather_updated=weather_updated,
     )
-    fulltext_nonempty = count_nonempty_fulltext(event_data)
-    observe_yield(
-        "weather", event_id or "?", len(sub_events), fulltext_nonempty, weather_updated
-    )
-    warn_all_subevents_empty(
-        "weather", event_id or "?", len(sub_events), int(empty_counter.get("empty", 0))
-    )
+    observe_extraction("weather", event_data, weather_updated, empty_counter)
     return weather_dir if weather_updated > 0 else None
 
 
@@ -1308,37 +1420,30 @@ def _ask_weather(
 def _describe_unquoted(
     results: Dict[str, List[Dict[str, Any]]],
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """A statement the model gave no quote for keeps its description as its original_text (the
-    record guard requires one). Done AFTER attribution: there, an empty quote is unquoted
-    (``windows.settle`` keeps it), while the description - not the source's words - would be
-    dropped as an unsupported quote."""
+    """A statement the model gave no quote for is kept as an UNQUOTED observation: original_text
+    empty (never the model's paraphrase, which the source does not contain), ``quote_status``
+    "unquoted", plus the ``window`` windows.settle_item recorded. Done AFTER attribution (there an
+    empty quote is kept, a made-up one dropped). One without a window (the sub-event fallback
+    path) is counted here; the windowed ones were counted by settle."""
+    from src.utils.observe import observe_warn_counted
+
     for mentions in (results or {}).values():
         for m in mentions:
-            if isinstance(m, dict) and not str(m.get("original_text") or "").strip():
-                m["original_text"] = m.get("weather_description") or ""
+            if not isinstance(m, dict) or str(m.get("original_text") or "").strip():
+                continue
+            m["original_text"] = None
+            if m.get("quote_status") != "unquoted":
+                m["quote_status"] = "unquoted"
+                m.setdefault("window", None)
+                observe_warn_counted(
+                    "windows",
+                    "settled_unquoted",
+                    key=("weather",),
+                    entity="weather",
+                    note="an observation was kept WITHOUT a verbatim quote (original_text empty, "
+                    "quote_status unquoted); review those records against the source",
+                )
     return results
-
-
-def _load_weather_processed(weather_dir: Path) -> Dict[str, bool]:
-    """Load the weather processed-events registry (mirrors equipment)."""
-    reg = weather_dir / ".processed_events.json"
-    if reg.exists():
-        try:
-            with open(reg, encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
-    return {}
-
-
-def _save_weather_processed(weather_dir: Path, processed: Dict[str, bool]) -> None:
-    """Persist the weather processed-events registry."""
-    reg = weather_dir / ".processed_events.json"
-    try:
-        with open(reg, "w", encoding="utf-8") as f:
-            json.dump(processed, f, indent=2)
-    except OSError as e:
-        logger.warning("weather processed-registry write failed: %s", e)
 
 
 def _build_places_name_index(places_dir: Path) -> Dict[str, str]:
@@ -1349,7 +1454,14 @@ def _build_places_name_index(places_dir: Path) -> Dict[str, str]:
 
         name_to_id, _file_data = _build_place_name_index(places_dir)
         return name_to_id
-    except Exception:  # noqa: BLE001 - places unavailable
+    except Exception as e:  # noqa: BLE001 - places unavailable
+        observe_error(
+            "weather",
+            "place_index_failed",
+            note="the places index could not be built, so weather is written WITHOUT PlaceIDs; "
+            "fix output/places and re-run Phase 2 weather for the book",
+            err=type(e).__name__,
+        )
         return {}
 
 
@@ -1386,6 +1498,17 @@ def _process_weather_mentions(
                 date_id_lookup,
                 event_id,
             )
+            if weather_file is None:
+                observe_warn_counted(
+                    "weather",
+                    "record_refused",
+                    key=(event_id,),
+                    event_id=event_id,
+                    note="the schema guard refused a new weather record, so its statement is "
+                    "not stored (the BLOCKED line names the field). Fix the weather writer or "
+                    "the extracted value, then re-run the event",
+                )
+                continue
             _add_event_mention(
                 weather_file,
                 mention,

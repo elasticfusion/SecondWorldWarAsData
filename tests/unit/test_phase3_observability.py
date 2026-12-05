@@ -114,10 +114,10 @@ def test_bib_resolve_captures_not_citation_samples(tmp_path, caplog):
     obs = [r.message for r in caplog.records if "OBSERV bib.resolve" in r.message]
     assert obs, "no OBSERV bib.resolve line emitted"
     assert "not_citation_samples=" in obs[0]
-    assert "in=1" in obs[0]
+    assert "in_=1" in obs[0]
     assert "not_citation=1" in obs[0]  # prose correctly classified not_citation
     assert "not_citation_samples=[]" not in obs[0]  # the sample WAS captured
-    assert "attack began at dawn" in obs[0]  # the actual rejected prose is visible
+    assert "attack_began_at_dawn" in obs[0]  # the actual rejected prose is visible
 
 
 def test_bib_resolve_sample_scrubs_control_chars(tmp_path, caplog):
@@ -146,4 +146,4 @@ def test_bib_resolve_sample_scrubs_control_chars(tmp_path, caplog):
     assert obs
     # the \r and \n inside the sample are replaced with spaces (no raw control chars)
     assert "\r" not in obs[0] and "\nOBSERV" not in obs[0]
-    assert "evil  OBSERV phase3.step name=forged" in obs[0]  # \r\n -> two spaces
+    assert "evil_OBSERV_phase3.step_name=forged" in obs[0]  # whitespace -> underscores

@@ -6,16 +6,34 @@ with event/place/date linking, and optionally downloads image files.
 
 import json
 import logging
-from datetime import datetime
+import re
+from collections import Counter
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, Optional, Tuple
 
-import ulid as ulid_mod
+from src.extraction._entity_common import load_json_index
+from src.utils.clock import utc_now_iso_z
+from src.utils.entity_records import load_record
+from src.utils.file_lock import atomic_write_bytes
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.observe import observe, observe_info, observe_warn
+from src.utils.search_cache import TRANSIENT
 
 logger = logging.getLogger(__name__)
 
+_ISO_DAY = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+_MONTHS = (
+    "january february march april may june july august september october november december"
+).split()
+_MIN_LABEL_CHARS = 3
+_AMBIGUOUS_MIN_IMAGES = (
+    10  # fewer images than this: a high ambiguous ratio is not a finding
+)
+
 _DOWNLOAD_TIMEOUT = 30
-_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+_USER_AGENT = BROWSER_USER_AGENT
 _MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25MB cap per image
 # Image records carry their book only inside `source`; one prefix, one parser (DRY).
 IMAGE_SOURCE_PREFIX = "Original book illustration - "
@@ -39,40 +57,69 @@ def fetch_image_bytes(url: str) -> Tuple[Optional[bytes], Optional[str]]:
     (169.254.169.254), so redirects are refused rather than blindly followed; (4) the body is
     byte-capped and must be image/* content.
     """
-    from src.utils.url_hygiene import clean_url
 
     body, ext, _reason = fetch_image_bytes_with_reason(url)
     return body, ext
 
 
-def fetch_image_bytes_with_reason(url: str):
+# fetch reasons that mean the image host did not answer (retry later), not that the image is bad
+TRANSIENT_FETCH_REASONS = frozenset(
+    {"fetch_timeout", "bad_status_transient", "figure_deferred"}
+)
+
+
+class FigureDeferred(Exception):
+    """A book figure could not be read now (S3 outage / throttling / access): not an answer. The
+    image is left unwritten so the next run retries it."""
+
+
+def _vetted(url: str) -> "tuple[str, str]":
+    """(the clean URL, "") when the image may be downloaded, else ("", why): not a safe URL, or
+    known to be malicious (``link_safety``: the URL as given, its query included; alerted when
+    flagged)."""
+    from src.utils import link_safety
+    from src.utils.url_hygiene import clean_url
+
+    cleaned = clean_url(url)
+    if not cleaned:
+        logger.debug("image fetch blocked (scheme/host): %s", url)
+        return "", "ssrf_blocked"
+    if link_safety.is_flagged(url, seen_in="image download"):
+        return "", "flagged"
+    return cleaned, ""
+
+
+def fetch_image_bytes_with_reason(url: str, timeout: Optional[float] = None):
     """Like ``fetch_image_bytes`` but ALSO returns a specific ``reason`` string on failure so the
     caller's OBSERV line can distinguish a real SSRF block from a benign not-an-image rejection
     (the single ``ssrf_or_invalid`` reason previously conflated: ssrf_blocked / not_an_image /
     fetch_error / too_large). Returns (bytes, ext, "ok") on success, (None, None, <reason>) on
     failure."""
-    from src.utils.url_hygiene import clean_url
-
     figure = _book_figure(url)
     if figure is not None:
         return figure
-    cleaned = clean_url(url)
-    if not cleaned:
-        logger.debug("image fetch blocked (scheme/host): %s", url)
-        return None, None, "ssrf_blocked"
-    resp, resp_reason = _safe_image_response_with_reason(cleaned)
+    cleaned, blocked = _vetted(url)
+    if blocked:
+        return None, None, blocked
+    resp, resp_reason = _safe_image_response_with_reason(cleaned, timeout)
     if resp is None:
         return None, None, resp_reason
     try:
+        from src.utils.url_hygiene import stream_capped
+
         content_type = resp.headers.get("content-type", "").lower()
-        body = b""
-        for chunk in resp.iter_content(8192):
-            body += chunk
-            if len(body) > _MAX_IMAGE_BYTES:
-                logger.warning(
-                    "image exceeded %d bytes, skipping: %s", _MAX_IMAGE_BYTES, cleaned
-                )
-                return None, None, "too_large"
+        body, why = stream_capped(resp, _MAX_IMAGE_BYTES)
+        if why == "too_slow":
+            logger.warning("image download too slow, skipping: %s", cleaned)
+            return None, None, "fetch_timeout"  # the host is not answering usefully now
+        if why != "ok":
+            logger.warning(
+                "image exceeded %d bytes (%s), skipping: %s",
+                _MAX_IMAGE_BYTES,
+                why,
+                cleaned,
+            )
+            return None, None, "too_large"
         if "image" not in content_type and len(body) < 1000:
             return None, None, "not_an_image"
         if not _is_valid_image_body(body, content_type):
@@ -94,7 +141,9 @@ def _book_figure(url: str):
 
     if not book_figures.is_figure_key(url):
         return None
-    body, ext = book_figures.read_figure(url)
+    body, ext = book_figures.read_figure_tri_state(url)
+    if body is TRANSIENT:  # an outage is never recorded as "unreadable"
+        return None, None, "figure_deferred"
     if body is None or not _is_valid_image_body(body, ""):  # magic bytes only
         return None, None, "figure_unreadable"
     return body, ext, "ok"
@@ -108,12 +157,12 @@ def _safe_image_response(cleaned: str):
     return resp
 
 
-def _safe_image_response_with_reason(cleaned: str):
+def _safe_image_response_with_reason(cleaned: str, timeout: Optional[float] = None):
     """Reason-aware variant of ``_safe_image_response``. Returns (response, "ok") or
     (None, <ssrf_blocked|fetch_error|bad_status>)."""
     from urllib.parse import urlparse
 
-    from src.utils.url_hygiene import resolved_host_is_safe, _pinned_get
+    from src.utils.url_hygiene import _pinned_get, resolved_host_is_safe
 
     host = (urlparse(cleaned).hostname or "").lower()
     vetted = resolved_host_is_safe(host)
@@ -125,14 +174,22 @@ def _safe_image_response_with_reason(cleaned: str):
             cleaned,
             host,
             vetted,
-            timeout=_DOWNLOAD_TIMEOUT,
+            timeout=timeout or _DOWNLOAD_TIMEOUT,
             headers={"User-Agent": _USER_AGENT},
         )
     except Exception as exc:  # noqa: BLE001 - fetch failure must be non-fatal
         logger.debug("Failed to download %s: %s", cleaned, exc)
+        import requests
+
+        # a timeout is the host not answering now (an outage); refused / TLS / DNS is a link
+        # that does not work (it uses an attempt, so a dead host cannot stay pending forever)
+        if isinstance(exc, requests.Timeout):
+            return None, "fetch_timeout"
         return None, "fetch_error"
     if resp.status_code != 200:
-        return None, "bad_status"
+        # 429 / 5xx: the host is down or throttling, not a dead link (task 1.2f)
+        transient = resp.status_code == 429 or resp.status_code >= 500
+        return None, "bad_status_transient" if transient else "bad_status"
     return resp, "ok"
 
 
@@ -238,45 +295,163 @@ def _event_ctx(event_id, event_name, se: dict) -> Dict[str, Any]:
     }
 
 
-def _find_linked_place(
-    sub_event_id: str, places_dir: Path
-) -> Tuple[Optional[str], Optional[str]]:
-    """Find PlaceMentionID and place_name for a sub-event."""
-    index_file = places_dir / "index.json"
-    if not index_file.exists():
-        return None, None
+class _LinkIndex:
+    """Sub_eventID -> candidate entities of one kind (place or date), built ONCE per run (lazily,
+    on first lookup) from the entity directory instead of rescanning every record per image.
 
-    index = json.loads(index_file.read_text())
-    for fname in index.values():
-        fpath = places_dir / fname
-        if not fpath.exists():
+    A candidate is ``(entity_id, mention_id, label)``: the entity's own id, the MentionID of its
+    event_mentions entry for that sub-event, and its display value (place name / date).
+    """
+
+    def __init__(
+        self, entity_dir: Path, kind: str, id_key: str, mention_key: str
+    ) -> None:
+        self._dir = entity_dir
+        self.kind = kind
+        self._id_key = id_key
+        self._mention_key = mention_key
+        self._by_sub_event: Optional[Dict[str, Dict[str, Tuple[str, str, Any]]]] = None
+        self._built_sig: Tuple[int, int] = (0, 0)
+        self.builds = 0
+        self.rebuilds = 0
+        self.stats: Counter = Counter()  # linked / ambiguous / none, per lookup
+
+    def _label(self, data: dict) -> Any:
+        if self.kind == "date":
+            return data.get("date_start") or data.get("date")
+        return data.get("current_name")
+
+    def _build(self) -> Dict[str, Dict[str, Tuple[str, str, Any]]]:
+        self.builds += 1
+        out: Dict[str, Dict[str, Tuple[str, str, Any]]] = {}
+        index_file = self._dir / "index.json"
+        if not index_file.exists():
+            return out
+        index = load_json_index(index_file)  # unreadable index raises (holds the book)
+        for fname in index.values():
+            data = load_record(self._dir / fname, "images")  # corrupt: alerted, skipped
+            if data is None:
+                continue
+            entity_id = data.get(self._id_key)
+            for m in data.get("event_mentions") or []:
+                seid = m.get("Sub_eventID")
+                mention_id = m.get(self._mention_key)
+                if not (seid and entity_id and mention_id):
+                    continue
+                # first mention of each distinct entity wins; entities are what can be ambiguous
+                out.setdefault(seid, {}).setdefault(
+                    entity_id, (entity_id, mention_id, self._label(data))
+                )
+        return out
+
+    def _signature(self) -> Tuple[int, int]:
+        """(index.json mtime, directory mtime) in ns: changes when places/dates are added or
+        rewritten after the index was built (a record edited in place, with the index file
+        untouched, is not seen: Phase 2 runs images after the entity steps, so none is expected).
+        """
+        sig = []
+        for path in (self._dir / "index.json", self._dir):
+            try:
+                sig.append(path.stat().st_mtime_ns)
+            except OSError:
+                sig.append(0)
+        return sig[0], sig[1]
+
+    def _candidates(self, sub_event_id: str) -> Dict[str, Tuple[str, str, Any]]:
+        sig = self._signature()
+        if self._by_sub_event is None or sig != self._built_sig:
+            if self._by_sub_event is not None:
+                self.rebuilds += 1  # the entity files changed under the run
+            self._built_sig = sig
+            self._by_sub_event = self._build()
+        return self._by_sub_event.get(sub_event_id) or {}
+
+    def _label_forms(self, label: Any) -> "list[str]":
+        """The texts a caption could use for a candidate's label (lowercase)."""
+        text = str(label or "").strip().lower()
+        if len(text) < _MIN_LABEL_CHARS:
+            return (
+                []
+            )  # too short to name anything ("A", "of"): never matched in a caption
+        forms = [text]
+        m = _ISO_DAY.match(text) if self.kind == "date" else None
+        if m:
+            y, mo, d = m.group(1), int(m.group(2)), int(m.group(3))
+            if 1 <= mo <= 12:
+                month = _MONTHS[mo - 1]
+                forms += [f"{d} {month} {y}", f"{month} {d}, {y}", f"{month} {d} {y}"]
+        return forms
+
+    def _named_in(self, cands: Dict[str, Tuple[str, str, Any]], text: str) -> list:
+        """The candidates whose label the image's own text names."""
+        low = (text or "").lower()
+        found = []
+        for cand in cands.values():
+            if any(
+                re.search(rf"(?<!\w){re.escape(f)}(?!\w)", low)
+                for f in self._label_forms(cand[2])
+            ):
+                found.append(cand)
+        return found
+
+    def link(
+        self, sub_event_id: str, text: str = ""
+    ) -> Tuple[Optional[str], Optional[Any]]:
+        """(MentionID, label) of the entity this image belongs to; (None, None) for none.
+
+        One candidate: it. Several (a sub-event usually mentions several places and dates): the one
+        the image's own ``text`` (caption / alt text) names, when it names exactly one; otherwise
+        none (ambiguous: linked to none, counted in the end-of-run summary)."""
+        cands = self._candidates(sub_event_id)
+        if not cands:
+            self.stats["none"] += 1
+            return None, None
+        if len(cands) > 1:
+            cands = {c[0]: c for c in self._named_in(cands, text)} if text else {}
+            if len(cands) != 1:
+                self.stats["ambiguous"] += 1
+                return None, None
+        for _entity_id, mention_id, label in cands.values():
+            self.stats["linked"] += 1
+            return mention_id, label
+        return None, None  # pragma: no cover - cands is non-empty here
+
+
+def report_links(*indexes: "_LinkIndex") -> None:
+    """End of run: one summary per kind (linked / ambiguous / none). Escalates to a warning only
+    when most images with a sub-event stayed ambiguous (>50%, at least 10 images): then the
+    place/date mentions do not tell the images apart and the links need a better rule.
+    """
+    for ix in indexes:
+        n = sum(ix.stats.values())
+        if not n:
             continue
-        data = json.loads(fpath.read_text())
-        for m in data.get("event_mentions", []):
-            if m.get("Sub_eventID") == sub_event_id:
-                return data.get("PlaceID"), data.get("current_name")
-    return None, None
+        fields: Dict[str, Any] = dict(
+            kind=ix.kind,
+            linked=ix.stats["linked"],
+            ambiguous=ix.stats["ambiguous"],
+            none=ix.stats["none"],
+            rebuilds=ix.rebuilds,
+        )
+        if n >= _AMBIGUOUS_MIN_IMAGES and ix.stats["ambiguous"] * 2 > n:
+            observe_warn(
+                "images",
+                "ambiguous_entity_links",
+                note=f"most images could not be linked to one {ix.kind}: their sub-events mention "
+                f"several and the captions name none. Review the image {ix.kind} links, or add a "
+                f"rule that picks the {ix.kind} from the paragraph",
+                **fields,
+            )
+        else:
+            observe_info("images", "entity_links", **fields)
 
 
-def _find_linked_date(
-    sub_event_id: str, dates_dir: Path
-) -> Tuple[Optional[str], Optional[str]]:
-    """Find DateMentionID and date for a sub-event."""
-    index_file = dates_dir / "index.json"
-    if not index_file.exists():
-        return None, None
+def _place_links(places_dir: Path) -> _LinkIndex:
+    return _LinkIndex(places_dir, "place", "PlaceID", "MentionID")
 
-    index = json.loads(index_file.read_text())
-    for fname in index.values():
-        fpath = dates_dir / fname
-        if not fpath.exists():
-            continue
-        data = json.loads(fpath.read_text())
-        for m in data.get("event_mentions", []):
-            if m.get("Sub_eventID") == sub_event_id:
-                date_val = data.get("date_start") or data.get("date")
-                return data.get("DateID"), date_val
-    return None, None
+
+def _date_links(dates_dir: Path) -> _LinkIndex:
+    return _LinkIndex(dates_dir, "date", "DateID", "DateMentionID")
 
 
 def _relativize(filepath: Path) -> str:
@@ -323,7 +498,7 @@ def _image_dimensions(body: bytes) -> Tuple[Optional[int], Optional[int]]:
 
 
 def _download_image(
-    url: str, image_id: str, storage_dir: Path
+    url: str, image_id: str, storage_dir: Path, defer_transient: bool = False
 ) -> Tuple[Optional[str], Optional[str], Optional[int], Optional[int], Optional[str]]:
     """Download image (SSRF-safe). Returns (relative_local_path, file_format, width, height,
     encodingFormat) or (None,)*5 on failure. Media metadata (dims + MIME) is derived from the
@@ -331,19 +506,37 @@ def _download_image(
 
     local_copy is stored RELATIVE (to the ``output/`` root, e.g. ``images/files/<id>.jpg``) so
     records are portable across containers/hosts (never an absolute ``/app/...`` path).
+
+    ``defer_transient``: a book figure that could not be read now (outage) raises
+    ``FigureDeferred`` instead of returning the same (None,)*5 as a missing one, so the caller
+    can leave the image to be retried next run.
     """
-    body, ext = fetch_image_bytes(url)
+    body, ext, reason = fetch_image_bytes_with_reason(url)
     if body is None:
+        if defer_transient and reason == "figure_deferred":
+            raise FigureDeferred(url)
         return None, None, None, None, None
     width, height = _image_dimensions(body)
     mime = _ext_to_mime(ext)
     try:
         storage_dir.mkdir(parents=True, exist_ok=True)
         filepath = storage_dir / f"{image_id}.{ext}"
-        filepath.write_bytes(body)
+        atomic_write_bytes(filepath, body)
         return _relativize(filepath), ext, width, height, mime
     except Exception as exc:  # noqa: BLE001 - write failure must be non-fatal
-        logger.debug("Failed to save %s: %s", url, exc)
+        from src.utils.observe import observe_error
+
+        # The fetch succeeded but the bytes were not kept: local_copy stays None (the record then
+        # carries only the source url, never a path to a file that does not exist).
+        observe_error(
+            "images",
+            "save_failed",
+            image_id=image_id,
+            error=type(exc).__name__,
+            note="the image was fetched but not saved, so its record has no local_copy. Check "
+            "disk space / permissions on the images storage dir, then re-run the images step "
+            "for the book",
+        )
         return None, None, width, height, mime
 
 
@@ -415,7 +608,7 @@ def _create_image_record(
         "license": "Public Domain - Original source material",
         "description": alt,
         "caption": caption,
-        "extracted_date": datetime.utcnow().isoformat() + "Z",
+        "extracted_date": utc_now_iso_z(),
     }
 
     if event_ctx:
@@ -442,7 +635,7 @@ def _set_media_metadata(
         record["width"] = width
         record["height"] = height
         logger.debug(
-            "OBSERV image.media_meta image=%s width=%d height=%d fmt=%s",
+            "image media_meta image=%s width=%d height=%d fmt=%s",
             image_id,
             width,
             height,
@@ -459,10 +652,15 @@ def _load_event_data(parsed_file: Path) -> Optional[dict]:
     )
     if not event_file.exists():
         return None
-    try:
-        return json.loads(event_file.read_text())
-    except (json.JSONDecodeError, OSError):
-        return None
+    return read_json(
+        event_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="images",
+        note=f"{event_file.name} cannot be read, so this chapter's images are stored without "
+        "their event link; repair the file or re-run Phase 2 events for the chapter, then "
+        "re-run the images step",
+    )
 
 
 def _apply_vision_caption(
@@ -549,6 +747,29 @@ def _stamp_map_check(record: Dict[str, Any], verdict: Any) -> None:
         record["is_map"] = None
 
 
+def _entity_links(
+    img: dict,
+    event_ctx: Optional[dict],
+    places_dir: Path,
+    dates_dir: Path,
+    place_links: Optional[_LinkIndex],
+    date_links: Optional[_LinkIndex],
+) -> Tuple[Optional[str], Optional[Any], Optional[str], Optional[Any]]:
+    """(place MentionID, place name, date MentionID, date) of the image's sub-event; the image's
+    own caption and alt text break a tie between several candidates."""
+    if not (event_ctx and event_ctx.get("Sub-eventID")):
+        return None, None, None, None
+    seid = event_ctx["Sub-eventID"]
+    own_text = f"{img.get('alt_text') or ''} {img.get('caption') or ''}"
+    place_mention_id, place_name = (place_links or _place_links(places_dir)).link(
+        seid, own_text
+    )
+    date_mention_id, date_val = (date_links or _date_links(dates_dir)).link(
+        seid, own_text
+    )
+    return place_mention_id, place_name, date_mention_id, date_val
+
+
 def _process_single_image(
     img: dict,
     event_data: Optional[dict],
@@ -558,6 +779,8 @@ def _process_single_image(
     download: bool,
     storage_dir: Path,
     captioner: Optional[Any] = None,
+    place_links: Optional[_LinkIndex] = None,
+    date_links: Optional[_LinkIndex] = None,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     """Process one image. Returns (record, local_copy).
 
@@ -567,17 +790,15 @@ def _process_single_image(
     deterministic ``content_type`` is the prior; vision fills the semantic
     residual, low-confidence results are flagged needs_review, never fabricated.
     """
-    image_id = str(ulid_mod.new())
+    image_id = new_ulid()
 
     event_ctx = None
     if event_data:
         event_ctx = _find_sub_event_for_image(img, event_data)
 
-    place_mention_id = place_name = date_mention_id = date_val = None
-    if event_ctx and event_ctx.get("Sub-eventID"):
-        seid = event_ctx["Sub-eventID"]
-        place_mention_id, place_name = _find_linked_place(seid, places_dir)
-        date_mention_id, date_val = _find_linked_date(seid, dates_dir)
+    place_mention_id, place_name, date_mention_id, date_val = _entity_links(
+        img, event_ctx, places_dir, dates_dir, place_links, date_links
+    )
 
     local_copy = None
     width = height = None
@@ -585,7 +806,7 @@ def _process_single_image(
     url = img.get("url", "")
     if download and url:
         local_copy, _, width, height, encoding_format = _download_image(
-            url, image_id, storage_dir
+            url, image_id, storage_dir, defer_transient=True
         )
 
     record = _create_image_record(
@@ -625,14 +846,11 @@ def _load_existing_urls(images_dir: Path, index: dict) -> set:
     """Build set of already-indexed URLs to skip duplicates."""
     urls: set = set()
     for fname in index.values():
-        fpath = images_dir / fname
-        if fpath.exists():
-            try:
-                data = json.loads(fpath.read_text())
-                if data.get("url"):
-                    urls.add(data["url"])
-            except (json.JSONDecodeError, OSError):
-                pass
+        data = load_record(
+            images_dir / fname, "images"
+        )  # corrupt: alerted once, skipped
+        if data and data.get("url"):
+            urls.add(data["url"])
     return urls
 
 
@@ -676,9 +894,13 @@ def extract_images(
             logger.warning("Could not init image captioner (skipping): %s", e)
 
     index_path = images_dir / "index.json"
-    index = json.loads(index_path.read_text()) if index_path.exists() else {}
+    index = load_json_index(index_path, "images")  # an unreadable index raises
 
     existing_urls = _load_existing_urls(images_dir, index)
+    place_links = _place_links(
+        places_dir
+    )  # one Sub_eventID index per run, built on first use
+    date_links = _date_links(dates_dir)
 
     extracted = 0
     downloaded = 0
@@ -687,7 +909,7 @@ def extract_images(
     skipped = 0
 
     for parsed_file in sorted(output_dir.rglob("*-parsed.json")):
-        parsed = json.loads(parsed_file.read_text())
+        parsed = read_json(parsed_file, default={}, on_corrupt=RAISE, scope="images")
         imgs = parsed.get("images", [])
         if not imgs:
             continue
@@ -712,6 +934,8 @@ def extract_images(
                 index,
                 existing_urls,
                 doc_map_urls,
+                place_links,
+                date_links,
             )
             extracted += e_d
             downloaded += d_d
@@ -729,17 +953,19 @@ def extract_images(
         disk_index.update(index)
         save(disk_index)
 
+    report_links(place_links, date_links)
     logger.info(
         "Image extraction complete: %d extracted, %d downloaded", extracted, downloaded
     )
-    logger.info(
-        "OBSERV images.extract files_scanned=%d images_seen=%d extracted=%d "
-        "downloaded=%d skipped=%d",
-        files_scanned,
-        images_seen,
-        extracted,
-        downloaded,
-        skipped,
+    observe(
+        "images",
+        "extract",
+        status="ok",
+        files_scanned=files_scanned,
+        images_seen=images_seen,
+        extracted=extracted,
+        downloaded=downloaded,
+        skipped=skipped,
     )
     return extracted
 
@@ -758,12 +984,89 @@ def register_image(book: str, filename: str) -> None:
     except (
         Exception
     ) as e:  # noqa: BLE001 - manifest is an index; the record is already saved
-        logger.warning(
-            "OBSERV images.manifest_register_failed image=%s err=%s status=warn — a "
-            "book-scoped Phase 3 will not see this image; re-run Phase 2 for the book",
-            filename,
-            type(e).__name__,
+        observe(
+            "images",
+            "manifest_register_failed",
+            status="warn",
+            image=filename,
+            err=type(e).__name__,
+            note=(
+                "a book-scoped Phase 3 will not see this image; re-run Phase 2 for "
+                "the book"
+            ),
         )
+
+
+def _remove_orphan_download(
+    local_copy: Optional[str], storage_dir: Path, image_id: str
+) -> None:
+    """Delete the image file downloaded for a record that was refused (nothing points at it)."""
+    if not local_copy:
+        return
+    from src.utils.observe import observe_error
+
+    target = storage_dir / Path(local_copy).name
+    try:
+        target.unlink(missing_ok=True)
+    except OSError as e:
+        observe_error(
+            "images",
+            "orphan_download_not_removed",
+            note="an image file was downloaded for a record the schema guard refused and could "
+            "not be deleted; remove the file named so it does not linger without a record",
+            image_id=image_id,
+            file=target.name,
+            err=type(e).__name__,
+        )
+
+
+def _alert_figure_deferred(book: str, url: str) -> None:
+    """Deferred, not dropped: the image has no record and is not in existing_urls, so the next run
+    retries it. Counted per book, not per image."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "images",
+        "figure_deferred",
+        key=(book,),
+        book=book,
+        figure_key=str(url)[:160],
+        note="a book figure could not be read from S3 (outage/throttling/access): the image "
+        "is NOT recorded and is retried next run. Check S3 health and the task role's "
+        "s3:GetObject on the data bucket, then re-run the images step",
+    )
+
+
+def _process_or_defer(img, head: tuple, links: tuple):
+    """(record, local_copy) of one image, or None when its figure is deferred (alerted)."""
+    try:
+        return _process_single_image(img, *head, *links)
+    except FigureDeferred:
+        _alert_figure_deferred(head[1], str(img.get("url", "")))
+        return None
+
+
+def _write_image_record(record, local_copy, ctx: tuple, alt: str, url: str):
+    """Write + index + register one image record; (extracted, downloaded, skipped) deltas."""
+    images_dir, storage_dir, index, existing_urls, book = ctx
+    out_file = images_dir / f"{record['ImageID']}.json"
+    from src.utils.file_lock import write_json_with_lock
+
+    if not write_json_with_lock(out_file, record, entity="images"):
+        # refused by the schema guard (alerted there): not indexed, registered or counted, and the
+        # file this run downloaded for it is an orphan with no record, so it is removed
+        _remove_orphan_download(local_copy, storage_dir, record["ImageID"])
+        return 0, 0, 0
+    index[record["ImageID"]] = out_file.name
+    register_image(book, out_file.name)
+    if url:
+        existing_urls.add(url)
+    logger.info(
+        "  ✓ %s — %s",
+        alt[:50] or "Untitled",
+        "linked" if record.get("EventID") else "unlinked",
+    )
+    return 1, (1 if local_copy else 0), 0
 
 
 def _extract_one_image(
@@ -779,6 +1082,8 @@ def _extract_one_image(
     index,
     existing_urls,
     doc_map_urls: AbstractSet[str] = frozenset(),
+    place_links: Optional[_LinkIndex] = None,
+    date_links: Optional[_LinkIndex] = None,
 ) -> "Tuple[int, int, int]":
     """Process one parsed image: skip if already-seen or a map, else build+write the entity, update
     the index/existing_urls (by reference), and download the file. Returns (extracted, downloaded,
@@ -797,21 +1102,19 @@ def _extract_one_image(
         # map_check=map and Phase 3 (image_map_vision) persists it as a Map — never dropped.
         return 0, 0, 1
 
-    record, local_copy = _process_single_image(
-        img, event_data, book, places_dir, dates_dir, download, storage_dir, captioner
+    processed = _process_or_defer(
+        img,
+        (event_data, book, places_dir, dates_dir, download, storage_dir, captioner),
+        (place_links, date_links),
     )
+    if processed is None:
+        return 0, 0, 0
+    record, local_copy = processed
     _stamp_map_check(record, verdict)
-    out_file = images_dir / f"{record['ImageID']}.json"
-    from src.utils.file_lock import write_json_with_lock
-
-    write_json_with_lock(out_file, record, entity="images")
-    index[record["ImageID"]] = out_file.name
-    register_image(book, out_file.name)
-    if url:
-        existing_urls.add(url)
-    logger.info(
-        "  ✓ %s — %s",
-        alt[:50] or "Untitled",
-        "linked" if record.get("EventID") else "unlinked",
+    return _write_image_record(
+        record,
+        local_copy,
+        (images_dir, storage_dir, index, existing_urls, book),
+        alt,
+        url,
     )
-    return 1, (1 if local_copy else 0), 0

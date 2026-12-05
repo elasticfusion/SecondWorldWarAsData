@@ -150,8 +150,6 @@ class TestOutputSchemaAlignment:
 
     def test_equipment_schema_has_required_fields(self):
         """Equipment prompt example must have EquipmentID and name."""
-        from src.json_schemas import EQUIPMENT_SCHEMA
-
         # The broad recall prompt is the first-pass equipment extractor. Its schema example
         # lists items keyed by name + original_text (provenance anchor); full EquipmentID/
         # classification is added by the refine pass + _process_equipment_item downstream.

@@ -10,6 +10,7 @@ from src.utils.deterministic_ids import book_id
 from src.parser import parse_chapter
 from src.utils.config import load_config, get_paths
 from src.utils.logger import setup_logging
+from src.utils.observe import observe, observe_error, observe_warn
 
 
 def _repo_relative(file_path) -> str:
@@ -39,6 +40,11 @@ def _doc_to_dict(doc):
         "author": doc.author,
         "series": doc.series,
         "license": doc.license,
+        # the printing and the uploaded object: a reference to this text names its edition
+        "copyright_date": getattr(doc, "copyright_date", "") or None,
+        "edition": getattr(doc, "edition", "") or None,
+        "source_key": getattr(doc, "source_key", "") or None,
+        "source_format": getattr(doc, "source_format", "") or None,
         "source_file": _repo_relative(doc.file_path),
         "_source_url": doc.source_url,
         "paragraphs": [_paragraph_dict(p) for p in doc.paragraphs],
@@ -136,11 +142,14 @@ def _save_footnotes_chapter(doc, section_suffix, book_output, logger):
 
     if not write_json_with_lock(notes_file, notes_data):
         # Guard/validation block -> LOUD, never a silent raw write (anti-swallow + raw-write gate).
-        logger.error(
-            "OBSERV phase1.footnotes_dropped book=%s chapter=%s file=%s status=error",
-            doc.book,
-            doc.chapter_number,
-            notes_file.name,
+        observe_error(
+            "phase1",
+            "footnotes_dropped",
+            book=doc.book,
+            chapter=doc.chapter_number,
+            file=notes_file.name,
+            note="the footnotes file was not written (schema guard or lock refused it); "
+            "see the preceding refusal alert and re-run phase 1 for the book",
         )
         return False
     logger.info(
@@ -199,12 +208,14 @@ def _save_split_chapter(doc, book_output, logger):
         # Advance by chunk_size minus overlap (so chunks share boundary paragraphs)
         i += chunk_size - overlap
         chunk_idx += 1
-    logger.info(
-        "OBSERV phase1.split book=%s chapter=%s chunks_written=%d chunks_dropped=%d",
-        doc.book,
-        doc.chapter_number,
-        chunks_written,
-        chunks_dropped,
+    observe(
+        "phase1",
+        "split",
+        status="ok",
+        book=doc.book,
+        chapter=doc.chapter_number,
+        chunks_written=chunks_written,
+        chunks_dropped=chunks_dropped,
     )
     return True
 
@@ -250,11 +261,14 @@ def _save_endnote_refs(doc, section_suffix, book_output, logger):
     from src.utils.file_lock import write_json_with_lock
 
     if not write_json_with_lock(endnotes_file, endnotes_data):
-        logger.error(
-            "OBSERV phase1.endnotes_dropped book=%s chapter=%s file=%s status=error",
-            doc.book,
-            doc.chapter_number,
-            endnotes_file.name,
+        observe_error(
+            "phase1",
+            "endnotes_dropped",
+            book=doc.book,
+            chapter=doc.chapter_number,
+            file=endnotes_file.name,
+            note="the endnotes file was not written (schema guard or lock refused it); "
+            "see the preceding refusal alert and re-run phase 1 for the book",
         )
         return
     logger.info(f"  Saved: {endnotes_file.name} ({len(doc.footnotes)} endnotes)")
@@ -301,10 +315,12 @@ def _process_document(doc, book_output, logger):
             # NOT a parse failure — the existing file couldn't be read for the unchanged-skip
             # check; we fall through and re-write (safe). Surface it canonically (was a
             # mislabeled "Parse step failed" warning).
-            logger.warning(
-                "OBSERV phase1.hash_compare_read_failed file=%s reason=%s status=warn",
-                output_file.name,
-                type(e).__name__,
+            observe(
+                "phase1",
+                "hash_compare_read_failed",
+                status="warn",
+                file=output_file.name,
+                reason=type(e).__name__,
             )
 
     from src.utils.file_lock import write_parsed_with_guard
@@ -312,11 +328,13 @@ def _process_document(doc, book_output, logger):
     if write_parsed_with_guard(output_file, output_data):
         logger.info(f"  Saved: {output_file.name} ({len(doc.paragraphs)} paragraphs)")
         if len(doc.paragraphs) == 0:
-            logger.warning(
-                "OBSERV phase1.chapter_empty book=%s chapter=%s file=%s",
-                doc.book,
-                doc.chapter_number,
-                output_file.name,
+            observe(
+                "phase1",
+                "chapter_empty",
+                status="warn",
+                book=doc.book,
+                chapter=doc.chapter_number,
+                file=output_file.name,
             )
     else:
         logger.error(
@@ -337,33 +355,40 @@ def _observe_phase1_book(book_name, chapters, book_output, logger) -> None:
                 paragraphs += len(json.loads(pf.read_text()).get("paragraphs") or [])
             except Exception as _pe:  # noqa: BLE001
                 read_failed += 1
-                logger.warning(
-                    "OBSERV phase1.paragraph_count_read_failed file=%s reason=%s "
-                    "(paragraph total undercounted)",
-                    pf.name,
-                    type(_pe).__name__,
+                observe_warn(
+                    "phase1",
+                    "paragraph_count_read_failed",
+                    file=pf.name,
+                    reason=type(_pe).__name__,
+                    note="paragraph total undercounted; fix or re-parse the file",
                 )
         if produced:
-            logger.info(
-                "OBSERV phase1.parsed book=%s chapters=%d parsed_files=%d paragraphs=%d "
-                "read_failed=%d",
-                book_name,
-                len(chapters),
-                produced,
-                paragraphs,
-                read_failed,
+            observe(
+                "phase1",
+                "parsed",
+                status="ok",
+                book=book_name,
+                chapters=len(chapters),
+                parsed_files=produced,
+                paragraphs=paragraphs,
+                read_failed=read_failed,
             )
         else:
-            logger.warning(
-                "OBSERV phase1.skipped book=%s reason=no_parsed_output chapters=%d",
-                book_name,
-                len(chapters),
+            observe(
+                "phase1",
+                "skipped",
+                status="warn",
+                book=book_name,
+                reason="no_parsed_output",
+                chapters=len(chapters),
             )
     except Exception as _e:  # noqa: BLE001 - OBSERV must never crash the phase
-        logger.warning(
-            "OBSERV phase1.observe_failed book=%s reason=%s",
-            book_name,
-            type(_e).__name__,
+        observe(
+            "phase1",
+            "observe_failed",
+            status="warn",
+            book=book_name,
+            reason=type(_e).__name__,
         )
 
 
@@ -415,11 +440,19 @@ def _book_figures(book_name, book_dir):
 
 def _chapter_error(logger, book_name, chapter_group, error) -> None:
     logger.error(
-        "OBSERV phase1.chapter_error book=%s chapter=%s reason=%s",
+        "phase1 chapter traceback (book=%s chapter=%s)",
         book_name,
         getattr(chapter_group, "chapter_number", "?"),
-        type(error).__name__,
         exc_info=True,
+    )
+    observe_error(
+        "phase1",
+        "chapter_error",
+        book=book_name,
+        chapter=getattr(chapter_group, "chapter_number", "?"),
+        reason=type(error).__name__,
+        note="the chapter was not parsed; the traceback is in the log line before this one. "
+        "Fix the cause and re-run phase 1 for the book",
     )
 
 
@@ -561,12 +594,20 @@ def main():
         _observe_phase1_book(book_name, chapters, book_output, logger)
 
     logger.info("Phase 1 complete: %d chapters parsed", parsed)
-    logger.info(
-        "OBSERV phase1.summary books=%d chapters_parsed=%d chapter_errors=%d status=%s",
-        len(structure),
-        parsed,
-        chapter_errors,
-        "ok" if parsed else "anomaly_zero_parsed",
+    observe(
+        "phase1",
+        "summary",
+        status=("ok" if parsed else "error"),
+        outcome=("parsed" if parsed else "zero_parsed"),
+        books=len(structure),
+        chapters_parsed=parsed,
+        chapter_errors=chapter_errors,
+        note=(
+            ""
+            if parsed
+            else "Phase 1 parsed no chapter: check the book's chapter files under "
+            "contentrepository/<book>/ and the chapter_error lines above, then re-run Phase 1"
+        ),
     )
     try:
         from src.utils.referential_integrity import run_for_phase as _ref_enforce

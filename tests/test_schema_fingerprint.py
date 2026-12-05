@@ -35,20 +35,20 @@ def _fingerprint(schema: dict) -> str:
 # the single changed entity's pin after a deliberate shape change + that entity's version
 # bump: run  python -c "from tests.test_schema_fingerprint import _print_pins; _print_pins()"
 EXPECTED = {
-    "events": ("2.25", "3f296ddee5c49d39"),
-    "dates": ("2.25", "79f50ab8a186ab18"),
-    "places": ("2.30", "1de37dd5ec4fa398"),
-    "people": ("2.27", "b46ce4c711d7a1f6"),
-    "people_groups": ("2.29", "b9bd20eb2280eaab"),
-    "equipment": ("2.30", "b8d904673ff3a636"),
-    "weather": ("2.25", "39c45e6d42233dd4"),
-    "logistics": ("2.25", "813f6348f5552c3c"),
-    "casualties": ("2.27", "1316e671f1757d28"),
-    "maps": ("2.26", "ab5ace4aedc34144"),
-    "map_features": ("2.24", "7cf064901b370f2d"),
-    "bibliography": ("2.29", "acccb2e726dc06ea"),
-    "images": ("2.28", "13f45f5ce6e67bba"),
-    "source_section": ("2.26", "f19088e6d91b3aac"),
+    "events": ("2.26", "9e4e0635943a3995"),
+    "dates": ("2.27", "2121a8e1cea7d48b"),
+    "places": ("2.34", "974a381ed0abcf3c"),
+    "people": ("2.31", "6f374196f0c7a3de"),
+    "people_groups": ("2.32", "ec73a04149e0acd9"),
+    "equipment": ("2.32", "06164f9e217b8729"),
+    "weather": ("2.29", "1dd10da822d668dc"),
+    "logistics": ("2.26", "3fd83ff254b3e0c1"),
+    "casualties": ("2.28", "1cb30604ba96e5d1"),
+    "maps": ("2.32", "572858fa9e43680d"),
+    "map_features": ("2.27", "db0b239c77bb8484"),
+    "bibliography": ("2.39", "2e2b0b1b34af828c"),
+    "images": ("2.30", "0c249f6e6b940a55"),
+    "source_section": ("2.27", "3cbc15acff5a162b"),
 }
 
 

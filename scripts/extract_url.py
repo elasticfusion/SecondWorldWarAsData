@@ -8,8 +8,11 @@ import sys
 from pathlib import Path
 import click
 
-from src.utils.logger import setup_logging
-from src.url_extractor import URLExtractor
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils.logger import setup_logging  # noqa: E402
+from src.url_extractor import URLExtractor  # noqa: E402
 
 
 @click.command()

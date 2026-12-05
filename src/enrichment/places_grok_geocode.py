@@ -36,6 +36,9 @@ from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 from src.enrichment.places_geo import coords_verified, enrich_place, is_geocodable_name
+from src.utils.record_delta import snapshot
+from src.grok_client import BatchModeCollecting
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +127,11 @@ class GeocodeResult(BaseModel):
         default_factory=list,
         description="Identity URLs (OSM/Wikidata) for sameAs cross-walk",
     )
+    unparsed: bool = Field(
+        default=False,
+        description="True if Grok's reply could not be read as a geocode, even after one fresh "
+        "ask: NOT a not-found (retried next run, never stored as terminal) and NOT an outage",
+    )
     transient: bool = Field(
         default=False,
         description="True if this is a transient failure (API timeout/5xx/exception), NOT a genuine "
@@ -151,6 +159,11 @@ class GeocodeRunReport:
     unreadable: int = (
         0  # corrupt/unreadable place file (parse/OS error) — a real loss, not a skip
     )
+    # left retriable (geocode_error): an outage, a Grok error or an unreadable reply (task 1.2f)
+    retriable: int = 0
+    # batch rounds: requests queued for the batch (not an answer, not an error); the pass raises
+    # BatchModeCollecting once the whole directory has been visited
+    queued: int = 0
     details: List[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -167,6 +180,7 @@ class GeocodeRunReport:
             "skip_has_coords": self.skip_has_coords,
             "skip_already_attempted": self.skip_already_attempted,
             "unreadable": self.unreadable,
+            "retriable": self.retriable,
             "details": self.details,
         }
 
@@ -248,10 +262,12 @@ def _recover_name_from_mentions(
         if person_names:
             matched = _matches_known_person(cand, person_names)
             if matched:
-                logger.info(
-                    "OBSERV geocode.prose_candidate_is_person rejected=%r matched_person=%r",
-                    cand,
-                    matched,
+                observe(
+                    "geocode",
+                    "prose_candidate_is_person",
+                    status="ok",
+                    rejected=cand,
+                    matched_person=matched,
                 )
                 continue
         return cand
@@ -492,9 +508,12 @@ def _drop_guess(place: dict) -> None:
     would read as a real geocode (``places_geo.coords_verified``)."""
     for key in _GUESS_FIELDS:
         place.pop(key, None)
-    logger.info(
-        "OBSERV geocode.guess_dropped place=%s (unconfirmed Phase-2 coordinate removed)",
-        str(place.get("PlaceID") or place.get("current_name") or "?")[:40],
+    observe(
+        "geocode",
+        "guess_dropped",
+        status="ok",
+        place=str(place.get("PlaceID") or place.get("current_name") or "?")[:40],
+        note="unconfirmed Phase-2 coordinate removed",
     )
 
 
@@ -507,6 +526,11 @@ def _prompt_for(name: str, place: dict) -> str:
     aliases = place.get("aliases") or place.get("historical_names")
     if aliases:
         context_bits.append(f"Also known as: {', '.join(map(str, aliases))}")
+    from src.utils import geocode_context
+
+    area = geocode_context.from_record(place)
+    if area:
+        context_bits.append(f"Expected area: {geocode_context.describe(area)}")
     context = ("\n" + "\n".join(context_bits)) if context_bits else ""
     return (
         f"Place name from WWII US Army records: {name!r}.{context}\n"
@@ -526,32 +550,77 @@ def geocode_place(name: str, place: dict, grok_client: Any) -> GeocodeResult:
     structured-output path for terse geocode replies: it avoids a reasoning
     model wrapping the answer in prose that trips JSON parsing.)
     """
-    raw = grok_client.chat_completion(
-        prompt=_prompt_for(name, place),
-        system_prompt=_SYSTEM_PROMPT,
-        temperature=0.1,
-        cache_type="places",
-    )
-    return _parse_geocode_reply(raw)
+    return ask_geocode(grok_client, _prompt_for(name, place), _SYSTEM_PROMPT, "grok")
+
+
+def ask_geocode(
+    grok_client: Any, prompt: str, system_prompt: str, source: str
+) -> GeocodeResult:
+    """The ONE way a Grok geocoder asks and reads its answer (places, hills, situational areas;
+    task 1.2f). A Grok error is ``transient`` (the place is retried next run, never stored as
+    not-found; an outage itself stops the run, it is not an Exception). A reply that cannot be
+    read is evicted from the cache and asked once more; still unreadable, it is ``unparsed``:
+    retried next run, never a not-found."""
+    from src.grok_client import BatchModeCollecting
+    from src.utils.grok_choice import can_reask, evictor
+
+    evict = evictor(grok_client, prompt, system_prompt, "places", 0.1)
+    result = GeocodeResult(found=False, note="not asked", unparsed=True, source=source)
+    for attempt in (1, 2) if can_reask(grok_client) else (1,):
+        try:
+            raw = grok_client.chat_completion(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                temperature=0.1,
+                cache_type="places",
+            )
+        except BatchModeCollecting:
+            raise  # queued for the batch: not an error
+        except Exception as exc:  # noqa: BLE001 - one place's error: retried next run
+            logger.warning("Geocode (%s) Grok call failed: %s", source, exc)
+            return GeocodeResult(
+                found=False, note=f"grok error: {exc}", source=source, transient=True
+            )
+        result = _parse_geocode_reply(raw)
+        result.source = source
+        if not result.unparsed:
+            return result
+        # never keep an unreadable reply as THE answer (it would be re-read every run)
+        if evict is not None:
+            evict()
+        observe(
+            "geocode",
+            "unparsed_reply",
+            status="warn",
+            source=source,
+            attempt=attempt,
+            note=result.note or "",
+        )
+    return result
 
 
 def _parse_geocode_reply(raw: str) -> GeocodeResult:
     """Parse a Grok reply into a GeocodeResult, tolerating code fences/prose.
 
-    Extracts the first JSON object in the reply; a reply with no parseable JSON
-    is treated as a not-found result rather than raising, so one odd reply never
-    aborts a batch.
+    Extracts the first JSON object in the reply; a reply with no parseable JSON (or one that
+    is not a geocode) is ``unparsed`` rather than raising, so one odd reply never aborts a
+    batch - and is never read as "not found" (task 1.2f).
     """
+    from pydantic import ValidationError
+
     text = (raw or "").strip()
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
-        return GeocodeResult(found=False, confidence=0.0, note="no JSON in reply")
+        return GeocodeResult(found=False, note="no JSON in reply", unparsed=True)
     try:
         data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return GeocodeResult(found=False, confidence=0.0, note="unparseable reply")
-    return GeocodeResult.model_validate(data)
+        result = GeocodeResult.model_validate(data)
+    except (json.JSONDecodeError, ValidationError, TypeError):
+        return GeocodeResult(found=False, note="unparseable reply", unparsed=True)
+    # our own flags, never Grok's: a reply cannot mark itself an outage or unreadable
+    result.unparsed = result.transient = False
+    return result
 
 
 def _valid_wgs84(lat, lon) -> bool:
@@ -567,12 +636,15 @@ def _valid_wgs84(lat, lon) -> bool:
 
 def _reject_out_of_range(place: dict, result: GeocodeResult) -> str:
     """Record a confident-but-impossible coordinate as not-found (never persist garbage)."""
-    logger.warning(
-        "OBSERV geocode.out_of_range place=%s lat=%s lon=%s source=%s — rejected",
-        str(place.get("PlaceID") or place.get("name") or "?")[:40],
-        result.latitude,
-        result.longitude,
-        result.source,
+    observe(
+        "geocode",
+        "out_of_range",
+        status="warn",
+        place=str(place.get("PlaceID") or place.get("name") or "?")[:40],
+        lat=result.latitude,
+        lon=result.longitude,
+        source=result.source,
+        note="rejected",
     )
     place["enrichment_status"] = _STATUS_NOT_FOUND
     place["geocode_source"] = result.source
@@ -586,15 +658,23 @@ def _non_geocoded_status(place: dict, result: GeocodeResult) -> Optional[str]:
     """Handle the non-happy-path geocode outcomes (transient outage / not-found / low-confidence),
     folding the status into ``place``. Returns the status set, or None if the result is a confident
     hit that ``_apply_result`` should persist as coordinates."""
+    if getattr(result, "unparsed", False):
+        # Grok's reply could not be read, even after a fresh ask: non-terminal (retried next
+        # run), and not an outage (the geocoder-down streak ignores it)
+        place["enrichment_status"] = _STATUS_ERROR
+        place["geocode_source"] = result.source
+        return _STATUS_ERROR
     if getattr(result, "transient", False):
         # Transient API failure — non-terminal so a non-force re-run retries (never permanently
         # mark a real place not_found on a one-off outage).
         place["enrichment_status"] = _STATUS_ERROR
         place["geocode_source"] = result.source
-        logger.info(
-            "OBSERV geocode.transient_error place=%s note=%s",
-            str(place.get("PlaceID") or place.get("name") or "?")[:40],
-            str(result.note)[:80],
+        observe(
+            "geocode",
+            "transient_error",
+            status="ok",
+            place=str(place.get("PlaceID") or place.get("name") or "?")[:40],
+            note_=str(result.note)[:80],
         )
         return _STATUS_ERROR
     if not result.found or result.latitude is None or result.longitude is None:
@@ -652,7 +732,12 @@ def _apply_result(place: dict, result: GeocodeResult) -> str:
             from src.extraction.enrich_places import _add_place_sameas
 
             _add_place_sameas(place, extra=list(ext))
-            logger.info("OBSERV place.sameas_osm count=%d", len(ext))
+            observe(
+                "place",
+                "sameas_osm",
+                status="ok",
+                count=len(ext),
+            )
         except Exception as e:  # noqa: BLE001
             logger.debug("sameAs(osm) fold skipped: %s", e)
     _capture_elevation(place, result.latitude, result.longitude)
@@ -673,7 +758,12 @@ def _capture_elevation(place: dict, lat: float, lon: float) -> None:
         elev = terrain_elevation(lat, lon, _ELEVATION_CACHE_DIR)
         if isinstance(elev, (int, float)):
             place["elevation_m"] = round(float(elev), 1)
-            logger.info("OBSERV place.elevation m=%.1f", place["elevation_m"])
+            observe(
+                "place",
+                "elevation",
+                status="ok",
+                m=round(place["elevation_m"], 1),
+            )
     except Exception as e:  # noqa: BLE001 - elevation is best-effort, never fatal
         logger.debug("elevation capture skipped: %s", e)
 
@@ -729,26 +819,80 @@ def geocode_places_dir(
     # Build the known-person-names set ONCE for the run (entity-context cross-check, #449 follow-up).
     person_names = _known_person_names(places_dir)
     if person_names:
-        logger.info(
-            "OBSERV geocode.person_crosscheck_loaded names=%d", len(person_names)
+        observe(
+            "geocode",
+            "person_crosscheck_loaded",
+            status="ok",
+            names=len(person_names),
         )
     else:
-        logger.info(
-            "OBSERV geocode.person_crosscheck_unavailable (no people index) — prose "
-            "toponym person-disambiguation disabled this pass"
+        observe(
+            "geocode",
+            "person_crosscheck_unavailable",
+            status="ok",
+            note="no people index: prose toponym person-disambiguation disabled this pass",
         )
 
+    _geocode_all(
+        places_dir, grok_client, write, force, limit, report, resolve, person_names
+    )
+    if report.queued:
+        # batch rounds: every place was visited (so every request is queued); the step is
+        # pending and the next pass has the answers. What was answered is already written.
+        exc = BatchModeCollecting(f"{report.queued} geocode requests queued")
+        exc.geocoded = report.geocoded  # type: ignore[attr-defined]
+        raise exc
+    _log_geocode_summary(report)
+    return report
+
+
+GEOCODER_DOWN_STREAK = 5  # transient failures in a row: the geocoder is down
+_GROK_SOURCES = frozenset({"grok", "grok_hill", "situational"})
+
+
+def _geocode_all(places_dir, grok_client, write, force, limit, report, resolve, people):
+    """Geocode every place file; stop the pass when the geocoder looks down (owner decision
+    D8d: GEOCODER_DOWN_STREAK transient failures in a row -> alert, stamp nothing more).
+    """
+    streak = 0
     for path in sorted(places_dir.glob("*.json")):
         if path.name in _SKIP_FILES:
             continue
-        if limit is not None and report.attempted >= limit:
+        if limit is not None and report.attempted + report.queued >= limit:
             break
-        _geocode_one_file(
-            path, grok_client, write, force, report, resolve, person_names
-        )
+        attempted = report.attempted
+        _geocode_one_file(path, grok_client, write, force, report, resolve, people)
+        if report.attempted > attempted:  # this place was geocoded (not skipped)
+            # a transient result, or the geocoder raising (no status), both mean "not answered"
+            last = report.details[-1]
+            # the streak means "Nominatim is down": a Grok geocoder's error or unreadable reply
+            # is not that (a real Grok outage stops the run on its own)
+            transient = (
+                last.get("status") in (_STATUS_ERROR, None)
+                and not last.get("unparsed")
+                and last.get("source") not in _GROK_SOURCES
+            )
+            streak = streak + 1 if transient else 0
+        if streak >= GEOCODER_DOWN_STREAK:
+            _alert_geocoder_down(streak)
+            return
 
-    _log_geocode_summary(report)
-    return report
+
+def _alert_geocoder_down(streak: int) -> None:
+    """Owner decision D8d (task 1.2f): Nominatim unreachable -> skip geocoding for this run,
+    stamp nothing (the places already tried are left retriable), alert."""
+    from src.utils.observe import observe_error
+
+    observe_error(
+        "geocode",
+        "geocoder_unavailable",
+        note=(
+            f"{streak} places in a row failed transiently, so the geocoder (Nominatim) looks "
+            "down: geocoding is skipped for the rest of this run and no coordinates were "
+            "guessed. Those places are left retriable; check Nominatim status if this repeats"
+        ),
+        streak=streak,
+    )
 
 
 def _log_geocode_summary(report: "GeocodeRunReport") -> None:
@@ -764,25 +908,58 @@ def _log_geocode_summary(report: "GeocodeRunReport") -> None:
         report.errors,
     )
     try:
-        logger.info(
-            "OBSERV geocode.dir attempted=%d geocoded=%d not_found=%d low_conf=%d "
-            "errors=%d unreadable=%d skipped=%d skip_reasons={no_name:%d,non_geocodable:%d,"
-            "has_coords:%d,already_attempted:%d} status=%s",
-            report.attempted,
-            report.geocoded,
-            report.not_found,
-            report.low_confidence,
-            report.errors,
-            report.unreadable,
-            report.skipped,
-            report.skip_no_name,
-            report.skip_non_geocodable,
-            report.skip_has_coords,
-            report.skip_already_attempted,
-            "warn" if (report.unreadable or report.errors) else "ok",
+        observe(
+            "geocode",
+            "dir",
+            status=(
+                "warn"
+                if (report.unreadable or report.errors or report.retriable)
+                else "ok"
+            ),
+            attempted=report.attempted,
+            geocoded=report.geocoded,
+            not_found=report.not_found,
+            low_conf=report.low_confidence,
+            errors=report.errors,
+            unreadable=report.unreadable,
+            retriable=report.retriable,
+            skipped=report.skipped,
+            skip_no_name=report.skip_no_name,
+            skip_non_geocodable=report.skip_non_geocodable,
+            skip_has_coords=report.skip_has_coords,
+            skip_already_attempted=report.skip_already_attempted,
         )
     except Exception:  # noqa: BLE001 - observability must never break the pass
         pass
+
+
+def _checked_against_area(result: "GeocodeResult", place: dict) -> "GeocodeResult":
+    """A hit far outside the place's expected area (``geocode_context``: the map it was read from)
+    is another place of the same name: it is demoted below the confidence threshold, so the next
+    geocoder is tried and, if none does better, the place is flagged low confidence for review
+    instead of being given the wrong coordinates."""
+    from src.utils.geocode_context import outside
+
+    if not getattr(result, "found", False):
+        return result
+    away = outside(place, result.latitude, result.longitude)
+    if away is None:
+        return result
+    observe(
+        "geocode",
+        "outside_map_area",
+        status="ok",
+        place=str(place.get("PlaceID") or "?")[:40],
+        km=round(away, 0),
+        source=result.source,
+    )
+    note = f"{away:.0f} km from the area of the map it was read from"
+    return result.model_copy(
+        update={
+            "confidence": min(result.confidence, MIN_GEOCODE_CONFIDENCE),
+            "note": f"{result.note}; {note}" if result.note else note,
+        }
+    )
 
 
 def cascade_geocoder(*geocoders: Any) -> Any:
@@ -798,11 +975,19 @@ def cascade_geocoder(*geocoders: Any) -> Any:
     def geocode(name: str, place: dict, client: Any) -> GeocodeResult:
         best: Optional[GeocodeResult] = None
         transient_seen: Optional[GeocodeResult] = None
-        for geocoder in geocoders:
-            result = geocoder(name, place, client)
+        for n, geocoder in enumerate(geocoders):
+            result = _checked_against_area(geocoder(name, place, client), place)
+            if n == 0 and getattr(result, "transient", False):
+                # the authoritative geocoder (Nominatim) is down: never fall through to an
+                # LLM guess - leave the place retriable (owner decision D8d, task 1.2f)
+                return result
             if result.found and result.confidence > MIN_GEOCODE_CONFIDENCE:
                 return result
-            if getattr(result, "transient", False) and transient_seen is None:
+            # an outage or an unreadable reply: both retriable, neither a not-found
+            retriable = getattr(result, "transient", False) or getattr(
+                result, "unparsed", False
+            )
+            if retriable and transient_seen is None:
                 transient_seen = result
             if best is None or result.confidence > best.confidence:
                 best = result
@@ -823,6 +1008,26 @@ def cascade_geocoder(*geocoders: Any) -> Any:
     return geocode
 
 
+def _skip_geocode(
+    place: dict, name: Optional[str], force: bool, report: GeocodeRunReport
+) -> bool:
+    """True (and the skip counted, attributed to its reason as OBSERV rather than a black-box
+    "skipped") when this place is not geocoded this run."""
+    if not name:
+        reason = "skip_no_name"
+    elif not is_geocodable_name(name):
+        reason = "skip_non_geocodable"
+    elif not _needs_geocode(place):
+        reason = "skip_has_coords"
+    elif _already_attempted(place) and not force:
+        reason = "skip_already_attempted"
+    else:
+        return False
+    report.skipped += 1
+    setattr(report, reason, getattr(report, reason) + 1)
+    return True
+
+
 def _geocode_one_file(
     path: Path,
     grok_client: Any,
@@ -833,48 +1038,29 @@ def _geocode_one_file(
     person_names: Optional[set] = None,
 ) -> None:
     """Geocode a single place file, updating ``report`` (and file if ``write``)."""
-    try:
-        place = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        # A corrupt/unreadable place file is a real loss (that place never gets geocoded), not a
-        # benign skip — surface it loudly so a batch of corruption is actionable, not invisible.
+    from src.utils.entity_records import load_record
+
+    # A corrupt place file is a real loss (that place never gets geocoded): load_record alerts
+    # it and Phase 3 holds the book at the end (task 1.2f PART 2)
+    place = load_record(path, "geocode")
+    if place is None:
         report.unreadable += 1
-        logger.warning(
-            "OBSERV geocode.file_unreadable path=%s err=%s status=warn",
-            path.name,
-            type(exc).__name__,
-        )
-        return
-    if not isinstance(place, dict):
-        report.unreadable += 1
-        logger.warning(
-            "OBSERV geocode.file_unreadable path=%s err=not_a_dict status=warn",
-            path.name,
-        )
         return
 
     name = _place_name(place, stem=path.stem, person_names=person_names)
-    # Attribute each skip to a reason (OBSERV) instead of a black-box "skipped".
-    if not name:
-        report.skipped += 1
-        report.skip_no_name += 1
-        return
-    if not is_geocodable_name(name):
-        report.skipped += 1
-        report.skip_non_geocodable += 1
-        return
-    if not _needs_geocode(place):
-        report.skipped += 1
-        report.skip_has_coords += 1
-        return
-    if _already_attempted(place) and not force:
-        report.skipped += 1
-        report.skip_already_attempted += 1
+    if _skip_geocode(place, name, force, report):
         return
 
     report.attempted += 1
+    before = snapshot(place)
     try:
         result = resolve(name, place, grok_client)
+    except BatchModeCollecting:
+        # QUEUED for the batch: not attempted yet, not an error (an error here fed the
+        # "geocoder is down" streak, the 0-of-N anomaly and the error rate)
+        report.attempted -= 1
+        report.queued += 1
+        return
     except Exception as exc:  # noqa: BLE001 - record and continue the batch
         report.errors += 1
         report.details.append({"name": name, "error": str(exc)})
@@ -882,12 +1068,22 @@ def _geocode_one_file(
         return
 
     status = _apply_result(place, result)
+    if write and not _write_place(path, before, place):
+        # refused (the writer alerted update_refused) or the record is gone: nothing was stored,
+        # so it is not counted as geocoded and is attempted again next run
+        report.errors += 1
+        report.details.append({"name": name, "error": "write refused"})
+        return
     _tally(report, status)
     report.details.append(
-        {"name": name, "status": status, "confidence": result.confidence}
+        {
+            "name": name,
+            "status": status,
+            "confidence": result.confidence,
+            "unparsed": result.unparsed,
+            "source": result.source,
+        }
     )
-    if write:
-        _write_place(path, place)
 
 
 def _tally(report: GeocodeRunReport, status: str) -> None:
@@ -898,17 +1094,15 @@ def _tally(report: GeocodeRunReport, status: str) -> None:
         report.not_found += 1
     elif status == _STATUS_LOW_CONF:
         report.low_confidence += 1
+    elif status == _STATUS_ERROR:
+        report.retriable += 1
 
 
-def _write_place(path: Path, place: dict) -> None:
-    """Persist an updated place record via the durable writer."""
-    from src.schemas import inject_metadata
-    from src.utils.file_lock import write_json_with_lock
+def _write_place(path: Path, before: dict, place: dict) -> bool:
+    """Persist the geocode result onto the place's CURRENT record: only the fields this step
+    changed, under the file lock (the geocode ran for seconds on a copy; a whole-record write
+    would undo a concurrent writer's update). False when the record is gone or the schema guard
+    refused it (alerted by the writer)."""
+    from src.utils.record_delta import persist_delta
 
-    inject_metadata(place, entity="places")
-    if not write_json_with_lock(path, place, entity="places"):
-        logger.warning(
-            "OBSERV geocode.write_blocked place=%s status=%s — schema guard refused the write",
-            str(place.get("PlaceID") or place.get("name") or "?")[:40],
-            place.get("enrichment_status"),
-        )
+    return persist_delta(path, before, place, "geocode")

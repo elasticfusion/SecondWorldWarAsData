@@ -142,10 +142,11 @@ _STT_RESPONSE = {
 
 def _mock_post(monkeypatch, payload) -> MagicMock:
     resp = MagicMock()
+    resp.status_code = 200
     resp.json.return_value = payload
     resp.raise_for_status.return_value = None
     post = MagicMock(return_value=resp)
-    monkeypatch.setattr("src.ingestion.web_video.requests.post", post)
+    monkeypatch.setattr("requests.post", post)  # sent by src/grok_client.billed_post
     return post
 
 

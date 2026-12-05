@@ -1,20 +1,25 @@
 """Supplemental material extraction from event data - Phase 1: Core Extraction."""
 
-import json
-import math
-import logging
 import hashlib
+import json
+import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-import ulid
+
 from jsonschema import ValidationError, validate
 
-from src.grok_client import for_chapter_book
-from src.grok_client import BatchModeCollecting, GrokClient
-from src.utils.json_validator import _fix_invalid_ulids
+from src.grok_client import BatchModeCollecting, GrokClient, for_chapter_book
 from src.json_schemas import SUPPLEMENTAL_SCHEMA
-from src.utils.observe import observe_warn
-
+from src.utils.ids import new_ulid
+from src.utils.json_validator import fix_invalid_ulids
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_info,
+    observe_warn,
+)
 from src.utils.prompt_loader import get_system_prompt
 
 logger = logging.getLogger(__name__)
@@ -388,14 +393,14 @@ def _verbatim(material: Dict[str, Any], notes: List[Dict[str, Any]]) -> str:
     """The note's own words for a CITATION that names its document (a title, alt title or archive
     reference - an empty one stays empty: a verbatim_reference alone makes it a stored document,
     ``_has_document``); "" for a prose item, a stub note ("Ibid.") or no note text."""
-    from src.extraction.bibliography import _is_stub_citation
+    from src.extraction.bibliography import is_stub_citation
 
     words = _own_words(material)
     text = next((str(x["text"]) for x in notes if str(x.get("text") or "").strip()), "")
     if material.get("content_class") not in _CITATION_CLASSES or not words or not text:
         return ""
     own = _own_part(text, words)
-    return "" if _is_stub_citation(own) else own
+    return "" if is_stub_citation(own) else own
 
 
 def _own_part(text: str, words: List[str]) -> str:
@@ -446,11 +451,10 @@ def _resolve_reference_id(
     if known_id:
         material[field] = known_id
         return
-    import ulid
 
     from src.utils.observe import observe_error
 
-    minted = str(ulid.new())
+    minted = new_ulid()
     material[field] = minted
     observe_error(
         "supplemental",
@@ -484,6 +488,32 @@ def _sanitize_material(
     _normalize_enums(material)
     _normalize_urls(material)
     _normalize_citation(material, sub_event_id)
+    _drop_unowned_keys(material)
+
+
+# facts later steps establish (a reviewed find, a record group, whose licence it is): an extracted
+# value is never trusted - it would decide the licence (copyright_calculator)
+_NOT_FROM_EXTRACTION = (
+    "license_origin",
+    "record_group",
+    "record_group_source",
+    "source_metadata",
+)
+
+
+def _drop_unowned_keys(material: Dict[str, Any]) -> None:
+    dropped = [k for k in _NOT_FROM_EXTRACTION if material.pop(k, None) is not None]
+    if dropped:
+        observe(
+            "supplemental",
+            "unowned_keys_dropped",
+            status="warn",
+            keys=",".join(dropped),
+            note=(
+                "the extraction answered fields it does not own; check the "
+                "supplemental prompt"
+            ),
+        )
 
 
 def _apply_defaults(
@@ -500,7 +530,6 @@ def _apply_defaults(
     GENERATE_NEW_ULID sentinel) because this record is validated without a guaranteed generate_ulids
     pass afterward — an empty string or the literal sentinel both fail the strict ULID pattern.
     """
-    import ulid
 
     # The LLM emits the class as "classification" (prompt); routing reads "content_class".
     # Reconcile BEFORE defaulting so the LLM's real class (citation/prose/hybrid) actually
@@ -510,7 +539,7 @@ def _apply_defaults(
         material["content_class"] = material["classification"]
 
     if material.get("MaterialID") is None:
-        material["MaterialID"] = str(ulid.new())
+        material["MaterialID"] = new_ulid()
     # References: derive from the known parent rather than fabricate (never-dangle rule).
     _resolve_reference_id(
         material, "EventID", known_event_id, material_id=material["MaterialID"]
@@ -885,7 +914,7 @@ def generate_ulids(data: Any) -> Any:
     if isinstance(data, list):
         return [generate_ulids(item) for item in data]
     if isinstance(data, str) and data == "GENERATE_NEW_ULID":
-        return str(ulid.new())
+        return new_ulid()
     return data
 
 
@@ -897,8 +926,26 @@ def _append_to_file(
         return
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        _append_locked(file_path, new_subevents)
+    except Exception as e:  # noqa: BLE001 - one file must not stop the others
+        observe_error(
+            "supplemental",
+            "append_subevents_failed",
+            note="the supplemental sub-events were not added to the event file (unreadable file "
+            "or write failure); check the file and re-run the supplemental step",
+            file=file_path.name,
+            file_type=file_type,
+            error=type(e).__name__,
+            detail=str(e)[:200],
+        )
+
+
+def _append_locked(file_path: Path, new_subevents: list[Dict[str, Any]]) -> None:
+    """Add the sub-events not already present, as one locked read-modify-write (a concurrent
+    writer's change to the file survives). A guard-refused save is alerted centrally."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(file_path) as (data, save):
 
         def _dedup_key(se: dict) -> str:
             # Deterministic identity: prefer the Sub-eventID; else reference_source; else a stable
@@ -928,28 +975,28 @@ def _append_to_file(
         to_add = [se for se in new_subevents if _dedup_key(se) not in existing_keys]
 
         if not to_add:
-            logger.info(
-                "OBSERV supplemental.append file=%s candidates=%d added=0 (all dupes)",
-                file_path.name,
-                len(new_subevents),
+            observe_info(
+                "supplemental",
+                "append",
+                file=file_path.name,
+                candidates=len(new_subevents),
+                added=0,
+                note="all dupes",
             )
             return
 
-        # Append and write
         data["Event"]["Sub-events"].extend(to_add)
-        from src.utils.file_lock import write_json_with_lock
+        if not save(data):
+            return  # refused by the guard (update_refused alerted): not added
 
-        write_json_with_lock(file_path, data, entity="events")
-
-        logger.info(
-            "OBSERV supplemental.append file=%s candidates=%d added=%d",
-            file_path.name,
-            len(new_subevents),
-            len(to_add),
+        observe(
+            "supplemental",
+            "append",
+            status="ok",
+            file=file_path.name,
+            candidates=len(new_subevents),
+            added=len(to_add),
         )
-
-    except Exception as e:
-        logger.error("Error updating %s file: %s", file_type, e)
 
 
 def append_subevents_to_files(
@@ -974,10 +1021,12 @@ def _load_parsed(parsed_file: Path) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(parsed_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        logger.warning(
-            "OBSERV supplemental.no_parsed_file file=%s err=%s: asked per sub-event",
-            parsed_file.name,
-            type(e).__name__,
+        observe_warn(
+            "supplemental",
+            "no_parsed_file",
+            file=parsed_file.name,
+            err=type(e).__name__,
+            note="asked per sub-event",
         )
         return None
     return data if isinstance(data, dict) else None
@@ -1039,7 +1088,7 @@ def _extract_with_retry(
             )
 
             response = generate_ulids(response)
-            response = _fix_invalid_ulids(response)
+            response = fix_invalid_ulids(response, "MaterialID")
             response = sanitize_supplemental_data(
                 response,
                 known_event_id=known_event_id,
@@ -1098,17 +1147,14 @@ def _apply_license(material: Dict[str, Any]) -> None:
     "has resource_urls -> already resolved" short-circuit and block NARA resolution
     (see src/extraction/bibliography.py).
     """
-    from src.extraction.copyright_calculator import determine_license
+    from src.extraction.copyright_calculator import apply_license
 
     if (
         material.get("material_category", "referenced_material")
         != "referenced_material"
     ):
         return
-    license_status, license_notes = determine_license(material)
-    if not material.get("license") or material.get("license") == "unknown":
-        material["license"] = license_status
-        material["license_notes"] = license_notes
+    apply_license(material)
 
 
 def _resolve_entities_in_materials(
@@ -1389,7 +1435,10 @@ def _write_notes_event(
 
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(notes_file, event_data, entity="events")
+    if not write_json_with_lock(notes_file, event_data, entity="events"):
+        return (
+            None  # refused by the schema guard (alerted centrally): no file, no count
+        )
 
     logger.info("Wrote %d factual items to %s", len(sub_events), notes_file.name)
     return notes_file
@@ -1460,11 +1509,12 @@ def extract_supplemental(
         event_data, endnote_texts, _load_parsed(parsed_file)
     )
     if not prompts:
-        logger.info(
-            "OBSERV supplemental.nothing_to_ask event=%s sub_events=%d: no sub-event "
-            "paragraph carries a note marker (or no sub-events)",
-            event_file.name,
-            len(event_data.get("Event", {}).get("Sub-events", [])),
+        observe_info(
+            "supplemental",
+            "nothing_to_ask",
+            event_=event_file.name,
+            sub_events=len(event_data.get("Event", {}).get("Sub-events", [])),
+            note="no sub-event paragraph carries a note marker (or no sub-events)",
         )
         return None
 
@@ -1514,13 +1564,16 @@ def extract_supplemental(
         )
         got, missed = locate_notes(sub_event_data, material, notes)
         located, unlocated = located + got, unlocated + missed
-    logger.info(
-        "OBSERV supplemental.notes_located file=%s located=%d unlocated=%d (unlocated: "
-        "several asked notes and none or more than one holds the item's title - its mention "
-        "cites only its sub-event)",
-        event_file.name,
-        located,
-        unlocated,
+    observe_info(
+        "supplemental",
+        "notes_located",
+        file=event_file.name,
+        located=located,
+        unlocated=unlocated,
+        note=(
+            "unlocated: several asked notes and none or more than one holds the item's title; "
+            "its mention cites only its sub-event"
+        ),
     )
     all_supplemental = generate_ulids(all_supplemental)
 
@@ -1570,14 +1623,15 @@ def _observe_supplemental_input(
             for s in subs
             if isinstance(s, dict)
         )
-        logger.info(
-            "OBSERV supplemental.input file=%s sub_events=%d with_refs=%d total_refs=%d "
-            "endnote_texts=%d",
-            event_file.name,
-            len(subs),
-            n_with_refs,
-            total_refs,
-            len(endnote_texts),
+        observe(
+            "supplemental",
+            "input",
+            status="ok",
+            file=event_file.name,
+            sub_events=len(subs),
+            with_refs=n_with_refs,
+            total_refs=total_refs,
+            endnote_texts=len(endnote_texts),
         )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass
@@ -1614,27 +1668,30 @@ def _observe_supplemental_extract(
         )
         classes = _content_class_histogram(all_supplemental)
         dropped = max(0, len(prompts) - len(all_supplemental))
-        logger.info(
-            "OBSERV supplemental.extract file=%s prompts=%d responses=%d dropped=%d materials=%d "
-            "content_classes=%s",
-            event_file.name,
-            len(prompts),
-            len(all_supplemental),
-            dropped,
-            mat_total,
-            classes,
+        observe(
+            "supplemental",
+            "extract",
+            status="ok",
+            file=event_file.name,
+            prompts=len(prompts),
+            responses=len(all_supplemental),
+            dropped=dropped,
+            materials=mat_total,
+            content_classes=classes,
         )
         # A dropped sub-event = _extract_with_retry returned None (validation error / exhausted
         # retries) and its supplemental/bibliography was silently discarded. Make it LOUD so a
         # prompt↔schema drift (the 2026-10-24 class) can't hide as a quiet gap between prompts and
         # responses.
         if dropped > 0:
-            logger.warning(
-                "OBSERV supplemental.anomaly file=%s: %d/%d sub-event(s) DROPPED "
-                "(validation error / retries exhausted — bibliography data lost; check prompt↔schema)",
-                event_file.name,
-                dropped,
-                len(prompts),
+            observe_anomaly(
+                "supplemental",
+                "subevents_dropped",
+                file=event_file.name,
+                dropped=dropped,
+                of=len(prompts),
+                note="sub-events failed validation or exhausted retries, so their bibliography "
+                "data is lost; check the prompt against the schema and re-run supplemental",
             )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass

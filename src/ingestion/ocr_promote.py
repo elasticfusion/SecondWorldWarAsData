@@ -17,11 +17,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.ingestion import book_metadata
+from src.utils.config import get_aws_region
 from src.ingestion import ocr_publish as P
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -116,13 +117,15 @@ def promote(
     keys, first_meta = _write_chapters(s3, bucket, book, pub, source_key, book_meta)
     _mark_gap(s3, bucket, book, pub, first_meta)
     _warn_stale(s3, bucket, book, pub)
-    logger.info(
-        "OBSERV ocr_promote.done book=%s chapters=%d held_back=%s sanitise=%s crosscheck=%s",
-        book,
-        len(pub.chapters),
-        pub.summary()["held_back"],
-        sanitise_log.summary(),
-        check.summary() if check else "none (no validation URL)",
+    observe(
+        "ocr_promote",
+        "done",
+        status="ok",
+        book=book,
+        chapters=len(pub.chapters),
+        held_back=pub.summary()["held_back"],
+        sanitise=sanitise_log.summary(),
+        crosscheck=(check.summary() if check else "none (no validation URL)"),
     )
     return keys
 
@@ -184,8 +187,11 @@ def _validation_page(url: str, fetch: Optional[Callable[[str], Optional[str]]]) 
 
         return (fetch or ocr_crosscheck.fetch_html)(url) or ""
     except Exception as e:  # noqa: BLE001 - only a hint
-        logger.warning(
-            "OBSERV ocr_promote.validation_page_unreadable err=%s", str(e)[:200]
+        observe(
+            "ocr_promote",
+            "validation_page_unreadable",
+            status="warn",
+            err=str(e)[:200],
         )
         return ""
 
@@ -267,9 +273,14 @@ def _mark_gap(s3: Any, bucket: str, book: str, pub: P.Publication, first: dict) 
         review_reject.clear_metadata_gap(s3, bucket, book)
         return
     meta_key, _ = chapter_keys(book, pub.chapters[0].number)
-    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
     review_reject.mark_metadata_gap(
-        s3, bucket, f"ocr-output/{book}/", book, region, fields=gaps, meta_key=meta_key
+        s3,
+        bucket,
+        f"ocr-output/{book}/",
+        book,
+        get_aws_region(),
+        fields=gaps,
+        meta_key=meta_key,
     )
 
 
@@ -281,7 +292,9 @@ def _put_if_changed(s3: Any, bucket: str, key: str, body: bytes) -> bool:
     try:
         etag = str(s3.head_object(Bucket=bucket, Key=key).get("ETag", "")).strip('"')
         if etag == hashlib.md5(body, usedforsecurity=False).hexdigest():
-            logger.info("OBSERV ocr_promote.unchanged key=%s (not rewritten)", key)
+            observe(
+                "ocr_promote", "unchanged", status="ok", key=key, note="not rewritten"
+            )
             return False
     except Exception:  # noqa: BLE001 - absent or unreadable: write it
         pass
@@ -304,7 +317,13 @@ def _warn_stale(s3: Any, bucket: str, book: str, pub: P.Publication) -> None:
                 if k.endswith("-content.md") and k not in wanted:
                     stale.append(k)
     except Exception as e:  # noqa: BLE001 - a warning must never block the promotion
-        logger.warning("OBSERV ocr_promote.stale_check_failed book=%s err=%s", book, e)
+        observe(
+            "ocr_promote",
+            "stale_check_failed",
+            status="warn",
+            book=book,
+            err=e,
+        )
         return
     if stale:
         from src.utils.observe import observe_warn

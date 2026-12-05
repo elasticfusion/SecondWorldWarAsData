@@ -26,6 +26,11 @@ Conditions:
   EnableGitHubOIDC: !Not [!Equals [!Ref GitHubOrg, '']]
 
 Resources:
+  # DEPRECATED, UNUSED: no function assumes this role any more (each Lambda has its own role in
+  # compute.yaml; tests/unit/test_lambda_roles.py asserts none uses it). It is kept for ONE release
+  # only so the update that switches the functions to their new roles never leaves them on a
+  # deleted role (or ends UPDATE_ROLLBACK_FAILED). Remove this role and its output in the NEXT
+  # release, after the per-Lambda roles are deployed (docs/current/TODO.md).
   LambdaExecutionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -54,6 +59,21 @@ Resources:
                 Resource:
                   - !Ref DataBucketArn
                   - !Sub ${DataBucketArn}/*
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a task that processes untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub ${DataBucketArn}/reference/noaa-ghcnd/*
               - Sid: DynamoDBAccess
                 Effect: Allow
                 Action:
@@ -68,12 +88,44 @@ Resources:
                 Resource:
                   - !Ref CacheTableArn
                   - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${EnvironmentName}-wwii-*
+              - Sid: NoRoundApprovalWrites
+                # Group 2: the operator's batch-round approval rows (see the ECS task role)
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - rounds#*
+                      # D27: the record locks are taken by the phase tasks only (ECS task role);
+                      # this role cannot forge, hold or delete one
+                      - reclock#*
+                      # the NARA pull list's status rows and added-scan provenance rows are a
+                      # person's (scripts/nara_pull_list.py), never a task's
+                      - pull#*
+                      - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
               - Sid: SecretsManager
                 Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
                 Resource:
                   - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-*
+              - Sid: NoXaiManagementKey
+                # the xAI Management API key (task 1.1c) is read only by the ECS phase tasks
+                # (ECSTaskRole) and the credit-check Lambda's own role (compute.yaml, task 1.1e):
+                # it can buy credit and manage keys, so this shared role may not read it
+                Effect: Deny
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/xai-management-key*
               - Sid: SNSPublish
                 Effect: Allow
                 Action:
@@ -183,8 +235,6 @@ Resources:
                 Effect: Allow
                 Action:
                   - lambda:InvokeFunction
-                  - lambda:PutFunctionConcurrency
-                  - lambda:DeleteFunctionConcurrency
                 Resource:
                   - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-*
               - Sid: SchedulerManage
@@ -221,6 +271,69 @@ Resources:
                 Resource:
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${EnvironmentName}-wwii-pipeline/*
 
+  # D22: the SQS OpenSERP worker's own role. Its container sits beside a headless browser that
+  # renders arbitrary web pages, and it only sends searches: no S3, no secrets, no Lambda, and
+  # DynamoDB only for the search answers and their fetch-provenance records.
+
+  # D22: the SQS OpenSERP worker's own role. Its container sits beside a headless browser that
+  # renders arbitrary web pages, and it only sends searches: no S3, no secrets, no Lambda, and
+  # DynamoDB only for the search answers and their fetch-provenance records.
+  OpenSerpWorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-openserp-worker-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: OpenSerpWorkerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${EnvironmentName}-wwii-openserp-worker*
+              - Sid: WorkQueue
+                Effect: Allow
+                # SendMessage: an outage re-queues a message as a new, delayed one
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:ChangeMessageVisibility
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                Resource:
+                  - !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-openserp-work
+              - Sid: SearchAnswers
+                Effect: Allow
+                # src/utils/search_cache (search#answer#openserp_{search,image}_v1#<hash>) and
+                # src/utils/fetch_provenance (fetchevent#<id>)
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - search#answer#openserp_search_v1#*
+                      - search#answer#openserp_image_v1#*
+                      - fetchevent#*
+              - Sid: Alerts
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource:
+                  - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
   ECSTaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -246,16 +359,11 @@ Resources:
                   - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${EnvironmentName}-wwii-*
               - Sid: OpenSerpWorkQueue
                 Effect: Allow
-                # Shared ECSTaskRole runs BOTH the producer (SendMessage) and the worker
-                # (Receive/Delete/ChangeMessageVisibility). DLQ is intentionally omitted — SQS
-                # redrive to the DLQ is service-side and needs no task-role grant.
+                # Phase 3 fills the queue (phase3_enqueue_openserp, D22); the worker has its own
+                # role (OpenSerpWorkerTaskRole). The DLQ needs no grant: SQS redrive is
+                # service-side.
                 Action:
-                  - sqs:ReceiveMessage
-                  - sqs:DeleteMessage
-                  - sqs:ChangeMessageVisibility
                   - sqs:SendMessage
-                  - sqs:GetQueueAttributes
-                  - sqs:GetQueueUrl
                 Resource:
                   - !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-openserp-work
               - Sid: S3Access
@@ -268,6 +376,21 @@ Resources:
                 Resource:
                   - !Ref DataBucketArn
                   - !Sub ${DataBucketArn}/*
+              - Sid: NoPinnedWeatherWrites
+                # D25-N: the pinned NOAA GHCN-Daily copy is written by an OPERATOR
+                # (scripts/pin_ghcnd.py) and is the evidence behind every observed-weather
+                # value; a task that processes untrusted book text may read it, never change it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutObjectTagging
+                  - s3:PutObjectVersionTagging
+                  - s3:PutObjectAcl
+                  - s3:PutObjectRetention
+                Resource:
+                  - !Sub ${DataBucketArn}/reference/noaa-ghcnd/*
               - Sid: S3SourceArchiveTagging
                 Effect: Allow
                 # Phase 0 (convert/video) tags a consumed SOURCE archive=cold so the storage
@@ -287,6 +410,23 @@ Resources:
                       - archive
                   StringEquals:
                     s3:RequestObjectTag/archive: cold
+              - Sid: S3RecordQuarantineTagging
+                Effect: Allow
+                # The post-sync Phase 3 validation quarantines a failing record in place
+                # (src/utils/record_quarantine, owner 2026-12-03). Only quarantine=true (+ its
+                # reason) may be written: tagging replaces the whole tag set, so this cannot clear
+                # a quarantine tag (the value must be "true") or set any other tag.
+                Action:
+                  - s3:PutObjectTagging
+                Resource:
+                  - !Sub ${DataBucketArn}/output/*
+                Condition:
+                  ForAllValues:StringEquals:
+                    s3:RequestObjectTagKeys:
+                      - quarantine
+                      - quarantine_reason
+                  StringEquals:
+                    s3:RequestObjectTag/quarantine: "true"
               - Sid: DynamoDBAccess
                 Effect: Allow
                 Action:
@@ -301,12 +441,90 @@ Resources:
                 Resource:
                   - !Ref CacheTableArn
                   - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${EnvironmentName}-wwii-*
+              - Sid: NoCreditGateWrites
+                # task 1.1e: the trigger replays credit#holds entries as task launches and trusts
+                # credit#balance / credit#hold_alerted for launch and alert decisions; a phase task
+                # (which processes untrusted book text) must not be able to write them
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - credit#holds#*
+                      - credit#balance
+                      - credit#hold_alerted
+              - Sid: NoRoundApprovalWrites
+                # Group 2: rounds#<phase>#<book> rows raise a run's soft batch-round cap and are
+                # written by an OPERATOR (scripts/approve_batch_rounds.py), never by a task that
+                # processes untrusted book text
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - rounds#*
+                      # the NARA pull list's status rows and added-scan provenance rows are a
+                      # person's (scripts/nara_pull_list.py), never a task's
+                      - pull#*
+                      - pullscan#*
+                      # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
+                      - copynote#*
+              - Sid: NoLaunchStateWrites
+                # task 1.1b follow-up: the trigger trusts the Fargate price rows (Spot ladder
+                # limit) and its stop reports (re-sent by the hourly sweep); a task never
+                # writes them
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - price#fargate#*
+                      - stopevt#*
+              - Sid: NoSpotLadderClimb
+                # a task may only RESET its book's Spot ladder on success (spot_ladder.reset, a
+                # DeleteItem: a lower rung is only cheaper); the climb is the trigger's
+                Effect: Deny
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAnyValue:StringLike:
+                    dynamodb:LeadingKeys:
+                      - spot#*
               - Sid: SecretsManager
+                # Only the secrets the task code reads (ecs_entrypoint._load_secrets /
+                # _load_optional_secret, phase0_video, book_metadata), by ARN: the trailing
+                # -?????? is the random suffix Secrets Manager appends to every secret ARN.
                 Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
                 Resource:
-                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-*
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/grok-api-key-??????
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/xai-management-key-??????
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/nara-api-key-??????
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/safe-browsing-api-key-??????
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/noaa-api-key-??????
               - Sid: SNSPublish
                 Effect: Allow
                 Action:
@@ -314,8 +532,30 @@ Resources:
                   # Lets _preflight_notification_subscriptions actually verify the
                   # topic has subscribers (was AuthorizationError -> always warned).
                   - sns:ListSubscriptionsByTopic
+                # exactly the one topic the task code uses: every task definition's
+                # NOTIFICATION_TOPIC_ARN is <env>-wwii-phase2-complete (observe.publish_alert,
+                # av_scan, review_reject, validation_stats, ecs_entrypoint)
                 Resource:
-                  - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-*
+                  - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+              - Sid: NoDedupReleaseWrites
+                # no phase task writes the dedup review status (the review UI marks it complete,
+                # the trigger resets it when it launches Phase 1) or dedup/history/*, and none
+                # publishes dedup-complete: together they are the human review's release of
+                # Phase 3, so a compromised task must not be able to forge it
+                Effect: Deny
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource:
+                  - !Sub ${DataBucketArn}/dedup/review_status.json
+                  - !Sub ${DataBucketArn}/dedup/history/*
+              - Sid: NoDedupCompletePublish
+                Effect: Deny
+                Action:
+                  - sns:Publish
+                Resource:
+                  - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-dedup-complete
               - Sid: ECSOpenSERP
                 Effect: Allow
                 Action:
@@ -338,10 +578,12 @@ Resources:
                 Effect: Allow
                 Action:
                   - lambda:InvokeFunction
-                  - lambda:PutFunctionConcurrency
-                  - lambda:DeleteFunctionConcurrency
+                # the three functions the task code invokes: nat-manager (NAT demand),
+                # trigger (_invoke_trigger) and credit-check (credit_hold.credit_check_function)
                 Resource:
-                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-*
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-trigger
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-credit-check
               - Sid: SchedulerManagement
                 Effect: Allow
                 Action:
@@ -442,6 +684,9 @@ Resources:
                   - ecr:GetDownloadUrlForLayer
                   - ecr:BatchGetImage
                   - ecr:PutImage
+                  # scripts/image_pin.sh: read a digest/tags, drop a live image's deploy- tags
+                  - ecr:DescribeImages
+                  - ecr:BatchDeleteImage
                   - ecr:InitiateLayerUpload
                   - ecr:UploadLayerPart
                   - ecr:CompleteLayerUpload
@@ -539,12 +784,24 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:RequestedRegion: !Ref AWS::Region
+              - Sid: NoXaiManagementKey
+                # the xAI Management API key (task 1.1c) is read only by the ECS phase tasks
+                # (ECSTaskRole) and the credit-check Lambda's own role (compute.yaml, task 1.1e):
+                # it can buy credit and manage keys, so this shared role may not read it
+                Effect: Deny
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/xai-management-key*
 
 Outputs:
+  # deprecated, unused by any stack: removed with LambdaExecutionRole in the next release
   LambdaExecutionRoleArn:
     Value: !GetAtt LambdaExecutionRole.Arn
   ECSTaskRoleArn:
     Value: !GetAtt ECSTaskRole.Arn
+  OpenSerpWorkerTaskRoleArn:
+    Value: !GetAtt OpenSerpWorkerTaskRole.Arn
   ECSTaskExecutionRoleArn:
     Value: !GetAtt ECSTaskExecutionRole.Arn
   SchedulerRoleArn:

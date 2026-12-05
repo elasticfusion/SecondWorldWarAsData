@@ -22,6 +22,7 @@ import re
 from typing import Optional
 
 import ulid
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,14 @@ def _ulid_from_key(key: str) -> str:
     sha256 digest)."""
     digest = hashlib.sha256(key.encode("utf-8")).digest()[:16]
     return str(ulid.from_bytes(digest))
+
+
+def equipment_stub_id(name: Optional[str]) -> Optional[str]:
+    """Deterministic EquipmentID of a related-equipment stub, from the normalised name; ``None``
+    when the name has no letters or digits (the caller mints a random id). The ``v1`` here is part
+    of the stored identity of existing stubs and is independent of ``_SCHEMA``."""
+    norm = _normalize(name)
+    return _ulid_from_key(f"equipment-stub|v1|{norm}") if norm else None
 
 
 def event_id(book: Optional[str], chapter: Optional[str], section: str = "full") -> str:
@@ -115,14 +124,16 @@ def observe_embedded_ulid(known_id: str, echoed_id: Optional[str], entity: str) 
     try:
         trusted, outcome = verify_embedded_ulid(known_id, echoed_id)
         if outcome == "exact":
-            logger.debug("OBSERV xref.embedded_ulid entity=%s outcome=exact", entity)
+            logger.debug("xref.embedded_ulid entity=%s outcome=exact", entity)
         else:
-            logger.info(
-                "OBSERV xref.embedded_ulid entity=%s outcome=%s echoed=%r known=%s",
-                entity,
-                outcome,
-                (echoed_id or "")[:40],
-                known_id,
+            observe(
+                "xref",
+                "embedded_ulid",
+                status="ok",
+                entity=entity,
+                outcome=outcome,
+                echoed=(echoed_id or "")[:40],
+                known=known_id,
             )
         return trusted
     except Exception:  # noqa: BLE001 - observability must never break extraction
@@ -145,12 +156,14 @@ def reconcile_echoed_keys(known_ids, keyed: dict, entity: str) -> dict:
             return keyed
         reconciled, exact, recovered = _reconcile_known_against_keyed(known, keyed)
         if recovered:
-            logger.info(
-                "OBSERV xref.embedded_ulid entity=%s exact=%d recovered=%d known=%d",
-                entity,
-                exact,
-                recovered,
-                len(known),
+            observe(
+                "xref",
+                "embedded_ulid",
+                status="ok",
+                entity=entity,
+                exact=exact,
+                recovered=recovered,
+                known=len(known),
             )
         return reconciled or keyed
     except Exception:  # noqa: BLE001 - reconciliation must never break extraction
@@ -187,3 +200,54 @@ def book_id(book: Optional[str]) -> str:
     The slug is used as given (not normalised): it is already a safe, exact identifier.
     """
     return _ulid_from_key("|".join(["book", _SCHEMA, str(book or "")]))
+
+
+def fetch_event_id(*parts: object) -> str:
+    """Deterministic ``fetch_event_id`` for an event that must be recorded ONCE however often a
+    run repeats (e.g. one link of one source section queued for review, task 1.2f)."""
+    import json
+
+    # JSON, not "|".join: a part containing "|" cannot make two identities collide
+    return _ulid_from_key(json.dumps(["fetchevent", _SCHEMA, *(str(p) for p in parts)]))
+
+
+def map_feature_id(map_id: str, kind: str, label: object, tile: object = "") -> str:
+    """Deterministic ``MapFeatureID`` / ``FeatureID`` (ULID) of one feature of one map: the same
+    map read again names the same feature the same way (D23)."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(
+            [
+                "mapfeature",
+                _SCHEMA,
+                str(map_id),
+                str(kind),
+                # case-folded as given, not _normalize: it drops non-ASCII letters, so
+                # "Lüttich" and "Luttich" (or any Cyrillic name and "") would be one feature
+                str(label or "").casefold(),
+            ]
+        )
+    )
+
+
+def weather_id(weather_key: str) -> str:
+    """Deterministic ``WeatherID`` (ULID) of one weather record, from the extractor's dedup key
+    (date + canonical PlaceID or normalised place name + observation kind, + EventID when undated).
+    The same key names the same record on every run, so a re-run after a crash (record written, index
+    not) finds the file it made instead of creating a duplicate with a new random id. Records
+    created before this keep their ids: they are found through the index first."""
+    import json
+
+    return _ulid_from_key(json.dumps(["weather", _SCHEMA, str(weather_key)]))
+
+
+def image_id(source_section_id: Optional[str], url: str) -> str:
+    """Deterministic ``ImageID`` (ULID) of one image of one source section: the same image URL for
+    the same section is the same image on every run, so a re-run reuses the record instead of
+    duplicating it."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(["sectionimage", _SCHEMA, str(source_section_id or ""), str(url)])
+    )

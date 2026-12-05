@@ -61,11 +61,13 @@ def test_a_figure_is_read_from_the_synced_content_else_from_s3(tmp_path, monkeyp
 def test_image_and_map_downloads_read_a_figure_never_over_http(monkeypatch):
     from src.extraction import images
 
-    monkeypatch.setattr(B, "read_figure", lambda key: (PNG, "png"))
+    monkeypatch.setattr(B, "read_figure_tri_state", lambda key: (PNG, "png"))
     with mock.patch("src.utils.url_hygiene.clean_url") as http:
         assert images.fetch_image_bytes(KEY) == (PNG, "png")
     http.assert_not_called()
-    monkeypatch.setattr(B, "read_figure", lambda key: (b"<html>not an image", "png"))
+    monkeypatch.setattr(
+        B, "read_figure_tri_state", lambda key: (b"<html>not an image", "png")
+    )
     assert images.fetch_image_bytes_with_reason(KEY) == (
         None,
         None,

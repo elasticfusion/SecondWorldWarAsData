@@ -14,16 +14,18 @@ recording error never blocks or fails the underlying fetch.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import requests
-import ulid
+
+from src.utils.clock import utc_now_iso
+from src.utils.hashing import sha256_hex
+from src.utils.ids import new_ulid
+from src.utils.record_lock import condition_failed
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +37,7 @@ BLOCKED = "blocked"
 
 # kind enum
 STRUCTURED = "structured"  # geocode / weather — provenance only
-TEXTUAL = "textual"  # wayback / award / bio — review-eligible
+TEXTUAL = "textual"  # a find (review-eligible) or a lookup (provenance only)
 
 # review_status enum (textual only)
 PENDING = "pending"
@@ -43,22 +45,36 @@ AFFIRMED = "affirmed"
 REJECTED = "rejected"
 SUBMITTED = "submitted"  # affirmed AND handed to Phase-1 as part of a batch (terminal)
 
-# ENQUEUE POLICY (owner-confirmed): which TEXTUAL providers represent a NEW, citable PRIMARY-SOURCE
-# document that should be enqueued for human review and, on affirm, promoted into ingestion like an
-# uploaded book — vs. an entity-ENRICHMENT lookup that merely attaches a fact/snippet (provenance
-# only). The test: "would a historian want this in the bibliography?" Archive/library/government
-# sources qualify; encyclopedia blurbs, image-license metadata, and search-result pointers do NOT.
-# Narrow + explicit so it is easy to adjust; a provider NOT listed is recorded with no review.
-_ENQUEUE_PROVIDERS = frozenset(
+# ENQUEUE POLICY (owner 2026-11-17): a SEARCH CALL is never a review item. Only a FIND is: a URL a
+# step found and Grok judged relevant, queued through ``src/utils/find_queue.enqueue_find`` (one
+# helper for every finder), carrying its origin. ``recorded_fetch`` records search requests as
+# provenance only (nara / archive.org / gutendex queries used to queue one item per successful query,
+# with no BibliographyID and no verdict).
+#
+# FIND_PROVIDERS: the providers that ``enqueue_find`` may queue under (one per finder, so a reviewer
+# sees where a find came from). "link-asset" is a link cited in a parsed document (M4).
+FIND_PROVIDERS = frozenset(
     {
-        "wayback",  # recovered archived primary document
-        "archive-org",  # archive.org item (book/document)
-        "archive-solr",  # archive.org advancedsearch hit -> acquirable item
-        "gutendex",  # Project Gutenberg full text
-        "nara",  # National Archives record (archival primary source)
-        "link-asset",  # M4: a recognized, relevance-gated outbound link from a parsed document
+        "link-asset",  # a link cited in a parsed document
+        "openserp-find",  # a page OpenSERP found for an entity
+        "archive-org-find",  # an Archive.org item for a bibliography record
+        "gutenberg-find",  # a Project Gutenberg text for a bibliography record
+        "nara-find",  # a National Archives record for a bibliography record
+        "llm-find",  # a URL Grok suggested, content-verified
+        "map-find",  # a map URL
+        # D37-4: an exact match's download too large to ingest unasked: approving submits the kept
+        # original (src/enrichment/exact_download), never a page
+        "download-approval",
     }
 )
+# an approved find of these providers becomes a RECORD (a map record, D17: map_finds), not a document:
+# it is never submitted to Phase 0 as content (fetch_review.submit_affirmed_batch)
+RECORD_FINDS = frozenset({"map-find"})
+# finds that are not a page to re-check (find_recheck): a kept download to approve (D37-4)
+NOT_PAGES = RECORD_FINDS | frozenset({"download-approval"})
+# "wayback" is NOT here: the availability lookup is a fetch fallback for a URL some step already
+# found (that find is what a human reviews); the snapshot it returns is recorded as provenance only.
+_ENQUEUE_PROVIDERS = FIND_PROVIDERS
 
 
 def _initial_review_status(provider: str, kind: str, outcome: str) -> Optional[str]:
@@ -74,10 +90,6 @@ _KEY_PREFIX = "fetchevent#"
 _LOCAL_DIR = Path("output/_fetch_events")
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _url_key(endpoint: str) -> Optional[str]:
     """sha256 link back to a url_registry entry (clean URL) when this is a URL fetch."""
     try:
@@ -86,7 +98,7 @@ def _url_key(endpoint: str) -> Optional[str]:
         clean = clean_url(endpoint)
         if not clean:
             return None
-        return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        return sha256_hex(clean)
     except Exception:  # noqa: BLE001 - best-effort linkage only
         return None
 
@@ -107,42 +119,136 @@ def _redact(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _table():
-    """DynamoDB table handle (dev-wwii-api-cache), or None (local/test). Mirrors url_registry."""
+    """The cache table in AWS mode (``aws_clients.cache_table_or_none``), or None (local/test)."""
     try:
-        from src.utils.config import load_config
-        from src.utils.aws_clients import get_dynamo_table
+        from src.utils.aws_clients import cache_table_or_none
 
-        aws = load_config().get("aws", {})
-        if not aws.get("enabled"):
-            return None
-        name = aws.get("cache_table", "dev-wwii-api-cache")
-        region = aws.get("region", "us-east-1")
-        return get_dynamo_table(name, region=region)
+        return cache_table_or_none()
     except Exception as e:  # noqa: BLE001
-        logger.debug("fetch-provenance table unavailable: %s", e)
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "fetch_provenance",
+            "table_unavailable",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="check CACHE_TABLE / IAM; fetched content has no provenance row",
+        )
         return None
 
 
-def _persist(record: Dict[str, Any]) -> None:
+def _persist(record: Dict[str, Any], once: bool = False) -> bool:
     """Write the fetch-provenance record. Fail-safe: never raise. DynamoDB in AWS mode,
-    append-only JSONL locally."""
+    append-only JSONL locally. ``once``: not written if a record with this id exists (a review
+    item queued by an earlier run keeps its review status). Returns whether it was written.
+    """
     try:
         table = _table()
         if table is not None:
+            kwargs: Dict[str, Any] = (
+                {"ConditionExpression": "attribute_not_exists(cache_key)"}
+                if once
+                else {}
+            )
             table.put_item(
                 Item={
                     "cache_key": f"{_KEY_PREFIX}{record['fetch_event_id']}",
                     "response": json.dumps(record),
-                }
+                },
+                **kwargs,
             )
-            return
+            return True
         # Local/test: append to output/_fetch_events/<provider>.jsonl
         provider = str(record.get("provider") or "unknown").replace("/", "_")
         _LOCAL_DIR.mkdir(parents=True, exist_ok=True)
-        with open(_LOCAL_DIR / f"{provider}.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        path = _LOCAL_DIR / f"{provider}.jsonl"
+        from src.utils.file_lock import _exclusive
+
+        # the SAME lock fetch_review.set_review_status rewrites this file under: an append
+        # between its read and os.replace would land on the old inode and be lost
+        with _exclusive(path):
+            if once and record["fetch_event_id"] in _local_ids(path):
+                return False
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+            _local_ids(path).add(record["fetch_event_id"])
+        return True
     except Exception as e:  # noqa: BLE001 - recording must never block a fetch
-        logger.debug("fetch-provenance persist skipped: %s", e)
+        if condition_failed(e):
+            return False  # recorded by an earlier run
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "fetch_provenance",
+            "write_failed",
+            key=(str(record.get("provider"))[:40], bool(once)),
+            provider=str(record.get("provider"))[:40],
+            reason=type(e).__name__,
+            note=(
+                "the review item was not stored; the next run queues it again. "
+                if once
+                else "this fetch has no provenance row. "
+            )
+            + "check CACHE_TABLE / IAM (task role DynamoDB access to the api-cache table)",
+        )
+        return False
+
+
+_LOCAL_SEEN: Dict[str, set] = {}
+
+
+RECORDED, NOT_RECORDED, UNKNOWN = "recorded", "not_recorded", "unknown"
+
+
+def event_state(provider: str, once_key: tuple) -> str:
+    """``RECORDED`` / ``NOT_RECORDED`` / ``UNKNOWN`` for the event with this (provider, once_key)
+    identity (any review status). ``UNKNOWN`` when the store could not be read: it is not an answer,
+    so a caller that would otherwise spend (a Grok check) skips and retries later, and one that is
+    about to write relies on the once-write guard."""
+    try:
+        from src.utils.deterministic_ids import fetch_event_id as _fixed_id
+
+        event_id = _fixed_id(provider, *once_key)
+        table = _table()
+        if table is not None:
+            got = table.get_item(Key={"cache_key": f"{_KEY_PREFIX}{event_id}"})
+            return RECORDED if got.get("Item") else NOT_RECORDED
+        path = _LOCAL_DIR / f"{provider.replace('/', '_')}.jsonl"
+        return RECORDED if event_id in _local_ids(path) else NOT_RECORDED
+    except Exception as e:  # noqa: BLE001
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "fetch_provenance",
+            "event_state_unknown",
+            key=(provider[:40], type(e).__name__),
+            provider=provider[:40],
+            reason=type(e).__name__,
+            note="could not tell whether a find is already queued; its check is skipped and "
+            "retried next run. Check CACHE_TABLE / IAM (DynamoDB GetItem on the api-cache table)",
+        )
+        return UNKNOWN
+
+
+def event_recorded(provider: str, once_key: tuple) -> bool:
+    """Whether the event is known to be stored. False for both ``NOT_RECORDED`` and ``UNKNOWN``:
+    use ``event_state`` where the difference matters (a caller about to pay)."""
+    return event_state(provider, once_key) == RECORDED
+
+
+def _local_ids(path: Path) -> set:
+    """The event ids already in a local JSONL file (read once per process, then kept)."""
+    key = str(path)
+    if key not in _LOCAL_SEEN:
+        seen: set = set()
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    seen.add(json.loads(line).get("fetch_event_id"))
+                except (ValueError, AttributeError):
+                    continue
+        _LOCAL_SEEN[key] = seen
+    return _LOCAL_SEEN[key]
 
 
 def record_fetch_event(
@@ -158,17 +264,22 @@ def record_fetch_event(
     latency_ms: Optional[int] = None,
     error: Optional[str] = None,
     queried_at: Optional[str] = None,
+    once_key: Optional[tuple] = None,
 ) -> str:
     """Record a single fetch-provenance event (for callers that already hold a response, e.g.
-    wayback's courtesy wrapper). Returns the fetch_event_id. Fail-safe."""
-    fetch_event_id = str(ulid.new())
+    wayback's courtesy wrapper). Returns the fetch_event_id. Fail-safe. ``once_key``: the
+    event's identity - its id is derived from it and it is recorded once ever; a repeat
+    returns '' (task 1.2f: a re-run must not queue a second review item)."""
+    from src.utils.deterministic_ids import fetch_event_id as _fixed_id
+
+    fetch_event_id = _fixed_id(provider, *once_key) if once_key else new_ulid()
     record: Dict[str, Any] = {
         "fetch_event_id": fetch_event_id,
         "provider": provider,
         "endpoint": endpoint,
         "request_params": _redact(request_params),
         "http_method": http_method,
-        "queried_at": queried_at or _now_iso(),
+        "queried_at": queried_at or utc_now_iso(),
         "http_status": http_status,
         "outcome": outcome,
         "result_summary": result_summary,
@@ -178,8 +289,63 @@ def record_fetch_event(
         "kind": kind,
         "review_status": _initial_review_status(provider, kind, outcome),
     }
-    _persist(record)
-    return fetch_event_id
+    written = _persist(record, once=bool(once_key))
+    return fetch_event_id if written or not once_key else ""
+
+
+_INTERNAL_NETS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "::1/128",
+    "fc00::/7",
+)
+_NEVER_NETS = (
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::/32",
+)  # link-local, cloud metadata
+
+
+def _endpoint_host(endpoint: str) -> str:
+    """The http(s) endpoint's host, or "" (another scheme, or not a URL)."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(endpoint)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return ""
+    return host if parts.scheme in ("http", "https") else ""
+
+
+def _in(ip: Any, nets: Tuple[str, ...]) -> bool:
+    import ipaddress
+
+    return any(
+        ip in ipaddress.ip_network(n) for n in nets if (":" in n) == (ip.version == 6)
+    )
+
+
+def internal_endpoint_ok(endpoint: str) -> bool:
+    """An http(s) endpoint of our own service: ``localhost`` or a loopback / RFC 1918 / ULA IP
+    literal (never link-local or the cloud metadata addresses, IPv4-mapped forms included), or a
+    public host that passes ``clean_url``."""
+    import ipaddress
+
+    from src.utils.url_hygiene import clean_url
+
+    host = _endpoint_host(endpoint)
+    if host in ("", "localhost"):
+        return bool(host)
+    try:
+        ip: Any = ipaddress.ip_address(host)
+    except ValueError:
+        return clean_url(endpoint) is not None  # a DNS name: the ordinary gate
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not _in(ip, _NEVER_NETS) and _in(ip, _INTERNAL_NETS)
 
 
 def recorded_fetch(
@@ -191,6 +357,7 @@ def recorded_fetch(
     params: Optional[Dict[str, Any]] = None,
     session: Optional[requests.Session] = None,
     result_summary_fn=None,
+    internal: bool = False,
     **kwargs: Any,
 ) -> requests.Response:
     """Perform an external fetch through the single choke point, recording a fetch-provenance
@@ -206,6 +373,11 @@ def recorded_fetch(
     endpoint host raises ``ValueError``; a transport error is recorded then re-raised. Callers can
     therefore use the result without a None-check (the annotation was formerly ``Optional`` which
     produced spurious mypy union-attr noise across enrichers).
+
+    ``internal``: the endpoint is our own service on a private or loopback address (OpenSERP: a
+    sidecar at localhost:7001, or the OpenSERP task's private IP), taken from the task's config or
+    environment, never from fetched content. Such a host passes the gate; the cloud metadata and
+    every other link-local address never do (``internal_endpoint_ok``).
     """
     if session is None:
         from src.utils.http_pool import get_session
@@ -218,7 +390,7 @@ def recorded_fetch(
     # as a GATE (its normalized form is discarded — the real request keeps its query params).
     from src.utils.url_hygiene import clean_url
 
-    if clean_url(endpoint) is None:
+    if not internal_endpoint_ok(endpoint) if internal else clean_url(endpoint) is None:
         record_fetch_event(
             provider=provider,
             endpoint=endpoint,
@@ -232,6 +404,10 @@ def recorded_fetch(
         )
         raise ValueError(f"recorded_fetch refused unsafe endpoint host: {endpoint}")
 
+    if (
+        internal
+    ):  # our own service never redirects: a redirect must not leave the gate behind
+        kwargs["allow_redirects"] = False
     start = time.monotonic()
     resp: Optional[requests.Response] = None
     try:

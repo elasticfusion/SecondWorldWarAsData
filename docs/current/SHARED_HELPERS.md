@@ -140,7 +140,7 @@ Two distinct paths turn non-English sources into English-normalized, resolvable 
   without passing through Phase 0 is not language-checked. Full spec:
   [LANGUAGE_TRANSLATION.md](dataquality/LANGUAGE_TRANSLATION.md).
 - **Map-vision path:** images are not OCR text, so the vision prompt translates in place
-  (`scripts/proto_map_vision.py --translate`): verbatim foreign label + English/modern equivalent
+  (the tile prompt, `prompts/map_features_tile.yaml`): verbatim foreign label + English/modern equivalent
   (`title_en`, legend `meaning_en`, place `name_en`), with place resolution falling back to
   the English/modern name for exonyms (Lüttich→Liège). See
   `docs/current/features/maps/MAP_FEATURES_SCHEMA.md`.

@@ -1,10 +1,10 @@
 """Markdown content parsing with entity extraction."""
 
-import logging
 import functools
+import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -18,45 +18,108 @@ from src.models import (
     PageMarker,
     Paragraph,
 )
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 # Compiled regex patterns for performance
 _BLOCKQUOTE_PATTERN = re.compile(r"^>\s*")
 _PAGE_MARKER_PATTERN = re.compile(r'<(a|span) id="page\d+"></\1>')
 _FOOTNOTE_PATTERN = re.compile(r"\*\\--\d+--\*")
 _SEPARATOR_PATTERN = re.compile(r"\n\* \* \*\n")
+# an in-text note marker (``<sup>[N](url)</sup>``, ``<sup>N</sup>``, ``<sup><a ...>N</a></sup>``)
+_SUP_MARKER_PATTERN = re.compile(r"<sup>.{0,300}?</sup>", re.DOTALL)
 _HEADING_PATTERN = re.compile(r"^#{1,6}\s+\*.*\*$")
 _CHAPTER_NUM_PATTERN = re.compile(r"chapter(\d+)")
 
 
 logger = logging.getLogger(__name__)
 
+SCAN_CAP = (
+    500_000  # chars scanned by one regex pass (ReDoS/CPU bound on untrusted markdown)
+)
+
+
+def _cap_scanned(text: str, area: str) -> List[str]:
+    """Split ``text`` into pieces of at most ``SCAN_CAP`` chars, cut at paragraph boundaries, so every
+    char is scanned (the old cap silently dropped everything past it). One piece for normal text.
+    A single paragraph longer than the cap is cut mid-paragraph: a match straddling that cut can be
+    missed, so only that case alerts (counted, keyed by area)."""
+    if not text or len(text) <= SCAN_CAP:
+        return [text]
+    pieces: List[str] = []
+    hard_cuts = 0
+    start = 0
+    while start < len(text):
+        end = start + SCAN_CAP
+        if end >= len(text):
+            pieces.append(text[start:])
+            break
+        cut = text.rfind("\n\n", start, end)
+        if cut <= start:
+            cut, hard_cuts = end, hard_cuts + 1
+        else:
+            cut += 2
+        pieces.append(text[start:cut])
+        start = cut
+    if hard_cuts:
+        observe_warn_counted(
+            "parser",
+            "scan_hard_cut",
+            key=(area,),
+            note=f"a paragraph over {SCAN_CAP} chars was cut mid-paragraph: a {area} match "
+            "straddling the cut can be missed; split the source chapter",
+            area=area,
+            original_len=len(text),
+            hard_cuts=hard_cuts,
+            chars_dropped=0,
+        )
+    return pieces
+
 
 def _parse_yaml_metadata(yaml_file: Path) -> Metadata:
     """Parse metadata from YAML file."""
-    with open(yaml_file, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+    try:
+        with open(yaml_file, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except yaml.YAMLError as exc:
+        observe_error(
+            "parser",
+            "meta_yaml_invalid",
+            error=str(exc)[:300],
+            file=yaml_file.name,
+            note="fix the YAML syntax of this meta file; its chapter parsed with EMPTY metadata "
+            "(no licence)",
+        )
+        return Metadata()
 
     # yaml.safe_load returns a scalar/list/None for non-mapping documents
     # (empty file, a bare string, a YAML list, etc.). Calling .get() on that
     # raised AttributeError and aborted the whole parse. Treat it as empty
     # metadata instead, loudly, so one malformed meta file never kills the run.
     if not isinstance(data, dict):
-        logger.warning(
-            "OBSERV parser.meta_not_mapping file=%s type=%s -> empty Metadata",
-            yaml_file.name,
-            type(data).__name__,
+        observe(
+            "parser",
+            "meta_not_mapping",
+            status="warn",
+            file=yaml_file.name,
+            type=type(data).__name__,
+            note="empty Metadata",
         )
         return Metadata()
 
-    return Metadata(
-        series=data.get("series", ""),
-        book=data.get("book", ""),
-        author=data.get("author", ""),
-        chapter_title=data.get("chapter_title", ""),
-        license=data.get("license", "Public Domain"),
-        copyright_date=data.get("copyright_date", ""),
-        source_url=data.get("source_url", ""),
+    fields = (
+        "series",
+        "book",
+        "author",
+        "chapter_title",
+        "license",
+        "copyright_date",
+        "source_url",
+        "edition",
+        "source_key",
+        "source_format",
     )
+    # a null / absent key is "" (never a default licence, never None)
+    return Metadata(**{k: str(data.get(k) or "") for k in fields})
 
 
 def _parse_legacy_metadata(content: str) -> Metadata:
@@ -123,10 +186,14 @@ def _observe_oversize_image_drops(text: str) -> None:
             re.findall(r"!\[[^\]]{0,500}\]\((?:https?://)?[^)\n]{2000,}", text)
         )
         if dropped:
-            logger.warning(
-                "OBSERV parser.image_dropped reason=url_too_long count=%d "
-                "(url exceeds the 2000-char ReDoS bound; image not extracted)",
-                dropped,
+            observe(
+                "parser",
+                "image_dropped",
+                status="warn",
+                reason="url_too_long",
+                count=dropped,
+                note="url exceeds the 2000-char ReDoS bound; image not extracted: fix the "
+                "reference in the source markup",
             )
     except Exception:  # noqa: BLE001 - observability never breaks extraction
         pass
@@ -145,41 +212,41 @@ def extract_images(text: str, base_url: str = "") -> List[Tuple[str, str, str, s
     )  # dedupe on image IDENTITY (resource_id/url), NOT alt_text: source
     # images frequently share an empty/identical alt, which previously collapsed many
     # distinct images into one.
-    # Defensive bound: the branches below are lazy-regex scans over UNTRUSTED imported
-    # markdown; cap the scanned length so a pathological page can't pin CPU (quadratic
-    # worst case). A few hundred KB is far above any real chapter's markdown.
-    if text and len(text) > 500_000:
-        logger.warning(
-            "OBSERV parser.text_truncated area=images original_len=%d cap=500000 "
-            "(content past the cap is NOT scanned for images)",
-            len(text),
-        )
-        text = text[:500_000]
-
-    _extract_combined_images(text, images, seen)
-    _extract_embedded_images(text, images, seen)
-    _extract_html_combined_images(text, images, seen)
-    _extract_external_images(text, images, seen)
-    _extract_relative_external_images(text, images, seen, base_url)
-    _extract_html_anchor_images(text, images, seen, base_url)
-    _observe_oversize_image_drops(text)
+    for piece in _cap_scanned(text, "images"):
+        _extract_combined_images(piece, images, seen)
+        _extract_embedded_images(piece, images, seen)
+        _extract_html_combined_images(piece, images, seen)
+        _extract_external_images(piece, images, seen)
+        _extract_relative_external_images(piece, images, seen, base_url)
+        _extract_html_anchor_images(piece, images, seen, base_url)
+        _observe_oversize_image_drops(piece)
 
     return images
+
+
+def _collect(pattern: str, make, text: str, images: list, seen: "set[str]") -> None:
+    """Append ``make(match) -> (key, row)`` for each ``pattern`` match whose key is not in
+    ``seen`` (the ONE dedupe/append loop of the image extractors)."""
+    for match in re.finditer(pattern, text):
+        key, row = make(match)
+        if key not in seen:
+            images.append(row)
+            seen.add(key)
 
 
 def _extract_combined_images(text: str, images: list, seen: "set[str]") -> None:
     # Combined format: [![alt](:/resource-id)](https://url)
     # This is a clickable image with both Joplin resource and external URL
-    for match in re.finditer(
-        r"!\[([^\]]{0,500})\]\(:([^)]{0,500})\)\]\((https?://[^\)]{0,2000})\)", text
-    ):
-        alt_text = match.group(1)
-        resource_id = match.group(2)
-        url = match.group(3)
-        key = f"combined:{resource_id}:{url}"
-        if key not in seen:
-            images.append(("combined", resource_id, alt_text, url))
-            seen.add(key)
+    _collect(
+        r"!\[([^\]]{0,500})\]\(:([^)]{0,500})\)\]\((https?://[^\)]{0,2000})\)",
+        lambda m: (
+            f"combined:{m.group(2)}:{m.group(3)}",
+            ("combined", m.group(2), m.group(1), m.group(3)),
+        ),
+        text,
+        images,
+        seen,
+    )
 
 
 def _extract_embedded_images(text: str, images: list, seen: "set[str]") -> None:
@@ -187,13 +254,20 @@ def _extract_embedded_images(text: str, images: list, seen: "set[str]") -> None:
     # Use negative lookahead to exclude those followed by ](url). The resource capture is
     # `[^)]*?` (not `.*?`) so a Joplin COMBINED shape `[![a](:/r)](url)` is NOT re-matched
     # here as a spurious embedded row (the capture stops at the first ')').
-    for match in re.finditer(r"!\[([^\]]{0,500})\]\(:([^)]{0,500}?)\)(?!\]\()", text):
-        alt_text = match.group(1)
-        resource_id = match.group(2)
-        key = f"embedded:{resource_id}"
-        if key not in seen:
-            images.append(("embedded", resource_id, alt_text, ""))
-            seen.add(key)
+    _collect(
+        r"!\[([^\]]{0,500})\]\(:([^)]{0,500}?)\)(?!\]\()",
+        lambda m: (
+            f"embedded:{m.group(2)}",
+            ("embedded", m.group(2), m.group(1), ""),
+        ),
+        text,
+        images,
+        seen,
+    )
+
+
+def _external_row(m: "re.Match[str]") -> tuple:
+    return f"external:{m.group(2)}", ("external", m.group(2), m.group(1), "")
 
 
 def _extract_html_combined_images(text: str, images: list, seen: "set[str]") -> None:
@@ -201,29 +275,25 @@ def _extract_html_combined_images(text: str, images: list, seen: "set[str]") -> 
     # in an <a> (ibiblio thumbnail-linked-to-full-res). The inner IMG_URL is the image the
     # importer selected (full-res); LINK_URL (often <...>) is ignored. Must run BEFORE the
     # external branch, whose (?<!\[) lookbehind would otherwise skip these.
-    for match in re.finditer(
-        r"\[!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)\]\(<?[^)]{0,2000}>?\)", text
-    ):
-        alt_text = match.group(1)
-        url = match.group(2)
-        key = f"external:{url}"
-        if key not in seen:
-            images.append(("external", url, alt_text, ""))
-            seen.add(key)
+    _collect(
+        r"\[!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)\]\(<?[^)]{0,2000}>?\)",
+        _external_row,
+        text,
+        images,
+        seen,
+    )
 
 
 def _extract_external_images(text: str, images: list, seen: "set[str]") -> None:
     # External images only: ![alt](https://url) - standalone external image
     # Must NOT be preceded by [![ (which would make it part of combined format)
-    for match in re.finditer(
-        r"(?<!\[)!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)(?!\])", text
-    ):
-        alt_text = match.group(1)
-        url = match.group(2)
-        key = f"external:{url}"
-        if key not in seen:
-            images.append(("external", url, alt_text, ""))
-            seen.add(key)
+    _collect(
+        r"(?<!\[)!\[([^\]]{0,500})\]\((https?://[^\)]{0,2000})\)(?!\])",
+        _external_row,
+        text,
+        images,
+        seen,
+    )
 
 
 def _extract_relative_external_images(
@@ -329,18 +399,15 @@ def extract_maps(text: str, base_url: str = "") -> List[Tuple[str, str]]:
     Returns:
         List of (map_id, url)
     """
-    # Defensive bound (ReDoS/CPU): cap the scanned length like extract_images, so a
-    # pathological multi-MB page can't pin CPU on the regex scans below.
-    if text and len(text) > 500_000:
-        logger.warning(
-            "OBSERV parser.text_truncated area=maps original_len=%d cap=500000 "
-            "(maps past the cap are NOT scanned)",
-            len(text),
-        )
-        text = text[:500_000]
-    maps = []
-    seen_urls = set()
+    maps: List[Tuple[str, str]] = []
+    seen_urls: Set[str] = set()
+    for piece in _cap_scanned(text, "maps"):
+        _scan_maps(piece, base_url, maps, seen_urls)
+    return maps
 
+
+def _scan_maps(text: str, base_url: str, maps: list, seen_urls: "set[str]") -> None:
+    """Collect the maps of one scan piece into ``maps`` (deduped by URL via ``seen_urls``)."""
     # [Map X](target) — markdown link form. target may be absolute http(s) OR a relative asset path.
     for match in re.finditer(
         r"\[Map\s+([^\]]{1,500})\]\(([^)]{1,2000})\)", text, re.IGNORECASE
@@ -354,7 +421,6 @@ def extract_maps(text: str, base_url: str = "") -> List[Tuple[str, str]]:
 
     # RAW-HTML anchor form (what pandoc passes through for HyperWar) — shared matcher, hi-res href.
     _extract_anchor_maps(text, base_url, maps, seen_urls)
-    return maps
 
 
 def _extract_anchor_maps(
@@ -405,31 +471,14 @@ def _resolve_map_target(target: str, base_url: str) -> str:
     return url if url.lower().startswith(("http://", "https://")) else ""
 
 
-def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
-    """
-    Extract footnote references AND their citation text.
-
-    Two markdown forms (HyperWar/ibiblio convention) are paired by number:
-      * in-text marker:    ``<sup>[N](url#fnN)</sup>`` — gives the number + url.
-      * end-of-chapter def: ``[N](url#cnN). <citation text>`` (under a "Footnotes"
-        heading, usually block-quoted) — gives the citation TEXT.
-
-    Returns a list of ``(number, url, text)`` ordered by first appearance. The
-    citation text was previously DROPPED, leaving the bibliography resolver nothing
-    to search; it is now captured. ``text`` is "" when no definition is present;
-    ``url`` falls back to the #cn url if a number appears only in a definition.
-    """
-    # Defensive bound (ReDoS/CPU): cap the scanned length like extract_images.
-    if text and len(text) > 500_000:
-        logger.warning(
-            "OBSERV parser.text_truncated area=footnotes original_len=%d cap=500000 "
-            "(footnotes past the cap are NOT scanned)",
-            len(text),
-        )
-        text = text[:500_000]
-    marker_url: Dict[int, str] = {}
-    order: List[int] = []
-
+def _scan_footnotes(
+    text: str,
+    marker_url: Dict[int, str],
+    order: List[int],
+    def_text: Dict[int, str],
+    def_url: Dict[int, str],
+) -> None:
+    """Collect the footnote markers and definitions of one scan piece into the shared dicts."""
     # In-text marker: <sup>[N](url#fnN)</sup> (or url without the fragment).
     for match in re.finditer(r'<sup>\[(\d+)\]\((https?://[^\)"]+)', text):
         number = int(match.group(1))
@@ -439,8 +488,6 @@ def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
 
     # End-of-chapter definition: [N](url#cnN). <citation text up to end of line>
     # The anchor is #cn (definition) vs #fn (marker). Capture the trailing text.
-    def_text: Dict[int, str] = {}
-    def_url: Dict[int, str] = {}
     for match in re.finditer(r'\[(\d+)\]\((https?://[^\)"]*#cn\d+)\)\.?\s*(.*)', text):
         number = int(match.group(1))
         if number in def_text:
@@ -455,6 +502,28 @@ def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
         def_text[number] = raw
         if number not in marker_url:
             order.append(number)  # definition-only footnote (no in-text marker)
+
+
+def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
+    """
+    Extract footnote references AND their citation text.
+
+    Two markdown forms (HyperWar/ibiblio convention) are paired by number:
+      * in-text marker:    ``<sup>[N](url#fnN)</sup>`` — gives the number + url.
+      * end-of-chapter def: ``[N](url#cnN). <citation text>`` (under a "Footnotes"
+        heading, usually block-quoted) — gives the citation TEXT.
+
+    Returns a list of ``(number, url, text)`` ordered by first appearance. The
+    citation text was previously DROPPED, leaving the bibliography resolver nothing
+    to search; it is now captured. ``text`` is "" when no definition is present;
+    ``url`` falls back to the #cn url if a number appears only in a definition.
+    """
+    marker_url: Dict[int, str] = {}
+    order: List[int] = []
+    def_text: Dict[int, str] = {}
+    def_url: Dict[int, str] = {}
+    for piece in _cap_scanned(text, "footnotes"):
+        _scan_footnotes(piece, marker_url, order, def_text, def_url)
 
     footnotes: List[Tuple[int, str, str]] = []
     for number in order:
@@ -722,8 +791,12 @@ def _add_language(holder: Any, lang: str) -> None:
 
 
 def _observe_translated(file_path: Path, marked: int, lost: List[str]) -> None:
-    logger.info(
-        "OBSERV parser.translated file=%s marked_lines=%d", file_path.name, marked
+    observe(
+        "parser",
+        "translated",
+        status="ok",
+        file=file_path.name,
+        marked_lines=marked,
     )
     if lost:
         from src.utils.observe import observe_warn
@@ -784,12 +857,15 @@ def _create_paragraphs(
         paragraphs.append(para)
 
     if unlocated:
-        logger.warning(
-            "OBSERV parser.page_unlocated section=%s file=%s paragraphs=%d status=warn "
-            "(page_number fell back to last-known; position not found in source)",
-            section_id or "full",
-            file_path.name,
-            unlocated,
+        observe(
+            "parser",
+            "page_unlocated",
+            status="warn",
+            section=section_id or "full",
+            file=file_path.name,
+            paragraphs=unlocated,
+            note="page_number fell back to last-known; position not found in source: "
+            "check the page markers in the source",
         )
 
     return paragraphs
@@ -910,11 +986,13 @@ def _paragraph_positions(paragraphs, content: str) -> list:
         out.append((m.start(), para.absolute_number))
         cursor = m.start() + 1
     if missed:
-        logger.info(
-            "OBSERV parser.image_anchor_probe_miss status=ok paragraphs=%d located=%d "
-            "(images after an unlocated paragraph anchor to the previous located one)",
-            missed,
-            len(out),
+        observe(
+            "parser",
+            "image_anchor_probe_miss",
+            status="ok",
+            paragraphs=missed,
+            located=len(out),
+            note="images after an unlocated paragraph anchor to the previous located one",
         )
     return out
 
@@ -947,10 +1025,15 @@ def _safe_urlsplit(url: str):
     try:
         return urlsplit(url)
     except ValueError:
-        logger.warning(
-            "OBSERV parser.image_url_malformed status=warn url=%.200s (unparseable URL: only its "
-            "exact text can locate it; fix the reference in the source markup)",
-            url,
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "parser",
+            "image_url_malformed",
+            key=("unparseable",),
+            url=str(url)[:200],
+            note="unparseable URL: only its exact text can locate it; fix the reference "
+            "in the source markup",
         )
         return None
 
@@ -1065,10 +1148,14 @@ def _anchor_images_to_paragraphs(
 def _report_unanchored_images(counts: Dict[str, int], total: int, located: int) -> None:
     benign = {k: counts[k] for k in ("leading", "unprobeable") if counts.get(k)}
     if benign:
-        logger.info(
-            "OBSERV parser.image_leading status=ok %s (no LOCATED paragraph precedes them: a "
-            "frontispiece, or only short paragraphs; paragraph_number 0 by design)",
-            " ".join(f"{k}={v}" for k, v in benign.items()),
+        observe(
+            "parser",
+            "image_leading",
+            status="ok",
+            note="no LOCATED paragraph precedes them: a frontispiece, or only short "
+            "paragraphs; paragraph_number 0 by design",
+            leading=benign.get("leading"),
+            unprobeable=benign.get("unprobeable"),
         )
     for kind, hint in (
         (
@@ -1083,14 +1170,15 @@ def _report_unanchored_images(counts: Dict[str, int], total: int, located: int) 
         ),
     ):
         if counts.get(kind):
-            logger.warning(
-                "OBSERV parser.image_unanchored status=warn reason=%s images=%d file_images=%d "
-                "located_paragraphs=%d (paragraph_number left 0 - %s)",
-                kind,
-                counts[kind],
-                total,
-                located,
-                hint,
+            observe(
+                "parser",
+                "image_unanchored",
+                status="warn",
+                reason=kind,
+                images=counts[kind],
+                file_images=total,
+                located_paragraphs=located,
+                note=f"paragraph_number left 0: {hint}",
             )
 
 
@@ -1141,15 +1229,22 @@ def _pair_image_captions(
                 img.caption = caption
                 paired += 1
         if paired:
-            logger.info(
-                "OBSERV image.captioned paired=%d of %d", paired, len(doc.images)
+            observe(
+                "image",
+                "captioned",
+                status="ok",
+                paired=paired,
+                of=len(doc.images),
             )
     except Exception as e:  # noqa: BLE001 - captioning must never break parse
-        logger.warning(
-            "OBSERV image.caption_pairing_failed status=warn book=%s error=%s (captions for "
-            "this file were skipped; fix src/parser._pair_image_captions for this input)",
-            doc.book,
-            e,
+        observe(
+            "image",
+            "caption_pairing_failed",
+            status="warn",
+            book=doc.book,
+            error=e,
+            note="captions for this file were skipped; fix src/parser._pair_image_captions "
+            "for this input",
         )
 
 
@@ -1255,19 +1350,25 @@ def _add_maps_to_doc(doc: MarkdownDocument, content: str, base_url: str = "") ->
         )
         if not refs:
             gapless += 1
-            logger.warning(
-                "OBSERV maps.ref_gap map_id=%s url=%s status=warn "
-                "(map captured but NO in-document reference located — provenance gap)",
-                map_id,
-                url[:120],
+            from src.utils.observe import observe_warn_counted
+
+            observe_warn_counted(
+                "maps",
+                "ref_gap",
+                key=("no_reference",),
+                map_id=map_id,
+                url=url[:120],
+                note="map captured but NO in-document reference located (provenance gap): "
+                "check how the map is cited in the source",
             )
     if maps:
-        logger.info(
-            "OBSERV maps.parse maps_found=%d refs_total=%d ref_gaps=%d status=%s",
-            len(maps),
-            sum(len(m.references) for m in doc.maps),
-            gapless,
-            "warn" if gapless else "ok",
+        observe(
+            "maps",
+            "parse",
+            status=("warn" if gapless else "ok"),
+            maps_found=len(maps),
+            refs_total=sum(len(m.references) for m in doc.maps),
+            ref_gaps=gapless,
         )
 
 
@@ -1347,13 +1448,15 @@ def _report_chapter_notes(
 ) -> None:
     """OBSERV line + actionable alerts for a chapter's notes: unanchored notes, orphan markers."""
     located = sum(1 for f in footnotes if f.paragraph_number)
-    logger.info(
-        "OBSERV parser.notes book=%s notes=%d located=%d orphan_markers=%d kinds=%s",
-        book,
-        len(footnotes),
-        located,
-        len(orphans),
-        ",".join(sorted({f.kind for f in footnotes})),
+    observe(
+        "parser",
+        "notes",
+        status="ok",
+        book=book,
+        notes=len(footnotes),
+        located=located,
+        orphan_markers=len(orphans),
+        kinds=",".join(sorted({f.kind for f in footnotes})),
     )
     from src.utils.observe import observe_warn_counted
 
@@ -1421,33 +1524,94 @@ def _chapter_key(doc) -> object:
     return doc.chapter_number or str(getattr(doc, "file_path", "") or "")
 
 
-def _apply_structure_repair(content: str) -> Tuple[str, Dict[int, Optional[str]]]:
+def _quote_key(text: str) -> str:
+    """Normalised identity of a quoted paragraph: page anchors, ``*\\--N--*`` page markers and
+    ``<sup>`` note markers removed (the parsed paragraph has them stripped / rewritten, the
+    detector's block does not), ``>`` markers dropped, whitespace collapsed. Both sides of the
+    attribution match go through here."""
+    text = _SUP_MARKER_PATTERN.sub(
+        "", _FOOTNOTE_PATTERN.sub("", _PAGE_MARKER_PATTERN.sub("", text))
+    )
+    lines = (_BLOCKQUOTE_PATTERN.sub("", ln.strip()) for ln in text.split("\n"))
+    return " ".join(" ".join(lines).split())
+
+
+def _apply_structure_repair(
+    content: str,
+) -> Tuple[str, Dict[str, List[Optional[str]]]]:
     """Apply in-memory markdown-structure repair before parsing (opt-in).
 
     Runs the block-quote detector (src.ingestion.markdown_structure) so Chandra
     quotations that were emitted as plain paragraphs get re-marked as ``>``
     blockquotes, which ``split_into_blocks`` then preserves as ``is_quote``
     paragraphs. Returns the (possibly rewritten) content plus a map from the
-    0-based paragraph-block index of a re-marked quote to its attribution text
-    (the quote's own source), so the parser can record ``quote_attribution``.
+    normalised TEXT of each re-marked quote paragraph to its attribution(s), in
+    document order (the quote's own source), so the parser can record
+    ``quote_attribution``. Keyed by text, not by the detector's block index:
+    the parser drops headings/blank blocks and strips notes, so the two block
+    numberings differ and an index would land on the wrong paragraph.
 
     Never rewrites the quotation's words; only adds ``>`` markers. Import is
     local so the parser has no hard dependency on the ingestion package unless
     the repair is actually requested.
     """
-    from src.ingestion.markdown_structure import detect_block_quotes
+    from src.ingestion.markdown_structure import (
+        detect_block_quotes,
+        split_paragraphs,
+    )
 
     result = detect_block_quotes(content)
     if not result.changed:
         return content, {}
-    # Map each applied quote span's paragraph range to its attribution.
-    attribution_by_para: Dict[int, Optional[str]] = {}
+    blocks = split_paragraphs(result.markdown)
+    attribution_by_text: Dict[str, List[Optional[str]]] = {}
     for span in result.spans:
         if span.needs_review:
             continue
         for para_idx in range(span.start_para, span.end_para + 1):
-            attribution_by_para[para_idx] = span.attribution
-    return result.markdown, attribution_by_para
+            if para_idx >= len(blocks):
+                continue
+            key = _quote_key(blocks[para_idx])
+            if key:
+                attribution_by_text.setdefault(key, []).append(span.attribution)
+    return result.markdown, attribution_by_text
+
+
+def _attach_quote_attributions(
+    paragraphs: List[Paragraph],
+    attribution_by_text: Dict[str, List[Optional[str]]],
+    book: str,
+    file_path: Path,
+) -> None:
+    """Set ``quote_attribution`` on the quote paragraph whose text matches; never on a neighbour.
+
+    An attribution with no matching quote paragraph is counted and dropped.
+    """
+    pending = {k: list(v) for k, v in attribution_by_text.items()}
+    for para in paragraphs:
+        if not para.is_quote:
+            continue
+        queue = pending.get(_quote_key(para.text))
+        if queue:
+            para.quote_attribution = queue.pop(0)
+    unmapped = sum(len(v) for v in pending.values())
+    if unmapped:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "parser",
+            "quote_attribution_unmapped",
+            key=(book,),
+            every=10**9,
+            note=(
+                "a detected quote attribution has no matching quote paragraph in the parsed "
+                "body (dropped, not applied to a neighbour); check whether the quote sits in "
+                "the notes/navigation section or the text was altered, then re-run Phase 1"
+            ),
+            book=book,
+            file=str(file_path),
+            unmapped=unmapped,
+        )
 
 
 def _detect_table_hints(content: str) -> List[dict]:
@@ -1487,7 +1651,7 @@ def parse_content_file(
         content  # the text the marked line numbers index (repair below shifts lines)
     )
 
-    attribution_by_para: Dict[int, Optional[str]] = {}
+    attribution_by_para: Dict[str, List[Optional[str]]] = {}
     table_hints: List[dict] = []
     if apply_structure_repair:
         table_hints = _detect_table_hints(content)
@@ -1507,6 +1671,10 @@ def parse_content_file(
         series=metadata.series,
         license=metadata.license,
         source_url=metadata.source_url,
+        copyright_date=metadata.copyright_date,
+        edition=metadata.edition,
+        source_key=metadata.source_key,
+        source_format=metadata.source_format,
         file_path=file_path,
     )
 
@@ -1545,11 +1713,11 @@ def parse_content_file(
         page_map,
     )
     doc.page_markers = _page_markers_for(page_markers, doc.paragraphs)
-    # Attach quote attribution to re-marked quote paragraphs (by block index).
+    # Attach quote attribution to re-marked quote paragraphs (matched by normalised text).
     if attribution_by_para:
-        for block_idx, para in enumerate(doc.paragraphs):
-            if para.is_quote and block_idx in attribution_by_para:
-                para.quote_attribution = attribution_by_para[block_idx]
+        _attach_quote_attributions(
+            doc.paragraphs, attribution_by_para, metadata.book, file_path
+        )
 
     # Add footnotes, images and maps. Notes first: an image linked only from a note anchors to the
     # paragraph citing that note. Media are extracted from the FULL content (a map linked only

@@ -36,13 +36,15 @@ At **Phase-2 task completion** (`ecs_entrypoint._run_dedup_detection` →
 `output/people_groups/duplicate_report.json`.
 
 ## 2. What auto-merges vs what waits for a human
-- **Auto-merge:** clusters whose names are **byte-identical after normalization**, plus
-  (groups only) clusters whose members all share one canonical unit key with no veto and no
-  nationality conflict (`ecs_entrypoint._auto_merge_exact_duplicates`, `_auto_merge_entity_type`,
-  `_group_cluster_canonically_mergeable`; keyed on `GroupID`). Deliberately conservative.
+- **Auto-merge (exact only, owner 2026-11-25, D3):** clusters where every pair has the same name
+  ignoring case/whitespace/markdown, or one name is exactly the other's alias, or (no conflicting
+  nationality / country of origin / group type) the same name after transliteration
+  (`src/dedup/exact_match.auto_merge_rule`, called from `ecs_entrypoint._auto_merge_group`; keyed
+  on `GroupID`). A bare Combat Command never auto-merges. The canonical unit-key auto-merge was
+  removed: a key match now goes to the review UI.
 - **Everything else → the human review gate** (the dedup UI, `lambda_handlers/dedup_ui_handler.py`:
   merge / skip / exclude, with undo snapshots under `dedup/history/`). The detection below
-  decides *which candidates are surfaced*; only the two auto-merge cases above skip review.
+  decides *which candidates are surfaced*; only the exact-match cases above skip review.
 - The **human gate is never bypassed**, and reviewed/excluded pairs are remembered
   (`not_related.json`, `not_duplicates.json`, `load_reviewed_pairs("groups")`).
 
@@ -116,7 +118,8 @@ All optional; absent → built-in defaults (= behavior above).
 - **[PARTIAL] Roman/Arabic corps numbering.** `unit_key._numbers` maps roman→arabic, so
   `derive_unit_key("VII Corps")` equals `derive_unit_key("7th Corps")`. The detector's earlier
   `_numbers_match` gate (§3a) still keeps roman and arabic apart, so such a pair is not surfaced.
-- **[FIXED 2026-10-05] people_groups auto-merge on canonical-key match.** Unlike People
+- **[SUPERSEDED 2026-11-25, D3: a key match now goes to the review UI; see §2]**
+  **[FIXED 2026-10-05] people_groups auto-merge on canonical-key match.** Unlike People
   (fuzzy/weighted → human gate), a people_group's canonical unit key is DETERMINISTIC, so
   a clean key match with no veto IS the completed disambiguation → it **auto-merges** (no
   human gate; `ecs_entrypoint._all_keys_match` + `_any_nationality_conflict`). Byte-identical

@@ -7,7 +7,7 @@ touches people/group files. Linkage to ``PersonID`` is a separate, re-runnable
 crosswalk (see ``crosswalk``), so a better (fuzzy/verified) matcher can be
 applied later without redoing ingestion.
 
-Writes go through ``write_json_with_lock`` for atomic writes + metadata stamping
+Writes go through ``write_json_or_raise`` (write_json_with_lock; a refusal raises) for atomic writes + metadata stamping
 (``_schema_version``/``_last_updated``). OOB section dirs are not entity dirs, so
 that helper's entity validation and DynamoDB dual-write are no-ops for them.
 
@@ -21,7 +21,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Protocol
 
-from src.utils.file_lock import write_json_with_lock
+from src.utils.file_lock import write_json_or_raise
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,6 @@ def persist_parse_result(
     """
     section_dir = output_root / OOB_OUTPUT_SUBDIR / section
     out_path = section_dir / f"{_slug(result.source_file)}.json"
-    write_json_with_lock(out_path, result.to_dict())
+    write_json_or_raise(out_path, result.to_dict())
     logger.info("Wrote OOB %s rows to %s", section, out_path)
     return out_path
