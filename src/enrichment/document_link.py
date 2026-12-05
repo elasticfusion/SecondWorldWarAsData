@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
 from src.utils.clock import utc_now_iso
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -263,11 +264,16 @@ def _spend() -> bool:
         first = not _spent.get("said")
         _spent["said"] = True
     if first:
-        logger.warning(
-            "OBSERV document_link.budget_spent checks=%d status=warn - no more finds get their "
-            "document checked this run (they are checked on a later run). Many finds: raise "
-            "document_link.MAX_CHECKS_PER_RUN",
-            MAX_CHECKS_PER_RUN,
+        observe(
+            "document_link",
+            "budget_spent",
+            status="warn",
+            checks=MAX_CHECKS_PER_RUN,
+            note=(
+                "no more finds get their document checked this run (they are checked"
+                " on a later run). Many finds: raise "
+                "document_link.MAX_CHECKS_PER_RUN"
+            ),
         )
     return False
 
@@ -287,10 +293,13 @@ def _checked(url: str) -> Optional[Dict[str, Any]]:
     try:
         return check(url)
     except _Unchecked as e:
-        logger.info(
-            "OBSERV document_link.unchecked url=%s why=%s - looked at again next time",
-            clean_for_log(url),
-            clean_for_log(e, 40),
+        observe(
+            "document_link",
+            "unchecked",
+            status="ok",
+            url=clean_for_log(url),
+            why=clean_for_log(e, 40),
+            note="looked at again next time",
         )
         raise
 
@@ -323,11 +332,13 @@ def _resolve(page_url: str, html: str) -> Optional[Dict[str, Any]]:
     if unchecked:
         raise _Unchecked("a candidate could not be checked")
     if len(found) > _MAX_CHECKS:
-        logger.info(
-            "OBSERV document_link.not_all_checked candidates=%d checked=%d - none of the first "
-            "was a document",
-            len(found),
-            _MAX_CHECKS,
+        observe(
+            "document_link",
+            "not_all_checked",
+            status="ok",
+            candidates=len(found),
+            checked=_MAX_CHECKS,
+            note="none of the first was a document",
         )
     return None
 
@@ -357,18 +368,25 @@ def find(page_url: str, html: Any = "") -> Optional[Dict[str, Any]]:
     except _Unchecked:
         return None  # not kept: the next find of this page checks again
     except Exception as e:  # noqa: BLE001 - a find never fails for its document
-        logger.warning(
-            "OBSERV document_link.failed page=%s err=%s status=warn - the find is queued "
-            "without its document; many of these: check document_link and the network path",
-            clean_for_log(page_url),
-            type(e).__name__,
+        observe(
+            "document_link",
+            "failed",
+            status="warn",
+            page=clean_for_log(page_url),
+            err=type(e).__name__,
+            note=(
+                "the find is queued without its document; many of these: check "
+                "document_link and the network path"
+            ),
         )
         return None
     if doc:
-        logger.info(
-            "OBSERV document_link.found page=%s format=%s by=%s status=ok",
-            clean_for_log(page_url),
-            doc.get("format"),
-            doc.get("found_by"),
+        observe(
+            "document_link",
+            "found",
+            status="ok",
+            page=clean_for_log(page_url),
+            format=doc.get("format"),
+            by=doc.get("found_by"),
         )
     return doc if isinstance(doc, dict) else None

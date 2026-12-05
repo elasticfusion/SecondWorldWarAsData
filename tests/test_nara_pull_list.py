@@ -677,7 +677,8 @@ def test_more_than_twenty_containers_are_capped_and_said(caplog):
         ]
     }
     assert len(nara_location(rec, "77")["containers"]) == MAX_CONTAINERS
-    assert "OBSERV nara.containers_capped naId=77" in caplog.text
+    assert "OBSERV nara.containers_capped" in caplog.text
+    assert "naId=77" in caplog.text
 
 
 def test_a_file_unit_with_no_container_is_said(caplog):
@@ -690,7 +691,8 @@ def test_a_file_unit_with_no_container_is_said(caplog):
         },
         "88",
     )
-    assert "OBSERV nara.no_container naId=88" in caplog.text
+    assert "OBSERV nara.no_container" in caplog.text
+    assert "naId=88" in caplog.text
     caplog.clear()
     nara_location({"levelOfDescription": "item"}, "89")  # online only: nothing to pull
     assert "no_container" not in caplog.text

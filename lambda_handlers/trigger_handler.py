@@ -15,6 +15,8 @@ from typing import Optional
 
 import boto3
 
+from src.utils import lock_token
+from src.utils.lock_token import LOCK_TOKEN_ENV
 from src.utils.record_lock import condition_failed
 from src.dedup import REVIEW_STATUS_KEY as DEDUP_STATUS_KEY, reset_review_status
 from src.utils.observe import observe, observe_alert, observe_error, observe_warn
@@ -68,24 +70,35 @@ def _enforce_av_gate_policy() -> None:
     (raise) if the gate resolves OFF in a non-dev environment. Dev stays
     permissive (warn only) so local iteration without the engine still works."""
     if AV_SCAN_ENABLED:
-        logger.warning(
-            "OBSERV av.gate_enabled env=%s — untrusted binaries will be ClamAV-scanned "
-            "before any parser touches them",
-            ENV_NAME,
+        observe(
+            "av",
+            "gate_enabled",
+            status="warn",
+            env=ENV_NAME,
+            note=(
+                "untrusted binaries will be ClamAV-scanned before any parser touches"
+                " them"
+            ),
         )
         return
     permissive = (ENV_NAME or "").lower() in _AV_PERMISSIVE_ENVS
     if permissive:
-        logger.warning(
-            "OBSERV av.gate_disabled env=%s permissive=true — malware gate OFF "
-            "(dev-only; binaries reach parsers UNSCANNED)",
-            ENV_NAME,
+        observe(
+            "av",
+            "gate_disabled",
+            status="warn",
+            env=ENV_NAME,
+            permissive="true",
+            note="malware gate OFF (dev-only; binaries reach parsers UNSCANNED)",
         )
         return
-    logger.error(
-        "OBSERV av.gate_disabled env=%s permissive=false — FATAL: the malware gate "
-        "is OFF in a non-dev environment; refusing to start.",
-        ENV_NAME,
+    observe_error(
+        "av",
+        "gate_disabled",
+        env=ENV_NAME,
+        permissive="false",
+        note="FATAL: the malware gate is OFF in a non-dev environment; refusing to start. "
+        "Set AV_SCAN_ENABLED=true on the Lambda and redeploy",
     )
     raise RuntimeError(
         f"AV_SCAN_ENABLED resolved false in non-dev env {ENV_NAME!r}: the malware "
@@ -639,8 +652,11 @@ def _book_from_key(key: str) -> str:
     """
     title = _title_from_key(key)
     if not title:
-        logger.warning(
-            "OBSERV book.unknown_fallback key=%r (unsafe/untitled → 'unknown')", key
+        observe_warn(
+            "book",
+            "unknown_fallback",
+            key=key,
+            note="unsafe/untitled, using 'unknown'; rename the upload",
         )
         return "unknown"
     return title
@@ -655,9 +671,11 @@ def _safe_stem_from_key(key: str) -> str:
 
     slug = book_slug(key)
     if slug == "unknown":
-        logger.warning(
-            "OBSERV book.unknown_fallback key=%r (unsafe filename stem → 'unknown')",
-            key,
+        observe_warn(
+            "book",
+            "unknown_fallback",
+            key=key,
+            note="unsafe filename stem, using 'unknown'; rename the upload",
         )
     return slug
 
@@ -684,14 +702,17 @@ NAT_WAIT_SECONDS = int(os.environ.get("NAT_WAIT_SECONDS", "180"))
 
 def _lock_age_seconds(lock_key: str, now: int):
     """Return (age_seconds, observed_ts) of an existing lock from its stored acquire timestamp
-    (`response`), or (None, None) if it can't be read. ``observed_ts`` lets a reclaimer delete ONLY
-    the exact stale lock it saw (conditional delete), closing the stale-reclaim double-launch race.
+    (`response`: ``<time>:<nonce>``, or the bare time of an older row), or (None, None) if it
+    can't be read. ``observed_ts`` is the row's whole ``response`` value; it lets a reclaimer delete
+    ONLY the exact stale lock it saw (conditional delete), closing the stale-reclaim double-launch race.
     Used to avoid reclaiming a just-acquired lock whose holder is still waiting on NAT.
     """
     try:
         item = dynamo.get_item(Key={"cache_key": lock_key}).get("Item", {})
-        ts = int(item.get("response", 0))
-        return (now - ts, ts) if ts else (None, None)
+        raw = item.get("response", 0)
+        ts = lock_token.acquired_at(raw)
+        # the raw value (the token) is what a reclaim's conditional delete must match
+        return (now - ts, str(raw)) if ts else (None, None)
     except Exception as e:  # noqa: BLE001
         logger.warning("lock-age read failed for %s: %s", lock_key, e)
         return (None, None)
@@ -866,7 +887,7 @@ def _content_keys(keys: list) -> list:
             logger.info("Ignoring compressed file (pre-stage expands these): %s", k)
             continue
         if _is_metadata_sidecar(k):
-            logger.info("OBSERV trigger.metadata_sidecar status=ok key=%r", k)
+            observe("trigger", "metadata_sidecar", status="ok", key=k)
             continue
         if low.endswith(_CONTENT_SUFFIXES):
             out.append(k)
@@ -891,9 +912,12 @@ def _content_keys(keys: list) -> list:
             except Exception as e:  # noqa: BLE001 - never let a reject crash intake
                 logger.warning("Could not reject-to-review %s: %s", k, e)
     if figures:
-        logger.info(
-            "OBSERV trigger.derived_figures status=ok count=%d (book figures, not new content)",
-            figures,
+        observe(
+            "trigger",
+            "derived_figures",
+            status="ok",
+            count=figures,
+            note="book figures, not new content",
         )
     return out
 
@@ -1409,11 +1433,13 @@ def _handle_task_stopped_event(event):
     detail = event.get("detail") or {}
     undelivered = None
     reason = str(detail.get("stoppedReason", ""))
-    logger.warning(
-        "OBSERV spot.task_stopped status=warn reason=%s code=%s — running immediate lock/pending "
-        "reconciliation",
-        " ".join(reason.split())[:120] or "unknown",
-        detail.get("stopCode", ""),
+    observe(
+        "spot",
+        "task_stopped",
+        status="warn",
+        reason=(" ".join(reason.split())[:120] or "unknown"),
+        code=detail.get("stopCode", ""),
+        note="running immediate lock/pending reconciliation",
     )
     task_id = str(detail.get("taskArn", "")).rsplit("/", 1)[-1]
     try:
@@ -1435,7 +1461,12 @@ def _handle_task_stopped_event(event):
         # not raised: the report is stored and listed, and the next scheduled check (every
         # ReconciliationIntervalMinutes) re-sends it - failing the invocation would only add a
         # Lambda error alarm and a DLQ message for the same, already-handled stop
-        logger.info("OBSERV stop.report_deferred task=%s status=ok", task_id[:64])
+        observe(
+            "stop",
+            "report_deferred",
+            status="ok",
+            task=task_id[:64],
+        )
     return result
 
 
@@ -1686,7 +1717,13 @@ def _sweep_failed_stop_reports() -> int:
             break
         sent += 1 if outcome else 0
     if listed:
-        logger.info("OBSERV stop.sweep sent=%d listed=%d status=ok", sent, len(listed))
+        observe(
+            "stop",
+            "sweep",
+            status="ok",
+            sent=sent,
+            listed=len(listed),
+        )
     return sent
 
 
@@ -1695,10 +1732,15 @@ def _sweep_stop_reports_safely() -> None:
     try:
         _sweep_failed_stop_reports()
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV stop.sweep_failed err=%s status=warn - stop alerts SNS did not take are "
-            "retried next hour; check the trigger Lambda's DynamoDB access",
-            type(e).__name__,
+        observe(
+            "stop",
+            "sweep_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "stop alerts SNS did not take are retried next hour; check the "
+                "trigger Lambda's DynamoDB access"
+            ),
         )
 
 
@@ -1955,11 +1997,13 @@ def _handle_sqs_batch(records: list, context=None) -> dict:
         if len(records) == 1:
             _alert_record_failed(records[0], e)
             return {"batchItemFailures": [{"itemIdentifier": records[0]["messageId"]}]}
-        logger.warning(
-            "OBSERV trigger.batch_failed records=%d err=%s status=warn - retrying each record "
-            "on its own",
-            len(records),
-            type(e).__name__,
+        observe(
+            "trigger",
+            "batch_failed",
+            status="warn",
+            records=len(records),
+            err=type(e).__name__,
+            note="retrying each record on its own",
         )
     failed = []
     for i, record in enumerate(records):
@@ -2133,11 +2177,16 @@ def _start_av_drain(reason: str) -> None:
             Payload=json.dumps({"source": "av-drain", "reason": reason}).encode(),
         )
     except Exception as e:  # noqa: BLE001 - the scheduled check starts a drain anyway
-        logger.warning(
-            "OBSERV av.drain_start_failed reason=%s err=%s status=warn - the staged binaries wait "
-            "for the next scheduled check (15 min). Check this function's lambda:InvokeFunction",
-            reason,
-            type(e).__name__,
+        observe(
+            "av",
+            "drain_start_failed",
+            status="warn",
+            reason=reason,
+            err=type(e).__name__,
+            note=(
+                "the staged binaries wait for the next scheduled check (15 min). "
+                "Check this function's lambda:InvokeFunction"
+            ),
         )
 
 
@@ -2152,18 +2201,35 @@ def _run_av_drain(context) -> dict:
     try:
         out = drain_unscanned(s3, BUCKET, _make_av_scanner(), deadline=deadline)
     except Exception as e:  # noqa: BLE001 - said; the scheduled check drains again
-        logger.warning(
-            "OBSERV av.phase_drain_failed reason=%s status=warn - the staged binaries wait for "
-            "the next drain. Check the ClamAV task (AvScanTaskDef) logs",
-            type(e).__name__,
+        observe(
+            "av",
+            "phase_drain_failed",
+            status="warn",
+            reason=type(e).__name__,
+            note=(
+                "the staged binaries wait for the next drain. Check the ClamAV task "
+                "(AvScanTaskDef) logs"
+            ),
         )
         return {"action": "av_drain", "ok": False}
-    logger.info(
-        "OBSERV av.phase_drain promoted=%d quarantined=%d more=%s status=ok",
-        len(out.clean_keys),
-        len(out.quarantined_keys),
-        out.more,
+    observe(
+        "av",
+        "phase_drain",
+        status="ok",
+        promoted=len(out.clean_keys),
+        quarantined=len(out.quarantined_keys),
+        unscanned=len(out.unscanned_keys),
+        more=out.more,
     )
+    if out.unscanned_keys:
+        observe_error(
+            "av",
+            "phase_drain_unscanned",
+            count=len(out.unscanned_keys),
+            note="the scanner gave no verdict for these staged binaries, so they were NOT "
+            "promoted and stay in unscanned/ for the next drain. If the count does not fall, "
+            "check the ClamAV task (AvScanTaskDef) logs",
+        )
     if out.more and (out.clean_keys or out.quarantined_keys):
         _start_av_drain("continue")  # only while it progresses: never a loop of no-ops
     return {"action": "av_drain", "ok": True, "more": out.more}
@@ -2325,8 +2391,11 @@ def _handle_scheduled_check():
     except (
         Exception
     ) as e:  # noqa: BLE001 - the hold was put back; the reconcile still runs
-        logger.warning(
-            "OBSERV credit.release_failed err=%s status=warn", type(e).__name__
+        observe(
+            "credit",
+            "release_failed",
+            status="warn",
+            err=type(e).__name__,
         )
     _reconcile_pending(reason="scheduled-backstop")
 
@@ -2371,10 +2440,12 @@ def _extract_records(event):
             # + _route_topics — defeating the _trusted_topic_name gate for the key path.
             s3_keys.extend(rec_keys)
         elif rec_keys:
-            logger.warning(
-                "OBSERV trigger.untrusted_keys_dropped topic=%s n=%d",
-                str(topic_arn)[:120],
-                len(rec_keys),
+            observe(
+                "trigger",
+                "untrusted_keys_dropped",
+                status="warn",
+                topic=str(topic_arn)[:120],
+                n=len(rec_keys),
             )
     return topics, s3_keys
 
@@ -2576,11 +2647,21 @@ def _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries):
         region=get_aws_region(),
     )
     clean = set(outcome.clean_keys)
-    if outcome.quarantined_keys:
+    if outcome.quarantined_keys or outcome.unscanned_keys:
         logger.warning(
-            "AV gate quarantined %d of %d binaries",
+            "AV gate: %d of %d binaries quarantined, %d unscanned (held, not advanced)",
             len(outcome.quarantined_keys),
             len(binaries),
+            len(outcome.unscanned_keys),
+        )
+    if outcome.unscanned_keys:
+        observe_error(
+            "av",
+            "gate_unscanned",
+            count=len(outcome.unscanned_keys),
+            note="the scanner gave no verdict for these binaries, so they were held back from "
+            "this batch (never advanced unscanned) and stay in S3 for a retry. If it repeats, "
+            "check the ClamAV task (AvScanTaskDef) logs",
         )
     return (
         [k for k in ocr_keys if k in clean],
@@ -2630,7 +2711,12 @@ def _source_renamed(key: str, slug: str) -> bool:
     ) as e:  # noqa: BLE001 - fail closed: parked, never ingested unchecked
         if is_s3_not_found(e):
             # the upload is gone (deleted, or moved by an earlier event): nothing to process
-            logger.info("OBSERV intake.source_gone key=%s status=ok", key)
+            observe(
+                "intake",
+                "source_gone",
+                status="ok",
+                key=key,
+            )
             return True
         _park_unchecked_source(s3, key, slug, e)
         return True
@@ -2785,12 +2871,13 @@ def _warn_relaunch_skipped(lock_key, lock_age, book_name) -> None:
     Spot-interrupted phase queued-but-not-relaunched would otherwise be a silent stall). Fail-safe.
     """
     try:
-        logger.warning(
-            "OBSERV spot.relaunch_skipped status=warn lock=%s age=%ss book=%s "
-            "(no live task but lock within grace — relaunch deferred to the stale-lock sweep)",
-            lock_key,
-            lock_age,
-            book_name or "all",
+        observe_warn(
+            "spot",
+            "relaunch_skipped",
+            lock=lock_key,
+            age_s=lock_age,
+            book=book_name or "all",
+            note="no live task but lock within grace: relaunch deferred to the stale-lock sweep",
         )
     except Exception:  # noqa: BLE001 - observability must never break the trigger
         pass
@@ -2815,7 +2902,17 @@ def _try_reclaim_if_gone(family, lock_key, item, observed_ts, lock_age):
     return None
 
 
-def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
+def _queue_skipped_launch(task_def, book_name) -> None:
+    """Queue a per-book request whose launch found the lock held, for later processing."""
+    if not book_name:
+        return
+    if task_def == PHASE3_TASK_DEF:
+        _queue_pending_enrich(book_name)
+    elif task_def == PHASE2_TASK_DEF:
+        _queue_pending_parsed_book(book_name)
+
+
+def _acquire_task_lock(task_def, family, lock_key, book_name, now, token=None) -> bool:
     """Atomically claim the per-task (per-book under multi-doc) launch lock. Returns True if this
     invocation now HOLDS the lock and should launch; False if another live/recent invocation holds
     it (in which case a per-book request is queued for later). Reclaims a lock only if there is no
@@ -2828,7 +2925,9 @@ def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
     item = {
         "cache_key": lock_key,
         "book": book_name or "all",
-        "response": str(now),
+        # the launch's ownership token (src/utils/lock_token): the task gets it as LOCK_TOKEN and
+        # refreshes / frees only the row that carries it
+        "response": token or lock_token.new_token(now),
         "ttl": now + 7200,
     }
     try:
@@ -2858,12 +2957,7 @@ def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
         bool(live),
         lock_age,
     )
-    # Queue per-book requests for later processing.
-    if book_name:
-        if task_def == PHASE3_TASK_DEF:
-            _queue_pending_enrich(book_name)
-        elif task_def == PHASE2_TASK_DEF:
-            _queue_pending_parsed_book(book_name)
+    _queue_skipped_launch(task_def, book_name)
     return False
 
 
@@ -2907,7 +3001,8 @@ def _run_task(
     family = TASK_FAMILIES.get(task_def, "unknown")
     lock_key = _lock_key(family, book_name)
     now = int(time.time())
-    if not _acquire_task_lock(task_def, family, lock_key, book_name, now):
+    token = lock_token.new_token(now)
+    if not _acquire_task_lock(task_def, family, lock_key, book_name, now, token=token):
         return (
             False  # lock held by a live/recent invocation (request queued if per-book)
         )
@@ -2927,7 +3022,9 @@ def _run_task(
     if family == TASK_FAMILIES.get(PHASE1_TASK_DEF):
         # a new review starts before the task does (src/dedup: the task may not write it)
         reset_review_status(s3, BUCKET, "trigger", book_name)
-    _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family)
+    _launch_ecs_task(
+        task_def, source, book_name, extra_env, lock_key, family, launch_token=token
+    )
     return True
 
 
@@ -2958,18 +3055,26 @@ def _phase3_batch_live(book_name: str, source: str = "") -> bool:
     try:
         batch = job_queue.live_batch_for(dynamo, "phase3", book_name or None)
     except Exception as e:  # noqa: BLE001 - launching is the safe side
-        logger.warning(
-            "OBSERV trigger.batch_check_failed book=%s err=%s status=warn - launching anyway",
-            book_name,
-            type(e).__name__,
+        observe(
+            "trigger",
+            "batch_check_failed",
+            status="warn",
+            book=book_name,
+            err=type(e).__name__,
+            note="launching anyway",
         )
         return False
     if batch:
-        logger.info(
-            "OBSERV trigger.phase3_waits_for_batch book=%s batch=%s - not launching: the "
-            "retrieve task resumes the run when the batch is answered",
-            book_name or "(all)",
-            batch,
+        observe(
+            "trigger",
+            "phase3_waits_for_batch",
+            status="ok",
+            book=(book_name or "(all)"),
+            batch=batch,
+            note=(
+                "not launching: the retrieve task resumes the run when the batch is "
+                "answered"
+            ),
         )
     return bool(batch)
 
@@ -2984,18 +3089,26 @@ def _phase3_waits_for_workers(book_name: str) -> bool:
     try:
         row = openserp_drain.read(dynamo, book_name or "all")
     except Exception as e:  # noqa: BLE001 - launching is the safe side
-        logger.warning(
-            "OBSERV trigger.drain_check_failed book=%s err=%s status=warn - launching anyway",
-            book_name,
-            type(e).__name__,
+        observe(
+            "trigger",
+            "drain_check_failed",
+            status="warn",
+            book=book_name,
+            err=type(e).__name__,
+            note="launching anyway",
         )
         return False
     if not openserp_drain.waiting(row):
         return False
-    logger.info(
-        "OBSERV trigger.phase3_waits_for_workers book=%s - not launching: the OpenSERP "
-        "workers' autoscaler launches it when the queue is empty",
-        book_name or "(all)",
+    observe(
+        "trigger",
+        "phase3_waits_for_workers",
+        status="ok",
+        book=(book_name or "(all)"),
+        note=(
+            "not launching: the OpenSERP workers' autoscaler launches it when the "
+            "queue is empty"
+        ),
     )
     return True
 
@@ -3008,10 +3121,15 @@ def _launch_drained_book(book: str) -> bool:
     name = "" if book == "all" else book
     if _run_task(PHASE3_TASK_DEF, "openserp-drained", book_name=name):
         return True
-    logger.info(
-        "OBSERV trigger.drained_book_not_launched book=%s status=ok - its lock or the credit "
-        "gate holds it; it stays queued, trying the next queued book",
-        book[:80],
+    observe(
+        "trigger",
+        "drained_book_not_launched",
+        status="ok",
+        book=book[:80],
+        note=(
+            "its lock or the credit gate holds it; it stays queued, trying the next "
+            "queued book"
+        ),
     )
     _reconcile_phase3("openserp-drained")
     return False
@@ -3057,21 +3175,28 @@ def _held_for_credit(task_def, source, book_name, extra_env) -> bool:
     except (
         Exception
     ) as e:  # noqa: BLE001 - not kept: launch, the task's preflight decides
-        logger.warning(
-            "OBSERV credit.hold_failed family=%s book=%s err=%s status=warn - launching "
-            "instead; the task's own preflight stops it under the floor. Check the trigger's "
-            "DynamoDB access and the credit-check Lambda if this repeats",
-            family,
-            book_name,
-            type(e).__name__,
+        observe(
+            "credit",
+            "hold_failed",
+            status="warn",
+            family=family,
+            book=book_name,
+            err=type(e).__name__,
+            note=(
+                "launching instead; the task's own preflight stops it under the "
+                "floor. Check the trigger's DynamoDB access and the credit-check "
+                "Lambda if this repeats"
+            ),
         )
         return False
-    logger.info(
-        "OBSERV credit.launch_held family=%s book=%s usd=%.2f floor=%.2f status=ok",
-        family,
-        book_name,
-        usd,
-        floor,
+    observe(
+        "credit",
+        "launch_held",
+        status="ok",
+        family=family,
+        book=book_name,
+        usd=round(usd, 2),
+        floor=round(floor, 2),
     )
     credit_hold.alert_held(dynamo, usd, floor, f"{family} {book_name}".strip())
     return True
@@ -3113,10 +3238,15 @@ def _release_credit_holds() -> int:
     try:
         held = credit_hold.held_requests(dynamo, _hold_env_rules())
     except Exception as e:  # noqa: BLE001 - try again next hour
-        logger.warning(
-            "OBSERV credit.holds_unreadable err=%s status=warn - held launches wait another "
-            "hour; check the trigger's DynamoDB access",
-            type(e).__name__,
+        observe(
+            "credit",
+            "holds_unreadable",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "held launches wait another hour; check the trigger's DynamoDB "
+                "access"
+            ),
         )
         return 0
     if not held:
@@ -3125,8 +3255,12 @@ def _release_credit_holds() -> int:
         dynamo, _credit_lambda(), _trigger_config()
     )
     if not allowed:
-        logger.info(
-            "OBSERV credit.holds_waiting n=%d usd=%.2f status=ok", len(held), usd or 0
+        observe(
+            "credit",
+            "holds_waiting",
+            status="ok",
+            n=len(held),
+            usd=round((usd or 0), 2),
         )
         return 0
     n, failed = credit_hold.release_held(
@@ -3140,11 +3274,12 @@ def _release_credit_holds() -> int:
         ),
         held,
     )
-    logger.info(
-        "OBSERV credit.holds_released n=%d failed=%d status=%s",
-        n,
-        failed,
-        "warn" if failed else "ok",
+    observe(
+        "credit",
+        "holds_released",
+        status=("warn" if failed else "ok"),
+        n=n,
+        failed=failed,
     )
     return n
 
@@ -3216,10 +3351,44 @@ def _override_container(task_def: str) -> str:
     return "pipeline"
 
 
-def _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family):
+def _release_launch_lock(lock_key, launch_token, book_name) -> None:
+    """Delete the lock a failed launch took: only the row it wrote (``launch_token``), never a
+    later owner's. A failed delete is alerted (the next launch waits for the TTL)."""
+    try:
+        if launch_token:
+            dynamo.delete_item(
+                Key={"cache_key": lock_key},
+                ConditionExpression="#r = :tok",
+                ExpressionAttributeNames={"#r": "response"},
+                ExpressionAttributeValues={":tok": launch_token},
+            )
+        else:
+            dynamo.delete_item(Key={"cache_key": lock_key})
+    except (
+        Exception
+    ) as del_err:  # noqa: BLE001 - the launch error is re-raised by the caller
+        if launch_token and condition_failed(del_err):
+            logger.info("Lock %s is no longer this launch's: left alone", lock_key)
+            return
+        observe_error(
+            "launch",
+            "lock_release_failed",
+            lock=lock_key,
+            book=book_name or "all",
+            err=type(del_err).__name__,
+            note="the launch failed and its lock could not be deleted, so the next launch is "
+            "blocked until the lock's TTL: delete the item cache_key="
+            f"{lock_key} from the cache table",
+        )
+
+
+def _launch_ecs_task(
+    task_def, source, book_name, extra_env, lock_key, family, launch_token=""
+):
     """Build container overrides and run the ECS task; on launch failure release
     the (already-held) lock then re-raise. The capacity and size come from the book's Spot price
-    ladder (_launch_plan, task 1.1b)."""
+    ladder (_launch_plan, task 1.1b). ``launch_token``: the token of the lock row this launch holds,
+    passed to the pipeline task as LOCK_TOKEN so it adopts and frees only that row."""
     # Launch task
     logger.info(
         "Launching ECS task %s from %s (book=%s)", family, source, book_name or "all"
@@ -3229,6 +3398,8 @@ def _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family):
     env_over = _build_env_overrides(
         book_name, extra_env, batch_passthrough=container == "pipeline"
     )
+    if launch_token and container == "pipeline":
+        env_over.append({"name": LOCK_TOKEN_ENV, "value": launch_token})
     overrides = (
         {"containerOverrides": [{"name": container, "environment": env_over}]}
         if env_over
@@ -3241,21 +3412,7 @@ def _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family):
         # Launch failed AFTER we took the lock — release it so the content isn't stuck
         # behind a held lock until the 2h TTL (that would need manual intervention).
         logger.error("run_task failed for %s (%s) — releasing lock", lock_key, e)
-        try:
-            dynamo.delete_item(Key={"cache_key": lock_key})
-        except (
-            Exception
-        ) as del_err:  # noqa: BLE001 - the launch error below is re-raised
-            observe_error(
-                "launch",
-                "lock_release_failed",
-                lock=lock_key,
-                book=book_name or "all",
-                err=type(del_err).__name__,
-                note="the launch failed and its lock could not be deleted, so the next launch "
-                "is blocked until the lock's TTL: delete the item cache_key="
-                f"{lock_key} from the cache table",
-            )
+        _release_launch_lock(lock_key, launch_token, book_name)
         raise
     # Notify operator that a task was launched
     _notify_launch(family, book_name, source)
@@ -3356,13 +3513,15 @@ def _log_launch(family, book_name, capacity, plan) -> None:
         if plan is not None and capacity == plan.capacity
         else "task definition"
     )
-    logger.info(
-        "OBSERV spot.launch status=ok family=%s book=%s capacity=%s rung=%s size=%s",
-        family,
-        book_name or "all",
-        capacity,
-        plan.rung if plan else 0,
-        size,
+    observe(
+        "spot",
+        "launch",
+        status="ok",
+        family=family,
+        book=(book_name or "all"),
+        capacity=capacity,
+        rung=(plan.rung if plan else 0),
+        size=size,
     )
 
 
@@ -3373,7 +3532,12 @@ def _trigger_config() -> dict:
 
         return load_config() or {}
     except Exception as e:  # noqa: BLE001 - defaults are safe
-        logger.warning("OBSERV config.unreadable status=warn err=%s", type(e).__name__)
+        observe(
+            "config",
+            "unreadable",
+            status="warn",
+            err=type(e).__name__,
+        )
         return {}
 
 
@@ -3389,8 +3553,11 @@ def _ladder_inputs():
     try:
         rates = fargate_prices.load(dynamo, AWS_REGION, age)
     except Exception as e:  # noqa: BLE001 - no rates: the ladder never upsizes
-        logger.warning(
-            "OBSERV spot.rates_unreadable status=warn err=%s", type(e).__name__
+        observe(
+            "spot",
+            "rates_unreadable",
+            status="warn",
+            err=type(e).__name__,
         )
         rates = None
     return rates, spot_ladder.max_fraction(config)
@@ -3408,10 +3575,13 @@ def _launch_plan(task_def, family, book_name):
     try:
         state = spot_ladder.get_state(dynamo, family, book_name)
     except Exception as e:  # noqa: BLE001 - rung 0 is always within the limit
-        logger.warning(
-            "OBSERV spot.ladder_unreadable status=warn family=%s err=%s - launching rung 0",
-            family,
-            type(e).__name__,
+        observe(
+            "spot",
+            "ladder_unreadable",
+            status="warn",
+            family=family,
+            err=type(e).__name__,
+            note="launching rung 0",
         )
         return None
     if not state:

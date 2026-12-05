@@ -379,11 +379,14 @@ def say_unusable(logger: Any, entity: str, name: str, out: Forward) -> None:
     """The one log line for a record ``bring_forward`` could not make usable (every caller)."""
     if out.usable:
         return
-    logger.warning(
-        "OBSERV schema.not_usable entity=%s file=%s status=%s detail=%s status_level=warn - %s",
-        _safe(entity),
-        _re.sub(r"[^A-Za-z0-9_. #-]", "_", str(name), flags=_re.ASCII)[:80],
-        out.status,
-        out.detail,
-        _UNUSABLE_NOTE.get(out.status, ""),
+    from src.utils.observe import observe_warn
+
+    observe_warn(
+        "schema",
+        "not_usable",
+        entity=_safe(entity),
+        file=_re.sub(r"[^A-Za-z0-9_. #-]", "_", str(name), flags=_re.ASCII)[:80],
+        verdict=out.status,
+        detail=out.detail,
+        note=_UNUSABLE_NOTE.get(out.status, "") or "fix or re-extract this record",
     )

@@ -34,6 +34,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.utils.observe import observe, observe_error  # noqa: E402
+
 logger = logging.getLogger("schema_upgrade")
 
 OUTPUT = "output"
@@ -51,26 +53,31 @@ def check(storage) -> int:
     except Exception as e:  # noqa: BLE001 - cannot tell: do not deploy
         # Operator CLI / deploy check (run by a person or the deploy step, exit 1 is shown): the
         # console error IS seen, so it is not routed through observe_error.
-        logger.error(
-            "OBSERV schema_upgrade.check status=error err=%s - %s cannot be read or is not a "
-            "valid upgrade record, so it is unknown whether the data has had this code's breaking "
-            "steps: do not deploy. Check read access to it; if it was damaged, restore its "
-            "previous S3 version",
-            type(e).__name__,
-            upgrade_state.STATE_KEY,
+        observe_error(
+            "schema_upgrade",
+            "check",
+            escalate=False,
+            err=type(e).__name__,
+            note=f"{upgrade_state.STATE_KEY} cannot be read or is not a valid upgrade record, "
+            "so it is unknown whether the data has had this code's breaking steps: do not "
+            "deploy. Check read access to it; if it was damaged, restore its previous S3 version",
         )
         return 1
     if not due:
-        logger.info(
-            "OBSERV schema_upgrade.check status=ok - no breaking step is pending"
+        observe(
+            "schema_upgrade",
+            "check",
+            status="ok",
+            note="no breaking step is pending",
         )
         return 0
-    logger.error(
-        "OBSERV schema_upgrade.check status=error due=%s - the stored data has not had these "
-        "breaking steps: do not deploy. Stop the pipeline, run `%s` (dry run) then add --apply, "
-        "then deploy",
-        upgrade_state.describe(due),
-        upgrade_state.UPGRADE_COMMAND,
+    observe_error(
+        "schema_upgrade",
+        "check",
+        escalate=False,
+        due=upgrade_state.describe(due),
+        note="the stored data has not had these breaking steps: do not deploy. Stop the "
+        f"pipeline, run `{upgrade_state.UPGRADE_COMMAND}` (dry run) then add --apply, then deploy",
     )
     return 1
 
@@ -176,10 +183,12 @@ def run_plan(storage, opts: Dict[str, Any], aws: Dict[str, Any]) -> int:
     due = upgrade_state.pending(upgrade_state.read_state(storage))
     if not due:
         resumed = release_held(aws["table"]) if opts["apply"] else []
-        logger.info(
-            "OBSERV schema_upgrade.nothing_due status=ok resumed=%s - no breaking step is "
-            "pending",
-            ",".join(resumed) or "-",
+        observe(
+            "schema_upgrade",
+            "nothing_due",
+            status="ok",
+            resumed=(",".join(resumed) or "-"),
+            note="no breaking step is pending",
         )
         return 0
     found = plan(storage, {e for e, _, _ in due})
@@ -233,26 +242,28 @@ def _say(report: Dict[str, Any], opts: Dict[str, Any]) -> int:
         + len(report.get("not_written", []))
         + len(report.get("left_after_apply", []))
     )
-    logger.info(
-        "OBSERV schema_upgrade.%s due=%s scanned=%d to_upgrade=%d blocked=%d not_written=%d "
-        "resumed=%s report=%s",
+    observe(
+        "schema_upgrade",
         "applied" if opts["apply"] else "planned",
-        report["due"],
-        report["scanned"],
-        len(report["to_upgrade"]),
-        len(report["blocked"]),
-        len(report.get("not_written", [])),
-        ",".join(report.get("resumed", [])) or "-",
-        opts["report"],
+        status="ok",
+        due=report["due"],
+        scanned=report["scanned"],
+        to_upgrade=len(report["to_upgrade"]),
+        blocked=len(report["blocked"]),
+        not_written=len(report.get("not_written", [])),
+        resumed=",".join(report.get("resumed", [])) or "-",
+        report=opts["report"],
     )
     if left:
-        logger.error(
-            "OBSERV schema_upgrade.incomplete status=error left=%d - these records are not "
-            "upgraded (blocked, not written, or written by a task during the run), so the "
-            "upgrade is NOT recorded and held books stay held: fix each one named in %s (or the "
-            "step's upgrade function), make sure no pipeline task runs, then re-run",
-            left,
-            opts["report"],
+        observe_error(
+            "schema_upgrade",
+            "incomplete",
+            escalate=False,
+            left=left,
+            note="these records are not upgraded (blocked, not written, or written by a task "
+            "during the run), so the upgrade is NOT recorded and held books stay held: fix each "
+            f"one named in {opts['report']} (or the step's upgrade function), make sure no "
+            "pipeline task runs, then re-run",
         )
         return 1
     return 0

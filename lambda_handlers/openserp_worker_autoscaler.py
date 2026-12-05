@@ -26,6 +26,7 @@ import logging
 import math
 import os
 from src.utils.aws_clients import get_aws_region
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -124,9 +125,12 @@ def _launch_phase3(book: str) -> None:
         InvocationType="Event",
         Payload=json.dumps({"source": "openserp-drained", "book": book}).encode(),
     )
-    logger.info(
-        "OBSERV openserp_drain.drained book=%s status=ok - the trigger was asked to launch it",
-        book,
+    observe(
+        "openserp_drain",
+        "drained",
+        status="ok",
+        book=book,
+        note="the trigger was asked to launch it",
     )
 
 

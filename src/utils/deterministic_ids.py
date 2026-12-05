@@ -22,6 +22,7 @@ import re
 from typing import Optional
 
 import ulid
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -115,14 +116,16 @@ def observe_embedded_ulid(known_id: str, echoed_id: Optional[str], entity: str) 
     try:
         trusted, outcome = verify_embedded_ulid(known_id, echoed_id)
         if outcome == "exact":
-            logger.debug("OBSERV xref.embedded_ulid entity=%s outcome=exact", entity)
+            logger.debug("xref.embedded_ulid entity=%s outcome=exact", entity)
         else:
-            logger.info(
-                "OBSERV xref.embedded_ulid entity=%s outcome=%s echoed=%r known=%s",
-                entity,
-                outcome,
-                (echoed_id or "")[:40],
-                known_id,
+            observe(
+                "xref",
+                "embedded_ulid",
+                status="ok",
+                entity=entity,
+                outcome=outcome,
+                echoed=(echoed_id or "")[:40],
+                known=known_id,
             )
         return trusted
     except Exception:  # noqa: BLE001 - observability must never break extraction
@@ -145,12 +148,14 @@ def reconcile_echoed_keys(known_ids, keyed: dict, entity: str) -> dict:
             return keyed
         reconciled, exact, recovered = _reconcile_known_against_keyed(known, keyed)
         if recovered:
-            logger.info(
-                "OBSERV xref.embedded_ulid entity=%s exact=%d recovered=%d known=%d",
-                entity,
-                exact,
-                recovered,
-                len(known),
+            observe(
+                "xref",
+                "embedded_ulid",
+                status="ok",
+                entity=entity,
+                exact=exact,
+                recovered=recovered,
+                known=len(known),
             )
         return reconciled or keyed
     except Exception:  # noqa: BLE001 - reconciliation must never break extraction

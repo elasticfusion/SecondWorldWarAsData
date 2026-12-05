@@ -33,7 +33,7 @@ from src.extraction.equipment_identity import (
     mentions_wwii,
 )
 from src.utils.clock import utc_today_iso
-from src.utils.observe import observe_warn
+from src.utils.observe import observe, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -448,22 +448,21 @@ _ALERTS = {
 
 def _report(counts: Dict[str, int]) -> None:
     bad = any(counts[k] for k in _ALERTS)
-    logger.info(
-        "OBSERV equipment.image_vision records=%d generic_cleaned=%d candidates=%d verified=%d "
-        "rejected=%d duplicate=%d undecided=%d fetch_failed=%d needs_human=%d deferred=%d "
-        "scope_deferred=%d status=%s",
-        counts["records"],
-        counts["generic_cleaned"],
-        counts["candidates_added"],
-        counts[VERIFIED],
-        counts[REJECTED],
-        counts["duplicate"],
-        counts["undecided"],
-        counts["fetch_failed"],
-        counts["needs_human"],
-        counts["candidates_transient"],
-        counts["scope_deferred"],
-        "warn" if bad else "ok",
+    observe(
+        "equipment",
+        "image_vision",
+        status=("warn" if bad else "ok"),
+        records=counts["records"],
+        generic_cleaned=counts["generic_cleaned"],
+        candidates=counts["candidates_added"],
+        verified=counts[VERIFIED],
+        rejected=counts[REJECTED],
+        duplicate=counts["duplicate"],
+        undecided=counts["undecided"],
+        fetch_failed=counts["fetch_failed"],
+        needs_human=counts["needs_human"],
+        deferred=counts["candidates_transient"],
+        scope_deferred=counts["scope_deferred"],
     )
     for key, (event, note) in _ALERTS.items():
         if counts[key]:
@@ -582,10 +581,12 @@ def _process_file(
         counts["scope_deferred"] += 1  # queued; decided on the batch re-run
         return
     except Exception as e:  # noqa: BLE001 - one record must not abort the step
-        logger.warning(
-            "OBSERV equipment.image_vision_error file=%s err=%s status=warn",
-            f.name,
-            type(e).__name__,
+        observe(
+            "equipment",
+            "image_vision_error",
+            status="warn",
+            file=f.name,
+            err=type(e).__name__,
         )
         counts["undecided"] += 1
         return

@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_info, observe_warn  # noqa: E402
 from src.grok_client import BatchModeCollecting
 
 # source_type marker so downstream consumers + validation distinguish CHART-DERIVED (vision-inferred
@@ -124,8 +124,12 @@ def build_chart_parsed_source(
     try:
         text = _render_chart_text(depicted)
         if not text:
-            logger.info(
-                "OBSERV chart_source.skipped chart=%s reason=empty_depicted", chart_id
+            observe(
+                "chart_source",
+                "skipped",
+                status="ok",
+                chart=chart_id,
+                reason="empty_depicted",
             )
             return None
         title = (chart_title or f"Chart {_safe_chart_id(chart_id)}")[:300]
@@ -149,21 +153,26 @@ def build_chart_parsed_source(
                 origin_source_section_id,
             ),
         }
-        logger.info(
-            "OBSERV chart_source.built chart=%s commanders=%d edges=%d origin_event=%s",
-            chart_id,
-            len(_clean_str_list(depicted.get("commanders"))),
-            (
+        observe_info(
+            "chart_source",
+            "built",
+            chart=chart_id,
+            commanders=len(_clean_str_list(depicted.get("commanders"))),
+            edges=(
                 len(depicted.get("command_edges") or [])
                 if isinstance(depicted.get("command_edges"), list)
                 else 0
             ),
-            origin_event_id or "-",
+            origin_event=origin_event_id or "-",
         )
         return parsed
     except Exception as e:  # noqa: BLE001 - adapter must never crash the chart path
-        logger.warning(
-            "OBSERV chart_source.error chart=%s reason=%s", chart_id, str(e)[:120]
+        observe(
+            "chart_source",
+            "error",
+            status="warn",
+            chart=chart_id,
+            reason=str(e)[:120],
         )
         return None
 
@@ -229,14 +238,22 @@ def recycle_chart_as_source(
     the original event. Fail-safe; returns True iff a source was written."""
     try:
         if not isinstance(depicted, dict) or not depicted:
-            logger.info(
-                "OBSERV chart_source.skipped chart=%s reason=no_depicted", chart_id
+            observe(
+                "chart_source",
+                "skipped",
+                status="ok",
+                chart=chart_id,
+                reason="no_depicted",
             )
             return False
         md = render_chart_markdown(chart_title, depicted, source_url=source_url)
         if not md:
-            logger.info(
-                "OBSERV chart_source.skipped chart=%s reason=empty_depicted", chart_id
+            observe(
+                "chart_source",
+                "skipped",
+                status="ok",
+                chart=chart_id,
+                reason="empty_depicted",
             )
             return False
         safe_id = _safe_chart_id(chart_id)
@@ -253,18 +270,23 @@ def recycle_chart_as_source(
             encoding="utf-8",
         )
         base.joinpath(f"chart-{safe_id}a-content.md").write_text(md, encoding="utf-8")
-        logger.info(
-            "OBSERV chart_source.recycled chart=%s source=contentrepository/chart-%s/ "
-            "origin_event=%s origin_section=%s (re-enters Phase 1->2->3)",
-            chart_id,
-            safe_id,
-            origin_event_id or "-",
-            origin_source_section_id or "-",
+        observe_info(
+            "chart_source",
+            "recycled",
+            chart=chart_id,
+            source=f"contentrepository/chart-{safe_id}/",
+            origin_event=origin_event_id or "-",
+            origin_section=origin_source_section_id or "-",
+            note="re-enters Phase 1->2->3",
         )
         return True
     except Exception as e:  # noqa: BLE001 - recycle must never crash the caller
-        logger.warning(
-            "OBSERV chart_source.error chart=%s reason=%s", chart_id, str(e)[:120]
+        observe(
+            "chart_source",
+            "error",
+            status="warn",
+            chart=chart_id,
+            reason=str(e)[:120],
         )
         return False
 
@@ -288,8 +310,11 @@ def _chart_vision_read(
             prompt=prompt, image_base64=b64, cache_type="default"
         )
         if not isinstance(result, dict) or not result.get("is_relevant"):
-            logger.info(
-                "OBSERV chart_source.vision_rejected title=%s", (title or "")[:60]
+            observe(
+                "chart_source",
+                "vision_rejected",
+                status="ok",
+                title=(title or "")[:60],
             )
             return {}
         depicted = result.get("depicted")
@@ -317,7 +342,7 @@ def _resolve_origin_ulids(fetch_event: Dict[str, Any], out: Optional[Path]) -> t
         if book:
             section_id = _build_book_section_index(out).get(book.strip().lower(), "")
     except Exception as e:  # noqa: BLE001
-        logger.debug("OBSERV chart_source.origin_unresolved reason=%s", str(e)[:120])
+        logger.debug("chart_source origin_unresolved reason=%s", str(e)[:120])
     return (event_id, section_id)
 
 

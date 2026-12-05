@@ -88,11 +88,14 @@ def _discover_edges() -> List[Tuple[str, str, str, bool]]:
             # A schema that won't load means EVERY cross-reference into/out of that entity goes
             # un-audited — the pass would report "clean" while structurally blind to a whole
             # entity. Surface it loudly (never a silent edge-map gap).
-            logger.warning(
-                "OBSERV referential.edge_discovery_skipped entity=%s reason=%s status=warn "
-                "(edges for this entity NOT audited)",
-                spec.name,
-                type(e).__name__,
+            observe(
+                "referential",
+                "edge_discovery_skipped",
+                status="warn",
+                entity=spec.name,
+                reason=type(e).__name__,
+                note="edges for this entity NOT audited: fix its schema file, then re-run "
+                "the audit",
             )
             continue
         own_pk = spec.required_id
@@ -159,21 +162,26 @@ def _iter_records(storage: Any, entity_dir: str):
             data = storage.read_json(rel)
         except Exception as e:  # noqa: BLE001
             skipped += 1
-            logger.warning(
-                "OBSERV referential.record_unreadable dir=%s file=%s reason=%s status=warn "
-                "(not audited; PK set / referrer edges incomplete)",
-                entity_dir,
-                name,
-                type(e).__name__,
+            observe(
+                "referential",
+                "record_unreadable",
+                status="warn",
+                dir=entity_dir,
+                file=name,
+                reason=type(e).__name__,
+                note="not audited; PK set / referrer edges incomplete: repair or restore "
+                "the file, then re-run the audit",
             )
             continue
         if isinstance(data, dict):
             yield rel, data
     if skipped:
-        logger.warning(
-            "OBSERV referential.records_skipped dir=%s dropped=%d status=warn",
-            entity_dir,
-            skipped,
+        observe(
+            "referential",
+            "records_skipped",
+            status="warn",
+            dir=entity_dir,
+            dropped=skipped,
         )
 
 
@@ -228,20 +236,25 @@ def _add_event_pks(
             data = storage.read_json(rel)
         except Exception as e:  # noqa: BLE001
             skipped += 1
-            logger.warning(
-                "OBSERV referential.event_file_unreadable file=%s reason=%s status=warn "
-                "(events PK set incomplete; event refs may read as false danglers)",
-                rel.rsplit("/", 1)[-1],
-                type(e).__name__,
+            observe(
+                "referential",
+                "event_file_unreadable",
+                status="warn",
+                file=rel.rsplit("/", 1)[-1],
+                reason=type(e).__name__,
+                note="events PK set incomplete (event refs may read as false danglers): "
+                "repair or restore the file, then re-run the audit",
             )
             continue
         _collect_event_pks(data, sets)
         if by_book is not None:
             _collect_event_pks(data, {"events": by_book[_event_file_book(rel)]})
     if skipped:
-        logger.warning(
-            "OBSERV referential.event_files_skipped dropped=%d status=warn",
-            skipped,
+        observe(
+            "referential",
+            "event_files_skipped",
+            status="warn",
+            dropped=skipped,
         )
 
 
@@ -367,7 +380,7 @@ def _resolve_edge(
 
 
 from src.utils.entity_records import SUBEVENT_FIELDS as _SUBEVENT_FIELDS  # noqa: E402
-from src.utils.observe import observe_error, observe_warn_counted  # noqa: E402
+from src.utils.observe import observe, observe_error, observe_warn_counted  # noqa: E402
 from src.utils.text_utils import collapse_text  # noqa: E402
 
 # Registry entities whose records carry event_mentions with a sub-event reference that can go stale
@@ -603,12 +616,13 @@ def _log_repaired(repaired: int, old_ids: List[str]) -> int:
     """OBSERV line with the blanked ids (provenance: the old value is otherwise lost), capped."""
     if repaired:
         shown = [collapse_text(i, 40) for i in old_ids[:_MAX_LOGGED_IDS]]
-        logger.info(
-            "OBSERV referential.subevent_repair repaired=%d old_ids=%s%s (stale sub-event refs "
-            "down-bound to their resolving parent EventID)",
-            repaired,
-            shown,
-            " +more" if len(old_ids) > _MAX_LOGGED_IDS else "",
+        observe(
+            "referential",
+            "subevent_repair",
+            status="ok",
+            repaired=repaired,
+            old_ids=str(shown) + (" +more" if len(old_ids) > _MAX_LOGGED_IDS else ""),
+            note="stale sub-event refs down-bound to their resolving parent EventID",
         )
     return repaired
 
@@ -653,21 +667,24 @@ def _split_stale(
 def _log_stale(current: Dict[str, int], others: Dict[str, int], book: str) -> None:
     """Current book's stale refs are actionable (warn, alerted); other books' are INFO only."""
     if current:
-        logger.warning(
-            "OBSERV referential.stale_subevents book=%s total=%d by_entity=%s status=warn "
-            "(re-run Phase 2/3 for the book, or BOOK_NAME=%s local repair)",
-            book,
-            sum(current.values()),
-            current,
-            book,
+        observe(
+            "referential",
+            "stale_subevents",
+            status="warn",
+            book=book,
+            total=sum(current.values()),
+            by_entity=current,
+            note=f"re-run Phase 2/3 for the book, or BOOK_NAME={book} local repair",
         )
     if others:
-        logger.info(
-            "OBSERV referential.stale_subevents_other_books books=%d total=%d top=%s "
-            "(not this book's; the corpus audit / that book's own phase reports them)",
-            len(others),
-            sum(others.values()),
-            sorted(others.items(), key=lambda kv: -kv[1])[:_MAX_LOGGED_IDS],
+        observe(
+            "referential",
+            "stale_subevents_other_books",
+            status="ok",
+            books=len(others),
+            total=sum(others.values()),
+            top=sorted(others.items(), key=lambda kv: -kv[1])[:_MAX_LOGGED_IDS],
+            note="not this book's; the corpus audit / that book's own phase reports them",
         )
 
 
@@ -693,15 +710,20 @@ def _log_audit(report: Dict[str, Any]) -> int:
     # above guard the not-measured case), so total==0 here is a genuine clean result, not a benign
     # false-zero; total>0 is a real integrity anomaly a human must resolve.
     if total:
-        logger.warning(
-            "OBSERV referential.audit total_dangling=%d edges=%d status=warn",
-            total,
-            len(report["edges"]),
+        observe(
+            "referential",
+            "audit",
+            status="warn",
+            total_dangling=total,
+            edges=len(report["edges"]),
         )
     else:
-        logger.info(
-            "OBSERV referential.audit total_dangling=0 edges=%d status=ok",
-            len(report["edges"]),
+        observe(
+            "referential",
+            "audit",
+            status="ok",
+            total_dangling="0",
+            edges=len(report["edges"]),
         )
     for edge in report["edges"]:
         if edge["dangling"]:

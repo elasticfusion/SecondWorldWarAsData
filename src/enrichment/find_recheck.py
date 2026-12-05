@@ -40,7 +40,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from src.utils.clock import utc_iso_from_epoch
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -382,13 +382,17 @@ def _compare(
     try:
         new_sha = find_pages.text_sha256(html)
     except PageTooComplex as e:
-        logger.warning(
-            "OBSERV find_recheck.page_too_complex fetch_event_id=%s why=%s status=warn - the "
-            "page could not be compared (too large or too slow to strip), so a change would go "
-            "unseen; it is tried again after the interval. Many of these: check html_safety's "
-            "limits against these pages",
-            clean_for_log(fid, 40),
-            clean_for_log(e, 120),
+        observe(
+            "find_recheck",
+            "page_too_complex",
+            status="warn",
+            fetch_event_id=clean_for_log(fid, 40),
+            why=clean_for_log(e, 120),
+            note=(
+                "the page could not be compared (too large or too slow to strip), so"
+                " a change would go unseen; it is tried again after the interval. "
+                "Many of these: check html_safety's limits against these pages"
+            ),
         )
         _save(fid, _retry(event, state, now, later, "page too complex to compare"))
         return RETRY
@@ -405,14 +409,21 @@ def _compare(
         _save(fid, _retry(event, state, now, backoff, "change not kept or queued"))
         return FAILED
     _save(fid, _record(event, state, CHANGED, now, None, **queued))
-    logger.info(
-        "OBSERV find_recheck.changed fetch_event_id=%s provider=%s - the approved page changed; "
-        "the new version is queued for review (recheck_of=%s)",
-        clean_for_log(fid, 40),
-        clean_for_log(event.get("provider"), 40),
-        clean_for_log(fid, 40),
+    observe(
+        "find_recheck",
+        "changed",
+        status="ok",
+        fetch_event_id=clean_for_log(fid, 40),
+        provider=clean_for_log(event.get("provider"), 40),
+        recheck_of=clean_for_log(fid, 40),
+        note="the approved page changed; the new version is queued for review",
     )
     return CHANGED
+
+
+def _count_fields(counts: Any) -> Dict[str, Any]:
+    """The per-outcome counts as observe fields (outcome names are fixed module constants)."""
+    return {str(k): v for k, v in counts.items()}
 
 
 def run(config: Optional[Dict[str, Any]] = None, now: Optional[float] = None) -> int:
@@ -425,11 +436,16 @@ def run(config: Optional[Dict[str, Any]] = None, now: Optional[float] = None) ->
     now = time.time() if now is None else now
     events, errors = fetch_review.load_events()
     if errors:
-        logger.warning(
-            "OBSERV find_recheck.load_errors errors=%d status=warn - some find events could not "
-            "be read, so they are not re-checked this run. Check the api-cache table scan "
-            "(fetch_review.load_events) and the unreadable records",
-            errors,
+        observe(
+            "find_recheck",
+            "load_errors",
+            status="warn",
+            errors=errors,
+            note=(
+                "some find events could not be read, so they are not re-checked this"
+                " run. Check the api-cache table scan (fetch_review.load_events) and"
+                " the unreadable records"
+            ),
         )
     due = due_finds(events, now, interval_days)
     counts: Dict[str, int] = {k: 0 for k in _OUTCOMES}
@@ -457,18 +473,19 @@ def run(config: Optional[Dict[str, Any]] = None, now: Optional[float] = None) ->
                 "traceback logged just before this line",
             )
     checked = sum(counts.values()) - counts[FAILED]
-    logger.log(
-        logging.WARNING if counts[FAILED] else logging.INFO,
-        "OBSERV find_recheck.summary due=%d checked=%d %s left=%d%s",
-        len(due),
-        checked,
-        " ".join(f"{k}={v}" for k, v in counts.items()),
-        max(0, len(due) - max_per_run),
-        (
-            " status=warn - some finds could not be re-checked (see the errors above); they "
-            "are tried again next run"
+    observe(
+        "find_recheck",
+        "summary",
+        status="warn" if counts[FAILED] else "ok",
+        due=len(due),
+        checked=checked,
+        left=max(0, len(due) - max_per_run),
+        note=(
+            "some finds could not be re-checked (see the errors above); they are tried again "
+            "next run"
             if counts[FAILED]
             else ""
         ),
+        **_count_fields(counts),
     )
     return checked

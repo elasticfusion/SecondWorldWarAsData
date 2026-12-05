@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import unquote, urlparse
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +49,15 @@ def _config(config: Optional[dict]) -> Optional[dict]:
 
         return load_config() or {}
     except Exception as e:  # noqa: BLE001 - no config: nothing trusted (the safe side)
-        logger.warning(
-            "OBSERV link_policy.config_unreadable err=%s status=warn - nothing is trusted "
-            "and links use the default limits until config.yaml can be read",
-            type(e).__name__,
+        observe(
+            "link_policy",
+            "config_unreadable",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "nothing is trusted and links use the default limits until "
+                "config.yaml can be read"
+            ),
         )
         return None
 
@@ -90,9 +96,14 @@ def trusted_sources(config: Optional[dict] = None) -> Tuple[TrustedSource, ...]:
         if loaded is None:
             return ()
         if "trusted_sources" not in loaded:
-            logger.warning(
-                "OBSERV link_policy.not_configured status=warn - config.yaml has no "
-                "trusted_sources, so nothing is trusted: copy the block from config.yaml.example"
+            observe(
+                "link_policy",
+                "not_configured",
+                status="warn",
+                note=(
+                    "config.yaml has no trusted_sources, so nothing is trusted: copy"
+                    " the block from config.yaml.example"
+                ),
             )
         _loaded["sources"] = _parse_sources(loaded)
     return _loaded["sources"]
@@ -108,10 +119,15 @@ def _parse_sources(config: dict) -> Tuple[TrustedSource, ...]:
     for item in config.get("trusted_sources") or []:
         src = _parse_source(item)
         if src is None:
-            logger.warning(
-                "OBSERV link_policy.trusted_source_invalid entry=%s status=warn - skipped; fix "
-                "trusted_sources in config.yaml (name + match: host/path)",
-                str(item)[:120],
+            observe(
+                "link_policy",
+                "trusted_source_invalid",
+                status="warn",
+                entry=str(item)[:120],
+                note=(
+                    "skipped; fix trusted_sources in config.yaml (name + match: "
+                    "host/path)"
+                ),
             )
             continue
         out.append(src)
@@ -216,16 +232,15 @@ def follow_limits(scope: str, config: Optional[dict] = None) -> Dict[str, int]:
         v = raw.get(key, DEFAULT_FOLLOW[key])
         ok = isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= ceiling
         if not ok:
-            logger.warning(
-                "OBSERV link_policy.follow_invalid scope=%s key=%s value=%r status=warn - "
-                "using %d; set links.follow.%s.%s to a whole number 0-%d in config.yaml",
-                scope,
-                key,
-                str(v)[:20],
-                DEFAULT_FOLLOW[key],
-                scope,
-                key,
-                ceiling,
+            observe(
+                "link_policy",
+                "follow_invalid",
+                status="warn",
+                follow_scope=scope,
+                follow_key=key,
+                value=str(v)[:20],
+                note=f"using {DEFAULT_FOLLOW[key]}; set links.follow.{scope}.{key} to a "
+                f"whole number 0-{ceiling} in config.yaml",
             )
         out[key] = v if ok else DEFAULT_FOLLOW[key]
     return out
@@ -238,9 +253,11 @@ def log_policy(config: Optional[dict] = None) -> None:
     trusted = ",".join(
         f"{s.name}:{'+'.join(h + p for h, p in s.matches)}" for s in sources
     )
-    logger.info(
-        "OBSERV link_policy.loaded trusted=%r same_domain=%s external=%s status=ok",
-        trusted or "none",
-        follow_limits(SAME_DOMAIN, config),
-        follow_limits(EXTERNAL, config),
+    observe(
+        "link_policy",
+        "loaded",
+        status="ok",
+        trusted=trusted or "none",
+        same_domain=follow_limits(SAME_DOMAIN, config),
+        external=follow_limits(EXTERNAL, config),
     )

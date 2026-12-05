@@ -31,7 +31,7 @@ from typing import Any, Dict, Optional
 
 from src.utils.config import get_aws_region
 from src.utils.hashing import sha256_hex, sha256_tagged
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -206,11 +206,16 @@ def keep(
     if not body or not url_path:
         return {"page_kept": False}
     if len(body) > _MAX_BYTES:
-        logger.warning(
-            "OBSERV find_pages.oversized bytes=%d cap=%d status=warn - the page is not kept; its "
-            "find is queued without it. Raise find_pages._MAX_BYTES if such pages are wanted",
-            len(body),
-            _MAX_BYTES,
+        observe(
+            "find_pages",
+            "oversized",
+            status="warn",
+            bytes=len(body),
+            cap=_MAX_BYTES,
+            note=(
+                "the page is not kept; its find is queued without it. Raise "
+                "find_pages._MAX_BYTES if such pages are wanted"
+            ),
         )
         return {"page_kept": False}
     fields = _page_fields(body, provenance or {})
@@ -231,12 +236,14 @@ def keep(
         _with_retry(
             "pointer", lambda: store.write_json(url_path, {"url": url, **fields})
         )
-    logger.info(
-        "OBSERV find_pages.kept bytes=%d fetched_bytes=%d source=%s %s",
-        len(body),
-        len(html.encode("utf-8", errors="replace")),
-        fields["page_retrieved_from"],
-        sha[:20],
+    observe(
+        "find_pages",
+        "kept",
+        status="ok",
+        bytes=len(body),
+        fetched_bytes=len(html.encode("utf-8", errors="replace")),
+        source=fields["page_retrieved_from"],
+        sha=sha[:20],
     )
     return {**fields, "page_kept": True}
 
@@ -271,7 +278,12 @@ def lookup(url: str) -> Dict[str, Any]:
             if _page_path(str(fields.get("page_sha256") or "")):
                 return {**fields, "page_kept": True}
     except Exception as e:  # noqa: BLE001 - no page: the caller says so
-        logger.warning("OBSERV find_pages.pointer_unreadable err=%s", type(e).__name__)
+        observe(
+            "find_pages",
+            "pointer_unreadable",
+            status="warn",
+            err=type(e).__name__,
+        )
     return {"page_kept": False}
 
 
@@ -302,13 +314,17 @@ def kept(url: str) -> Dict[str, Any]:
         return found
     from src.utils.find_queue import clean_for_log
 
-    logger.warning(
-        "OBSERV find_pages.not_kept url=%s status=warn - a cached page summary has no kept page "
-        "(cached "
-        "before pages were kept, or its write failed): the find is queued without the page, and its "
-        "approval would give Phase 0 only the URL and summary. Reject it if the page matters; the "
-        "URL is fetched again after its summary expires",
-        clean_for_log(url),
+    observe(
+        "find_pages",
+        "not_kept",
+        status="warn",
+        url=clean_for_log(url),
+        note=(
+            "a cached page summary has no kept page (cached before pages were kept, "
+            "or its write failed): the find is queued without the page, and its "
+            "approval would give Phase 0 only the URL and summary. Reject it if the "
+            "page matters; the URL is fetched again after its summary expires"
+        ),
     )
     return {"page_kept": False}
 

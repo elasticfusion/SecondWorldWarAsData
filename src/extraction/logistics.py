@@ -21,7 +21,13 @@ from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
 logger = logging.getLogger(__name__)
 
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
+from src.utils.observe import (  # noqa: E402
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+    observe,
+)
+from src.utils.observe import observe_info
 
 
 # Pydantic models
@@ -248,11 +254,13 @@ def _build_entity_index(
         _index_one_file(json_file, id_field, name_field, nested_path, index)
 
     if not index:
-        logger.info(
-            "OBSERV logistics.entity_index_empty entity=%s name_field=%s nested=%s",
-            entity_type,
-            name_field,
-            nested_path or "-",
+        observe(
+            "logistics",
+            "entity_index_empty",
+            status="ok",
+            entity=entity_type,
+            name_field=name_field,
+            nested=(nested_path or "-"),
         )
     return index
 
@@ -383,8 +391,13 @@ Return empty logistics arrays for sub-events with no issues."""
     ) as e:  # noqa: BLE001 - never call the API with an unrendered prompt
         # A prompt-build failure (template drift / missing var) must NOT fall through to the API
         # with the raw unrendered f-string (which yields garbage/empty that reads as "0 logistics").
-        logger.error(
-            "OBSERV logistics.prompt_build_failed -> returning {} (no API call): %s", e
+        observe_error(
+            "logistics",
+            "prompt_build_failed",
+            err=type(e).__name__,
+            detail=str(e)[:120],
+            note="returning {} with no API call; the logistics prompt template is broken "
+            "(drift or a missing variable): fix it and re-run logistics",
         )
         return {}
 
@@ -441,11 +454,13 @@ def _parse_logistics_response(
     # when dropped>0. Control flow unchanged; fail-safe (never raises).
     dropped = received - kept
     if dropped > 0:
-        logger.warning(
-            "OBSERV logistics.items_dropped dropped=%d received=%d kept=%d",
-            dropped,
-            received,
-            kept,
+        observe(
+            "logistics",
+            "items_dropped",
+            status="warn",
+            dropped=dropped,
+            received=received,
+            kept=kept,
         )
     return result
 
@@ -714,20 +729,19 @@ def _build_weather_impact(
             len(nd) >= 4
             and re.search(rf"(?<![a-z0-9]){re.escape(nd)}(?![a-z0-9])", target)
         ):
-            logger.info(
-                "OBSERV logistics.weather_linked weather_id=%s desc=%r",
-                weather_id,
-                nd[:40],
+            observe_info(
+                "logistics", "weather_linked", weather_id=weather_id, desc=nd[:40]
             )
             return {
                 "WeatherID": weather_id,
                 "impact_description": weather_desc,
                 "severity": severity,
             }
-    logger.info(
-        "OBSERV logistics.weather_unmatched desc=%r candidates=%d",
-        target[:40],
-        len(weather_index),
+    observe_info(
+        "logistics",
+        "weather_unmatched",
+        desc=target[:40],
+        candidates=len(weather_index),
     )
     return None
 
@@ -929,9 +943,11 @@ def _save_extraction(
         filename = _safe_entity_filename(proposed, data["LogisticsID"])
         target = _contained_entity_path(logistics_dir, filename)
         if target is None:
-            logger.warning(
-                "OBSERV logistics.filename_contained_fallback id=%s",
-                data["LogisticsID"],
+            observe(
+                "logistics",
+                "filename_contained_fallback",
+                status="warn",
+                id=data["LogisticsID"],
             )
             filename = f"{data['LogisticsID']}.json"
             target = logistics_dir / filename
@@ -1110,11 +1126,13 @@ def _rebuild_index(logistics_dir: Path) -> None:
         # index entry, so only the last survived -> the rest were unreachable via the index.
         key = f.stem
         if key in index:
-            logger.warning(
-                "OBSERV logistics.index_key_collision key=%s existing=%s new=%s",
-                key,
-                index[key],
-                f.name,
+            observe(
+                "logistics",
+                "index_key_collision",
+                status="warn",
+                key=key,
+                existing=index[key],
+                new=f.name,
             )
         index[key] = f.name
     with open(logistics_dir / "index.json", "w", encoding="utf-8") as fh:

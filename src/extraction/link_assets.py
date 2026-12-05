@@ -31,7 +31,7 @@ from src.ingestion.source_metadata import MediaType
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_info, observe_warn  # noqa: E402
 
 # [text](target) — ordinary markdown links. Images (![...]) are handled by the M2/M3 image path, so
 # exclude a leading '!' via a negative lookbehind. target stops at the first ')' or whitespace.
@@ -85,7 +85,9 @@ def _resolve_target(target: str, base_url: str) -> Optional[tuple]:
         t = (target or "").strip()
         if has_url_junk(t):
             # malformed (line break, control character, inner space): rejected, not repaired
-            logger.info("OBSERV link_asset.malformed url=%r status=skipped", t[:200])
+            observe_info(
+                "link_asset", "malformed", url=ascii(t[:200]), outcome="skipped"
+            )
             return None
         if not t or t.startswith(("mailto:", "javascript:", "tel:")):
             return None
@@ -214,18 +216,19 @@ def enqueue_doc_links(
     if pending:
         # batch rounds: the summary is not final (queued links are neither enqueued nor dropped)
         pending.raise_if_queued()
-    logger.info(
-        "OBSERV link_asset.summary book=%s links=%d enqueued=%d already_queued=%d dropped=%d "
-        "undecided=%d failed=%d anchors=%d in_corpus=%d",
-        book,
-        summary["links"],
-        summary["enqueued"],
-        summary["already_queued"],
-        summary["dropped"],
-        summary["undecided"],
-        summary["failed"],
-        summary["anchors"],
-        summary["in_corpus"],
+    observe(
+        "link_asset",
+        "summary",
+        status="ok",
+        book=book,
+        links=summary["links"],
+        enqueued=summary["enqueued"],
+        already_queued=summary["already_queued"],
+        dropped=summary["dropped"],
+        undecided=summary["undecided"],
+        failed=summary["failed"],
+        anchors=summary["anchors"],
+        in_corpus=summary["in_corpus"],
     )
     return summary
 
@@ -272,7 +275,7 @@ def _handle_link(
         return
     if not enqueue:
         summary["dropped"] += 1
-        logger.info("OBSERV link_asset.dropped verdict=%s url=%r", verdict, la.url)
+        observe_info("link_asset", "dropped", verdict=verdict, url=la.url)
         return
     _enqueue_one(la, book, base_url, verdict, source_section_id, summary)
 
@@ -349,13 +352,14 @@ def _enqueue_one(
             summary["already_queued"] += 1
             return
         summary["enqueued"] += 1
-        logger.info(
-            "OBSERV link_asset.enqueued media=%s verdict=%s source_url=%r source_section=%s url=%r",
-            la.media_type,
-            verdict,
-            source_url,
-            source_section_id or "-",
-            la.url,
+        observe_info(
+            "link_asset",
+            "enqueued",
+            media=la.media_type,
+            verdict=verdict,
+            source_url=source_url,
+            source_section=source_section_id or "-",
+            url=la.url,
         )
     except Exception as e:  # noqa: BLE001
         observe_warn("link_asset", "error", url=la.url, reason=str(e)[:120])

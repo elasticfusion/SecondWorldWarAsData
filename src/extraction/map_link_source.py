@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_warn  # noqa: E402
 from src.grok_client import BatchModeCollecting, book_scope
 from src.utils.batch_pending import Pending
 
@@ -147,13 +147,15 @@ def read_in_doc_maps(
                     book,
                     summary,
                 )
-    logger.info(
-        "OBSERV map_link.summary links=%d read=%d depicted=%d already=%d skipped=%d",
-        summary["links"],
-        summary["read"],
-        summary["depicted"],
-        summary["already"],
-        summary["skipped"],
+    observe(
+        "map_link",
+        "summary",
+        status="ok",
+        links=summary["links"],
+        read=summary["read"],
+        depicted=summary["depicted"],
+        already=summary["already"],
+        skipped=summary["skipped"],
     )
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return summary
@@ -257,7 +259,13 @@ def _readable(url: str, figure: bool, how: "_MapRead", summary: Dict[str, int]) 
     cleaned = url if figure else (_ssrf_safe_image_url(url) or "")
     if cleaned and (figure or _host_allowed(cleaned, how.allowed_hosts)):
         return cleaned
-    logger.info("OBSERV map_link.skipped url=%s reason=ssrf_or_host", url[:120])
+    observe(
+        "map_link",
+        "skipped",
+        status="ok",
+        url=url[:120],
+        reason="ssrf_or_host",
+    )
     summary["skipped"] += 1
     return ""
 
@@ -393,11 +401,13 @@ def _store_answer(
     summary["read"] += 1
     if verdict == map_depicted.DEPICTED:
         summary["depicted"] += 1
-    logger.info(
-        "OBSERV map_link.read map=%s verdict=%s url=%s",
-        map_file.stem,
-        verdict,
-        image_url[:120],
+    observe(
+        "map_link",
+        "read",
+        status="ok",
+        map=map_file.stem,
+        verdict=verdict,
+        url=image_url[:120],
     )
 
 
@@ -446,12 +456,13 @@ def persist_map_entities(
             _save_url_index(index_path, url_index, saved)
             saved = dict(url_index)
     _save_url_index(index_path, url_index, saved)
-    logger.info(
-        "OBSERV maps.persist_summary created=%d existing=%d skipped=%d status=%s",
-        counts["created"],
-        counts["existing"],
-        counts["skipped"],
-        "warn" if counts["skipped"] else "ok",
+    observe(
+        "maps",
+        "persist_summary",
+        status=("warn" if counts["skipped"] else "ok"),
+        created=counts["created"],
+        existing=counts["existing"],
+        skipped=counts["skipped"],
     )
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return counts
@@ -667,10 +678,12 @@ def _link_persisted_map(
     try:
         rec = _json.loads(map_file.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001 - never block the phase on a link read
-        logger.warning(
-            "OBSERV maps.link_read_failed file=%s reason=%s status=warn",
-            map_file.name,
-            type(e).__name__,
+        observe(
+            "maps",
+            "link_read_failed",
+            status="warn",
+            file=map_file.name,
+            reason=type(e).__name__,
         )
         return
     snapshot = copy.deepcopy(rec)

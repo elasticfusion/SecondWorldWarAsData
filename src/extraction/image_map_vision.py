@@ -33,7 +33,7 @@ from src.extraction.media_classify import (
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe_warn
+from src.utils.observe import observe, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -263,10 +263,12 @@ def _resolve_file(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - one image must not abort the step
-        logger.warning(
-            "OBSERV images.map_vision_error image=%s err=%s status=warn",
-            f.name,
-            type(e).__name__,
+        observe(
+            "images",
+            "map_vision_error",
+            status="warn",
+            image=f.name,
+            err=type(e).__name__,
         )
         return "undecided"
     # Every outcome changes the record (verdict, attempt counter, needs_review) — persist it so
@@ -276,10 +278,12 @@ def _resolve_file(
     if not persist_delta(f, snapshot, rec, f.parent.name):
         # The guarded write was refused: the verdict did not persist — count it as undecided so
         # the end-of-step alert fires (it would otherwise be re-asked silently next run).
-        logger.warning(
-            "OBSERV images.map_vision_write_refused image=%s outcome=%s status=warn",
-            f.name,
-            outcome,
+        observe(
+            "images",
+            "map_vision_write_refused",
+            status="warn",
+            image=f.name,
+            outcome=outcome,
         )
         return "undecided"
     return outcome
@@ -319,18 +323,18 @@ _ALERTS = {
 
 def _report(counts: Dict[str, int]) -> None:
     bad = any(counts[k] for k in _ALERTS)
-    logger.info(
-        "OBSERV images.map_vision pending=%d map=%d not_map=%d undecided=%d needs_human=%d "
-        "persist_failed=%d unreadable=%d host_unavailable=%d status=%s",
-        counts["pending"],
-        counts["map"],
-        counts["not_map"],
-        counts["undecided"],
-        counts["needs_human"],
-        counts["persist_failed"],
-        counts["unreadable"],
-        counts["host_unavailable"],
-        "warn" if bad else "ok",
+    observe(
+        "images",
+        "map_vision",
+        status=("warn" if bad else "ok"),
+        pending=counts["pending"],
+        map=counts["map"],
+        not_map=counts["not_map"],
+        undecided=counts["undecided"],
+        needs_human=counts["needs_human"],
+        persist_failed=counts["persist_failed"],
+        unreadable=counts["unreadable"],
+        host_unavailable=counts["host_unavailable"],
     )
     for key, (event, note) in _ALERTS.items():
         if counts[key]:

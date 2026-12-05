@@ -24,6 +24,7 @@ from src.utils.aws_clients import (
     get_dynamo_table,
     get_s3,
 )
+from src.utils.observe import observe
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -193,17 +194,22 @@ def _hold_grok_work_if_credit_low(table, candidates: list) -> list:
             return candidates
         credit_hold.alert_held(table, usd, floor, f"dispatcher: {len(grok)} doc(s)")
     except Exception as e:  # noqa: BLE001 - the gate only saves cost
-        logger.warning(
-            "OBSERV credit.dispatch_gate_failed err=%s status=warn - dispatching anyway; the "
-            "tasks' own preflight decides",
-            type(e).__name__,
+        observe(
+            "credit",
+            "dispatch_gate_failed",
+            status="warn",
+            err=type(e).__name__,
+            note="dispatching anyway; the tasks' own preflight decides",
         )
         return candidates
-    logger.info(
-        "OBSERV credit.dispatch_held docs=%d usd=%.2f floor=%.2f status=ok - left READY",
-        len(grok),
-        usd,
-        floor,
+    observe(
+        "credit",
+        "dispatch_held",
+        status="ok",
+        docs=len(grok),
+        usd=round(usd, 2),
+        floor=round(floor, 2),
+        note="left READY",
     )
     return rest
 

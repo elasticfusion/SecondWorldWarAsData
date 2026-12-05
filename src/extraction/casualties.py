@@ -23,7 +23,13 @@ from src.json_schemas import CASUALTY_ITEM_SCHEMA
 from src.utils.entity_records import is_record_file
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +120,7 @@ def extract_casualties(
     batch_results = reconcile_echoed_keys(
         [se.get("Sub-eventID") for se in sub_events], batch_results, "casualties"
     )
+    build_failed = 0
     for sub_event in sub_events:
         sub_event_id = sub_event.get("Sub-eventID")
         casualties_data = batch_results.get(sub_event_id, [])
@@ -137,7 +144,17 @@ def extract_casualties(
                 )
                 casualties.append(casualty)
             except Exception as e:
+                build_failed += 1
                 _observe_build_failed(chapter, sub_event_id, casualty_data, e)
+    if build_failed:
+        observe_error(
+            "casualties",
+            "build_failed_summary",
+            event_id=event_id,
+            dropped=build_failed,
+            note="these casualties were dropped (see the casualties.build_failed lines); fix "
+            "the cause and re-run casualties for the chapter",
+        )
 
     # Save casualties: each statement once
     unsaved = _save_new(casualties, casualties_dir)
@@ -299,10 +316,12 @@ def _existing_statements(casualties_dir: Path) -> set:
         try:
             keys.add(_casualty_statement(json.loads(f.read_text(encoding="utf-8"))))
         except (OSError, ValueError, AttributeError) as e:
-            logger.warning(
-                "OBSERV casualties.unreadable_record file=%s err=%s: not deduplicated against",
-                f.name,
-                type(e).__name__,
+            observe_warn(
+                "casualties",
+                "unreadable_record",
+                file=f.name,
+                err=type(e).__name__,
+                note="not deduplicated against this record; repair or remove the file",
             )
     return keys
 
@@ -484,9 +503,11 @@ def _call_and_parse_casualties(
             # Do NOT retry a truncation in-place or swallow it to {} — propagate to
             # extract_with_chunk_halving, which recovers by recursively halving the chunk (#488).
             # Swallowing here dropped the WHOLE chunk silently.
-            logger.warning(
-                "OBSERV casualties.truncated -> propagating to chunk halver (attempt %d)",
-                attempt + 1,
+            observe_warn(
+                "casualties",
+                "truncated",
+                attempt=attempt + 1,
+                note="propagating to the chunk halver",
             )
             raise
         except GrokIdentityError:
@@ -769,16 +790,24 @@ def _observe_build_failed(
 ) -> None:
     """One casualty that could not be built: dropped, said with what identifies it."""
     data = casualty_data if isinstance(casualty_data, dict) else {}
-    logger.error(
-        "OBSERV casualties.build_failed chapter=%s sub_event=%s type=%s quote=%r reason=%s: "
-        "%s - this casualty is dropped (fix the cause and re-run casualties for the chapter)",
+    logger.warning(
+        "casualty build failed chapter=%s sub_event=%s (traceback follows)",
         chapter,
         sub_event_id,
-        str(data.get("type") or "")[:40],
-        str(data.get("original_text") or "")[:80],
-        type(error).__name__,
-        error,
-        exc_info=True,
+        exc_info=error,
+    )
+    observe_warn_counted(
+        "casualties",
+        "build_failed",
+        key=(type(error).__name__,),
+        chapter=chapter,
+        sub_event=sub_event_id,
+        type=str(data.get("type") or "")[:40],
+        quote=str(data.get("original_text") or "")[:80],
+        reason=type(error).__name__,
+        error=str(error)[:120],
+        note="this casualty is dropped (the event summary raises one alert); fix the cause "
+        "and re-run casualties for the chapter",
     )
 
 
@@ -804,10 +833,12 @@ def _resolve_impacted_entities(
         if isinstance(value, list):
             casualty[field] = resolver(value)
         elif value is not None:  # a null answer is "none"; another shape is malformed
-            logger.info(
-                "OBSERV casualties.field_malformed field=%s shape=%s: ignored",
-                field,
-                type(value).__name__,
+            observe_info(
+                "casualties",
+                "field_malformed",
+                field=field,
+                shape=type(value).__name__,
+                note="ignored",
             )
 
 
@@ -1251,11 +1282,12 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> bool:
     raw_type = str(casualty.get("type", "") or "").strip().lower()
     casualty_type = raw_type if raw_type in _CASUALTY_TYPES else "casualties"
     if casualty_type != raw_type:
-        logger.info(
-            "OBSERV casualties.type_clamped raw=%r -> %s id=%s",
-            raw_type[:40],
-            casualty_type,
-            casualty_id,
+        observe_info(
+            "casualties",
+            "type_clamped",
+            raw=raw_type[:40],
+            clamped_to=casualty_type,
+            id=casualty_id,
         )
 
     from src.extraction.batch_parallel import (
@@ -1267,8 +1299,11 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> bool:
     filename = _safe_entity_filename(proposed, casualty_id)
     filepath = _contained_entity_path(output_dir, filename)
     if filepath is None:
-        logger.warning(
-            "OBSERV casualties.filename_contained_fallback id=%s", casualty_id
+        observe(
+            "casualties",
+            "filename_contained_fallback",
+            status="warn",
+            id=casualty_id,
         )
         filename = f"{casualty_id}.json"
         filepath = output_dir / filename

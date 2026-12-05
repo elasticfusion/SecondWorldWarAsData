@@ -15,7 +15,7 @@ import boto3
 
 from src.utils.record_lock import condition_failed
 from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -190,17 +190,21 @@ def _credit_hold_reply(phase: str, book: str) -> dict:
             return {}
         credit_hold.alert_held(table, usd, floor, f"batch submit {phase} {book}")
     except Exception as e:  # noqa: BLE001 - the gate only saves cost
-        logger.warning(
-            "OBSERV credit.submit_gate_failed err=%s status=warn - starting the submit task; "
-            "its preflight decides",
-            type(e).__name__,
+        observe(
+            "credit",
+            "submit_gate_failed",
+            status="warn",
+            err=type(e).__name__,
+            note="starting the submit task; its preflight decides",
         )
         return {}
-    logger.info(
-        "OBSERV credit.submit_held phase=%s book=%s usd=%.2f status=ok",
-        phase,
-        book,
-        usd,
+    observe(
+        "credit",
+        "submit_held",
+        status="ok",
+        phase=phase,
+        book=book,
+        usd=round(usd, 2),
     )
     return {
         "status": "held",
@@ -348,9 +352,12 @@ def _check_batch_status(api_key: str, batch_id: str, submitted_at: int = 0) -> s
                 submitted_at=int(submitted_at) if submitted_at else None,
             )
         except Exception as stats_err:  # noqa: BLE001
-            logger.warning(
-                "OBSERV batch_stats.write_failed op=poller err=%s",
-                type(stats_err).__name__,
+            observe(
+                "batch_stats",
+                "write_failed",
+                status="warn",
+                op="poller",
+                err=type(stats_err).__name__,
             )
 
         if total > 0 and success + error >= total:
@@ -387,12 +394,14 @@ def _classify_complete_batch(
         return "failed"
     if error > 0:
         err_pct = 100.0 * error / total
-        logger.warning(
-            "OBSERV batch.partial_failure batch=%s error=%d/%d (%.0f%%)",
-            batch_id[:12],
-            error,
-            total,
-            err_pct,
+        observe(
+            "batch",
+            "partial_failure",
+            status="warn",
+            batch=batch_id[:12],
+            error=error,
+            total=total,
+            error_pct=round(err_pct),
         )
         if err_pct >= _PARTIAL_FAILURE_ALERT_PCT:
             _alert_partial_batch_failure(batch_id, success, error, total)
@@ -414,13 +423,16 @@ def _force_complete_if_stuck(
     if age_hours <= 24:
         return None
     missing = max(total - (success + error), 0)
-    logger.warning(
-        "OBSERV batch.force_complete_stuck batch=%s age=%.0fh got=%d/%d missing=%d",
-        batch_id[:12],
-        age_hours,
-        success + error,
-        total,
-        missing,
+    observe(
+        "batch",
+        "force_complete_stuck",
+        status="warn",
+        batch=batch_id[:12],
+        age_h=round(age_hours),
+        got=success + error,
+        total=total,
+        missing=missing,
+        note="the batch is force-completed; the missing results are re-requested",
     )
     if missing > 0:
         _notify(

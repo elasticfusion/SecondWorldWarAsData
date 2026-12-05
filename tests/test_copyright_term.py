@@ -751,7 +751,10 @@ def test_the_rule_replaces_its_own_licence_when_new_facts_arrive(caplog):
     with caplog.at_level("INFO"):
         br._refresh_license(rec)
     assert rec["license"] == cc.PUBLIC_DOMAIN
-    assert "license.changed id=bib_1 from=copyright to=public_domain" in caplog.text
+    assert (
+        "license.changed status=ok id=bib_1 from_=copyright to=public_domain"
+        in caplog.text
+    )
 
 
 @pytest.mark.parametrize(

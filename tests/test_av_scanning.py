@@ -185,7 +185,8 @@ def test_scanner_error_fails_closed():
     s3 = MagicMock()
     s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(s3, "buck", ["c/x.pdf"], scanner)
-    assert "c/x.pdf" in out.quarantined_keys  # unscannable -> quarantined
+    assert "c/x.pdf" in out.unscanned_keys  # unscannable, never "infected"
+    assert out.quarantined_keys == []
     assert out.all_clear is False
     s3.copy_object.assert_called_once()  # moved to quarantine
 
@@ -196,7 +197,7 @@ def test_scanner_raises_fails_closed():
     s3 = MagicMock()
     s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(s3, "buck", ["c/x.pdf"], scanner)
-    assert "c/x.pdf" in out.quarantined_keys
+    assert "c/x.pdf" in out.unscanned_keys
     assert out.all_clear is False
 
 
@@ -208,7 +209,7 @@ def test_unreported_binary_fails_closed():
     s3.head_object.return_value = {"ContentLength": 1, "Metadata": {}}
     out = scan_and_gate(s3, "buck", ["c/a.pdf", "c/b.pdf"], scanner)
     assert "c/a.pdf" in out.clean_keys
-    assert "c/b.pdf" in out.quarantined_keys
+    assert "c/b.pdf" in out.unscanned_keys
 
 
 def test_mixed_batch_partitions_correctly():

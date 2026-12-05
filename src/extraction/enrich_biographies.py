@@ -24,7 +24,12 @@ from src.utils.entity_records import is_record_file, load_record
 from src.utils.find_queue import FindNotStored
 from src.utils.http_pool import BROWSER_HEADERS
 from src.utils.ids import new_ulid
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import (
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -357,10 +362,11 @@ def _grokipedia_query_scan(person_name: str, timeout: int):
         )
         if response.status_code != 200:
             transient = True
-            logger.info(
-                "OBSERV grokipedia.transient status=%d person=%r",
-                response.status_code,
-                person_name[:60],
+            observe_info(
+                "grokipedia",
+                "transient",
+                http_status=response.status_code,
+                person=person_name[:60],
             )
             continue
         from src.enrichment.grokipedia import response_text
@@ -397,11 +403,15 @@ def _grokipedia_article(person_name: str, slug: str, timeout: int):
     url = grokipedia_page_url(slug)
     if url is None:
         # the slug comes from scraped HTML: never splice an unusable value into a URL
-        logger.warning(
-            "OBSERV grokipedia.unclean_slug status=warn person=%r slug=%r (search-result "
-            "markup changed; check src/extraction/enrich_biographies._match_grokipedia_page)",
-            person_name[:60],
-            slug[:80],
+        observe_warn(
+            "grokipedia",
+            "unclean_slug",
+            person=person_name[:60],
+            slug=slug[:80],
+            note=(
+                "search-result markup changed; check "
+                "src/extraction/enrich_biographies._match_grokipedia_page"
+            ),
         )
         return None
     with _bio_cache_lock:
@@ -565,8 +575,11 @@ def _preserve_person_photo(person_name: str, img_url: str) -> Optional[str]:
 
     resp = safe_get(img_url, headers=browser_headers(), timeout=30)
     if resp is None:
-        logger.info(
-            "OBSERV bio.photo_blocked ssrf_or_fetch_fail url=%s", str(img_url)[:120]
+        observe_info(
+            "bio",
+            "photo_blocked",
+            url=str(img_url)[:120],
+            note="ssrf_or_fetch_fail",
         )
         return None
     if resp.status_code != 200 or not resp.content:
@@ -977,7 +990,9 @@ def _fetch_url_content(
 
     live_html, status = fetch_text_safe(url, timeout=timeout, headers=_URL_HEADERS)
     if status is None and live_html is None:
-        logger.info("OBSERV bio.url_blocked ssrf_or_fetch_fail url=%s", str(url)[:120])
+        observe_info(
+            "bio", "url_blocked", url=str(url)[:120], note="ssrf_or_fetch_fail"
+        )
     elif status is not None and status != 200:
         logger.debug("  URL returned %d: %s", status, url)
         live_html = None
@@ -1130,12 +1145,15 @@ _FIND_PROVIDER = "llm-find"
 def _find_not_stored(person_name: str, error: Exception) -> None:
     """The review queue refused a write: the person is left unstamped (not enriched, not
     ``not_found``), so the next run asks again."""
-    logger.warning(
-        "OBSERV enrich_biographies.find_not_stored person=%r err=%s status=warn - left "
-        "unstamped; the next run asks again. Check the task role's DynamoDB access to the "
-        "api-cache table",
-        str(person_name)[:60],
-        str(error)[:120],
+    observe_warn(
+        "enrich_biographies",
+        "find_not_stored",
+        person=str(person_name)[:60],
+        err=str(error)[:120],
+        note=(
+            "left unstamped; the next run asks again. Check the task role's DynamoDB access "
+            "to the api-cache table"
+        ),
     )
 
 
@@ -1883,16 +1901,19 @@ def _resolve_saved_group_path(
     if not created_path.exists():
         # _save_group's write was blocked (schema guard). Do NOT hand back a phantom path —
         # that would make _add_member_to_group open() a nonexistent file and crash linking.
-        logger.warning(
-            "OBSERV group.provisional_create_blocked unit=%r (write not persisted)",
-            unit_name,
+        observe_warn(
+            "group",
+            "provisional_create_blocked",
+            unit=unit_name,
+            note="write not persisted; the schema guard or lock refused it, rerun after fixing the group file",
         )
         return None
-    logger.info(
-        "OBSERV group.provisional_created unit=%r canonical=%r derived_from_person=%s",
-        unit_name,
-        canonical,
-        person_data.get("PersonID", ""),
+    observe_info(
+        "group",
+        "provisional_created",
+        unit=unit_name,
+        canonical=canonical,
+        derived_from_person=person_data.get("PersonID", ""),
     )
     return created_path
 

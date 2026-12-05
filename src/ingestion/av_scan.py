@@ -36,12 +36,13 @@ import time as _time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from typing import Any, Dict, Protocol
 
 import boto3
 
 from src.ingestion.review_reject import reject_to_review
 from src.utils.aws_clients import get_aws_region, is_s3_not_found
+from src.utils.observe import observe, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -107,13 +108,16 @@ class AvOutcome:
     scanned: bool = False  # was a scan actually attempted (binary present)?
     more: bool = False  # a drain stopped at its deadline with keys left (drain again)
     clean_keys: list[str] = field(default_factory=list)
-    quarantined_keys: list[str] = field(default_factory=list)
+    quarantined_keys: list[str] = field(default_factory=list)  # INFECTED only
+    # No verdict (scanner error / promote failed): the file was NOT cleared. Staged keys stay in
+    # unscanned/ and the next drain retries; never promoted (fail-closed).
+    unscanned_keys: list[str] = field(default_factory=list)
     results: list[ScanResult] = field(default_factory=list)
 
     @property
     def all_clear(self) -> bool:
-        """True if nothing was quarantined (safe to proceed with every key)."""
-        return not self.quarantined_keys
+        """True if nothing was quarantined or left unscanned (safe to proceed with every key)."""
+        return not (self.quarantined_keys or self.unscanned_keys)
 
 
 class Scanner(Protocol):
@@ -290,6 +294,8 @@ def _move_object(
     copy never loses the file). Each step is retried (3 attempts, backoff). Returns True when the
     original is gone and the verified copy exists; on a final failure alerts once (observe_error)
     and returns False with the file still at ``src``. Never raises."""
+    from src.utils.observe import observe_error
+
     sleep = sleep or _time.sleep
     step = "copy"
     try:
@@ -308,7 +314,6 @@ def _move_object(
         # key's old S3 version. If ever approved, it goes HERE and nowhere else.
         return True
     except Exception as e:  # noqa: BLE001 - fail closed; the file stays where it is
-        from src.utils.observe import observe_error
 
         observe_error(
             "av",
@@ -403,15 +408,23 @@ def _emit_av_summary(outcome: AvOutcome) -> None:
     count=0-as-ok); an all-clear batch is info. Fail-safe."""
     try:
         q = len(outcome.quarantined_keys)
-        line = "OBSERV av.summary scanned=%d clean=%d quarantined=%d" % (
-            len(outcome.results),
-            len(outcome.clean_keys),
-            q,
-        )
-        if q:
-            logger.warning(line + " status=anomaly")
+        u = len(outcome.unscanned_keys)
+        counts: Dict[str, Any] = {
+            "scanned": len(outcome.results),
+            "clean": len(outcome.clean_keys),
+            "quarantined": q,
+            "unscanned": u,
+        }
+        if q or u:
+            observe_warn(
+                "av",
+                "summary",
+                note="files were quarantined or left unscanned and none of them is promoted; "
+                "see the av.* lines above for each file, then re-upload or review them",
+                **counts,
+            )
         else:
-            logger.info(line + " status=ok")
+            observe_info("av", "summary", **counts)
     except (
         Exception
     ):  # noqa: BLE001 - observability never breaks the gate  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
@@ -422,14 +435,20 @@ def _scan_binaries_failclosed(scanner: Scanner, bucket: str, binaries: list) -> 
     """Scan the binaries; fail closed (Verdict.ERROR) if the scanner raises AND for any binary
     the scanner did not report on. Preserves the fail-closed security contract exactly.
     """
+    from src.utils.observe import observe_error
+
     try:
         results = scanner.scan(bucket, binaries)
     except Exception as e:  # noqa: BLE001 - scanner must not, but fail closed
         logger.error("AV scanner raised (failing closed): %s", e)
-        logger.error(
-            "OBSERV av.scanner_error binaries=%d detail=%s action=fail_closed_all",
-            len(binaries),
-            str(e)[:120],
+        observe_error(
+            "av",
+            "scanner_error",
+            binaries=len(binaries),
+            detail=str(e)[:120],
+            action="fail_closed_all",
+            note="the scanner raised, so every binary in this batch stays quarantined "
+            "(fail-closed); check the ClamAV scanner and re-drain",
         )
         results = [
             ScanResult(k, Verdict.ERROR, detail="scanner raised") for k in binaries
@@ -446,24 +465,40 @@ def _scan_binaries_failclosed(scanner: Scanner, bucket: str, binaries: list) -> 
 def _gate_result(r, outcome, s3_client, bucket: str, region: str) -> None:
     """Gate one scan result: CLEAN -> clear; INFECTED or ERROR -> quarantine (fail-closed) and,
     for INFECTED, freeze the submitter. Mutates ``outcome`` in place."""
+    from src.utils.observe import observe_error
+
     if r.verdict is Verdict.CLEAN:
         outcome.clean_keys.append(r.key)
-        logger.info("OBSERV av.verdict key=%s result=clean", r.key)
+        observe(
+            "av",
+            "verdict",
+            status="ok",
+            key=r.key,
+            result="clean",
+        )
         return
     # INFECTED or ERROR -> quarantine (fail-closed), never advance. LOUD: a malware hit or a
     # scanner-unavailable fail-closed must NEVER be silent (session anti-swallow rule).
     if r.verdict is Verdict.INFECTED:
-        logger.error(
-            "OBSERV av.verdict key=%s result=infected signature=%s action=quarantine",
-            r.key,
-            r.signature or r.detail or "unknown",
+        observe_error(
+            "av",
+            "verdict",
+            escalate=False,  # freeze_submitter below raises the operator alert
+            key=r.key,
+            result="infected",
+            signature=r.signature or r.detail or "unknown",
+            action="quarantine",
+            note="malware found; the submitter is frozen and alerted separately",
         )
     else:
-        logger.warning(
-            "OBSERV av.verdict key=%s result=scanner_unavailable detail=%s "
-            "action=quarantine_fail_closed",
-            r.key,
-            r.detail or "unknown",
+        observe(
+            "av",
+            "verdict",
+            status="warn",
+            key=r.key,
+            result="scanner_unavailable",
+            detail=(r.detail or "unknown"),
+            action="quarantine_fail_closed",
         )
     _quarantine_and_freeze(r, outcome, s3_client, bucket, region)
 
@@ -473,7 +508,11 @@ def _quarantine_and_freeze(r, outcome, s3_client, bucket: str, region: str) -> N
 
     Submitter identity is read BEFORE _quarantine copy-DELETES the source key — a head_object on
     the deleted key would always return "" and permanently blind freeze_submitter."""
-    outcome.quarantined_keys.append(r.key)
+    (
+        outcome.quarantined_keys
+        if r.verdict is Verdict.INFECTED
+        else outcome.unscanned_keys
+    ).append(r.key)
     reason = (
         f"av-infected: {r.signature or r.detail}"
         if r.verdict is Verdict.INFECTED
@@ -616,11 +655,13 @@ def _ensure_prefix(s3_client, bucket: str, dest_key: str) -> bool:
     except (
         Exception
     ) as e:  # noqa: BLE001 - unreachable dest -> fail closed (do not move)
-        logger.warning(
-            "OBSERV av.prefix_unavailable bucket=%s prefix=%s reason=%s status=warn",
-            bucket,
-            prefix,
-            type(e).__name__,
+        observe(
+            "av",
+            "prefix_unavailable",
+            status="warn",
+            bucket=bucket,
+            prefix=prefix,
+            reason=type(e).__name__,
         )
         return False
 
@@ -658,6 +699,8 @@ def _delete_infected(r, outcome, s3_client, bucket: str, prod: str) -> None:
     (owner 2026-11-23). The marker is written FIRST (it names the file, so the record that points
     at it drops the entry on its next pass, ``web_photos.drop_infected``); a failed delete leaves
     the file in unscanned/ - never promoted - and is retried by the next drain."""
+    from src.utils.observe import observe_error
+
     signature = r.signature or r.detail or "unknown"
     marked = _mark_infected(s3_client, bucket, prod, signature)
     try:
@@ -667,7 +710,6 @@ def _delete_infected(r, outcome, s3_client, bucket: str, prod: str) -> None:
         Exception
     ) as e:  # noqa: BLE001 - said; it stays in unscanned/, never promoted
         deleted = False
-        from src.utils.observe import observe_error
 
         observe_error(
             "av",
@@ -678,24 +720,29 @@ def _delete_infected(r, outcome, s3_client, bucket: str, prod: str) -> None:
             "the role's s3:DeleteObject on unscanned/",
         )
     outcome.quarantined_keys.append(r.key)
-    logger.error(
-        "OBSERV av.verdict key=%s result=infected signature=%s action=delete deleted=%s "
-        "marked=%s",
-        prod,
-        signature,
-        deleted,
-        marked,
+    observe_error(
+        "av",
+        "verdict",
+        escalate=False,  # _alert_infected below raises the operator alert
+        key=prod,
+        result="infected",
+        signature=signature,
+        action="delete",
+        deleted=deleted,
+        marked=marked,
+        note="malware found; the infected-file alert follows",
     )
     _alert_infected(prod, signature, deleted, marked)
 
 
 def _mark_infected(s3_client, bucket: str, prod: str, signature: str) -> bool:
+    from src.utils.observe import observe_error
+
     try:
         body = json.dumps({"key": prod, "signature": signature, "at": _time.time()})
         s3_client.put_object(Bucket=bucket, Key=infected_marker(prod), Body=body)
         return True
     except Exception as e:  # noqa: BLE001 - said; the record keeps a dangling entry
-        from src.utils.observe import observe_error
 
         observe_error(
             "av",
@@ -760,30 +807,47 @@ def was_infected(s3_client, bucket: str, prod_key: str) -> bool:
 
 def _disposition_staged(r, outcome, s3_client, bucket: str, region: str) -> None:
     """Three-zone disposition for ONE staged (unscanned/) scan result (prefix-swap moves)."""
+    from src.utils.observe import observe_warn
+
     prod = _prod_path(r.key)
     if r.verdict is Verdict.CLEAN:
         if _move_key(s3_client, bucket, r.key, prod):
             outcome.clean_keys.append(prod)
-            logger.info("OBSERV av.verdict key=%s result=clean action=promote", prod)
+            observe(
+                "av",
+                "verdict",
+                status="ok",
+                key=prod,
+                result="clean",
+                action="promote",
+            )
         else:
             # Scanner cleared it but promotion FAILED -> it must NOT vanish silently: it stays in
             # unscanned/ and is a loud, actionable anomaly (a clean file stuck un-promoted).
-            outcome.quarantined_keys.append(r.key)
-            logger.warning(
-                "OBSERV av.promote_failed key=%s result=clean action=stay_unscanned status=warn "
-                "(scanner-clean but move to prod failed; retried next cycle)",
-                prod,
+            outcome.unscanned_keys.append(r.key)
+            observe_warn(
+                "av",
+                "promote_failed",
+                key=prod,
+                result="clean",
+                action="stay_unscanned",
+                note="scanner-clean but the move to prod failed; retried next cycle. If it "
+                "repeats, check the drainer role's s3:CopyObject/DeleteObject",
             )
         return
     if r.verdict is Verdict.INFECTED:
         _infected(r, outcome, s3_client, bucket, region, prod)
         return
     # UNSCANNABLE (ERROR) -> stays in unscanned/ (fail-closed, retried next cycle).
-    outcome.quarantined_keys.append(r.key)
-    logger.warning(
-        "OBSERV av.verdict key=%s result=scanner_unavailable detail=%s action=stay_unscanned",
-        r.key,
-        r.detail or "unknown",
+    outcome.unscanned_keys.append(r.key)
+    observe(
+        "av",
+        "verdict",
+        status="warn",
+        key=r.key,
+        result="scanner_unavailable",
+        detail=(r.detail or "unknown"),
+        action="stay_unscanned",
     )
 
 
@@ -791,6 +855,8 @@ def _infected(r, outcome, s3_client, bucket: str, region: str, prod: str) -> Non
     """A binary the pipeline fetched from the web (``FETCHED_PREFIXES``) is deleted; anything
     else (an upload, or derived from one) is quarantined, rejected to review and its submitter
     frozen."""
+    from src.utils.observe import observe_error
+
     if prod.startswith(FETCHED_PREFIXES):
         _delete_infected(r, outcome, s3_client, bucket, prod)
         return
@@ -815,11 +881,16 @@ def _infected(r, outcome, s3_client, bucket: str, region: str, prod: str) -> Non
         )
         return
     outcome.quarantined_keys.append(dest)
-    logger.error(
-        "OBSERV av.verdict key=%s result=infected signature=%s action=quarantine dest=%s",
-        prod,
-        r.signature or r.detail or "unknown",
-        dest,
+    observe_error(
+        "av",
+        "verdict",
+        escalate=False,  # reject_to_review below raises the operator alert
+        key=prod,
+        result="infected",
+        signature=r.signature or r.detail or "unknown",
+        action="quarantine",
+        dest=dest,
+        note="malware found; the file is moved to the review area and alerted separately",
     )
     reject_to_review(
         s3_client,
@@ -860,8 +931,12 @@ def scan_staged_binaries(
         if not k.startswith(UNSCANNED_PREFIX):
             continue
         if "/../" in k or k.endswith("/..") or ".." in k.split("/"):
-            logger.warning(
-                "OBSERV av.staged_key_rejected key=%s reason=traversal status=warn", k
+            observe(
+                "av",
+                "staged_key_rejected",
+                status="warn",
+                key=k,
+                reason="traversal",
             )
             continue
         keys.append(k)
@@ -894,10 +969,12 @@ def _list_unscanned_keys(s3_client, bucket: str) -> list:
                     continue
                 keys.append(k)
     except Exception as e:  # noqa: BLE001 - a list failure yields an empty drain, loud
-        logger.warning(
-            "OBSERV av.drain_list_failed bucket=%s reason=%s status=warn",
-            bucket,
-            type(e).__name__,
+        observe(
+            "av",
+            "drain_list_failed",
+            status="warn",
+            bucket=bucket,
+            reason=type(e).__name__,
         )
     return keys
 
@@ -908,22 +985,28 @@ def _acquire_drain_lock(s3_client, bucket: str) -> bool:
     reclaimed. Best-effort; a lock error fails OPEN to not starve scanning (the disposition itself is
     idempotent + fail-closed, so an overlap at worst double-moves which copy/delete tolerates).
     """
+    from src.utils.observe import observe_warn
+
     try:
         head = s3_client.head_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
         age = _time.time() - head.get("LastModified").timestamp()
         if age < _DRAIN_LOCK_TTL:
-            logger.info(
-                "OBSERV av.drain_locked held_age_s=%d status=ok (another drainer active; skipping)",
-                int(age),
+            observe_info(
+                "av",
+                "drain_locked",
+                held_age_s=int(age),
+                note="another drainer active; skipping",
             )
             return False
-        logger.warning(
-            "OBSERV av.drain_lock_stale age_s=%d status=warn (reclaiming)", int(age)
+        observe_warn(
+            "av",
+            "drain_lock_stale",
+            age_s=int(age),
+            note="reclaiming a drain lock older than its TTL; the previous drainer died or "
+            "hung, so check its logs",
         )
     except Exception as e:  # noqa: BLE001 - no marker (expected) -> acquire; else said
         if not is_s3_not_found(e):
-            from src.utils.observe import observe_warn
-
             observe_warn(
                 "av",
                 "drain_lock_check_failed",
@@ -938,18 +1021,21 @@ def _acquire_drain_lock(s3_client, bucket: str) -> bool:
         )
         return True
     except Exception as e:  # noqa: BLE001 - fail OPEN (don't starve scanning)
-        logger.warning(
-            "OBSERV av.drain_lock_failed reason=%s status=warn", type(e).__name__
+        observe(
+            "av",
+            "drain_lock_failed",
+            status="warn",
+            reason=type(e).__name__,
         )
         return True
 
 
 def _release_drain_lock(s3_client, bucket: str) -> None:
+    from src.utils.observe import observe_warn
+
     try:
         s3_client.delete_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
     except Exception as e:  # noqa: BLE001 - best effort; the TTL reclaims it, but said
-        from src.utils.observe import observe_warn
-
         observe_warn(
             "av",
             "drain_lock_release_failed",
@@ -968,6 +1054,32 @@ def _rotated(keys: list) -> list:
         return keys
     start = random.randrange(len(keys))  # nosec B311 - load spreading, not security
     return keys[start:] + keys[:start]
+
+
+def _chunk_decided(out: AvOutcome) -> bool:
+    """True if ClamAV gave a real verdict (clean or infected) for at least one key of the chunk."""
+    return bool(
+        out.clean_keys
+        or out.quarantined_keys
+        or any(r.verdict is not Verdict.ERROR for r in out.results)
+    )
+
+
+def _alert_no_verdict(chunk_keys: int, left: int) -> None:
+    """One actionable alert when a whole chunk got no verdict (the drain then stops)."""
+
+    from src.utils.observe import observe_error
+
+    observe_error(
+        "av",
+        "drain_no_verdict",
+        keys=chunk_keys,
+        left=left,
+        note="the ClamAV task returned no verdict (clean or infected) for a whole "
+        "chunk; the drain stops so no further Fargate task is launched. The files "
+        "stay in unscanned/ and the next 15-minute drain retries. Check the "
+        "AvScanTaskDef task's logs and its signature DB (freshclam)",
+    )
 
 
 def drain_unscanned(
@@ -998,10 +1110,12 @@ def drain_unscanned(
         step = max(
             1, chunk_size
         )  # clamp once: a 0/negative chunk_size must NOT yield empty chunks
-        logger.info(
-            "OBSERV av.drain_start queued=%d chunk_size=%d status=ok",
-            len(keys),
-            step,
+        observe(
+            "av",
+            "drain_start",
+            status="ok",
+            queued=len(keys),
+            chunk_size=step,
         )
         keys = _rotated(
             keys
@@ -1011,9 +1125,12 @@ def drain_unscanned(
                 agg.more = (
                     True  # the first chunk always runs: an invocation always progresses
                 )
-                logger.info(
-                    "OBSERV av.drain_deadline left=%d status=ok - the rest is drained next",
-                    len(keys) - i,
+                observe(
+                    "av",
+                    "drain_deadline",
+                    status="ok",
+                    left=(len(keys) - i),
+                    note="the rest is drained next",
                 )
                 break
             chunk = keys[i : i + step]
@@ -1021,27 +1138,22 @@ def drain_unscanned(
             agg.results.extend(out.results)
             agg.clean_keys.extend(out.clean_keys)
             agg.quarantined_keys.extend(out.quarantined_keys)
-            if not (out.clean_keys or out.quarantined_keys):
+            agg.unscanned_keys.extend(out.unscanned_keys)
+            if out.results and not _chunk_decided(out):
+                # (a chunk with NO results had every key refused by the traversal check before
+                # any scan ran: ClamAV was never asked, so it is not "no verdict": go on)
                 agg.more = False  # ClamAV decided nothing: do not keep launching scans
-                from src.utils.observe import observe_error
-
-                observe_error(
-                    "av",
-                    "drain_no_verdict",
-                    keys=len(chunk),
-                    left=len(keys) - i - len(chunk),
-                    note="the ClamAV task returned no verdict for a whole chunk; the drain "
-                    "stops (the 15-minute schedule tries again). Check the AvScanTaskDef "
-                    "task's logs and its signature DB",
-                )
+                _alert_no_verdict(len(chunk), len(keys) - i - len(chunk))
                 break
         agg.scanned = bool(agg.results)
-        logger.info(
-            "OBSERV av.drain_summary chunks=%d promoted=%d quarantined=%d status=%s",
-            (len(keys) + step - 1) // step,
-            len(agg.clean_keys),
-            len(agg.quarantined_keys),
-            "anomaly" if agg.quarantined_keys else "ok",
+        observe(
+            "av",
+            "drain_summary",
+            status=("warn" if agg.quarantined_keys or agg.unscanned_keys else "ok"),
+            chunks=((len(keys) + step - 1) // step),
+            promoted=len(agg.clean_keys),
+            quarantined=len(agg.quarantined_keys),
+            unscanned=len(agg.unscanned_keys),
         )
     finally:
         _release_drain_lock(s3_client, bucket)

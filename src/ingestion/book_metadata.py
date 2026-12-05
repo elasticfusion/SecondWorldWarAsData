@@ -94,6 +94,7 @@ _NOT_COPYRIGHTED = re.compile(
 from src.extraction.copyright_calculator import (
     SHARED_IMPRINT as _SHARED_IMPRINT,
 )  # noqa: E402
+from src.utils.observe import observe  # noqa: E402
 
 _IMAGE_PARAGRAPH = re.compile(r"^\s*!\[[^\n]*$", re.MULTILINE)
 _PAGE_SEPARATOR = re.compile(r"^\d+-{48}$", re.MULTILINE)
@@ -238,11 +239,13 @@ def derive(
         if not found.license and found.license_basis:
             found.rejected["license"] = found.license_basis
             found.license_basis = ""
-    logger.info(
-        "OBSERV book_metadata.derived fields=%s rejected=%s license=%s",
-        sorted(found.values),
-        found.rejected,
-        found.license or "-",
+    observe(
+        "book_metadata",
+        "derived",
+        status="ok",
+        fields=sorted(found.values),
+        rejected=found.rejected,
+        license=(found.license or "-"),
     )
     return found
 
@@ -271,8 +274,11 @@ def _answer(found: Metadata, grok: Any, sample: str, hint: str) -> dict:
     if worker.is_alive():
         box["error"] = "timeout"
     if "error" in box:
-        logger.warning(
-            "OBSERV book_metadata.unavailable status=warn err=%s", box["error"]
+        observe(
+            "book_metadata",
+            "unavailable",
+            status="warn",
+            err=box["error"],
         )
         return {}
     found.model = box.get("model", "")
@@ -629,15 +635,21 @@ def for_import(
     except (
         Exception
     ) as e:  # noqa: BLE001 - fail-safe: the import goes on without metadata
-        logger.warning(
-            "OBSERV book_metadata.unavailable status=warn err=%s", type(e).__name__
+        observe(
+            "book_metadata",
+            "unavailable",
+            status="warn",
+            err=type(e).__name__,
         )
         return {}
     except (grok_models.GrokUnreachable, grok_models.GrokFundsExhausted) as e:
         # the request is optional (task 1.2e): a Grok outage or no credits does not stop the
         # import; the metadata-gap marker records what is missing
         grok_models.clear_transient_stop()
-        logger.warning(
-            "OBSERV book_metadata.unavailable status=warn err=%s", type(e).__name__
+        observe(
+            "book_metadata",
+            "unavailable",
+            status="warn",
+            err=type(e).__name__,
         )
         return {}

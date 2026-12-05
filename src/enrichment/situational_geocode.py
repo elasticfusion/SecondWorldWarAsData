@@ -31,6 +31,7 @@ from typing import Any, List, Optional
 
 from src.enrichment.places_grok_geocode import GeocodeResult, ask_geocode
 from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.observe import observe
 from src.utils.wikimedia_client import HEADERS as WIKIMEDIA_HEADERS
 
 logger = logging.getLogger(__name__)
@@ -108,17 +109,21 @@ def _grokipedia_fetch(term: str, session: Any):
             result_summary_fn=lambda r: f"status={r.status_code} term={term[:40]!r}",
         )
     except Exception as exc:  # noqa: BLE001 - best-effort lookup
-        logger.info(
-            "OBSERV situational.grokipedia_transient err=%s term=%r",
-            str(exc)[:80],
-            term[:60],
+        observe(
+            "situational",
+            "grokipedia_transient",
+            status="ok",
+            err=str(exc)[:80],
+            term=term[:60],
         )
         return TRANSIENT
     if resp.status_code != 200:
-        logger.info(
-            "OBSERV situational.grokipedia_transient status=%d term=%r",
-            resp.status_code,
-            term[:60],
+        observe(
+            "situational",
+            "grokipedia_transient",
+            status="ok",
+            http_status=resp.status_code,
+            term=term[:60],
         )
         return TRANSIENT
     page_url = first_page_url(response_text(resp))  # UTF-8: accented terms must match
@@ -127,10 +132,12 @@ def _grokipedia_fetch(term: str, session: Any):
     try:
         text = fetch_grokipedia_article_text(page_url, timeout=20, session=session)
     except Exception as exc:  # noqa: BLE001 - best-effort lookup (e.g. a parser error)
-        logger.info(
-            "OBSERV situational.grokipedia_transient err=%s term=%r",
-            str(exc)[:80],
-            term[:60],
+        observe(
+            "situational",
+            "grokipedia_transient",
+            status="ok",
+            err=str(exc)[:80],
+            term=term[:60],
         )
         return TRANSIENT
     if text is TRANSIENT:
@@ -265,19 +272,24 @@ def _wiki_extract(title: str, session: Any):
         )
         if resp is TRANSIENT:
             return TRANSIENT  # rate limit / block / 5xx / network (client logged it)
-        if resp.status_code != 200:
-            logger.info(
-                "OBSERV situational.wiki_transient status=%d title=%r",
-                resp.status_code,
-                title[:60],
+        http_status = getattr(resp, "status_code", None)
+        if http_status != 200:
+            observe(
+                "situational",
+                "wiki_transient",
+                status="ok",
+                http_status=http_status,
+                title=title[:60],
             )
             return TRANSIENT
         pages = resp.json().get("query", {}).get("pages", {})
     except Exception as exc:  # noqa: BLE001 - lookup is best-effort
-        logger.info(
-            "OBSERV situational.wiki_transient err=%s title=%r",
-            str(exc)[:80],
-            title[:60],
+        observe(
+            "situational",
+            "wiki_transient",
+            status="ok",
+            err=str(exc)[:80],
+            title=title[:60],
         )
         return TRANSIENT
     for page_id, page_data in pages.items():

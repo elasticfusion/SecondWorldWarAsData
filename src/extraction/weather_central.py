@@ -30,7 +30,7 @@ from src.utils.file_lock import write_json_with_lock
 from src.utils.ids import new_ulid
 from src.utils.json_io import RAISE, read_json
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.yield_observer import observe_extraction
 
@@ -472,10 +472,12 @@ def _weather_path(
     weather_file = _contained_entity_path(weather_dir, filename)
     if weather_file is None:
         # Containment blocked (symlink escape) — fall back to a pure-ULID name under the dir.
-        logger.warning(
-            "OBSERV weather.filename_contained_fallback place=%r weather_id=%s",
-            str(place_name)[:60],
-            weather_id,
+        observe_warn(
+            "weather",
+            "filename_contained_fallback",
+            place=str(place_name)[:60],
+            weather_id=weather_id,
+            note="matched by a contained file name, not an exact one; check the weather index",
         )
         filename = f"{weather_id}.json"
         weather_file = weather_dir / filename
@@ -1040,9 +1042,11 @@ def _call_and_parse_weather(
         except GrokTruncationError:
             # Propagate to extract_with_chunk_halving (recursive halving, #488) instead of
             # swallowing to {} (which dropped the whole chunk on truncation).
-            logger.warning(
-                "OBSERV weather.truncated -> propagating to chunk halver (attempt %d)",
-                attempt + 1,
+            observe_warn(
+                "weather",
+                "truncated",
+                attempt=attempt + 1,
+                note="propagating to the chunk halver",
             )
             raise
         except Exception as e:  # noqa: BLE001 - retried; the last failure is raised
@@ -1241,9 +1245,12 @@ def extract_weather_central(
         from src.utils.config import should_reprocess
 
         if not should_reprocess("weather"):
-            logger.info(
-                "OBSERV weather.extract skipped=already_processed event_file=%s",
-                getattr(event_file, "name", event_file),
+            observe(
+                "weather",
+                "extract",
+                status="ok",
+                skipped="already_processed",
+                event_file=getattr(event_file, "name", event_file),
             )
             return None
 
@@ -1321,11 +1328,13 @@ def extract_weather_central(
     save_processed_registry(weather_dir, "weather", {str(event_file): True})
 
     logger.info("Updated %d weather mentions in central repository", weather_updated)
-    logger.info(
-        "OBSERV weather.extract event_id=%s sub_events=%d weather_updated=%d",
-        event_id or "?",
-        len(sub_events),
-        weather_updated,
+    observe(
+        "weather",
+        "extract",
+        status="ok",
+        event_id=(event_id or "?"),
+        sub_events=len(sub_events),
+        weather_updated=weather_updated,
     )
     observe_extraction("weather", event_data, weather_updated, empty_counter)
     return weather_dir if weather_updated > 0 else None

@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 from src.utils.clock import utc_now_iso_z
 from src.utils.ids import new_ulid
-from src.utils.observe import observe_warn, observe_warn_counted  # noqa: E402
+from src.utils.observe import observe, observe_warn, observe_warn_counted  # noqa: E402
 
 
 def base_map_record(
@@ -166,10 +166,12 @@ def _append_shared_map(
 
     existing_file = _contained_entity_path(maps_dir, Path(url_index[key]).name)
     if existing_file is None:
-        logger.warning(
-            "OBSERV maps.shared_path_unsafe url=%s value=%s status=warn",
-            key[:120],
-            str(url_index[key])[:120],
+        observe(
+            "maps",
+            "shared_path_unsafe",
+            status="warn",
+            url=key[:120],
+            value=str(url_index[key])[:120],
         )
         return None
     try:
@@ -183,19 +185,23 @@ def _append_shared_map(
                     return None
     except RecordCorrupt as e:
         # locked_json already alerted (report_corrupt); the record is left as it is
-        logger.warning(
-            "OBSERV maps.shared_read_failed url=%s file=%s reason=%s status=warn",
-            key[:120],
-            url_index[key],
-            type(e).__name__,
+        observe(
+            "maps",
+            "shared_read_failed",
+            status="warn",
+            url=key[:120],
+            file=url_index[key],
+            reason=type(e).__name__,
         )
         return existing_file
     if added:
-        logger.info(
-            "OBSERV maps.shared_appended url=%s map_id=%s refs_added=%d status=ok",
-            key[:120],
-            rec.get("MapID"),
-            added,
+        observe(
+            "maps",
+            "shared_appended",
+            status="ok",
+            url=key[:120],
+            map_id=rec.get("MapID"),
+            refs_added=added,
         )
     return existing_file
 
@@ -242,11 +248,13 @@ def _create_new_map(
         remove_orphan_image(record)
         return None
     url_index[key] = map_file.name
-    logger.info(
-        "OBSERV maps.created url=%s map_id=%s refs=%d status=ok",
-        key[:120],
-        map_id,
-        len(references or []),
+    observe(
+        "maps",
+        "created",
+        status="ok",
+        url=key[:120],
+        map_id=map_id,
+        refs=len(references or []),
     )
     return map_file
 
@@ -291,16 +299,20 @@ def download_map_image(url: str, map_id: str, files_dir: Path) -> tuple:
     try:
         body, ext = fetch_image_bytes(url)
     except Exception as e:  # noqa: BLE001 - download failure is loud, not fatal
-        logger.warning(
-            "OBSERV maps.download_failed url=%s reason=%s status=warn",
-            (url or "")[:120],
-            type(e).__name__,
+        observe(
+            "maps",
+            "download_failed",
+            status="warn",
+            url=(url or "")[:120],
+            reason=type(e).__name__,
         )
         return None, None
     if not body:
-        logger.warning(
-            "OBSERV maps.download_blocked url=%s status=warn (non-image/blocked)",
-            (url or "")[:120],
+        observe_warn(
+            "maps",
+            "download_blocked",
+            url=(url or "")[:120],
+            note="non-image or blocked; the URL was not used",
         )
         return None, None
     ext = (ext or "jpg").lstrip(".")
@@ -533,10 +545,12 @@ def link_map_entities(
             record["PeopleGroupID"], record["PeopleGroup_Name"] = gid, gname
             linked.append("organization")
     if linked:
-        logger.info(
-            "OBSERV maps.linked map_id=%s dims=%s status=ok",
-            record.get("MapID"),
-            ",".join(linked),
+        observe(
+            "maps",
+            "linked",
+            status="ok",
+            map_id=record.get("MapID"),
+            dims=",".join(linked),
         )
 
 
@@ -591,16 +605,24 @@ def maybe_vision_classify_map(
     tier = _record_tier(record)
     if tier == "map":
         record["is_map"] = True
-        logger.info(
-            "OBSERV maps.tier map_id=%s tier=1 is_map=true status=ok",
-            record.get("MapID"),
+        observe(
+            "maps",
+            "tier",
+            status="ok",
+            map_id=record.get("MapID"),
+            tier="1",
+            is_map="true",
         )
         return
     if tier == "not_map":
         record["is_map"] = False
-        logger.info(
-            "OBSERV maps.tier map_id=%s tier=2 is_map=false status=ok",
-            record.get("MapID"),
+        observe(
+            "maps",
+            "tier",
+            status="ok",
+            map_id=record.get("MapID"),
+            tier="2",
+            is_map="false",
         )
         return
     # Tier 3 — ambiguous: the Grok-vision backstop. Stamp checked_at ONLY when vision DECIDED — no
@@ -624,15 +646,20 @@ def _vision_classify_ambiguous(
         body = image_bytes_loader()
     except Exception as e:  # noqa: BLE001
         body = None
-        logger.warning(
-            "OBSERV maps.vision_load_failed map_id=%s reason=%s status=warn",
-            record.get("MapID"),
-            type(e).__name__,
+        observe(
+            "maps",
+            "vision_load_failed",
+            status="warn",
+            map_id=record.get("MapID"),
+            reason=type(e).__name__,
         )
     if not body:
-        logger.warning(
-            "OBSERV maps.vision_skipped map_id=%s reason=no_image status=warn",
-            record.get("MapID"),
+        observe(
+            "maps",
+            "vision_skipped",
+            status="warn",
+            map_id=record.get("MapID"),
+            reason="no_image",
         )
         return False  # no image -> NOT attempted; stays re-classifiable on a later pass
     from src.extraction.media_classify import vision_is_map
@@ -664,9 +691,12 @@ def _vision_classify_ambiguous(
         )
         return False
     record["is_map"] = is_map
-    logger.info(
-        "OBSERV maps.tier map_id=%s tier=3 is_map=%s status=ok",
-        record.get("MapID"),
-        is_map,
+    observe(
+        "maps",
+        "tier",
+        status="ok",
+        map_id=record.get("MapID"),
+        tier="3",
+        is_map=is_map,
     )
     return True

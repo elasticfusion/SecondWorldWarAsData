@@ -215,7 +215,7 @@ def test_discovery_chapter_skipped_no_meta(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="src.discovery"):
         res = _process_chapter_dir(chdir, "Book")
     assert res is None
-    assert "OBSERV discovery.chapter_skipped reason=no_meta" in caplog.text
+    assert "OBSERV discovery.chapter_skipped status=warn reason=no_meta" in caplog.text
 
 
 def test_discovery_chapter_skipped_no_content(tmp_path, caplog):
@@ -229,7 +229,9 @@ def test_discovery_chapter_skipped_no_content(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="src.discovery"):
         res = _process_chapter_dir(chdir, "Book")
     assert res is None
-    assert "OBSERV discovery.chapter_skipped reason=no_content" in caplog.text
+    assert (
+        "OBSERV discovery.chapter_skipped status=warn reason=no_content" in caplog.text
+    )
 
 
 def test_discovery_chapter_skipped_no_chapter_num(tmp_path, caplog):
@@ -240,7 +242,10 @@ def test_discovery_chapter_skipped_no_chapter_num(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="src.discovery"):
         res = _process_chapter_dir(chdir, "Book")
     assert res is None
-    assert "OBSERV discovery.chapter_skipped reason=no_chapter_num" in caplog.text
+    assert (
+        "OBSERV discovery.chapter_skipped status=warn reason=no_chapter_num"
+        in caplog.text
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +269,7 @@ def test_phase1_chapter_empty_observed(tmp_path, caplog):
     book_output.mkdir()
     with caplog.at_level(logging.WARNING, logger=P1.__name__):
         P1._process_document(doc, book_output, logging.getLogger(P1.__name__))
-    assert "OBSERV phase1.chapter_empty book=Book chapter=3" in caplog.text
+    assert "OBSERV phase1.chapter_empty status=warn book=Book chapter=3" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -357,7 +362,7 @@ def test_phase1_split_rollup_observed(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger=P1.__name__):
         split = P1._save_split_chapter(doc, book_output, logging.getLogger(P1.__name__))
     assert split is True
-    assert "OBSERV phase1.split book=BigBook chapter=5" in caplog.text
+    assert "OBSERV phase1.split status=ok book=BigBook chapter=5" in caplog.text
     assert "chunks_written=" in caplog.text
     assert "chunks_dropped=" in caplog.text
     # At least one chunk actually written to disk.

@@ -558,8 +558,11 @@ def test_a_run_with_errors_says_how_many_even_when_nothing_resolved(tmp_path, ca
         ),
     ):
         _run(tmp_path)
-    assert f.exists() and "resolve_anomaly 0-of-1" in caplog.text
-    assert "resolve_anomaly errors=1" in caplog.text
+    assert (
+        f.exists()
+        and "resolve_anomaly status=error reason=zero_resolved" in caplog.text
+    )
+    assert "resolve_anomaly status=error reason=errors errors=1" in caplog.text
 
 
 # --- D7: a held document beats every other source (owner) -----------------------------------

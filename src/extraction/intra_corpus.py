@@ -21,11 +21,11 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe_info, observe_warn  # noqa: E402
 
 # a volume's own index page (``.../hyperwar/USA/USA-E-XChannel/index.html`` or ``.../USA-E-XChannel/``):
 # the source URL most HyperWar books are imported from. The volume key has a hyphen
@@ -174,12 +174,21 @@ def process_doc_links(
     except Exception as e:  # noqa: BLE001 - must never crash the pipeline
         error = True
         observe_warn("intra_corpus", "error", reason=str(e)[:120])
-    log = logger.debug if quiet else logger.info
-    log(
-        "OBSERV intra_corpus.summary book=%r edges=%d anchors=%d cited=%d",
-        str(book)[:80],
-        len(edges),
-        counts["anchors"],
-        counts["cited"],
-    )
+    if quiet:
+        logger.debug(
+            "intra_corpus.summary book=%s edges=%d anchors=%d cited=%d",
+            str(book)[:80],
+            len(edges),
+            counts["anchors"],
+            counts["cited"],
+        )
+    else:
+        observe_info(
+            "intra_corpus",
+            "summary",
+            book=str(book)[:80],
+            edges=len(edges),
+            anchors=counts["anchors"],
+            cited=counts["cited"],
+        )
     return {"edges": edges, **counts, "error": error}

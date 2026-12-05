@@ -213,7 +213,10 @@ def test_a_book_whose_sources_were_down_stays_queued_to_run_again(
     assert row["defer_cause"] == "source_outage"
     assert "Gutenberg did not answer" in row["defer_reason"]
     assert row["attempts"] == 0  # not the book's fault: its attempts start again
-    assert "OBSERV queue.waits_for_sources book=B sources=gutendex" in caplog.text
+    assert (
+        "OBSERV queue.waits_for_sources status=ok book=B sources=gutendex"
+        in caplog.text
+    )
 
 
 def test_a_book_whose_sources_answered_leaves_the_queue(tmp_path, monkeypatch, table):

@@ -113,7 +113,7 @@ def test_prov_alert_fires_on_missing_provenance(tmp_path, monkeypatch, caplog):
         with caplog.at_level(logging.WARNING, logger=PI.__name__):
             rep = PI.run_for_phase(tmp_path, phase="Phase 2")
     # loud, greppable in-log alert fired
-    assert "OBSERV provenance.alert phase=Phase 2" in caplog.text
+    assert "OBSERV provenance.alert status=warn phase=Phase_2" in caplog.text
     # SNS parity signal published (aggregate, PII-safe)
     sns.publish.assert_called_once()
     body = sns.publish.call_args.kwargs["Message"]

@@ -35,7 +35,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from src.ingestion.book_slug import book_slug, is_safe_slug
 from src.schemas import ULID_BODY, ULID_REGEX
 from src.utils.hashing import sha256_file
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -326,7 +326,14 @@ def set_status(
     table.put_item(
         Item={"cache_key": PULL_PREFIX + item_id, "response": json.dumps(new)}
     )
-    logger.info("OBSERV nara_pull.status item=%s status=%s by=%r", item_id, status, who)
+    observe(
+        "nara_pull",
+        "status",
+        status="ok",
+        item=item_id,
+        new_status=status,
+        by=who,
+    )
     return new
 
 
@@ -649,22 +656,27 @@ def apply_scan(
         _add_scan_finding(rec, row)
     current = str(rec.get("download_path") or "")
     if current and not current.startswith(SCAN_DIR + "/"):
-        logger.warning(
-            "OBSERV nara_pull.scan_not_primary bib=%s slug=%s status=warn - the record already "
-            "holds %r; the scan is kept as a finding only (review which copy should be primary)",
-            rec.get("BibliographyID"),
-            rows[0]["slug"],
-            current[:120],
+        observe(
+            "nara_pull",
+            "scan_not_primary",
+            status="warn",
+            bib=rec.get("BibliographyID"),
+            slug=rows[0]["slug"],
+            holds=current[:120],
+            note="the record already holds another copy; the scan is kept as a finding only "
+            "(review which copy should be primary)",
         )
     else:
         rec["download_path"] = rows[0]["key"]
         _hold(rec, rows[0])
     changed = json.dumps(rec, sort_keys=True, default=str) != before
     if changed:
-        logger.info(
-            "OBSERV nara_pull.scan_bound bib=%s slugs=%s",
-            rec.get("BibliographyID"),
-            ",".join(r["slug"] for r in rows)[:200],
+        observe(
+            "nara_pull",
+            "scan_bound",
+            status="ok",
+            bib=rec.get("BibliographyID"),
+            slugs=",".join(r["slug"] for r in rows)[:200],
         )
     return changed
 

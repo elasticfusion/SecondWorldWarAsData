@@ -251,4 +251,5 @@ def test_every_decision_is_logged(world, caplog):
     state, run, backend = world
     with caplog.at_level(logging.INFO):
         run()  # nothing relevant on the first page: unchanged, still said
-    assert "OBSERV openserp.page entity=place#01HPLACE start=0 next=0" in caplog.text
+    assert "OBSERV openserp.page" in caplog.text
+    assert "entity=place#01HPLACE start=0 next=0" in caplog.text

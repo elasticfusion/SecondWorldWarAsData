@@ -34,7 +34,7 @@ import boto3
 
 from src.utils.record_lock import condition_failed
 from src.utils import gpu_ladder
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
 
 logger = logging.getLogger()
@@ -431,7 +431,7 @@ def _move_job(job: dict, rung: int, why: str, terminate: bool) -> bool:
         f"OCR job {job['jobName']} was {why} on {LADDER[rung]} Spot (rung {rung}); resubmitted "
         f"on {move.describe()}.{skipped}"
     )
-    logger.info("OBSERV ocr.ladder_move status=ok %s", line)
+    observe("ocr", "ladder_move", status="ok", note=line)
     if (
         move.ondemand
     ):  # it costs more, so the operator is told; a Spot-to-Spot move is only logged

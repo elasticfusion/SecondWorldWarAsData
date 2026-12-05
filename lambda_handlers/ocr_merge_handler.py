@@ -19,7 +19,7 @@ import boto3
 
 
 from src.ingestion.book_slug import book_slug
-from src.utils.observe import observe_error, observe_warn
+from src.utils.observe import observe, observe_error, observe_warn
 from src.utils.aws_clients import get_aws_region, get_s3
 
 logger = logging.getLogger()
@@ -89,7 +89,12 @@ def _retry_memory() -> str:
     raw = os.getenv("CROSSCHECK_RETRY_MEMORY", "4096")
     if raw.isdigit() and 2048 <= int(raw) <= 8192 and int(raw) % 1024 == 0:
         return raw
-    logger.warning("OBSERV ocr_merge.bad_retry_memory value=%r — using 4096", raw)
+    observe_warn(
+        "ocr_merge",
+        "bad_retry_memory",
+        value=raw,
+        note="using 4096; fix the retry-memory setting",
+    )
     return "4096"
 
 
@@ -258,18 +263,24 @@ def _chunk_plan(s3, book: str, force: bool = False) -> "_ChunkPlan":
         )
         return _ChunkPlan("skip")
     if manifest is None:
-        logger.info(
-            "OBSERV ocr_merge.no_manifest book=%s (legacy: merge what exists)", book
+        observe(
+            "ocr_merge",
+            "no_manifest",
+            status="ok",
+            book=book,
+            note="legacy: merge what exists",
         )
         return _ChunkPlan("ready", _listed_markdown_keys(s3, book))
     missing = cm.missing_chunks(s3, BUCKET, book, manifest)
     if missing:
-        logger.info(
-            "OBSERV ocr_merge.waiting book=%s done=%d total=%d missing=%s",
-            book,
-            len(manifest.chunks) - len(missing),
-            len(manifest.chunks),
-            missing[:5],
+        observe(
+            "ocr_merge",
+            "waiting",
+            status="ok",
+            book=book,
+            done=(len(manifest.chunks) - len(missing)),
+            total=len(manifest.chunks),
+            missing=missing[:5],
         )
         return _ChunkPlan("waiting", manifest=manifest)
     if not cm.claim_merge(s3, BUCKET, book, manifest, force):
@@ -287,11 +298,13 @@ def _report_claimed(s3, book: str, manifest) -> None:
 
     held, _etag = cm.read_claim(s3, BUCKET, book)
     age = cm.claim_age(held) if held else 0
-    logger.info(
-        "OBSERV ocr_merge.already_claimed book=%s submission=%s age_s=%d",
-        book,
-        manifest.submission,
-        age,
+    observe(
+        "ocr_merge",
+        "already_claimed",
+        status="ok",
+        book=book,
+        submission=manifest.submission,
+        age_s=age,
     )
     if age > cm.STALE_CLAIM_WARN:
         observe_warn(
@@ -432,11 +445,13 @@ def _hand_to_crosscheck(s3, book: str, manifest, raw: str) -> str:
     the claim records which task is live, so only THAT task's stop event is acted on."""
     from src.ingestion import ocr_chunk_manifest as cm
 
-    logger.info(
-        "OBSERV ocr_merge.crosscheck book=%s submission=%s validation_url=%s",
-        book,
-        manifest.submission,
-        manifest.validation_url,
+    observe(
+        "ocr_merge",
+        "crosscheck",
+        status="ok",
+        book=book,
+        submission=manifest.submission,
+        validation_url=manifest.validation_url,
     )
     task = _launch_crosscheck(book, manifest.submission)
     if task:
@@ -597,12 +612,13 @@ def _recover_crosscheck(s3, book: str, submission: str, detail: dict) -> dict:
 def _relaunch(s3, book: str, submission: str, retry: int, summary: str) -> dict:
     from src.ingestion import ocr_chunk_manifest as cm
 
-    logger.warning(
-        "OBSERV ocr_merge.crosscheck_retry status=warn book=%s retry=%d %s — relaunching with %s MiB",
-        book,
-        retry,
-        summary,
-        CROSSCHECK_RETRY_MEMORY,
+    observe_warn(
+        "ocr_merge",
+        "crosscheck_retry",
+        book=book,
+        retry=retry,
+        summary=summary,
+        note=f"relaunching with {CROSSCHECK_RETRY_MEMORY} MiB",
     )
     task = _launch_crosscheck(book, submission, CROSSCHECK_RETRY_MEMORY)
     if task:

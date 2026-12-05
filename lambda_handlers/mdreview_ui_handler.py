@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from lambda_handlers import _ui_common as ui_common
 from lambda_handlers._ui_common import UiError
 from src.ingestion.book_slug import is_safe_slug
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import observe, observe_error, observe_warn_counted
 from src.utils.aws_clients import data_bucket, get_s3
 
 logger = logging.getLogger(__name__)
@@ -241,7 +241,13 @@ def _save_snippet(event, s3, bucket: str) -> Dict[str, Any]:
         raise UiError(413, "markdown is too large")
     key = f"ocr-output/{book}/reviewed/p{page_num}.md"
     s3.put_object(Bucket=bucket, Key=key, Body=body)
-    logger.info("OBSERV mdreview.saved key=%s bytes=%d", key, len(body))
+    observe(
+        "mdreview",
+        "saved",
+        status="ok",
+        key=key,
+        bytes=len(body),
+    )
     return _json(200, {"saved": key})
 
 

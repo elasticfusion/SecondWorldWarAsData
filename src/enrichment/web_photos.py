@@ -44,7 +44,7 @@ from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urljoin, urlparse
 
 from src.grok_client import BatchModeCollecting
-from src.utils.observe import observe_warn_counted
+from src.utils.observe import observe, observe_warn_counted
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -294,10 +294,15 @@ def _record_decision(
         )
         return True
     except Exception as e:  # noqa: BLE001 - the photo is still judged; said, not fatal
-        logger.warning(
-            "OBSERV web_photos.decision_not_recorded err=%s status=warn - the URL may be fetched "
-            "again later. Check the task role's access to the api-cache table",
-            type(e).__name__,
+        observe(
+            "web_photos",
+            "decision_not_recorded",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "the URL may be fetched again later. Check the task role's access to"
+                " the api-cache table"
+            ),
         )
         return False
 
@@ -368,10 +373,15 @@ def drop_infected(images: List[Any]) -> int:
             )
     if bad:
         _metric("photos_infected_dropped", len(bad))
-        logger.warning(
-            "OBSERV web_photos.infected_dropped count=%d status=warn - photos ClamAV found "
-            "infected were removed from their record and their URLs ruled out",
-            len(bad),
+        observe(
+            "web_photos",
+            "infected_dropped",
+            status="warn",
+            count=len(bad),
+            note=(
+                "photos ClamAV found infected were removed from their record and "
+                "their URLs ruled out"
+            ),
         )
     return len(bad)
 
@@ -477,11 +487,13 @@ def record_retraction(
     ok = all(_retract_one(img, url, subject, why) for img in gone or [{"url": url}])
     if gone:
         _metric("photos_retracted", len(gone))
-        logger.info(
-            "OBSERV web_photos.retracted entity=%s count=%d recorded=%s",
-            subject.entity_key,
-            len(gone),
-            ok,
+        observe(
+            "web_photos",
+            "retracted",
+            status="ok",
+            entity=subject.entity_key,
+            count=len(gone),
+            recorded=ok,
         )
     return ok
 
@@ -502,10 +514,15 @@ def _retract_one(img: Dict[str, Any], url: str, subject: Subject, why: str) -> b
         )
         return ok
     except Exception as e:  # noqa: BLE001 - said; the caller reports it
-        logger.warning(
-            "OBSERV web_photos.decision_not_recorded err=%s status=warn - a copy of the photo "
-            "may be taken again. Check access to the api-cache table",
-            type(e).__name__,
+        observe(
+            "web_photos",
+            "decision_not_recorded",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "a copy of the photo may be taken again. Check access to the api-"
+                "cache table"
+            ),
         )
         return False
 
@@ -587,8 +604,11 @@ def _ask(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - no answer: never a "no"
-        logger.warning(
-            "OBSERV web_photos.vision_failed err=%s status=warn", type(e).__name__
+        observe(
+            "web_photos",
+            "vision_failed",
+            status="warn",
+            err=type(e).__name__,
         )
         return None
     return _parse(answer)

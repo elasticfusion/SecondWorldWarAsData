@@ -198,6 +198,13 @@ def test_a_row_needs_a_safe_book(book):
 import ecs_entrypoint as ee  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _sigterm_flag_reset():
+    """The SIGTERM handler leaves its running flag set (the process exits); a test must not."""
+    yield
+    ee._sigterm_running.clear()
+
+
 @pytest.fixture
 def table(monkeypatch):
     # per-task wrapper state must not leak into later tests (task 1.2b)

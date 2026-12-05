@@ -9,6 +9,7 @@ import logging
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -155,12 +156,14 @@ def load_record(f: Path, scope: str, expect: type = dict) -> Any:
         logger.debug("record %s gone before %s read it", Path(f).name, scope)
         return None
     except OSError as e:
-        logger.warning(
-            "OBSERV record.unreadable step=%s file=%s err=%s status=warn - skipped this run; "
-            "check the disk / S3 sync if this repeats",
-            scope,
-            Path(f).name,
-            type(e).__name__,
+        observe(
+            "record",
+            "unreadable",
+            status="warn",
+            step=scope,
+            file=Path(f).name,
+            err=type(e).__name__,
+            note="skipped this run; check the disk / S3 sync if this repeats",
         )
         return None
     return data

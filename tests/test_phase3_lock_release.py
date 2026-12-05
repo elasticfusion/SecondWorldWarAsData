@@ -33,6 +33,7 @@ def _stub_run_phase_to_failure(monkeypatch, order):
         "_download_inputs",
         "_stamp_schema_versions",
         "_audit_failed_phase2",
+        "_adopt_lock",  # reads the lock row from DynamoDB
     ):
         monkeypatch.setattr(ee, name, lambda *a, **k: None)
     monkeypatch.setattr(ee, "WORKDIR", mock.MagicMock())
@@ -136,18 +137,25 @@ def test_the_lock_is_deleted_once_per_task(monkeypatch):
     table = mock.MagicMock()
     monkeypatch.setattr(ee, "_released_locks", set())
     monkeypatch.setattr(ee, "_lock_key", lambda s: "lock#phase3#Utah")
+    monkeypatch.setattr(ee, "_lock_token", {"lock#phase3#Utah": "1700000000"})
     monkeypatch.setattr(
         ee.boto3, "resource", lambda *a, **k: mock.Mock(Table=lambda n: table)
     )
     ee._remove_lock(PHASE3)
     ee._remove_lock(PHASE3)
-    table.delete_item.assert_called_once_with(Key={"cache_key": "lock#phase3#Utah"})
+    table.delete_item.assert_called_once_with(
+        Key={"cache_key": "lock#phase3#Utah"},
+        ConditionExpression="#r = :tok",
+        ExpressionAttributeNames={"#r": "response"},
+        ExpressionAttributeValues={":tok": "1700000000"},
+    )
 
 
 def test_a_failed_delete_can_be_retried_and_says_how_to_fix_it(monkeypatch, caplog):
     table = mock.MagicMock()
     table.delete_item.side_effect = [RuntimeError("throttled"), None]
     monkeypatch.setattr(ee, "_released_locks", set())
+    monkeypatch.setattr(ee, "_lock_token", {"lock#phase3#Utah": "1700000000"})
     monkeypatch.setattr(ee, "_lock_key", lambda s: "lock#phase3#Utah")
     monkeypatch.setattr(
         ee.boto3, "resource", lambda *a, **k: mock.Mock(Table=lambda n: table)

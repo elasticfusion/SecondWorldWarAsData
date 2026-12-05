@@ -152,7 +152,7 @@ def test_failures_show_in_the_summary_and_raise_an_anomaly(caplog):
         oe._emit_openserp_summary(snap)
         oe._emit_openserp_anomalies(snap)
     assert "finds_failed=2" in caplog.text
-    assert "OBSERV openserp.anomaly finds_failed=2" in caplog.text
+    assert "kind=finds_failed finds_failed=2" in caplog.text
 
 
 def test_grok_suggested_biography_urls_are_queued_not_written(

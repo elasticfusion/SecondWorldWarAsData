@@ -240,7 +240,7 @@ def test_a_balance_over_the_floor_lets_the_phase_start(monkeypatch, stopped, cap
     monkeypatch.setattr(gb, "balance_usd", lambda: 62.31)
     ee._preflight_balance_check("phase3_enrich_data.py")
     assert stopped["alerts"] == [] and stopped["freed"] == []
-    assert "OBSERV grok.balance usd=62.31" in caplog.text
+    assert "OBSERV grok.balance status=ok usd=62.31" in caplog.text
 
 
 def test_the_balance_is_checked_once_per_task(monkeypatch, stopped):

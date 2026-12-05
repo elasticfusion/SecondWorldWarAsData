@@ -61,4 +61,4 @@ def test_truncation_is_loud(caplog):
 
     with caplog.at_level(logging.WARNING, logger="src.parser"):
         parser.extract_images("x" * 600_000)
-    assert "OBSERV parser.text_truncated area=images" in caplog.text
+    assert "OBSERV parser.text_truncated status=warn area=images" in caplog.text

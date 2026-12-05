@@ -96,7 +96,8 @@ def test_refused_urls_are_said(monkeypatch, caplog):
     }
     monkeypatch.setattr(af, "_fetch_nara_record", lambda n, k: {"record": record})
     af.nara_digital_objects("7", "k")
-    assert "OBSERV nara.scan_urls_refused naId=7 refused=1" in caplog.text
+    assert "OBSERV nara.scan_urls_refused" in caplog.text
+    assert "naId=7 refused=1" in caplog.text
 
 
 def test_the_find_shows_what_approval_would_bring_in(monkeypatch):
@@ -285,7 +286,8 @@ def test_a_download_without_an_approved_fingerprint_is_said(monkeypatch, caplog)
     }
     monkeypatch.setattr(af, "_fetch_nara_record", lambda n, k: {"record": LIVE})
     assert af._nara_fetcher(entry, {"nara_api_key": "k"}) is not None
-    assert "OBSERV acquisition.nara_scans_unpinned naId=6076787" in caplog.text
+    assert "OBSERV acquisition.nara_scans_unpinned" in caplog.text
+    assert "naId=6076787" in caplog.text
 
 
 def test_a_batch_round_then_the_answer_queues_the_find_once(monkeypatch, queued_finds):

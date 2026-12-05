@@ -172,7 +172,8 @@ def test_enrich_all_places_logs_summary(tmp_path, caplog):
 
     with caplog.at_level(logging.INFO):
         ep.enrich_all_places(tmp_path, _Grok({"country": "France"}), max_workers=1)
-    assert "places.legacy_hierarchy kept=0 cleared=1 rederived=0" in caplog.text
+    assert "OBSERV places.legacy_hierarchy" in caplog.text
+    assert "kept=0_cleared=1_rederived=0" in caplog.text
 
 
 def test_repair_write_refused_alerts(tmp_path, monkeypatch, _io):

@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 from src.schemas import ULID_REGEX
 from src.schemas.bibliography_output import COPY_ISSUES as ISSUES
 from src.utils.ids import new_ulid
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 from src.utils.url_hygiene import scrub
 
 logger = logging.getLogger(__name__)
@@ -208,10 +208,12 @@ def apply(
         rec["copy_issues"] = want
     else:
         rec.pop("copy_issues", None)
-    logger.info(
-        "OBSERV copy_issues.applied bib=%s notes=%d",
-        str(rec.get("BibliographyID") or "")[:26],
-        len(want),
+    observe(
+        "copy_issues",
+        "applied",
+        status="ok",
+        bib=str(rec.get("BibliographyID") or "")[:26],
+        notes=len(want),
     )
     return True
 

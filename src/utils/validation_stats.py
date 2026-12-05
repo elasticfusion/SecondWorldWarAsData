@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from src.utils.clock import utc_now_iso
 from src.utils.config import get_aws_region
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -339,14 +340,16 @@ def write_validation_stats(
     # Canonical, greppable OBSERV rollup (the human "Validation stats:" line above is not matched by
     # OBSERV-keyed monitors). block_rate is *1000 as an int permille to keep the line int-only (no
     # float-format log-forging surface, per repo convention).
-    logger.info(
-        "OBSERV validation.summary allow=%d block=%d warn=%d empty=%d flagged=%d block_permille=%d",
-        t.get(OUTCOME_ALLOW, 0),
-        t.get(OUTCOME_BLOCK, 0),
-        t.get(OUTCOME_WARN, 0),
-        t.get(OUTCOME_EMPTY, 0),
-        t.get(OUTCOME_FLAGGED, 0),
-        int(snap["block_rate"] * 1000),
+    observe(
+        "validation",
+        "summary",
+        status="ok",
+        allow=t.get(OUTCOME_ALLOW, 0),
+        block=t.get(OUTCOME_BLOCK, 0),
+        warn=t.get(OUTCOME_WARN, 0),
+        empty=t.get(OUTCOME_EMPTY, 0),
+        flagged=t.get(OUTCOME_FLAGGED, 0),
+        block_permille=int(snap["block_rate"] * 1000),
     )
     for c in snap["systematic_clusters"]:
         logger.warning(
@@ -364,14 +367,16 @@ def write_validation_stats(
         # ERRORs) raises ONE greppable OBSERV anomaly. entity/outcome/keyword are bounded vocab
         # (entity names, OUTCOME_* constants, jsonschema validator keywords / known flag codes) —
         # no record-derived text, so this is log-forging/PII safe.
-        logger.warning(
-            "OBSERV validation.systematic entity=%s outcome=%s keyword=%s count=%d total=%d permille=%d",
-            c["entity"],
-            c.get("outcome", OUTCOME_BLOCK),
-            c["keyword"],
-            c.get("count", c.get("blocks", 0)),
-            c["entity_total"],
-            int(c["rate"] * 1000),
+        observe(
+            "validation",
+            "systematic",
+            status="warn",
+            entity=c["entity"],
+            outcome=c.get("outcome", OUTCOME_BLOCK),
+            keyword=c["keyword"],
+            count=c.get("count", c.get("blocks", 0)),
+            total=c["entity_total"],
+            permille=int(c["rate"] * 1000),
         )
     # Systematic clusters are an UPSTREAM-CODE-BUG signal — alert the operator, don't just log.
     # Publish free-form text to the {env}-wwii-phase2-complete SNS topic, which fans out to

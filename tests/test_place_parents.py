@@ -73,7 +73,7 @@ def test_a_name_shared_by_two_places_of_the_right_type_is_not_guessed(tmp_path, 
     with caplog.at_level(logging.WARNING):
         assert link_parent_place_ids(tmp_path) == 0
     assert _parent(tmp_path, "Tbilisi") is None
-    assert "OBSERV places.parent_link_unresolved ambiguous=1" in caplog.text
+    assert "OBSERV places.parent_link_unresolved status=warn ambiguous=1" in caplog.text
     assert "georgia" in caplog.text
 
 
@@ -113,7 +113,7 @@ def test_every_outcome_is_counted(tmp_path, caplog):
     with caplog.at_level(logging.INFO):
         link_parent_place_ids(tmp_path)
     assert (
-        "OBSERV places.parent_link linked=0 field_mismatch=0 ambiguous=0 cycle=0 not_found=1 refused=0 status=ok"
+        "OBSERV places.parent_link status=ok linked=0 field_mismatch=0 ambiguous=0 cycle=0 not_found=1 refused=0"
         in caplog.text
     )
 
@@ -160,7 +160,7 @@ def test_a_mislabelled_link_is_named_so_it_can_be_checked(tmp_path, caplog):
     _place(tmp_path, "Wiltz", "town", {"country": "Luxembourg"})
     with caplog.at_level(logging.INFO):
         link_parent_place_ids(tmp_path)
-    assert "examples=Wiltz -> luxembourg" in caplog.text
+    assert "examples=Wiltz_->_luxembourg" in caplog.text
 
 
 def test_a_cycle_names_the_place(tmp_path, caplog):

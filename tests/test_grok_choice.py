@@ -36,7 +36,8 @@ def test_unusable_twice_is_none_and_both_are_evicted(caplog):
     evict = mock.Mock()
     assert gc.ask_choice(lambda: "I cannot say", ("YES", "NO"), evict, what="t") is None
     assert (
-        evict.call_count == 2 and "OBSERV grok.unusable_verdict what=t" in caplog.text
+        evict.call_count == 2
+        and "OBSERV grok.unusable_verdict status=warn what=t" in caplog.text
     )
 
 

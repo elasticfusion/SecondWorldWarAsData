@@ -19,6 +19,13 @@ os.environ.setdefault("S3_BUCKET", "test-bucket")
 import ecs_entrypoint as ee  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _sigterm_flag_reset():
+    """The SIGTERM handler leaves its running flag set (the process exits); a test must not."""
+    yield
+    ee._sigterm_running.clear()
+
+
 @pytest.fixture
 def alerts(monkeypatch):
     """Capture observe_error calls in ecs_entrypoint; reset the once-per-task flag."""
@@ -89,6 +96,7 @@ def test_sigterm_alerts_once(alerts, monkeypatch):
         ee._handle_sigterm(signal.SIGTERM, None)
     assert stop.value.code == 143
     _one(alerts, "task_stopped")
+    ee._sigterm_running.clear()  # a second task's stop: the flag is per process
     with pytest.raises(SystemExit):
         ee._handle_sigterm(signal.SIGTERM, None)
     assert len(alerts) == 1, "a second stop of the same task must not alert again"
@@ -302,7 +310,7 @@ def test_a_suppressed_stop_alert_is_logged(alerts, monkeypatch, caplog):
     with caplog.at_level("INFO"):
         ee._alert_phase_stopped("task_stopped", "x")
     assert alerts == []
-    assert "phase.stop_alert_suppressed event=task_stopped" in caplog.text
+    assert "phase.stop_alert_suppressed status=ok event_=task_stopped" in caplog.text
 
 
 def test_a_failed_failure_notice_does_not_suppress_the_next_alert(

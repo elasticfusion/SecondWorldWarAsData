@@ -14,6 +14,15 @@ from moto import mock_aws
 os.environ.setdefault("S3_BUCKET", "test-bucket")
 
 import ecs_entrypoint as ee  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _sigterm_flag_reset():
+    """The SIGTERM handler leaves its running flag set (the process exits); a test must not."""
+    yield
+    ee._sigterm_running.clear()
+
+
 from scripts import resume_book  # noqa: E402
 from src.utils import pending_queue as pq  # noqa: E402
 from src.utils import stop_cause  # noqa: E402

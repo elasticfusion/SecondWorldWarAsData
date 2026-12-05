@@ -8,9 +8,14 @@ Future: Import get_pipeline_status() from a Flask/FastAPI route.
 import json
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2])
+)  # the repo root, for src.utils
 
 logger = logging.getLogger(__name__)
 
@@ -126,11 +131,13 @@ def _collect_phase_status(
 
         lock_age = None
         if lock:
-            try:
-                lock_ts = int(lock.get("response", "0"))
+            from src.utils.lock_token import (
+                acquired_at,
+            )  # "<epoch>:<nonce>" or a bare epoch
+
+            lock_ts = acquired_at(lock.get("response"))
+            if lock_ts is not None:
                 lock_age = int((datetime.now(timezone.utc).timestamp() - lock_ts) / 60)
-            except (ValueError, TypeError):
-                pass
 
         status["phases"][phase] = {
             "status": phase_status,

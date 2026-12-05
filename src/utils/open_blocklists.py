@@ -45,7 +45,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.utils.clock import utc_now_iso, utc_today_iso
 from src.utils.hashing import sha256_hex
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -363,10 +363,12 @@ def _read_index() -> Optional[Tuple[Index, Dict[str, Any]]]:
         _say_off(f"{type(e).__name__}: {e}"[:120])
         return None
     _say_if_stale(manifest)
-    logger.info(
-        "OBSERV open_blocklists.loaded domains=%d built_at=%s",
-        len(index[0]),
-        manifest.get("built_at"),
+    observe(
+        "open_blocklists",
+        "loaded",
+        status="ok",
+        domains=len(index[0]),
+        built_at=manifest.get("built_at"),
     )
     return index, manifest
 
@@ -629,13 +631,15 @@ def _download(name: str, url: str) -> Optional[bytes]:
 
 
 def _failed(name: str, why: str) -> None:
-    logger.warning(
-        "OBSERV open_blocklists.download_failed list=%s why=%s status=warn - its last copy is "
-        "used; if this repeats for %d days it is said stale (check egress to its host, or whether "
-        "the list moved: open_blocklists.SOURCES)",
-        name,
-        why[:160],
-        STALE_DAYS,
+    observe(
+        "open_blocklists",
+        "download_failed",
+        status="warn",
+        list=name,
+        why=why[:160],
+        note=f"its last copy is used; if this repeats for {STALE_DAYS} days it is said "
+        "stale (check egress to its host, or whether the list moved: "
+        "open_blocklists.SOURCES)",
     )
 
 
@@ -663,10 +667,15 @@ def _write_index(
 ) -> Dict[str, Any]:
     rules = suffix_rules(_verified(store, psl)) if psl else None
     if rules is None:
-        logger.warning(
-            "OBSERV open_blocklists.no_suffix_list status=warn - the Public Suffix List is not "
-            "kept yet, so a listed public suffix covers the sites under it this run; see "
-            "open_blocklists.download_failed list=psl"
+        observe(
+            "open_blocklists",
+            "no_suffix_list",
+            status="warn",
+            note=(
+                "the Public Suffix List is not kept yet, so a listed public suffix "
+                "covers the sites under it this run; see "
+                "open_blocklists.download_failed list=psl"
+            ),
         )
     index = build_index(
         {n: parse(_verified(store, m)) for n, m in sources.items()}, rules
@@ -687,12 +696,14 @@ def _write_index(
     }
     _prune(store, [*sources.values(), *([psl] if psl else [])])
     reset()
-    logger.info(
-        "OBSERV open_blocklists.refreshed fetched=%d domains=%d exact=%d sources=%s",
-        fetched,
-        len(index[0]),
-        sum(1 for m in index[1] if m & _EXACT),
-        ",".join(f"{n}:{m.get('entries')}" for n, m in sorted(sources.items())),
+    observe(
+        "open_blocklists",
+        "refreshed",
+        status="ok",
+        fetched=fetched,
+        domains=len(index[0]),
+        exact=sum(1 for m in index[1] if m & _EXACT),
+        sources=",".join(f"{n}:{m.get('entries')}" for n, m in sorted(sources.items())),
     )
     return manifest
 

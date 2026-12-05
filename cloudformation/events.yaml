@@ -503,7 +503,7 @@ Resources:
     Type: AWS::Logs::MetricFilter
     Properties:
       LogGroupName: !Sub /ecs/${EnvironmentName}-wwii-pipeline
-      FilterPattern: '"BatchSubmissionError"'
+      FilterPattern: '"OBSERV batch.submission_error"'
       MetricTransformations:
         - MetricName: BatchSubmissionErrors
           MetricNamespace: !Sub ${EnvironmentName}-wwii/concurrency

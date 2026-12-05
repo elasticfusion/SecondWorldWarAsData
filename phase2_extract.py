@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 
 from src.utils.config import load_config, get_paths
-from src.utils.observe import observe_error, observe_warn
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 from src.utils.logger import setup_logging
 from src.utils.chunked_extract import ChunksDropped
 from src.utils.stop_cause import RecordCorrupt
@@ -105,17 +105,19 @@ def _log_phase2_summary(output_root: Path, logger) -> dict:
                 counts[name] = _count_entity_dir(output_root / name)
 
         summary = " ".join(f"{k}={v}" for k, v in counts.items())
-        logger.info("OBSERV phase2.summary %s", summary)
+        observe("phase2", "summary", status="ok", **counts)
         # Make a zero LOUD only for CORE types (events/people/places/dates) that should essentially
         # never be 0 on a real run — this is the "zero = probable bug" signal. Optional types
         # (maps/images/casualties/weather/equipment/logistics/people_groups) are legitimately 0 for
         # many chapters, so their zeros are reported at INFO to avoid crying wolf (SUGGESTION-1).
         core_zeros = [k for k in core_types if counts.get(k, 0) == 0]
         if core_zeros:
-            logger.warning(
-                "OBSERV phase2.summary.zero scope=core entity_types=%s "
-                "(0 persisted — probable bug, verify)",
-                ",".join(core_zeros),
+            observe_warn(
+                "phase2",
+                "summary.zero",
+                zero_scope="core",
+                entity_types=",".join(core_zeros),
+                note="0 persisted for a core type: probable bug, verify the extraction",
             )
         optional_zeros = [
             k for k, v in counts.items() if v == 0 and k not in core_types
@@ -142,7 +144,7 @@ def _report_optional_outcomes(counts: dict, optional_zeros: list, logger) -> Non
             errors=",".join(f"{k}:{errors[k]}" for k in failed),
             note=(
                 "0 records persisted because the extractor raised, not because the text has "
-                "none; the OBSERV optional.persisted status=error lines in this task's log give "
+                "none; the OBSERV optional.persisted lines in this task's log give "
                 "the cause - fix it and re-run Phase 2 for the book (failed events are not marked "
                 "processed, so they are retried)"
             ),
@@ -155,15 +157,18 @@ def _report_optional_outcomes(counts: dict, optional_zeros: list, logger) -> Non
             entity_types=",".join(partial),
             errors=",".join(f"{k}:{errors[k]}" for k in partial),
             note=(
-                "some events' extraction raised (see OBSERV optional.persisted status=error); "
+                "some events' extraction raised (see the OBSERV optional.persisted lines); "
                 "those events are retried on the next Phase 2 run for the book"
             ),
         )
     if empty:
-        logger.info(
-            "OBSERV phase2.summary.zero scope=optional entity_types=%s "
-            "(0 persisted, no extractor errors — expected for some chapters)",
-            ",".join(empty),
+        observe(
+            "phase2",
+            "summary.zero",
+            status="ok",
+            zero_scope="optional",
+            entity_types=",".join(empty),
+            note="0 persisted, no extractor errors: expected for some chapters",
         )
 
 
@@ -246,11 +251,15 @@ def _apply_scope_guard(parsed_files, book, expected_count, content_root, logger)
             # A corrupt/unreadable run_scope record silently DOWNGRADES the scope guard to the
             # weaker magic-50 fallback (recorded_expected stays None). That must be VISIBLE — a
             # downgraded guard is exactly when a fan-out bug could slip through unnoticed.
-            logger.warning(
-                "OBSERV run_scope.read_failed book=%r err=%s — scope guard DOWNGRADED to the "
-                "magic-50 fallback (recorded Phase-1 count unavailable)",
-                book,
-                _e,
+            observe_warn(
+                "run_scope",
+                "read_failed",
+                book=book,
+                err=_e,
+                note=(
+                    "scope guard DOWNGRADED to the magic-50 fallback (recorded Phase-1 count "
+                    "unavailable); check the Phase 1 scope record"
+                ),
             )
 
     try:
@@ -454,7 +463,7 @@ def _on_chunks_dropped(output_root, entity_type, event_file, exc, logger) -> Non
 
 
 def _observe_optional_error(logger, entity, event_name, exc):
-    """Emit `OBSERV optional.persisted ... status=error` when an OPTIONAL extractor raised, and
+    """Emit `OBSERV optional.persisted` warning when an OPTIONAL extractor raised, and
     count it per entity so the end-of-run summary can tell "0 because it failed" from "0, nothing
     in the text" (_log_phase2_summary).
 
@@ -467,11 +476,15 @@ def _observe_optional_error(logger, entity, event_name, exc):
             _OPTIONAL_ERRORS[(entity, event_name)] = (
                 _OPTIONAL_ERRORS.get((entity, event_name), 0) + 1
             )
-        logger.error(
-            "OBSERV optional.persisted entity=%s event=%s status=error error=%s",
-            entity,
-            event_name,
-            exc,
+        observe_warn_counted(
+            "optional",
+            "persisted",
+            key=(entity,),
+            entity=entity,
+            event_file=event_name,
+            error=type(exc).__name__,
+            note="an optional extractor raised for this event; it is retried on the next "
+            "Phase 2 run and the end-of-run summary raises one alert for the entity",
         )
     except Exception:  # noqa: BLE001 - never let telemetry mask the real error
         pass
@@ -530,10 +543,13 @@ def _extract_weather(event_file, parsed_file, grok_client, output_root, config, 
         )
         if result:
             logger.info("    ✓ Weather updated")
-        logger.info(
-            "OBSERV optional.persisted entity=weather event=%s persisted=%s",
-            event_file.name,
-            bool(result),
+        observe(
+            "optional",
+            "persisted",
+            status="ok",
+            entity="weather",
+            event_=event_file.name,
+            persisted=bool(result),
         )
         _observe_optional_ok("weather", str(event_file))
     except RecordCorrupt:
@@ -545,8 +561,12 @@ def _extract_weather(event_file, parsed_file, grok_client, output_root, config, 
         logger.error("    Weather file I/O error for %s: %s", event_file.name, e)
         _observe_optional_error(logger, "weather", str(event_file), e)
     except BatchModeCollecting:
-        logger.info(
-            "OBSERV optional.collecting entity=weather event=%s", event_file.name
+        observe(
+            "optional",
+            "collecting",
+            status="ok",
+            entity="weather",
+            event_=event_file.name,
         )
     except Exception as e:  # pylint: disable=broad-except
         logger.error("    Error extracting weather from %s: %s", event_file.name, e)
@@ -570,10 +590,13 @@ def _extract_equipment(event_file, grok_client, output_root, config, logger):
         )
         if equipment_files:
             logger.info("    ✓ Equipment: %d file(s)", len(equipment_files))
-        logger.info(
-            "OBSERV optional.persisted entity=equipment event=%s count=%d",
-            event_file.name,
-            len(equipment_files or []),
+        observe(
+            "optional",
+            "persisted",
+            status="ok",
+            entity="equipment",
+            event_=event_file.name,
+            count=len(equipment_files or []),
         )
         _observe_optional_ok("equipment", str(event_file))
     except RecordCorrupt:
@@ -585,8 +608,12 @@ def _extract_equipment(event_file, grok_client, output_root, config, logger):
         logger.error("    Equipment file I/O error for %s: %s", event_file.name, e)
         _observe_optional_error(logger, "equipment", str(event_file), e)
     except BatchModeCollecting:
-        logger.info(
-            "OBSERV optional.collecting entity=equipment event=%s", event_file.name
+        observe(
+            "optional",
+            "collecting",
+            status="ok",
+            entity="equipment",
+            event_=event_file.name,
         )
     except Exception as e:  # pylint: disable=broad-except
         logger.error("    Error extracting equipment from %s: %s", event_file.name, e)
@@ -608,11 +635,13 @@ def _optional_done(entity, event_file, output_root, logger, result) -> None:
     """Log, stamp and observe a completed optional extraction."""
     if result:
         logger.info("    ✓ %s updated", entity.capitalize())
-    logger.info(
-        "OBSERV optional.persisted entity=%s event=%s count=%d",
-        entity,
-        event_file.name,
-        len(result) if hasattr(result, "__len__") else (1 if result else 0),
+    observe(
+        "optional",
+        "persisted",
+        status="ok",
+        entity=entity,
+        event_=event_file.name,
+        count=(len(result) if hasattr(result, "__len__") else (1 if result else 0)),
     )
     _mark_extracted(output_root, entity, event_file.name)
     _observe_optional_ok(entity, str(event_file))
@@ -634,8 +663,12 @@ def _run_optional_extractor(entity, event_file, output_root, config, logger, run
     except ChunksDropped as e:
         _on_chunks_dropped(output_root, entity, event_file, e, logger)
     except BatchModeCollecting:
-        logger.info(
-            "OBSERV optional.collecting entity=%s event=%s", entity, event_file.name
+        observe(
+            "optional",
+            "collecting",
+            status="ok",
+            entity=entity,
+            event_=event_file.name,
         )
     except Exception as e:  # pylint: disable=broad-except
         kind = (

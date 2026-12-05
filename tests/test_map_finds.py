@@ -467,7 +467,7 @@ def test_a_second_approved_item_of_the_same_map_is_said_not_written(
     with caplog.at_level("INFO"):
         assert mf.apply_approved(tmp_path, {}) == 1
     assert "map_finds.already_a_record" in caplog.text
-    assert "map_finds.apply approved=2 written=1" in caplog.text
+    assert "map_finds.apply status=ok approved=2 written=1" in caplog.text
 
 
 def test_a_records_paths_are_its_own_never_the_drafts():

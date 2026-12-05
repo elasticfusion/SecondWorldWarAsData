@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.enrichment import nara_pull_list as npl  # noqa: E402
+from src.utils.observe import observe, observe_error  # noqa: E402
 
 logger = logging.getLogger("nara_pull_list")
 BIB_PREFIX = "output/bibliography/"
@@ -165,19 +166,25 @@ def _slug_in_use(s3: Any, bucket: str, table: Any, slug: str) -> bool:
 def _remove_row(table: Any, slug: str) -> None:
     try:
         table.delete_item(Key={"cache_key": npl.SCAN_PREFIX + slug})
-        # Operator CLI (run by a person at a terminal, never unattended): a status=error line on the
-        # console IS seen, so it is not routed through observe_error (no SNS from a laptop).
-        logger.error(
-            "OBSERV nara_pull.scan_rolled_back slug=%s status=error - the upload failed",
-            slug,
+        # Operator CLI (run by a person at a terminal, never unattended): the console line IS
+        # seen, so escalate=False (no SNS from a laptop); the line is still sanitised.
+        observe_error(
+            "nara_pull",
+            "scan_rolled_back",
+            escalate=False,
+            slug=slug,
+            note="the upload failed, so the scan record was rolled back; fix the upload error "
+            "and re-run",
         )
     except Exception as e:  # noqa: BLE001
-        logger.error(
-            "OBSERV nara_pull.scan_rollback_failed slug=%s err=%s status=error - delete the "
-            "cache-table item %r by hand, else Phase 3 binds a file that was never uploaded",
-            slug,
-            type(e).__name__,
-            npl.SCAN_PREFIX + slug,
+        observe_error(
+            "nara_pull",
+            "scan_rollback_failed",
+            escalate=False,
+            slug=slug,
+            err=type(e).__name__,
+            note=f"delete the cache-table item {npl.SCAN_PREFIX + slug!r} by hand, else Phase 3 "
+            "binds a file that was never uploaded",
         )
 
 
@@ -228,10 +235,12 @@ def _upload(args, table, s3, bucket, slug: str, key: str, row: Dict[str, Any]) -
         Item={"cache_key": npl.SCAN_PREFIX + slug, "response": json.dumps(row)},
         ConditionExpression="attribute_not_exists(cache_key)",
     )
-    logger.info(
-        "OBSERV nara_pull.scan_provenance_written slug=%s bib=%s",
-        slug,
-        row["BibliographyID"],
+    observe(
+        "nara_pull",
+        "scan_provenance_written",
+        status="ok",
+        slug=slug,
+        bib=row["BibliographyID"],
     )
     uploaded = False
     try:
@@ -250,7 +259,13 @@ def _upload(args, table, s3, bucket, slug: str, key: str, row: Dict[str, Any]) -
     finally:
         if not uploaded:
             _remove_row(table, slug)
-    logger.info("OBSERV nara_pull.scan_uploaded slug=%s key=%s", slug, key)
+    observe(
+        "nara_pull",
+        "scan_uploaded",
+        status="ok",
+        slug=slug,
+        key=key,
+    )
 
 
 def cmd_add_scan(args) -> int:

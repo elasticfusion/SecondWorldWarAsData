@@ -37,7 +37,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from src.utils.clock import utc_now_iso
 from src.utils.text_utils import safe_path_segment
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -157,11 +157,15 @@ def _write_book(
     if (
         not own and source_url
     ):  # a book with no source URL is simply not a HyperWar volume
-        logger.warning(
-            "OBSERV corpus_links.book_volume_unknown book=%r status=warn - the book's source URL "
-            "is not an ibiblio HyperWar volume page, so it is not counted as holding any volume "
-            "(its own volume may be listed as pending). Check the book's meta.yaml source_url",
-            book[:80],
+        observe_warn(
+            "corpus_links",
+            "book_volume_unknown",
+            book=book[:80],
+            note=(
+                "the book's source URL is not an ibiblio HyperWar volume page, so it is not counted "
+                "as holding any volume (its own volume may be listed as pending). "
+                "Check the book's meta.yaml source_url"
+            ),
         )
     _write(
         store,
@@ -186,12 +190,13 @@ def _capped(
 ) -> Dict[str, List[Dict[str, Any]]]:
     if len(by_volume) <= _MAX_VOLUMES_PER_BOOK:
         return by_volume
-    logger.warning(
-        "OBSERV corpus_links.too_many_volumes book=%r volumes=%d cap=%d status=warn - only the "
-        "most-cited are indexed; check the book's links (a real book cites a few volumes)",
-        book[:80],
-        len(by_volume),
-        _MAX_VOLUMES_PER_BOOK,
+    observe_warn(
+        "corpus_links",
+        "too_many_volumes",
+        book=book[:80],
+        volumes=len(by_volume),
+        cap=_MAX_VOLUMES_PER_BOOK,
+        note="only the most-cited are indexed; check the book's links (a real book cites a few volumes)",
     )
     top = sorted(by_volume, key=lambda v: -len(by_volume[v]))[:_MAX_VOLUMES_PER_BOOK]
     return {v: by_volume[v] for v in top}
@@ -202,13 +207,14 @@ def _write_citations(
 ) -> int:
     """Write ``citations/<vol>/<book>.json``; returns the citations kept."""
     if len(cites) > _MAX_CITATIONS:
-        logger.warning(
-            "OBSERV corpus_links.citations_capped book=%r volume=%s citations=%d cap=%d "
-            "status=warn - only the first are kept; check the book's links to this volume",
-            book[:80],
-            vol,
-            len(cites),
-            _MAX_CITATIONS,
+        observe_warn(
+            "corpus_links",
+            "citations_capped",
+            book=book[:80],
+            volume=vol,
+            citations=len(cites),
+            cap=_MAX_CITATIONS,
+            note="only the first are kept; check the book's links to this volume",
         )
     _write(
         store,
@@ -328,11 +334,16 @@ def _read_all(
         except Exception as e:  # noqa: BLE001 - said; that file is left out
             if failed is not None:
                 failed.append(path)
-            logger.warning(
-                "OBSERV corpus_links.unreadable path=%s err=%s status=warn - left out of the "
-                "ingestion list; it is rewritten by its book's next Phase 3 run",
-                path[:160],
-                type(e).__name__,
+            observe(
+                "corpus_links",
+                "unreadable",
+                status="warn",
+                path=path[:160],
+                err=type(e).__name__,
+                note=(
+                    "left out of the ingestion list; it is rewritten by its book's "
+                    "next Phase 3 run"
+                ),
             )
             continue
         if isinstance(data, dict):
@@ -369,13 +380,16 @@ def build_ingest_list(
         "volumes": ordered,
     }
     _write(store, INGEST_LIST, result)
-    logger.info(
-        "OBSERV corpus_links.ingest_list volumes=%d pending=%d held=%d - pending volumes are "
-        "cited but not in the corpus: ingest them (owner-approved batches) from corpus-links/%s",
-        len(ordered),
-        result["pending"],
-        result["held"],
-        INGEST_LIST,
+    observe_info(
+        "corpus_links",
+        "ingest_list",
+        volumes=len(ordered),
+        pending=result["pending"],
+        held=result["held"],
+        note=(
+            "pending volumes are cited but not in the corpus: ingest them "
+            f"(owner-approved batches) from corpus-links/{INGEST_LIST}"
+        ),
     )
     return result
 
@@ -546,12 +560,14 @@ def write_links(
             counts["chapter"] += sum(1 for k in links if k["match"] == "chapter")
     if not partial:
         _drop_stale_links(store, {_segment(b) for b in by_citing})
-    logger.info(
-        "OBSERV corpus_links.links built=%d to_chapter=%d to_volume_only=%d books=%d",
-        counts["links"],
-        counts["chapter"],
-        counts["links"] - counts["chapter"],
-        len(by_citing),
+    observe(
+        "corpus_links",
+        "links",
+        status="ok",
+        built=counts["links"],
+        to_chapter=counts["chapter"],
+        to_volume_only=(counts["links"] - counts["chapter"]),
+        books=len(by_citing),
     )
     return counts
 

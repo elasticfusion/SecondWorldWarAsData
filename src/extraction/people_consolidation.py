@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 
 from src.utils.entity_records import merge_mentions
 from src.grok_client import GrokClient
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -160,10 +161,12 @@ def _save_consolidated_data(output_file: Path, merged_people: list) -> bool:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(output_data, f, indent=2, ensure_ascii=False)
         os.replace(tmp, output_file)
-        logger.info(
-            "OBSERV people_consolidation.save file=%s people=%d",
-            getattr(output_file, "name", output_file),
-            len(merged_people),
+        observe(
+            "people_consolidation",
+            "save",
+            status="ok",
+            file=getattr(output_file, "name", output_file),
+            people=len(merged_people),
         )
         return True
     except Exception as e:  # noqa: BLE001

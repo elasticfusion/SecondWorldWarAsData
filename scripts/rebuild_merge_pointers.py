@@ -46,6 +46,8 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.utils.observe import observe, observe_error  # noqa: E402
+
 logger = logging.getLogger("rebuild_merge_pointers")
 
 SOURCE = "rebuild-c3"
@@ -72,10 +74,12 @@ def _read(storage, key: str) -> Optional[Dict[str, Any]]:
     try:
         data = storage.read_json(key)
     except Exception as e:  # noqa: BLE001 - an unreadable copy goes to review
-        logger.warning(
-            "OBSERV merge_pointers.unreadable key=%r error=%s",
-            key[:200],
-            type(e).__name__,
+        observe(
+            "merge_pointers",
+            "unreadable",
+            status="warn",
+            key=key[:200],
+            error=type(e).__name__,
         )
         return None
     return data if isinstance(data, dict) else None
@@ -252,7 +256,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not bucket:
         # Operator CLI (run by a person at a terminal, never unattended): the console error IS seen,
         # so the status=error lines of this script are not routed through observe_error.
-        logger.error("OBSERV merge_pointers.no_bucket status=error - set S3_BUCKET")
+        observe_error(
+            "merge_pointers",
+            "no_bucket",
+            escalate=False,
+            note="set S3_BUCKET and re-run",
+        )
         return 2
     from src.utils.storage import S3Storage
 
@@ -269,35 +278,45 @@ def main(argv: Optional[List[str]] = None) -> int:
     applied = report.get("applied", {})
     aliases = report.get("aliases_applied", {})
     if aliases:
-        logger.info(
-            "OBSERV merge_pointers.aliases records=%d failed=%d",
-            len(aliases["added"]),
-            len(aliases["failed"]),
+        observe(
+            "merge_pointers",
+            "aliases",
+            status="ok",
+            records=len(aliases["added"]),
+            failed=len(aliases["failed"]),
         )
     if aliases.get("failed"):
-        logger.error(
-            "OBSERV merge_pointers.aliases_failed status=error count=%d - these survivors did "
-            "not get their merged-away names: see 'aliases_applied.failed' in %s, fix the "
-            "record (the schema.not_usable / write guard line names the field), then re-run "
-            "--apply-aliases",
-            len(aliases["failed"]),
-            args.report,
+        observe_error(
+            "merge_pointers",
+            "aliases_failed",
+            escalate=False,
+            count=len(aliases["failed"]),
+            note="these survivors did not get their merged-away names: see "
+            f"'aliases_applied.failed' in {args.report}, fix the record (the schema.not_usable "
+            "/ write guard line names the field), then re-run --apply-aliases",
         )
-    logger.info(
-        "OBSERV merge_pointers.done pointers=%d review=%d stored=%s failed=%s report=%s",
-        len(report["pointers"]),
-        len(report["review"]),
-        applied.get("stored", "-"),
-        applied.get("failed", "-"),
-        args.report,
+    observe(
+        "merge_pointers",
+        "done",
+        status="ok",
+        pointers=len(report["pointers"]),
+        review=len(report["review"]),
+        stored=applied.get("stored", "-"),
+        failed=applied.get("failed", "-"),
+        report=args.report,
     )
     if report["review"] or applied.get("failed"):
-        logger.warning(
-            "OBSERV merge_pointers.needs_review status=warn - %d snapshot(s) gave no pointer "
-            "and %s pointer(s) failed: see 'review' in %s and the id_aliases error lines",
-            len(report["review"]),
-            applied.get("failed", 0),
-            args.report,
+        observe(
+            "merge_pointers",
+            "needs_review",
+            status="warn",
+            review=len(report["review"]),
+            failed=applied.get("failed", 0),
+            note=(
+                f"{len(report['review'])} snapshot(s) gave no pointer and "
+                f"{applied.get('failed', 0)} pointer(s) failed: see 'review' in "
+                f"{args.report} and the id_aliases error lines"
+            ),
         )
     return 1 if applied.get("failed") or aliases.get("failed") else 0
 

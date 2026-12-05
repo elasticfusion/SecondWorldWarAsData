@@ -14,13 +14,15 @@ content rewriter — it only re-formats already-present text into clean markdown
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from src.utils.grok_models import (
     GrokFundsExhausted,
     GrokUnreachable,
     clear_transient_stop,
 )
+
+from src.utils.observe import observe_info, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -37,18 +39,20 @@ def _observe_mdcorrect(changed: bool, status: str, *, reason: str = "") -> None:
     ``ok`` is info; ``skipped`` (nothing to repair) and ``error`` are LOUD.
     Fail-safe: observability never raises into the (best-effort) repair.
     """
-    try:
-        base = "OBSERV mdcorrect.applied changed=%s status=%s" % (bool(changed), status)
-        if reason:
-            base += " reason=%s" % (str(reason)[:200],)
-        if status == "ok":
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks repair  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    fields: Dict[str, Any] = {"changed": bool(changed), "outcome": status}
+    if reason:
+        fields["reason"] = str(reason)[:200]
+    if status == "ok":
+        observe_info("mdcorrect", "applied", **fields)
+    else:
+        observe_warn_counted(
+            "mdcorrect",
+            "applied",
+            key=(status,),
+            note="the Grok markdown repair gave nothing usable, so the text goes to human "
+            "review: check the 'reason' field and the source's OCR quality",
+            **fields,
+        )
 
 
 _SYSTEM = (

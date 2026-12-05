@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Schema version this module targets — derived from the central per-entity map.
 from src.schemas import entity_version as _entity_version
+from src.utils.observe import observe, observe_info  # noqa: E402
 
 SCHEMA_TARGET = _entity_version("places")
 
@@ -114,11 +115,12 @@ def _is_valid_place_mention(mention: Dict[str, Any]) -> bool:
     # Null coordinates: keep ONLY if it is a Phase-3-geocodable landmark (height/situational),
     # otherwise drop (a null-coord settlement/region is a genuine extraction miss).
     if _is_phase3_geocodable_landmark(mention):
-        logger.info(
-            "OBSERV places.landmark_kept name=%r geography_type=%r — null coords, "
-            "deferred to Phase-3 geocoding",
-            mention.get("current_name"),
-            mention.get("geography_type"),
+        observe_info(
+            "places",
+            "landmark_kept",
+            name=mention.get("current_name"),
+            geography_type=mention.get("geography_type"),
+            note="null coords, deferred to Phase-3 geocoding",
         )
         return True
 
@@ -413,11 +415,13 @@ def _observe_places_yield(
 ):
     """Emit the places extract rollup + expected-yield baseline + all-empty alarm. Fail-safe."""
     logger.info("  Updated %d place(s) in central repository", places_updated)
-    logger.info(
-        "OBSERV places.extract event_id=%s sub_events=%d places_updated=%d",
-        event_id or "?",
-        len(sub_events),
-        places_updated,
+    observe(
+        "places",
+        "extract",
+        status="ok",
+        event_id=(event_id or "?"),
+        sub_events=len(sub_events),
+        places_updated=places_updated,
     )
     observe_extraction("places", event_data, places_updated, empty_counter)
 
@@ -450,7 +454,14 @@ def _build_new_place_record(place_name: str, mention: Dict[str, Any]) -> Dict[st
     llm_place_id = mention.get("PlaceMentionID")
     place_id = new_ulid()
     if llm_place_id and llm_place_id != place_id:
-        logger.info("OBSERV id.minted entity=place field=PlaceID replaced_llm_value=1")
+        observe(
+            "id",
+            "minted",
+            status="ok",
+            entity="place",
+            field="PlaceID",
+            replaced_llm_value="1",
+        )
 
     place_data: Dict[str, Any] = {
         "PlaceID": place_id,
@@ -766,10 +777,15 @@ def _write_parent(
     if write_json_with_lock(pf, data, entity="places"):
         parent_of[str(data["PlaceID"])] = parent_id
         return "linked"
-    logger.warning(
-        "OBSERV places.parent_link_refused place=%s status=warn - the schema guard refused the "
-        "record; check its fields against the places schema",
-        pf.name,
+    observe(
+        "places",
+        "parent_link_refused",
+        status="warn",
+        place=pf.name,
+        note=(
+            "the schema guard refused the record; check its fields against the "
+            "places schema"
+        ),
     )
     return "refused"
 
@@ -778,39 +794,48 @@ def _say_parent_links(
     counts: Dict[str, int], ambiguous: Dict[str, int], noted: Dict[str, List[str]]
 ) -> None:
     bad = counts["ambiguous"] or counts["cycle"] or counts["refused"]
-    logger.info(
-        "OBSERV places.parent_link linked=%d field_mismatch=%d ambiguous=%d cycle=%d "
-        "not_found=%d refused=%d status=%s",
-        counts["linked"],
-        counts["field_mismatch"],
-        counts["ambiguous"],
-        counts["cycle"],
-        counts["not_found"],
-        counts["refused"],
-        "warn" if bad else "ok",
+    observe(
+        "places",
+        "parent_link",
+        status=("warn" if bad else "ok"),
+        linked=counts["linked"],
+        field_mismatch=counts["field_mismatch"],
+        ambiguous=counts["ambiguous"],
+        cycle=counts["cycle"],
+        not_found=counts["not_found"],
+        refused=counts["refused"],
     )
     if counts["field_mismatch"]:
-        logger.info(
-            "OBSERV places.parent_link_field_mismatch n=%d examples=%s - a hierarchy names its "
-            "parent under the wrong field (country: Devon for the region Devon); linked to the "
-            "coarser place it names. Check these: a field naming a country that matched a "
-            "same-named region is wrong (fix the place's hierarchy); the text comes from Grok's "
-            "place enrichment (enrich_places)",
-            counts["field_mismatch"],
-            "; ".join(noted["field_mismatch"][:10]),
+        observe(
+            "places",
+            "parent_link_field_mismatch",
+            status="ok",
+            n=counts["field_mismatch"],
+            examples="; ".join(noted["field_mismatch"][:10]),
+            note=(
+                "a hierarchy names its parent under the wrong field (country: Devon "
+                "for the region Devon); linked to the coarser place it names. Check "
+                "these: a field naming a country that matched a same-named region is"
+                " wrong (fix the place's hierarchy); the text comes from Grok's "
+                "place enrichment (enrich_places)"
+            ),
         )
     if counts["ambiguous"] or counts["cycle"]:
         examples = sorted(ambiguous, key=lambda n: -ambiguous[n])[:10]
-        logger.warning(
-            "OBSERV places.parent_link_unresolved ambiguous=%d cycle=%d names=%s "
-            "cycle_places=%s status=warn - "
-            "these places were not given a parent: several places of the right type share the "
-            "parent's name (duplicates to merge, or names to disambiguate), or the link would "
-            "make a loop (check the places' hierarchy fields)",
-            counts["ambiguous"],
-            counts["cycle"],
-            "; ".join(examples) or "-",
-            "; ".join(noted["cycle"][:10]) or "-",
+        observe(
+            "places",
+            "parent_link_unresolved",
+            status="warn",
+            ambiguous=counts["ambiguous"],
+            cycle=counts["cycle"],
+            names=("; ".join(examples) or "-"),
+            cycle_places=("; ".join(noted["cycle"][:10]) or "-"),
+            note=(
+                "these places were not given a parent: several places of the right "
+                "type share the parent's name (duplicates to merge, or names to "
+                "disambiguate), or the link would make a loop (check the places' "
+                "hierarchy fields)"
+            ),
         )
 
 
@@ -870,8 +895,11 @@ def _add_event_mention(
         # a legacy mention predating the sub-event field is noted
         for m in place_data.get("event_mentions", []):
             if isinstance(m, dict) and not mention_sub_event(m):
-                logger.info(
-                    "OBSERV places.legacy_mention_no_subevent file=%s", place_file.name
+                observe(
+                    "places",
+                    "legacy_mention_no_subevent",
+                    status="ok",
+                    file=place_file.name,
                 )
 
     _, added = add_event_mention(

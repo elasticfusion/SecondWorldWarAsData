@@ -17,6 +17,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Dict
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -139,8 +140,12 @@ def stamp_event_source_sections(out: Path) -> int:
     """
     index = _build_event_section_index(Path(out))
     if not index:
-        logger.info(
-            "OBSERV event_provenance.stamp resolved=0 reason=no_source_sections"
+        observe(
+            "event_provenance",
+            "stamp",
+            status="ok",
+            resolved="0",
+            reason="no_source_sections",
         )
         return 0
 
@@ -171,10 +176,12 @@ def stamp_event_source_sections(out: Path) -> int:
             "fix the error and re-run the stamping step",
         )
 
-    logger.info(
-        "OBSERV event_provenance.stamp scanned=%d stamped=%d index_size=%d",
-        scanned,
-        stamped,
-        len(index),
+    observe(
+        "event_provenance",
+        "stamp",
+        status="ok",
+        scanned=scanned,
+        stamped=stamped,
+        index_size=len(index),
     )
     return stamped

@@ -59,6 +59,8 @@ import threading
 import time
 from typing import Any, Optional
 
+from src.utils.text_controls import INVISIBLE, LINE_CONTROLS, mask_secrets
+
 logger = logging.getLogger("observe")
 
 # The three canonical statuses, mapped to log levels. "error" is a data-affecting failure (loud,
@@ -106,7 +108,9 @@ _window = {"start": 0.0, "sent": 0, "held": 0}
 # After a failed publish no other observe_error alert is tried for this long (SNS is down or
 # denied): each attempt can block for seconds.
 _publish_down_until = [0.0]
-_slack_lock = threading.Lock()
+# RLock: the SIGTERM handler runs on the main thread and calls observe_error; a plain Lock
+# held by the interrupted code would deadlock it.
+_slack_lock = threading.RLock()
 
 
 def reset_alert_state() -> None:
@@ -202,8 +206,13 @@ def publish_alert(
         from src.utils.config import get_aws_region
 
         region = region or get_aws_region()
+        # the ONE choke point: direct callers bypass observe's own masking
         _sns_client(region, attempts).publish(
-            TopicArn=topic, Subject=subject[:100], Message=message
+            TopicArn=topic,
+            Subject=mask_secrets(" ".join(_one_line(subject)))[:100],
+            Message=mask_secrets(
+                INVISIBLE.sub("", message)
+            ),  # keep newlines: multi-line body
         )
         return True
     except Exception as e:  # noqa: BLE001 - alerting must NEVER stop the pipeline
@@ -247,7 +256,7 @@ def _escalate_to_slack(
             suffix, repeats, held = _held_back_suffix(key)
         sent = publish_alert(
             f"WWII Pipeline: OBSERV error — {_safe(scope, 40)}.{_safe(event, 40)}",
-            line + suffix,
+            mask_secrets(line + suffix),  # nothing credential-like leaves the platform
         )
         if not sent:
             with _slack_lock:
@@ -263,6 +272,15 @@ def _escalate_to_slack(
         return False
 
 
+# Controls become a space, invisible/bidi/zero-width/tag characters are deleted (text_controls),
+# BEFORE the whitespace collapse: none can reorder, hide or smuggle text into Slack/email.
+
+
+def _one_line(value: Any) -> list:
+    """``value``'s words with every control, bidi override and line separator removed."""
+    return INVISIBLE.sub("", LINE_CONTROLS.sub(" ", str(value))).split()
+
+
 def _safe(value: Any, limit: int = 200) -> str:
     """Coerce a value to a single greppable, injection-safe token.
 
@@ -273,11 +291,7 @@ def _safe(value: Any, limit: int = 200) -> str:
     exact PATTERN-8 masking the sink exists to prevent). Applied to scope, event, note, and every
     field value — nothing caller-controlled reaches the line un-sanitized.
     """
-    token = str(value)
-    # str.split() already handles \t\n\r\f\v and ASCII spaces; add the Unicode line separators.
-    for sep in ("\u2028", "\u2029", "\u0085"):
-        token = token.replace(sep, " ")
-    token = "_".join(token.split())
+    token = "_".join(_one_line(value))
     if len(token) > limit:
         token = token[: limit - 3] + "..."
     return token
@@ -293,10 +307,7 @@ def _safe_note(value: Any, limit: int = NOTE_LIMIT) -> str:
     second OBSERV line - and bounded), but word spaces are KEPT as single spaces, so a command
     or an S3 key in it can be pasted as written (task 1.2f: ``_`` for every space broke them).
     The note is the line's last part, so spaces cannot break the key=value grammar."""
-    token = str(value)
-    for sep in ("\u2028", "\u2029", "\u0085"):
-        token = token.replace(sep, " ")
-    token = " ".join(token.split())
+    token = " ".join(_one_line(value))
     # caller text cannot pose as another OBSERV record to a viewer that greps for "OBSERV x.y"
     token = token.replace("OBSERV ", "OBSERV_")
     if len(token) > limit:
@@ -397,11 +408,11 @@ def observe(
         line = f"OBSERV {_safe(scope, 80)}.{_safe(event, 80)} status={canon}{_format_kv(fields)}"
         if note:
             line += f" — {_safe_note(note)}"
+        line = mask_secrets(line)  # exception text can embed a presigned URL / token
         logger.log(level, line)
         if canon == "error" and escalate:
             # fail-safe; no-op unless configured. A book's failure is its own alert.
-            book = fields.get("book")
-            dedup = _dedup_key or (f"book={_safe(book, 80)}" if book else "")
+            dedup = _dedup_key or _auto_dedup_key(event, fields)
             sent = _escalate_to_slack(scope, event, line, dedup, bool(_dedup_key))
             if _delivered is not None:
                 _delivered.append(sent)
@@ -418,6 +429,17 @@ def observe(
         return "error"
 
 
+def _auto_dedup_key(event: str, fields: dict) -> str:
+    """The escalation dedup key when the caller gave none: per book (a book's failure is its own
+    alert) and, for an anomaly, per kind (two kinds of one scope are two problems)."""
+    book = fields.get("book")
+    dedup = f"book={_safe(book, 80)}" if book else ""
+    kind = fields.get("kind")
+    if event == "anomaly" and kind:
+        dedup += (",kind=" if dedup else "kind=") + _safe(kind, 80)
+    return dedup
+
+
 def observe_error(
     scope: str, event: str, *, note: str = "", escalate: bool = True, **fields: Any
 ) -> str:
@@ -427,6 +449,20 @@ def observe_error(
     sentinel — so the drop is a loud, greppable anomaly instead of a silent zero (PATTERN-8).
     """
     return observe(scope, event, status="error", note=note, escalate=escalate, **fields)
+
+
+def observe_anomaly(scope: str, kind: str, *, note: str, **counts: Any) -> str:
+    """A data-affecting ANOMALY (0-of-N enriched, dropped sub-events, mass starvation): status=error,
+    escalated. Emits ``OBSERV <scope>.anomaly status=error kind=<kind> <counts> — <note>``: the
+    ``<scope>.anomaly`` token is the same greppable one the hand-built lines used. ``note`` is
+    REQUIRED and must say what to do. Call it once per run/phase (a rollup), never per item: use
+    observe_warn_counted for per-item signals. Never raises."""
+    return observe_error(scope, "anomaly", note=note, kind=kind, **counts)
+
+
+def observe_info(scope: str, event: str, *, note: str = "", **fields: Any) -> str:
+    """Convenience: a routine, sanitised record (status=ok). Never raises."""
+    return observe(scope, event, status="ok", note=note, **fields)
 
 
 def observe_warn(scope: str, event: str, *, note: str = "", **fields: Any) -> str:
@@ -440,7 +476,12 @@ def observe_warn(scope: str, event: str, *, note: str = "", **fields: Any) -> st
 # ones. observe_warn_counted() warns on the FIRST occurrence of a key and every `every`-th after,
 # with the running count, and logs the rest at DEBUG. Pair every call with an actionable `note`.
 _counts: dict = {}
-_counts_lock = threading.Lock()
+_COUNTS_MAX = (
+    10_000  # distinct keys held; beyond it everything counts in one overflow bucket
+)
+_KEY_PART_MAX = 60  # untrusted key parts are truncated to this
+_OVERFLOW_KEY = ("__overflow__",)
+_counts_lock = threading.RLock()  # re-entrant: see _slack_lock
 
 
 def observe_warn_counted(
@@ -455,9 +496,12 @@ def observe_warn_counted(
     """Count ``key``; emit observe_warn on count 1 and every ``every``-th. Returns the new count.
     ``note`` is REQUIRED: it must say what to do. Never raises."""
     try:
+        full = (scope, event) + tuple(str(k)[:_KEY_PART_MAX] for k in key)
         with _counts_lock:
-            n = _counts.get((scope, event) + tuple(key), 0) + 1
-            _counts[(scope, event) + tuple(key)] = n
+            if full not in _counts and len(_counts) >= _COUNTS_MAX:
+                full = (scope, event) + _OVERFLOW_KEY
+            n = _counts.get(full, 0) + 1
+            _counts[full] = n
         if n == 1 or n % every == 0:
             observe_warn(scope, event, note=note, count=n, **fields)
         else:

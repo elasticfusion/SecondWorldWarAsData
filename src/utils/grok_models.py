@@ -26,6 +26,7 @@ import os
 import re
 import threading
 from typing import Any, Dict, Iterable, Optional, Set
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -339,4 +340,9 @@ def preflight(
         if not reply.get("model"):
             raise PreflightUnverified(f"{model}: the reply names no model")
         check_served(model, reply, "preflight")
-        logger.info("OBSERV grok.model_preflight model=%s status=ok", model)
+        observe(
+            "grok",
+            "model_preflight",
+            status="ok",
+            model=model,
+        )

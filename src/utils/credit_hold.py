@@ -35,7 +35,12 @@ import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from src.utils import grok_balance
-from src.utils.observe import observe_alert, observe_error, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_alert,
+    observe_error,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,11 +165,13 @@ def launch_allowed(
             reason=reason,
         )
         return True, None, floor
-    logger.info(
-        "OBSERV credit.gate usd=%.2f floor=%.2f allowed=%s status=ok",
-        usd,
-        floor,
-        usd >= floor,
+    observe(
+        "credit",
+        "gate",
+        status="ok",
+        usd=round(usd, 2),
+        floor=round(floor, 2),
+        allowed=(usd >= floor),
     )
     return usd >= floor, usd, floor
 
@@ -179,8 +186,13 @@ def alert_held(
 
     now = time.time() if now is None else now
     if not alert_window.claim(table, ALERT_KEY, ALERT_HOURS * 3600, now):
-        logger.info(
-            "OBSERV credit.hold usd=%.2f what=%s status=ok - already alerted", usd, what
+        observe(
+            "credit",
+            "hold",
+            status="ok",
+            usd=round(usd, 2),
+            what=what,
+            note="already alerted",
         )
         return False
     observe_alert(
@@ -357,14 +369,15 @@ def _finish(table: Any, rid: str, launched: bool) -> None:
             ExpressionAttributeNames=names,
         )
     except Exception as e:  # noqa: BLE001 - see above
-        logger.warning(
-            "OBSERV credit.hold_finish_failed id=%s launched=%s err=%s status=warn - the claim "
-            "stays; the hold is retried in %d min%s",
-            rid[:64],
-            launched,
-            type(e).__name__,
-            CLAIM_STALE_SECONDS // 60,
-            (
+        observe(
+            "credit",
+            "hold_finish_failed",
+            status="warn",
+            id=rid[:64],
+            launched=launched,
+            err=type(e).__name__,
+            note=f"the claim stays; the hold is retried in {CLAIM_STALE_SECONDS // 60} min"
+            + (
                 " (it may launch again: the import runs twice, nothing is lost)"
                 if launched
                 else ""
@@ -391,10 +404,13 @@ def release_held(
     start = int(now // 3600) % len(items) if items else 0
     for rid, req in items[start:] + items[:start]:
         if tried >= RELEASE_PER_RUN:
-            logger.info(
-                "OBSERV credit.release_capped tried=%d left=%d status=ok - the rest go next hour",
-                tried,
-                len(held) - tried,
+            observe(
+                "credit",
+                "release_capped",
+                status="ok",
+                tried=tried,
+                left=(len(held) - tried),
+                note="the rest go next hour",
             )
             break
         tried += 1
@@ -405,12 +421,14 @@ def release_held(
         except Exception as e:  # noqa: BLE001 - keep it; the next hour tries again
             failed += 1
             launched = False
-            logger.warning(
-                "OBSERV credit.release_one_failed id=%s family=%s err=%s status=warn - kept; "
-                "retried next hour",
-                rid[:64],
-                str(req.get("task_def"))[:64],
-                type(e).__name__,
+            observe(
+                "credit",
+                "release_one_failed",
+                status="warn",
+                id=rid[:64],
+                family=str(req.get("task_def"))[:64],
+                err=type(e).__name__,
+                note="kept; retried next hour",
             )
         _finish(table, rid, launched)
         n += launched

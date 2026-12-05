@@ -21,6 +21,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.month_names import MONTHS
+from src.utils.observe import observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -529,8 +530,8 @@ def wikipedia_candidates(
         try:
             return [_with_service_on(c, on) for c in cached]
         except (ValueError, TypeError, AttributeError):
-            logger.info(
-                "OBSERV equipment.vessel_cache_corrupt key=%r (refetching)", key
+            observe_info(
+                "equipment", "vessel_cache_corrupt", key=key, note="refetching"
             )
     candidates = _fetch_candidates(name, prefixes)
     if candidates is None:
@@ -652,7 +653,13 @@ def _ask_grok(prompt: str, name: str, grok_client) -> Optional[Dict[str, Any]]:
     except BatchModeCollecting:
         raise
     except Exception as e:  # noqa: BLE001 - unresolved is the safe outcome
-        logger.warning("OBSERV equipment.vessel_choice_failed name=%r err=%s", name, e)
+        observe_warn(
+            "equipment",
+            "vessel_choice_failed",
+            name=name,
+            err=e,
+            note="no vessel choice made; the next run asks again",
+        )
         return None
     return result if isinstance(result, dict) else None
 

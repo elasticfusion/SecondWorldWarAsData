@@ -19,7 +19,7 @@ from src.utils.aws_clients import cache_table_name, get_aws_region
 from src.utils import grok_balance
 from src.utils.aws_clients import get_dynamo_table
 from src.utils.credit_hold import BALANCE_KEY, CACHE_SECONDS
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -69,10 +69,12 @@ def handler(_event=None, _context=None, sm=None, table=None, session=None):
     except grok_balance.BalanceUnreadable as e:
         if e.cause == "config":
             _keys.clear()  # a rotated key: read the secrets again on the next call
-        logger.warning(
-            "OBSERV credit.check_unreadable cause=%s reason=%s status=warn",
-            e.cause,
-            e.reason,
+        observe(
+            "credit",
+            "check_unreadable",
+            status="warn",
+            cause=e.cause,
+            reason=e.reason,
         )
         return {"error": e.cause, "reason": e.reason}
     try:
@@ -88,10 +90,20 @@ def handler(_event=None, _context=None, sm=None, table=None, session=None):
     except (
         Exception
     ) as e:  # noqa: BLE001 - the answer is still good; only the cache missed
-        logger.warning(
-            "OBSERV credit.cache_write_failed err=%s status=warn - each launch now asks again; "
-            "check the credit-check role's dynamodb:PutItem on credit#balance",
-            type(e).__name__,
+        observe(
+            "credit",
+            "cache_write_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "each launch now asks again; check the credit-check role's "
+                "dynamodb:PutItem on credit#balance"
+            ),
         )
-    logger.info("OBSERV credit.check usd=%.2f status=ok", usd)
+    observe(
+        "credit",
+        "check",
+        status="ok",
+        usd=round(usd, 2),
+    )
     return {"usd": usd}

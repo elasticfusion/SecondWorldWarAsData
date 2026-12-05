@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.nara_pull_list import _aws, _load_records, _resolve_bib  # noqa: E402
 from src.enrichment import copy_issues as ci  # noqa: E402
 from src.schemas import ULID_REGEX  # noqa: E402
+from src.utils.observe import observe  # noqa: E402
 
 logger = logging.getLogger("copy_issues")
 
@@ -78,11 +79,13 @@ def cmd_add(args) -> int:
         Item={"cache_key": ci.PREFIX + row["note_id"], "response": json.dumps(row)},
         ConditionExpression="attribute_not_exists(cache_key)",
     )
-    logger.info(
-        "OBSERV copy_issues.note_written note=%s bib=%s issues=%s",
-        row["note_id"],
-        bib,
-        ",".join(row["issues"]),
+    observe(
+        "copy_issues",
+        "note_written",
+        status="ok",
+        note_=row["note_id"],
+        bib=bib,
+        issues=",".join(row["issues"]),
     )
     print(f"noted {row['note_id']}; the next Phase 3 puts it on {bib}")
     return 0
@@ -129,7 +132,12 @@ def cmd_remove(args) -> int:
         print(f"dry run: would remove {args.note_id}")
         return 0
     table.delete_item(Key=key)
-    logger.info("OBSERV copy_issues.note_removed note=%s", args.note_id)
+    observe(
+        "copy_issues",
+        "note_removed",
+        status="ok",
+        note_=args.note_id,
+    )
     print(f"removed {args.note_id}; the next Phase 3 takes it off its record")
     return 0
 

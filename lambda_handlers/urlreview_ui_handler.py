@@ -25,7 +25,7 @@ from typing import Any
 
 from lambda_handlers import _ui_common as ui_common
 from lambda_handlers._ui_common import UiError
-from src.utils.observe import observe_warn_counted
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -181,10 +181,12 @@ def _handle_submit(event) -> dict:
     from src.enrichment.fetch_review import submit_affirmed_batch
 
     result = submit_affirmed_batch()
-    logger.info(
-        "OBSERV urlreview.submit submitted=%d skipped=%d",
-        result.get("submitted", 0),
-        result.get("skipped", 0),
+    observe(
+        "urlreview",
+        "submit",
+        status="ok",
+        submitted=result.get("submitted", 0),
+        skipped=result.get("skipped", 0),
     )
     return _json(200, result)
 
@@ -202,11 +204,13 @@ def _handle_action(event) -> dict:
     if find is None:
         return _json(404, {"error": f"no pending find {fid}"})
     resp = _apply_decision(find, fid, decision)
-    logger.info(
-        "OBSERV urlreview.action decision=%s fetch_event_id=%s status=%d",
-        decision,
-        fid,
-        resp.get("statusCode", 0),
+    observe(
+        "urlreview",
+        "action",
+        status="ok",
+        decision=decision,
+        fetch_event_id=fid,
+        http_status=resp.get("statusCode", 0),
     )
     return resp
 
@@ -290,9 +294,12 @@ def _grok_client():
     designed state: Exclude is then URL-only, one info line, no warning). A key that is present
     but unusable is a real fault and alerts."""
     if not _grok_api_key():
-        logger.info(
-            "OBSERV urlreview.exclude_url_only reason=no_grok_key - Exclude marks just this URL "
-            "(the designed state of this Lambda)"
+        observe(
+            "urlreview",
+            "exclude_url_only",
+            status="ok",
+            reason="no_grok_key",
+            note="Exclude marks just this URL (the designed state of this Lambda)",
         )
         return None
     try:
@@ -364,9 +371,12 @@ def _do_exclude(find: dict, fid: str) -> dict:
             )
         grok = _grok_client()
     else:
-        logger.info(
-            "OBSERV urlreview.exclude_url_only reason=no_grok_key fetch_event_id=%s",
-            fid,
+        observe(
+            "urlreview",
+            "exclude_url_only",
+            status="ok",
+            reason="no_grok_key",
+            fetch_event_id=fid,
         )
     result = exclude_fetch_find(find, grok)
     ok = bool(result.get("ok"))

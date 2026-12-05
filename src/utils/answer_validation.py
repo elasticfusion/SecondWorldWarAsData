@@ -37,6 +37,7 @@ from src.utils.batch_api import (
 )
 from src.utils.ddb_scan import scan_prefix
 from src.utils.deterministic_ids import book_id
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -201,10 +202,12 @@ def _fetch_or_none(fetch: Callable, api_key: str, batch_id: str) -> Optional[lis
     try:
         return fetch(api_key, batch_id)
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV validate.batch_unavailable batch=%s err=%s",
-            batch_id[:40].encode("unicode_escape").decode(),
-            type(e).__name__,
+        observe(
+            "validate",
+            "batch_unavailable",
+            status="warn",
+            batch=batch_id[:40].encode("unicode_escape").decode(),
+            err=type(e).__name__,
         )
         return None
 
@@ -289,7 +292,7 @@ def _evict(table: Any, keys: Iterable[str]) -> int:
         if not key or not safe_key(key):
             continue  # never delete a row that is not a cached identity-kind answer
         table.delete_item(Key={"cache_key": key})
-        logger.info("OBSERV validate.evicted key=%r", key[:80])
+        observe("validate", "evicted", status="ok", key=key[:80])
         n += 1
     return n
 

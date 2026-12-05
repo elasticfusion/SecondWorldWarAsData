@@ -169,7 +169,7 @@ def test_observability_remediation(tmp_path, caplog):
     ]
     with caplog.at_level(logging.INFO, logger="src.extraction.image_person_link"):
         IPL.link_images_to_people(docs, d, grok_client=None)
-    assert "OBSERV image_person.unresolved name=Patton" in caplog.text
+    assert "OBSERV image_person.unresolved status=ok name=Patton" in caplog.text
     assert "OBSERV image_person.no_names" in caplog.text
 
 
@@ -200,7 +200,9 @@ def test_observability_remediation_vision_paths(tmp_path, caplog):
             M.link_images_to_people(docs, d, grok_client=object())
     finally:
         M._is_people_photo = orig
-    assert "OBSERV image_person.skipped reason=not_people_photo" in caplog.text
+    assert (
+        "OBSERV image_person.skipped status=ok reason=not_people_photo" in caplog.text
+    )
 
     # vision client raises inside _is_people_photo -> vision_error fail-safe=people
     caplog.clear()

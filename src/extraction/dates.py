@@ -20,7 +20,7 @@ from src.utils.entity_records import add_event_mention
 from src.utils.file_lock import write_json_with_lock
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error, observe_info
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.yield_observer import observe_extraction
 
@@ -95,17 +95,23 @@ def _is_valid_date_mention(mention: Any) -> bool:
         # legitimate dates fall outside 1919-1955 (WWI background, publication/interview dates like
         # "12 Sep 56" pervasive in Green Book footnotes) and must NOT be silently discarded.
         if year < 1700 or year > 2100:
-            logger.warning(
-                "OBSERV dates.filter dropped=garbage_year year=%d date=%s",
-                year,
-                mention["date_start"],
+            observe(
+                "dates",
+                "filter",
+                status="warn",
+                dropped="garbage_year",
+                year=year,
+                date=mention["date_start"],
             )
             return False
         if year < 1919 or year > 1955:
-            logger.info(
-                "OBSERV dates.filter kept=out_of_window year=%d date=%s (advisory, not dropped)",
-                year,
-                mention["date_start"],
+            observe_info(
+                "dates",
+                "filter",
+                kept="out_of_window",
+                year=year,
+                date=mention["date_start"],
+                note="advisory, not dropped",
             )
     return True
 
@@ -548,11 +554,13 @@ def extract_dates(
     persist_index(index_file, index, base=index_base)
 
     logger.info("Updated %d date mentions in central repository", dates_updated)
-    logger.info(
-        "OBSERV dates.extract event_id=%s sub_events=%d dates_updated=%d",
-        event_id or "?",
-        len(sub_events),
-        dates_updated,
+    observe(
+        "dates",
+        "extract",
+        status="ok",
+        event_id=(event_id or "?"),
+        sub_events=len(sub_events),
+        dates_updated=dates_updated,
     )
     observe_extraction("dates", event_data, dates_updated, empty_counter)
     return dates_dir if dates_updated > 0 else None

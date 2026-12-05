@@ -299,7 +299,9 @@ def test_shared_requests_are_counted_and_logged(tmp_path, monkeypatch, caplog):
         assert client._flight_shared == 2
         with caplog.at_level("INFO"):
             client.log_cache_stats()
-        assert "OBSERV grok.single_flight shared=2 asked_itself=0" in caplog.text
+        assert (
+            "OBSERV grok.single_flight status=ok shared=2 asked_itself=0" in caplog.text
+        )
     finally:
         gc.current_book.reset(token)
 
@@ -312,7 +314,7 @@ def test_the_spot_handler_requeues_last_after_the_lock_and_lease(ep, monkeypatch
         "_release_nat_lease",
         "_requeue_interrupted_resume",
     ):
-        monkeypatch.setattr(ep, name, lambda *a, _n=name: order.append(_n))
+        monkeypatch.setattr(ep, name, lambda *a, _n=name, **kw: order.append(_n))
     with pytest.raises(SystemExit):
         ep._handle_sigterm(15, None)
     assert order[-1] == "_requeue_interrupted_resume"

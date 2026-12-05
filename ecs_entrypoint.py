@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, NoReturn, Optional, Union
+from typing import Any, Callable, Dict, List, NamedTuple, NoReturn, Optional, Union
 
 import boto3
 
@@ -23,7 +23,7 @@ from src.utils.aws_clients import (
     is_s3_not_found,
 )
 from src.utils.file_lock import is_local_artifact
-from src.utils import item_attempts
+from src.utils import item_attempts, lock_token
 from src.utils.observe import (
     observe,
     observe_alert,
@@ -53,10 +53,15 @@ if os.environ.get("ECS_CONTAINER_METADATA_URI"):
             os.environ["ECS_TASK_ID"] = _task_meta.get("TaskARN", "").split("/")[-1]
             os.environ.setdefault("ECS_TASK_FAMILY", _task_meta.get("Family", ""))
         except Exception as _meta_err:  # noqa: BLE001 - logs only lose their task id
-            logging.getLogger(__name__).warning(
-                "OBSERV task.metadata_unavailable err=%s status=warn - log lines carry no task "
-                "id; check the ECS task metadata endpoint if this repeats",
-                type(_meta_err).__name__,
+            observe(
+                "task",
+                "metadata_unavailable",
+                status="warn",
+                err=type(_meta_err).__name__,
+                note=(
+                    "log lines carry no task id; check the ECS task metadata "
+                    "endpoint if this repeats"
+                ),
             )
 logger = logging.getLogger(__name__)
 
@@ -127,10 +132,13 @@ def _requeue_interrupted_resume() -> None:
         if newer:
             # the resumed run already handed off / submitted the NEXT round: retrieving this one
             # again would start a second resume that asks for that round's requests again
-            logger.info(
-                "OBSERV batch.resume_not_requeued batch=%s newer=%s - a later round is live",
-                _current_resume_batch,
-                newer,
+            observe(
+                "batch",
+                "resume_not_requeued",
+                status="ok",
+                batch=_current_resume_batch,
+                newer=newer,
+                note="a later round is live",
             )
             return
         update_job_status(_current_resume_batch, "ready")
@@ -141,9 +149,26 @@ def _requeue_interrupted_resume() -> None:
             book=os.environ.get("BOOK_NAME", ""),
             note="the task resuming this book was stopped: the job is ready again; the poller "
             "resumes it once its retrieve claim lapses (up to 6 h)",
+            escalate=not _sigterm_running.is_set(),  # no SNS publish in the 2.5 s step thread
         )
+        if _sigterm_running.is_set():  # the stop alert carries it instead
+            _cleanup_notes.append(
+                "the interrupted batch was handed back to the poller (resumes within 6 h)"
+            )
     except Exception as e:  # noqa: BLE001 - the emergency path must not raise
-        logger.error("Could not re-queue batch %s: %s", _current_resume_batch, e)
+        in_sigterm = _sigterm_running.is_set()
+        if in_sigterm:  # a short bounded thread: the stop alert names the step instead
+            _note_cleanup_problem("batch_requeue")
+        observe_error(
+            "batch",
+            "requeue_failed",
+            batch=_current_resume_batch,
+            book=os.environ.get("BOOK_NAME", ""),
+            err=type(e).__name__,
+            note="the interrupted batch was not handed back: "
+            + _STEP_ACTION["batch_requeue"],
+            escalate=not in_sigterm,
+        )
 
 
 # Set once a failure alert for this task has gone out, so a later path (the watchdog's SIGTERM, a
@@ -178,11 +203,16 @@ def _reset_spot_ladder() -> None:
     try:
         spot_ladder.reset(_cache_table(), family, os.environ.get("BOOK_NAME", ""))
     except Exception as e:  # noqa: BLE001 - the phase already succeeded
-        logger.warning(
-            "OBSERV spot.ladder_reset_failed status=warn family=%s err=%s - the next launch of "
-            "this book starts one rung up (never above the on-demand price)",
-            family,
-            type(e).__name__,
+        observe(
+            "spot",
+            "ladder_reset_failed",
+            status="warn",
+            family=family,
+            err=type(e).__name__,
+            note=(
+                "the next launch of this book starts one rung up (never above the "
+                "on-demand price)"
+            ),
         )
 
 
@@ -198,11 +228,13 @@ def _mark_task(**fields: Any) -> bool:
         task_marker.mark(_cache_table(), task_id, **fields)
         return True
     except Exception as e:  # noqa: BLE001 - exit paths must reach their exit
-        logger.warning(
-            "OBSERV task.marker_failed status=warn fields=%s err=%s - the trigger Lambda may "
-            "alert this stop a second time",
-            ",".join(sorted(fields)),
-            type(e).__name__,
+        observe(
+            "task",
+            "marker_failed",
+            status="warn",
+            fields=",".join(sorted(fields)),
+            err=type(e).__name__,
+            note="the trigger Lambda may alert this stop a second time",
         )
         return False
 
@@ -214,10 +246,12 @@ def _alert_phase_stopped(event: str, note: str, **fields: Any) -> None:
     most once per task. Never raises."""
     global _stop_alerted
     if _stop_alerted:
-        logger.info(
-            "OBSERV phase.stop_alert_suppressed event=%s status=ok "
-            "(this task's stop was already alerted)",
-            event,
+        observe(
+            "phase",
+            "stop_alert_suppressed",
+            status="ok",
+            event_=event,
+            note="this task's stop was already alerted",
         )
         return
     _stop_alerted = True
@@ -236,8 +270,13 @@ def _alert_phase_stopped(event: str, note: str, **fields: Any) -> None:
     except (
         Exception
     ) as e:  # noqa: BLE001 - callers (SIGTERM, exit paths) must reach their exit
-        logger.error(
-            "OBSERV phase.stop_alert_failed event=%s err=%s", event, type(e).__name__
+        observe_error(
+            "phase",
+            "stop_alert_failed",
+            stop_event=event,
+            err=type(e).__name__,
+            note="the stop alert could not be sent; read this task's log for the stop reason "
+            "and check the SNS topic and the task role's sns:Publish",
         )
     if delivered:
         _mark_task(alerted=True)
@@ -325,33 +364,41 @@ EMERGENCY_SYNC_BUDGET_S = (
 
 def _emergency_sync(started: Optional[float] = None) -> bool:
     """The SIGTERM upload, retried once if the first try failed fast (task 1.2f: a brief S3 or
-    network blip must not lose up to 2 minutes of work). The retry runs in a thread with a hard
-    deadline (EMERGENCY_SYNC_BUDGET_S from SIGTERM), so the lock, NAT lease and stop alert still
-    happen inside ECS's 30 s window. ``started``: when the SIGTERM came (the child's stop counts
-    against the same budget). Returns whether the work reached S3. Never raises.
+    network blip must not lose up to 2 minutes of work). BOTH attempts run in one thread with a
+    hard deadline (EMERGENCY_SYNC_BUDGET_S from SIGTERM), so a hung first upload cannot keep the
+    lock, NAT lease and stop alert from happening before ECS's SIGKILL (StopTimeout 30 s for the
+    pipeline container, cloudformation/compute.yaml). ``started``: when the SIGTERM came (the
+    child's stop counts against the same budget). Returns whether the work reached S3. Never
+    raises.
     """
     start = started if started is not None else time.monotonic()
     # a record another task holds is waited for a few seconds only: the window is 30 s
     os.environ[RECORD_LOCK_WAIT_ENV] = "2"
-    if _sync_attempt(1):
-        return True
-    took = time.monotonic() - start
-    if took >= EMERGENCY_RETRY_IF_UNDER_S:
-        return False  # no time for a second full try
+    _sync_still_running.clear()
     done: list = []
-    worker = threading.Thread(target=lambda: done.append(_sync_attempt(2)), daemon=True)
+    attempt = [1]
+
+    def work() -> None:
+        ok = _sync_attempt(1)
+        if not ok and time.monotonic() - start < EMERGENCY_RETRY_IF_UNDER_S:
+            attempt[0] = 2  # a failed first sync this quick is retried once
+            ok = _sync_attempt(2)
+        done.append(ok)
+
+    worker = threading.Thread(target=work, name="emergency-sync", daemon=True)
     worker.start()
-    worker.join(max(0.0, EMERGENCY_SYNC_BUDGET_S - took))
+    worker.join(max(0.0, EMERGENCY_SYNC_BUDGET_S - (time.monotonic() - start)))
     if worker.is_alive():
+        _sync_still_running.set()  # the lock stays: see _emergency_stop
         # it may go on uploading for the few seconds until the task exits (S3 puts are atomic per
         # object); the alert says unsynced, so the operator knows work may be missing
         # escalate=False: the SIGTERM handler's own "unsynced" alert follows on this path
         observe_error(
             "phase",
             "emergency_sync_failed",
-            attempt=2,
+            attempt=attempt[0],
             err="deadline",
-            note=f"the retry did not finish in {EMERGENCY_SYNC_BUDGET_S:.0f} s; changes since "
+            note=f"the sync did not finish in {EMERGENCY_SYNC_BUDGET_S:.0f} s; changes since "
             "the last sync may be lost: re-trigger the phase for this book",
             escalate=False,
         )
@@ -446,6 +493,133 @@ def _stop_child() -> None:
         )
 
 
+# --- The SIGTERM window (ECS StopTimeout 30 s, then SIGKILL) -----------------------------------
+# ONE hard deadline, SIGTERM_HARD_DEADLINE_S (29 s) after the SIGTERM; every step's budget is what
+# is left of its phase, so a hung AWS call in one step cannot starve the next. In order of
+# importance, in seconds from the SIGTERM:
+#   0 - 18    stop the phase process + the upload (EMERGENCY_SYNC_BUDGET_S, one deadline thread)
+#   18 - 24   cleanup, each step in its own thread with its own join timeout, also cut by
+#             SIGTERM_STEPS_END_S so a late start never eats the alert's time:
+#             lock keep/release decision (cap 4: the guard wait counts in it) -> NAT lease (1.5)
+#             -> batch re-queue (2.5)
+#   24 - 29   the task marker (cap 2), the stop alert (cap 6), the attempt give-back (cap 2): each
+#             skipped, with an observe line and a named entry in the stop alert, when no time left
+# A DynamoDB call in the SIGTERM path uses connect 2 s + read 3 s and no retries
+# (_SIGTERM_DDB_CONFIG) so one call is over in 5 s; the join timeouts bound the clients this
+# module does not build (nat_lease, job_queue), whose threads are daemons and die with the task.
+_SIGTERM_DDB_CONFIG = {
+    "connect_timeout": 2,
+    "read_timeout": 3,
+    "retries": {"max_attempts": 1},
+}
+SIGTERM_STEPS_END_S = 24.0
+SIGTERM_HARD_DEADLINE_S = 29.0
+_SIGTERM_STEP_CAP_S = {
+    "lock": 4.0,
+    "nat_lease": 1.5,
+    "batch_requeue": 2.5,
+    "marker": 2.0,
+    "alert": 6.0,
+    "give_back": 2.0,
+}
+# where each step's budget ends, counted from the SIGTERM
+_SIGTERM_STEP_END_S = {
+    "lock": SIGTERM_STEPS_END_S,
+    "nat_lease": SIGTERM_STEPS_END_S,
+    "batch_requeue": SIGTERM_STEPS_END_S,
+    "marker": SIGTERM_HARD_DEADLINE_S,
+    "alert": SIGTERM_HARD_DEADLINE_S,
+    "give_back": SIGTERM_HARD_DEADLINE_S,
+}
+# Set when the upload thread was still running at its deadline: the lock is then left to its TTL
+_sync_still_running = threading.Event()
+# Cleanup steps of this SIGTERM that did not complete (skipped, timed out, failed): named in the
+# stop alert, so the operator knows what to finish by hand
+_cleanup_problems: list = []
+# What the SIGTERM cleanup did that the operator should know (a batch handed back): same alert
+_cleanup_notes: list = []
+# The bounded step threads: ``active`` scopes the one DynamoDB table a step builds and reuses
+_step = threading.local()
+
+
+def _note_cleanup_problem(name: str) -> None:
+    """Record that SIGTERM cleanup step ``name`` did not complete (once per step)."""
+    if name not in _cleanup_problems:
+        _cleanup_problems.append(name)
+
+
+def _run_bounded(name: str, fn: Callable[[], Any], budget_s: float) -> bool:
+    """Run ``fn`` in a daemon thread and wait at most ``budget_s`` for it. True when it finished
+    (raised or not: an exception is said and counts as finished); False on timeout (said). Never
+    raises. A timed-out call may still complete in the background until the task exits.
+    """
+    failure: list = []
+
+    def run() -> None:
+        _step.active = (
+            True  # this thread's one table (_cache_table) lives as long as the step
+        )
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 - the emergency path must reach the alert
+            failure.append(e)
+
+    if budget_s <= 0:
+        _note_cleanup_problem(name)
+        observe_error(
+            "phase",
+            "sigterm_cleanup_skipped",
+            step=name,
+            book=os.environ.get("BOOK_NAME", ""),
+            note=f"the SIGTERM window had no time left for '{name}': "
+            + _STEP_ACTION[name],
+            escalate=False,
+        )
+        return False
+    worker = threading.Thread(target=run, name=f"sigterm-{name}", daemon=True)
+    worker.start()
+    worker.join(budget_s)
+    if worker.is_alive():
+        _note_cleanup_problem(name)
+        observe_error(
+            "phase",
+            "sigterm_cleanup_timeout",
+            step=name,
+            budget_s=budget_s,
+            book=os.environ.get("BOOK_NAME", ""),
+            note=f"'{name}' did not finish in {budget_s:.1f} s of the SIGTERM window: "
+            + _STEP_ACTION[name],
+            escalate=False,
+        )
+        return False
+    if failure:
+        _note_cleanup_problem(name)
+        observe_error(
+            "phase",
+            "sigterm_cleanup_failed",
+            step=name,
+            err=type(failure[0]).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
+            note=f"'{name}' failed on SIGTERM: " + _STEP_ACTION[name],
+            escalate=False,
+        )
+    return True
+
+
+_STEP_ACTION = {
+    "lock": "a stale lock blocks a re-trigger until its TTL (2 h): delete the .lock item for "
+    "this book from the cache table",
+    "nat_lease": "the NAT lease lapses on its own; check the NAT is removed when no task runs",
+    "batch_requeue": "the interrupted batch may stay 'retrieved': set its job back to 'ready' "
+    "so the poller resumes the book",
+    "marker": "the trigger Lambda may alert this stop a second time; no action needed",
+    "alert": "this stop alert may not have been delivered: read this task's log for the stop "
+    "reason",
+    "give_back": "the Phase 3 attempt of this stop still counts toward queue.phase3_max_attempts: "
+    "reset it in the pending queue if the book is near its cap",
+}
+
+
 def _handle_sigterm(_signum, _frame):
     """Emergency sync on spot termination — 30 second window. Not re-entered: a second SIGTERM
     (the watchdog's, then ECS's) while it runs is ignored instead of starting a second sync.
@@ -456,8 +630,19 @@ def _handle_sigterm(_signum, _frame):
     _sigterm_running.set()
     try:
         _emergency_stop()
-    finally:
-        _sigterm_running.clear()
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - the task must still exit; the flag stays set
+        observe_error(
+            "phase",
+            "emergency_stop_failed",
+            err=type(e).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
+            note="the SIGTERM handler failed part-way: check that the book's .lock under "
+            "output/ was removed and re-trigger the phase",
+        )
+    # The flag is NOT cleared: a second SIGTERM (ECS's, after the watchdog's) arriving while the
+    # interpreter exits must not start a second stop.
     sys.exit(143)
 
 
@@ -466,47 +651,123 @@ def _emergency_stop() -> None:
     interrupted resume, alert (or leave the alert to the trigger), give back an outside stop's
     attempt."""
     received = time.monotonic()
+    _cleanup_problems.clear()
+    _cleanup_notes.clear()
     logger.warning("SIGTERM received — stopping the phase, then emergency S3 sync")
     _stop_child()
+    _sync_still_running.clear()
     synced = _emergency_sync(received)
-    # Each step on its own: a failed upload must not keep the lock (it would block the re-trigger
-    # the alert asks for, up to the 2 h TTL) or the NAT lease. Then the batch re-queue (preserves
-    # work) and, last, the stop alert (informational) in what is left of the 30 s window.
-    for step in (lambda: _remove_lock(_current_phase_script), _release_nat_lease,
-                 _requeue_interrupted_resume):  # fmt: skip
+    # Each step on its own, with its own deadline (see the budget above): a failed upload must not
+    # keep the lock (it would block the re-trigger the alert asks for, up to the 2 h TTL) or the
+    # NAT lease. Then the batch re-queue (preserves work) and, last, the stop alert.
+    lock_kept = _sync_still_running.is_set()
+    if lock_kept:
+        # The upload thread may still be writing: a re-triggered task would download stale data
+        # the moment the lock is gone. The lock lapses by itself (TTL).
+        observe_warn(
+            "lock",
+            "kept_sync_running",
+            book=os.environ.get("BOOK_NAME", ""),
+            note="the final upload was still running when the task stopped, so the phase lock "
+            "was left in place (it lapses after its 2 h TTL) to keep a re-triggered task from "
+            "downloading stale data. Nothing to do unless the book is still locked after the "
+            "TTL: then re-trigger it",
+        )
+    if not lock_kept:
+        # the lock step first: its guard wait and its delete share one budget
         try:
-            step()
+            _remove_lock(
+                _current_phase_script, bounded_s=_step_budget(received, "lock")
+            )
         except Exception as e:  # noqa: BLE001 - the emergency path must reach the alert
-            # escalate=False: the stop alert sent at the end of this handler reports the stop
+            _note_cleanup_problem("lock")
             observe_error(
                 "phase",
                 "sigterm_cleanup_failed",
+                step="lock",
                 err=type(e).__name__,
                 book=os.environ.get("BOOK_NAME", ""),
-                note="a lock/NAT-lease/batch re-queue step failed on SIGTERM; a stale lock "
-                "blocks a re-trigger until its TTL: delete the .lock under output/ for this book",
+                note="the lock step failed on SIGTERM: " + _STEP_ACTION["lock"],
                 escalate=False,
             )
+    for name, fn in (
+        ("nat_lease", _release_nat_lease),
+        ("batch_requeue", _requeue_interrupted_resume),
+    ):
+        _run_bounded(name, fn, _step_budget(received, name))
+    _report_stop(received, synced, lock_kept)
+
+
+def _report_stop(received: float, synced: bool, lock_kept: bool) -> None:
+    """The last SIGTERM steps, each bounded by what is left of the hard deadline: the task marker,
+    the stop alert (or leaving it to the trigger), the attempt give-back."""
     next_step, outside = _sigterm_next_step()
     # An outside stop is reported by the trigger Lambda, which knows its cause (Spot reclaim, ECS
     # stop, deploy) and the next launch (src/utils/spot_ladder): one alert, not two. The task only
-    # records what it knows; if that record fails, it alerts itself.
-    if outside and _mark_task(sigterm=True, synced=synced):
-        logger.info(
-            "OBSERV phase.stop_reported_by_trigger status=ok synced=%s - the trigger Lambda "
-            "alerts this stop with its cause",
-            synced,
+    # records what it knows; if that record fails, or a cleanup step did not complete (the
+    # trigger cannot know), it alerts itself.
+    marked = [False]
+    if outside:
+        _run_bounded(
+            "marker",
+            lambda: marked.__setitem__(0, _mark_task(sigterm=True, synced=synced)),
+            _step_budget(received, "marker"),
+        )
+    if marked[0] and not _cleanup_problems and not _cleanup_notes:
+        observe(
+            "phase",
+            "stop_reported_by_trigger",
+            status="ok",
+            synced=synced,
+            note="the trigger Lambda alerts this stop with its cause",
         )
     else:
-        _alert_stop_in_task(synced, next_step)
-    if (
-        outside
-    ):  # after the alert: a slow DynamoDB call must not cost the alert (30 s window)
-        _give_back_own_attempt(stop_alerted=True)
+        _run_bounded(
+            "alert",
+            lambda: _alert_stop_in_task(synced, next_step, lock_kept=lock_kept),
+            _step_budget(received, "alert"),
+        )
+    if outside:  # after the alert: a slow DynamoDB call must not cost the alert
+        _run_bounded(
+            "give_back",
+            lambda: _give_back_own_attempt(stop_alerted=True),
+            _step_budget(received, "give_back"),
+        )
 
 
-def _alert_stop_in_task(synced: bool, next_step: str) -> None:
-    """The SIGTERM alert, sent by the task itself (a watchdog stop, or no stop marker)."""
+def _step_budget(received: float, name: str) -> float:
+    """Seconds the SIGTERM step ``name`` may take: its cap, cut so it ends by its end time after
+    the SIGTERM (cleanup: SIGTERM_STEPS_END_S, what is left is the alert's; the tail steps:
+    SIGTERM_HARD_DEADLINE_S, just under ECS's 30 s StopTimeout). Zero or less: no time is left.
+    """
+    left = _SIGTERM_STEP_END_S[name] - (time.monotonic() - received)
+    return min(_SIGTERM_STEP_CAP_S[name], left)
+
+
+_LOCK_KEPT_NOTE = (
+    " The phase lock was left in place because the upload may still be running; it lapses "
+    "after 2 h. Do nothing unless the book is still locked after that: then re-trigger it."
+)
+
+
+def _unfinished_cleanup_note() -> str:
+    """The SIGTERM cleanup notes and the steps that did not complete, short (an alert note is
+    capped): each step's own OBSERV line in the task log says what to do by hand."""
+    text = ""
+    if _cleanup_notes:
+        text += " " + "; ".join(_cleanup_notes) + "."
+    if _cleanup_problems:
+        text += (
+            " Not done: "
+            + ", ".join(_cleanup_problems)
+            + " (task log: OBSERV phase.sigterm_cleanup_*)."
+        )
+    return text
+
+
+def _alert_stop_in_task(synced: bool, next_step: str, lock_kept: bool = False) -> None:
+    """The SIGTERM alert, sent by the task itself (a watchdog stop, no stop marker, or a cleanup
+    step the trigger cannot know failed)."""
     _alert_phase_stopped(
         "task_stopped",
         (
@@ -519,7 +780,9 @@ def _alert_stop_in_task(synced: bool, next_step: str) -> None:
                 "the task was stopped before the phase finished AND its emergency upload failed: "
                 f"changes since the last 2-minute sync are lost. {next_step}"
             )
-        ),
+        )
+        + (_LOCK_KEPT_NOTE if lock_kept else "")
+        + _unfinished_cleanup_note(),
         signal="SIGTERM",
         synced=synced,
     )
@@ -838,10 +1101,13 @@ def s3_sync_up(
         else:
             staged += 1
     if staged:
-        logger.info(
-            "OBSERV av.staged_for_scan prefix=%s count=%d dest=unscanned/ status=ok",
-            prefix,
-            staged,
+        observe(
+            "av",
+            "staged_for_scan",
+            status="ok",
+            prefix=prefix,
+            count=staged,
+            dest="unscanned/",
         )
     if lock_failed:
         raise RecordLockTimeout(
@@ -965,8 +1231,11 @@ class BackgroundSync:
         """
         if not failed:
             if self._s3_failing_passes >= self.S3_ALERT_AFTER_PASSES:
-                logger.info(
-                    "OBSERV s3.sync_recovered status=ok - background uploads resumed"
+                observe(
+                    "s3",
+                    "sync_recovered",
+                    status="ok",
+                    note="background uploads resumed",
                 )
             self._s3_failing_passes = 0
             from src.utils import service_outage
@@ -1243,14 +1512,15 @@ def _clear_title_cache_if_reprocess(phase_script: str) -> None:
             return
         _clear_title_events_cache(book)
     except Exception as e:  # noqa: BLE001 - never block the run
-        logger.warning(
-            "OBSERV cache.title_clear_skipped book=%s err=%s status=warn - the reprocess "
-            "re-uses this title's cached event answers; delete %s/%s/events by hand if a "
-            "stale answer keeps failing",
-            book,
-            type(e).__name__,
-            _CACHE_BOOKS_DIR,
-            book,
+        observe_warn(
+            "cache",
+            "title_clear_skipped",
+            book=book,
+            err=type(e).__name__,
+            note=(
+                "the reprocess re-uses this title's cached event answers; delete "
+                f"{_CACHE_BOOKS_DIR}/{book}/events by hand if a stale answer keeps failing"
+            ),
         )
 
 
@@ -1376,10 +1646,11 @@ def _ensure_nat_if_needed(phase_script: str) -> None:
         if attempt < max_attempts:
             time.sleep(10)
     if optional:
-        logger.warning(
-            "OBSERV nat.unavailable status=warn phase=%s: going on without internet "
-            "(the title-page metadata request will be skipped)",
-            stem,
+        observe_warn(
+            "nat",
+            "unavailable",
+            phase=stem,
+            note="going on without internet (the title-page metadata request will be skipped)",
         )
         return
     _nat_never_ready(phase_script, stem, max_attempts)
@@ -1507,9 +1778,12 @@ def _start_openserp_if_needed(phase_script: str) -> None:
     if _openserp_switched_off():
         # task 1.4: the operator switched web search off - do not pay for the service (Fargate
         # + NAT time); the non-search steps run without it
-        logger.info(
-            "OBSERV openserp.not_started status=ok reason=use_openserp_off - "
-            "supplemental_material.use_openserp is false"
+        observe(
+            "openserp",
+            "not_started",
+            status="ok",
+            reason="use_openserp_off",
+            note="supplemental_material.use_openserp is false",
         )
         return
     try:
@@ -1564,9 +1838,12 @@ def _alert_openserp_down(reason: str) -> None:
     and resumes when OpenSERP is back. Skipped when the operator switched OpenSERP off
     (supplemental_material.use_openserp: false) - then there is nothing to wait for."""
     if _openserp_switched_off():
-        logger.info(
-            "OBSERV openserp.not_started status=ok reason=%s - use_openserp is off",
-            reason,
+        observe(
+            "openserp",
+            "not_started",
+            status="ok",
+            reason=reason,
+            note="use_openserp is off",
         )
         return
     _alert_phase_stopped(
@@ -1626,9 +1903,15 @@ def _preflight_balance_check(phase_script: str) -> None:
     from src.utils import grok_balance
 
     if not grok_balance.check_enabled(_config_or_empty()):
-        logger.info(
-            "OBSERV grok.balance_check status=ok enabled=false - api.grok.balance_check is "
-            "off: this deployment does not gate runs on the xAI credit balance"
+        observe(
+            "grok",
+            "balance_check",
+            status="ok",
+            enabled="false",
+            note=(
+                "api.grok.balance_check is off: this deployment does not gate runs "
+                "on the xAI credit balance"
+            ),
         )
         return
     floor, alert_at, _ = grok_balance.thresholds(_config_or_empty())
@@ -1663,11 +1946,13 @@ def _preflight_balance_check(phase_script: str) -> None:
         _exit_before_work()
         return
     _balance_checked = True
-    logger.info(
-        "OBSERV grok.balance usd=%.2f floor=%.2f alert_at=%.2f status=ok",
-        usd,
-        floor,
-        alert_at,
+    observe(
+        "grok",
+        "balance",
+        status="ok",
+        usd=round(usd, 2),
+        floor=round(floor, 2),
+        alert_at=round(alert_at, 2),
     )
 
 
@@ -1823,11 +2108,16 @@ def _preflight_credit_check() -> None:
     except SystemExit:
         raise
     except Exception as e:
-        logger.warning(
-            "OBSERV preflight.unverified status=warn error=%s - Grok credits/models not verified "
-            "at start; proceeding (every answer is still model-checked). Check xAI status / the "
-            "API key if this repeats.",
-            e,
+        observe(
+            "preflight",
+            "unverified",
+            status="warn",
+            error=e,
+            note=(
+                "Grok credits/models not verified at start; proceeding (every answer"
+                " is still model-checked). Check xAI status / the API key if this "
+                "repeats."
+            ),
         )
 
 
@@ -2025,6 +2315,23 @@ def _prepare_task(phase_script: str) -> None:
         _stamp_schema_versions()
 
 
+def _use_batch_or_hold(phase_script: str, phase_name: str) -> bool:
+    """``_should_use_batch_mode``; an unreadable config holds the book (no return)."""
+    try:
+        return _should_use_batch_mode(phase_script)
+    except BatchConfigUnreadable as e:
+        _hold_unreadable_batch_config(phase_script, phase_name, e)
+
+
+def _resolve_batch_args_or_hold(phase_script, extra_args, phase_name, sync):
+    """``_resolve_ecs_batch_args``; an unreadable config stops the sync and holds the book."""
+    try:
+        return _resolve_ecs_batch_args(phase_script, extra_args, phase_name, sync)
+    except BatchConfigUnreadable as e:
+        sync.stop()
+        _hold_unreadable_batch_config(phase_script, phase_name, e)
+
+
 def run_phase(phase_script: str, extra_args: list) -> None:
     """Run a pipeline phase script with incremental S3 sync."""
     global _current_phase_script
@@ -2040,7 +2347,7 @@ def run_phase(phase_script: str, extra_args: list) -> None:
     _prepare_task(phase_script)
 
     # Delegate to submit-only if batch mode enabled for this phase (the task is prepared)
-    if _should_use_batch_mode(phase_script):
+    if _use_batch_or_hold(phase_script, phase_name):
         run_submit_only(phase_script, extra_args, prepared=True)
         return
 
@@ -2051,7 +2358,7 @@ def run_phase(phase_script: str, extra_args: list) -> None:
     # Defect guard (St. Vith 2026-09-27): in AWS/ECS a --batch run normally goes submit-only so the
     # batch is enqueued for the poller. An EXPLICIT disable (config/env) instead strips --batch and
     # runs synchronous. Returns (handled, extra_args): handled -> it already ran submit-only.
-    handled, extra_args = _resolve_ecs_batch_args(
+    handled, extra_args = _resolve_batch_args_or_hold(
         phase_script, extra_args, phase_name, sync
     )
     if handled:
@@ -2167,10 +2474,14 @@ def _env_batch_override(phase_key: str) -> "Optional[bool]":
         return True
     if val in ("0", "false", "no", "off"):
         return False
-    logger.warning(
-        "Ignoring unparseable BATCH_%s=%r (expected true/false) — falling back to config",
-        phase_key.upper(),
-        raw,
+    observe_warn(
+        "batch",
+        "env_unparseable",
+        env=f"BATCH_{phase_key.upper()}",
+        value=raw[:40],
+        note=f"BATCH_{phase_key.upper()} is not true/false, so it was ignored and config.yaml "
+        "decides the batch mode. Fix the value in the task definition / trigger env "
+        "(1/true/yes/on or 0/false/no/off) and redeploy",
     )
     return None
 
@@ -2192,22 +2503,57 @@ def _resolve_ecs_batch_args(phase_script, extra_args, phase_name, sync):
             phase_name,
         )
         return False, [a for a in extra_args if a != "--batch"]
-    logger.error(
-        "Batch requested (--batch) but batch-mode routing said no — forcing submit-only so the "
-        "batch is enqueued for the poller (avoids orphaned batch, St. Vith 2026-09-27). Check "
-        "/app/config.yaml batch.* config."
+    observe_warn(
+        "batch",
+        "routing_overridden",
+        phase=phase_name,
+        book=os.environ.get("BOOK_NAME", ""),
+        note="--batch was requested but batch-mode routing said no, so the run was forced to "
+        "submit-only (the poller gets the batch; St. Vith 2026-09-27). Set batch."
+        f"{'phase2' if 'phase2' in phase_script else 'phase3'} in config.yaml (or BATCH_"
+        "PHASE2/BATCH_PHASE3) to match what is wanted",
     )
     sync.stop()
     run_submit_only(phase_script, extra_args, prepared=True)
     return True, extra_args
 
 
+class BatchConfigUnreadable(Exception):
+    """/app/config.yaml (batch.*) could not be read, so whether this run is batch is unknown.
+    Running the paid step in-process would skip the poller enqueue (St. Vith 2026-09-27) and
+    spend without the batch discount, so the run is held instead (``_hold_unreadable_batch_config``).
+    """
+
+
+def _hold_unreadable_batch_config(
+    phase_script: str, phase_name: str, error: BaseException
+) -> NoReturn:
+    """Fail closed: say what to fix, then end the run as a config stop (EXIT_CONFIG: the book is
+    held for the operator, not counted as a failure that retries into the same error).
+    """
+    from src.utils import stop_cause
+
+    observe_error(
+        "batch",
+        "config_unreadable",
+        phase=phase_name,
+        book=os.environ.get("BOOK_NAME", ""),
+        error=type(error.__cause__ or error).__name__,
+        note="/app/config.yaml could not be read, so whether this run is a batch is unknown; "
+        "the paid step was NOT run in-process and the book is held. Fix the image's config.yaml "
+        "(or set BATCH_PHASE2/BATCH_PHASE3), redeploy, then run "
+        "`scripts/resume_book.py <book>`",
+    )
+    _fail_run(phase_script, phase_name, stop_cause.EXIT_CONFIG)
+
+
 def _batch_explicitly_disabled(phase_script: str) -> bool:
     """True iff batch is EXPLICITLY turned off for this phase (env override falsy, or config
     batch.<phase> present and falsy). Distinct from a config-READ failure — which must still
     fail-safe to submit-only (St. Vith poller-orphan guard). Used so an INTENTIONAL disable runs
-    synchronous in-process instead of being force-submitted as a batch. Fail-safe: on any read
-    error returns False (i.e. NOT explicitly disabled -> the guard keeps its safe behavior).
+    synchronous in-process instead of being force-submitted as a batch. A read error RAISES
+    BatchConfigUnreadable (unknown is not "enabled": guessing could run a no-batch book in batch
+    mode); the caller holds the book.
     """
     import yaml
 
@@ -2224,11 +2570,11 @@ def _batch_explicitly_disabled(phase_script: str) -> bool:
     try:
         with open("/app/config.yaml", encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
-        batch_cfg = cfg.get("batch", {})
+        batch_cfg = (cfg or {}).get("batch") or {}  # null = not configured
         # Explicit key present AND falsy == intentional disable. Absent key != explicit.
         return phase_key in batch_cfg and not batch_cfg.get(phase_key)
-    except Exception:  # noqa: BLE001 - a read error is NOT an explicit disable
-        return False
+    except Exception as e:  # noqa: BLE001 - unknown: the caller holds the book
+        raise BatchConfigUnreadable(e) from e
 
 
 def _should_use_batch_mode(phase_script: str) -> bool:
@@ -2242,8 +2588,8 @@ def _should_use_batch_mode(phase_script: str) -> bool:
     which does NOT enqueue a batch_job# record for the poller (only the
     submit-only path does). A silently-swallowed error therefore used to send a
     batch run down the non-enqueueing path — orphaning the batch from the poller
-    (St. Vith 2026-09-27). So a config-read failure is now logged LOUDLY rather
-    than silently defaulting to in-process.
+    (St. Vith 2026-09-27). So a config-read failure now RAISES BatchConfigUnreadable: the caller
+    holds the book instead of running the paid step in-process on a guess.
     """
     import yaml
 
@@ -2253,6 +2599,8 @@ def _should_use_batch_mode(phase_script: str) -> bool:
         else "phase3" if "phase3" in phase_script else ""
     )
 
+    if not phase_key:
+        return False  # a phase without a batch mode needs no config
     override = _env_batch_override(phase_key)
     if override is not None:
         logger.info(
@@ -2266,20 +2614,16 @@ def _should_use_batch_mode(phase_script: str) -> bool:
     try:
         with open("/app/config.yaml", encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
-        batch_cfg = cfg.get("batch", {})
-        if phase_key and batch_cfg.get(phase_key, False):
+        batch_cfg = (cfg or {}).get("batch") or {}  # null = not configured
+        if batch_cfg.get(phase_key, False):
             logger.info("Batch mode enabled for %s — using submit-only flow", phase_key)
             return True
         logger.info(
             "Batch mode NOT enabled for %s (batch.%s falsy)", phase_key, phase_key
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - unknown: the caller holds the book
         # Do NOT silently pick the in-process path — that skips batch_job# enqueue.
-        logger.error(
-            "Failed to read batch config from /app/config.yaml (%s) — falling back to "
-            "in-process; this SKIPS poller enqueue, investigate if a batch was expected",
-            e,
-        )
+        raise BatchConfigUnreadable(e) from e
     return False
 
 
@@ -2424,12 +2768,18 @@ def _download_phase1_inputs() -> None:
             # Fail LOUD: a book-scoped run that downloaded nothing would parse an
             # EMPTY book and silently "succeed" — the exact incomplete-parse class
             # this fix exists to prevent. Exit non-zero so reconcile/operator notice.
-            logger.error(
-                "Book-scoped Phase 1 downloaded 0 files for BOOK_NAME=%s (prefix=%s) "
-                "— aborting (would parse an empty book)",
-                book_name,
-                prefix,
+            observe_error(
+                "phase1",
+                "scoped_download_empty",
+                book=book_name,
+                prefix=prefix,
+                note="A book-scoped Phase 1 found no files under its S3 prefix, so it stopped "
+                "instead of parsing an empty book. Check the upload under "
+                f"s3://{BUCKET}/{prefix} (and that BOOK_NAME matches its folder), then "
+                "re-trigger Phase 1",
             )
+            _remove_lock(_current_phase_script)
+            _release_nat_lease()
             sys.exit(1)
         logger.info("Downloaded %d content files (book-scoped, prefix=%s)", n, prefix)
         os.environ["_PHASE1_MODE"] = f"Book-scoped full parse: {n} files ({book_name})"
@@ -2519,15 +2869,17 @@ def _wait_for_reconcile_barrier() -> str:
                 unproven = unproven or (via == "timestamp" and _has_time(body))
                 continue
             completed_at = body["completed_at"]
-            logger.info(
-                "OBSERV reconcile.barrier_seen key=%s waited=%ds via=%s barrier_age=%.1fs "
-                "run_id=%s canonical_count=%r ordering=ok",
-                key,
-                waited,
-                via,
-                time.time() - completed_at,
-                str(body.get("run_id"))[:32],
-                str(body.get("canonical_count"))[:16],
+            observe(
+                "reconcile",
+                "barrier_seen",
+                status="ok",
+                key=key,
+                waited_s=waited,
+                via=via,
+                barrier_age_s=round(time.time() - completed_at, 1),
+                run_id=str(body.get("run_id"))[:32],
+                canonical_count=str(body.get("canonical_count"))[:16],
+                ordering="ok",
             )
             return "seen"
         time.sleep(interval)
@@ -2709,10 +3061,12 @@ def _download_phase3_from_s3() -> None:
             per_dir[subdir] = len(subdir_files)
         total = sum(per_dir.values())
         logger.info("Downloaded %d entity files (scoped to %s)", total, book_name)
-        logger.info(
-            "OBSERV phase3.scoped_download book=%s %s",
-            book_name,
-            " ".join(f"{d}={n}" for d, n in per_dir.items()),
+        observe(
+            "phase3",
+            "scoped_download",
+            status="ok",
+            book=book_name,
+            files=" ".join(f"{d}={n}" for d, n in per_dir.items()),
         )
         _download_pending_map_images(s3)
         _download_map_link_targets(s3)
@@ -2767,8 +3121,12 @@ def _download_map_link_targets(s3) -> int:
             s3, f"output/{subdir}/", _PHASE3_DOWNLOAD_EXCLUDE
         )
         got += n
-    logger.info(
-        "OBSERV phase3.map_link_targets maps_due=%d downloaded=%d status=ok", due, got
+    observe(
+        "phase3",
+        "map_link_targets",
+        status="ok",
+        maps_due=due,
+        downloaded=got,
     )
     return got
 
@@ -2807,10 +3165,12 @@ def _download_pending_map_images(s3) -> int:
         if not (WORKDIR / key).exists():
             _download_s3_file(s3, key, optional=True)
             downloaded += int((WORKDIR / key).exists())
-    logger.info(
-        "OBSERV phase3.map_images_for_vision pending=%d downloaded=%d status=ok",
-        pending,
-        downloaded,
+    observe(
+        "phase3",
+        "map_images_for_vision",
+        status="ok",
+        pending=pending,
+        downloaded=downloaded,
     )
     return downloaded
 
@@ -2841,12 +3201,15 @@ def _observe_bibliography_download_coverage(
             "would not be said. Check S3 list access on output/bibliography/",
         )
         return
-    logger.info(
-        "OBSERV phase3.bib_download s3=%d local=%d status=%s barrier=%s",
-        s3_count,
-        local_count,
-        "ok" if local_count >= s3_count else "SHORTFALL",
-        barrier_status,
+    observe(
+        "phase3",
+        "bib_download",
+        status=(
+            "ok" if local_count >= s3_count else "warn"
+        ),  # the shortfall alert follows
+        s3=s3_count,
+        local=local_count,
+        barrier=barrier_status,
     )
     if local_count < s3_count:
         observe_error(
@@ -2964,10 +3327,13 @@ def _scope_to_manifest_chapters(parsed_keys: list) -> None:
     )
     if chapters:
         os.environ["PHASE2_CHAPTERS"] = ",".join(chapters)
-        logger.info(
-            "OBSERV phase2.chapter_scope book=%s chapters=%s (from the Phase 1 manifest)",
-            book or "-",
-            ",".join(chapters)[:300],
+        observe(
+            "phase2",
+            "chapter_scope",
+            status="ok",
+            book=book or "-",
+            chapters=",".join(chapters)[:300],
+            note="from the Phase 1 manifest",
         )
 
 
@@ -3285,16 +3651,24 @@ def _invoke_trigger(payload: dict, what: str) -> bool:
             InvocationType="Event",
             Payload=json.dumps(payload).encode(),
         )
-        logger.info("OBSERV trigger.invoked what=%s status=ok", what)
+        observe(
+            "trigger",
+            "invoked",
+            status="ok",
+            what=what,
+        )
         return True
     except Exception as e:  # noqa: BLE001 - the hourly reconcile is the backstop
-        logger.warning(
-            "OBSERV trigger.invoke_failed what=%s err=%s status=warn - check this task "
-            "role's lambda:InvokeFunction on %s-wwii-trigger and the Lambda's throttles; the "
-            "hourly reconcile does the work late (up to an hour)",
-            what,
-            type(e).__name__,
-            os.environ.get("ENV_NAME", "dev"),
+        observe_warn(
+            "trigger",
+            "invoke_failed",
+            what=what,
+            err=type(e).__name__,
+            note=(
+                "check this task role's lambda:InvokeFunction on "
+                f"{os.environ.get('ENV_NAME', 'dev')}-wwii-trigger and the Lambda's "
+                "throttles; the hourly reconcile does the work late (up to an hour)"
+            ),
         )
         return False
 
@@ -3480,11 +3854,13 @@ def _provenance_gate(phase: str, refresh: bool = True) -> tuple:
             note="provenance validation could not run: treated as failed",
         )
         return False, f"provenance validation could not run ({type(e).__name__})"
-    logger.info(
-        "OBSERV provenance.gate_timing phase=%s book=%s seconds=%.1f",
-        phase,
-        book,
-        _time.monotonic() - started,
+    observe(
+        "provenance",
+        "gate_timing",
+        status="ok",
+        phase=phase,
+        book=book,
+        seconds=round((_time.monotonic() - started), 1),
     )
     _upload_provenance_report(report, f"output/{vp.report_key(book, phase)}")
     if findings.ok:
@@ -3788,9 +4164,12 @@ def _quarantine_records(check: _PostSyncCheck) -> None:
         if new or untagged:
             _report_new_quarantines(s3, book, failing, new, untagged)
         elif failing:
-            logger.info(
-                "OBSERV phase3.records_still_quarantined count=%d status=ok - already reported",
-                len(failing),
+            observe(
+                "phase3",
+                "records_still_quarantined",
+                status="ok",
+                count=len(failing),
+                note="already reported",
             )
     except Exception as e:  # noqa: BLE001 - alerted with what to do
         observe_error(
@@ -4117,8 +4496,12 @@ def _config_or_empty() -> dict:
 
         return load_config() or {}
     except Exception as e:  # noqa: BLE001 - a default is safer than stopping the chain
-        logger.warning(
-            "OBSERV config.unreadable status=warn err=%s - using defaults", e
+        observe(
+            "config",
+            "unreadable",
+            status="warn",
+            err=e,
+            note="using defaults",
         )
         return {}
 
@@ -4129,10 +4512,33 @@ def _cache_table_name() -> str:
     return cache_table_name()
 
 
+_table_build_lock = threading.Lock()
+
+
 def _cache_table() -> Any:
     """The api-cache table (queues, leases, locks, manifests): the ONE handle builder of this
-    module, with the one name rule (``aws_clients.cache_table_name``)."""
-    return get_dynamo_table(_cache_table_name(), region=REGION)
+    module, with the one name rule (``aws_clients.cache_table_name``). While the SIGTERM handler
+    runs the client has short timeouts and no retries (``_SIGTERM_DDB_CONFIG``): one hung call
+    must not use up ECS's 30 s StopTimeout."""
+    scoped = getattr(_step, "active", False)
+    if scoped and getattr(_step, "table", None) is not None:
+        return _step.table  # one table per bounded SIGTERM step, reused within it
+    with (
+        _table_build_lock
+    ):  # boto3's default-session resource builder is not thread-safe
+        if _sigterm_running.is_set():
+            from botocore.config import Config
+
+            table = get_dynamo_table(
+                _cache_table_name(),
+                region=REGION,
+                client_config=Config(**_SIGTERM_DDB_CONFIG),
+            )
+        else:
+            table = get_dynamo_table(_cache_table_name(), region=REGION)
+    if scoped:
+        _step.table = table
+    return table
 
 
 def _get_next_pending_book() -> str:
@@ -4177,7 +4583,12 @@ def _finish_own_enrich_row(wait_for_sources: bool = True) -> None:
         return
     try:
         pending_queue.finish(_cache_table(), "enrich", book)
-        logger.info("OBSERV queue.enrich_done book=%s status=ok", book)
+        observe(
+            "queue",
+            "enrich_done",
+            status="ok",
+            book=book,
+        )
     except (
         Exception
     ) as e:  # noqa: BLE001 - a leftover row only means one extra (idempotent) run
@@ -4229,11 +4640,13 @@ def _wait_for_sources(book: str) -> bool:
     if cause != "source_outage":
         return False
     _mark_task(given_back=True)  # its attempts start again (pending_queue.defer)
-    logger.info(
-        "OBSERV queue.waits_for_sources book=%s sources=%s retry_h=%s status=ok",
-        book,
-        ",".join(down),
-        pending_queue.source_outage_retry_hours(),
+    observe(
+        "queue",
+        "waits_for_sources",
+        status="ok",
+        book=book,
+        sources=",".join(down),
+        retry_h=pending_queue.source_outage_retry_hours(),
     )
     return True
 
@@ -4310,11 +4723,13 @@ def _claim_enrich_attempt() -> bool:
     if allowed:
         _mark_attempt_claimed()
         _attempt_of["n"], _attempt_of["cap"] = attempts, cap
-        logger.info(
-            "OBSERV queue.enrich_attempt book=%s attempt=%d max=%d status=ok",
-            book,
-            attempts,
-            cap,
+        observe(
+            "queue",
+            "enrich_attempt",
+            status="ok",
+            book=book,
+            attempt=attempts,
+            max=cap,
         )
         return True
     steps = _failed_steps_of(book)
@@ -4375,17 +4790,23 @@ def _hold_book_for_dedup_review(reason: str) -> None:
         )
         return
     if not held:
-        logger.info(
-            "OBSERV queue.dedup_hold_kept book=%s status=ok - the book's queue row is already "
-            "held for another cause; Mark complete does not release it (see "
-            "scripts/resume_book.py list)",
-            book,
+        observe(
+            "queue",
+            "dedup_hold_kept",
+            status="ok",
+            book=book,
+            note=(
+                "the book's queue row is already held for another cause; Mark "
+                "complete does not release it (see scripts/resume_book.py list)"
+            ),
         )
         return
-    logger.info(
-        "OBSERV queue.dedup_hold book=%s status=ok - queued for Phase 3, held until the Dedup "
-        "Review is marked complete",
-        book,
+    observe(
+        "queue",
+        "dedup_hold",
+        status="ok",
+        book=book,
+        note="queued for Phase 3, held until the Dedup Review is marked complete",
     )
 
 
@@ -4425,19 +4846,23 @@ def _queue_followup(cause: str, reason: str) -> str:
             "row stays and the hourly reconcile retries it"
         )
     if not deferred:
-        logger.warning(
-            "OBSERV queue.enrich_not_queued book=%s cause=%s status=warn - no queue row (claim "
-            "failed or a duplicate task finished it)",
-            book,
-            cause,
+        observe(
+            "queue",
+            "enrich_not_queued",
+            status="warn",
+            book=book,
+            cause=cause,
+            note="no queue row (claim failed or a duplicate task finished it)",
         )
         return "The book has no Phase 3 queue row, so re-trigger the phase for it"
     _give_back_own_attempt()
-    logger.info(
-        "OBSERV queue.enrich_deferred book=%s cause=%s reason=%s status=ok",
-        book,
-        deferred,
-        reason,
+    observe(
+        "queue",
+        "enrich_deferred",
+        status="ok",
+        book=book,
+        cause=deferred,
+        reason=reason,
     )
     return _deferred_next_step(book, cause, deferred)
 
@@ -4526,10 +4951,12 @@ def _record_failed_steps(steps: list) -> None:
     try:
         pending_queue.record_failed_steps(_cache_table(), book, steps)
     except Exception as e:  # noqa: BLE001 - the alert still names them
-        logger.warning(
-            "OBSERV queue.failed_steps_not_recorded book=%s err=%s status=warn",
-            book,
-            type(e).__name__,
+        observe(
+            "queue",
+            "failed_steps_not_recorded",
+            status="warn",
+            book=book,
+            err=type(e).__name__,
         )
 
 
@@ -4689,9 +5116,13 @@ def _notify_dedup_gate(action: str, reason: str, held_by: tuple = ("dedup",)) ->
     the report for provenance."""
     topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
     if not topic_arn:
-        logger.info(
-            "OBSERV dedup_gate.notify action=%s delivered=no reason=no_topic_arn",
-            action,
+        observe(
+            "dedup_gate",
+            "notify",
+            status="ok",
+            action=action,
+            delivered="no",
+            reason="no_topic_arn",
         )
         return
     subject = (
@@ -4707,27 +5138,38 @@ def _notify_dedup_gate(action: str, reason: str, held_by: tuple = ("dedup",)) ->
         # no inbox — a clean "dedup auto-proceed" then looks identical to a broken notifier. Emit a
         # greppable OBSERV stating the outcome AND whether it will actually be delivered.
         delivered = _topic_has_confirmed_sub(sns, topic_arn)
-        logger.info(
-            "OBSERV dedup_gate.notify action=%s delivered=%s topic=%s",
-            action,
-            "yes" if delivered else "no_confirmed_subscriber",
-            topic_arn.rsplit(":", 1)[-1],
+        observe(
+            "dedup_gate",
+            "notify",
+            status="ok",
+            action=action,
+            delivered=("yes" if delivered else "no_confirmed_subscriber"),
+            topic=topic_arn.rsplit(":", 1)[-1],
         )
         if not delivered:
-            logger.warning(
-                "OBSERV dedup_gate.notify_undelivered action=%s — published to %s but it has NO "
-                "confirmed subscriber; no email/alert will arrive (set aws.notification_email / "
-                "confirm a subscription on NOTIFICATION_TOPIC_ARN)",
-                action,
-                topic_arn.rsplit(":", 1)[-1],
+            observe_warn(
+                "dedup_gate",
+                "notify_undelivered",
+                action=action,
+                topic=topic_arn.rsplit(":", 1)[-1],
+                note=(
+                    "published but the topic has NO confirmed subscriber; no email/alert will "
+                    "arrive (set aws.notification_email / confirm a subscription on "
+                    "NOTIFICATION_TOPIC_ARN)"
+                ),
             )
     except Exception as e:  # noqa: BLE001 - non-blocking: the gate decision stands
-        logger.warning(
-            "OBSERV dedup_gate.notify_failed action=%s err=%s status=warn - the gate decision "
-            "stands but nobody was told; check SNS publish access on NOTIFICATION_TOPIC_ARN "
-            "(a held book shows in the Dedup Review UI)",
-            action,
-            type(e).__name__,
+        observe(
+            "dedup_gate",
+            "notify_failed",
+            status="warn",
+            action=action,
+            err=type(e).__name__,
+            note=(
+                "the gate decision stands but nobody was told; check SNS publish "
+                "access on NOTIFICATION_TOPIC_ARN (a held book shows in the Dedup "
+                "Review UI)"
+            ),
         )
 
 
@@ -4747,7 +5189,13 @@ def _notify_url_review_pending() -> None:
         pending = list_pending()
         count = len(pending)
         if count <= 0:
-            logger.info("OBSERV urlreview.pending count=0 — no review email")
+            observe(
+                "urlreview",
+                "pending",
+                status="ok",
+                count="0",
+                note="no review email",
+            )
             return
         message = (
             f"Phase 3 complete — {count} URL(s) await human review.\n"
@@ -4765,7 +5213,13 @@ def _notify_url_review_pending() -> None:
             topic_arn=topic_arn,
             attempts=3,
         ):
-            logger.info("OBSERV urlreview.pending count=%d notification sent", count)
+            observe(
+                "urlreview",
+                "pending",
+                status="ok",
+                count=count,
+                note="notification sent",
+            )
     except (
         Exception
     ) as e:  # noqa: BLE001 - a notification must never break Phase-3 completion
@@ -4804,10 +5258,15 @@ def _maybe_generate_surname_report() -> None:
 
         maybe_generate(WORKDIR / "output" / "people", load_config())
     except Exception as e:  # noqa: BLE001 - report is best-effort, never blocks dedup
-        logger.warning(
-            "OBSERV dedup.surname_report_skipped err=%s status=warn - the suggestion report "
-            "was not regenerated (advisory only; dedup is unaffected)",
-            type(e).__name__,
+        observe(
+            "dedup",
+            "surname_report_skipped",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "the suggestion report was not regenerated (advisory only; dedup is "
+                "unaffected)"
+            ),
         )
 
 
@@ -5102,19 +5561,24 @@ def _judge_barrier(
             "started_at", 0
         ):
             return True, "run_id"
-        logger.info(
-            "OBSERV reconcile.barrier_run_mismatch key=%s barrier_run_id=%s "
-            "marker_run_id=%s — ignoring",
-            key,
-            str(barrier_id)[:64],
-            str(marker["run_id"])[:64],
+        observe(
+            "reconcile",
+            "barrier_run_mismatch",
+            status="ok",
+            key=key,
+            barrier_run_id=str(barrier_id)[:64],
+            marker_run_id=str(marker["run_id"])[:64],
+            note="ignoring",
         )
         return False, "run_id"
     if completed_at < min_completed_at:
-        logger.info(
-            "OBSERV reconcile.barrier_stale key=%s age=%.1fs (predates task start) — ignoring",
-            key,
-            time.time() - completed_at,
+        observe(
+            "reconcile",
+            "barrier_stale",
+            status="ok",
+            key=key,
+            age_s=round(time.time() - completed_at, 1),
+            note="predates task start, ignoring",
         )
         return False, "timestamp"
     return True, "timestamp"
@@ -5168,10 +5632,12 @@ def _publish_reconcile_barrier(
                 }
             ).encode(),
         )
-        logger.info(
-            "OBSERV reconcile.barrier_published key=%s canonical_count=%d",
-            barrier_key,
-            canonical_count,
+        observe(
+            "reconcile",
+            "barrier_published",
+            status="ok",
+            key=barrier_key,
+            canonical_count=canonical_count,
         )
     except Exception as e:  # noqa: BLE001
         observe_warn(
@@ -5219,8 +5685,12 @@ def _delete_merged_bibliography_records(s3, bib_dir: Path, removed: list) -> Non
                 note="a merged-away record is still on S3 and returns next run; delete it by "
                 "hand (aws s3 rm) or check the task role's s3:DeleteObject",
             )
-    logger.info(
-        "OBSERV bib.merged_deleted count=%d failed=%d", deleted - failed, failed
+    observe(
+        "bib",
+        "merged_deleted",
+        status="ok",
+        count=(deleted - failed),
+        failed=failed,
     )
 
 
@@ -5350,11 +5820,13 @@ def _auto_merge_group(entity_dir: Path, group: dict, id_field: str) -> tuple:
             return 0, True
         if merge_generic(entity_dir, members, 0, id_field) is None:
             return _prune_group(entity_dir, group, members)  # said by the merge
-        logger.info(
-            "OBSERV dedup.auto_merged entity=%s rule=%s merged=%d",
-            entity,
-            rule,
-            len(members) - 1,
+        observe(
+            "dedup",
+            "auto_merged",
+            status="ok",
+            entity=entity,
+            rule=rule,
+            merged=(len(members) - 1),
         )
         return len(members) - 1, False
     except Exception as e:  # noqa: BLE001 - one group must never stop the dedup step
@@ -5372,11 +5844,14 @@ def _auto_merge_group(entity_dir: Path, group: dict, id_field: str) -> tuple:
 
 
 def _say_left_for_review(entity: str, files: int, why: str) -> None:
-    logger.info(
-        "OBSERV dedup.auto_merge_skipped entity=%s files=%d reason=%s - left for review",
-        entity,
-        files,
-        why,
+    observe(
+        "dedup",
+        "auto_merge_skipped",
+        status="ok",
+        entity=entity,
+        files=files,
+        reason=why,
+        note="left for review",
     )
 
 
@@ -5393,11 +5868,13 @@ def _present_members(entity_dir: Path, group: dict) -> list:
         if not member_file_name(m) or (entity_dir / member_file_name(m)).exists()
     ]
     if len(present) < len(members):
-        logger.info(
-            "OBSERV dedup.auto_merge_member_gone entity=%s gone=%d - already merged away, "
-            "dropped from its report group",
-            entity_dir.name,
-            len(members) - len(present),
+        observe(
+            "dedup",
+            "auto_merge_member_gone",
+            status="ok",
+            entity=entity_dir.name,
+            gone=(len(members) - len(present)),
+            note="already merged away, dropped from its report group",
         )
         group["people"] = present
     return present
@@ -5419,11 +5896,15 @@ def _auto_merge_records(
         return None
     names = [member_file_name(m) for m in members]
     if not all(names):
-        logger.warning(
-            "OBSERV dedup.auto_merge_member_unnamed entity=%s status=warn - a duplicate-report "
-            "member has no usable file name, so its group is left for review: re-run duplicate "
-            "detection",
-            entity_dir.name,
+        observe(
+            "dedup",
+            "auto_merge_member_unnamed",
+            status="warn",
+            entity=entity_dir.name,
+            note=(
+                "a duplicate-report member has no usable file name, so its group is "
+                "left for review: re-run duplicate detection"
+            ),
         )
         return None
     loaded = [load_for_merge(entity_dir / n, entity_dir.name) for n in names]
@@ -5648,7 +6129,12 @@ def _final_sync_phase1() -> None:
     rs = WORKDIR / "output" / "manifests" / "run_scope"
     if rs.exists():
         n_rs, _ = s3_sync_up(rs, "output/manifests/run_scope")
-        logger.info("OBSERV run_scope.synced files=%d", n_rs)
+        observe(
+            "run_scope",
+            "synced",
+            status="ok",
+            files=n_rs,
+        )
 
 
 def _deletable_record_key(key: str) -> bool:
@@ -5769,11 +6255,12 @@ def _delete_merged_from_s3(removed: Optional[set] = None) -> None:
         return
     s3 = _s3_client()
     left = [(key, why) for key in sorted(keys) if (why := _delete_record(s3, key))]
-    logger.info(
-        "OBSERV sync.records_deleted count=%d kept=%d status=%s",
-        len(keys) - len(left),
-        len(left),
-        "warn" if left else "ok",
+    observe(
+        "sync",
+        "records_deleted",
+        status=("warn" if left else "ok"),
+        count=(len(keys) - len(left)),
+        kept=len(left),
     )
     if left:
         _alert_merged_left(left)
@@ -5785,7 +6272,7 @@ def _alert_merged_left(left: list) -> None:
     operator to paste - and the operator reviews them before deleting."""
     task = os.environ.get("ECS_TASK_ID", "") or "local"
     manifest = f"manifests/merged_delete_left/{_safe_key_part(task)}.json"
-    where = f"s3://{BUCKET}/{manifest}"
+    keys_at = f"s3://{BUCKET}/{manifest}"
     try:
         _s3_client().put_object(
             Bucket=BUCKET,
@@ -5794,14 +6281,14 @@ def _alert_merged_left(left: list) -> None:
             ContentType="application/json",
         )
     except Exception:  # noqa: BLE001 - the per-key OBSERV lines below still list them
-        where = "this task's log (OBSERV s3.merged_delete_left lines)"
+        keys_at = "this task's log (OBSERV s3.merged_delete_left lines)"
     observe_error(
         "s3",
         "merged_delete_failed",
         note=(
             f"{len(left)} removed record(s) are still in S3 and would come back on the next "
             f"download (a failed delete, or another task rewrote it since: "
-            f"changed_since_download). The keys are in {where}: review each, delete it from "
+            f"changed_since_download). The keys are in {keys_at}: review each, delete it from "
             "the data bucket if it is really gone, then re-run dedup for the book"
         ),
         count=len(left),
@@ -5875,14 +6362,15 @@ def _alert_merged_delete_deferred(
     }
     if not pending:
         return
-    logger.info(
-        "OBSERV s3.merged_delete_deferred status=ok count=%d lock_failed=%s backups_ok=%s "
-        "book=%s (%s)",
-        len(pending),
-        lock_failed,
-        backups_ok,
-        os.environ.get("BOOK_NAME", ""),
-        (
+    observe(
+        "s3",
+        "merged_delete_deferred",
+        status="ok",
+        count=len(pending),
+        lock_failed=lock_failed,
+        backups_ok=backups_ok,
+        book=os.environ.get("BOOK_NAME", ""),
+        note=(
             "deleted by the retry of this task"
             if lock_failed
             else "deleted by the next phase run for the book whose backup upload works"
@@ -5982,17 +6470,35 @@ def _sync_diagnostics_cache() -> None:
                 else "diagnostics/cache/_all"
             )
             n_cache, _ = s3_sync_up(cache_api, prefix)
-            logger.info("OBSERV cache.synced files=%d prefix=%s", n_cache, prefix)
+            observe(
+                "cache",
+                "synced",
+                status="ok",
+                files=n_cache,
+                prefix=prefix,
+            )
         else:
             # the answers themselves live in the DynamoDB api-cache (when it is on); this
             # directory holds only batch JSONL and rejected answers kept for diagnosis
-            logger.info("OBSERV cache.synced files=0 status=absent dir=%s", cache_api)
+            observe(
+                "cache",
+                "synced",
+                status="ok",
+                outcome="absent",
+                files="0",
+                dir=cache_api,
+            )
     except Exception as e:  # noqa: BLE001 - diagnostics upload is best-effort
-        logger.warning(
-            "OBSERV cache.synced status=warn reason=%s - this run's request/answer files are "
-            "not kept for offline replay (the run itself is unaffected); check S3 access to "
-            "diagnostics/cache/",
-            type(e).__name__,
+        observe(
+            "cache",
+            "synced",
+            status="warn",
+            reason=type(e).__name__,
+            note=(
+                "this run's request/answer files are not kept for offline replay "
+                "(the run itself is unaffected); check S3 access to "
+                "diagnostics/cache/"
+            ),
         )
 
 
@@ -6032,29 +6538,36 @@ def _stamp_entity_dir(p, entity, skip, needs_migration, inject_metadata) -> int:
     from src.schemas import ENTITY_SCHEMA_VERSIONS
 
     if entity not in ENTITY_SCHEMA_VERSIONS:
-        logger.error(
-            "OBSERV schema.stamp_unknown_entity entity=%s — not in ENTITY_SCHEMA_VERSIONS; "
-            "skipping to avoid a MIN-version mis-stamp",
-            entity,
+        observe_error(
+            "schema",
+            "stamp_unknown_entity",
+            entity=entity,
+            note="not in ENTITY_SCHEMA_VERSIONS; skipped to avoid a MIN-version mis-stamp. "
+            "Register the entity in src/schemas or remove the stray directory",
         )
         return 0
     files = [f for f in p.glob("*.json") if f.name not in skip]
     if files and _dir_all_current(files, entity, needs_migration):
-        logger.info(
-            "OBSERV schema.stamp_skip entity=%s already_current n=%d",
-            entity,
-            len(files),
+        observe(
+            "schema",
+            "stamp_skip",
+            status="ok",
+            entity=entity,
+            already_current=True,
+            n=len(files),
         )
         return 0
     d_updated = 0
     for f in files:
         d_updated += _stamp_file(f, needs_migration, inject_metadata, entity)
     if d_updated:
-        logger.info(
-            "OBSERV schema.stamped entity=%s stamped=%d of=%d",
-            entity,
-            d_updated,
-            len(files),
+        observe(
+            "schema",
+            "stamped",
+            status="ok",
+            entity=entity,
+            stamped=d_updated,
+            of=len(files),
         )
     return d_updated
 
@@ -6260,12 +6773,22 @@ def _notify_failure(phase_script: str, returncode: int, next_step: str = "") -> 
     )
     if sent:
         _mark_stop_alerted()
-        logger.info("OBSERV phase.failure_notice status=ok returncode=%s", returncode)
+        observe(
+            "phase",
+            "failure_notice",
+            status="ok",
+            returncode=returncode,
+        )
     else:
-        logger.warning(
-            "OBSERV phase.failure_notice status=warn returncode=%s - not delivered (no "
-            "NOTIFICATION_TOPIC_ARN or SNS error); a later stop alert may still go out",
-            returncode,
+        observe(
+            "phase",
+            "failure_notice",
+            status="warn",
+            returncode=returncode,
+            note=(
+                "not delivered (no NOTIFICATION_TOPIC_ARN or SNS error); a later "
+                "stop alert may still go out"
+            ),
         )
 
 
@@ -6456,8 +6979,20 @@ def _release_nat_lease() -> None:
         from src.utils import nat_lease
 
         nat_lease.release_lease()
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("NAT lease release failed: %s", e)
+    except Exception as e:  # noqa: BLE001 - the exit paths must reach their exit
+        # SIGTERM: runs in a short bounded thread, so no SNS publish here; the stop alert names
+        # the step (_note_cleanup_problem) instead
+        in_sigterm = _sigterm_running.is_set()
+        if in_sigterm:
+            _note_cleanup_problem("nat_lease")
+        observe_error(
+            "nat",
+            "lease_release_failed",
+            err=type(e).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
+            note="this task's NAT lease was not released: " + _STEP_ACTION["nat_lease"],
+            escalate=not in_sigterm,
+        )
 
 
 def _multi_doc_enabled() -> bool:
@@ -6511,6 +7046,10 @@ _lock_lost_alerted: set = set()
 # racing a clean release would otherwise fail its condition and report a false "lock lost".
 # Re-entrant: the SIGTERM handler runs on the main thread and may interrupt it inside the guard.
 _lock_guard = threading.RLock()
+# The SIGTERM release waits this long for the guard (a refresh holds it across a DynamoDB call);
+# ECS allows 30 s in all. The delete is conditional on this task's token, so going on without the
+# guard cannot remove another task's lock.
+LOCK_GUARD_WAIT_S = 2.0
 
 
 def _acquire_lock(phase_script: str) -> bool:
@@ -6523,9 +7062,9 @@ def _acquire_lock(phase_script: str) -> bool:
     if not lock_key:
         return True
     logger.info("Acquiring DynamoDB lock: %s", lock_key)
-    token = str(
-        int(time.time())
-    )  # the trigger reads it as the acquire time (_lock_age_seconds)
+    token = (
+        lock_token.new_token()
+    )  # the trigger reads its time part (_lock_age_seconds)
     try:
         _cache_table().put_item(
             Item={
@@ -6559,7 +7098,8 @@ def _acquire_lock(phase_script: str) -> bool:
 def _adopt_lock(phase_script: str) -> None:
     """Note the token of the lock the trigger took for this launch, so this task can refresh and
     free exactly that lock. No lock (local run, a phase without one) or a read error: nothing is
-    noted and the lock is freed unconditionally as before (said, for the error)."""
+    noted; the lock is then freed only if its row is this launch's (``_launch_lock_token``).
+    """
     lock_key = _lock_key(phase_script)
     if not lock_key or lock_key in _lock_token or not _lock_owned:
         return
@@ -6571,25 +7111,68 @@ def _adopt_lock(phase_script: str) -> None:
             or {}
         )
     except Exception as e:  # noqa: BLE001 - the lock is still freed at the end
-        observe_warn(
+        observe_error(
             "lock",
             "adopt_failed",
             lock=lock_key,
             error=type(e).__name__,
-            note="The phase lock could not be read, so it is not refreshed (it lapses after "
-            "2 h; a long run may then overlap a new launch). Check DynamoDB access",
+            book=os.environ.get("BOOK_NAME", ""),
+            note="The phase lock could not be read, so it is not refreshed: it lapses after "
+            "2 h and a long run may then overlap a new launch of the book (double spend). "
+            "Check DynamoDB access (task role, cache table); if this run passes 2 h, check "
+            "for a second task on this book and stop the newer one",
         )
         return
-    if item.get("response"):
-        _lock_token[lock_key] = str(item["response"])
+    _adopt_row(lock_key, item)
+
+
+def _adopt_row(lock_key: str, item: dict) -> None:
+    """Adopt the lock row ``item`` as this task's, when it is: its token is LOCK_TOKEN (the
+    trigger's), or - without one - any row (inferred, said once)."""
+    row_token = str(item.get("response") or "")
+    expected = os.environ.get(lock_token.LOCK_TOKEN_ENV, "")
+    if row_token and expected and row_token != expected:
+        observe_error(
+            "lock",
+            "adopt_foreign",
+            lock=lock_key,
+            book=os.environ.get("BOOK_NAME", ""),
+            note="The lock row for this book is not the one the trigger took for this launch "
+            "(its token differs from LOCK_TOKEN): this task's lock lapsed and another task "
+            "holds it now. This task does not refresh or free it. Check the running tasks for "
+            "this book and stop the newer one",
+        )
+    elif row_token:
+        if not expected:
+            _warn_ownership_inferred(lock_key, "adopted")
+        _lock_token[lock_key] = row_token
     elif os.environ.get("ECS_TASK_ID"):
         # a launched task normally holds the trigger's lock: none means none to protect
-        logger.warning(
-            "OBSERV lock.adopt_none lock=%s status=warn - no lock row for this launch, so "
-            "this run is not protected against a second launch of the book; check the "
-            "trigger Lambda took the lock",
-            lock_key,
+        observe(
+            "lock",
+            "adopt_none",
+            status="warn",
+            lock=lock_key,
+            note=(
+                "no lock row for this launch, so this run is not protected against a"
+                " second launch of the book; check the trigger Lambda took the lock"
+            ),
         )
+
+
+def _warn_ownership_inferred(lock_key: str, what: str) -> None:
+    """The launch passed no LOCK_TOKEN (an older trigger Lambda), so the lock row's owner is
+    inferred, not proven. Said once per task."""
+    observe_warn_counted(
+        "lock",
+        "ownership_inferred",
+        key=("no_lock_token",),
+        lock=lock_key,
+        what=what,
+        note="This task got no LOCK_TOKEN from the trigger, so which lock row is this launch's "
+        "is inferred from the row's book and time. Deploy the current trigger Lambda "
+        "(cloudformation stack) so it passes the token",
+    )
 
 
 def _refresh_lock(phase_script: str) -> None:
@@ -6618,13 +7201,20 @@ def _refresh_lock(phase_script: str) -> None:
             return
         except Exception as e:  # noqa: BLE001 - the next pass tries again
             if not condition_failed(e):
-                logger.warning(
-                    "OBSERV lock.refresh_failed lock=%s err=%s status=warn - retried next "
-                    "pass; the lock lapses 2 h after its last refresh",
-                    lock_key,
-                    type(e).__name__,
+                observe(
+                    "lock",
+                    "refresh_failed",
+                    status="warn",
+                    lock=lock_key,
+                    err=type(e).__name__,
+                    note=(
+                        "retried next pass; the lock lapses 2 h after its last "
+                        "refresh"
+                    ),
                 )
                 return
+        if lock_key in _released_locks:
+            return  # this task freed it while the refresh was in flight: not lost
         _lock_lost_alerted.add(lock_key)
     observe_error(
         "lock",
@@ -6648,48 +7238,184 @@ _released_locks: set = set()
 _lock_owned = True
 
 
-def _remove_lock(phase_script: str) -> None:
+def _stop_decides_lock(lock_key: str, bounded_s: Optional[float]) -> bool:
+    """True when the SIGTERM stop owns the release of ``lock_key``, so an unbounded caller (the
+    ``finally`` blocks of run_phase / Phase 3 unwinding through sys.exit(143)) must not touch it:
+    the emergency upload may still be writing (the lock stays; its TTL frees it), or the handler
+    already released it (bounded) or chose to keep it."""
+    if _sync_still_running.is_set():
+        logger.info("Not removing %s: the emergency sync is still running", lock_key)
+        return True
+    if _sigterm_running.is_set() and bounded_s is None:
+        logger.info("Not removing %s: the SIGTERM handler decided it", lock_key)
+        return True
+    return False
+
+
+def _remove_lock(phase_script: str, bounded_s: Optional[float] = None) -> None:
     """Remove the DynamoDB lock for this phase (once per task), only if it is still this task's
-    (its token, when known)."""
+    (its token, or, without one, the launch's own lock item). ``bounded_s``: the SIGTERM path -
+    the DynamoDB delete gets at most that long (see ``_run_bounded``)."""
     lock_key = _lock_key(phase_script)
     if not lock_key or lock_key in _released_locks:
+        return
+    if _stop_decides_lock(lock_key, bounded_s):
         return
     if not _lock_owned:
         logger.info("Not removing %s: this task does not hold it", lock_key)
         return
-    with _lock_guard:
-        _remove_held_lock(lock_key)
+    deadline = None if bounded_s is None else time.monotonic() + bounded_s
+    token = _claim_release(
+        lock_key,
+        wait=(
+            LOCK_GUARD_WAIT_S
+            if bounded_s is None
+            else max(0.0, min(LOCK_GUARD_WAIT_S, bounded_s))
+        ),
+    )
+    if token is None:
+        return
+    if deadline is None:
+        _delete_lock(lock_key, token)
+    else:  # the guard wait above counts against the same budget
+        _run_bounded(
+            "lock",
+            lambda: _delete_lock(lock_key, token),
+            deadline - time.monotonic(),
+        )
 
 
-def _remove_held_lock(lock_key: str) -> None:
-    """The delete of ``_remove_lock`` (under ``_lock_guard``)."""
+def _claim_release(lock_key: str, wait: float = LOCK_GUARD_WAIT_S) -> Optional[str]:
+    """Decide the release of ``lock_key`` and mark it released: returns the token to delete with
+    ("" when none is known: ``_delete_lock`` then looks the launch's own item up, it never
+    deletes unconditionally) or None when nothing is to be deleted.
+    Takes ``_lock_guard`` for the state only, with a timeout: the guard is held across a DynamoDB
+    call by ``_refresh_lock``, and this runs in the SIGTERM handler's 30 s window. The DynamoDB
+    delete itself runs outside the guard."""
+    got = _lock_guard.acquire(timeout=wait)
+    try:
+        if lock_key in _lock_lost_alerted:
+            logger.info(
+                "Not removing %s: it was lost (another task may hold it)", lock_key
+            )
+            return None
+        if lock_key in _released_locks:
+            return None
+        _released_locks.add(
+            lock_key
+        )  # before the delete: a SIGTERM mid-call must not repeat it
+        return _lock_token.get(lock_key, "")
+    finally:
+        if got:
+            _lock_guard.release()
+        else:
+            observe_warn_counted(
+                "lock",
+                "guard_timeout",
+                key=(lock_key,),
+                lock=lock_key,
+                note=f"A lock refresh held the guard for over {wait:.1f} s "
+                "(a slow DynamoDB call); the release went on without it. If a 'lock.lost' "
+                "alert follows, check the cache table's latency",
+            )
+
+
+# The trigger takes the launch's lock BEFORE it starts the task, so (without a LOCK_TOKEN) a lock
+# row stamped later than ``_TASK_START_TS`` belongs to another launch (``_launch_lock_token``).
+_LAUNCH_CLOCK_SLACK_S = 5
+
+
+def _launch_lock_token(lock_key: str) -> Optional[str]:
+    """The token of the lock row, when it is THIS launch's (read once, ConsistentRead); None when
+    the row is gone or another launch's. With ``LOCK_TOKEN`` (set by the trigger) the row is this
+    launch's when its ``response`` equals it. Without one (an older trigger) the row carries no
+    task id, so it is inferred (and said once): it names this book (or "all") and was taken
+    before this task started - which an OLDER foreign lock also satisfies. Never raises.
+    """
+    try:
+        item = (
+            _cache_table()
+            .get_item(Key={"cache_key": lock_key}, ConsistentRead=True)
+            .get("Item")
+            or {}
+        )
+    except Exception as e:  # noqa: BLE001 - not deleting is the safe side
+        observe_warn(
+            "lock",
+            "release_skipped",
+            lock=lock_key,
+            error=type(e).__name__,
+            note=_RELEASE_SKIPPED_NOTE.format(key=lock_key),
+        )
+        return None
+    token = str(item.get("response", ""))
+    ours = _row_is_launch_lock(item, token, lock_key)
+    if ours:
+        return token
+    if item:
+        observe_warn(
+            "lock",
+            "release_skipped",
+            lock=lock_key,
+            note="this task knows no token for the phase lock and the lock row is not this "
+            "launch's, so it was left in place. "
+            + _RELEASE_SKIPPED_NOTE.format(key=lock_key),
+        )
+    else:
+        logger.info("Lock %s is already gone (expired); nothing to remove", lock_key)
+    return None
+
+
+def _row_is_launch_lock(item: dict, token: str, lock_key: str) -> bool:
+    """Whether the lock row ``item`` (response ``token``) is this launch's: by LOCK_TOKEN, or
+    inferred from book and time when the trigger passed none."""
+    expected = os.environ.get(lock_token.LOCK_TOKEN_ENV, "")
+    if expected:
+        return bool(token) and token == expected
+    if not item:
+        return False
+    _warn_ownership_inferred(lock_key, "released")
+    taken = lock_token.acquired_at(token)
+    book = os.environ.get("BOOK_NAME", "")
+    return (
+        taken is not None
+        and taken <= _TASK_START_TS + _LAUNCH_CLOCK_SLACK_S
+        and item.get("book", "all") in {book, "all", ""}
+    )
+
+
+_RELEASE_SKIPPED_NOTE = (
+    "Check the running tasks for this book; if none runs, delete item cache_key={key} from the "
+    "cache table so the next run is not blocked"
+)
+
+
+def _delete_lock(lock_key: str, token: str) -> None:
+    """The DynamoDB delete of ``_remove_lock``, ALWAYS conditional on a token: ``token``, or (none
+    known) the token of this launch's own lock row (``_launch_lock_token``). No guard.
+    """
     from src.utils.record_lock import condition_failed
 
-    if lock_key in _lock_lost_alerted:
-        logger.info("Not removing %s: it was lost (another task may hold it)", lock_key)
+    token = token or _launch_lock_token(lock_key) or ""
+    if not token:
         return
-    token = _lock_token.get(lock_key)
-    condition = (
-        {
-            "ConditionExpression": "#r = :tok",
-            "ExpressionAttributeNames": {"#r": "response"},
-            "ExpressionAttributeValues": {":tok": token},
-        }
-        if token
-        else {}
-    )
-    _released_locks.add(
-        lock_key
-    )  # before the delete: a SIGTERM mid-call must not repeat it
     try:
-        _cache_table().delete_item(Key={"cache_key": lock_key}, **condition)
+        _cache_table().delete_item(
+            Key={"cache_key": lock_key},
+            ConditionExpression="#r = :tok",
+            ExpressionAttributeNames={"#r": "response"},
+            ExpressionAttributeValues={":tok": token},
+        )
         logger.info("Removed lock: %s", lock_key)
     except Exception as e:  # noqa: BLE001 - exit paths must reach their exit
         if condition_failed(e):
-            logger.warning(
-                "OBSERV lock.not_ours lock=%s status=warn - another task holds it now: left "
-                "in place",
-                lock_key,
+            observe_warn(
+                "lock",
+                "not_ours",
+                lock=lock_key,
+                note="The phase lock was not removed: it is gone (expired after its 2 h TTL) "
+                "or another task holds it now. Nothing to do if no other task runs this "
+                "book; otherwise check the running tasks for it - two may be working on it",
             )
             return
         _released_locks.discard(lock_key)  # not released: a later call may retry
@@ -6798,11 +7524,13 @@ def _enqueue_from_metrics(
     request_count = metrics.get("total_requests", 0)
 
     if _already_enqueued(batch_id):
-        logger.info(
-            "OBSERV batch.enqueue_skipped batch=%s book=%s status=ok - its job row already "
-            "exists (these metrics were enqueued before)",
-            batch_id,
-            book,
+        observe(
+            "batch",
+            "enqueue_skipped",
+            status="ok",
+            batch=batch_id,
+            book=book,
+            note="its job row already exists (these metrics were enqueued before)",
         )
         return False
 
@@ -6818,12 +7546,14 @@ def _enqueue_from_metrics(
     # for it that re-ran the phase's paid calls and rewrote its entities after dedup (2026-11-10).
     status = "retrieved" if _retrieved_in_task(metrics) else "pending"
     if status == "retrieved":
-        logger.info(
-            "OBSERV batch.retrieved_in_task batch=%s requests=%d answered=%d — recorded as "
-            "retrieved (nothing for the poller)",
-            batch_id,
-            request_count,
-            _answered(metrics),
+        observe(
+            "batch",
+            "retrieved_in_task",
+            status="ok",
+            batch=batch_id,
+            requests=request_count,
+            answered=_answered(metrics),
+            note="recorded as retrieved (nothing for the poller)",
         )
     written = _enqueue_or_alert(
         batch_id,
@@ -7036,10 +7766,15 @@ def _send_handoff_alert(pending: str, batch_name: str, phase_script: str) -> Non
     try:
         _alert_handed_off(pending, batch_name, phase_script)
     except Exception as e:  # noqa: BLE001 - the poller resumes the book either way
-        logger.warning(
-            "OBSERV batch.handoff_alert_failed err=%s status=warn - the batch IS enqueued "
-            "(the poller resumes the book); only the hand-off notice was not sent",
-            type(e).__name__,
+        observe(
+            "batch",
+            "handoff_alert_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "the batch IS enqueued (the poller resumes the book); only the hand-"
+                "off notice was not sent"
+            ),
         )
 
 
@@ -7056,10 +7791,12 @@ def _leave_phase3_for_workers(phase_script: str, book: str) -> None:
     _final_sync(phase_script)
     _stop_openserp_if_running(phase_script)
     _leave_phase3_for_poller(handed_off=True)
-    logger.info(
-        "OBSERV phase3.handed_to_openserp_workers book=%s status=ok - resumes when the "
-        "openserp-work queue is empty",
-        book,
+    observe(
+        "phase3",
+        "handed_to_openserp_workers",
+        status="ok",
+        book=book,
+        note="resumes when the openserp-work queue is empty",
     )
 
 
@@ -7117,11 +7854,13 @@ def _enqueue_or_alert(
         )
         raise
     if not written:
-        logger.info(
-            "OBSERV batch.enqueue_skipped batch=%s book=%s status=ok - another task enqueued "
-            "it first (its row was kept)",
-            batch_id,
-            book,
+        observe(
+            "batch",
+            "enqueue_skipped",
+            status="ok",
+            batch=batch_id,
+            book=book,
+            note="another task enqueued it first (its row was kept)",
         )
         return False
     # Verify the transition actually completed — do not trust the write blindly.
@@ -7187,9 +7926,13 @@ def _populate_cache(grok_client, mapped: dict, batch_id: str) -> int:
     from src.grok_client import _cache_globally_disabled, current_book
 
     if _cache_globally_disabled():
-        logger.info(
-            "OBSERV batch.cache_populate status=skipped reason=cache_disabled batch=%s",
-            batch_id,
+        observe(
+            "batch",
+            "cache_populate",
+            status="ok",
+            outcome="skipped",
+            reason="cache_disabled",
+            batch=batch_id,
         )
         return 0
     book = os.environ.get("BOOK_NAME", "").strip()
@@ -7300,8 +8043,12 @@ def _submitted_from_dynamo_metrics(batch_id: str) -> list:
     except (
         Exception
     ) as e:  # noqa: BLE001 - a fallback: the caller reports nothing mapped
-        logger.warning(
-            "OBSERV batch.metrics_fallback_failed batch=%s err=%s", batch_id, e
+        observe(
+            "batch",
+            "metrics_fallback_failed",
+            status="warn",
+            batch=batch_id,
+            err=e,
         )
         return []
     pairs = [
@@ -7310,10 +8057,12 @@ def _submitted_from_dynamo_metrics(batch_id: str) -> list:
         if isinstance(p, (list, tuple)) and p
     ]
     if pairs:
-        logger.info(
-            "OBSERV batch.metrics_from_dynamo batch=%s requests=%d",
-            batch_id,
-            len(pairs),
+        observe(
+            "batch",
+            "metrics_from_dynamo",
+            status="ok",
+            batch=batch_id,
+            requests=len(pairs),
         )
     return pairs
 
@@ -7346,10 +8095,15 @@ def _begin_phase3_resume(phase_script: str) -> bool:
     if not _wait_for_lock(phase_script):
         _give_back_own_attempt()
         _release_nat_lease()
-        logger.info(
-            "OBSERV batch.resume_waiting book=%s - another Phase 3 holds the lock; the book "
-            "stays queued and its answers are cached, so the reconcile resumes it",
-            os.environ.get("BOOK_NAME", ""),
+        observe(
+            "batch",
+            "resume_waiting",
+            status="ok",
+            book=os.environ.get("BOOK_NAME", ""),
+            note=(
+                "another Phase 3 holds the lock; the book stays queued and its "
+                "answers are cached, so the reconcile resumes it"
+            ),
         )
         return False
     try:

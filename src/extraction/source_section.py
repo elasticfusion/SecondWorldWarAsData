@@ -22,6 +22,7 @@ from src.schemas import entity_version, inject_metadata
 from src.utils.clock import utc_today_iso
 from src.utils.file_lock import write_json_with_lock
 from src.utils.ids import new_ulid
+from src.utils.observe import observe, observe_warn
 
 # This module is the contract writer for the source_section entity: the version of the
 # schema it targets must equal the entity's current version (enforced by the target guard).
@@ -305,12 +306,13 @@ def _record_event_id(p: Path, wanted: str = "?") -> Optional[str]:
     try:
         return _json.loads(p.read_text()).get("EventID")
     except Exception as _e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV source_section.record_read_failed file=%s event_id=%s "
-            "reason=%s (duplicate-ULID risk: existing record may be missed)",
-            p.name,
-            wanted,
-            type(_e).__name__,
+        observe_warn(
+            "source_section",
+            "record_read_failed",
+            file=p.name,
+            event_id=wanted,
+            reason=type(_e).__name__,
+            note="duplicate-ULID risk: existing record may be missed; repair or remove the file",
         )
         return None
 
@@ -350,12 +352,14 @@ def enrich_all_source_sections(
         elif status == "error":
             errors += 1
     logger.info("source_section: enriched %d section(s)", enriched)
-    logger.info(
-        "OBSERV source_section.enrich attempted=%d enriched=%d skipped_no_eventid=%d errors=%d",
-        attempted,
-        enriched,
-        skipped,
-        errors,
+    observe(
+        "source_section",
+        "enrich",
+        status="ok",
+        attempted=attempted,
+        enriched=enriched,
+        skipped_no_eventid=skipped,
+        errors=errors,
     )
     return enriched
 
@@ -388,12 +392,13 @@ def _load_or_build_section_record(
                 "series": pd.get("series"),
             }
         except Exception as _e:  # noqa: BLE001
-            logger.warning(
-                "OBSERV source_section.record_read_failed file=%s event_id=%s "
-                "reason=%s (parsed sibling unreadable; building record without source)",
-                parsed.name,
-                event_id,
-                type(_e).__name__,
+            observe_warn(
+                "source_section",
+                "record_read_failed",
+                file=parsed.name,
+                event_id=event_id,
+                reason=type(_e).__name__,
+                note="parsed sibling unreadable; building record without source",
             )
             source = None
     return build_source_section(event_data, source=source), None

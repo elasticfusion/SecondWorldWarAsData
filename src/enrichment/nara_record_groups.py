@@ -19,6 +19,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +54,16 @@ def _load() -> Tuple[List[Tuple["re.Pattern[str]", int]], Dict[int, Dict[str, An
             for p in doc.get("patterns") or []
         ]
     except Exception as e:  # noqa: BLE001 - degrade to "no record group", said once
-        logger.warning(
-            "OBSERV nara_record_groups.unusable file=%s err=%s status=warn - no record group is "
-            "identified (NARA search runs unscoped); rebuild it with "
-            "scripts/build_nara_record_groups.py",
-            TABLE,
-            type(e).__name__,
+        observe(
+            "nara_record_groups",
+            "unusable",
+            status="warn",
+            file=TABLE,
+            err=type(e).__name__,
+            note=(
+                "no record group is identified (NARA search runs unscoped); rebuild "
+                "it with scripts/build_nara_record_groups.py"
+            ),
         )
         return [], {}
     return patterns, groups

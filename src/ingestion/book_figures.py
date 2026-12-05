@@ -34,6 +34,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from src.utils.observe import observe_info, observe_warn, observe_warn_counted
+
 logger = logging.getLogger(__name__)
 
 FIGURES_DIR = "_figures"  # reserved: the trigger never treats it as an upload
@@ -119,7 +121,13 @@ def _read_report(path: Path) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        logger.warning("OBSERV figures.report_unreadable file=%s reason=%s", path, e)
+        observe_warn(
+            "figures",
+            "report_unreadable",
+            file=path,
+            reason=e,
+            note="the stored figures report cannot be read: delete it so it is rebuilt",
+        )
         return None
     return data if isinstance(data, dict) else None
 
@@ -264,27 +272,28 @@ def _ensure(
     manifest = cm.read_manifest(s3, bucket, book)
     pdf = _local_pdf(manifest, book, book_dir)
     if manifest is None or pdf is None:
-        logger.info(
-            "OBSERV figures.not_applicable book=%s reason=%s",
-            book,
-            "no_ocr_manifest" if manifest is None else "source_not_a_local_pdf",
+        observe_info(
+            "figures",
+            "not_applicable",
+            book=book,
+            reason="no_ocr_manifest" if manifest is None else "source_not_a_local_pdf",
         )
         return None
     local = book_dir / FIGURES_DIR
     current = _current(local, manifest.submission, pdf)
     if current is not None:
-        logger.info(
-            "OBSERV figures.current book=%s figures=%d (PDF and OCR unchanged: not rebuilt)",
-            book,
-            len(current.get("figures") or []),
+        observe_info(
+            "figures",
+            "current",
+            book=book,
+            figures=len(current.get("figures") or []),
+            note="PDF and OCR unchanged: not rebuilt",
         )
         return current
     chunks = _download_chunks(s3, bucket, book, manifest, workdir / "ocr")
     front = front_of(chunks)
     if front is None:
-        logger.info(
-            "OBSERV figures.not_applicable book=%s reason=no_figure_lists", book
-        )
+        observe_info("figures", "not_applicable", book=book, reason="no_figure_lists")
         return None
     out = workdir / "figures"
     if stored(book_dir) is not None:  # a re-run keeps the earlier figure IDs
@@ -394,7 +403,7 @@ def _store(s3: Any, bucket: str, book: str, out: Path, local: Path) -> None:
 def _observe_built(book: str, report: Dict[str, Any]) -> None:
     from src.utils.observe import observe_warn
 
-    logger.info("OBSERV figures.built book=%s counts=%s", book, report["counts"])
+    observe_info("figures", "built", book=book, counts=report["counts"])
     missing = report.get("list_entries_without_figure") or []
     if missing:
         observe_warn(
@@ -573,14 +582,14 @@ class Coverage:
         self.maps += len(doc.maps)
 
     def observe(self, unplaced: int = 0) -> None:
-        logger.info(
-            "OBSERV figures.coverage book=%s maps_cited=%d maps=%d images=%d "
-            "pictures_outside_the_text=%d",
-            self.book,
-            len(self.cited),
-            self.maps,
-            self.images,
-            unplaced,
+        observe_info(
+            "figures",
+            "coverage",
+            book=self.book,
+            maps_cited=len(self.cited),
+            maps=self.maps,
+            images=self.images,
+            pictures_outside_the_text=unplaced,
         )
         if self.cited and not self.maps:
             from src.utils.observe import observe_error
@@ -607,10 +616,14 @@ def read_figure(key: str) -> Tuple[Optional[bytes], Optional[str]]:
         return None, None
     body = _read_local(key) or _read_s3(key)
     if body is None or len(body) > _MAX_FIGURE_BYTES:
-        logger.warning(
-            "OBSERV figures.read_failed key=%s reason=%s",
-            key[:160],
-            "missing" if body is None else "too_large",
+        observe_warn_counted(
+            "figures",
+            "read_failed",
+            key=("missing" if body is None else "too_large",),
+            figure_key=key[:160],
+            reason="missing" if body is None else "too_large",
+            note="the figure file is absent or over the size cap: re-run the figures "
+            "build or check the source PDF",
         )
         return None, None
     return body, ext

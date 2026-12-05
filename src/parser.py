@@ -18,6 +18,7 @@ from src.models import (
     PageMarker,
     Paragraph,
 )
+from src.utils.observe import observe
 
 # Compiled regex patterns for performance
 _BLOCKQUOTE_PATTERN = re.compile(r"^>\s*")
@@ -41,10 +42,13 @@ def _parse_yaml_metadata(yaml_file: Path) -> Metadata:
     # raised AttributeError and aborted the whole parse. Treat it as empty
     # metadata instead, loudly, so one malformed meta file never kills the run.
     if not isinstance(data, dict):
-        logger.warning(
-            "OBSERV parser.meta_not_mapping file=%s type=%s -> empty Metadata",
-            yaml_file.name,
-            type(data).__name__,
+        observe(
+            "parser",
+            "meta_not_mapping",
+            status="warn",
+            file=yaml_file.name,
+            type=type(data).__name__,
+            note="empty Metadata",
         )
         return Metadata()
 
@@ -126,10 +130,14 @@ def _observe_oversize_image_drops(text: str) -> None:
             re.findall(r"!\[[^\]]{0,500}\]\((?:https?://)?[^)\n]{2000,}", text)
         )
         if dropped:
-            logger.warning(
-                "OBSERV parser.image_dropped reason=url_too_long count=%d "
-                "(url exceeds the 2000-char ReDoS bound; image not extracted)",
-                dropped,
+            observe(
+                "parser",
+                "image_dropped",
+                status="warn",
+                reason="url_too_long",
+                count=dropped,
+                note="url exceeds the 2000-char ReDoS bound; image not extracted: fix the "
+                "reference in the source markup",
             )
     except Exception:  # noqa: BLE001 - observability never breaks extraction
         pass
@@ -152,10 +160,14 @@ def extract_images(text: str, base_url: str = "") -> List[Tuple[str, str, str, s
     # markdown; cap the scanned length so a pathological page can't pin CPU (quadratic
     # worst case). A few hundred KB is far above any real chapter's markdown.
     if text and len(text) > 500_000:
-        logger.warning(
-            "OBSERV parser.text_truncated area=images original_len=%d cap=500000 "
-            "(content past the cap is NOT scanned for images)",
-            len(text),
+        observe(
+            "parser",
+            "text_truncated",
+            status="warn",
+            area="images",
+            original_len=len(text),
+            cap=500000,
+            note="content past the cap is NOT scanned for images: split the source chapter",
         )
         text = text[:500_000]
 
@@ -348,10 +360,14 @@ def extract_maps(text: str, base_url: str = "") -> List[Tuple[str, str]]:
     # Defensive bound (ReDoS/CPU): cap the scanned length like extract_images, so a
     # pathological multi-MB page can't pin CPU on the regex scans below.
     if text and len(text) > 500_000:
-        logger.warning(
-            "OBSERV parser.text_truncated area=maps original_len=%d cap=500000 "
-            "(maps past the cap are NOT scanned)",
-            len(text),
+        observe(
+            "parser",
+            "text_truncated",
+            status="warn",
+            area="maps",
+            original_len=len(text),
+            cap=500000,
+            note="maps past the cap are NOT scanned: split the source chapter",
         )
         text = text[:500_000]
     maps = []
@@ -437,10 +453,14 @@ def extract_footnotes(text: str) -> List[Tuple[int, str, str]]:
     """
     # Defensive bound (ReDoS/CPU): cap the scanned length like extract_images.
     if text and len(text) > 500_000:
-        logger.warning(
-            "OBSERV parser.text_truncated area=footnotes original_len=%d cap=500000 "
-            "(footnotes past the cap are NOT scanned)",
-            len(text),
+        observe(
+            "parser",
+            "text_truncated",
+            status="warn",
+            area="footnotes",
+            original_len=len(text),
+            cap=500000,
+            note="footnotes past the cap are NOT scanned: split the source chapter",
         )
         text = text[:500_000]
     marker_url: Dict[int, str] = {}
@@ -738,8 +758,12 @@ def _add_language(holder: Any, lang: str) -> None:
 
 
 def _observe_translated(file_path: Path, marked: int, lost: List[str]) -> None:
-    logger.info(
-        "OBSERV parser.translated file=%s marked_lines=%d", file_path.name, marked
+    observe(
+        "parser",
+        "translated",
+        status="ok",
+        file=file_path.name,
+        marked_lines=marked,
     )
     if lost:
         from src.utils.observe import observe_warn
@@ -800,12 +824,15 @@ def _create_paragraphs(
         paragraphs.append(para)
 
     if unlocated:
-        logger.warning(
-            "OBSERV parser.page_unlocated section=%s file=%s paragraphs=%d status=warn "
-            "(page_number fell back to last-known; position not found in source)",
-            section_id or "full",
-            file_path.name,
-            unlocated,
+        observe(
+            "parser",
+            "page_unlocated",
+            status="warn",
+            section=section_id or "full",
+            file=file_path.name,
+            paragraphs=unlocated,
+            note="page_number fell back to last-known; position not found in source: "
+            "check the page markers in the source",
         )
 
     return paragraphs
@@ -926,11 +953,13 @@ def _paragraph_positions(paragraphs, content: str) -> list:
         out.append((m.start(), para.absolute_number))
         cursor = m.start() + 1
     if missed:
-        logger.info(
-            "OBSERV parser.image_anchor_probe_miss status=ok paragraphs=%d located=%d "
-            "(images after an unlocated paragraph anchor to the previous located one)",
-            missed,
-            len(out),
+        observe(
+            "parser",
+            "image_anchor_probe_miss",
+            status="ok",
+            paragraphs=missed,
+            located=len(out),
+            note="images after an unlocated paragraph anchor to the previous located one",
         )
     return out
 
@@ -963,10 +992,15 @@ def _safe_urlsplit(url: str):
     try:
         return urlsplit(url)
     except ValueError:
-        logger.warning(
-            "OBSERV parser.image_url_malformed status=warn url=%.200s (unparseable URL: only its "
-            "exact text can locate it; fix the reference in the source markup)",
-            url,
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "parser",
+            "image_url_malformed",
+            key=("unparseable",),
+            url=str(url)[:200],
+            note="unparseable URL: only its exact text can locate it; fix the reference "
+            "in the source markup",
         )
         return None
 
@@ -1081,10 +1115,14 @@ def _anchor_images_to_paragraphs(
 def _report_unanchored_images(counts: Dict[str, int], total: int, located: int) -> None:
     benign = {k: counts[k] for k in ("leading", "unprobeable") if counts.get(k)}
     if benign:
-        logger.info(
-            "OBSERV parser.image_leading status=ok %s (no LOCATED paragraph precedes them: a "
-            "frontispiece, or only short paragraphs; paragraph_number 0 by design)",
-            " ".join(f"{k}={v}" for k, v in benign.items()),
+        observe(
+            "parser",
+            "image_leading",
+            status="ok",
+            note="no LOCATED paragraph precedes them: a frontispiece, or only short "
+            "paragraphs; paragraph_number 0 by design",
+            leading=benign.get("leading"),
+            unprobeable=benign.get("unprobeable"),
         )
     for kind, hint in (
         (
@@ -1099,14 +1137,15 @@ def _report_unanchored_images(counts: Dict[str, int], total: int, located: int) 
         ),
     ):
         if counts.get(kind):
-            logger.warning(
-                "OBSERV parser.image_unanchored status=warn reason=%s images=%d file_images=%d "
-                "located_paragraphs=%d (paragraph_number left 0 - %s)",
-                kind,
-                counts[kind],
-                total,
-                located,
-                hint,
+            observe(
+                "parser",
+                "image_unanchored",
+                status="warn",
+                reason=kind,
+                images=counts[kind],
+                file_images=total,
+                located_paragraphs=located,
+                note=f"paragraph_number left 0: {hint}",
             )
 
 
@@ -1157,15 +1196,22 @@ def _pair_image_captions(
                 img.caption = caption
                 paired += 1
         if paired:
-            logger.info(
-                "OBSERV image.captioned paired=%d of %d", paired, len(doc.images)
+            observe(
+                "image",
+                "captioned",
+                status="ok",
+                paired=paired,
+                of=len(doc.images),
             )
     except Exception as e:  # noqa: BLE001 - captioning must never break parse
-        logger.warning(
-            "OBSERV image.caption_pairing_failed status=warn book=%s error=%s (captions for "
-            "this file were skipped; fix src/parser._pair_image_captions for this input)",
-            doc.book,
-            e,
+        observe(
+            "image",
+            "caption_pairing_failed",
+            status="warn",
+            book=doc.book,
+            error=e,
+            note="captions for this file were skipped; fix src/parser._pair_image_captions "
+            "for this input",
         )
 
 
@@ -1271,19 +1317,25 @@ def _add_maps_to_doc(doc: MarkdownDocument, content: str, base_url: str = "") ->
         )
         if not refs:
             gapless += 1
-            logger.warning(
-                "OBSERV maps.ref_gap map_id=%s url=%s status=warn "
-                "(map captured but NO in-document reference located — provenance gap)",
-                map_id,
-                url[:120],
+            from src.utils.observe import observe_warn_counted
+
+            observe_warn_counted(
+                "maps",
+                "ref_gap",
+                key=("no_reference",),
+                map_id=map_id,
+                url=url[:120],
+                note="map captured but NO in-document reference located (provenance gap): "
+                "check how the map is cited in the source",
             )
     if maps:
-        logger.info(
-            "OBSERV maps.parse maps_found=%d refs_total=%d ref_gaps=%d status=%s",
-            len(maps),
-            sum(len(m.references) for m in doc.maps),
-            gapless,
-            "warn" if gapless else "ok",
+        observe(
+            "maps",
+            "parse",
+            status=("warn" if gapless else "ok"),
+            maps_found=len(maps),
+            refs_total=sum(len(m.references) for m in doc.maps),
+            ref_gaps=gapless,
         )
 
 
@@ -1363,13 +1415,15 @@ def _report_chapter_notes(
 ) -> None:
     """OBSERV line + actionable alerts for a chapter's notes: unanchored notes, orphan markers."""
     located = sum(1 for f in footnotes if f.paragraph_number)
-    logger.info(
-        "OBSERV parser.notes book=%s notes=%d located=%d orphan_markers=%d kinds=%s",
-        book,
-        len(footnotes),
-        located,
-        len(orphans),
-        ",".join(sorted({f.kind for f in footnotes})),
+    observe(
+        "parser",
+        "notes",
+        status="ok",
+        book=book,
+        notes=len(footnotes),
+        located=located,
+        orphan_markers=len(orphans),
+        kinds=",".join(sorted({f.kind for f in footnotes})),
     )
     from src.utils.observe import observe_warn_counted
 

@@ -28,7 +28,7 @@ from src.utils.text_utils import normalize_name
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_warn  # noqa: E402
 
 
 def _build_people_index(people_dir: Path) -> Tuple[Dict[str, Path], Dict[str, Path]]:
@@ -115,8 +115,12 @@ def link_images_to_people(
     summary = {"images": 0, "people_photos": 0, "names": 0, "linked": 0, "skipped": 0}
     full, surname = _build_people_index(people_dir)
     if not full:
-        logger.info(
-            "OBSERV image_person.summary people_index=0 — nothing to link against"
+        observe(
+            "image_person",
+            "summary",
+            status="ok",
+            people_index="0",
+            note="nothing to link against",
         )
         return summary
     # CRITICAL provenance: map book -> SourceSectionID ULID so every link is ULID-attributed
@@ -127,13 +131,15 @@ def link_images_to_people(
     for doc in parsed_docs:
         if isinstance(doc, dict):
             _link_doc_images(doc, full, surname, book_to_section, grok_client, summary)
-    logger.info(
-        "OBSERV image_person.summary images=%d people_photos=%d names=%d linked=%d skipped=%d",
-        summary["images"],
-        summary["people_photos"],
-        summary["names"],
-        summary["linked"],
-        summary["skipped"],
+    observe(
+        "image_person",
+        "summary",
+        status="ok",
+        images=summary["images"],
+        people_photos=summary["people_photos"],
+        names=summary["names"],
+        linked=summary["linked"],
+        skipped=summary["skipped"],
     )
     return summary
 
@@ -179,9 +185,11 @@ def _is_people_photo(caption: str, url: str, grok_client: Any) -> bool:
         # Only reject when vision is CONFIDENT it's a non-people asset.
         return cls not in ("map", "diagram")
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV image_person.vision_error reason=%s (fail-safe=people)",
-            str(e)[:120],
+        observe_warn(
+            "image_person",
+            "vision_error",
+            reason=str(e)[:120],
+            note="fail-safe: the image is linked to people only",
         )
         return True
 
@@ -201,12 +209,21 @@ def _link_one_image(
     try:
         names = parse_caption_person_names(caption)
         if not names:
-            logger.info("OBSERV image_person.no_names url=%s", url)
+            observe(
+                "image_person",
+                "no_names",
+                status="ok",
+                url=url,
+            )
             return
         if not _is_people_photo(caption, url, grok_client):
             summary["skipped"] += 1
-            logger.info(
-                "OBSERV image_person.skipped reason=not_people_photo url=%s", url
+            observe(
+                "image_person",
+                "skipped",
+                status="ok",
+                reason="not_people_photo",
+                url=url,
             )
             return
         summary["people_photos"] += 1
@@ -215,8 +232,12 @@ def _link_one_image(
             pf = _resolve_person_file(name, full, surname)
             if pf is None:
                 summary["skipped"] += 1
-                logger.info(
-                    "OBSERV image_person.unresolved name=%s book=%s", name, book
+                observe(
+                    "image_person",
+                    "unresolved",
+                    status="ok",
+                    name=name,
+                    book=book,
                 )
                 continue
             if _append_person_image(pf, url, caption, book, section_id):

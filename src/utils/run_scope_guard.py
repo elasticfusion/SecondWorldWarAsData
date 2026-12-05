@@ -30,6 +30,8 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+from src.utils.observe import observe
+
 # Absolute ceiling: a run/dispatch touching more than this many items must be
 # explicitly declared (proving intent). Not overridable by any flag/env/config.
 #
@@ -172,10 +174,13 @@ def _reconcile_recorded_expected(
         )
         log.error(msg)
         raise ScopeMismatchError(msg, EXIT_SCOPE_MISMATCH)
-    log.info(
-        "OBSERV run_scope.reconciled %s actual=%d recorded_expected=%d within=1",
-        label,
-        actual,
-        recorded_expected,
+    observe(
+        "run_scope",
+        "reconciled",
+        status="ok",
+        label=label,
+        actual=actual,
+        recorded_expected=recorded_expected,
+        within=1,
     )
     return actual

@@ -646,7 +646,8 @@ def task(table, monkeypatch):
         "_requeue_interrupted_resume",
     ):
         monkeypatch.setattr(ee, name, lambda *a, **k: None)
-    return ee
+    yield ee
+    ee._sigterm_running.clear()  # the handler leaves it set (the process exits)
 
 
 def test_an_outside_sigterm_leaves_the_alert_to_the_trigger(task, table, monkeypatch):

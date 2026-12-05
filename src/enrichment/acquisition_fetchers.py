@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from src.enrichment.source_acquisition import AcquisitionTarget, register_fetcher
 
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -51,20 +51,22 @@ def _nara_fetcher(
         return None
     api_key = config.get("nara_api_key")
     if not api_key:
-        logger.debug("NARA fetcher: no api key -> cannot build target")
+        _alert_nara_key_missing(naid)
         return None
     looked_up = nara_digital_objects(naid, api_key)
     if looked_up is None:
         return None
     approved = _approved_manifest(entry, naid)
     if not approved:
-        logger.warning(
-            "OBSERV acquisition.nara_scans_unpinned naId=%s status=warn - no approved scan-list "
-            "fingerprint (approved before 2026-11-22): the list is not checked against what a "
-            "person saw. Compare the scans at https://catalog.archives.gov/id/%s with the citation "
-            "before downloading (there is no re-approval step yet; TODO Group 3)",
-            naid,
-            naid,
+        observe_warn_counted(
+            "acquisition",
+            "nara_scans_unpinned",
+            key=(str(naid),),
+            note="no approved scan-list fingerprint (approved before 2026-11-22): the list is not "
+            "checked against what a person saw. Compare the scans at "
+            f"https://catalog.archives.gov/id/{naid} with the citation before downloading "
+            "(there is no re-approval step yet; TODO Group 3)",
+            naId=naid,
         )
     elif approved != looked_up.get("manifest_sha256"):
         observe_error(
@@ -91,6 +93,40 @@ def _nara_fetcher(
         object_urls=objs,
         detail=f"NARA naId {naid}, {len(objs)} digital objects",
     )
+
+
+_key_alerted = [False]
+NARA_KEY_NOTE = (
+    "set nara_api_key in config.yaml (the <env>-wwii-pipeline/nara-api-key secret) and re-run "
+    "the acquisition pass; until then no NARA record is looked up, so none is downloaded"
+)
+
+
+def reset_run_state() -> None:
+    """Forget that the missing-key alert was raised (tests; a new run in the same process)."""
+    _key_alerted[0] = False
+
+
+def _alert_nara_key_missing(naid: str) -> None:
+    """No NARA API key: acquisition was NOT ATTEMPTED (not "this record has no scans"). One
+    observe_error per run says so; every later record is a counted line. The outage tracker is
+    told it is configuration (``no_api_key``), so nothing is retried for it as an outage.
+    """
+    from src.utils import service_outage
+
+    service_outage.failed("nara", "no_api_key", "nara_api_key not set")
+    if not _key_alerted[0]:
+        _key_alerted[0] = True
+        observe_error(
+            "acquisition",
+            "nara_not_attempted",
+            reason="no_nara_api_key",
+            naId=naid,
+            note="NARA acquisition was NOT attempted (no scans were found or ruled out): "
+            + NARA_KEY_NOTE,
+        )
+    else:
+        logger.debug("NARA acquisition not attempted for naId=%s: no api key", naid)
 
 
 def _approved_manifest(entry: Dict[str, Any], naid: str) -> str:
@@ -121,13 +157,14 @@ def nara_digital_objects(naid: str, api_key: str) -> Optional[Dict[str, Any]]:
     level = str(record.get("levelOfDescription") or "").lower()
     scans = nara_scans(record)
     if scans["refused"]:
-        logger.warning(
-            "OBSERV nara.scan_urls_refused naId=%s refused=%d status=warn - scan URLs outside "
-            "%s%s were dropped; if NARA moved its media, add the path to NARA_SCAN_PATHS",
-            naid,
-            scans["refused"],
-            NARA_SCAN_HOST,
-            "|".join(NARA_SCAN_PATHS),
+        observe_warn_counted(
+            "nara",
+            "scan_urls_refused",
+            key=(str(naid),),
+            note=f"scan URLs outside {NARA_SCAN_HOST}{'|'.join(NARA_SCAN_PATHS)} were dropped; "
+            "if NARA moved its media, add the path to NARA_SCAN_PATHS",
+            naId=naid,
+            refused=scans["refused"],
         )
     return {
         "title": str(record.get("title") or ""),
@@ -199,13 +236,15 @@ def _containers(record: Dict[str, Any], naid: str = "") -> List[Dict[str, str]]:
                 seen.add(ident)  # of one reel are two rows
                 out.append(row)
     if len(out) > MAX_CONTAINERS:
-        logger.warning(
-            "OBSERV nara.containers_capped naId=%s kept=%d of=%d status=warn - the pull list "
-            "shows the first %d; open the catalog record for the rest",
-            naid,
-            MAX_CONTAINERS,
-            len(out),
-            MAX_CONTAINERS,
+        observe_warn_counted(
+            "nara",
+            "containers_capped",
+            key=(str(naid),),
+            note=f"the pull list shows the first {MAX_CONTAINERS}; open the catalog record for "
+            "the rest",
+            naId=naid,
+            kept=MAX_CONTAINERS,
+            of=len(out),
         )
     return out[:MAX_CONTAINERS]
 
@@ -251,11 +290,16 @@ def nara_location(record: Dict[str, Any], naid: str = "") -> Dict[str, Any]:
         _occurrences(record)
     )  # an online-only (born-digital) record is not
     if level in ("item", "fileunit") and held_on_site and not out["containers"]:
-        logger.warning(
-            "OBSERV nara.no_container naId=%s level=%s status=warn - the catalog names no box or "
-            "reel for it: a pull slip needs one; ask the reference unit or check the series",
-            naid,
-            level,
+        observe(
+            "nara",
+            "no_container",
+            status="warn",
+            naId=naid,
+            level=level,
+            note=(
+                "the catalog names no box or reel for it: a pull slip needs one; ask"
+                " the reference unit or check the series"
+            ),
         )
     return out
 
@@ -403,7 +447,15 @@ def _fetch_nara_record(naid: str, api_key: str) -> Optional[Dict[str, Any]]:
             timeout=30,
             result_summary_fn=lambda r: f"naid={naid} status={r.status_code}",
         )
-        if resp.status_code != 200:
+        if resp.status_code != 200 and resp.status_code not in (401, 403):
+            observe_warn_counted(
+                "acquisition",
+                "nara_direct_lookup_failed",
+                key=(resp.status_code,),
+                http_status=resp.status_code,
+                note="the direct NARA record lookup failed, so the search API is tried; if "
+                "this repeats check catalog.archives.gov and the NARA API version",
+            )
             resp = recorded_fetch(
                 "nara",
                 "https://catalog.archives.gov/api/v2/records/search",
@@ -414,18 +466,52 @@ def _fetch_nara_record(naid: str, api_key: str) -> Optional[Dict[str, Any]]:
                 timeout=30,
                 result_summary_fn=lambda r: f"naid-search={naid} status={r.status_code}",
             )
-        if (
-            resp.status_code != 200
-            or "html" in (resp.headers.get("Content-Type") or "").lower()
-        ):
-            logger.info(
-                "NARA fetcher: naId=%s lookup status=%s (skip)", naid, resp.status_code
-            )
-            return None
-        return resp.json()
+        return _nara_payload(resp, naid)
     except Exception as e:  # noqa: BLE001
-        logger.debug("NARA fetcher lookup failed for naId=%s: %s", naid, e)
+        _nara_failed(naid, "lookup", type(e).__name__, None)
         return None
+
+
+def _nara_payload(resp: Any, naid: str) -> Optional[Dict[str, Any]]:
+    """The parsed JSON of a NARA answer, or None after reporting why it is not one (an outage or
+    a refusal is never read as "this record has no scans")."""
+    code = resp.status_code
+    if code != 200:
+        _nara_failed(
+            naid, "auth_refused" if code in (401, 403) else "lookup", code, code
+        )
+        return None
+    if "html" in (resp.headers.get("Content-Type") or "").lower():
+        _nara_failed(naid, "lookup", "html_shell", code)
+        return None
+    return resp.json()
+
+
+def _nara_failed(naid: str, op: str, reason: Any, status: Optional[int]) -> None:
+    """One failed NARA lookup: an outage (401/403 = our key refused, 429/5xx/transport = no
+    answer; owner 2026-12-05: a refusal counts as an outage) for the tracker, and one counted
+    warning keyed by the reason. A plain 4xx (e.g. 404) is NARA's answer for this record: the
+    warning only, no outage."""
+    refused = status in (401, 403)
+    unanswered = status is None or status == 429 or status >= 500
+    if refused or unanswered or reason == "html_shell":
+        from src.utils import service_outage
+
+        service_outage.failed("nara", op, str(reason))
+    observe_warn_counted(
+        "acquisition",
+        "nara_lookup_failed",
+        key=(str(reason),),
+        reason=str(reason),
+        http_status=status,
+        note=(
+            "NARA refused our API key, so the record is NOT looked up and not recorded as "
+            "having no scans (it is retried next run): " + NARA_KEY_NOTE
+            if refused
+            else "the NARA lookup failed, so this record's scans are unknown (not "
+            "'none'); it is retried next run. If it repeats check catalog.archives.gov"
+        ),
+    )
 
 
 # --- archive.org ---------------------------------------------------------------------------

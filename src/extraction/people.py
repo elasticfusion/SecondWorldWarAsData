@@ -25,7 +25,12 @@ from src.grok_client import BatchModeCollecting, GrokClient, current_book
 from src.utils.entity_records import merge_mentions
 from src.utils.ids import new_ulid
 from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_warn_counted,
+)
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.text_utils import normalize_name, require_name_key
 from src.utils.yield_observer import observe_extraction
@@ -654,11 +659,23 @@ def _backfill_identity_locked(path: Path, name: str) -> Optional[bool]:
         if not rec.get("name"):
             rec["name"] = name
             changed = True
-            logger.info("OBSERV person.repaired field=name name=%s", name)
+            observe(
+                "person",
+                "repaired",
+                status="ok",
+                field="name",
+                name=name,
+            )
         if not rec.get("PersonID"):
             rec["PersonID"] = new_ulid()
             changed = True
-            logger.info("OBSERV person.repaired field=PersonID name=%s", name)
+            observe(
+                "person",
+                "repaired",
+                status="ok",
+                field="PersonID",
+                name=name,
+            )
         if not changed:
             return False
         if not save(rec):
@@ -717,11 +734,13 @@ def backfill_people_identity(people_dir: Path) -> tuple:
             "violation and re-run the backfill",
             blocked=blocked,
         )
-    logger.info(
-        "OBSERV person.identity_backfill scanned=%d fixed=%d blocked=%d",
-        scanned,
-        fixed,
-        blocked,
+    observe(
+        "person",
+        "identity_backfill",
+        status="ok",
+        scanned=scanned,
+        fixed=fixed,
+        blocked=blocked,
     )
     return scanned, fixed
 
@@ -895,24 +914,31 @@ def _emit_enrich_summary(path: str) -> None:
     c = _enrich_counts.get(None)
     if c is None:  # summary called without a prior reset — nothing to report
         return
-    logger.info(
-        "OBSERV enrich.summary entity=person path=%s total=%d enriched=%d skipped_already=%d "
-        "collecting=%d errors=%d",
-        path,
-        c["total"],
-        c["enriched"],
-        c["skipped"],
-        c["collecting"],
-        c["errors"],
+    observe(
+        "enrich",
+        "summary",
+        status="ok",
+        entity="person",
+        path=path,
+        total=c["total"],
+        enriched=c["enriched"],
+        skipped_already=c["skipped"],
+        collecting=c["collecting"],
+        errors=c["errors"],
     )
     # Anomaly: people were extracted but NONE enriched and NONE merely collecting/skipped-as-fresh
     # -> the enrichment path is effectively dead (the class of bug that hid before). Flag loudly.
     if c["total"] > 0 and c["enriched"] == 0 and c["collecting"] == 0:
-        logger.warning(
-            "OBSERV enrich.anomaly entity=person path=%s: %d people extracted but 0 enriched "
-            "(0 collecting) — enrichment may be disabled/broken (fix upstream)",
-            path,
-            c["total"],
+        observe_anomaly(
+            "enrich",
+            "zero_enriched",
+            entity="person",
+            path=path,
+            extracted=c["total"],
+            enriched=0,
+            collecting=0,
+            note="people were extracted but none enriched or queued; enrichment may be "
+            "disabled or broken. Check the enrichment config and logs, then re-run",
         )
 
 
@@ -926,12 +952,15 @@ def _observe_enrich_persisted(person_data: dict, enriched_now: bool) -> None:
     """
     bio = person_data.get("biographical_profile") or {}
     n_sources = len(bio.get("biography_sources", []) or []) if bio else 0
-    logger.info(
-        "OBSERV enrich.persisted entity=person name=%s enriched_now=%d has_bio=%d sources=%d",
-        person_data.get("name", "?"),
-        1 if enriched_now else 0,
-        1 if bio else 0,
-        n_sources,
+    observe(
+        "enrich",
+        "persisted",
+        status="ok",
+        entity="person",
+        name=person_data.get("name", "?"),
+        enriched_now=(1 if enriched_now else 0),
+        has_bio=(1 if bio else 0),
+        sources=n_sources,
     )
 
 
@@ -965,9 +994,12 @@ def _enrich_person_phase2(
         # and persists biographical_profile. Swallowing this (broad except below) was why people bio
         # enrichment was 0/N (same class as the optional-entity-zero bug).
         _bump_enrich("collecting")
-        logger.info(
-            "OBSERV enrich.collecting entity=person name=%s",
-            person_data.get("name", "?"),
+        observe(
+            "enrich",
+            "collecting",
+            status="ok",
+            entity="person",
+            name=person_data.get("name", "?"),
         )
         raise
     except (
@@ -1045,9 +1077,13 @@ def _enrich_person_batch_apply(
         try:
             _enrich_person_phase2(data, grok_client)
         except BatchModeCollecting:
-            logger.info(
-                "OBSERV enrich.collecting entity=person path=batch name=%s",
-                data.get("name", "?"),
+            observe(
+                "enrich",
+                "collecting",
+                status="ok",
+                entity="person",
+                path="batch",
+                name=data.get("name", "?"),
             )
             return
         if not _validate_person_or_alert(data, "batch_apply", entity_file.name):
@@ -1073,8 +1109,13 @@ def _mint_person_ids(person: dict, person_id: str) -> None:
     llm_person_id = person.get("PersonID")
     person["PersonID"] = person_id
     if llm_person_id and llm_person_id != person_id:
-        logger.info(
-            "OBSERV id.minted entity=person field=PersonID replaced_llm_value=1"
+        observe(
+            "id",
+            "minted",
+            status="ok",
+            entity="person",
+            field="PersonID",
+            replaced_llm_value="1",
         )
     # HIGH#7a: mint the per-mention MentionID server-side too (consistent with places/dates/weather).
     for _m in person.get("event_mentions", []) or []:
@@ -1082,8 +1123,13 @@ def _mint_person_ids(person: dict, person_id: str) -> None:
             _llm_mid = _m.get("MentionID")
             _m["MentionID"] = new_ulid()
             if _llm_mid and _llm_mid != _m["MentionID"]:
-                logger.info(
-                    "OBSERV id.minted entity=person field=MentionID replaced_llm_value=1"
+                observe(
+                    "id",
+                    "minted",
+                    status="ok",
+                    entity="person",
+                    field="MentionID",
+                    replaced_llm_value="1",
                 )
 
 
@@ -1097,10 +1143,22 @@ def _merge_with_identity(
     merged = _merge_person(existing, person)
     if not merged.get("name"):
         merged["name"] = name
-        logger.info("OBSERV person.repaired field=name name=%s", name)
+        observe(
+            "person",
+            "repaired",
+            status="ok",
+            field="name",
+            name=name,
+        )
     if not merged.get("PersonID"):
         merged["PersonID"] = person_id
-        logger.info("OBSERV person.repaired field=PersonID name=%s", name)
+        observe(
+            "person",
+            "repaired",
+            status="ok",
+            field="PersonID",
+            name=name,
+        )
     return merged
 
 

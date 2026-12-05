@@ -27,7 +27,12 @@ from src.utils import find_pages, find_queue
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso, utc_today_iso
 from src.utils.record_delta import snapshot
-from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_warn_counted,
+)
 
 # Circuit breaker: skip all OpenSERP searches after N consecutive failures
 _CIRCUIT_BREAKER_THRESHOLD = 5
@@ -70,10 +75,15 @@ def _breaker_record_failure() -> bool:
     if _last_url and _openserp_reachable(_last_url):
         with _circuit_lock:
             _consecutive_failures = 0
-        logger.warning(
-            "OBSERV openserp.queries_failing status=warn streak=%d - OpenSERP is healthy, so "
-            "these are per-query failures; the entities are retried next run",
-            streak,
+        observe(
+            "openserp",
+            "queries_failing",
+            status="warn",
+            streak=streak,
+            note=(
+                "OpenSERP is healthy, so these are per-query failures; the entities "
+                "are retried next run"
+            ),
         )
         return False
     with _circuit_lock:
@@ -320,42 +330,38 @@ def _emit_openserp_summary(snap: Dict[str, Any]) -> None:
     """Emit the canonical OBSERV openserp.summary rollup (now carrying the `eligible` baseline
     so `searched` can be read against the candidate pool, not in isolation). Never raises.
     """
-    logger.info(
-        "OBSERV openserp.summary eligible=%d searched=%d enriched=%d skipped_no_name=%d "
-        "queries=%d cached=%d results=%d zero=%d verify_yes=%d verify_no=%d breaker_opened=%d "
-        "photos_asked=%d photos_accepted=%d photos_rejected=%d photos_duplicate=%d "
-        "photos_cached=%d photos_fetch_failed=%d photos_not_kept=%d "
-        "items_added=%d finds_queued=%d finds_already_queued=%d finds_failed=%d "
-        "pages_not_kept=%d pages_reused=%d verify_batched=%d verify_batch_failed=%d "
-        "hit_permille=%d search_permille=%d",
-        snap.get("entities_eligible", 0),
-        snap["entities_searched"],
-        snap["entities_enriched"],
-        snap.get("entities_skipped_no_name", 0),
-        snap["queries_issued"],
-        snap.get("queries_cached", 0),
-        snap["results_returned"],
-        snap["zero_result_queries"],
-        snap["verify_yes"],
-        snap["verify_no"],
-        snap["breaker_opened"],
-        snap.get("photos_vision_asked", 0),
-        snap.get("photos_accepted", 0),
-        snap.get("photos_rejected", 0),
-        snap.get("photos_duplicate", 0),
-        snap.get("photos_verdict_cached", 0),
-        snap.get("photos_fetch_failed", 0),
-        snap.get("photos_not_kept", 0),
-        snap["items_added"],
-        snap["finds_queued"],
-        snap["finds_already_queued"],
-        snap["finds_failed"],
-        snap.get("pages_not_kept", 0),
-        snap.get("pages_reused", 0),
-        snap.get("verify_batched", 0),
-        snap.get("verify_batch_failed", 0),
-        int(snap["enrichment_rate"] * 1000),
-        int(snap.get("search_rate", 0) * 1000),
+    observe(
+        "openserp",
+        "summary",
+        status="ok",
+        eligible=snap.get("entities_eligible", 0),
+        searched=snap["entities_searched"],
+        enriched=snap["entities_enriched"],
+        skipped_no_name=snap.get("entities_skipped_no_name", 0),
+        queries=snap["queries_issued"],
+        cached=snap.get("queries_cached", 0),
+        results=snap["results_returned"],
+        zero=snap["zero_result_queries"],
+        verify_yes=snap["verify_yes"],
+        verify_no=snap["verify_no"],
+        breaker_opened=snap["breaker_opened"],
+        photos_asked=snap.get("photos_vision_asked", 0),
+        photos_accepted=snap.get("photos_accepted", 0),
+        photos_rejected=snap.get("photos_rejected", 0),
+        photos_duplicate=snap.get("photos_duplicate", 0),
+        photos_cached=snap.get("photos_verdict_cached", 0),
+        photos_fetch_failed=snap.get("photos_fetch_failed", 0),
+        photos_not_kept=snap.get("photos_not_kept", 0),
+        items_added=snap["items_added"],
+        finds_queued=snap["finds_queued"],
+        finds_already_queued=snap["finds_already_queued"],
+        finds_failed=snap["finds_failed"],
+        pages_not_kept=snap.get("pages_not_kept", 0),
+        pages_reused=snap.get("pages_reused", 0),
+        verify_batched=snap.get("verify_batched", 0),
+        verify_batch_failed=snap.get("verify_batch_failed", 0),
+        hit_permille=int(snap["enrichment_rate"] * 1000),
+        search_permille=int(snap.get("search_rate", 0) * 1000),
     )
 
 
@@ -368,53 +374,65 @@ _SKIP_NO_NAME_RATIO = 0.5
 
 
 def _emit_openserp_anomalies(snap: Dict[str, Any]) -> None:
-    """Emit OBSERV openserp.anomaly WARNINGs. Every check is INDEPENDENT (no elif): a breaker-open
+    """Emit OBSERV openserp.anomaly errors (one alert per kind). Every check is INDEPENDENT (no elif): a breaker-open
     run can ALSO be 0-enriched and/or starved, and masking one behind another is exactly how the
     searched=1-of-14 signal was lost. Never raises."""
     if snap["finds_failed"]:
-        logger.warning(
-            "OBSERV openserp.anomaly finds_failed=%d (pages found but not stored in the review "
-            "queue; asked again next run - check the task role's DynamoDB access to the api-cache "
-            "table and its throttling)",
-            snap["finds_failed"],
+        observe_anomaly(
+            "openserp",
+            "finds_failed",
+            finds_failed=snap["finds_failed"],
+            note="pages found but not stored in the review queue; asked again next run. Check "
+            "the task role's DynamoDB access to the api-cache table and its throttling",
         )
     if snap.get("pages_not_kept"):
-        logger.warning(
-            "OBSERV openserp.anomaly pages_not_kept=%d (pages queued for review without the page "
-            "itself: their approval gives Phase 0 only the URL and summary - check the task role's "
-            "s3:PutObject on find-pages/ in the data bucket; see OBSERV find_pages.write_failed)",
-            snap["pages_not_kept"],
+        observe_anomaly(
+            "openserp",
+            "pages_not_kept",
+            pages_not_kept=snap["pages_not_kept"],
+            note="pages queued for review without the page itself: their approval gives Phase 0 "
+            "only the URL and summary. Check the task role's s3:PutObject on find-pages/ in the "
+            "data bucket; see OBSERV find_pages.write_failed",
         )
     if snap["breaker_opened"]:
-        logger.warning(
-            "OBSERV openserp.anomaly circuit_breaker_opened=%d "
-            "(consecutive empty/failed searches — OpenSERP degraded/unreachable)",
-            snap["breaker_opened"],
+        observe_anomaly(
+            "openserp",
+            "circuit_breaker_opened",
+            circuit_breaker_opened=snap["breaker_opened"],
+            note="consecutive empty/failed searches: OpenSERP is degraded or unreachable. "
+            "Check the OpenSERP service and restart it",
         )
     # INDEPENDENT (was elif): breaker-open must no longer mask the 0-enriched starvation signal.
     if snap["entities_searched"] > 0 and snap["entities_enriched"] == 0:
-        logger.warning(
-            "OBSERV openserp.anomaly 0-of-%d entities enriched "
-            "(service down, or every result rejected by verify?)",
-            snap["entities_searched"],
+        observe_anomaly(
+            "openserp",
+            "zero_enriched",
+            searched=snap["entities_searched"],
+            enriched=0,
+            note="no entity enriched: the service is down or verify rejected every result. "
+            "Check OpenSERP and the verify rejections",
         )
     eligible = snap.get("entities_eligible", 0)
     searched = snap["entities_searched"]
     if eligible > 0 and searched < eligible * _SEARCH_STARVATION_RATIO:
-        logger.warning(
-            "OBSERV openserp.anomaly searched=%d-of-eligible=%d "
-            "(mass search starvation — candidates present but not searched)",
-            searched,
-            eligible,
+        observe_anomaly(
+            "openserp",
+            "search_starvation",
+            searched=searched,
+            eligible=eligible,
+            note="mass search starvation: candidates are present but were not searched. "
+            "Check the breaker and search limits, then re-run enrichment",
         )
     skipped = snap.get("entities_skipped_no_name", 0)
     considered = skipped + eligible
     if considered > 0 and skipped >= considered * _SKIP_NO_NAME_RATIO:
-        logger.warning(
-            "OBSERV openserp.anomaly skipped_no_name=%d-of-%d "
-            "(large fraction of records dropped for missing/too-short name)",
-            skipped,
-            considered,
+        observe_anomaly(
+            "openserp",
+            "skipped_no_name",
+            skipped_no_name=skipped,
+            considered=considered,
+            note="a large fraction of records was dropped for a missing or too-short name; "
+            "check the extraction of names for these records",
         )
 
 
@@ -501,8 +519,12 @@ def _drop_excluded_domains(results: List[Dict]) -> List[Dict]:
         kept.append(r)
     if dropped:
         _metric("results_site_excluded", dropped)
-        logger.info(
-            "OBSERV openserp.site_excluded dropped=%d kept=%d", dropped, len(kept)
+        observe(
+            "openserp",
+            "site_excluded",
+            status="ok",
+            dropped=dropped,
+            kept=len(kept),
         )
     return kept
 
@@ -889,11 +911,16 @@ def _store_cursor(entity_key: str, start: int) -> bool:
         )
         return True
     except Exception as e:  # noqa: BLE001 - paging must never fail a finished search
-        logger.warning(
-            "OBSERV openserp.page_cursor_write_failed entity=%s err=%s status=warn - the next "
-            "search starts at the old page. Check the task role's access to the api-cache table",
-            entity_key,
-            type(e).__name__,
+        observe(
+            "openserp",
+            "page_cursor_write_failed",
+            status="warn",
+            entity=entity_key,
+            err=type(e).__name__,
+            note=(
+                "the next search starts at the old page. Check the task role's "
+                "access to the api-cache table"
+            ),
         )
         return False
 
@@ -914,14 +941,16 @@ def commit_paging(trace: Dict[str, Any]) -> None:
             return
     if nxt > p["start"]:
         _metric("pages_deeper")
-    logger.info(
-        "OBSERV openserp.page entity=%s start=%d next=%d reason=%s new=%d known=%d",
-        p["key"],
-        p["start"],
-        nxt,
-        why,
-        p["new"],
-        p["known"],
+    observe(
+        "openserp",
+        "page",
+        status="ok",
+        entity=p["key"],
+        start=p["start"],
+        next=nxt,
+        reason=why,
+        new=p["new"],
+        known=p["known"],
     )
 
 
@@ -1030,18 +1059,22 @@ def _record_miss(output_root: Path, trace: Dict[str, Any], outcome: str) -> None
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         _metric(f"review_{outcome}")
-        logger.info(
-            "OBSERV openserp.review_logged status=ok outcome=%s entity=%s name=%s file=%s",
-            outcome,
-            trace.get("entity"),
-            trace.get("name", "")[:60],
-            path.name,
+        observe(
+            "openserp",
+            "review_logged",
+            status="ok",
+            outcome=outcome,
+            entity=trace.get("entity"),
+            name=trace.get("name", "")[:60],
+            file=path.name,
         )
     except Exception as e:  # noqa: BLE001 - the review log must not stop enrichment
-        logger.warning(
-            "OBSERV openserp.review_log_failed status=warn entity=%s err=%s",
-            trace.get("entity"),
-            type(e).__name__,
+        observe(
+            "openserp",
+            "review_log_failed",
+            status="warn",
+            entity=trace.get("entity"),
+            err=type(e).__name__,
         )
 
 
@@ -1131,12 +1164,14 @@ def _search_entity(
         _verify_failed(entity, name, e)
         return None
     except FindNotStored as e:
-        logger.warning(
-            "OBSERV openserp.find_not_stored entity=%s name=%r err=%s status=warn - left "
-            "unsearched; the next run asks again",
-            entity,
-            str(name)[:60],
-            str(e)[:120],
+        observe_warn_counted(
+            "openserp",
+            "find_not_stored",
+            key=(str(entity),),
+            note="left unsearched; the next run asks again",
+            entity=entity,
+            name=str(name)[:60],
+            err=str(e)[:120],
         )
         return None
     if not _settle(output_root, trace, changed):
@@ -2065,11 +2100,14 @@ def search_equipment_images(
     from src.enrichment import web_photos
 
     if not equipment_id:
-        logger.warning(
-            "OBSERV openserp.equipment_without_id name=%r status=warn - not photo-searched: a "
-            "verdict must be tied to the record's EquipmentID. The write guard mints one; a record "
-            "without it bypassed the guard (scripts/check_raw_writes.sh)",
-            str(equipment_name)[:60],
+        observe_warn_counted(
+            "openserp",
+            "equipment_without_id",
+            key=(str(equipment_name)[:60],),
+            note="not photo-searched: a verdict must be tied to the record's EquipmentID. The "
+            "write guard mints one; a record without it bypassed the guard "
+            "(scripts/check_raw_writes.sh)",
+            name=str(equipment_name)[:60],
         )
         return []
     wanted = _entity_caps(max_results)[0]
@@ -2977,14 +3015,20 @@ def enrich_source_sections_with_openserp(
         ):
             enriched += 1
 
-    logger.info(
-        "OBSERV openserp.source_sections records=%d enriched=%d", n_records, enriched
+    observe(
+        "openserp",
+        "source_sections",
+        status="ok",
+        records=n_records,
+        enriched=enriched,
     )
     if n_records == 0:
-        logger.warning(
-            "OBSERV openserp.source_sections_none status=warn — no source_section records under "
-            "%s; Phase 3 must download output/content/ (see no_parsed_docs) before this step",
-            output_root,
+        observe_warn_counted(
+            "openserp",
+            "source_sections_none",
+            key=(str(output_root),),
+            note=f"no source_section records under {output_root}; Phase 3 must download "
+            "output/content/ (see no_parsed_docs) before this step",
         )
     pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return enriched

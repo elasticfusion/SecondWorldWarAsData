@@ -264,7 +264,8 @@ def test_unreadable_events_are_said(monkeypatch, caplog):
     monkeypatch.setattr("src.enrichment.fetch_review.load_events", lambda: ([], 3))
     with caplog.at_level(logging.WARNING):
         assert fr.run(None, now=NOW) == 0
-    assert "OBSERV find_recheck.load_errors errors=3" in caplog.text
+    assert "OBSERV find_recheck.load_errors" in caplog.text
+    assert "errors=3" in caplog.text
 
 
 def test_the_text_checksum_ignores_markup_and_whitespace():

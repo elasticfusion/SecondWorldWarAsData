@@ -10,6 +10,7 @@ import os
 import time
 from src.utils.record_lock import condition_failed
 from src.utils.aws_clients import get_aws_region, get_dynamo_table
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -432,7 +433,12 @@ def _not_ready(e: "NatNotReady") -> dict:
     """The NAT's AZ looks unhealthy (it was replaced or its subnet marked bad): the caller (the
     task's readiness loop) retries, and the next attempt uses the other AZ. No NAT in any AZ is
     an operator alert."""
-    logger.warning("OBSERV nat.not_ready status=warn reason=%s", e)
+    observe(
+        "nat",
+        "not_ready",
+        status="warn",
+        reason=e,
+    )
     if e.alert:
         _notify(f"Networking FAILED — {e}")
     return {"status": "not_ready", "missing": ["nat"], "reason": str(e)}
@@ -724,10 +730,20 @@ def _failover_nat(ec2, table, nat_id: str) -> str:
     failed (the claim is released, so the next request can retry)."""
     nat = _nat_info(ec2)
     if not nat or nat["id"] != nat_id:
-        logger.info("OBSERV nat.failover_skipped status=ok reason=already_replaced")
+        observe(
+            "nat",
+            "failover_skipped",
+            status="ok",
+            reason="already_replaced",
+        )
         return "skipped"
     if not _claim_failover(table):
-        logger.info("OBSERV nat.failover_skipped status=ok reason=recent_failover")
+        observe(
+            "nat",
+            "failover_skipped",
+            status="ok",
+            reason="recent_failover",
+        )
         return "skipped"
     if not _fail_subnet(ec2, table, nat, "tasks have no internet through it"):
         _set_az_state(table, last_failover=0)
@@ -751,8 +767,11 @@ def _claim_failover(table) -> bool:
         return True
     except Exception as e:  # noqa: BLE001 - the guard, or DynamoDB down
         if not condition_failed(e):
-            logger.warning(
-                "OBSERV nat.failover_claim_failed status=warn err=%s", type(e).__name__
+            observe(
+                "nat",
+                "failover_claim_failed",
+                status="warn",
+                err=type(e).__name__,
             )
         return False
 
@@ -767,8 +786,12 @@ def _fail_subnet(ec2, table, nat: dict, reason: str) -> bool:
         _delete_nat_gateway(ec2, nat["id"])
         return True
     except Exception as e:  # noqa: BLE001 - reported to the caller
-        logger.warning(
-            "OBSERV nat.delete_failed status=warn nat=%s err=%s", nat["id"], e
+        observe(
+            "nat",
+            "delete_failed",
+            status="warn",
+            nat=nat["id"],
+            err=e,
         )
         return False
 
@@ -785,8 +808,11 @@ def _az_state(table) -> dict:
     try:
         return table.get_item(Key={"cache_key": AZ_STATE_KEY}).get("Item") or {}
     except Exception as e:  # noqa: BLE001 - no state: primary first
-        logger.warning(
-            "OBSERV nat.azstate_unreadable status=warn err=%s", type(e).__name__
+        observe(
+            "nat",
+            "azstate_unreadable",
+            status="warn",
+            err=type(e).__name__,
         )
         return {}
 
@@ -803,8 +829,11 @@ def _set_az_state(table, **fields) -> None:
         }
         table.put_item(Item=item)
     except Exception as e:  # noqa: BLE001 - placement still works, without memory
-        logger.warning(
-            "OBSERV nat.azstate_write_failed status=warn err=%s", type(e).__name__
+        observe(
+            "nat",
+            "azstate_write_failed",
+            status="warn",
+            err=type(e).__name__,
         )
 
 
@@ -818,11 +847,13 @@ def _mark_bad(table, subnet: str, reason: str) -> None:
         "reason": reason[:200],
     }
     _set_az_state(table, bad=bad)
-    logger.warning(
-        "OBSERV nat.subnet_marked_bad status=warn subnet=%s minutes=%d reason=%s",
-        subnet,
-        BAD_SUBNET_MINUTES,
-        reason,
+    observe(
+        "nat",
+        "subnet_marked_bad",
+        status="warn",
+        subnet=subnet,
+        minutes=BAD_SUBNET_MINUTES,
+        reason=reason,
     )
 
 
@@ -862,9 +893,12 @@ def _note_subnet_in_use(table, subnet: str) -> None:
         table
     ).get("failed_over"):
         _set_az_state(table, failed_over=False)
-        logger.info(
-            "OBSERV nat.failback status=ok subnet=%s - the NAT is back in the primary subnet",
-            subnet,
+        observe(
+            "nat",
+            "failback",
+            status="ok",
+            subnet=subnet,
+            note="the NAT is back in the primary subnet",
         )
 
 

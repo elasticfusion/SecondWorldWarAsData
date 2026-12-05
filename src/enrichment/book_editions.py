@@ -27,6 +27,7 @@ import unicodedata
 from typing import Any, Dict, List, Optional
 
 from src.utils.text_utils import collapse_text
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +61,13 @@ def add(entry: Dict[str, Any], edition: Dict[str, Any]) -> bool:
     if any(_key(e) == key for e in listed):
         return False
     if len(listed) >= _MAX_ON_RECORD:
-        logger.info(
-            "OBSERV bib.editions_full max=%d found_in=%s - an edition was not logged",
-            _MAX_ON_RECORD,
-            edition.get("found_in"),
+        observe(
+            "bib",
+            "editions_full",
+            status="ok",
+            max=_MAX_ON_RECORD,
+            found_in=edition.get("found_in"),
+            note="an edition was not logged",
         )
         return False
     listed.append({**edition, "found_at": int(time.time())})
@@ -184,7 +188,12 @@ def from_open_library(entry: Dict[str, Any]) -> int:
     for work in _matching_works(title, surname)[:_MAX_WORKS]:
         for e in _work_editions(work)[:_MAX_EDITIONS]:
             added += add(entry, e)
-    logger.info("OBSERV bib.open_library editions_added=%d", added)
+    observe(
+        "bib",
+        "open_library",
+        status="ok",
+        editions_added=added,
+    )
     return added
 
 
