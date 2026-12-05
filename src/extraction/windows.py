@@ -278,8 +278,9 @@ def settle(
     * ``REPAIRED``: a near match (OCR noise or a model's rewording, ``quote_match.NEAR``) - the
       source's own sentence(s) instead (``source_passage``);
     * ``NAMED``: the first sentence naming the item (an entity's name, never a statement's);
-    * ``UNQUOTED``: no quote given (or no words in it: "...") and no name in the text - kept as
-      before, on all the paragraphs (a quote-less statement is still a statement of them).
+    * ``UNQUOTED``: no quote given (or no words in it: "...") and no name in the text - kept, with
+      the window's paragraphs (used to attribute it only: ``settle_item`` records them as the
+      item's ``window``, never as the paragraphs it cites - no paragraph is its source).
     """
     raw = _paragraph_texts(fulltext)
     nums, how = locate(quote, [(n, normalize(t)) for n, t in sorted(raw.items())], raw)
@@ -337,8 +338,11 @@ def settle_item(
         return None
     quote, nums, how = settled
     _put(item, "original_text", quote or answered)
+    unquoted = how == UNQUOTED
     for key in _PARAGRAPH_KEYS:
-        _put(item, key, list(nums))
+        _put(item, key, [] if unquoted else list(nums))
+    if unquoted:
+        _mark_unquoted(item, nums, entity, where)
     if how in (REPAIRED, NAMED):
         observe_info(
             "windows",
@@ -350,6 +354,34 @@ def settle_item(
             stored=quote[:120],
         )
     return nums
+
+
+# entities whose schema carries ``quote_status`` / ``window`` (src/schemas/weather_output.py); the
+# others' items are left without them (their schemas forbid unknown keys, so the write guard would
+# refuse the record) - they still get no paragraph credit and the counted warning
+_RECORDS_QUOTE_STATUS = frozenset({"weather"})
+
+
+def _mark_unquoted(item: Any, nums: List[int], entity: str, where: str) -> None:
+    """An item the source gives no verbatim quote for: ``quote_status`` "unquoted" and the
+    ``window`` (first/last paragraph) it was found in - the range it was asked about, NOT a
+    paragraph that states it. Written only to a dict item (a model without the fields is left
+    alone, like ``_put``); one counted warning per entity type."""
+    from src.utils.observe import observe_warn_counted
+
+    if isinstance(item, dict) and entity in _RECORDS_QUOTE_STATUS:
+        item["quote_status"] = UNQUOTED
+        item["window"] = {"start": min(nums), "end": max(nums)} if nums else None
+    observe_warn_counted(
+        "windows",
+        "settled_unquoted",
+        key=(entity,),
+        entity=entity,
+        where=where,
+        note="an observation was kept WITHOUT a verbatim quote (original_text empty, "
+        "quote_status unquoted, window = the paragraph range it was found in); review those "
+        "records against the source paragraphs of the window",
+    )
 
 
 def _put(item: Any, key: str, value: Any) -> None:

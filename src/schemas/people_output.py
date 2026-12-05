@@ -77,6 +77,11 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "page": make_nullable("string"),
                             "confidence": {"type": ["number", "string", "null"]},
                             "fields_sourced": {"type": ["array", "null"]},
+                            # Provenance of an external (Wikipedia) bio: page title, retrieved
+                            # date, and the rule that produced `confidence`.
+                            "page_title": make_nullable("string"),
+                            "retrieved_at": make_nullable("string"),
+                            "confidence_basis": make_nullable("string"),
                             # Provenance: the sub-event this biographical fact was extracted from,
                             # so a bio claim traces into the event graph (filled at extraction).
                             "EventID": ulid_field(nullable=True),

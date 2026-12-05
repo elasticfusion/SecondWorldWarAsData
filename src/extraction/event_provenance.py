@@ -68,19 +68,17 @@ def _build_event_section_index(out: Path) -> Dict[str, str]:
 
 
 def _load_event(event_file: Path):
-    """(data, event_dict) from an event file, or (None, None) if unusable. Fail-safe."""
+    """(data, event_dict) from an event file. (None, None) when it cannot be parsed (counted by
+    the caller as ``unreadable``: alerted); (data, None) when it is valid JSON without an
+    ``Event`` object (counted as ``not_event``: not an event file, INFO only). Fail-safe.
+    """
     try:
         data = json.loads(event_file.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
-        _prov_failed(
-            "read_event",
-            e,
-            "an event file is unreadable, so it is not stamped with its source section; repair "
-            "or remove the file, then re-run the stamping step",
-        )
+        logger.warning("event file %s is unreadable: %s", event_file, type(e).__name__)
         return None, None
     if not isinstance(data, dict) or not isinstance(data.get("Event"), dict):
-        return None, None
+        return data, None
     return data, data["Event"]
 
 
@@ -97,25 +95,28 @@ def _apply_sid(event: Dict[str, Any], sid: str) -> bool:
     return changed
 
 
-def _stamp_one_event(event_file: Path, index: Dict[str, str]) -> bool:
-    """Stamp SourceSectionID onto one content event + its sub-events. Returns True if changed AND
-    saved (False when nothing changed or the write guard refused the save).
+def _stamp_one_event(event_file: Path, index: Dict[str, str]) -> str:
+    """Stamp SourceSectionID onto one content event + its sub-events. Returns the outcome:
+    ``stamped``, ``unchanged`` (already stamped), ``unreadable`` (not parseable), ``not_event``
+    (valid JSON without an ``Event`` object: skipped), ``unknown_event`` (its EventID is
+    not in the index: left untouched) or ``write_failed`` (the write guard refused the save).
 
-    Resolves the owning SourceSectionID via the event's own EventID. Fail-safe: leaves the field
-    untouched if the EventID is unknown to the index. The stamp is applied to the event as it is
-    UNDER the file lock (a concurrent writer's update to the event is kept), never to the copy
-    read first.
+    Resolves the owning SourceSectionID via the event's own EventID. The stamp is applied to the
+    event as it is UNDER the file lock (a concurrent writer's update to the event is kept), never
+    to the copy read first.
     """
     data, event = _load_event(event_file)
+    if data is None:
+        return "unreadable"
     if event is None:
-        return False
+        return "not_event"
     eid = event.get("EventID")
     sid = index.get(eid) if isinstance(eid, str) else None
     if not sid:
-        return False
+        return "unknown_event"
     if not _apply_sid(event, sid):
-        return False
-    return _write_event(event_file, sid)
+        return "unchanged"
+    return "stamped" if _write_event(event_file, sid) else "write_failed"
 
 
 def _write_event(event_file: Path, sid: str) -> bool:
@@ -133,55 +134,90 @@ def _write_event(event_file: Path, sid: str) -> bool:
         return bool(save(data))
 
 
-def stamp_event_source_sections(out: Path) -> int:
-    """Stamp SourceSectionID onto every content event under ``out/content``.
+_PROBLEMS = ("unknown_event", "unreadable", "write_failed")
 
-    Returns the number of event files updated. Fail-safe end-to-end.
-    """
-    index = _build_event_section_index(Path(out))
-    if not index:
-        observe(
-            "event_provenance",
-            "stamp",
-            status="ok",
-            resolved="0",
-            reason="no_source_sections",
-        )
-        return 0
 
-    stamped = 0
-    scanned = 0
+def _stamp_walk(out: Path, index: Dict[str, str]) -> Dict[str, int]:
+    """Stamp every ``*-event.json`` under ``out/content`` (notes events included: they have their
+    own source sections and sub-events that entities are extracted from, so their chain must reach
+    the section too). One event's failure is counted, never ends the walk. Counts by outcome plus
+    ``scanned`` (and ``walk_aborted`` when the directory walk itself failed)."""
+    counts: Dict[str, int] = {
+        "scanned": 0,
+        "stamped": 0,
+        "unchanged": 0,
+        "not_event": 0,
+    }
+    counts.update({k: 0 for k in _PROBLEMS})
     try:
-        # notes events (``*-notes-event.json``) included: they have their own source sections and
-        # sub-events that entities are extracted from, so their chain must reach the section too
-        for ef in (Path(out) / "content").rglob("*-event.json"):
-            scanned += 1
+        for ef in (out / "content").rglob("*-event.json"):
+            counts["scanned"] += 1
             try:
-                if _stamp_one_event(ef, index):
-                    stamped += 1
+                outcome = _stamp_one_event(ef, index)
             except (
                 Exception
             ) as e:  # noqa: BLE001 - one bad event must not skip the rest
-                _prov_failed(
-                    "stamp_event",
-                    e,
-                    "an event could not be stamped with its source section (the others were); "
-                    "fix the error for the event file and re-run the stamping step",
-                )
+                logger.warning("stamping %s failed: %s", ef, type(e).__name__)
+                outcome = "write_failed"
+            counts[outcome] += 1
     except Exception as e:  # noqa: BLE001 - stamping must never crash the phase
-        _prov_failed(
-            "stamp_walk",
-            e,
-            "the event stamping walk stopped early, so later events have no source section; "
-            "fix the error and re-run the stamping step",
-        )
+        logger.warning("event stamping walk stopped: %s", type(e).__name__)
+        counts["walk_aborted"] = 1
+    return counts
 
+
+def stamp_event_source_sections(out: Path) -> int:
+    """Stamp SourceSectionID onto every content event under ``out/content``.
+
+    Returns the number of event files updated. Fail-safe end-to-end; ONE observe_error at the end
+    when any event was left unstamped (counts by reason, and what to do).
+    """
+    out = Path(out)
+    index = _build_event_section_index(out)
+    if not index:
+        from src.utils.observe import observe_warn
+
+        observe_warn(
+            "event_provenance",
+            "no_source_sections",
+            note="no source sections exist under out/source_section, so no event was stamped "
+            "with a SourceSectionID: build the source sections (source-section creation), "
+            "then re-run the stamping step",
+        )
+        return 0
+
+    counts = _stamp_walk(out, index)
+    problems: Dict[str, Any] = {
+        k: counts[k] for k in (*_PROBLEMS, "walk_aborted") if counts.get(k)
+    }
+    if problems:
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "event_provenance",
+            "events_unstamped",
+            note="some events have NO SourceSectionID: unknown_event = its EventID is not in "
+            "out/source_section (re-run source-section creation); unreadable = repair or remove "
+            "the event file; write_failed = see the schema-guard alert; walk_aborted = fix the "
+            "error; then re-run the stamping step",
+            scanned=counts["scanned"],
+            **problems,
+        )
+    if counts["not_event"]:
+        from src.utils.observe import observe_info
+
+        observe_info(
+            "event_provenance",
+            "not_event_files",
+            not_event=counts["not_event"],
+            note="*-event.json files without an Event object were skipped (not event records)",
+        )
     observe(
         "event_provenance",
         "stamp",
         status="ok",
-        scanned=scanned,
-        stamped=stamped,
+        scanned=counts["scanned"],
+        stamped=counts["stamped"],
         index_size=len(index),
     )
-    return stamped
+    return counts["stamped"]

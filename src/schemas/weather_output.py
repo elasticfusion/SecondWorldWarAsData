@@ -14,6 +14,17 @@ WIND_SPEED_UNITS = ["knots", "mph", "kmh", "ms", "beaufort"]
 
 # Text-as-written condition fields (+ stated wind numbers), shared by extracted_data and each
 # event mention so every mention keeps its OWN evidence.
+# 2.x: an observation the source gives no verbatim quote for keeps original_text null and says so;
+# ``window`` = the paragraph range it was found in (asked about), not a paragraph that states it.
+_QUOTE_PROVENANCE = {
+    "quote_status": enum_field(["unquoted"], nullable=True),
+    "window": {
+        "type": ["object", "null"],
+        "additionalProperties": False,
+        "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}},
+    },
+}
+
 _CONDITION_FIELDS = {
     "wind_text": make_nullable("string"),
     "wind_speed_low": make_nullable("number"),
@@ -91,6 +102,7 @@ WEATHER_OUTPUT_SCHEMA = {
                 # narratives describe weather mostly as wind, sea state and tide). Numbers only
                 # when the text gives them.
                 **_CONDITION_FIELDS,
+                **_QUOTE_PROVENANCE,
             },
         },
         "api_data": {
@@ -163,6 +175,7 @@ WEATHER_OUTPUT_SCHEMA = {
                         ["observed", "forecast", "planning_requirement"], nullable=True
                     ),
                     **_CONDITION_FIELDS,
+                    **_QUOTE_PROVENANCE,
                 },
             },
         },

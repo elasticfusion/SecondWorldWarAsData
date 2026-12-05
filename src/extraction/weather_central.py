@@ -96,7 +96,7 @@ def _is_valid_weather_mention(mention: dict) -> tuple[bool, str]:
     if not mention.get("weather_description"):
         return False, "null description"
 
-    if not mention.get("original_text"):
+    if not mention.get("original_text") and mention.get("quote_status") != "unquoted":
         return False, "null original_text"
 
     return True, ""
@@ -687,12 +687,22 @@ def _extracted_data(mention: Dict[str, Any], book: str, author: str) -> Dict[str
         "precipitation_unit": _normalize_precip_unit(mention.get("precipitation_unit")),
         "precipitation_type": _normalize_precip_type(mention.get("precipitation_type")),
         "notable_impact": _clean_text(mention.get("notable_impact")),
-        "original_text": mention.get("original_text", ""),
+        "original_text": mention.get("original_text") or None,
         "book": book,
         "author": author,
         "observation_type": _observation_type(mention.get("observation_type")),
+        **_quote_provenance(mention),
         **_condition_fields(mention),
     }
+
+
+def _quote_provenance(mention: Dict[str, Any]) -> Dict[str, Any]:
+    """``quote_status`` / ``window`` of an unquoted mention (windows.settle_item): the record says
+    its original_text is absent and the paragraph range it was found in. {} for a quoted one.
+    """
+    if mention.get("quote_status") != "unquoted":
+        return {}
+    return {"quote_status": "unquoted", "window": mention.get("window")}
 
 
 def _mention_statement(mention: Dict[str, Any]) -> Dict[str, Any]:
@@ -702,6 +712,7 @@ def _mention_statement(mention: Dict[str, Any]) -> Dict[str, Any]:
         "weather_description": mention.get("weather_description") or None,
         "original_text": mention.get("original_text") or None,
         "observation_type": _observation_type(mention.get("observation_type")),
+        **_quote_provenance(mention),
         **_condition_fields(mention),
     }
 
@@ -1400,14 +1411,29 @@ def _ask_weather(
 def _describe_unquoted(
     results: Dict[str, List[Dict[str, Any]]],
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """A statement the model gave no quote for keeps its description as its original_text (the
-    record guard requires one). Done AFTER attribution: there, an empty quote is unquoted
-    (``windows.settle`` keeps it), while the description - not the source's words - would be
-    dropped as an unsupported quote."""
+    """A statement the model gave no quote for is kept as an UNQUOTED observation: original_text
+    empty (never the model's paraphrase, which the source does not contain), ``quote_status``
+    "unquoted", plus the ``window`` windows.settle_item recorded. Done AFTER attribution (there an
+    empty quote is kept, a made-up one dropped). One without a window (the sub-event fallback
+    path) is counted here; the windowed ones were counted by settle."""
+    from src.utils.observe import observe_warn_counted
+
     for mentions in (results or {}).values():
         for m in mentions:
-            if isinstance(m, dict) and not str(m.get("original_text") or "").strip():
-                m["original_text"] = m.get("weather_description") or ""
+            if not isinstance(m, dict) or str(m.get("original_text") or "").strip():
+                continue
+            m["original_text"] = None
+            if m.get("quote_status") != "unquoted":
+                m["quote_status"] = "unquoted"
+                m.setdefault("window", None)
+                observe_warn_counted(
+                    "windows",
+                    "settled_unquoted",
+                    key=("weather",),
+                    entity="weather",
+                    note="an observation was kept WITHOUT a verbatim quote (original_text empty, "
+                    "quote_status unquoted); review those records against the source",
+                )
     return results
 
 

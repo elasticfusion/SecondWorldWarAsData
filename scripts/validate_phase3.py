@@ -17,6 +17,12 @@ Phase-3-SPECIFIC checks layered on top:
   • P3-A5 enriched-record source linkage: a record whose ``enrichment_status == "enriched"`` MUST
     carry a resolvable source LINK — otherwise the enrichment is un-attributable (the standalone
     analogue of the Q3 write-guard). HARD.
+  • P3-G1/W1/N1/S1/M1 per-entity source fields (checkers shared with validate_provenance's
+    ``record_gaps``, driven by the entity registry): a geocoded place has ``geocode_source``; an
+    ``images`` / ``web_results`` entry has url + capture date + licence; ``noaa_observed`` names its
+    station and pinned dataset version; a resolved bibliography entry has ``search_source``; a map's
+    feature file has its MapID and provenance. Hard gaps FAIL (per record, with the fix); soft ones
+    (older records predating a field) are one WARN per check with a count.
   • P3-B4 coverage floors (WARN, never hard — external services may be down in dev):
       - places: 0-of-N geocoded when places exist (geocoder cascade down).
       - bibliography / weather: 0-of-N enriched when records exist.
@@ -55,6 +61,7 @@ from src.schemas import ENTITY_SCHEMA_VERSIONS  # noqa: E402
 from src.utils.entity_records import ENRICHED_ENTITIES, is_enriched  # noqa: E402
 from src.utils.entity_records import has_source_link as _has_link  # noqa: E402
 from src.schemas import entity_registry as _er  # noqa: E402
+from scripts.validate_provenance import HARD, record_gaps  # noqa: E402
 
 
 # entity name -> (schema dict, target version) for the P3-A5 full-compliance check. Built lazily
@@ -158,6 +165,51 @@ def check_enriched_source_linkage(root: Path, rep: Report) -> None:
             _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep)
 
 
+# --- P3-G1/W1/N1/S1/M1: per-entity source fields ----------------------------------------------
+def _source_field_entities() -> list:
+    """The registry entities with a Phase-3 source-field check (``validate_provenance``)."""
+    from scripts.validate_provenance import ENTITY_GAP_CHECKS, web_entities
+
+    wanted = set(ENTITY_GAP_CHECKS) | set(web_entities())
+    return [e for e in _er.ENTITY_REGISTRY if e.name in wanted and e.output_glob]
+
+
+def check_source_fields(root: Path, rep: Report) -> None:
+    """Hard gaps fail, naming the record, the missing field and the fix; soft gaps (a record
+    that predates the field) are one warning per check, with the count and a sample record.
+    """
+    soft: Dict[str, list] = {}
+    for spec in _source_field_entities():
+        for f in _entity_files(root, spec.output_glob):
+            rec = _load(f)
+            if not isinstance(rec, dict):
+                continue
+            try:
+                gaps = record_gaps(spec.name, rec)
+            except Exception as exc:  # noqa: BLE001 - name the record, keep scanning
+                rep.fail(
+                    "P3-CHK",
+                    f"{spec.name}/{f.name}: source-field check crashed: "
+                    f"{type(exc).__name__}: {str(exc)[:120]} - fix: repair the record",
+                    record=f,
+                )
+                continue
+            for g in gaps:
+                if g.level == HARD:
+                    rep.fail(
+                        g.check,
+                        f"{spec.name}/{f.name}: {g.reason} {g.detail} - fix: {g.fix}",
+                        record=f,
+                    )
+                else:
+                    soft.setdefault(g.check, []).append(
+                        (f"{spec.name}/{f.name}", g.reason, g.fix)
+                    )
+    for check, where in sorted(soft.items()):
+        first, reason, fix = where[0]
+        rep.warn(check, f"{len(where)} records: {reason}, e.g. {first} - fix: {fix}")
+
+
 # --- P3-B4: coverage floors (WARN unless --strict-coverage) ------------------------------------
 def _places_with_coords(root: Path) -> int:
     n = 0
@@ -223,6 +275,7 @@ def run(
         ("A3", check_source_traceback),
         ("A3/B1", check_referential_integrity),
         ("P3-A5", check_enriched_source_linkage),
+        ("P3-G1/W1/N1/S1/M1", check_source_fields),
         ("P3-B4", lambda root, rep: check_coverage_floors(root, rep, strict_coverage)),
     ]
     return run_checks("phase3", output_root, checks, report)

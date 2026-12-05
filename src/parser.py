@@ -25,6 +25,8 @@ _BLOCKQUOTE_PATTERN = re.compile(r"^>\s*")
 _PAGE_MARKER_PATTERN = re.compile(r'<(a|span) id="page\d+"></\1>')
 _FOOTNOTE_PATTERN = re.compile(r"\*\\--\d+--\*")
 _SEPARATOR_PATTERN = re.compile(r"\n\* \* \*\n")
+# an in-text note marker (``<sup>[N](url)</sup>``, ``<sup>N</sup>``, ``<sup><a ...>N</a></sup>``)
+_SUP_MARKER_PATTERN = re.compile(r"<sup>.{0,300}?</sup>", re.DOTALL)
 _HEADING_PATTERN = re.compile(r"^#{1,6}\s+\*.*\*$")
 _CHAPTER_NUM_PATTERN = re.compile(r"chapter(\d+)")
 
@@ -1491,33 +1493,94 @@ def _chapter_key(doc) -> object:
     return doc.chapter_number or str(getattr(doc, "file_path", "") or "")
 
 
-def _apply_structure_repair(content: str) -> Tuple[str, Dict[int, Optional[str]]]:
+def _quote_key(text: str) -> str:
+    """Normalised identity of a quoted paragraph: page anchors, ``*\\--N--*`` page markers and
+    ``<sup>`` note markers removed (the parsed paragraph has them stripped / rewritten, the
+    detector's block does not), ``>`` markers dropped, whitespace collapsed. Both sides of the
+    attribution match go through here."""
+    text = _SUP_MARKER_PATTERN.sub(
+        "", _FOOTNOTE_PATTERN.sub("", _PAGE_MARKER_PATTERN.sub("", text))
+    )
+    lines = (_BLOCKQUOTE_PATTERN.sub("", ln.strip()) for ln in text.split("\n"))
+    return " ".join(" ".join(lines).split())
+
+
+def _apply_structure_repair(
+    content: str,
+) -> Tuple[str, Dict[str, List[Optional[str]]]]:
     """Apply in-memory markdown-structure repair before parsing (opt-in).
 
     Runs the block-quote detector (src.ingestion.markdown_structure) so Chandra
     quotations that were emitted as plain paragraphs get re-marked as ``>``
     blockquotes, which ``split_into_blocks`` then preserves as ``is_quote``
     paragraphs. Returns the (possibly rewritten) content plus a map from the
-    0-based paragraph-block index of a re-marked quote to its attribution text
-    (the quote's own source), so the parser can record ``quote_attribution``.
+    normalised TEXT of each re-marked quote paragraph to its attribution(s), in
+    document order (the quote's own source), so the parser can record
+    ``quote_attribution``. Keyed by text, not by the detector's block index:
+    the parser drops headings/blank blocks and strips notes, so the two block
+    numberings differ and an index would land on the wrong paragraph.
 
     Never rewrites the quotation's words; only adds ``>`` markers. Import is
     local so the parser has no hard dependency on the ingestion package unless
     the repair is actually requested.
     """
-    from src.ingestion.markdown_structure import detect_block_quotes
+    from src.ingestion.markdown_structure import (
+        detect_block_quotes,
+        split_paragraphs,
+    )
 
     result = detect_block_quotes(content)
     if not result.changed:
         return content, {}
-    # Map each applied quote span's paragraph range to its attribution.
-    attribution_by_para: Dict[int, Optional[str]] = {}
+    blocks = split_paragraphs(result.markdown)
+    attribution_by_text: Dict[str, List[Optional[str]]] = {}
     for span in result.spans:
         if span.needs_review:
             continue
         for para_idx in range(span.start_para, span.end_para + 1):
-            attribution_by_para[para_idx] = span.attribution
-    return result.markdown, attribution_by_para
+            if para_idx >= len(blocks):
+                continue
+            key = _quote_key(blocks[para_idx])
+            if key:
+                attribution_by_text.setdefault(key, []).append(span.attribution)
+    return result.markdown, attribution_by_text
+
+
+def _attach_quote_attributions(
+    paragraphs: List[Paragraph],
+    attribution_by_text: Dict[str, List[Optional[str]]],
+    book: str,
+    file_path: Path,
+) -> None:
+    """Set ``quote_attribution`` on the quote paragraph whose text matches; never on a neighbour.
+
+    An attribution with no matching quote paragraph is counted and dropped.
+    """
+    pending = {k: list(v) for k, v in attribution_by_text.items()}
+    for para in paragraphs:
+        if not para.is_quote:
+            continue
+        queue = pending.get(_quote_key(para.text))
+        if queue:
+            para.quote_attribution = queue.pop(0)
+    unmapped = sum(len(v) for v in pending.values())
+    if unmapped:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "parser",
+            "quote_attribution_unmapped",
+            key=(book,),
+            every=10**9,
+            note=(
+                "a detected quote attribution has no matching quote paragraph in the parsed "
+                "body (dropped, not applied to a neighbour); check whether the quote sits in "
+                "the notes/navigation section or the text was altered, then re-run Phase 1"
+            ),
+            book=book,
+            file=str(file_path),
+            unmapped=unmapped,
+        )
 
 
 def _detect_table_hints(content: str) -> List[dict]:
@@ -1557,7 +1620,7 @@ def parse_content_file(
         content  # the text the marked line numbers index (repair below shifts lines)
     )
 
-    attribution_by_para: Dict[int, Optional[str]] = {}
+    attribution_by_para: Dict[str, List[Optional[str]]] = {}
     table_hints: List[dict] = []
     if apply_structure_repair:
         table_hints = _detect_table_hints(content)
@@ -1619,11 +1682,11 @@ def parse_content_file(
         page_map,
     )
     doc.page_markers = _page_markers_for(page_markers, doc.paragraphs)
-    # Attach quote attribution to re-marked quote paragraphs (by block index).
+    # Attach quote attribution to re-marked quote paragraphs (matched by normalised text).
     if attribution_by_para:
-        for block_idx, para in enumerate(doc.paragraphs):
-            if para.is_quote and block_idx in attribution_by_para:
-                para.quote_attribution = attribution_by_para[block_idx]
+        _attach_quote_attributions(
+            doc.paragraphs, attribution_by_para, metadata.book, file_path
+        )
 
     # Add footnotes, images and maps. Notes first: an image linked only from a note anchors to the
     # paragraph citing that note. Media are extracted from the FULL content (a map linked only

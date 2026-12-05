@@ -478,7 +478,7 @@ def test_event_stamp_is_applied_to_the_current_event_under_the_lock(tmp_path):
         mock.patch.object(ep, "_load_event", side_effect=load),
         mock.patch.object(file_lock, "_validate_entity", return_value=True),
     ):
-        assert ep._stamp_one_event(f, {"E1": "SID"}) is True
+        assert ep._stamp_one_event(f, {"E1": "SID"}) == "stamped"
     out = _read(f)
     assert out["added_by_other"] is True
     assert out["Event"]["SourceSectionID"] == "SID"
@@ -488,7 +488,7 @@ def test_event_stamp_is_applied_to_the_current_event_under_the_lock(tmp_path):
 def test_event_stamp_refused_save_is_not_counted(tmp_path, monkeypatch):
     f = _event_file(tmp_path)
     _refuse(monkeypatch)
-    assert ep._stamp_one_event(f, {"E1": "SID"}) is False
+    assert ep._stamp_one_event(f, {"E1": "SID"}) == "write_failed"
 
 
 def test_one_failing_event_does_not_stop_the_walk(tmp_path):
@@ -504,12 +504,12 @@ def test_one_failing_event_does_not_stop_the_walk(tmp_path):
         calls.append(path.name)
         if path.name == "a-event.json":
             raise OSError("disk")
-        return True
+        return "stamped"
 
     with (
         mock.patch.object(ep, "_build_event_section_index", return_value={"x": "y"}),
         mock.patch.object(ep, "_stamp_one_event", side_effect=stamp),
-        mock.patch("src.utils.observe.observe_warn_counted") as warn,
+        mock.patch("src.utils.observe.observe_error") as warn,
     ):
         assert ep.stamp_event_source_sections(tmp_path) == 1
     assert sorted(calls) == ["a-event.json", "b-event.json"]
