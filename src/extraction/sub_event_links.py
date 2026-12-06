@@ -1,4 +1,5 @@
-"""Write into every sub-event of an Event the ids of every entity the sub-event mentions (D38).
+"""Write into every sub-event of an Event the ids of every entity the sub-event mentions (D38),
+and the sub-event's sourcing label (D8/D9, src/extraction/source_label_step).
 
 Owner decision D38 (2026-12-06): entities are linked when they are mentioned in the same sub-event,
 and each sub-event lists the ids of every entity linked to it. "It was raining so hard in Paris that
@@ -95,6 +96,7 @@ def known_sub_events(out: Path, book: Optional[str] = None) -> Dict[str, Set[str
 
 
 _COUNTS = (
+    "books_not_labelled",
     "scanned",
     "linked",
     "unchanged",
@@ -112,6 +114,7 @@ _COUNTS = (
 )
 # counts that mean a sub-event link is missing or wrong (one alert names them all)
 _PROBLEMS = (
+    "books_not_labelled",
     "write_failed",
     "failed",
     "unreadable_records",
@@ -136,6 +139,9 @@ class _Walk:
     unlinked: List[str] = field(default_factory=list)
     links: Links = field(default_factory=dict)
     present: Set[str] = field(default_factory=set)
+    # D8/D9: (EventID, Sub-eventID) -> {BibliographyID: its source label}; book -> its label
+    cited: Dict[Tuple[str, str], Dict[str, Optional[str]]] = field(default_factory=dict)
+    book_labels: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def flag(self, what: str, where: str) -> None:
         self.counts[what] += 1
@@ -152,7 +158,11 @@ class _Walk:
 
 
 def _link_mentions(
-    walk: _Walk, rec_id: str, key: str, mentions: List[Dict[str, Any]]
+    walk: _Walk,
+    rec_id: str,
+    key: str,
+    mentions: List[Dict[str, Any]],
+    rec_label: Optional[str] = None,
 ) -> bool:
     """Add the record's sub-event links to ``walk.links``; True when at least one was placed."""
     from src.utils.entity_records import mention_sub_event
@@ -171,6 +181,8 @@ def _link_mentions(
             walk.links.setdefault((str(event_id), sub_id), {}).setdefault(
                 key, set()
             ).add(rec_id)
+            if key == "bibliography":
+                walk.cited.setdefault((str(event_id), sub_id), {})[rec_id] = rec_label
     return placed
 
 
@@ -191,29 +203,21 @@ def _judge_record(
         return
     if not any(walk.in_scope(m.get("EventID")) for m in mentions):
         return  # another book's record
-    if not _link_mentions(walk, rec_id, key, mentions):
+    stored = rec.get("source_label")
+    rec_label = stored.get("label") if isinstance(stored, dict) else None
+    if not _link_mentions(walk, rec_id, key, mentions, rec_label):
         walk.flag("records_without_sub_event", where)
 
 
-def collect_links(
-    out: Path,
-    counts: Dict[str, int],
-    unlinked: List[str],
-    known: Optional[Dict[str, Set[str]]] = None,
-    scoped: bool = False,
-) -> Tuple[Links, Set[str]]:
-    """``{(EventID, Sub-eventID): {sub-event key: {entity id}}}`` from every entity record under
-    ``out``, and the sub-event keys with at least one readable record (only those are written:
-    an empty or partial download must not erase that type's links). ``counts`` / ``unlinked``
-    receive what could not be linked (and a sample of where). With ``known``
-    (``known_sub_events``), a mention of a local Event whose sub-event does not exist is not a
-    link (``dangling_mentions``). ``scoped`` (one book): only mentions of the ``known`` Events
-    are read and only records that mention one of them are judged; a record citing no Event at
-    all belongs to no book and is counted (``records_without_event``).
-    """
+def _collect(out: Path, walk: _Walk) -> None:
+    """Fill ``walk`` from every entity record under ``out``: ``{(EventID, Sub-eventID): {sub-event
+    key: {entity id}}}``, and the keys with at least one readable record (only those are written:
+    an empty or partial download must not erase that type's links). With ``walk.known``, a mention
+    of a local Event whose sub-event does not exist is not a link (``dangling_mentions``);
+    ``walk.scoped`` (one book): only mentions of the known Events are read, and a record citing no
+    Event at all belongs to no book and is counted (``records_without_event``)."""
     from src.utils.entity_records import load_record
 
-    walk = _Walk(known=known, scoped=scoped, counts=counts, unlinked=unlinked)
     for name, pk, key in linked_entities():
         directory = Path(out) / name
         if not directory.is_dir():
@@ -221,11 +225,10 @@ def collect_links(
         for f in _record_files(directory):
             rec = load_record(f, "sub_event_links")  # a corrupt record is alerted there
             if not isinstance(rec, dict):
-                counts["unreadable_records"] += 1
+                walk.counts["unreadable_records"] += 1
                 continue
             walk.present.add(key)
             _judge_record(walk, rec, pk, key, f"{name}/{f.name}")
-    return walk.links, walk.present
 
 
 def apply_links(event: Dict[str, Any], links: Links, present: Set[str]) -> bool:
@@ -258,15 +261,23 @@ def _event_files(out: Path, book: Optional[str]) -> Iterable[Path]:
     return sorted(f for f in root.rglob("*-event.json") if not f.is_symlink())
 
 
-def _link_one_event(event_file: Path, links: Links, present: Set[str]) -> str:
-    """Apply the links to one event file under its lock. Returns the outcome."""
+def _link_one_event(event_file: Path, walk: _Walk, book: str) -> str:
+    """Apply the links and the sourcing labels (D8/D9) to one event file under its lock."""
+    from src.extraction.source_label_step import label_event
     from src.utils.file_lock import locked_json
 
     with locked_json(event_file) as (data, save):
         event = data.get("Event") if isinstance(data, dict) else None
         if not isinstance(event, dict):
             return "not_event"
-        if not apply_links(event, links, present):
+        linked = apply_links(event, walk.links, walk.present)
+        labelled = label_event(
+            event,
+            walk.book_labels.get(book) or {},
+            walk.cited,
+            "bibliography" in walk.present,
+        )
+        if not (linked or labelled):
             return "unchanged"
         return "linked" if save(data) else "write_failed"
 
@@ -278,12 +289,28 @@ def scope_book() -> Optional[str]:
     return os.environ.get("BOOK_NAME", "").strip() or None
 
 
-def _write_links(files: List[Path], walk: _Walk) -> None:
+def _book_of(out: Path, event_file: Path) -> str:
+    """The book slug of an event file: its folder under ``out/content`` (the folder IS the slug,
+    architecture rule; never derived from anything else)."""
+    return event_file.relative_to(Path(out) / "content").parts[0]
+
+
+def _label_books(out: Path, files: List[Path], walk: _Walk) -> None:
+    """Each book's sourcing label (config/source_labels.yaml); an unconfigured book is flagged."""
+    from src.extraction.source_label_step import book_labels
+
+    walk.book_labels = book_labels(out, {f: _book_of(out, f) for f in files})
+    for book, got in sorted(walk.book_labels.items()):
+        if not got.get("label"):
+            walk.flag("books_not_labelled", f"book:{book}")
+
+
+def _write_links(out: Path, files: List[Path], walk: _Walk) -> None:
     """Apply the links to each event file; one bad file is counted, never stops the rest."""
     for ef in files:
         walk.counts["scanned"] += 1
         try:
-            outcome = _link_one_event(ef, walk.links, walk.present)
+            outcome = _link_one_event(ef, walk, _book_of(out, ef))
         except Exception as e:  # noqa: BLE001 - one bad event must not skip the rest
             logger.warning("linking %s failed: %s", ef.name, type(e).__name__)
             outcome = "failed"
@@ -308,7 +335,9 @@ def _report(walk: _Walk, book: Optional[str]) -> None:
             "mentions with an EventID but no Sub_eventID (cannot be traced to their text); "
             "records_without_event = records that cite no Event at all (any book; sample); "
             "no_event_files = the book has no local event files (sync output/content/<book> "
-            "first); records_without_sub_event = entities that link to NO sub-event (project "
+            "first); books_not_labelled = add the book to config/source_labels.yaml "
+            "(document_type, published) so its facts get a sourcing label; "
+            "records_without_sub_event = entities that link to NO sub-event (project "
             "rule: every entity links to at least one): find the extractor that wrote them "
             "(sample) and make it record the Sub_eventID, then re-run it; then re-run this step",
             book=book or "",
@@ -334,15 +363,14 @@ def link_sub_events(out: Path, book: Optional[str] = None) -> int:
     record is unreadable nothing is written (its links would be erased)."""
     files = list(_event_files(Path(out), book))  # a bad book slug raises here
     walk = _Walk(known=known_sub_events(Path(out), book), scoped=bool(book))
-    walk.links, walk.present = collect_links(
-        Path(out), walk.counts, walk.unlinked, walk.known, walk.scoped
-    )
+    _collect(Path(out), walk)
+    _label_books(Path(out), files, walk)
     if book and not files:
         walk.counts["no_event_files"] = 1
     if walk.counts["unreadable_records"]:
         # an unreadable record's links would be erased from its sub-events: write nothing
         walk.counts["held_unreadable"] = len(files)
         files = []
-    _write_links(files, walk)
+    _write_links(Path(out), files, walk)
     _report(walk, book)
     return walk.counts["linked"]

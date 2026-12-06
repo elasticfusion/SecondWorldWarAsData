@@ -585,6 +585,16 @@ def _run_document_link_steps(args, config, grok_client, run_step) -> int:
     return enriched
 
 
+def _label_sources(out) -> int:
+    """D8/D9 sourcing labels on the bibliography records (src/extraction/source_label_step).
+    Returns 0: labelling is not enrichment (its OBSERV line counts what changed)."""
+    from src.extraction.source_label_step import label_bibliography
+    from src.extraction.sub_event_links import scope_book
+
+    label_bibliography(out, scope_book())
+    return 0
+
+
 def _link_sub_events(out) -> int:
     """D38 sub-event entity links (src/extraction/sub_event_links). Returns 0: re-linking is not
     enrichment (the step's own OBSERV line counts the event files changed)."""
@@ -1249,6 +1259,9 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
 
     # D38: every sub-event lists the ids of every entity it mentions. LAST, so it sees the final
     # records (geocoding, images, merges, dropped photos). No Grok call; not an enrichment count.
+    # D8/D9: each cited source's sourcing label first, so the link pass can list it on the
+    # sub-events that cite it (and label each sub-event). Deterministic; no Grok call.
+    _run_step("source_labels", lambda: _label_sources(args.output_dir))
     _run_step("sub_event_links", lambda: _link_sub_events(args.output_dir))
 
     return total_enriched

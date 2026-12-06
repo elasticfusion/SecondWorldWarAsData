@@ -4,7 +4,7 @@ import copy
 import json
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
@@ -421,6 +421,22 @@ def enrich_group(group_file: Path, grok_client: GrokClient, loaded=None) -> bool
     return _apply_group_enrichment(data, enrichment, group_file, name, base)
 
 
+def _label_grok_source(enrichment: Any) -> None:
+    """D8/D9: facts Grok gives from its own knowledge, with no source URL, are ``unsourced``
+    (kept, labelled). A source Grok names is to be fetched and evaluated (not built yet), so a
+    sourced answer gets no label here."""
+    from src.utils.source_labels import UNSOURCED
+
+    src = enrichment.get("_source") if isinstance(enrichment, dict) else None
+    if not isinstance(src, dict) or src.get("type") != "grok":
+        return
+    # derived every time (a label Grok's answer carried itself is never kept); a URL is only
+    # CLAIMED until it is fetched and evaluated, so it removes the label rather than setting one
+    src.pop("source_label", None)
+    if not (src.get("url") or src.get("source_url") or enrichment.get("source_url")):
+        src["source_label"] = UNSOURCED
+
+
 def _stamp_group_source(enrichment: dict, name: str) -> None:
     """Stamp the enrichment's provenance + the OBSERV line (never blocks the write)."""
     # Provenance: stamp the SOURCE of these derived facts so a historian can cite them (owner
@@ -434,6 +450,7 @@ def _stamp_group_source(enrichment: dict, name: str) -> None:
                 "query": name,
                 "retrieved_at": utc_today_iso(),
             }
+        _label_grok_source(enrichment)
         observe_info(
             "enrich",
             "persisted",
@@ -486,6 +503,9 @@ def _apply_group_enrichment(
         data["group_name"] = data["name"]  # alias of name per spec
     base = {} if base is None else base
     if unchanged:
+        _label_grok_source(
+            data.get("enrichment_data")
+        )  # records enriched before D8/D9 labels
         saved = _commit_group(group_file, base, data)
         if saved:
             logger.debug("  = Enrichment unchanged for %s (stamp refreshed only)", name)

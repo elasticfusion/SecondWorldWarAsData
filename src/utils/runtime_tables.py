@@ -29,6 +29,7 @@ REQUIRED_RUNTIME_TABLES: Dict[str, str | None] = {
     "config/copyright_jurisdictions.yaml": "countries",
     "config/government_domains.yaml": "domains",
     "config/shared_hosting_domains.yaml": "domains",
+    "config/source_labels.yaml": "books",
 }
 
 # Read at runtime but legitimately absent until first written (learned at runtime).

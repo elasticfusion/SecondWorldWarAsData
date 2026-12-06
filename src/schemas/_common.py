@@ -14,7 +14,7 @@ OWNER QUESTION (BREAKING, not done here): the mentions of every entity share ``r
 
 from typing import Any, Dict, Iterable, Tuple
 
-from src.schemas import make_nullable, ulid_field
+from src.schemas import enum_field, make_nullable, ulid_field
 
 # name -> (kind, nullable-by-default). "ulid" fields use ulid_field; "string" use make_nullable.
 _MENTION_FIELDS: Dict[str, Tuple[str, bool]] = {
@@ -118,3 +118,36 @@ def validate_item(instance: Any, schema: Dict[str, Any]) -> None:
     error = best_match(item_validator(schema).iter_errors(instance))
     if error is not None:
         raise error
+
+
+# --- sourcing classification (D8/D9, src/utils/source_labels) ------------------------------------
+# The five labels a fact can carry; a book's own label may also be "secondary" (its sub-events are
+# then split cited / uncited).
+SOURCE_LABELS = (
+    "primary",
+    "secondary_cited",
+    "secondary_uncited",
+    "unsourced",
+    "unlocatable",
+)
+SOURCE_LABEL_VALUE = enum_field([*SOURCE_LABELS], nullable=True)
+
+
+# A stored label: the value (null = a person must classify it), the rule that gave it, and how
+# (derived by a rule, or set by a person - never overwritten).
+def source_label_object(*extra_values: str) -> Dict[str, Any]:
+    """A stored label object; ``extra_values`` widens the label enum (a book may be
+    "secondary")."""
+    return {
+        "type": ["object", "null"],
+        "additionalProperties": False,
+        "properties": {
+            "label": enum_field([*SOURCE_LABELS, *extra_values], nullable=True),
+            "basis": {"type": ["string", "null"], "maxLength": 64},
+            "method": enum_field(["derived", "manual"], nullable=True),
+        },
+    }
+
+
+SOURCE_LABEL_OBJECT = source_label_object()  # a cited source (bibliography)
+BOOK_LABEL_OBJECT = source_label_object("secondary")  # a narrative book (Event)

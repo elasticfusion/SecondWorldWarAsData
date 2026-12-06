@@ -81,18 +81,27 @@ def test_drop_mention_ids_tolerates_missing_and_non_list_mentions():
     }
 
 
+def _d38_step(entity):
+    """The (from, to) of the entity's D38 step (later steps may follow it)."""
+    steps = [
+        (a, b)
+        for (e, a, b), fn in TRANSFORMS.items()
+        if e == entity and fn is drop_mention_ids
+    ]
+    assert len(steps) == 1, steps
+    return steps[0]
+
+
 @pytest.mark.parametrize("entity", BOUND)
 def test_every_bumped_entity_registers_the_transform(entity):
-    cur = ENTITY_SCHEMA_VERSIONS[entity]
-    prev = f"{cur.split('.')[0]}.{int(cur.split('.')[1]) - 1}"
-    assert TRANSFORMS[(entity, prev, cur)] is drop_mention_ids
+    frm, to = _d38_step(entity)
+    assert TRANSFORMS[(entity, frm, to)] is drop_mention_ids
 
 
 # --- an old record still validates / is brought forward ---------------------------------------------
 def _old(entity, **fields):
-    prev = ENTITY_SCHEMA_VERSIONS[entity]
-    prev = f"{prev.split('.')[0]}.{int(prev.split('.')[1]) - 1}"
-    return {"_schema_version": prev, **fields}
+    """A record stamped with the version BEFORE the D38 step."""
+    return {"_schema_version": _d38_step(entity)[0], **fields}
 
 
 def test_an_old_place_with_a_mention_id_is_brought_forward():

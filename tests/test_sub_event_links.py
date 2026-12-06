@@ -29,7 +29,15 @@ def _mention(seid=SE1, **kw):
 
 
 @pytest.fixture
-def out(tmp_path):
+def out(tmp_path, monkeypatch):
+    from src.utils import source_labels
+
+    rules = dict(source_labels.rules())
+    rules["books"] = {
+        **rules["books"],
+        "Book": {"document_type": "book", "published": 1951},
+    }
+    monkeypatch.setattr(source_labels, "rules", lambda: rules)
     o = tmp_path / "output"
     # "It was raining so hard in Paris that Eisenhower had to drive to Belgium on October 5 1944"
     _w(
@@ -48,7 +56,10 @@ def out(tmp_path):
         o / "weather" / "rain.json",
         {"WeatherID": W_RAIN, "event_mentions": [_mention()]},
     )
-    _w(o / "dates" / "oct5.json", {"DateID": D_OCT5, "event_mentions": [_mention()]})
+    _w(
+        o / "dates" / "oct5.json",
+        {"DateID": D_OCT5, "date_start": "1944-10-05", "event_mentions": [_mention()]},
+    )
     # an image carries its event link at the top level, with the other sub-event spelling
     _w(o / "images" / "img.json", {"ImageID": IMG, "EventID": EID, "Sub-eventID": SE2})
     _w(o / "places" / "index.json", {"Paris": "Paris.json"})  # not a record

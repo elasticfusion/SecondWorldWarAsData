@@ -69,7 +69,7 @@ Per-chapter event files containing hierarchical sub-events.
 }
 ```
 
-Sub-event entity arrays contain top-level entity IDs, one list per entity type (2.27, D38): `dates`, `places`, `people`, `peoplegroups` (GroupID), `equipment`, `weather`, `logistics`, `casualties`, `maps`, `bibliography`, `images`, `narrative_notes`. They are derived from the entity records' mentions by `src/extraction/sub_event_links` (end of Phase 2 and Phase 3): any two entities listed on one sub-event are linked through it. `Chapter` may be a string, object, or null. The only required fields are `Event` (top-level), `Event.EventID`, `Event.Sub-events`, and each sub-event's `Sub-eventID`.
+Sourcing labels (2.28, D8/D9; rules in `config/source_labels.yaml`, written by `src/extraction/source_label_step` during the sub-event link pass): `Event.source_label` is the book's label object (`label` primary / secondary / null, `basis`, `method`); each sub-event's `source_label` is primary, secondary_cited (it has a footnote, endnote or citation) or secondary_uncited, and `cited_sources[]` lists the bibliography records it cites (`BibliographyID`, `source_label`). A label says where a fact came from, not whether it is accurate. Sub-event entity arrays contain top-level entity IDs, one list per entity type (2.27, D38): `dates`, `places`, `people`, `peoplegroups` (GroupID), `equipment`, `weather`, `logistics`, `casualties`, `maps`, `bibliography`, `images`, `narrative_notes`. They are derived from the entity records' mentions by `src/extraction/sub_event_links` (end of Phase 2 and Phase 3): any two entities listed on one sub-event are linked through it. `Chapter` may be a string, object, or null. The only required fields are `Event` (top-level), `Event.EventID`, `Event.Sub-events`, and each sub-event's `Sub-eventID`.
 
 ---
 
@@ -585,6 +585,7 @@ Note: Images use `Sub-eventID` (hyphen) and `Sub-event_Name` (hyphen). No `event
     "first_edition_date": null, "author_death_date": null
   },
   "availability": "online|offline|archive|unknown|null",
+  "source_label": {"label": "primary|secondary_cited|secondary_uncited|unsourced|unlocatable|null", "basis": "participant_account|record|record_undated|archival_holding|not_found|...", "method": "derived|manual"},
   "held_in_corpus": {
     "BookID": "01ULID...", "book": "USA-A-Omaha", "volume": "USA-A-Omaha",
     "format": "pdf|html|unknown", "edition": "CMH Pub 100-11|null", "copyright_date": "1945|null",

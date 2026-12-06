@@ -35,7 +35,7 @@ def _fingerprint(schema: dict) -> str:
 # the single changed entity's pin after a deliberate shape change + that entity's version
 # bump: run  python -c "from tests.test_schema_fingerprint import _print_pins; _print_pins()"
 EXPECTED = {
-    "events": ("2.27", "3f298eb2b02d9666"),
+    "events": ("2.28", "d9aae23a5e96ac30"),
     "dates": ("2.28", "6e54cddf0d303ef2"),
     "places": ("2.36", "5f30fcc9a007730e"),
     "people": ("2.33", "bba8776eda9f73be"),
@@ -46,7 +46,7 @@ EXPECTED = {
     "casualties": ("2.28", "1cb30604ba96e5d1"),
     "maps": ("2.33", "e76bf20700d0baff"),
     "map_features": ("2.27", "db0b239c77bb8484"),
-    "bibliography": ("2.41", "28a53d2b8c39ed96"),
+    "bibliography": ("2.42", "5b4fcb566614b7c5"),
     "images": ("2.32", "2f5d2246cf5b2730"),
     "source_section": ("2.27", "3cbc15acff5a162b"),
     "supplemental": ("2.26", "5983322699c39068"),

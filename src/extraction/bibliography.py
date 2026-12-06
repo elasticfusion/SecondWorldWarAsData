@@ -13,7 +13,12 @@ from src.utils.entity_records import citation_identity, load_record, merge_menti
 from src.utils.deterministic_ids import book_id
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
-from src.utils.observe import observe, observe_error, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1055,10 +1060,35 @@ def _merge_bib_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         _merge_bib_fields(base, rec)
         merge_mentions(merged_mentions, rec.get("mentions"), citation_identity)
     base["mentions"] = merged_mentions
+    _keep_manual_label(base, records)
     _note_merged_from(base, records)
     _align_alt_title(base)
     _align_citation_title(base)
     return base
+
+
+def _keep_manual_label(base: Dict[str, Any], records: List[Dict[str, Any]]) -> None:
+    """D8/D9: a sourcing label a person set survives the merge (a derived one is re-derived by
+    Phase 3). Two different manual labels: the first is kept and the conflict alerted.
+    """
+    manual = [
+        r["source_label"]
+        for r in records
+        if isinstance(r.get("source_label"), dict)
+        and r["source_label"].get("method") == "manual"
+    ]
+    if not manual:
+        return
+    base["source_label"] = manual[0]
+    if any(m.get("label") != manual[0].get("label") for m in manual[1:]):
+        observe_warn(
+            "bibliography",
+            "manual_label_conflict",
+            note="merged bibliography records carried different manual sourcing labels; the "
+            "first was kept: check the record and set the right source_label by hand",
+            BibliographyID=str(base.get("BibliographyID") or ""),
+            labels=",".join(str(m.get("label")) for m in manual),
+        )
 
 
 def _note_merged_from(base: Dict[str, Any], records: List[Dict[str, Any]]) -> None:

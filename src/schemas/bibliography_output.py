@@ -1,5 +1,6 @@
 """Strict output schema for bibliography files (output/bibliography/*.json)."""
 
+from src.schemas._common import SOURCE_LABEL_OBJECT
 from src.schemas import (
     METADATA_PROPERTIES,
     QUALITY_FLAGS_PROPERTY,
@@ -307,6 +308,8 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                 "confidence": enum_field(["high", "medium", "low"], nullable=True),
             },
         },
+        # 2.42 (D8/D9): this cited source's sourcing label (src/extraction/source_label_step)
+        "source_label": SOURCE_LABEL_OBJECT,
         "search_status": enum_field(
             [
                 "resolved",

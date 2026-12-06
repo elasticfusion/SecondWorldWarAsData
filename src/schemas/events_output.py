@@ -1,5 +1,6 @@
 """Strict output schema for event files (output/content/{Book}/*-event.json)."""
 
+from src.schemas._common import BOOK_LABEL_OBJECT, SOURCE_LABEL_VALUE
 from src.schemas import (
     METADATA_PROPERTIES,
     entity_version,
@@ -42,6 +43,8 @@ EVENTS_OUTPUT_SCHEMA = {
                 "EventID": ulid_field(),
                 "SourceSectionID": make_nullable("string"),
                 "Event_Name": make_nullable("string"),
+                # 2.28 (D8/D9): the book's sourcing label (src/extraction/source_label_step)
+                "source_label": BOOK_LABEL_OBJECT,
                 "Sub-events": {
                     "type": "array",
                     "items": {
@@ -61,6 +64,20 @@ EVENTS_OUTPUT_SCHEMA = {
                             # is the old, never-written spelling of "peoplegroups"
                             **{key: _ID_LIST for key in SUB_EVENT_ENTITY_KEYS},
                             "groups": _ID_LIST,
+                            # 2.28 (D8/D9): where the sub-event's facts come from, and the
+                            # sources it cites with their own labels
+                            "source_label": SOURCE_LABEL_VALUE,
+                            "cited_sources": {
+                                "type": ["array", "null"],
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "BibliographyID": ulid_field(),
+                                        "source_label": SOURCE_LABEL_VALUE,
+                                    },
+                                },
+                            },
                         },
                     },
                 },

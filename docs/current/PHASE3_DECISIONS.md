@@ -84,7 +84,21 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
       interviews, unit histories written by the unit within 3 years.
     - **Late memoirs count as primary.** Accuracy is not a metric: the label says where a fact came from
       and the consumer judges it.
-    - Not built yet (no schema field or code, checked 2026-12-06).
+    - **Built 2026-12-06** (`config/source_labels.yaml`, `src/utils/source_labels.py`,
+      `src/extraction/source_label_step.py`; events 2.28, bibliography 2.42): bibliography records get
+      `source_label`; each Event gets its book's label; each sub-event gets `source_label` and
+      `cited_sources` (the sources it cites, with their labels); Grok unit enrichment with no source URL is
+      `unsourced`. Sources no rule covers are left for a person (one alert, sample).
+    - **Deviation, owner to confirm:** a cited primary source is LISTED on the sub-event, not taken over as
+      the sub-event's label. Footnotes are known per paragraph, so a sub-event's citation supports some of
+      its statements, not all; promoting the whole sub-event to "primary" would over-claim.
+    - The 3-year window is two-sided (a work made long BEFORE the events is not contemporary either) and is
+      measured from the median year of the dated events a source is cited for (one stray late date must not
+      move it); a book states its own span (`events_through`). A manual label on an Event or a bibliography
+      record survives every rewrite and bibliography merges; sub-event labels are always derived.
+    - Trust: `citation.document_type` and dates come from the citation text (Grok-assisted extraction); a
+      label's `basis` names the rule that applied.
+    - Not built: fetching and evaluating a source Grok names (D8); prompts asking Grok for sources.
 - **D10** - fix the copyright rule (cutoff moves with the current year; the "death + 70" off-by-one); no
   further confirmation needed.
 - **D10-N (owner 2026-11-27)** - every record held at the National Archives is public domain: U.S. federal
