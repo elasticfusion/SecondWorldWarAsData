@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import ulid
 from src.utils.observe import observe, observe_warn_counted
@@ -28,6 +28,12 @@ logger = logging.getLogger(__name__)
 
 # Bump ONLY for an intentional, corpus-wide re-key (changes every derived id by design).
 _SCHEMA = "v1"
+# EventID / Sub-eventID derivation (owner Q2, 2026-12-06: one deliberate re-key). v2: the book is
+# its exact slug (immutable, like BookID); chapter / section / sub-event names are normalised
+# Unicode-aware (NFKC + casefold, every script's letters kept), so a German or Cyrillic title no
+# longer collapses to "" and collides; the chapter is its structural key (``chapter_key``), not
+# its free-text title. The v1 derivation is kept as ``event_id_v1`` for the id_aliases pointers.
+_EVENT_SCHEMA = "v2"
 
 
 def _normalize(text: Optional[str]) -> str:
@@ -51,6 +57,38 @@ _EMPTY_NORM_NOTES = {
         "ULID/schema owner question on Unicode-aware ids)"
     ),
 }
+
+
+def _normalize_unicode(text: Optional[str]) -> str:
+    """NFKC + casefold, every run of non-letters/digits (any script) to one space, trimmed:
+    trivial reformatting does not change identity, and "Lüttich" stays distinct from "Luttich".
+    """
+    import unicodedata
+
+    if not text:
+        return ""
+    folded = unicodedata.normalize("NFKC", str(text)).casefold()
+    return " ".join(re.sub(r"[\W_]+", " ", folded).split())
+
+
+def chapter_key(parsed: Dict[str, Any]) -> str:
+    """The structural key of a parsed chapter: ``chapter<N>`` from its ``chapter_number`` (the
+    ``contentrepository/<slug>/chapterN/`` folder Phase 0 writes), stable however the title is
+    OCR'd or edited. A chapter without a number falls back to its title (counted alert).
+    """
+    number = parsed.get("chapter_number")
+    if number not in (None, ""):
+        return f"chapter{str(number).strip()}"
+    observe_warn_counted(
+        "ids",
+        "chapter_without_number",
+        key=("title_fallback",),
+        note="a parsed chapter has no chapter_number, so its EventID is derived from its title "
+        "(changes if the title is re-OCR'd); set chapter_number in the chapter meta",
+        book=str(parsed.get("book") or "")[:60],
+        title=str(parsed.get("chapter_title") or "")[:60],
+    )
+    return str(parsed.get("chapter_title") or "")
 
 
 def _normalize_checked(text: Optional[str], field: str) -> str:
@@ -89,11 +127,42 @@ def equipment_stub_id(name: Optional[str]) -> Optional[str]:
 
 
 def event_id(book: Optional[str], chapter: Optional[str], section: str = "full") -> str:
-    """Deterministic ``EventID`` for one source section.
+    """Deterministic ``EventID`` for one source section (v2).
 
     One Event per source section (chunk-split chapters are merged into a single Event upstream, so
-    ``section`` defaults to ``"full"``). Derived from ``book`` + ``chapter`` + ``section`` only.
+    ``section`` defaults to ``"full"``). Derived from the book's exact slug + the chapter's key
+    (``chapter_key``) + ``section`` only. JSON-joined, so no part can make two identities collide.
     """
+    import json
+
+    if not book:
+        observe_warn_counted(
+            "ids",
+            "event_without_book",
+            key=("event",),
+            note="an EventID was derived with no book slug, so it can collide with another "
+            "book's chapter of the same key; find the caller (the event / notes / windows pass) "
+            "and give it the chapter's book",
+            chapter=str(chapter or "")[:60],
+        )
+    return _ulid_from_key(
+        json.dumps(
+            [
+                "event",
+                _EVENT_SCHEMA,
+                str(book or ""),
+                _normalize_unicode(chapter),
+                _normalize_unicode(section or "full"),
+            ]
+        )
+    )
+
+
+def event_id_v1(
+    book: Optional[str], chapter: Optional[str], section: str = "full"
+) -> str:
+    """The v1 ``EventID`` (book + chapter TITLE, ASCII-normalised): only to point old ids at the
+    new ones (scripts/rekey_event_ids.py). Never mint a new id with it."""
     key = "|".join(
         [
             "event",
@@ -118,13 +187,17 @@ def sub_event_id(
     Preferred key is the sub-event's paragraph range (objective, stable across runs); falls back to
     a normalized ``name`` only when no range is available (less stable — the model can reword). At
     least one of (para_start/para_end) or ``name`` must be provided."""
+    import json
+
     if para_start is not None or para_end is not None:
         locator = f"p{para_start}-{para_end}"
     elif name:
-        locator = f"n:{_normalize_checked(name, 'sub_event_name')}"
+        locator = f"n:{_normalize_unicode(name)}"
     else:
         raise ValueError("sub_event_id requires a paragraph range or a name")
-    return _ulid_from_key("|".join(["subevent", _SCHEMA, parent_event_id, locator]))
+    return _ulid_from_key(
+        json.dumps(["subevent", _EVENT_SCHEMA, str(parent_event_id), locator])
+    )
 
 
 def _normalize_ulid(value: Optional[str]) -> str:

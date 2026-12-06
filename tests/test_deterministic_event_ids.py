@@ -16,7 +16,9 @@ def test_event_id_is_deterministic_and_valid():
 
 
 def test_event_id_normalizes_trivial_reformatting():
-    assert event_id("The Ardennes", "COBRA") == event_id("the  ardennes", "cobra!")
+    # the book is its exact slug (immutable); the chapter and section are normalised
+    assert event_id("Ardennes", "COBRA") == event_id("Ardennes", "  cobra!")
+    assert event_id("Ardennes", "C") != event_id("ardennes", "C")
 
 
 def test_event_id_distinct_per_section():

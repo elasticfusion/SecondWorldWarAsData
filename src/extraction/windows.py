@@ -133,12 +133,12 @@ def window_event(
     """The chapter as an event whose "sub-events" are its paragraph windows: EventID the chapter's
     deterministic id, no names, no summaries - only the parsed text. The SAME object for the same
     parsed file, so a window request is byte-identical whenever it is built."""
-    from src.utils.deterministic_ids import event_id
+    from src.utils.deterministic_ids import chapter_key, event_id
 
     paras = content_paragraphs(parsed_data)
     windows = [_window(paras[i : i + size]) for i in range(0, len(paras), max(1, size))]
     section = parsed_data.get("section_id") or parsed_data.get("section") or "full"
-    eid = event_id(parsed_data.get("book"), parsed_data.get("chapter_title"), section)
+    eid = event_id(parsed_data.get("book"), chapter_key(parsed_data), section)
     # "Chapter": the parsed title, for prompts that name the chapter (weather) - parsed-only, so a
     # window request is the same before and after the events are in
     return {

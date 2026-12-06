@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1379,6 +1380,40 @@ def _route_by_content_class(
     return factual_items, ambiguous_items, bib_count
 
 
+def _notes_event_id(
+    event_file: Path, source_meta: Dict[str, Any], chapter_stem: str
+) -> str:
+    """The notes-event's EventID: the chapter's book + chapter key (from its sibling parsed file,
+    as the chapter's own EventID), section "notes". Without the parsed file (alerted), the
+    event's own book and the file's chapter stem."""
+    from src.utils.deterministic_ids import chapter_key
+    from src.utils.deterministic_ids import event_id as _event_id
+    from src.utils.json_io import ALERT, read_json
+
+    parsed_file = event_file.with_name(
+        event_file.name.replace("-event.json", "-parsed.json")
+    )
+    parsed = read_json(
+        parsed_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="supplemental",
+        note=f"{parsed_file.name} cannot be read, so the notes event's id uses the chapter "
+        "file name; repair the parsed file and re-run the supplemental pass",
+    )
+    if isinstance(parsed, dict) and parsed.get("book"):
+        source_meta["book"] = parsed["book"]  # the notes event carries its book, too
+        return _event_id(parsed["book"], chapter_key(parsed), "notes")
+    # no parsed chapter: the task's book and the file's chapter number (the same key the parsed
+    # chapter would give: "chapter8full" -> "chapter8"); a missing book is alerted by event_id
+    from src.grok_client import current_book
+
+    book = source_meta.get("book") or current_book.get() or ""
+    source_meta["book"] = book
+    match = re.match(r"chapter\d+", chapter_stem)
+    return _event_id(book, match.group(0) if match else chapter_stem, "notes")
+
+
 def _write_notes_event(
     event_file: Path,
     factual_items: List[Dict[str, Any]],
@@ -1408,13 +1443,12 @@ def _write_notes_event(
     )
 
     sub_events = []
-    # Deterministic notes-event id: stable from book + chapter stem (section "notes" distinguishes
-    # it from the main chapter event). Central helper -> idempotent across re-runs (no ripple).
-    from src.utils.deterministic_ids import event_id as _event_id
+    # Deterministic notes-event id: the chapter's book + chapter key, section "notes" (it
+    # differs from the main chapter event). Central helper -> idempotent across re-runs.
     from src.utils.deterministic_ids import sub_event_id as _sub_event_id
 
     _chapter_stem = event_file.stem.replace("-event", "")
-    _notes_eid = _event_id(source_meta.get("book", ""), _chapter_stem, "notes")
+    _notes_eid = _notes_event_id(event_file, source_meta, _chapter_stem)
     for item_index, item in enumerate(factual_items):
         ref_num = item.get("reference_number")
         source_ref = {

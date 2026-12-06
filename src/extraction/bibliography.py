@@ -173,17 +173,17 @@ def _chapter_section_ids(parsed_file: Path, output_root: Path) -> Dict[str, str]
     """``{EventID, SourceSectionID}`` of the chapter the parsed file is, or ``{}`` (alerted).
 
     EventID is derived exactly as the event pass does (``deterministic_ids.event_id`` over the
-    parsed book / chapter_title / section_id, see ``windows.window_event``); it is returned only
+    parsed book / ``chapter_key`` / section_id, see ``windows.window_event``); it is returned only
     when the chapter's ``source_section`` record exists, whose SourceSectionID is then read from it
     (``source_section._find_section_record_by_event_id``: the event's own dir first)."""
     from src.extraction.source_section import _find_section_record_by_event_id
-    from src.utils.deterministic_ids import event_id
+    from src.utils.deterministic_ids import chapter_key, event_id
 
     data = read_json(parsed_file, default=None, on_corrupt=ALERT, scope="bibliography")
     if not isinstance(data, dict):
         return {}
     section = data.get("section_id") or data.get("section") or "full"
-    eid = event_id(data.get("book"), data.get("chapter_title"), section)
+    eid = event_id(data.get("book"), chapter_key(data), section)
     rec_path = _find_section_record_by_event_id(
         output_root, eid, near=parsed_file.parent / "source_section"
     )

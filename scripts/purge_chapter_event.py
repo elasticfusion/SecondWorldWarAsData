@@ -3,8 +3,9 @@
 again cleanly (owner, 2026-11-10: Cross-Channel Attack ch. VIII was extracted from sub-events that
 held 16% of it; a re-run only ADDS mentions, so the old ones would stay beside the new).
 
-The chapter's EventID is deterministic (book + chapter), so it survives a re-extraction; its
-Sub-eventIDs do not. Everything keyed on the EventID is therefore this chapter's:
+The chapter's EventID is deterministic (book + chapter), so it survives a re-extraction (except across
+the one deliberate v2 re-key of 2026-12-06: purge every chapter BEFORE the re-run that writes v2 ids,
+see scripts/rekey_event_ids.py); its Sub-eventIDs do not. Everything keyed on the EventID is therefore this chapter's:
 
 * entity mentions - the items of a record's ``event_mentions`` / ``mentions`` lists whose EventID is
   the chapter's, in people, people_groups, places, dates, equipment, logistics, weather and
@@ -19,8 +20,8 @@ Sub-eventIDs do not. Everything keyed on the EventID is therefore this chapter's
   marker keyed by bare file name ("chapter8full-event.json") names that chapter of EVERY book, so
   removing it re-runs the same chapter of any other book too (reported).
 
-NOT touched: the parsed chapter (Phase 1), images (keyed on the unchanged EventID), the notes event
-file (rewritten in place by the re-run), other chapters, the human dedup exclusions. After the
+NOT touched: the parsed chapter (Phase 1), images (keyed on the EventID, unchanged except across the
+v2 re-key), the notes event file (rewritten in place by the re-run), other chapters, the human dedup exclusions. After the
 re-run, Phase 2's referential-integrity pass detaches links to sub-events and records that no
 longer exist (image -> SourceSectionID links among them).
 

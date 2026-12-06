@@ -43,7 +43,19 @@ points here.
   >
 - **Q2 - re-key EventIDs/Sub-eventIDs (Unicode-aware normalisation, raw slug in `event_id`)?**
   > **Answered 2026-12-06:** OK: one book, dev environment. To do: one deliberate `_SCHEMA` v2
-  > re-key of `deterministic_ids`, old ids kept in `id_aliases`, then re-run the book. This also
+  > re-key of `deterministic_ids`, old ids kept in `id_aliases`, then re-run the book.
+  > **Built 2026-12-06 (not yet run on dev):** EventID / Sub-eventID v2 only (BookID and the other
+  > derived ids keep v1: the BookID must never change). The book is its exact slug; the chapter is
+  > `chapter<N>` (from `chapter_number`), not its title; names are NFKC + casefold, every script
+  > kept. Found while measuring: every v1 NOTES EventID was minted with no book (the same id for a
+  > chapter of every book); v2 takes the book from the parsed chapter. `scripts/rekey_event_ids.py`
+  > (dry run by default) writes `events#<v1> -> <v2>` pointers for the 21 chapter events of
+  > USA-E-XChannel (the 10 notes events get none: their v1 id was shared by every book). Sub-eventIDs
+  > are not pointed (the re-run redraws them from paragraph ranges). Nothing reads `events#` pointers
+  > yet (for old ids kept outside the data: review items, links). Next, in this order: deploy to dev;
+  > write the pointers; purge EVERY chapter (`purge_chapter_event.py`, it finds mentions by the
+  > stored v1 id); re-run the book (every Grok request of the book is asked again). An e2e reset
+  > deletes the id-aliases table (pointers lost). This also
   > settles "events: plan a migration?" from the Wrong-data round (EventID from `chapter_title`,
   > Sub-eventIDs from the LLM paragraph range).
   >

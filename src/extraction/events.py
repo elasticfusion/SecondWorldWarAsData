@@ -520,6 +520,7 @@ def _apply_deterministic_ids(response: dict, parsed_data: dict) -> dict:
     model's id is derived/validated rather than trusted. Central: ids come from
     ``src.utils.deterministic_ids``. Called after fulltext reconstruction, before validation.
     """
+    from src.utils.deterministic_ids import chapter_key
     from src.utils.deterministic_ids import event_id as _event_id
 
     event = response.get("Event")
@@ -529,11 +530,7 @@ def _apply_deterministic_ids(response: dict, parsed_data: dict) -> dict:
     # "section" key does not exist. Using the wrong key collapses every section of a chapter onto
     # one EventID (over-merge), so read section_id explicitly.
     section = parsed_data.get("section_id") or parsed_data.get("section") or "full"
-    eid = _event_id(
-        parsed_data.get("book"),
-        parsed_data.get("chapter_title"),
-        section,
-    )
+    eid = _event_id(parsed_data.get("book"), chapter_key(parsed_data), section)
     event["EventID"] = eid
     _assign_subevent_ids(event, eid)
     return response

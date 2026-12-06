@@ -32,8 +32,16 @@ from src.utils.record_lock import condition_failed
 logger = logging.getLogger(__name__)
 
 ENTITIES = frozenset(
-    {"bibliography", "people", "people_groups", "places", "equipment", "dates"}
-)
+    {
+        "bibliography",
+        "people",
+        "people_groups",
+        "places",
+        "equipment",
+        "dates",
+        "events",
+    }
+)  # events: the v1 -> v2 EventID re-key (scripts/rekey_event_ids.py, owner Q2 2026-12-06)
 MAX_HOPS = 25  # a chain longer than this is a cycle or corruption: said, not followed
 _LOCAL_FILE = Path("output/_id_aliases.jsonl")
 _local_lock = threading.Lock()

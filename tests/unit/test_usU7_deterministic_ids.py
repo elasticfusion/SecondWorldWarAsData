@@ -6,18 +6,39 @@ from src.utils import deterministic_ids as d
 W = "src.utils.deterministic_ids.observe_warn_counted"
 
 
-def test_existing_ids_pinned_unchanged():
-    # all-non-Latin names still collapse (documented, not changed)
-    assert d.sub_event_id("X", name="Москва") == d.sub_event_id("X", name="Берлин")
-    assert d.event_id("Book_A", "chapter1") == d.event_id("book-a", "Chapter1")
+def test_v1_ids_pinned_unchanged():
+    # the v1 derivation (kept for the re-key pointers) still collapses as before
+    assert d.event_id_v1("Book_A", "chapter1") == d.event_id_v1("book-a", "Chapter1")
     assert d.book_id("Book_A") != d.book_id("book-a")
 
 
-def test_empty_normalisation_warns():
+def test_v2_ids_keep_every_script_and_the_exact_slug():
+    assert d.sub_event_id("X", name="Москва") != d.sub_event_id("X", name="Берлин")
+    assert d.event_id("book", "Lüttich") != d.event_id("book", "Luttich")
+    assert d.event_id("Book_A", "chapter1") != d.event_id("book-a", "chapter1")
+    assert d.event_id("b", "ＣＯＢＲＡ") == d.event_id("b", "cobra")  # NFKC + casefold
+
+
+def test_v1_empty_normalisation_warns():
     with patch(W) as w:
-        d.sub_event_id("X", name="Москва")
+        d.event_id_v1("b", "Москва")
     assert w.call_args.args[:2] == ("ids", "normalize_empty")
     assert w.call_args.kwargs["note"]
+
+
+def test_chapter_key_is_structural_and_falls_back_loudly():
+    assert d.chapter_key({"chapter_number": 8, "chapter_title": "x"}) == "chapter8"
+    with patch(W) as w:
+        assert (
+            d.chapter_key({"chapter_title": "The Sixth of June"}) == "The Sixth of June"
+        )
+    assert w.call_args.args[:2] == ("ids", "chapter_without_number")
+
+
+def test_event_without_a_book_warns():
+    with patch(W) as w:
+        d.event_id("", "chapter1")
+    assert w.call_args.args[:2] == ("ids", "event_without_book")
 
 
 def test_no_warn_for_latin_or_empty():
@@ -58,11 +79,11 @@ def test_reconcile_known_id_omitted_by_model_is_silent():
 
 def test_normalize_empty_note_is_field_specific():
     with patch(W) as w:
-        d.event_id("Москва", "chapter1")
+        d.event_id_v1("Москва", "chapter1")
     assert "owner decision" in w.call_args.kwargs["note"]
     assert "Latin/ASCII label" not in w.call_args.kwargs["note"]
     with patch(W) as w:
-        d.event_id("book", "Глава")
+        d.event_id_v1("book", "Глава")
     assert w.call_args.kwargs["field"] == "chapter"
     assert "Latin/ASCII label" in w.call_args.kwargs["note"]
 
