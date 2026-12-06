@@ -1,6 +1,153 @@
 # Pipeline Backlog
 
-**Last Updated:** 2026-11-17 (Phase 3 open items reorganized into a dependency-ordered work order with test groups and owner decisions: first section; Phase 3 review started; all-docs review: code defects it found, see the first section); 2026-11-16 (docs review: three items marked done/partly done, see 2026-11-16 notes); previously 2026-10-29 (Pattern-8 observability P1 remediation A-E shipped + deployed; Slack Chatbot fixed to us-east-1; P2/P3 sweep + 3 review follow-ups + GIT_SHA gap logged below).
+**Last Updated:** 2026-12-06 (all open owner questions moved to the top); 2026-11-17 (Phase 3 open items reorganized into a dependency-ordered work order with test groups and owner decisions: first section; Phase 3 review started; all-docs review: code defects it found, see the first section); 2026-11-16 (docs review: three items marked done/partly done, see 2026-11-16 notes); previously 2026-10-29 (Pattern-8 observability P1 remediation A-E shipped + deployed; Slack Chatbot fixed to us-east-1; P2/P3 sweep + 3 review follow-ups + GIT_SHA gap logged below).
+
+---
+
+## Open questions (owner)
+
+Every open question in this file is listed here (moved 2026-12-06). Each says what the code does
+today; nothing changes until you answer. Where a question was asked further down, that place now
+points here.
+
+### Data model and ids
+
+- **Q1 - event mentions: require `MentionID` and `EventID`?** (was ULID/schema Q1 and Provenance Q1)
+  Making them required, with `additionalProperties: false` and one sub-event key, is a BREAKING
+  schema step for people, people_groups, places, equipment, dates (key `DateMentionID`), logistics
+  (key `EventMentionID`, nullable `EventID`), weather and bibliography `mentions`. It needs rename
+  and upgrade steps and a check of the stored records (S3 not checked).
+  > **Explanation (2026-12-06), what the two ids are:**
+  > - **`EventID` is a pointer.** It names the Event the mention was found in: one Event per source
+  >   section (chapter), derived from book + chapter (`deterministic_ids.event_id`). With
+  >   `Sub_eventID` (one paragraph range inside that chapter) it says WHERE in the source the
+  >   entity appears, and it is the key to the citation (book, chapter, paragraphs, quote).
+  > - **`MentionID` is not a pointer.** It is the mention's own primary key: a fresh ULID minted
+  >   when the mention is stored (`entity_records.add_event_mention_outcome`). It identifies one
+  >   appearance, so the same person in two sub-events has one `PersonID` and two `MentionID`s.
+  >   Other records use it to link to that exact appearance: an image's place link stores the
+  >   place mention's `MentionID` (`images._place_links`), equipment and images link a date by the
+  >   dates mention's `DateMentionID`.
+  > - So the entity record is the "who/what", the mention row is the junction ("appears here"),
+  >   `EventID`/`Sub_eventID` point at the source location, `MentionID` names the row.
+  > - **Naming traps found while answering:** (1) on dates records the mention's own id is stored
+  >   under `DateMentionID`, not `MentionID`; (2) on people mentions, `DateMentionID` is filled
+  >   with the date's `DateID` (`batch_parallel._build_date_id_lookup`), not a mention id; (3)
+  >   `PlaceMentionID` on weather/maps should hold a `PlaceID` but some hold a place mention id
+  >   (`ENTITY_RELATIONSHIP_MAP.md`). A required, closed mention schema would make all three
+  >   visible. Suggested: one own-id key (`MentionID`) on every entity, and link fields named by
+  >   what they hold (`DateID`, `PlaceID`).
+- **Q2 - re-key EventIDs/Sub-eventIDs (Unicode-aware normalisation, raw slug in `event_id`)?**
+  > **Answered 2026-12-06:** OK: one book, dev environment. To do: one deliberate `_SCHEMA` v2
+  > re-key of `deterministic_ids`, old ids kept in `id_aliases`, then re-run the book. This also
+  > settles "events: plan a migration?" from the Wrong-data round (EventID from `chapter_title`,
+  > Sub-eventIDs from the LLM paragraph range).
+- **Q3 - records with a malformed primary key.**
+  > **Answered 2026-12-06:** yes, audit; the owner's concern is the original cause.
+  > - **Cause found (code read, 2026-12-06):** no current writer creates a NEW record with a
+  >   malformed key (every one mints with `new_ulid()` or a hashed deterministic ULID). They come
+  >   from paths that COPY a key instead of minting one:
+  >   1. records written before server-side minting (HIGH#7a), when `PlaceID` reused the LLM's
+  >      `PlaceMentionID` and the LLM's own PersonID/GroupID/EquipmentID were trusted; the
+  >      keep-existing merge paths still carry them forward unchecked
+  >      (`people._merge_with_identity`, `people.py:707` set a PersonID only when it is missing,
+  >      not when it is malformed);
+  >   2. keys copied from another field: `reclassify_military_units.transform_place_to_group`
+  >      (`GroupID = PlaceID`, or `""`), `bibliography_resolver._narrative_note`
+  >      (`NarrativeNoteID = BibliographyID`);
+  >   3. 8-character id fragments taken from file names: `entity_index._name_and_id_from_file`
+  >      accepts `_[ULID chars]{8,26}$`, and new files are named with the last 8 characters of the
+  >      ULID, so a record without an id in its content is indexed under a fragment, which then
+  >      flows into references (and through `dedup/merge` id replacement, possibly into a key);
+  >   4. map ids from file stems (`map_registration.py:59`, `external_maps.py:448`).
+  > - Until 1f0cdcf4 the write guard replaced a malformed key with a RANDOM ULID on every rewrite,
+  >   which hid all four and orphaned whatever referenced the old value.
+  > - **Proposed fix:** validate with `ULID_REGEX` at each copy point (mint, or refuse and alert);
+  >   `_name_and_id_from_file` returns no id for a fragment (alert); then the audit (list every
+  >   record whose key fails the regex, per entity, with file name and value) and a re-key that
+  >   rewrites every reference (`dedup/merge._replace_id_in_obj`). The audit needs the dev S3 data
+  >   (not available locally; no AWS credentials in this session).
+- **Q4 - dates mentions stored with `MentionID` instead of `DateMentionID` (batch path): rename?**
+  > Pending Q1 (owner 2026-12-06: "answer Q1, then decide"). What it affects: images and
+  > equipment find a date's mention by its `DateMentionID` (`images._date_links`,
+  > `equipment._link_date_to_mention`), so a dates mention stored under `MentionID` cannot be
+  > linked by them. Renaming repairs those links; nothing reads a dates mention by `MentionID`.
+  > If Q1 goes to "one `MentionID` key everywhere", the rename goes the other way (every dates
+  > mention `DateMentionID` -> `MentionID`, and the readers change).
+
+### Grok answers and re-asks
+
+- **Q5 - title memberships: re-ask a NO/UNKNOWN answer after some time?** (was Provenance Q2)
+  > **Explanation (2026-12-06):** a person's title implies memberships ("Senator X" -> Senate).
+  > Each one is born `date_verified: false`, and the opt-in check (`title_memberships.
+  > validate_membership_dates`, from `enrich_biographies`) asks Grok "Was X a member of G in
+  > <source year>? YES/NO/UNKNOWN".
+  > - Before 2026-12-05 nothing was recorded for NO/UNKNOWN, so every run asked again: free while
+  >   Grok's response cache held the answer (90 days), then paid again for the same answer.
+  > - Since d0871786 every answer is stored on the affiliation (`checked_at`, `check_answer`, model,
+  >   RequestID) and an answered one is never asked again. A YES verifies it; NO/UNKNOWN leaves it
+  >   unverified for good.
+  > - The question: should NO/UNKNOWN be asked again later (e.g. after `recheck_days`, or when the
+  >   model changes), since UNKNOWN is "Grok didn't know" rather than "false"? Cost: one small
+  >   call per unverified membership per interval.
+- **Q6 - batch answers xAI did not return** (`batch_api.align_by_request_id`): Phase 1/2 retry
+  only the missing requests live; Phase 3 uses none of an unmatched round and asks the whole set
+  again next round (paid again). Resubmit only requests without a proven answer?
+- **Q7 - places: make geocoding request-bound** so Grok echoes a RequestID and the client verifies
+  it (today none is stored for places)?
+
+### Review queue and statuses
+
+- **Q8 - find_recheck:** a find whose kept page is lost gets `needs_review` and an alert. Also put
+  it in the review queue?
+- **Q9 - exact_download:** a gated NARA record over the scan limit is released by copying the file
+  by hand. Build an approval item for it?
+- **Q10 - NARA `nara_query_invalid`:** a query NARA rejects with 400 is cached as invalid and never
+  asked again; the citation is not recorded as not found. List these citations for review too
+  (today only the counted alert shows them)?
+- **Q11 - unreadable NARA pull-list row** (`nara_pull_list.py`): shows as "needed" with the note
+  "UNREADABLE pull# row - status unknown". Give it its own status (`unreadable`)?
+- **Q12 - fetch_review:** a find with no kept page is refused (counted alert) and stays approved.
+  A terminal status for it?
+- **Q13 - Phase 2 photo URLs:** do Wikipedia/Grokipedia images that Phase 2 attaches to people,
+  groups and equipment go to the URL-review queue? (details: "Step: photos from Phase 2")
+- **Q14 - Wikipedia/Grokipedia images that are not the person** (or show the unit in another war):
+  what should happen? (details: "Wikipedia / Grokipedia images on people and units")
+
+### Failure handling
+
+- **Q15 - exit 84 (`EXIT_CONFIG`):** a Phase 2/3 run whose config forbids Grok calls is held until
+  `scripts/resume_book.py <book>`. Keep holding for a person, or retry automatically once the
+  config is fixed?
+- **Q16 - `bibliography_resolve` where every item errors:** the step still reports `status=ok` (the
+  error count is in it, and a high rate alerts). Fail the step instead?
+- **Q17 - NOAA circuit breaker** (`noaa_weather.BREAKER_AFTER = 5`): 5 failures in a row stop NOAA for
+  the run; a 401/403 stops it at once. Is 5 right?
+- **Q18 - Wikimedia 403:** read as a host-wide block: back off `BLOCK_BACKOFF_SECONDS` and alert. Back
+  off, or stop the run?
+
+### Data values and licences
+
+- **Q19 - France's wartime copyright extensions** are not modelled (noted on the France row of
+  `config/copyright_jurisdictions.yaml`). Model them?
+- **Q20 - date-only values:** `normalized_datetime` ends in `Z` only for a Zulu/GMT/UTC source
+  time; should the date-only `T00:00:00Z` placeholder lose its `Z` (changes stored values)?
+- **Q21 - `logs/processing_summary.json`:** its writer is removed but the file is still tracked in
+  git. `git rm` it?
+- **Q22 - Wikipedia images with an unresolved Commons licence** are omitted and retried only when
+  the article is looked up again. Add a `wikipedia_image_pending` field (schema bump) so the image
+  is retried by itself?
+- **Q23 - recall_gap surname rule:** a surname matches only as the last token or before a
+  connector (of/de/van/von). Add `du`, `der`, `la`, `y`?
+- **Q24 - government works:** project policy treats a work by any government or its forces as
+  public domain. Keep it, or limit it to US federal works plus governments whose term has run out
+  (e.g. UK Crown works published 50+ years ago)? (asked 2026-12-04, no answer recorded)
+
+### Code to retire
+
+- **Q25 - `map_features` (was D23):** retire the GeoJSON placement model and
+  `map_registration`? Suggested: retire. May already be settled by the 2026-12-03 map-interiors
+  decision (`map_features.enabled: true` on dev); confirm.
 
 ---
 
@@ -349,9 +496,7 @@ Second comprehensive review of the Phase 3 import closure (231 files, ~100k line
   >   or its forces is treated as public domain. Legally that's true for US federal works.
   >   Other governments often keep copyright: UK Crown copyright, for example, lasts 50 years
   >   from publication. So most 1940s–60s British official works are public domain now anyway,
-  >   but not all. **Question:** keep the policy as written, or limit it to US federal works
-  >   plus governments whose term has run out (such as UK Crown works published 50+ years
-  >   ago)?
+  >   but not all. (Open question Q24 at the top of this file.)
   >
   > **Design, from your steering:**
   >
@@ -1041,17 +1186,17 @@ answered yet):**
 `tests/unit/test_wlG*_*.py`); not yet validated on a run. Notes:
 - copyright_calculator: the conservative rule was already in code (missing country -> `unknown`,
   never USA; a foreign work is US-public-domain only when the URAA US term has also expired);
-  `status_for` no longer defaults the country to USA. **Answer (proposed default, owner to confirm):**
-  France's wartime extensions are not modelled (noted on the France row of
-  `config/copyright_jurisdictions.yaml`); should they be?
+  `status_for` no longer defaults the country to USA. France's wartime extensions are not modelled
+  (open question Q19 at the top).
 - read_map_features: uses `cache/api`, the cache the map pipeline (`map_link_source`) reads, so the
   script and the pipeline share answers (the TODO assumed `cache/grok_cache`).
 - dates: the dead `extract_dates` path is deleted. `normalized_datetime` now ends in `Z` only for a
-  Zulu/GMT/UTC source time; stored records keep their old `Z` (mixed until regenerated). Question:
-  should the date-only `T00:00:00Z` placeholder lose its `Z` (changes stored values)?
+  Zulu/GMT/UTC source time; stored records keep their old `Z` (mixed until regenerated). (open
+  question Q20 at the top).
 - events: EventID (from `chapter_title`) and Sub-eventIDs (LLM paragraph range) are NOT re-derived:
-  changing them re-keys ingested data. Question: plan a migration? `_write_processing_summary` is
-  removed (it wrote `logs/processing_summary.json`, still tracked in git: `git rm` it?).
+  changing them re-keys ingested data (re-key approved 2026-12-06: Q2 at the top).
+  `_write_processing_summary` is removed (it wrote `logs/processing_summary.json`, still tracked in
+  git: Q21 at the top).
 - people: the processed-events registry is shared across books, now keyed `<book>/<file>`
   (`_entity_common.event_registry_key`); legacy bare-name entries are not trusted (each event
   re-processed once, first attempt served from the Grok cache). Follow-up: people_groups and
@@ -1059,10 +1204,10 @@ answered yet):**
 - maps 2.32 / map_features 2.27: a map cut at MAX_FEATURES is stored with `features_truncated`,
   marked read, one counted alert (no endless paid re-reads).
 - Wikipedia images: an unresolved Commons licence keeps the article and omits the image (never
-  "unknown"); the image is retried only when the article is looked up again. Question: add a
-  `wikipedia_image_pending` field (schema bump) so the image is retried by itself?
-- fetch_review: a find with no kept page is refused (counted alert) and stays approved. Question: a
-  terminal status for it?
+  "unknown"); the image is retried only when the article is looked up again. (open question Q22
+  at the top).
+- fetch_review: a find with no kept page is refused (counted alert) and stays approved. (open question Q12 at
+  the top).
 - ghcnd: stations beyond `weather.ghcnd_max_station_km` (default 50) are not used; no-data files are
   listed (sample of 10) each run. The in-memory `_wanted` map is unchanged (bounding it doubles reads).
 - unit_key: a single letter is a Roman numeral only before corps/army/fleet; a German-marked unit
@@ -1268,18 +1413,7 @@ people_groups 2.33, places 2.35, images 2.31 (all additive). Notes:
 - Follow-up: map vision cache eviction uses the client's private key helpers; a public
   `GrokClient.evict_vision` would be cleaner.
 
-**Owner questions (Provenance, 2026-12-05):**
-1. Bibliography mentions: require `MentionID` (and later `EventID`)? That is a BREAKING schema step: it
-   needs a release upgrade and a check that no stored mention lacks `MentionID` (minted since
-   2026-03; S3 not checked).
-2. title_memberships: a NO/UNKNOWN answer is now never re-asked. Add a re-ask interval
-   (e.g. `title_membership.recheck_days`)?
-3. find_recheck: a find whose kept page is lost gets `needs_review` + an alert. Also put it in the
-   review queue?
-4. Places: geocoding is not request-bound, so no RequestID is stored. Make `places` request-bound so
-   Grok echoes and the client verifies one?
-5. exact_download: a gated NARA record over the scan limit is released by copying the file by hand.
-   Build an approval item for it?
+**Owner questions (Provenance, 2026-12-05):** moved to **Open questions** at the top of this file.
 
 **Security**
 
@@ -1341,18 +1475,7 @@ deterministic_ids normalisation (only alerts added). Notes:
   enricher writes a top-level `wikipedia_url` (check against the groups schema);
   `validate_supplemental_urls.py` rewrites supplemental files raw (KNOWN BYPASS in the allow-list).
 
-**Owner questions (ULID / schema, 2026-12-05):**
-1. event_mentions: make `MentionID` + `EventID` required and `additionalProperties: false` with one
-   sub-event key? BREAKING for people, people_groups, places, equipment, dates (uses
-   `DateMentionID`), logistics (`EventMentionID`, nullable EventID), weather: needs rename/upgrade
-   steps and a check of stored records.
-2. deterministic_ids: Unicode-aware normalisation (NFKC + casefold) and the raw slug in `event_id`
-   would re-key EventIDs/Sub-eventIDs (the raw slug: nearly every book). Do it once as a deliberate
-   `_SCHEMA` v2 re-key with id_aliases, or never? Names that normalise to "" today already collide.
-3. Records with a malformed primary key (legacy fragments) are now refused on rewrite. Run an audit
-   of output/ to count them and decide re-key vs exempt?
-4. Dates mentions written by the batch path were stored with `MentionID` instead of `DateMentionID`
-   (accepted: the item had no additionalProperties false). Rename them?
+**Owner questions (ULID / schema, 2026-12-05):** moved to **Open questions** at the top of this file.
 
 **DRY**
 
@@ -1452,36 +1575,7 @@ not yet validated on a run. No cache key changed (no re-fetch, no paid re-ask). 
 - bibliography mentions carry `BookID` (bibliography 2.39); `bibliography_verify` and
   `bibliography_alt_title` are declared not book-bound (a work cited by many books).
 
-**Open owner questions (collected 2026-12-05)** - from the rounds above but not written up as
-questions before. Each says what the code does today; nothing changes until you answer.
-
-1. **recall_gap surname rule:** a surname matches only as the last token or before a connector
-   (of/de/van/von), so "General Patton" no longer resolves to "Patton Hall". Is that connector list
-   right (e.g. add `du`, `der`, `la`, `y`)?
-2. **NOAA circuit breaker** (`src/enrichment/noaa_weather.py` `BREAKER_AFTER = 5`): after 5 NOAA
-   failures in a row (429/5xx/network) the run stops calling NOAA; a 401/403 stops it at once.
-   Is 5 right?
-3. **Wikimedia 403** (`src/utils/wikimedia_client.py`): a 403 is read as a host-wide block, so
-   the client backs off for `BLOCK_BACKOFF_SECONDS` and counts an alert telling you to check the
-   User-Agent/IP standing. Is backing off right, or should a 403 stop the run?
-4. **NARA `nara_query_invalid`** (`bibliography_resolver`): a query NARA rejects with 400 is
-   cached as invalid and never asked again; the citation is NOT recorded as not found. Should these
-   citations also be listed for review (today only the counted alert shows them)?
-5. **Exit 84 (`EXIT_CONFIG`):** a Phase 2/3 run whose configuration forbids Grok calls (credit
-   gating on with no usable `cost.budget_usd`, or an unreadable `/app/config.yaml`) is held for the
-   operator until `scripts/resume_book.py <book>`. Hold for a person (today), or retry
-   automatically once the config is fixed?
-6. **`bibliography_resolve` where every item errors:** the `resolve_summary` line is still
-   `status=ok` (the error count is in it, and `_alert_resolve_anomalies` alerts on a high rate);
-   the step does not fail. Should a run where every item errored fail the step instead?
-7. **Batch results missing from xAI's answer** (`batch_api.align_by_request_id`): in Phases 1/2
-   the missing requests are retried live (only those). In Phase 3, when answers cannot be matched
-   to requests, none is used and the next batch round asks the whole set again (paid again).
-   Should the next round resubmit only the requests without a proven answer?
-8. **Unreadable NARA pull-list row** (`src/enrichment/nara_pull_list.py`): a `pull#` row that is
-   not JSON is never overwritten; the item shows as "needed" with the note "UNREADABLE pull# row -
-   status unknown", and `set_status` refuses it with an alert. Should it show its own status
-   (e.g. `unreadable`) instead of "needed"?
+**Open owner questions (collected 2026-12-05)** moved to **Open questions** at the top of this file.
 
 **Orchestration**
 
@@ -4651,7 +4745,7 @@ Phase 2's open work stays in "1. PHASE 2 - OPEN" below.
 
 #### Step: photos from Phase 2 (image_map_vision, image_person_link, image_place_link) (moved here from Group 10)
 
-- **Owner question - do photo URLs found in Phase 2 go to the URL-review queue?** Photos from the source
+- **Owner question (open, Q13 at the top) - do photo URLs found in Phase 2 go to the URL-review queue?** Photos from the source
   document are part of an approved source, so they are not new finds. Wikipedia and Grokipedia images
   that Phase 2 attaches to people, groups and equipment are web URLs; the 2026-11-17 decision says
   every URL find goes to review. Decide whether those count.
@@ -4659,7 +4753,7 @@ Phase 2's open work stays in "1. PHASE 2 - OPEN" below.
 #### Wikipedia / Grokipedia images on people and units (owner question 2026-11-17)
 
 Owner rule: Wikipedia and Grokipedia images are trusted as a rule (no URL-review queue). Open
-question: what happens when the image is not the person, or shows the unit in another war. Verified
+question (Q14 at the top): what happens when the image is not the person, or shows the unit in another war. Verified
 in code and on live S3 data (`output/people/`, 531 records; `output/people_groups/`, 1,116 records,
 synced to `tmp/phase3-review/imgcheck/`, not committed):
 
@@ -5140,7 +5234,7 @@ Phase 3 on it. It is NOT a duplicate — difflib.SequenceMatcher("roscheid","sch
 - **Merge scripts (was D6-Q):** delete the five archived merge scripts (`scripts/archive/`)? Decided already (D6):
   merge scripts must work against S3 (merge pointers, backups); a local mode only where it is easy. See Group 4
   "Merge scripts: review accuracy and schema compliance".
-- **`map_features` (was D23):** retire it? It is a GeoJSON model of what is drawn inside a map (unit positions,
+- **`map_features` (was D23, open: Q25 at the top):** retire it? It is a GeoJSON model of what is drawn inside a map (unit positions,
   lines) plus a reverse registration of entities onto a map by place and date (`src/extraction/map_registration`);
   no step runs it. The 2026-11-17 decision D1 says maps keep appearance links only, with no placement model.
   Suggested: retire.
