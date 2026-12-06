@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from src.utils.observe import observe
@@ -352,7 +353,18 @@ def entity_target_for(entity_file: Path) -> str:
     return _entity_version("events")
 
 
-def add_event_mention(
+class MentionOutcome(str, Enum):
+    """What ``add_event_mention_outcome`` did with the mention."""
+
+    ADDED = "added"  # merged and saved
+    REPEAT = "repeat"  # the same statement of the same sub-event is already stored
+    SKIPPED = (
+        "skipped"  # a future-schema record: nothing was read for update or written
+    )
+    REFUSED = "refused"  # merged, but the write guard refused the save (it alerted)
+
+
+def add_event_mention_outcome(
     entity_file: Path,
     mention_fields: Union[Dict[str, Any], Callable[[Dict[str, Any]], Dict[str, Any]]],
     *,
@@ -360,22 +372,22 @@ def add_event_mention(
     target: Optional[str] = None,
     before: Optional[Callable[[Dict[str, Any]], None]] = None,
     after: Optional[Callable[[Dict[str, Any]], None]] = None,
-) -> Tuple[Dict[str, Any], bool]:
+) -> Tuple[Dict[str, Any], MentionOutcome]:
     """Add one event mention to an entity file, under the file lock (the ONE mention writer of
-    dates, places, weather and the batch entities).
+    dates, places, weather and the batch entities), and say what happened.
 
     ``mention_fields`` is the mention without its id (or a callable taking the locked record and
     returning it, for a mention built from the record); the id is minted here under ``id_key``
     (``MentionID``; dates keep their stored ``DateMentionID``, a required key of the dates schema).
     The record is read under its own entity's schema contract (``target``, default: the entity
-    that owns the file's directory): a FUTURE-schema record is skipped, an older one merged. The
-    mention is added by the ONE mention rule (``merge_mentions``): the same statement of the same
-    sub-event is a repeat and is not added. ``before(data)`` runs on the record before the merge;
-    ``after(data)`` runs only when the mention was added, before the save.
+    that owns the file's directory): a FUTURE-schema record is skipped (alerted here, as nothing
+    was written), an older one merged. The mention is added by the ONE mention rule
+    (``merge_mentions``): the same statement of the same sub-event is a repeat and is not added.
+    ``before(data)`` runs on the record before the merge; ``after(data)`` runs only when the
+    mention was added, before the save.
 
-    Returns ``(record, added)``: the record as read under the lock (with the mention when added),
-    and whether the mention was added and saved (False: a future-schema record, a repeat, or the
-    write guard refused it).
+    Returns ``(record, outcome)``: the record as read under the lock (with the mention when it
+    was merged) and a ``MentionOutcome``. REFUSED is alerted by the write guard.
     """
     from src.schemas.schema_contract import read_for_update
     from src.utils.file_lock import locked_json
@@ -387,16 +399,57 @@ def add_event_mention(
             data, target or entity_target_for(entity_file), logger, entity_file.name
         )
         if skip:
-            return data, False
+            _said_future_record(entity_file)
+            return data, MentionOutcome.SKIPPED
         if before:
             before(data)
         fields = mention_fields(data) if callable(mention_fields) else mention_fields
         mention = {id_key: new_ulid(), **fields}
         if not merge_mentions(data.setdefault("event_mentions", []), [mention]):
-            return data, False
+            return data, MentionOutcome.REPEAT
         if after:
             after(data)
-        return data, bool(save(data))
+        saved = bool(save(data))
+        return data, MentionOutcome.ADDED if saved else MentionOutcome.REFUSED
+
+
+def _said_future_record(entity_file: Path) -> None:
+    """A mention not written because the record's schema is newer than this code's."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "entity_records",
+        "mention_skipped_future_schema",
+        key=(entity_file.parent.name,),
+        dir=entity_file.parent.name,
+        file=entity_file.name,
+        note="an event mention was not written because the record's schema is NEWER than this "
+        "code, so the entity is not linked to the sub-event: deploy the code that matches the "
+        "data (or fix the record's _schema_version), then re-run the phase",
+    )
+
+
+def add_event_mention(
+    entity_file: Path,
+    mention_fields: Union[Dict[str, Any], Callable[[Dict[str, Any]], Dict[str, Any]]],
+    *,
+    id_key: str = "MentionID",
+    target: Optional[str] = None,
+    before: Optional[Callable[[Dict[str, Any]], None]] = None,
+    after: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """``add_event_mention_outcome`` reduced to ``(record, added)``: whether the mention was
+    added and saved (False: a future-schema record, a repeat, or a write-guard refusal). Callers
+    that must tell those apart use ``add_event_mention_outcome``."""
+    data, outcome = add_event_mention_outcome(
+        entity_file,
+        mention_fields,
+        id_key=id_key,
+        target=target,
+        before=before,
+        after=after,
+    )
+    return data, outcome is MentionOutcome.ADDED
 
 
 def map_mention_identity(m: Dict[str, Any]) -> tuple:

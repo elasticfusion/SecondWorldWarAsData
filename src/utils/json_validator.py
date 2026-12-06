@@ -5,7 +5,8 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from jsonschema import ValidationError, validate
+from jsonschema import ValidationError
+from jsonschema.exceptions import best_match
 
 from src.utils.text_utils import strip_control_chars
 from src.utils.ids import (
@@ -285,12 +286,21 @@ def _run_custom_validators(data: Dict[str, Any], context: str) -> bool:
         return True  # Custom validators not available
 
 
+def _validate_instance(data: Any, schema: Dict[str, Any]) -> None:
+    """``jsonschema.validate`` through the cached validator: raises the same (best-match) error."""
+    from src.schemas.schema_contract import get_validator
+
+    error = best_match(get_validator(schema).iter_errors(data))
+    if error is not None:
+        raise error
+
+
 def _validate_against_schema(
     data: Dict[str, Any], schema: Dict[str, Any], context: str
 ) -> bool:
     """Validate data against JSON schema."""
     try:
-        validate(instance=data, schema=schema)
+        _validate_instance(data, schema)
         return True
     except ValidationError as e:
         path = (
@@ -368,7 +378,7 @@ def validate_directory(
         results["total"] += 1
         try:
             data = json.loads(filepath.read_text(encoding="utf-8"))
-            validate(instance=data, schema=schema)
+            _validate_instance(data, schema)
             results["valid"] += 1
         except (json.JSONDecodeError, ValidationError) as e:
             results["invalid"] += 1

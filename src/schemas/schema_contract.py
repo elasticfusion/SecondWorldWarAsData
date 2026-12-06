@@ -161,14 +161,59 @@ class Forward:
         return f"Forward(status={self.status!r}, detail={self.detail!r})"
 
 
-# entity -> validator. Built once per entity; a race only builds one twice (validators are
-# stateless for iter_errors), so no lock is needed.
-_VALIDATORS: Dict[str, Any] = {}
+# entity -> validator / id(schema dict) -> (schema, validator). Built once; a race only builds one
+# twice (validators are stateless for iter_errors), so no lock is needed. The dict cache keeps a
+# reference to the schema so its id() cannot be reused by another object.
+_VALIDATORS: Dict[Any, Any] = {}
+_DICT_VALIDATORS: Dict[int, Tuple[Any, Any]] = {}
 
 
-def _validator(entity: str) -> Any:
-    """The current schema's validator for ``entity`` (the write guard's schema). ValueError for an
-    entity with no schema: a programming error, never a record outcome."""
+def get_validator(schema_or_entity: Any) -> Any:
+    """The cached jsonschema validator for an ENTITY NAME (the write guard's current schema) or a
+    schema dict. Building one costs ``check_schema`` (1-9 ms), so every per-record / per-item
+    validation uses this instead of ``jsonschema.validate``. To raise what ``validate`` raises, use
+    ``jsonschema.exceptions.best_match(validator.iter_errors(record))``.
+
+    ValueError for an unknown entity (a programming error, never a record outcome);
+    ``jsonschema.SchemaError`` for an invalid schema dict (as ``validate`` raises). A schema dict
+    must not be mutated after its first use here.
+    """
+    if isinstance(schema_or_entity, str):
+        return _entity_validator(schema_or_entity)
+    hit = _DICT_VALIDATORS.get(id(schema_or_entity))
+    if hit is None:
+        from jsonschema.validators import validator_for
+
+        cls = validator_for(schema_or_entity)
+        cls.check_schema(schema_or_entity)
+        hit = (schema_or_entity, cls(schema_or_entity))
+        _DICT_VALIDATORS[id(schema_or_entity)] = hit
+        if len(_DICT_VALIDATORS) > _DICT_CACHE_WARN:
+            _warn_dict_cache_growth()
+    return hit[1]
+
+
+_DICT_CACHE_WARN = 256
+
+
+def _warn_dict_cache_growth() -> None:
+    """A caller that builds a fresh schema dict per call grows the cache without bound (every
+    entry pins its schema). Counted, so it alerts once, then every 25th."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "schema_contract",
+        "dict_validator_cache_large",
+        key=("dict_validators",),
+        size=len(_DICT_VALIDATORS),
+        note=f"More than {_DICT_CACHE_WARN} distinct schema dicts were cached by get_validator: "
+        "a caller builds a new schema dict per call. Build the schema once at module level "
+        "and pass that same object",
+    )
+
+
+def _entity_validator(entity: str) -> Any:
+    """The current schema's validator for ``entity``."""
     if entity not in _VALIDATORS:
         from jsonschema.validators import validator_for
 
@@ -182,6 +227,11 @@ def _validator(entity: str) -> Any:
         schema = load_schema(spec)
         _VALIDATORS[entity] = validator_for(schema)(schema)
     return _VALIDATORS[entity]
+
+
+def _validator(entity: str) -> Any:
+    """Back-compat name for ``get_validator(entity)``."""
+    return _entity_validator(entity)
 
 
 def _safe(name: Any) -> str:

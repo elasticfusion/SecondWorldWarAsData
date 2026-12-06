@@ -1,5 +1,6 @@
 """Strict output schema for groups files (output/people_groups/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
     MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
@@ -114,25 +115,19 @@ GROUPS_OUTPUT_SCHEMA = {
         },
         "openserp_searched": {"type": ["boolean", "null"]},
         "openserp_searched_at": {"type": ["number", "null"]},
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "MentionID": ulid_field(),
-                    "EventID": ulid_field(),
-                    "Event_Name": make_nullable("string"),
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "Sub_event_Name": make_nullable("string"),
-                    "book": make_nullable("string"),
-                    "author": make_nullable("string"),
-                    "series": make_nullable("string"),
-                    "context": make_nullable("string"),
-                    "original_text": make_nullable("string"),
-                    "role_in_event": make_nullable("string"),
-                },
-            },
-        },
+        "event_mentions": event_mentions_field(
+            "MentionID",
+            "EventID",
+            "Event_Name",
+            "Sub_eventID",
+            "Sub_event_Name",
+            "book",
+            "author",
+            "series",
+            "context",
+            "original_text",
+            "role_in_event",
+        ),
         "enrichment_status": enum_field(
             ["enriched", "not_found", "ambiguous"], nullable=True
         ),

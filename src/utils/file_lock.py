@@ -414,67 +414,132 @@ def _report_empty_ids(entity_type: str, filepath: Path, keys: list) -> None:
         )
 
 
-def _repair_primary_key(entity_type: str, data: Dict[str, Any], filepath: Path) -> None:
-    """Mint a fresh ULID for an entity's PRIMARY-KEY field when it is missing / None / empty /
-    not a valid ULID. The PK is the record's own identity (locally generated, never a reference),
-    so this self-heal is lossless and needs no reanalysis — it applies uniformly to EVERY
-    schema-enforced entity via its registry ``required_id``. Reference IDs are untouched.
+def _repair_primary_key(entity_type: str, data: Dict[str, Any], filepath: Path) -> bool:
+    """Settle an entity's PRIMARY-KEY field (registry ``required_id``). True = the write may go on.
+
+    * missing / None / empty: nothing can reference it yet, so a fresh ULID is minted (counted).
+    * a valid ULID: untouched.
+    * a CASE-only difference (valid lower-case ULID): upper-cased, the same id.
+    * anything else (legacy fragment, wrong length, non-string): the write is REFUSED (observe_error
+      naming the record and field). A random replacement would be a valid-looking pointer to
+      nothing: every reference to the old value would dangle. No entity has a deterministic id
+      derivable from the record alone, so none is derived.
     """
     try:
         from src.schemas.entity_registry import ENTITY_REGISTRY
 
         spec = next((s for s in ENTITY_REGISTRY if s.name == entity_type), None)
         if spec is None or not spec.required_id:
-            return
-        pk = spec.required_id
-        val = data.get(pk)
-        if not isinstance(val, str) or not _ULID_RE.match(val):
-            data[pk] = new_ulid()
-            _report_rekey(entity_type, pk, filepath, val, data[pk])
+            return True
+        return _settle_key(entity_type, spec.required_id, data, filepath)
     except Exception as e:  # noqa: BLE001 - best-effort; the schema check still runs
         _repair_failed("primary_key", entity_type, filepath, e)
+        return True
+
+
+def _settle_key(
+    entity_type: str, pk: str, data: Dict[str, Any], filepath: Path
+) -> bool:
+    """The per-value rules of ``_repair_primary_key`` (True = the write may go on)."""
+    val = data.get(pk)
+    if isinstance(val, str) and _ULID_RE.match(val):
+        return True
+    if val is None or val == "":
+        data[pk] = new_ulid()
+        _report_rekey(entity_type, pk, filepath, val, data[pk])
+        return True
+    if isinstance(val, str) and val.isascii() and _ULID_RE.match(val.upper()):
+        # ascii only: str.upper() maps some non-ASCII characters to ASCII letters
+        data[pk] = val.upper()
+        _report_case_fixed(entity_type, pk, filepath)
+        return True
+    _refuse_malformed_key(entity_type, pk, filepath, val)
+    return False
 
 
 def _report_rekey(
     entity_type: str, pk: str, filepath: Path, old: Any, new: str
 ) -> None:
-    """A record got a fresh primary key. A missing/empty one loses nothing; a MALFORMED one may be
-    referenced elsewhere under its old value, so the old and new values are both said.
-    """
-    from src.utils.observe import observe_warn, observe_warn_counted
+    """A record WITHOUT a primary key got a fresh one (its own identity; nothing referenced it)."""
+    from src.utils.observe import observe_warn_counted
 
-    if old in (None, ""):
-        observe_warn_counted(
-            "file_lock",
-            "primary_key_minted",
-            key=(entity_type,),
-            entity=entity_type,
-            field=pk,
-            file=filepath.name,
-            note="A record without its primary key got a fresh ULID (its own identity; nothing "
-            "referenced it). Find why its writer left it out if this repeats",
-        )
-        return
-    from src.utils.observe import observe_error
-
-    # the file name carries the old id too: the name->id indexes now disagree with the record
-    in_name = isinstance(old, str) and bool(old) and old in filepath.stem
-    (observe_error if in_name else observe_warn)(
+    observe_warn_counted(
         "file_lock",
-        "primary_key_rekeyed",
+        "primary_key_minted",
+        key=(entity_type,),
         entity=entity_type,
         field=pk,
         file=filepath.name,
-        old=str(old)[:60],
-        new=new,
-        note="A malformed primary key was replaced. Anything that still holds the OLD value "
-        "points at nothing: search output/ for it and repoint it to the new id"
-        + (
-            "; RENAME this file to carry the new id (its name has the old one)"
-            if in_name
-            else ""
-        ),
+        note="A record without its primary key got a fresh ULID (its own identity; nothing "
+        "referenced it). Find why its writer left it out if this repeats",
     )
+
+
+def _report_case_fixed(entity_type: str, pk: str, filepath: Path) -> None:
+    """A lower-case ULID primary key was upper-cased (counted, so a producer that keeps writing
+    lower-case ids is visible)."""
+    from src.utils.observe import _safe, observe_warn_counted
+
+    observe_warn_counted(
+        "file_lock",
+        "primary_key_case_fixed",
+        key=(entity_type, pk),
+        entity=entity_type,
+        field=pk,
+        file=_safe(filepath.name, 80),
+        note=f"The {pk} string of a {entity_type} record changed case (lower to upper); the "
+        "file name is unchanged. Readers compare ids as exact strings, so a reference that "
+        "still holds the lower-case form no longer matches this record: find the producer "
+        "that writes lower-case ids and make it emit upper-case",
+    )
+
+
+_malformed_alerted: set = set()  # (entity, field) already an observe_error this process
+
+
+def _refuse_malformed_key(entity_type: str, pk: str, filepath: Path, old: Any) -> None:
+    """Refuse a write whose primary key is malformed (and cannot be fixed by case alone).
+
+    The FIRST refusal per (entity, field) per process is an observe_error; later ones are
+    counted warnings (a whole malformed corpus is rewritten, one alert per file would flood).
+    """
+    from src.utils.observe import _safe, observe_error, observe_warn_counted
+
+    name = _safe(filepath.name, 80)
+    logger.error(
+        "BLOCKED %s write (%s): malformed primary key %s",
+        entity_type,
+        name,
+        pk,
+    )
+    _note_refusal(f"malformed primary key {pk}", alerted=True)
+    note = (
+        f"The record was NOT written: its {pk} is not a valid ULID and a new random id "
+        "would orphan every reference to it. It is refused on EVERY rewrite until repaired. "
+        f"List them all: jq -r '.{_safe(pk, 60)}' output/{_safe(entity_type, 60)}/*.json | "
+        "grep -vE '^[0-9A-HJKMNP-TV-Z]{26}$'. Find the real id (search output/ for the old "
+        "value, or the record's source) and set it in the record, or delete the record and "
+        "re-run the step that produced it"
+    )
+    with _file_locks_guard:
+        first = (entity_type, pk) not in _malformed_alerted
+        _malformed_alerted.add((entity_type, pk))
+    fields: Dict[str, Any] = {
+        "entity": entity_type,
+        "field": pk,
+        "file": name,
+        "old": _safe(old, 60),
+    }
+    if first:
+        observe_error("file_lock", "primary_key_malformed", note=note, **fields)
+    else:
+        observe_warn_counted(
+            "file_lock",
+            "primary_key_malformed",
+            key=(entity_type, pk),
+            note=note,
+            **fields,
+        )
 
 
 def _repair_schema_version(
@@ -633,7 +698,8 @@ def _validate_entity(
     # features instead of blocking them. Reference IDs (EventID/Sub_eventID/cross-ref MentionIDs)
     # are deliberately NOT regenerated here (that would orphan the link) — only the entity's own
     # required_id primary key.
-    _repair_primary_key(entity_type, data, filepath)
+    if not _repair_primary_key(entity_type, data, filepath):
+        return _blocked_key(entity_type, record_stats)
     # Treat _schema_version like a ULID: validate + fix. An LLM can hallucinate a version on a
     # freshly-extracted record (never legitimate — the writer stamps the real one), and a version
     # STRICTLY NEWER than this entity's target would hit the "future -> allow AS-IS" branch below
@@ -663,6 +729,13 @@ def _validate_entity(
     return _run_schema_validation(
         data, schema, entity_type, filepath, status, target, record_stats
     )
+
+
+def _blocked_key(entity_type: str, record_stats: bool) -> bool:
+    """The guard's refusal of a malformed primary key (already alerted): record it, say False."""
+    if record_stats:
+        _record_stat(entity_type, "block", "malformed_primary_key", "unknown")
+    return False
 
 
 def _record_stat(
@@ -855,9 +928,14 @@ def _run_schema_validation(
     current constraint (needs_upgrade). Logs only the JSON path + validator keyword (no values).
     """
     import jsonschema
+    from jsonschema.exceptions import best_match
+
+    from src.schemas.schema_contract import get_validator
 
     try:
-        jsonschema.validate(data, schema)
+        error = best_match(get_validator(schema).iter_errors(data))
+        if error is not None:
+            raise error
         # Cross-field consistency jsonschema can't express: bibliography alt_title must be
         # identical at top-level and inside citation (the two copies must never drift).
         if not _bibliography_alt_title_ok(
@@ -959,7 +1037,10 @@ def _handle_schema_validation_error(
 
 
 def write_json_with_lock(
-    filepath: Path, data: Dict[str, Any], entity: Optional[str] = None
+    filepath: Path,
+    data: Dict[str, Any],
+    entity: Optional[str] = None,
+    keep_last_updated: bool = False,
 ) -> bool:
     """Write JSON file with file locking for concurrent access. Returns True if the record was
     written, False if the central guard BLOCKED it (schema-invalid). Callers may gate follow-on
@@ -969,8 +1050,14 @@ def write_json_with_lock(
     path (see ``_stamp_entity``): a known entity dir (or ``*-event.json``) gets its own version;
     a non-record file (index.json, reports, sidecars) is not stamped; only an UNKNOWN location
     falls back to the MIN version across entities. Passing ``entity`` explicitly is still preferred.
+
+    ``keep_last_updated``: a metadata-only rewrite (e.g. a schema-version stamp with no content
+    change) keeps the record's own ``_last_updated``, so change detection downstream (incremental
+    publish / re-embedding) does not see an unchanged record as new.
     """
     from src.schemas import inject_metadata
+
+    prior_updated = data.get("_last_updated") if keep_last_updated else None
 
     # Validate FIRST, on the record's TRUE incoming _schema_version — the version-aware guard
     # (read_record) must see the real version to apply upgrades / allow legitimately-old records.
@@ -987,6 +1074,8 @@ def write_json_with_lock(
         inject_metadata(data, entity=stamp)
     elif not _is_non_entity_file(filepath):
         inject_metadata(data)  # unknown location: prior fallback (minimum version)
+    if prior_updated:
+        data["_last_updated"] = prior_updated
     filepath.parent.mkdir(parents=True, exist_ok=True)
     _check_disk_space(filepath)
     # Under the SAME exclusive lock as locked_json (it took none before, so a write could land in
@@ -1051,11 +1140,15 @@ def guard_parsed_content(name: str, data: Dict[str, Any]) -> bool:
     (alerted, ``_guard_failed``) like the entity guard: a re-parse is local and idempotent, an
     unchecked parse is not recoverable downstream."""
     import jsonschema
+    from jsonschema.exceptions import best_match
 
     try:
         from src.schemas.parsed_output import PARSED_OUTPUT_SCHEMA
+        from src.schemas.schema_contract import get_validator
 
-        jsonschema.validate(data, PARSED_OUTPUT_SCHEMA)
+        error = best_match(get_validator(PARSED_OUTPUT_SCHEMA).iter_errors(data))
+        if error is not None:
+            raise error
     except jsonschema.ValidationError as e:
         loc = "/".join(str(p) for p in e.absolute_path) or "<root>"
         logger.error(

@@ -92,7 +92,7 @@ def test_an_empty_file_is_still_a_new_file(tmp_path):
     "target",
     [
         "src.schemas.entity_registry.load_schema",  # the schema cannot load
-        "jsonschema.validate",  # the validator itself crashes (not a ValidationError)
+        "src.schemas.schema_contract.get_validator",  # the validator itself crashes (not a ValidationError)
     ],
 )
 def test_a_guard_that_cannot_check_refuses_the_write(tmp_path, target):

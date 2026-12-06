@@ -25,7 +25,8 @@ from src.grok_client import (
 )
 from src.utils.deterministic_ids import _normalize_ulid
 from src.utils.entity_records import (
-    add_event_mention,
+    MentionOutcome,
+    add_event_mention_outcome,
     entity_target_for,
     is_record_file,
 )
@@ -560,6 +561,17 @@ def _enrich_mention_from_source(
             mention["DateMentionID"] = date_id_lookup[date_ctx]
 
 
+# The mention id key of each entity's own schema (``event_mentions`` items): dates mint
+# ``DateMentionID`` (a dates mention is that date's own id; ``MentionID`` would be an undeclared
+# extra key), every other batch entity ``MentionID``. Keyed by the entity's id field.
+_MENTION_ID_KEY = {"DateID": "DateMentionID"}
+
+
+def mention_id_key(id_field: str) -> str:
+    """The id key a mention of the entity with this id field carries in its own schema."""
+    return _MENTION_ID_KEY.get(id_field, "MentionID")
+
+
 def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     record: dict,
     entity_file: Path,
@@ -570,8 +582,16 @@ def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-pos
     meta: Dict[str, str],
     source_obj: Optional[dict] = None,
     date_id_lookup: Optional[Dict[str, str]] = None,
-) -> None:
-    """Add event_mention to entity record if not already present (thread-safe)."""
+    *,
+    id_field: str,
+) -> bool:
+    """Add event_mention to entity record if not already present (thread-safe), under the
+    entity's own mention id key (``id_field`` is required: an empty one would write a dates
+    mention under ``MentionID``). True when the mention was added or is already stored (the
+    entity is linked); False when it was NOT written: the write guard refused it, or the record's
+    schema is newer than this code (both alerted)."""
+    if not id_field:
+        raise ValueError("_add_event_mention_batch needs the entity's id_field")
 
     def _fields(data: dict) -> dict:
         fields = {
@@ -588,9 +608,53 @@ def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-pos
             _enrich_mention_from_source(fields, data, source_obj, date_id_lookup)
         return fields
 
-    data, _ = add_event_mention(entity_file, _fields)
+    data, outcome = add_event_mention_outcome(
+        entity_file, _fields, id_key=mention_id_key(id_field)
+    )
     # Update the in-memory record to reflect the change
     record["event_mentions"] = data.get("event_mentions", [])
+    if outcome is MentionOutcome.REFUSED:
+        observe_warn_counted(
+            "batch_parallel",
+            "mention_refused",
+            key=(entity_file.parent.name,),
+            note="the write guard refused an event mention, so the entity is not linked to the "
+            "sub-event; see the schema_guard alert for the file, fix the record, re-run Phase 2",
+            dir=entity_file.parent.name,
+            file=entity_file.name,
+            book=meta.get("book", ""),
+        )
+    # SKIPPED (future-schema record) is alerted by add_event_mention_outcome
+    return outcome in (MentionOutcome.ADDED, MentionOutcome.REPEAT)
+
+
+def _mention_stored(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    record: dict,
+    entity_file: Path,
+    obj: dict,
+    where: Tuple[str, str, str, str],
+    meta: dict,
+    id_field: str,
+    date_id_lookup: Optional[Dict[str, str]],
+) -> bool:
+    """Add the entity's event mention when it has an event to point at (``where`` is the
+    sub-event id and name, then the event id and name). False when the mention was not written
+    (refused by the write guard, or a future-schema record; both alerted)."""
+    seid, se_name, event_id, event_name = where
+    if not (id_field and seid and event_id):
+        return True
+    return _add_event_mention_batch(
+        record,
+        entity_file,
+        seid,
+        se_name,
+        event_id,
+        event_name,
+        meta,
+        source_obj=obj,
+        date_id_lookup=date_id_lookup,
+        id_field=id_field,
+    )
 
 
 def _process_entity_obj(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -625,18 +689,16 @@ def _process_entity_obj(  # pylint: disable=too-many-arguments,too-many-position
     if entity_file is None:
         return False
 
-    if id_field and seid and event_id:
-        _add_event_mention_batch(
-            record,
-            entity_file,
-            seid,
-            se_name,
-            event_id,
-            event_name,
-            meta,
-            source_obj=obj,
-            date_id_lookup=date_id_lookup,
-        )
+    if not _mention_stored(
+        record,
+        entity_file,
+        obj,
+        (seid, se_name, event_id, event_name),
+        meta,
+        id_field,
+        date_id_lookup,
+    ):
+        return False  # not written (alerted): not counted, not linked to the sub-event
 
     # Phase-2 enrichment hook (people, places, units): the record is now FINALIZED on the batch
     # apply path. _batch_extract passes a collector here and enriches once the index lock is

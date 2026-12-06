@@ -27,7 +27,7 @@ def _images(tmp_path, n=3):
     d.mkdir()
     for i in range(n):
         (d / f"img{i}.json").write_text(
-            json.dumps({"url": f"u{i}", "ImageID": f"i{i}"})
+            json.dumps({"url": f"u{i}", "ImageID": f"01JD{i:022d}"})
         )
     (d / "index.json").write_text("{}")
     return d

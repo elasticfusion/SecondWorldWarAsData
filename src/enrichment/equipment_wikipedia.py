@@ -110,7 +110,12 @@ def _apply_equipment_wikipedia(rec, result):
 
     rec["wikipedia_checked_at"] = utc_today_iso()
     if result:
-        rec["wikipedia_url"] = result["wikipedia_url"]
+        # The equipment schema has no top-level wikipedia_url (additionalProperties false would
+        # refuse the write): the article URL lives in external_data.
+        external = rec.get("external_data")
+        if not isinstance(external, dict):
+            external = rec["external_data"] = {}
+        external["wikipedia_url"] = result["wikipedia_url"]
         rec["wikipedia_extract"] = result["extract"][:500]
         add_wikipedia_image(rec, result)  # once: a re-run adds no second copy
         rec["enrichment_status"] = "enriched"

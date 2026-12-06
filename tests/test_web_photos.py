@@ -17,7 +17,7 @@ from src.utils.html_safety import strip_active_content
 
 PAGE = "https://example.org/shermans"
 SUBJECT = wp.Subject(
-    entity_key="equipment#01HEQUIPMENT0000000000000",
+    entity_key="equipment#01HEQPMNT00000000000000000",
     text_context="Photo of M4 Sherman WWII",
     subject="M4 Sherman (tank, United States)",
     what_counts="the M4 Sherman - a WWII photograph of it or a preserved example",
@@ -609,10 +609,10 @@ def test_equipment_photos_come_from_the_image_search(monkeypatch):
     )  # never a web search
     monkeypatch.setattr(wp, "find_photos", find)
     monkeypatch.setattr(oe, "_entity_caps", lambda i=None, w=None: (3, 3))
-    data = {"EquipmentID": "01HEQUIPMENT0000000000000", "common_name": "M4 Sherman"}
+    data = {"EquipmentID": "01HEQPMNT00000000000000000", "common_name": "M4 Sherman"}
     assert oe.enrich_one_equipment(data, "http://serp", object()) is True
     assert data["images"][0]["vision_verified"] is True
-    assert seen["subject"].entity_key == "equipment#01HEQUIPMENT0000000000000"
+    assert seen["subject"].entity_key == "equipment#01HEQPMNT00000000000000000"
 
 
 def test_equipment_without_an_id_is_not_photo_searched(monkeypatch, caplog):
@@ -811,7 +811,7 @@ def test_the_retract_script_takes_a_photo_off_a_record(tmp_path):
     d.mkdir(parents=True)
     f = d / "M4_Sherman.json"
     rec = {
-        "EquipmentID": "01HEQUIPMENT0000000000000",
+        "EquipmentID": "01HEQPMNT00000000000000000",
         "common_name": "M4 Sherman",
         "images": [
             {"url": "https://img.example.org/s.png", "sha256": "sha256:" + "a" * 64}
@@ -831,7 +831,7 @@ def test_the_retract_script_takes_a_photo_off_a_record(tmp_path):
     assert retract_photo.main(args) == 0
     assert _json.loads(f.read_text())["images"] == []
     decided = wp.decision_for(
-        "https://img.example.org/s.png", "equipment#01HEQUIPMENT0000000000000"
+        "https://img.example.org/s.png", "equipment#01HEQPMNT00000000000000000"
     )
     assert decided["verdict"] == "retracted" and decided["reason"] == "M3 Lee"
     assert retract_photo.main(args) == 1  # nothing left to retract

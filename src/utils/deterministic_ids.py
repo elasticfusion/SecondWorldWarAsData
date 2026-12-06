@@ -22,7 +22,7 @@ import re
 from typing import Optional
 
 import ulid
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,40 @@ def _normalize(text: Optional[str]) -> str:
     return " ".join(cleaned.split())
 
 
+_EMPTY_NORM_DEFAULT_NOTE = (
+    "a non-empty {field} normalised to '' (no [0-9a-z] characters), so every such {field} under "
+    "the same parent gets the SAME id; give it a Latin/ASCII label (the derivation is unchanged "
+    "so stored ids stay stable)"
+)
+# a book slug is immutable, so "give it a Latin label" is not actionable for books
+_EMPTY_NORM_NOTES = {
+    "book": (
+        "a non-Latin book slug gives an empty normalised part: owner decision (see TODO "
+        "ULID/schema owner question on Unicode-aware ids)"
+    ),
+}
+
+
+def _normalize_checked(text: Optional[str], field: str) -> str:
+    """``_normalize`` plus a collision-risk alert: a non-empty input that normalises to "" (e.g. an
+    all-non-Latin name, since only [0-9a-z] survive) shares its id with every other such input.
+    The derivation is NOT changed (that would re-key stored ids); this only makes it visible.
+    """
+    norm = _normalize(text)
+    if not norm and text and str(text).strip():
+        observe_warn_counted(
+            "ids",
+            "normalize_empty",
+            key=(field,),
+            note=_EMPTY_NORM_NOTES.get(field, _EMPTY_NORM_DEFAULT_NOTE).format(
+                field=field
+            ),
+            field=field,
+            sample=str(text)[:40],
+        )
+    return norm
+
+
 def _ulid_from_key(key: str) -> str:
     """Mint a deterministic, schema-valid ULID string from an identity key (first 128 bits of its
     sha256 digest)."""
@@ -50,7 +84,7 @@ def equipment_stub_id(name: Optional[str]) -> Optional[str]:
     """Deterministic EquipmentID of a related-equipment stub, from the normalised name; ``None``
     when the name has no letters or digits (the caller mints a random id). The ``v1`` here is part
     of the stored identity of existing stubs and is independent of ``_SCHEMA``."""
-    norm = _normalize(name)
+    norm = _normalize_checked(name, "equipment_name")
     return _ulid_from_key(f"equipment-stub|v1|{norm}") if norm else None
 
 
@@ -61,7 +95,13 @@ def event_id(book: Optional[str], chapter: Optional[str], section: str = "full")
     ``section`` defaults to ``"full"``). Derived from ``book`` + ``chapter`` + ``section`` only.
     """
     key = "|".join(
-        ["event", _SCHEMA, _normalize(book), _normalize(chapter), _normalize(section)]
+        [
+            "event",
+            _SCHEMA,
+            _normalize_checked(book, "book"),
+            _normalize_checked(chapter, "chapter"),
+            _normalize_checked(section, "section"),
+        ]
     )
     return _ulid_from_key(key)
 
@@ -81,7 +121,7 @@ def sub_event_id(
     if para_start is not None or para_end is not None:
         locator = f"p{para_start}-{para_end}"
     elif name:
-        locator = f"n:{_normalize(name)}"
+        locator = f"n:{_normalize_checked(name, 'sub_event_name')}"
     else:
         raise ValueError("sub_event_id requires a paragraph range or a name")
     return _ulid_from_key("|".join(["subevent", _SCHEMA, parent_event_id, locator]))
@@ -155,6 +195,23 @@ def reconcile_echoed_keys(known_ids, keyed: dict, entity: str) -> dict:
         if not known or not isinstance(keyed, dict):
             return keyed
         reconciled, exact, recovered = _reconcile_known_against_keyed(known, keyed)
+        # response keys no known id consumed (a known id missing from the response is normal:
+        # the model may omit units with nothing to report, so it is never alerted)
+        unmatched = max(len(keyed) - exact - recovered, 0)
+        if unmatched:
+            observe_warn_counted(
+                "xref",
+                "echoed_keys_unmatched",
+                key=(entity,),
+                note=(
+                    "the model returned keys that match no known id (or match ambiguously); that "
+                    "data is dropped. Check the prompt/response for this entity and re-run"
+                ),
+                entity=entity,
+                unmatched=unmatched,
+                response_keys=len(keyed),
+                known=len(known),
+            )
         if recovered:
             observe(
                 "xref",
@@ -166,7 +223,18 @@ def reconcile_echoed_keys(known_ids, keyed: dict, entity: str) -> dict:
                 known=len(known),
             )
         return reconciled or keyed
-    except Exception:  # noqa: BLE001 - reconciliation must never break extraction
+    except (
+        Exception
+    ) as exc:  # noqa: BLE001 - reconciliation must never break extraction
+        observe_warn_counted(
+            "xref",
+            "echoed_keys_error",
+            key=(entity, type(exc).__name__),
+            note="reconcile_echoed_keys failed and returned the keys unchanged; fix the cause "
+            "(see error) or this entity loses data for echoed-key mismatches",
+            entity=entity,
+            error=str(exc)[:200],
+        )
         return keyed
 
 
@@ -211,7 +279,7 @@ def fetch_event_id(*parts: object) -> str:
     return _ulid_from_key(json.dumps(["fetchevent", _SCHEMA, *(str(p) for p in parts)]))
 
 
-def map_feature_id(map_id: str, kind: str, label: object, tile: object = "") -> str:
+def map_feature_id(map_id: str, kind: str, label: object) -> str:
     """Deterministic ``MapFeatureID`` / ``FeatureID`` (ULID) of one feature of one map: the same
     map read again names the same feature the same way (D23)."""
     import json

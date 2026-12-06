@@ -49,6 +49,8 @@ EXPECTED = {
     "bibliography": ("2.40", "78c776f41a7e2e02"),
     "images": ("2.31", "d9ccbe6c647f3d82"),
     "source_section": ("2.27", "3cbc15acff5a162b"),
+    "supplemental": ("2.26", "5983322699c39068"),
+    "narrative_notes": ("2.26", "b6728c042f9c3f4f"),
 }
 
 

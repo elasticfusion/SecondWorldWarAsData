@@ -83,6 +83,8 @@ _HISTORY: Dict[str, List[str]] = {
     ],
     "images": ["2.24", "2.25", "2.26", "2.27", "2.28", "2.29", "2.30", "2.31"],
     "source_section": ["2.24", "2.25", "2.26", "2.27"],
+    "supplemental": ["2.24", "2.25", "2.26"],
+    "narrative_notes": ["2.24", "2.25", "2.26"],
 }
 
 # (entity, from, to) of the steps that are NOT forward-compatible. None so far.

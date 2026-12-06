@@ -626,7 +626,7 @@ def _save_enriched_data(
     from src.utils.file_lock import write_json_with_lock
 
     try:
-        if not write_json_with_lock(supplemental_file, data):
+        if not write_json_with_lock(supplemental_file, data, entity="supplemental"):
             observe_error(
                 "supplemental",
                 "enrichment_write_blocked",

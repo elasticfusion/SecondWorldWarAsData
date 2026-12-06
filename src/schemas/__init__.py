@@ -59,6 +59,8 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "bibliography": "2.40",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID; 2.40 mention SourceSectionID/nullable Sub-eventID, download scans
     "images": "2.31",  # 2.31 copyright_date
     "source_section": "2.27",
+    "supplemental": "2.26",  # registered 2026-12-05 at the version the fallback stamped
+    "narrative_notes": "2.26",  # registered 2026-12-05 at the version the fallback stamped
 }
 
 
@@ -201,41 +203,6 @@ def url_field(nullable: bool = False):
     return {"type": "string", "pattern": URL_PATTERN}
 
 
-# Event mentions array — shared across many entity types
-EVENT_MENTIONS_SCHEMA = {
-    "type": ["array", "null"],
-    "items": {
-        "type": "object",
-        "properties": {
-            "EventID": ulid_field(),
-            # Nullable: a mention may be DOWN-BOUND to event level (Sub_eventID blanked) when a
-            # stale sub-event ref is repaired against re-extracted events — the valid EventID is
-            # kept, the unresolvable Sub_eventID becomes null (mirrors the per-entity inline
-            # event_mention schemas, which already allow null here). ONE spelling in every
-            # entity's event_mentions: ``Sub_eventID`` (people 2.31 / weather 2.29 renamed the
-            # old ``Sub-eventID``; version_steps.rename_mention_sub_event brings stored ones).
-            "Sub_eventID": ulid_field(nullable=True),
-            "book": {"type": ["string", "null"]},
-            "chapter": {"type": ["string", "null"]},
-            # Fields the extractors actually emit on a mention (previously accepted only
-            # because this object has no additionalProperties:false — now declared so the
-            # schema describes reality and the fingerprint guard tracks them). All nullable.
-            "MentionID": ulid_field(nullable=True),
-            "Event_Name": {"type": ["string", "null"]},
-            "Sub-event_Name": {"type": ["string", "null"]},
-            "Sub_event_Name": {"type": ["string", "null"]},
-            "author": {"type": ["string", "null"]},
-            "series": {"type": ["string", "null"]},
-            "date": {"type": ["string", "null"]},
-            "DateMentionID": {"type": ["string", "null"]},
-            "position_at_event": {"type": ["string", "null"]},
-            "life_event": {"type": ["string", "null"]},
-            "original_text": {"type": ["string", "null"]},
-        },
-    },
-}
-
-
 # What a map shows (Grok vision), linked to the entity records it names (D23, owner 2026-12-01).
 MAP_FEATURE_KINDS = [
     "place",
@@ -284,3 +251,7 @@ MAP_MENTION_ITEM = {
     },
 }
 MAP_MENTIONS_FIELD = {"type": ["array", "null"], "items": MAP_MENTION_ITEM}
+
+# The people ``event_mentions`` schema now lives with the other mention builders. Imported last: _common
+# needs the field helpers above, and this name stays importable from ``src.schemas``.
+from src.schemas._common import EVENT_MENTIONS_SCHEMA  # noqa: E402,F401

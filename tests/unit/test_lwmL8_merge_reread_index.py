@@ -82,7 +82,7 @@ def test_a_merged_place_is_rebased_on_image_content_location(tmp_path):
     old, new, image = (
         "01HX0000000000000000000ABC",
         "01HX0000000000000000000NEW",
-        "01HX00000000000000000XYZ0",
+        "01HX00000000000000000XYZ00",
     )
     img = tmp_path / "images" / "i.json"
     img.parent.mkdir()

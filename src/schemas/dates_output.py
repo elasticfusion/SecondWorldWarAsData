@@ -1,5 +1,6 @@
 """Strict output schema for dates files (output/dates/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
     MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
@@ -54,20 +55,14 @@ DATES_OUTPUT_SCHEMA = {
         "summary_mention_count": {"type": ["integer", "null"]},
         "summary_mentions_hash": make_nullable("string"),
         "mention_count": {"type": ["integer", "null"]},
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "DateMentionID": ulid_field(),
-                    "EventID": ulid_field(),
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "book": make_nullable("string"),
-                    "chapter": make_nullable("string"),
-                    "time_start": make_nullable("string"),
-                    "original_text": make_nullable("string"),
-                },
-            },
-        },
+        "event_mentions": event_mentions_field(
+            "EventID",
+            "Sub_eventID",
+            "book",
+            "chapter",
+            "original_text",
+            DateMentionID=ulid_field(),
+            time_start=make_nullable("string"),
+        ),
     },
 }

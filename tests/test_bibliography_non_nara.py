@@ -275,7 +275,7 @@ def test_not_citation_relocates_to_narrative_notes(tmp_path, monkeypatch):
     f.write_text(
         json.dumps(
             {
-                "BibliographyID": "01NOTE",
+                "BibliographyID": "01JD0000000000000000000NTE",
                 "title": "Unknown",
                 "alt_title": "An American heavy tank did not reach the theater until 1945",
                 "search_status": "not_citation",
@@ -318,7 +318,7 @@ def test_relocate_narrative_moves_s3_object_to_archive(tmp_path, monkeypatch):
     f.write_text(
         json.dumps(
             {
-                "BibliographyID": "01N",
+                "BibliographyID": "01JD0000000000000000000N00",
                 "search_status": "not_citation",
                 "mentions": [
                     {
@@ -366,7 +366,7 @@ def test_relocate_narrative_aborts_if_note_write_unconfirmed(tmp_path, monkeypat
     f.write_text(
         json.dumps(
             {
-                "BibliographyID": "01N",
+                "BibliographyID": "01JD0000000000000000000N00",
                 "mentions": [{"verbatim_reference": "x", "book": "B", "chapter": "c"}],
             }
         )
@@ -396,7 +396,7 @@ def test_relocate_narrative_cleans_sibling_shards(tmp_path, monkeypatch):
     f.write_text(
         json.dumps(
             {
-                "BibliographyID": "01N",
+                "BibliographyID": "01JD0000000000000000000N00",
                 "mentions": [{"verbatim_reference": "x", "book": "B", "chapter": "c"}],
             }
         )
@@ -439,7 +439,7 @@ def test_relocate_narrative_noop_s3_without_bucket(tmp_path, monkeypatch):
     f.write_text(
         json.dumps(
             {
-                "BibliographyID": "01N",
+                "BibliographyID": "01JD0000000000000000000N00",
                 "mentions": [{"verbatim_reference": "x", "book": "B", "chapter": "c"}],
             }
         )

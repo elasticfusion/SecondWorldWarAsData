@@ -28,6 +28,7 @@ from src.utils.observe import (
     observe,
     observe_alert,
     observe_error,
+    observe_info,
     observe_warn,
     observe_warn_counted,
     publish_alert,
@@ -6745,25 +6746,11 @@ PHASE_SUFFIXES = {
 }
 
 
-def _dir_all_current(files, entity, needs_migration) -> bool:
-    """True iff EVERY file in ``files`` is already at ``entity``'s current schema version. Fail-safe:
-    an unreadable/unparseable file returns False (so stamping still runs — never skip on doubt).
-    """
-    for f in files:
-        try:
-            if needs_migration(json.loads(f.read_text(encoding="utf-8")), entity):
-                return False
-        except Exception:
-            return False
-    return True
-
-
-def _stamp_entity_dir(p, entity, skip, needs_migration, inject_metadata) -> int:
-    """Stamp every file in entity-dir ``p`` to ``entity``'s current schema version. Per-dir fast-path
-    (skip the whole dir iff ALL files are already current for THIS entity — not a global weather
-    sample). Returns the number stamped. +OBSERV skip/stamped."""
+def _stamp_entity_dir(p, entity, skip) -> int:
+    """Stamp every record in entity-dir ``p`` to ``entity``'s current schema version (see
+    ``_stamp_file``). Returns the number stamped. +OBSERV stamped."""
     # Guard: a dir name that isn't a known entity would make entity_version() fall back to the MIN
-    # version — the exact silent-downgrade bug this function was fixed to prevent. Refuse + log loud
+    # version - the exact silent-downgrade bug this function was fixed to prevent. Refuse + log loud
     # rather than stamp wrong.
     from src.schemas import ENTITY_SCHEMA_VERSIONS
 
@@ -6777,19 +6764,7 @@ def _stamp_entity_dir(p, entity, skip, needs_migration, inject_metadata) -> int:
         )
         return 0
     files = [f for f in p.glob("*.json") if f.name not in skip]
-    if files and _dir_all_current(files, entity, needs_migration):
-        observe(
-            "schema",
-            "stamp_skip",
-            status="ok",
-            entity=entity,
-            already_current=True,
-            n=len(files),
-        )
-        return 0
-    d_updated = 0
-    for f in files:
-        d_updated += _stamp_file(f, needs_migration, inject_metadata, entity)
+    d_updated = sum(_stamp_file(f, entity) for f in files)
     if d_updated:
         observe(
             "schema",
@@ -6802,28 +6777,99 @@ def _stamp_entity_dir(p, entity, skip, needs_migration, inject_metadata) -> int:
     return d_updated
 
 
-def _stamp_file(filepath: Path, needs_migration, inject_metadata, entity=None) -> int:
-    """Stamp a single file if it needs migration. ``entity`` selects the correct per-entity schema
-    version (CRITICAL: without it, needs_migration/inject_metadata fall back to the MIN version
-    (2.24), which re-stamps a higher-versioned record DOWN and leaves it permanently 'needs_upgrade'
-    on the write-guard's lenient path). Returns 1 if stamped, 0 otherwise."""
-    from src.utils.file_lock import atomic_write_json, exclusive_lock
+def _read_json_record(filepath: Path):
+    """The parsed record in ``filepath`` (one json.loads; the caller decides what a bad file means)."""
+    return json.loads(filepath.read_text(encoding="utf-8"))
+
+
+def _same_content(before: dict, after: dict) -> bool:
+    """Whether two versions of a record differ only in their schema metadata."""
+    meta = ("_schema_version", "_last_updated")
+    return {k: v for k, v in before.items() if k not in meta} == {
+        k: v for k, v in after.items() if k not in meta
+    }
+
+
+_NON_DICT_SKIPS: dict = (
+    {}
+)  # entity -> legacy list-shaped records skipped (this process)
+
+
+def _skip_non_dict_record(filepath: Path, entity: str) -> int:
+    """A list-shaped (legacy container) record carries no ``_schema_version`` to stamp: skipped,
+    counted at info level (a supported legacy shape, not an alert). Returns 0."""
+    n = _NON_DICT_SKIPS[entity] = _NON_DICT_SKIPS.get(entity, 0) + 1
+    if n == 1 or n % 25 == 0:  # first and every 25th, with the running count
+        observe_info(
+            "schema",
+            "stamp_skipped_non_dict",
+            entity=entity,
+            file=filepath.name,
+            count=n,
+            note="legacy list-shaped record: nothing to stamp (supported shape, no action needed "
+            "unless the count is unexpected)",
+        )
+    return 0
+
+
+def _stamp_file(filepath: Path, entity: str) -> int:
+    """Bring one record to ``entity``'s current schema version and write it through the guarded
+    writer. Returns 1 if stamped, 0 otherwise.
+
+    * a record already at the current version is NOT rewritten (so its ``_last_updated`` stays);
+    * only a record that validates against its current schema (``bring_forward``) is stamped: an
+      invalid / future / needs-release-upgrade one is left exactly as it is and counted;
+    * the write is ``write_json_with_lock`` (the schema guard), taken under the record's own lock
+      (reentrant) so a concurrent writer's update is not lost between this read and write.
+    """
+    from src.schemas import entity_version
+    from src.schemas.schema_contract import bring_forward
+    from src.utils.file_lock import exclusive_lock, write_json_with_lock
 
     try:
-        # under the record's lock (the same one every writer takes), so a concurrent writer's
-        # update is not lost between this read and write; the write is the shared atomic one
+        current = entity_version(entity)
+        # cheap lock-free pre-read: most records are already current and need no lock or write
+        pre = _read_json_record(filepath)
+        if not isinstance(pre, dict):
+            return _skip_non_dict_record(filepath, entity)
+        if pre.get("_schema_version") == current:
+            return 0
         with exclusive_lock(filepath):
-            data = json.loads(filepath.read_text(encoding="utf-8"))
-            if not needs_migration(data, entity):
+            data = _read_json_record(filepath)
+            if not isinstance(data, dict):
+                return _skip_non_dict_record(filepath, entity)
+            if data.get("_schema_version") == current:
                 return 0
-            inject_metadata(data, entity)
-            atomic_write_json(filepath, data)
+            fwd = bring_forward(data, entity)
+            if not fwd.usable:
+                observe_warn_counted(
+                    "schema",
+                    "stamp_not_usable",
+                    key=(entity, fwd.status),
+                    entity=entity,
+                    file=filepath.name,
+                    forward_status=fwd.status,
+                    detail=fwd.detail,
+                    note="A record was NOT stamped because it does not validate against its current "
+                    "schema (left as it was). Repair it (see detail) or, for needs_release_upgrade/"
+                    "future, run the schema upgrade release",
+                )
+                return 0
+            # a pure version stamp keeps _last_updated; a forward step that reshaped the record
+            # (e.g. a renamed mention key) is a content change and gets today's date
+            if not write_json_with_lock(
+                filepath,
+                fwd.record,
+                entity=entity,
+                keep_last_updated=_same_content(data, fwd.record),
+            ):
+                return 0  # the guard refused: it has already alerted (write_json.update_refused)
         return 1
     except Exception as e:  # noqa: BLE001 - one record: counted, the others are stamped
         observe_warn_counted(
             "schema",
             "stamp_failed",
-            key=(entity or filepath.parent.name,),
+            key=(entity,),
             file=filepath.name,
             error=type(e).__name__,
             note="A record was not stamped with its schema version (left as it was). A "
@@ -6832,33 +6878,42 @@ def _stamp_file(filepath: Path, needs_migration, inject_metadata, entity=None) -
         return 0
 
 
+def _stampable_entity_dirs() -> list:
+    """The entity dirs to stamp: every PHASE23 entity dir (one list, read from the registry at call
+    time) that has a registry schema. One without a schema yet is skipped with a counted note.
+    """
+    from src.schemas import entity_registry as er
+
+    with_schema = {s.name for s in er.ENTITY_REGISTRY}
+    dirs = []
+    for d in er.PHASE23_ENTITY_DIRS:
+        if d in with_schema:
+            dirs.append(d)
+        else:
+            observe_warn_counted(
+                "schema",
+                "stamp_skip_no_schema",
+                key=(d,),
+                entity=d,
+                note="entity dir has no schema in src/schemas/entity_registry, so its records were "
+                "not stamped (no validator to check them). Add its EntitySpec to the registry",
+            )
+    return dirs
+
+
 def _stamp_schema_versions() -> None:
-    """Stamp _schema_version on all output files that need migration.
+    """Stamp _schema_version on every output record that is behind its entity's current version.
 
     Each entity has its OWN target version (src/schemas.ENTITY_SCHEMA_VERSIONS); the directory name
-    IS the entity, so we thread it through so needs_migration/inject_metadata compare+stamp against
-    the RIGHT version. (Previously called with no entity -> MIN version 2.24 -> higher-versioned
-    records re-stamped DOWN + left permanently 'needs_upgrade'; and a single global weather-only
-    fast-path early-returned because weather's version == the min, so higher-versioned dirs were
-    never stamped at all.)"""
-    from src.schemas import SCHEMA_VERSION, inject_metadata, needs_migration
+    IS the entity. Dirs come from the entity registry (PHASE23_ENTITY_DIRS), under this task's
+    WORKDIR output root; only records that validate are stamped (see ``_stamp_file``).
+    """
+    from src.schemas import SCHEMA_VERSION
 
     # No trigger-Lambda disable here (removed 2026-11-25): stamping rewrites only this task's local
     # files (they reach S3 at the later syncs), so the disable protected nothing, while it throttled
     # every pipeline event and, if the task was killed mid-stamp, left the trigger off with no alert.
-    output = Path("/app/output")
-    dirs = [
-        "weather",
-        "people",
-        "people_groups",
-        "places",
-        "equipment",
-        "dates",
-        "casualties",
-        "logistics",
-        "maps",
-        "bibliography",
-    ]
+    output = WORKDIR / "output"
     skip = {
         "index.json",
         "duplicate_report.json",
@@ -6868,16 +6923,15 @@ def _stamp_schema_versions() -> None:
         ".processed_events.json",
     }
     updated = 0
-    for d in dirs:
+    for d in _stampable_entity_dirs():
         p = output / d
-        if not p.exists():
-            continue
-        updated += _stamp_entity_dir(p, d, skip, needs_migration, inject_metadata)
+        if p.exists():
+            updated += _stamp_entity_dir(p, d, skip)
     # Event files -> entity 'events'
     content = output / "content"
     if content.exists():
         for f in content.rglob("*-event.json"):
-            updated += _stamp_file(f, needs_migration, inject_metadata, "events")
+            updated += _stamp_file(f, "events")
     logger.info(
         "Schema migration: stamped %d files (per-entity versions; max v%s)",
         updated,

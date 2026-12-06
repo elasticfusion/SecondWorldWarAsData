@@ -41,13 +41,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-# Reuse the Phase-2 validator wholesale (same repo, same semantics).
-import jsonschema
-
 # Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts._validate_common import Report, run_checks  # noqa: E402
+from src.schemas.schema_contract import get_validator  # noqa: E402
 from scripts.validate_phase2 import (  # noqa: E402
     _entity_files,
     _iter_mentions,
@@ -111,7 +109,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
     # (b) schema + mandatory-field validity of the enriched record.
     if schema is not None:
         for err in sorted(
-            jsonschema.Draft7Validator(schema).iter_errors(rec),
+            get_validator(schema).iter_errors(rec),
             key=lambda x: list(x.path),
         )[:3]:
             loc = "/".join(map(str, err.path)) or "(root)"

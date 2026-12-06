@@ -155,6 +155,7 @@ companion to the per-entity fingerprint pins in `tests/test_schema_fingerprint.p
 | 2026-12-05 | people_groups | 2.32 → 2.33 | `unit_patch` gains optional `vision_input` (the vision check saw a derivative prepared from the stored bytes); the writer now fills its declared provenance fields; top-level optional `_provenance` (source_recheck per-field provenance, as on equipment; it was written but not declared, so such a record failed validation) | ADDITIVE - optional; existing records remain valid; no reprocess |
 | 2026-12-05 | places | 2.34 → 2.35 | optional `geocoded_at`, `geocode_query`, `geocode_model`, `geocode_request_id`, `geocode_osm_type`, `geocode_osm_id`, `geocode_license` (ODbL), `geocode_attribution` | ADDITIVE - optional; existing records remain valid; no reprocess |
 | 2026-12-05 | images | 2.30 → 2.31 | optional `copyright_date` (from the chapter meta, with `license`) | ADDITIVE - optional; existing records remain valid; no reprocess |
+| 2026-12-05 | supplemental, narrative_notes | (new) 2.26 | first registry schemas (`src/schemas/supplemental_output.py`, `narrative_notes_output.py`); supplemental is permissive (reference ids plain nullable strings, so no stored container becomes unwritable); narrative_notes requires `NarrativeNoteID` (ULID) | ADDITIVE for supplemental; narrative_notes records without a ULID `NarrativeNoteID` are now refused on rewrite (writer always sets it) |
 
 
 Earlier changes and changes recorded as bullets (dates where known; all ADDITIVE unless stated):

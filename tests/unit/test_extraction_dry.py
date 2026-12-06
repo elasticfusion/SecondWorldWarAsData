@@ -411,8 +411,8 @@ def test_the_shared_entity_dir_list_lives_in_the_registry():
 
     names = {e.name for e in ENTITY_REGISTRY}
     assert {"people", "places", "dates", "images"} <= set(PHASE23_ENTITY_DIRS)
-    # every dir is a registered entity except the two schema-less stores
-    assert set(PHASE23_ENTITY_DIRS) - names == {"supplemental", "narrative_notes"}
+    # every dir is a registered entity (supplemental / narrative_notes have schemas since 2.26)
+    assert set(PHASE23_ENTITY_DIRS) - names == set()
 
 
 def test_unreadable_section_file_is_said_as_a_provenance_gap(tmp_path):

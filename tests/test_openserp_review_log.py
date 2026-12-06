@@ -70,12 +70,14 @@ def _searching(monkeypatch, outcome):
 def test_a_miss_is_logged_marked_searched_and_moved_past(
     corpus, monkeypatch, outcome, logged
 ):
-    f = _place(corpus, "Bastogne", "P1")
+    f = _place(corpus, "Bastogne", "01JD00000000000000000000P1")
     _searching(monkeypatch, outcome)
     oe.enrich_places_with_openserp(corpus / "places", "http://serp", object())
     assert json.loads(f.read_text())["openserp_searched"] is True
     [rec] = _review(corpus)
-    assert rec["outcome"] == logged and rec["ids"] == {"PlaceID": "P1"}
+    assert rec["outcome"] == logged and rec["ids"] == {
+        "PlaceID": "01JD00000000000000000000P1"
+    }
     assert rec["queries"][0]["query"] == "Bastogne WWII"
     if logged == "rejected":  # the prompt is kept so it can be revised
         assert rec["verdicts"][0]["prompt"] == "PROMPT TEXT"
@@ -85,7 +87,7 @@ def test_a_miss_is_logged_marked_searched_and_moved_past(
 
 
 def test_openserp_unavailable_is_not_a_search(corpus, monkeypatch):
-    f = _place(corpus, "Bastogne", "P1")
+    f = _place(corpus, "Bastogne", "01JD00000000000000000000P1")
     _searching(monkeypatch, ("error", []))
     oe.enrich_places_with_openserp(corpus / "places", "http://serp", object())
     assert "openserp_searched" not in json.loads(f.read_text())
@@ -94,7 +96,7 @@ def test_openserp_unavailable_is_not_a_search(corpus, monkeypatch):
 
 
 def test_a_found_or_nothing_new_result_is_not_logged(corpus, monkeypatch):
-    _place(corpus, "Bastogne", "P1")
+    _place(corpus, "Bastogne", "01JD00000000000000000000P1")
     _searching(monkeypatch, ("results", ["YES"]))
     oe.enrich_places_with_openserp(corpus / "places", "http://serp", object())
     assert _review(corpus) == []

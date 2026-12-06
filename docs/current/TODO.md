@@ -1308,17 +1308,51 @@ people_groups 2.33, places 2.35, images 2.31 (all additive). Notes:
 
 **ULID / schema**
 
-- [ ]  src/ecs_entrypoint.py:6016-6066,5986-6013 - _stamp_schema_versions: hard-coded dir list omits map_features/images/supplemental/narrative_notes; uses /app/output not WORKDIR; bypasses schema guard; stamps version and today's _last_updated without validating; json.loads every record every task - use PHASE23_ENTITY_DIRS; stamp only validating records; keep _last_updated unless content changed; test registry pinning
-- [ ]  src/enrichment/equipment_wikipedia.py:105-117 - writes top-level wikipedia_url which equipment schema (additionalProperties False) refuses; entry point has no caller - delete dead enricher or write external_data.wikipedia_url
-- [ ]  src/extraction/batch_parallel.py:503-533,568-579,src/extraction/dates.py:337,src/schemas/dates_output.py:62 - add_event_mention default id_key MentionID for dates but schema uses DateMentionID; added discarded so refused mention still counted - pass entity id key; count added=False
-- [ ]  src/schemas/__init__.py:205-238,groups_output.py:109-124,places_output.py:237-255,equipment_output.py:282,dates_output.py:57,logistics_output.py:59,weather_output.py:151 - event_mentions defined 7 times with different keys (Sub-eventID vs Sub_eventID), no required EventID/MentionID, no additionalProperties false: mention without EventID passes the write guard - one EVENT_MENTION_ITEM required [MentionID,EventID], additionalProperties false, one sub-event key; version_steps entry (BREAKING for required)
-- [ ]  src/json_schemas.py:107-243 - LLM item schemas do not pattern-check echoed PersonID/PlaceID/DateID/GroupID; drift from output schemas (military_hierarchy, availability enum lacks "local") - ulid_field(nullable=True); shared enum constants
-- [ ]  src/utils/file_lock.py:402-420,423-462,src/extraction/people.py:672,src/utils/file_lock.py:354 - malformed primary key (legacy fragment, lower-case ULID) replaced by random new_ulid(); references point at nothing (fabricated id) - upper-case case-only difference; else refuse write or derive deterministically
-- [ ]  src/utils/deterministic_ids.py:32-38,48-57,60-78,132-157,201 - _normalize keeps [0-9a-z] only: non-Latin sub_event names collapse to "" (same ID); event_id re-normalises slug (case/_/-/. collide) though book_id uses raw slug; reconcile_echoed_keys silent on unmatched and on exception; tile param unused - casefold + NFKC; raw slug in event_id; _SCHEMA bump; observe unmatched
-- [ ]  src/utils/file_lock.py:787,966,src/extraction/events.py:61,people_groups.py:199,casualties.py:656,supplemental.py:896,src/utils/json_validator.py:213,305,399,scripts/validate_phase3.py:107,scripts/read_map_features.py:58,src/utils/file_lock.py:787,966 - jsonschema.validate per write/per item (check_schema 1-9 ms, N per N items); scripts hard-code Draft7Validator - one cached get_validator(schema_or_entity) via schema_contract._validator
-- [ ]  src/utils/entity_registry.py:121,129-152,src/extraction/supplemental_advanced.py:389 - supplemental and narrative_notes in PHASE23_ENTITY_DIRS have no registry schema although UNENFORCED_ENTITIES=[] claims all enforced; supplemental written raw; registry required_id None for events/map_features; no contract module for events/logistics/casualties/maps/map_features/bibliography/images - add schemas; test every PHASE23_ENTITY_DIRS entry has one
-- [ ]  src/schemas/_common.py,groups_output.py:108-124,places_output.py:236-252,json_schemas.py,casualties.py:947-955,events.py - 7-field mention block re-typed inline (people has chapter/date/life_event, dates lacks MentionID/context/author/series, logistics EventMentionID); PEOPLE_GROUP_ITEM_SCHEMA group_name vs GROUPS_OUTPUT_SCHEMA GroupID/name/group_name; CASUALTY_ITEM_SCHEMA top-level DateID/date_string forbidden by - mention_properties(**extra) in _common.py; align item schemas; per-entity model_validate -> writer -> validate test [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
-- [ ]  src/extraction/supplemental_advanced.py:389,src/utils/json_validator.py:243,src/dedup/merge.py:300,scripts/check_raw_writes.sh - raw-write gate at baseline 56 (24 in Phase 3 scope), zero headroom; counts only json.dump(/write_text( and misses os.replace/open(,"w")/write_bytes/put_object; validate_and_write_json(use_lock=False) bypasses guard - add allow-list file with path+reason; extend grep; make guarded the only path
+- [x]  src/ecs_entrypoint.py:6016-6066,5986-6013 - _stamp_schema_versions: hard-coded dir list omits map_features/images/supplemental/narrative_notes; uses /app/output not WORKDIR; bypasses schema guard; stamps version and today's _last_updated without validating; json.loads every record every task - use PHASE23_ENTITY_DIRS; stamp only validating records; keep _last_updated unless content changed; test registry pinning
+- [x]  src/enrichment/equipment_wikipedia.py:105-117 - writes top-level wikipedia_url which equipment schema (additionalProperties False) refuses; entry point has no caller - delete dead enricher or write external_data.wikipedia_url
+- [x]  src/extraction/batch_parallel.py:503-533,568-579,src/extraction/dates.py:337,src/schemas/dates_output.py:62 - add_event_mention default id_key MentionID for dates but schema uses DateMentionID; added discarded so refused mention still counted - pass entity id key; count added=False
+- [x]  src/schemas/__init__.py:205-238,groups_output.py:109-124,places_output.py:237-255,equipment_output.py:282,dates_output.py:57,logistics_output.py:59,weather_output.py:151 - event_mentions defined 7 times with different keys (Sub-eventID vs Sub_eventID), no required EventID/MentionID, no additionalProperties false: mention without EventID passes the write guard - one EVENT_MENTION_ITEM required [MentionID,EventID], additionalProperties false, one sub-event key; version_steps entry (BREAKING for required)
+- [x]  src/json_schemas.py:107-243 - LLM item schemas do not pattern-check echoed PersonID/PlaceID/DateID/GroupID; drift from output schemas (military_hierarchy, availability enum lacks "local") - ulid_field(nullable=True); shared enum constants
+- [x]  src/utils/file_lock.py:402-420,423-462,src/extraction/people.py:672,src/utils/file_lock.py:354 - malformed primary key (legacy fragment, lower-case ULID) replaced by random new_ulid(); references point at nothing (fabricated id) - upper-case case-only difference; else refuse write or derive deterministically
+- [x]  src/utils/deterministic_ids.py:32-38,48-57,60-78,132-157,201 - _normalize keeps [0-9a-z] only: non-Latin sub_event names collapse to "" (same ID); event_id re-normalises slug (case/_/-/. collide) though book_id uses raw slug; reconcile_echoed_keys silent on unmatched and on exception; tile param unused - casefold + NFKC; raw slug in event_id; _SCHEMA bump; observe unmatched
+- [x]  src/utils/file_lock.py:787,966,src/extraction/events.py:61,people_groups.py:199,casualties.py:656,supplemental.py:896,src/utils/json_validator.py:213,305,399,scripts/validate_phase3.py:107,scripts/read_map_features.py:58,src/utils/file_lock.py:787,966 - jsonschema.validate per write/per item (check_schema 1-9 ms, N per N items); scripts hard-code Draft7Validator - one cached get_validator(schema_or_entity) via schema_contract._validator
+- [x]  src/utils/entity_registry.py:121,129-152,src/extraction/supplemental_advanced.py:389 - supplemental and narrative_notes in PHASE23_ENTITY_DIRS have no registry schema although UNENFORCED_ENTITIES=[] claims all enforced; supplemental written raw; registry required_id None for events/map_features; no contract module for events/logistics/casualties/maps/map_features/bibliography/images - add schemas; test every PHASE23_ENTITY_DIRS entry has one
+- [x]  src/schemas/_common.py,groups_output.py:108-124,places_output.py:236-252,json_schemas.py,casualties.py:947-955,events.py - 7-field mention block re-typed inline (people has chapter/date/life_event, dates lacks MentionID/context/author/series, logistics EventMentionID); PEOPLE_GROUP_ITEM_SCHEMA group_name vs GROUPS_OUTPUT_SCHEMA GroupID/name/group_name; CASUALTY_ITEM_SCHEMA top-level DateID/date_string forbidden by - mention_properties(**extra) in _common.py; align item schemas; per-entity model_validate -> writer -> validate test [full: tmp/p3review2/reports/crosscut_obs_ulid_dry.md]
+- [x]  src/extraction/supplemental_advanced.py:389,src/utils/json_validator.py:243,src/dedup/merge.py:300,scripts/check_raw_writes.sh - raw-write gate at baseline 56 (24 in Phase 3 scope), zero headroom; counts only json.dump(/write_text( and misses os.replace/open(,"w")/write_bytes/put_object; validate_and_write_json(use_lock=False) bypasses guard - add allow-list file with path+reason; extend grep; make guarded the only path
+
+**ULID / schema (MEDIUM): status and notes (2026-12-05)** - fixed in code (tests
+`tests/unit/test_us*_*.py`), not yet validated on a run. No existing id was re-keyed and no schema
+step is breaking. Partly done (the breaking parts are owner questions below): the event_mentions
+item (one shared builder `src/schemas/_common.py`, today's shapes; no required keys yet) and the
+deterministic_ids normalisation (only alerts added). Notes:
+- Schema-version stamping uses the registry dirs, WORKDIR, validates first, writes through the guard
+  and keeps `_last_updated` when only metadata changed (`write_json_with_lock(keep_last_updated=)`).
+  It still reads every record each task (task containers start empty, so a local "done" marker would
+  not help).
+- A malformed primary key is no longer replaced by a random id: a lower-case ULID is upper-cased,
+  anything else refuses the write (first refusal an error, then counted). Such records stay
+  unwritable until repaired (the alert gives a `jq` one-liner to list them).
+- New registry schemas: supplemental, narrative_notes (2.26). Raw-write gate is an allow-list
+  (`scripts/.raw_writes_allowlist`, 142 sites with reasons), wider patterns, fails closed.
+- LLM-echoed ids: a non-ULID echo is cleared (item kept); a casualty's direct PersonID/PlaceID must be
+  a known id.
+- Follow-ups: places.py / weather_central.py ignore `add_event_mention_outcome`; dead
+  `enrich_all_equipment_wikipedia` / `get_equipment_wikipedia_image` (delete?); groups' Wikipedia
+  enricher writes a top-level `wikipedia_url` (check against the groups schema);
+  `validate_supplemental_urls.py` rewrites supplemental files raw (KNOWN BYPASS in the allow-list).
+
+**Owner questions (ULID / schema, 2026-12-05):**
+1. event_mentions: make `MentionID` + `EventID` required and `additionalProperties: false` with one
+   sub-event key? BREAKING for people, people_groups, places, equipment, dates (uses
+   `DateMentionID`), logistics (`EventMentionID`, nullable EventID), weather: needs rename/upgrade
+   steps and a check of stored records.
+2. deterministic_ids: Unicode-aware normalisation (NFKC + casefold) and the raw slug in `event_id`
+   would re-key EventIDs/Sub-eventIDs (the raw slug: nearly every book). Do it once as a deliberate
+   `_SCHEMA` v2 re-key with id_aliases, or never? Names that normalise to "" today already collide.
+3. Records with a malformed primary key (legacy fragments) are now refused on rewrite. Run an audit
+   of output/ to count them and decide re-key vs exempt?
+4. Dates mentions written by the batch path were stored with `MentionID` instead of `DateMentionID`
+   (accepted: the item had no additionalProperties false). Rename them?
 
 **DRY**
 

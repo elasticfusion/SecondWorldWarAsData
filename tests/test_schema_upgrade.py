@@ -450,7 +450,7 @@ def test_a_record_written_by_old_code_during_the_run_stops_the_recording(
 
     def and_old_code_writes(storage, upgrade):
         out = real(storage, upgrade)
-        _put(s3, f"output/{W}/late.json", _old("00L"))  # an old task, mid-run
+        _put(s3, f"output/{W}/late.json", _old("00Z"))  # an old task, mid-run
         return out
 
     monkeypatch.setattr(SU, "apply_upgrades", and_old_code_writes)

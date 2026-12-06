@@ -7,10 +7,13 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from jsonschema import ValidationError, validate
+from jsonschema import ValidationError
+from jsonschema.exceptions import best_match
 
 from src.grok_client import BatchModeCollecting, GrokClient, for_chapter_book
 from src.json_schemas import SUPPLEMENTAL_SCHEMA
+from src.schemas import ULID_REGEX
+from src.schemas.schema_contract import get_validator
 from src.utils.ids import new_ulid
 from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
@@ -18,6 +21,7 @@ from src.utils.observe import (
     observe_anomaly,
     observe_error,
     observe_info,
+    observe_warn_counted,
     observe_warn,
 )
 from src.utils.prompt_loader import get_system_prompt
@@ -441,13 +445,26 @@ def _resolve_reference_id(
     A supplemental material's EventID/Sub-eventID are REFERENCES to the owning event/sub-event —
     NOT primary keys this record is free to invent. The project rule is to never mint a random
     identity for a reference (that produces a DANGLING cross-ref no entity resolves to). So:
-      1. If the LLM echoed a value, keep it (it is validated/reconciled elsewhere).
+      1. If the LLM echoed a valid ULID, keep it (a valid lower-case one is upper-cased). Any other
+         echo ("", a "<COPY...>" placeholder, junk) is treated as MISSING (counted warn) and goes on.
       2. Else if we KNOW the real parent id (threaded from the extraction context), DERIVE from it.
       3. Else (no echo AND no known parent) mint a last-resort ULID but emit a LOUD observe_error so
          the dangling reference is a greppable anomaly instead of a silent corpus defect.
     """
-    if material.get(field) is not None:
-        return
+    echoed = material.get(field)
+    if echoed is not None:
+        if isinstance(echoed, str) and ULID_REGEX.fullmatch(echoed.upper()):
+            material[field] = echoed.upper()
+            return
+        observe_warn_counted(
+            "supplemental",
+            "reference_id_echo_replaced",
+            key=(field,),
+            field=field,
+            material_id=material_id,
+            note="the LLM echoed a non-ULID reference id (empty / placeholder / junk); it was "
+            "replaced by the id derived from the known parent. If this recurs, check the prompt",
+        )
     if known_id:
         material[field] = known_id
         return
@@ -904,7 +921,9 @@ def _coerce_supplemental_schema_keys(data: Dict[str, Any]) -> None:
 
 def validate_supplemental_json(data: Dict[str, Any]) -> None:
     """Validate supplemental material JSON against schema."""
-    validate(instance=data, schema=SUPPLEMENTAL_SCHEMA)
+    error = best_match(get_validator(SUPPLEMENTAL_SCHEMA).iter_errors(data))
+    if error is not None:
+        raise error
 
 
 def generate_ulids(data: Any) -> Any:

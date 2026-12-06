@@ -717,14 +717,20 @@ def _validate_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     LLM field no longer rejects the whole item under additionalProperties:False (#671 class). A
     still-invalid item (a real modeled-field violation) is dropped loudly, and any net drop is
     surfaced as a canonical aggregate OBSERV (not a silent benign 0)."""
-    from jsonschema import ValidationError, validate
+    from jsonschema import ValidationError
+
+    from src.json_schemas import null_invalid_echoed_ids
+    from src.schemas._common import validate_item
 
     received = len(items)
     valid = []
     for item in items:
         _coerce_casualty_schema_keys(item)
+        null_invalid_echoed_ids(
+            item, "casualties"
+        )  # a bad echoed id is cleared, not the item
         try:
-            validate(instance=item, schema=CASUALTY_ITEM_SCHEMA)
+            validate_item(item, CASUALTY_ITEM_SCHEMA)
             valid.append(item)
         except ValidationError as e:
             logger.warning("Dropping invalid casualty item: %s", e.message)
@@ -755,28 +761,64 @@ def _resolve_casualty_date(
     return None
 
 
+_KNOWN_IDS_CACHE: Dict[int, Tuple[Any, int, frozenset]] = {}
+
+
+def _known_ids(index: Dict[str, Any]) -> frozenset:
+    """The ids (values) of a name->id index, cached per index object so a chapter's casualties
+    do not rebuild the set each time (the index is held by the cache entry, so its id is stable).
+    """
+    entry = _KNOWN_IDS_CACHE.get(id(index))
+    if entry is None or entry[0] is not index or entry[1] != len(index):
+        entry = (index, len(index), frozenset(v for v in index.values() if v))
+        _KNOWN_IDS_CACHE.clear()  # one chapter's indexes at a time: bounded
+        _KNOWN_IDS_CACHE[id(index)] = entry
+    return entry[2]
+
+
 def _resolve_direct_anchor(
-    explicit_id: Optional[str], items: List[Dict[str, Any]], id_key: str
+    explicit_id: Optional[str],
+    items: List[Dict[str, Any]],
+    id_key: str,
+    known_index: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Prefer an explicit LLM id; else hoist the sole resolved item's id (single-item only)."""
+    """Accept an explicit LLM id only when it is a known id (a value of ``known_index``, the
+    people/places name->id index); an invented or foreign id (e.g. injected by source text) is
+    rejected with a counted warning and falls back to hoisting the sole resolved item's id.
+    """
     if explicit_id:
-        return explicit_id
+        if known_index is not None and explicit_id in _known_ids(known_index):
+            return explicit_id
+        observe_warn_counted(
+            "casualties",
+            "direct_anchor_unknown_id",
+            key=(id_key,),
+            field=id_key,
+            value=str(explicit_id)[:40],
+            note=f"the model echoed a {id_key} that is not in the loaded entity index; it was "
+            "ignored (name resolution used instead). If frequent, check the prompt's entity "
+            "list or the source text for injected ids",
+        )
     if len(items) == 1 and items[0].get(id_key):
         return items[0][id_key]
     return None
 
 
 def _set_direct_anchors(
-    casualty: Dict[str, Any], casualty_data: Dict[str, Any]
+    casualty: Dict[str, Any],
+    casualty_data: Dict[str, Any],
+    people_index: Optional[Dict[str, Any]] = None,
+    places_index: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Set direct PersonID / PlaceID anchors for the person+place+date join. Prefer an
-    explicit LLM-provided ID; else, for a single-person / single-place casualty, hoist the
-    sole resolved impacted person/place so the anchor doesn't require parsing the lists.
+    """Set direct PersonID / PlaceID anchors for the person+place+date join. Use an explicit
+    LLM-provided ID only if it is in the loaded people/places index; else, for a single-person /
+    single-place casualty, hoist the sole resolved impacted person/place.
     """
     person_id = _resolve_direct_anchor(
         casualty_data.get("PersonID"),
         casualty.get("impacted_people") or [],
         "PersonID",
+        people_index if people_index is not None else {},
     )
     if person_id:
         casualty["PersonID"] = person_id
@@ -785,6 +827,7 @@ def _set_direct_anchors(
         casualty_data.get("PlaceID"),
         casualty.get("impacted_places") or [],
         "PlaceID",
+        places_index if places_index is not None else {},
     )
     if place_id:
         casualty["PlaceID"] = place_id
@@ -988,7 +1031,7 @@ def _build_casualty(
     # Direct individual anchors: prefer an explicit PersonID/PlaceID from the LLM; else, for
     # a single-person / single-place casualty, hoist from the resolved impacted_* lists so
     # the person+place+date join doesn't require parsing the loose arrays.
-    _set_direct_anchors(casualty, casualty_data)
+    _set_direct_anchors(casualty, casualty_data, people_index, places_index)
 
     # Logistics cross-ref (Phase B): explicit text-asserted links + inferred co-occurring
     # candidates (shared GroupID + overlapping date), honestly labeled by association.

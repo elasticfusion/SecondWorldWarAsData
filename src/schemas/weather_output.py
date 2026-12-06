@@ -1,5 +1,6 @@
 """Strict output schema for weather files (output/weather/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
     METADATA_PROPERTIES,
     date_field,
@@ -159,33 +160,28 @@ WEATHER_OUTPUT_SCHEMA = {
                 "data_type": enum_field(["observed"]),
             },
         },
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "MentionID": ulid_field(nullable=True),
-                    "EventID": ulid_field(),
-                    # ONE spelling across entities (weather 2.29; was ``Sub-eventID``, which the
-                    # writer never used, so the written key went unvalidated).
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "Event_Name": make_nullable("string"),
-                    "Sub_event_Name": make_nullable("string"),
-                    "book": make_nullable("string"),
-                    "author": make_nullable("string"),
-                    "series": make_nullable("string"),
-                    # 2.25: each mention keeps its own statement (the record's extracted_data
-                    # holds the first one; later mentions' text was lost before).
-                    "weather_description": make_nullable("string"),
-                    "original_text": make_nullable("string"),
-                    "observation_type": enum_field(
-                        ["observed", "forecast", "planning_requirement"], nullable=True
-                    ),
-                    **_CONDITION_FIELDS,
-                    **_QUOTE_PROVENANCE,
-                },
-            },
-        },
+        "event_mentions": event_mentions_field(
+            "MentionID",
+            "EventID",
+            # ONE spelling across entities (weather 2.29; was ``Sub-eventID``, which the
+            # writer never used, so the written key went unvalidated).
+            "Sub_eventID",
+            "Event_Name",
+            "Sub_event_Name",
+            "book",
+            "author",
+            "series",
+            "original_text",
+            nullable=("MentionID",),
+            # 2.25: each mention keeps its own statement (the record's extracted_data
+            # holds the first one; later mentions' text was lost before).
+            weather_description=make_nullable("string"),
+            observation_type=enum_field(
+                ["observed", "forecast", "planning_requirement"], nullable=True
+            ),
+            **_CONDITION_FIELDS,
+            **_QUOTE_PROVENANCE,
+        ),
         "enrichment_status": enum_field(["enriched", "not_found"], nullable=True),
         "last_enrichment_search": date_field(nullable=True),
     },

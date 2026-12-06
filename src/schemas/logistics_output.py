@@ -1,5 +1,6 @@
 """Strict output schema for logistics files (output/logistics/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
     METADATA_PROPERTIES,
     entity_version,
@@ -56,21 +57,16 @@ LOGISTICS_OUTPUT_SCHEMA = {
                 ),
             },
         },
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "EventMentionID": ulid_field(),
-                    "EventID": ulid_field(nullable=True),
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "paragraph_numbers": {
-                        "type": ["array", "null"],
-                        "items": {"type": "integer"},
-                    },
-                    "context": make_nullable("string"),
-                },
+        "event_mentions": event_mentions_field(
+            "EventID",
+            "Sub_eventID",
+            "context",
+            nullable=("EventID",),
+            EventMentionID=ulid_field(),
+            paragraph_numbers={
+                "type": ["array", "null"],
+                "items": {"type": "integer"},
             },
-        },
+        ),
     },
 }

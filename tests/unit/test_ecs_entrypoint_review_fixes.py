@@ -366,22 +366,12 @@ def test_unreadable_batch_metrics_are_an_alert_not_a_crash(tmp_path, monkeypatch
     assert alert.call_args.args[:2] == ("batch", "metrics_unreadable")
 
 
-def test_a_record_is_stamped_under_its_lock_and_a_failure_is_counted(tmp_path):
+def test_a_stamp_failure_is_counted(tmp_path):
     rec = tmp_path / "places" / "p.json"
     rec.parent.mkdir()
-    rec.write_text(json.dumps({"PlaceID": "X", "_schema_version": "2.0"}))
-    with mock.patch.object(ee, "observe_warn_counted") as warn:
-        n = ee._stamp_file(
-            rec,
-            lambda d, e: True,
-            lambda d, e: d.update(_schema_version="2.34"),
-            "places",
-        )
-    assert n == 1 and json.loads(rec.read_text())["_schema_version"] == "2.34"
-    warn.assert_not_called()
     rec.write_text("{bad")
     with mock.patch.object(ee, "observe_warn_counted") as warn:
-        assert ee._stamp_file(rec, lambda d, e: True, lambda d, e: None, "places") == 0
+        assert ee._stamp_file(rec, "places") == 0
     assert warn.call_args.args[:2] == ("schema", "stamp_failed")
 
 

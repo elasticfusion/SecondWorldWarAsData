@@ -231,9 +231,9 @@ def test_content_location_set_on_image_record(tmp_path):
     # a Phase-2 image record for the same url
     images = tmp_path / "images"
     images.mkdir()
-    (images / "01HXIMGZZZZZZZZZZZZZZZZZZZ.json").write_text(
+    (images / "01HX1MGZZZZZZZZZZZZZZZZZZZ.json").write_text(
         _json.dumps(
-            {"ImageID": "01HXIMGZZZZZZZZZZZZZZZZZZZ", "url": "https://x/terrain.jpg"}
+            {"ImageID": "01HX1MGZZZZZZZZZZZZZZZZZZZ", "url": "https://x/terrain.jpg"}
         )
     )
     docs = [
@@ -245,6 +245,6 @@ def test_content_location_set_on_image_record(tmp_path):
         }
     ]
     IPL.link_images_to_places(docs, d, grok_client=None)
-    rec = _json.loads((images / "01HXIMGZZZZZZZZZZZZZZZZZZZ.json").read_text())
+    rec = _json.loads((images / "01HX1MGZZZZZZZZZZZZZZZZZZZ.json").read_text())
     assert rec["contentLocation"]["PlaceID"] == pid
     assert rec["contentLocation"]["name"] == "OMAHA BEACH"

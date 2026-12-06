@@ -1,5 +1,6 @@
 """Strict output schema for places files (output/places/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
     MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
@@ -243,28 +244,22 @@ PLACES_OUTPUT_SCHEMA = {
         # attribute (Hill 400, the Hürtgen heights). schema.org names `elevation` on GeoCoordinates;
         # we give it a named field rather than burying it in additionalProperty. null-over-guess.
         "elevation_m": {"type": ["number", "null"]},
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "MentionID": ulid_field(),
-                    "EventID": ulid_field(),
-                    "Event_Name": make_nullable("string"),
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "Sub_event_Name": make_nullable("string"),
-                    "book": make_nullable("string"),
-                    "author": make_nullable("string"),
-                    "series": make_nullable("string"),
-                    "context": make_nullable("string"),
-                    "original_text": make_nullable("string"),
-                    "role_in_event": make_nullable("string"),
-                    "date_context": make_nullable("string"),
-                    "DateMentionID": ulid_field(nullable=True),
-                    "nationality": make_nullable("string"),
-                },
-            },
-        },
+        "event_mentions": event_mentions_field(
+            "MentionID",
+            "EventID",
+            "Event_Name",
+            "Sub_eventID",
+            "Sub_event_Name",
+            "book",
+            "author",
+            "series",
+            "context",
+            "original_text",
+            "role_in_event",
+            "date_context",
+            "DateMentionID",
+            "nationality",
+        ),
         "enrichment_status": enum_field(
             [
                 "enriched",

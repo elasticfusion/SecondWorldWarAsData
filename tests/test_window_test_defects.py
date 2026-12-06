@@ -40,6 +40,7 @@ def test_two_sub_events_with_the_same_summary_both_keep_their_mention(tmp_path):
             "The Sixth of June",
             {"book": "B"},
             source_obj={"original_text": f"Bradley in {seid[-2:]}"},
+            id_field="PersonID",
         )
     mentions = json.loads(rec_file.read_text())["event_mentions"]
     assert sorted(m["Sub_eventID"][-2:] for m in mentions) == ["S1", "S2"]
@@ -64,6 +65,7 @@ def test_the_same_statement_of_a_sub_event_is_still_one_mention(tmp_path):
             "E",
             {"book": "B"},
             source_obj={"original_text": "X"},
+            id_field="PersonID",
         )
     assert len(json.loads(rec_file.read_text())["event_mentions"]) == 1
 

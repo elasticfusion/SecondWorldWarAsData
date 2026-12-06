@@ -164,17 +164,26 @@ def test_pk_auto_repair_mints_missing_ulid(base):
     assert got["event_mentions"][0]["EventID"] == VALID_ULID  # reference preserved
 
 
-def test_pk_auto_repair_fixes_malformed(base):
+def test_malformed_pk_is_refused_never_replaced_by_a_random_id(base):
+    # a random id would orphan every reference to the old value (U6): refuse, loudly
+    d = base / "people"
+    d.mkdir()
+    assert not write_json_with_lock(
+        d / "x.json", {"PersonID": "BADID", "name": "N"}, entity="people"
+    )
+    assert not (d / "x.json").exists()
+
+
+def test_lowercase_pk_is_uppercased_same_id(base):
     import json
-    import re
 
     d = base / "people"
     d.mkdir()
-    write_json_with_lock(
-        d / "x.json", {"PersonID": "BADID", "name": "N"}, entity="people"
+    ulid = VALID_ULID.lower()
+    assert write_json_with_lock(
+        d / "x.json", {"PersonID": ulid, "name": "N"}, entity="people"
     )
-    pid = json.loads((d / "x.json").read_text())["PersonID"]
-    assert re.match(r"^[0-9A-HJKMNP-TV-Z]{26}$", pid) and pid != "BADID"
+    assert json.loads((d / "x.json").read_text())["PersonID"] == ulid.upper()
 
 
 def test_pk_repair_does_not_mask_other_missing_required(base):

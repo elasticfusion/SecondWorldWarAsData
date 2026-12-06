@@ -104,7 +104,7 @@ def test_a_validator_error_refuses_the_parse_loudly(tmp_path, monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("validator exploded")
 
-    monkeypatch.setattr(jsonschema, "validate", _boom)
+    monkeypatch.setattr("src.schemas.schema_contract.get_validator", _boom)
     p = tmp_path / "fs-parsed.json"
     with mock.patch("src.utils.observe.observe_error") as alert:
         assert fl.write_parsed_with_guard(p, _valid_parsed()) is False

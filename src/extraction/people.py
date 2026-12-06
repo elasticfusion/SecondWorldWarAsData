@@ -767,8 +767,9 @@ def backfill_people_identity(people_dir: Path) -> tuple:
             "people",
             "identity_backfill_blocked",
             note="the schema guard refused some person identity repairs (see the BLOCKED lines "
-            "above for the field); those records still lack name/PersonID: fix the schema "
-            "violation and re-run the backfill",
+            "above for the field, e.g. a malformed PersonID the guard will not replace with a "
+            "random one); those records still lack name/PersonID: fix the violation and "
+            "re-run the backfill",
             blocked=blocked,
         )
     observe(

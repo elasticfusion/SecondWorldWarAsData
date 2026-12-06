@@ -228,14 +228,21 @@ def _parse_groups_response(response: Any) -> list:
 
 def _validate_group_items(items: list) -> list:
     """Validate group items against schema, dropping invalid ones."""
-    from jsonschema import ValidationError, validate
+    from jsonschema.exceptions import best_match
 
+    from src.json_schemas import null_invalid_echoed_ids
+    from src.schemas.schema_contract import get_validator
+
+    validator = get_validator(PEOPLE_GROUP_ITEM_SCHEMA)
     valid = []
     for item in items:
-        try:
-            validate(instance=item, schema=PEOPLE_GROUP_ITEM_SCHEMA)
+        null_invalid_echoed_ids(
+            item, "groups"
+        )  # a bad echoed id is cleared, not the item
+        e = best_match(validator.iter_errors(item))
+        if e is None:
             valid.append(item)
-        except ValidationError as e:
+        else:
             observe_warn_counted(
                 "groups",
                 "invalid_item_dropped",

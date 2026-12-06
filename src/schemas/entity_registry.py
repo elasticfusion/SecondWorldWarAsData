@@ -121,6 +121,22 @@ ENTITY_REGISTRY = [
         "src.extraction.source_section",
         "SourceSectionID",
     ),
+    # Permissive schemas (identity + types only): the writers' shapes are open-ended (see each module).
+    # A supplemental container file has no id of its own (its materials carry MaterialID), so no pk.
+    EntitySpec(
+        "supplemental",
+        "src.schemas.supplemental_output:SUPPLEMENTAL_OUTPUT_SCHEMA",
+        "output/supplemental/*.json",
+        None,
+        None,
+    ),
+    EntitySpec(
+        "narrative_notes",
+        "src.schemas.narrative_notes_output:NARRATIVE_NOTES_OUTPUT_SCHEMA",
+        "output/narrative_notes/*.json",
+        None,
+        "NarrativeNoteID",
+    ),
 ]
 
 # Entity subdirs of output/ that Phase 2/3 produce: Phase 3 downloads them and Phases 2/3 upload
@@ -154,8 +170,20 @@ PHASE3_COUNTED_ENTITY_DIRS = tuple(
     if d not in ("map_features", "images", "bibliography", "narrative_notes")
 )
 
-# All entity types now have an enforced output schema.
+# Every PHASE23_ENTITY_DIRS entry has a registry schema (tests/unit/test_usU8_registry.py pins it).
 UNENFORCED_ENTITIES: list = []
+
+# ``required_id`` is None for events and map_features ON PURPOSE: the guard settles a TOP-LEVEL
+# primary key, and neither record carries one. An event file is ``{"Event": {"EventID": ...}}`` (the
+# id is nested and a reference id, never minted by the guard), and a map_features file is a GeoJSON
+# FeatureCollection whose ids (FeatureID) are per feature, its only top-level id (MapID) being a
+# nullable REFERENCE to the maps record.
+#
+# ``contract_module`` None means "no module declares SCHEMA_TARGET": the record is written once and
+# never read-then-rewritten under an older schema version, so there is nothing for
+# ``schema_contract.read_record`` to upgrade in code. Version bumps for those entities are still
+# declared in ``version_steps``; a contract module is only needed when a writer starts
+# rewriting stored records. Not needed today.
 
 
 def load_schema(spec: EntitySpec) -> Any:

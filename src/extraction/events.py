@@ -7,11 +7,12 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from jsonschema import ValidationError, validate
+from jsonschema import ValidationError
 
 from src.grok_client import GrokClient, GrokAPIError, current_book
 from src.json_schemas import EVENT_SCHEMA
 from src.schemas import ULID_PATTERN
+from src.schemas._common import validate_item
 
 from src.utils.observe import observe, observe_error, observe_info, observe_warn
 from src.utils.prompt_loader import get_system_prompt
@@ -57,7 +58,7 @@ def validate_event_json(data: Dict[str, Any]) -> None:
     Raises:
         ValidationError: If JSON doesn't match schema or has duplicate IDs
     """
-    validate(instance=data, schema=EVENT_SCHEMA)
+    validate_item(data, EVENT_SCHEMA)
 
     # Enforce unique Sub-eventIDs within this file
     sub_events = data.get("Event", {}).get("Sub-events", [])
