@@ -74,6 +74,17 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
 
   Unsourced facts are kept, classified Unsourced. When Grok cites a source, fetch it and evaluate it (prompts
   engineered to ask Grok for its sources). `people_groups` (units) first.
+  - **How the labels are assigned (owner 2026-12-06):** primary vs secondary is decided by when and by whom
+    the document was made, never by its citations; cited vs uncited splits secondary works only.
+    - A source is classified once (at intake / bibliography resolution); each fact takes its source's label.
+      Secondary sources: the fact's sub-event footnotes decide cited vs uncited; a footnote resolved to a
+      primary document gives the fact that document's label.
+    - **Primary:** made as part of the events or **within 3 years** of them (contemporary): AARs, unit
+      journals, war diaries / KTBs, orders, message logs, morning reports, returns, the 1944-45 combat
+      interviews, unit histories written by the unit within 3 years.
+    - **Late memoirs count as primary.** Accuracy is not a metric: the label says where a fact came from
+      and the consumer judges it.
+    - Not built yet (no schema field or code, checked 2026-12-06).
 - **D10** - fix the copyright rule (cutoff moves with the current year; the "death + 70" off-by-one); no
   further confirmation needed.
 - **D10-N (owner 2026-11-27)** - every record held at the National Archives is public domain: U.S. federal
