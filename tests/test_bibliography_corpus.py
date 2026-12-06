@@ -2,6 +2,8 @@
 (citing book, parsed chapter, note number), never guessed, provenance kept."""
 
 import json
+
+from src.extraction.bibliography import new_ulid
 import logging
 
 import jsonschema
@@ -25,7 +27,7 @@ def _bib(out, name, mentions):
 
 
 def _mention(number, chapter="chapter6full", book="XChannel"):
-    return {"book": book, "chapter": chapter, "reference_number": number,
+    return {"MentionID": new_ulid(), "book": book, "chapter": chapter, "reference_number": number,
             "verbatim_reference": "Taylor, Omaha Beachhead, p. 31."}  # fmt: skip
 
 

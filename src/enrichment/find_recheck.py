@@ -40,7 +40,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from src.utils.clock import utc_iso_from_epoch
-from src.utils.observe import observe, observe_error
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,14 @@ DEAD = "dead"
 RETRY = "retry"
 BASELINE = "baseline"  # first check of a find with no kept page: nothing to compare yet
 FAILED = "failed"  # the change could not be kept / queued: tried again after a backoff
-_OUTCOMES = (UNCHANGED, CHANGED, DEAD, RETRY, BASELINE, FAILED)
+# the find names a kept page that is missing / altered / unreadable: the old baseline stays and the
+# find is flagged for review (``needs_review``); the live page is never taken as the new baseline
+PAGE_UNUSABLE = "page_unusable"
+_OUTCOMES = (UNCHANGED, CHANGED, DEAD, RETRY, BASELINE, FAILED, PAGE_UNUSABLE)
+
+
+class KeptPageLost(Exception):
+    """The find names a kept page that cannot be used as the comparison baseline."""
 
 
 def _settings(config: Optional[Dict[str, Any]]) -> "tuple[int, int]":
@@ -84,8 +91,23 @@ def state_for(fetch_event_id: str) -> Optional[Dict[str, Any]]:
     try:
         record = json.loads(raw) if raw else None
     except ValueError:
+        record = False
+    if record is False or (record is not None and not _valid_state(record)):
+        observe_warn_counted(
+            "find_recheck",
+            "state_corrupt",
+            key=("state",),
+            fetch_event_id=str(fetch_event_id)[:40],
+            note="the stored re-check record is unreadable, so its history is dropped and the "
+            "find is re-checked as new (its next result overwrites it). Inspect the "
+            f"{RECHECK_SOURCE} record of this find in the api-cache table",
+        )
         return None
-    return record if isinstance(record, dict) and record.get("status") else None
+    return record
+
+
+def _valid_state(record: Any) -> bool:
+    return isinstance(record, dict) and bool(record.get("status"))
 
 
 def _save(fetch_event_id: str, record: Dict[str, Any]) -> bool:
@@ -172,18 +194,28 @@ def due_finds(
 
 def _kept_text_sha(event: Dict[str, Any], state: Optional[Dict[str, Any]]) -> str:
     """The text checksum the page is compared with: the last check's, else the kept page's
-    ("" when the find has no usable kept page). ``SanitizerFailed`` propagates: it is not an answer,
+    ("" only when the find kept no page: the live page is then the baseline). A kept page that is
+    missing or altered raises ``KeptPageLost`` (never a baseline). ``SanitizerFailed`` and
+    ``find_pages.PageReadFailed`` (a throttled / timed-out read) propagate: they are not answers,
     the caller retries later (no baseline recorded)."""
     from src.utils import find_pages
     from src.utils.html_safety import PageTooComplex
 
     if state and state.get("text_sha256"):
         return str(state["text_sha256"])
+    params = event.get("request_params") or {}
+    kept = bool(params.get("page_kept")) or bool(params.get("page_sha256"))
     try:
-        body = find_pages.load(event.get("request_params") or {})
-        return find_pages.text_sha256(body.decode("utf-8", "replace")) if body else ""
-    except (find_pages.PageUnusable, PageTooComplex):
-        return ""
+        body = find_pages.load(params)
+        if body:
+            return find_pages.text_sha256(body.decode("utf-8", "replace"))
+    except find_pages.PageReadFailed:
+        raise  # transient: the caller retries later; the page is not known to be lost
+    except (find_pages.PageUnusable, PageTooComplex) as e:
+        raise KeptPageLost(f"{type(e).__name__}: {e}") from e
+    if kept:
+        raise KeptPageLost("the find names a kept page but it has no content")
+    return ""
 
 
 def _record(
@@ -406,6 +438,10 @@ def _compare(
     except SanitizerFailed:
         _save(fid, _retry(event, state, now, later, "sanitizer unavailable"))
         return RETRY
+    except find_pages.PageReadFailed as e:
+        return _page_read_failed(event, state, now, e)
+    except KeptPageLost as e:
+        return _flag_page_lost(event, state, new_sha, now, later, str(e))
     if not old_sha:
         _save(fid, _record(event, state, BASELINE, now, later, text_sha256=new_sha))
         return BASELINE
@@ -428,6 +464,64 @@ def _compare(
         note="the approved page changed; the new version is queued for review",
     )
     return CHANGED
+
+
+def _page_read_failed(
+    event: Dict[str, Any], state: Optional[Dict[str, Any]], now: float, err: Exception
+) -> str:
+    """The kept page could not be read right now (S3 throttle / timeout): not lost, so not flagged;
+    the check is tried again after the failure backoff and the old state stays."""
+    from src.utils.find_queue import clean_for_log
+
+    fid = event["fetch_event_id"]
+    observe_warn_counted(
+        "find_recheck",
+        "kept_page_read_failed",
+        key=(type(err.__cause__ or err).__name__,),
+        fetch_event_id=clean_for_log(fid, 40),
+        why=clean_for_log(err, 120),
+        note="the approved find's kept page could not be read (S3 throttled, timed out or "
+        "denied), so the find is NOT flagged lost and is re-checked after the failure backoff. "
+        "Many of these: check the data bucket's availability and this task's S3 permissions",
+    )
+    backoff = now + FAILED_BACKOFF_DAYS * _DAY_S
+    _save(fid, _retry(event, state, now, backoff, "kept page read failed"))
+    return RETRY
+
+
+def _flag_page_lost(
+    event: Dict[str, Any],
+    state: Optional[Dict[str, Any]],
+    live_sha: str,
+    now: float,
+    later: float,
+    why: str,
+) -> str:
+    """The kept page cannot be compared: keep the old baseline (the state is not changed), say so
+    in the record (``needs_review``, the live page's checksum for the reviewer) and alert.
+    """
+    from src.utils.find_queue import clean_for_log
+
+    fid = event["fetch_event_id"]
+    flagged = _retry(event, state, now, later, "kept page unusable")
+    flagged.update(
+        needs_review="kept_page_unusable",
+        review_reason=clean_for_log(why, 200),
+        live_text_sha256=live_sha,
+    )
+    _save(fid, flagged)
+    observe_warn_counted(
+        "find_recheck",
+        "kept_page_unusable",
+        key=("kept_page_unusable",),
+        fetch_event_id=clean_for_log(fid, 40),
+        why=clean_for_log(why, 120),
+        note="the approved find's kept page is missing or altered, so the live page was NOT "
+        "taken as the baseline and the find is flagged needs_review in its re-check record. "
+        "Restore the page from the page store (find_pages, by page_sha256) or re-approve the "
+        "find",
+    )
+    return PAGE_UNUSABLE
 
 
 def _count_fields(counts: Any) -> Dict[str, Any]:
@@ -485,7 +579,7 @@ def run(config: Optional[Dict[str, Any]] = None, now: Optional[float] = None) ->
     observe(
         "find_recheck",
         "summary",
-        status="warn" if counts[FAILED] else "ok",
+        status="warn" if counts[FAILED] or counts[PAGE_UNUSABLE] else "ok",
         due=len(due),
         checked=checked,
         left=max(0, len(due) - max_per_run),

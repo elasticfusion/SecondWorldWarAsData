@@ -18,6 +18,9 @@ GROUPS_OUTPUT_SCHEMA = {
     "required": ["GroupID"],
     "additionalProperties": False,
     "properties": {
+        # 2.33: per-field provenance of a value filled from the source text
+        # (source_recheck: sourced_from, model, request_id, EventID), as on equipment
+        "_provenance": {"type": ["object", "array", "string", "null"]},
         **METADATA_PROPERTIES,
         # Maps whose vision-read features show this record (D23; unioned by MapID + MapFeatureID).
         "map_mentions": MAP_MENTIONS_FIELD,
@@ -81,14 +84,19 @@ GROUPS_OUTPUT_SCHEMA = {
             "type": ["object", "null"],
             "additionalProperties": False,
             "properties": {
-                "url": make_nullable("string"),
-                "local_path": make_nullable("string"),
-                "source": make_nullable("string"),
-                "caption": make_nullable("string"),
-                "vision_verified": {"type": ["boolean", "null"]},
+                # the same provenance fields as a web photo (url, local_path, source, caption,
+                # vision_*, source_page_url, copyright_status, sha256 ...), plus what only a
+                # unit patch records: its size, the vision model + RequestID, the download time
+                # and the fetch_provenance event
+                **WEB_PHOTO_PROPERTIES,
                 "width": {"type": ["integer", "null"]},
                 "height": {"type": ["integer", "null"]},
-                "sha256": make_nullable("string"),
+                "fetched_at": make_nullable("string"),
+                "vision_model": make_nullable("string"),
+                "vision_request_id": make_nullable("string"),
+                "fetch_event_id": make_nullable("string"),
+                # what vision looked at ("prepared_from_stored": the prepared derivative of the stored bytes)
+                "vision_input": make_nullable("string"),
             },
         },
         "wikipedia_url": make_nullable("string"),

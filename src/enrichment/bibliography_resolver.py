@@ -2433,6 +2433,8 @@ def reset_nara_run_state() -> None:
     (and by tests): the breaker is process-wide state, so a long-lived process must reset it.
     """
     _nara_auth_alerted[0] = False
+    _page_cache.clear()
+    _reset_page_cache_chars()
 
 
 def _report_nara_refusal(code: int, ctype: str, safe_q: str) -> None:
@@ -2948,6 +2950,64 @@ _MAX_META = 200  # <meta> tags looked at
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
+_PAGE_CACHE_MAX = 500  # pages kept per run
+_PAGE_CACHE_MAX_CHARS = (
+    50_000_000  # total characters kept per run; beyond it pages are not cached
+)
+_page_cache: Dict[str, Tuple[Optional[str], Optional[int]]] = {}
+_page_cache_chars = 0
+
+
+def _reset_page_cache_chars() -> None:
+    global _page_cache_chars
+    _page_cache_chars = 0
+
+
+def _fetch_page_once(
+    cleaned: str, fetch_text_safe
+) -> Tuple[Optional[str], Optional[int]]:
+    """(text, status) of the page at the cleaned URL: fetched once per run, and every real fetch is
+    recorded as fetch provenance (provider ``bib-verify``). A transport failure or a transient
+    status (the site did not answer) is never cached: it is not an answer, the next ask retries.
+    """
+    cached = _page_cache.get(cleaned)
+    if cached is not None:
+        return cached
+    from src.utils.url_hygiene import redact_url
+    from src.utils.fetch_provenance import ERROR, HIT, MISS, TEXTUAL, record_fetch_event
+
+    start = time.monotonic()
+    text, status = fetch_text_safe(cleaned, timeout=10)
+    unanswered = status is None or status in _TRANSIENT_STATUS
+    record_fetch_event(
+        provider="bib-verify",
+        endpoint=redact_url(cleaned),
+        kind=TEXTUAL,
+        http_status=status,
+        outcome=ERROR if status is None else (HIT if status == 200 else MISS),
+        latency_ms=int((time.monotonic() - start) * 1000),
+        error="no_answer_or_blocked" if status is None else None,
+        result_summary=f"page-verify status={status}",
+    )
+    if not unanswered:
+        _cache_page(cleaned, text, status)
+    return text, status
+
+
+def _cache_page(cleaned: str, text: Optional[str], status: Optional[int]) -> None:
+    """Keep an answered page for the rest of the run: only the slice ``_page_verdict`` reads,
+    within the entry and total-character bounds (a page over them is simply not kept).
+    """
+    global _page_cache_chars
+    if len(_page_cache) >= _PAGE_CACHE_MAX:
+        return
+    kept = text[:_PAGE_SCAN_CHARS] if text else text  # all _page_verdict reads
+    size = len(kept or "")
+    if _page_cache_chars + size <= _PAGE_CACHE_MAX_CHARS:
+        _page_cache[cleaned] = (kept, status)
+        _page_cache_chars += size
+
+
 def _page_verdict(
     url: str, citation: str, grok_client: Any, pages: Optional[Dict] = None
 ) -> Optional[bool]:
@@ -2976,7 +3036,7 @@ def _page_verdict(
             url=scrub(url)[:100],
         )
         return False
-    text, status = fetch_text_safe(cleaned, timeout=10)
+    text, status = _fetch_page_once(cleaned, fetch_text_safe)
     if status is None or status in _TRANSIENT_STATUS:
         observe(
             "bib",

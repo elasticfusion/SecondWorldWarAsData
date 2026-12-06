@@ -5,7 +5,7 @@ Principle (owner-confirmed, generalized): when an entity is missing a REQUIRED/c
 field, recover it from the **retained source text** (``event_mentions[].original_text``,
 ``original_text``, or a provided extractor — no re-fetch of the PDF) rather than guessing
 externally. Source-FIRST; gap-fill ONLY (never overwrite a stated value); provenance
-recorded (``_provenance[field] = {sourced_from, confidence}``); fail-safe.
+recorded (``_provenance[field] = {sourced_from, model, request_id, EventID}``); fail-safe.
 
 Usage — declare a spec per entity type and reuse the engine:
 
@@ -29,8 +29,44 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from src.grok_client import BatchModeCollecting
+from src.utils import service_outage
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
+
+
+def answer_identity(
+    grok_client: Any, prompt: str, cache_type: str, system_prompt: Optional[str] = None
+) -> Dict[str, str]:
+    """``{"model", "request_id"}`` of the Grok answer to this request, each ONLY when real: the
+    model that serves ``cache_type`` (not "default"/empty/unknown) and the RequestID the client
+    asked with (``GrokClient.request_id_for``; none for a kind that echoes no id, and no local
+    prompt hash stands in for it)."""
+    ident: Dict[str, str] = {}
+    get_model = getattr(grok_client, "_get_model", None)
+    model = get_model(cache_type) if callable(get_model) else None
+    if isinstance(model, str) and model and model != "default":
+        ident["model"] = model
+    id_for = getattr(grok_client, "request_id_for", None)
+    rid = id_for(prompt, system_prompt, cache_type) if callable(id_for) else None
+    if isinstance(rid, str) and rid:
+        ident["request_id"] = rid
+    return ident
+
+
+def _source_event_ids(record: Dict[str, Any], limit: int = 5) -> List[str]:
+    """EventIDs of the mentions whose original_text was the source (a top-level EventID when the
+    record has no mention text) - the events a filled value can be traced to."""
+    ids: List[str] = []
+    for m in record.get("event_mentions", []) or []:
+        eid = (
+            m.get("EventID") if isinstance(m, dict) and m.get("original_text") else None
+        )
+        if eid and eid not in ids:
+            ids.append(eid)
+    if not ids and record.get("EventID"):
+        ids.append(record["EventID"])
+    return ids[:limit]
 
 
 def default_source_text(record: Dict[str, Any], limit: int = 6000) -> str:
@@ -68,7 +104,9 @@ class FieldRecheckSpec:
     #: optional per-field type coercion applied to the stringified LLM value before it
     #: is stored (e.g. {"quantity": int}). A coercion that raises skips that field.
     coerce: Dict[str, Callable[[str], Any]] = field(default_factory=dict)
-    confidence: float = 0.8
+    #: field name -> the Python type(s) its schema allows (default: str). A value of another
+    #: type is not stored (a list is never stored as its repr), unless ``coerce`` parses it.
+    types: Dict[str, Any] = field(default_factory=dict)
 
 
 class SourceRechecker:
@@ -92,18 +130,28 @@ class SourceRechecker:
         name = self._entity_name(record)
         source = self.spec.source_text(record)
         res = None
+        ident: Dict[str, str] = {}
         if name and source:
+            prompt = self._build_prompt(name, source, needed)
+            cache_type = f"{self.spec.label}_source_recheck"
             try:
                 res = grok_client.extract_json(
-                    prompt=self._build_prompt(name, source, needed),
-                    use_cache=True,
-                    cache_type=f"{self.spec.label}_source_recheck",
+                    prompt=prompt, use_cache=True, cache_type=cache_type
                 )
             except BatchModeCollecting:
                 raise  # batch collect pass: queued; applying nothing would write a gap
             except Exception as e:  # noqa: BLE001 - fail-safe
-                logger.warning("source-recheck skipped for %s: %s", name, e)
-        return self._apply(record, res, needed)
+                self._defer(e)
+            if res is not None:
+                ident = answer_identity(grok_client, prompt, cache_type)
+        return self._apply(record, res, needed, ident)
+
+    def _defer(self, error: Exception) -> None:
+        """A Grok failure is an outage, not an answer: nothing is stored, the gap stays and is
+        re-checked next run ("deferred yes, dropped never"). ``service_outage.failed`` raises the
+        one actionable alert."""
+        reason = type(error).__name__
+        service_outage.failed("grok", f"{self.spec.label}_source_recheck", reason)
 
     def _build_prompt(self, name: str, source: str, needed: List[str]) -> str:
         asks = ", ".join(
@@ -115,36 +163,86 @@ class SourceRechecker:
             f"guess):\n{{{asks}}}\n\nPassage:\n{source}\n\nReturn ONLY valid JSON."
         )
 
-    def _apply_field(self, record: Dict[str, Any], f: str, val: Any) -> bool:
+    @staticmethod
+    def _blank(val: Any) -> bool:
+        return val is None or (
+            isinstance(val, (str, list, dict))
+            and (not val or str(val).strip().lower() == "null")
+        )
+
+    def _typed_value(self, f: str, val: Any) -> Any:
+        """The value to store for field ``f``, or None when it is empty / not of the field's
+        type. The real value is kept (never ``str()`` of a list/dict)."""
+        if self._blank(val):
+            return None
+        want = self.spec.types.get(f, str)
+        if isinstance(val, want) and (want is bool or not isinstance(val, bool)):
+            return val.strip() if isinstance(val, str) else val
+        coerce = self.spec.coerce.get(f)
+        if coerce is None or not isinstance(val, (str, int, float)):
+            return None
+        try:
+            return coerce(str(val).strip())
+        except (ValueError, TypeError):
+            return None  # unparseable for this field -> skip, don't store
+
+    def _apply_field(
+        self,
+        record: Dict[str, Any],
+        f: str,
+        val: Any,
+        ident: Optional[Dict[str, str]] = None,
+    ) -> bool:
         """Attempt to fill one field on the record; return True if stored."""
-        sval = str(val).strip() if val is not None else ""
-        if not (sval and sval.lower() != "null" and not record.get(f)):
+        if val is None or record.get(f):
             return False
-        stored: Any = sval
-        if f in self.spec.coerce:
-            try:
-                stored = self.spec.coerce[f](sval)
-            except (ValueError, TypeError):
-                return False  # unparseable for this field -> skip, don't store
+        stored = self._typed_value(f, val)
+        if stored is None:
+            if not self._blank(val):
+                observe_warn_counted(
+                    "source_recheck",
+                    "wrong_type",
+                    key=(self.spec.label, f),
+                    note=f"Grok answered {type(val).__name__} for {self.spec.label}.{f} "
+                    "(not the field's type); the value was not stored and is re-asked next "
+                    "run. Fix the prompt/spec types if this repeats",
+                    label=self.spec.label,
+                    field=f,
+                )
+            return False
         record[f] = stored
-        record.setdefault("_provenance", {})[f] = {
-            "sourced_from": "original_text",
-            "confidence": self.spec.confidence,
-        }
+        prov: Dict[str, Any] = {"sourced_from": "original_text", **(ident or {})}
+        if event_ids := _source_event_ids(record):
+            prov["EventID"] = event_ids
+        record.setdefault("_provenance", {})[f] = prov
         return True
 
-    def _apply(self, record: Dict[str, Any], res, needed: List[str]) -> int:
+    def _apply(
+        self,
+        record: Dict[str, Any],
+        res,
+        needed: List[str],
+        ident: Optional[Dict[str, str]] = None,
+    ) -> int:
         filled: List[str] = []
         if isinstance(res, dict):
             for f in needed:
-                if self._apply_field(record, f, res.get(f)):
+                if self._apply_field(record, f, res.get(f), ident):
                     filled.append(f)
         extra = 0
         if self.spec.post_hook:
             try:
                 extra = self.spec.post_hook(record, filled) or 0
             except Exception as e:  # noqa: BLE001
-                logger.debug("recheck post_hook skipped: %s", e)
+                observe_warn_counted(
+                    "source_recheck",
+                    "post_hook_failed",
+                    key=(self.spec.label, type(e).__name__),
+                    note=f"the {self.spec.label} source-recheck post-hook raised "
+                    f"{type(e).__name__}: {str(e)[:80]}; its fallback fill was skipped. "
+                    "Fix the hook (a code bug), the LLM-filled fields are kept",
+                    label=self.spec.label,
+                )
         return len(filled) + extra
 
 

@@ -270,8 +270,49 @@ def _record_wayback_fetch(url, archived_url, ts, error=None) -> None:
                 outcome=MISS,
                 result_summary="no snapshot",
             )
-    except Exception:  # noqa: BLE001 - telemetry must never block the lookup
-        pass
+    except Exception as exc:  # noqa: BLE001 - telemetry must never block the lookup
+        _warn_telemetry(exc)
+
+
+def _warn_telemetry(exc: Exception) -> None:
+    """A provenance-recording failure is alerted (counted by type), never swallowed."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "wayback",
+        "provenance_record_failed",
+        key=(type(exc).__name__,),
+        error=type(exc).__name__,
+        note="wayback fetch-provenance recording failed; the lookup itself continued. Check the "
+        "fetch-event table/credentials.",
+    )
+
+
+def _record_snapshot_fetch(archived_url: str, resp, ts: str) -> None:
+    """Fetch-provenance event for the snapshot CONTENT fetch (URL, capture ts, status, sha256)."""
+    try:
+        import hashlib
+
+        from src.utils.fetch_provenance import ERROR, HIT, TEXTUAL, record_fetch_event
+
+        status = getattr(resp, "status_code", None) if resp is not None else None
+        body = getattr(resp, "content", b"") if resp is not None else b""
+        ok = resp is not None and status == 200
+        record_fetch_event(
+            provider="wayback",
+            endpoint=archived_url,
+            kind=TEXTUAL,
+            http_status=status,
+            outcome=HIT if ok else ERROR,
+            result_summary=(
+                f"snapshot {ts} sha256={hashlib.sha256(body).hexdigest()} bytes={len(body)}"
+                if ok
+                else None
+            ),
+            error=None if ok else "snapshot content fetch failed",
+        )
+    except Exception as exc:  # noqa: BLE001
+        _warn_telemetry(exc)
 
 
 def fetch_archived(url: str, timeout: int = 20) -> Optional[Tuple[str, str, str]]:
@@ -291,6 +332,7 @@ def fetch_archived(url: str, timeout: int = 20) -> Optional[Tuple[str, str, str]
     # resolved_host_is_safe + _pinned_get, which pins the vetted IP and always refuses redirects),
     # closing the DNS-rebind TOCTOU. Body byte-capped there.
     resp = _get_with_courtesy(archived_url, timeout=timeout)
+    _record_snapshot_fetch(archived_url, resp, ts)
     if resp is None or resp.status_code != 200 or not resp.text:
         return None
     # The crawler may itself have archived a block page — reject that too.

@@ -213,6 +213,8 @@ def test_the_check_reads_the_pages_title_first_not_its_head():
 def _fetch(monkeypatch, text, status):
     from src.utils import url_hygiene
 
+    br._page_cache.clear()  # the per-run page cache: each test is its own run
+
     monkeypatch.setattr(url_hygiene, "resolved_host_is_safe", lambda host: ["1.2.3.4"])
     monkeypatch.setattr(
         url_hygiene, "fetch_text_safe", lambda url, timeout=None: (text, status)

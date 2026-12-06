@@ -169,7 +169,7 @@ def test_direct_vision_callers_pass_collecting_through_instead_of_recording_a_ve
     with pytest.raises(BatchModeCollecting):
         _vision_depicted(c, "https://example.org/m.png", "Map", {}, 5)
     with pytest.raises(BatchModeCollecting):
-        _vision_is_patch("https://example.org/p.png", "1st Infantry Division", "US", c)
+        _vision_is_patch(png, "1st Infantry Division", "US", c)
     with pytest.raises(BatchModeCollecting):
         ImageCaptioner(c).caption(png, {})
     with pytest.raises(BatchModeCollecting):

@@ -4,7 +4,6 @@ import io
 import json
 from unittest.mock import MagicMock
 
-import pytest
 
 from src.enrichment import unit_patch
 from src.utils import artifact_store
@@ -83,7 +82,9 @@ def test_acquire_patch_keeps_largest_confirmed(tmp_path, monkeypatch):
     small = _png_bytes(50, 50)
     large = _png_bytes(300, 300)
     gc = MagicMock()
-    gc.extract_json_with_image.return_value = {"is_patch": True}  # all confirmed
+    gc.extract_json_with_image_base64.return_value = {"is_patch": True}  # all confirmed
+    gc.vision_base64_request_id.return_value = "rid0123456789abc"
+    gc._get_model.return_value = "grok-vision-x"
     bytes_by_url = {"http://s/small.png": small, "http://s/large.png": large}
     monkeypatch.setattr(unit_patch, "_safe_url", lambda u: u)
     monkeypatch.setattr(unit_patch, "_download", lambda url: bytes_by_url[url])
@@ -103,6 +104,12 @@ def test_acquire_patch_keeps_largest_confirmed(tmp_path, monkeypatch):
     assert rec["url"] == "http://s/large.png"  # largest wins
     assert rec["width"] == 300 and rec["height"] == 300
     assert rec["vision_verified"] is True
+    assert rec["vision_request_id"] == "rid0123456789abc"
+    assert rec["vision_model"] == "grok-vision-x"
+    assert rec["vision_input"] == "prepared_from_stored"
+    assert rec["vision_checked_at"] and rec["fetched_at"]
+    assert rec["sha256"]
+    gc.extract_json_with_image.assert_not_called()  # never by URL
     # stored under the artifacts/ sibling
     stored = tmp_path / "artifacts" / rec["local_path"]
     assert stored.exists() and stored.read_bytes() == large
@@ -123,7 +130,9 @@ def test_acquire_patch_vision_fail_closed(tmp_path):
 
 def test_acquire_patch_none_confirmed_stores_nothing(tmp_path, monkeypatch):
     gc = MagicMock()
-    gc.extract_json_with_image.return_value = {"is_patch": False}  # vision rejects all
+    gc.extract_json_with_image_base64.return_value = {
+        "is_patch": False
+    }  # vision rejects all
     monkeypatch.setattr(unit_patch, "_safe_url", lambda u: u)
     monkeypatch.setattr(unit_patch, "_download", lambda url: _png_bytes(100, 100))
     rec = unit_patch.acquire_unit_patch(
@@ -141,7 +150,7 @@ def test_acquire_patch_none_confirmed_stores_nothing(tmp_path, monkeypatch):
 def test_acquire_patch_non_image_rejected(tmp_path, monkeypatch):
     # Vision says patch, but the bytes aren't a decodable image -> skip (not stored).
     gc = MagicMock()
-    gc.extract_json_with_image.return_value = {"is_patch": True}
+    gc.extract_json_with_image_base64.return_value = {"is_patch": True}
     monkeypatch.setattr(unit_patch, "_safe_url", lambda u: u)
     monkeypatch.setattr(unit_patch, "_download", lambda url: b"not-an-image")
     rec = unit_patch.acquire_unit_patch(
@@ -157,7 +166,7 @@ def test_acquire_patch_non_image_rejected(tmp_path, monkeypatch):
 
 def test_acquire_patch_vision_error_fail_closed(tmp_path, monkeypatch):
     gc = MagicMock()
-    gc.extract_json_with_image.side_effect = RuntimeError("vision down")
+    gc.extract_json_with_image_base64.side_effect = RuntimeError("vision down")
     monkeypatch.setattr(unit_patch, "_safe_url", lambda u: u)
     monkeypatch.setattr(unit_patch, "_download", lambda url: _png_bytes(100, 100))
     rec = unit_patch.acquire_unit_patch(
@@ -175,11 +184,11 @@ def test_acquire_patch_rejects_ssrf_url(tmp_path, monkeypatch):
     """SSRF: a candidate URL whose host resolves to a private/metadata IP must be
     rejected BEFORE any vision call or download (no fetch of 169.254.169.254 etc.)."""
     gc = MagicMock()
-    gc.extract_json_with_image.return_value = {"is_patch": True}
+    gc.extract_json_with_image_base64.return_value = {"is_patch": True}
     vision_calls = []
-    gc.extract_json_with_image.side_effect = lambda **k: vision_calls.append(k) or {
-        "is_patch": True
-    }
+    gc.extract_json_with_image_base64.side_effect = lambda **k: vision_calls.append(
+        k
+    ) or {"is_patch": True}
     # _safe_url returns None for the unsafe host -> candidate skipped entirely.
     monkeypatch.setattr(unit_patch, "_safe_url", lambda u: None)
     dl_calls = []
@@ -203,7 +212,7 @@ def test_acquire_patch_requires_synced_root(tmp_path, monkeypatch):
     """output_root=None (e.g. S3-storage SQS worker) -> SKIP, never write a master
     to an unsynced ./artifacts (would be a durable dangling pointer)."""
     gc = MagicMock()
-    gc.extract_json_with_image.return_value = {"is_patch": True}
+    gc.extract_json_with_image_base64.return_value = {"is_patch": True}
     monkeypatch.setattr(unit_patch, "_safe_url", lambda u: u)
     monkeypatch.setattr(unit_patch, "_download", lambda u: _png_bytes(100, 100))
     rec = unit_patch.acquire_unit_patch(

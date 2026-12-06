@@ -71,6 +71,15 @@ PLACES_OUTPUT_SCHEMA = {
         # Geocoding-enrichment outputs (places_grok_geocode cascade) + identity fields.
         "country": make_nullable("string"),
         "geocode_source": make_nullable("string"),
+        # Provenance of a stored geocode (optional; only real values are written).
+        "geocoded_at": make_nullable("string"),
+        "geocode_query": make_nullable("string"),
+        "geocode_model": make_nullable("string"),
+        "geocode_request_id": make_nullable("string"),
+        "geocode_osm_type": make_nullable("string"),
+        "geocode_osm_id": {"type": ["integer", "null"]},
+        "geocode_license": make_nullable("string"),
+        "geocode_attribution": make_nullable("string"),
         "geo_review": make_nullable("string"),
         "place_name": make_nullable("string"),
         "identified_as": make_nullable("string"),

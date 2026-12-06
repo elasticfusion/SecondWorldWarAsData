@@ -39,7 +39,12 @@ def test_backfill_repairs_in_place(tmp_path):
                     "title": "Unknown",
                     "alt_title": "MS # B-810, Hans Schmidt",
                 },
-                "mentions": [{"verbatim_reference": "MS # B-810"}],
+                "mentions": [
+                    {
+                        "MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
+                        "verbatim_reference": "MS # B-810",
+                    }
+                ],
             }
         )
     )

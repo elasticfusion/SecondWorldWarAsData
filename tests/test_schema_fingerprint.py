@@ -37,17 +37,17 @@ def _fingerprint(schema: dict) -> str:
 EXPECTED = {
     "events": ("2.26", "9e4e0635943a3995"),
     "dates": ("2.27", "2121a8e1cea7d48b"),
-    "places": ("2.34", "974a381ed0abcf3c"),
-    "people": ("2.31", "6f374196f0c7a3de"),
-    "people_groups": ("2.32", "ec73a04149e0acd9"),
+    "places": ("2.35", "4055c816062bb18a"),
+    "people": ("2.32", "a89800038b3dc6bd"),
+    "people_groups": ("2.33", "f6a8c00388dfe89f"),
     "equipment": ("2.32", "06164f9e217b8729"),
     "weather": ("2.29", "1dd10da822d668dc"),
     "logistics": ("2.26", "3fd83ff254b3e0c1"),
     "casualties": ("2.28", "1cb30604ba96e5d1"),
     "maps": ("2.32", "572858fa9e43680d"),
     "map_features": ("2.27", "db0b239c77bb8484"),
-    "bibliography": ("2.39", "2e2b0b1b34af828c"),
-    "images": ("2.30", "0c249f6e6b940a55"),
+    "bibliography": ("2.40", "78c776f41a7e2e02"),
+    "images": ("2.31", "d9ccbe6c647f3d82"),
     "source_section": ("2.27", "3cbc15acff5a162b"),
 }
 

@@ -61,6 +61,10 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "award": {"type": "string"},
                             "class": make_nullable("string"),
                             "date_awarded": make_nullable("string"),
+                            # Provenance of the citation page: the date it was truly fetched and
+                            # the storage path of the preserved copy.
+                            "retrieved_date": make_nullable("string"),
+                            "preserved_path": make_nullable("string"),
                         },
                     },
                 },
@@ -125,6 +129,12 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "date_verified": {"type": ["boolean", "null"]},
                             "as_of_source_date": make_nullable("string"),
                             "source_title": make_nullable("string"),
+                            # 2.32: every title-membership answer (title_memberships): when it was
+                            # asked, the answer, and the Grok model + RequestID behind it
+                            "checked_at": make_nullable("string"),
+                            "check_answer": make_nullable("string"),
+                            "check_model": make_nullable("string"),
+                            "check_request_id": make_nullable("string"),
                         },
                     },
                 },

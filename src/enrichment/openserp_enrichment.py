@@ -3427,7 +3427,13 @@ def _acquire_group_unit_patch(
             url = r.get("url", "")
             if url and url not in seen:
                 seen.add(url)
-                candidates.append({"url": url, "title": r.get("title", "")})
+                candidates.append(
+                    {
+                        "url": url,
+                        "title": r.get("title", ""),
+                        "page_url": r.get("page_url", ""),
+                    }
+                )
     if not candidates:
         return None
     return unit_patch.acquire_unit_patch(

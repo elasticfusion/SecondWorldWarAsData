@@ -229,12 +229,24 @@ def _ask(
             note="no answer: nothing is recorded, so the map is read again next run",
         )
         return None, None
+    if not isinstance(answer, dict):
+        from src.extraction import map_depicted
+
+        map_depicted.warn_non_dict_answer(
+            "map_features",
+            kind,
+            answer,
+            lambda: map_depicted.evict_vision(
+                client, prompt, kind, image_base64=data, temperature=0.0
+            ),
+        )
+        return None, None
     rid = None
     try:
         rid = client.vision_base64_request_id(prompt, data, kind, _system_prompt(kind))
     except Exception:  # noqa: BLE001 - provenance field: unknown is recorded as null
         rid = None
-    return (answer if isinstance(answer, dict) else None), rid
+    return answer, rid
 
 
 def read_map(client: Any, img: Image.Image) -> Optional[Read]:
@@ -258,12 +270,14 @@ def read_map(client: Any, img: Image.Image) -> Optional[Read]:
     pending.raise_if_queued()
     if len(tiles) != len(grid):
         return None
-    model = None
-    try:
-        model = client._get_model(KIND_TILE)  # noqa: SLF001 - the client's own routing
-    except Exception:  # noqa: BLE001
-        model = None
-    return Read(legend, tiles, ids, model if isinstance(model, str) else None)
+    from src.extraction import map_depicted
+
+    model = map_depicted.model_for(client, KIND_TILE)
+    all_ids = len(ids) == len(grid) + 1  # the legend call and one per tile
+    map_depicted.warn_provenance_unknown(
+        "map_features", KIND_TILE, ids[0] if all_ids else None, model
+    )
+    return Read(legend, tiles, ids, model)
 
 
 # --- assembling the FeatureCollection --------------------------------------------------------

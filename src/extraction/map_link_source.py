@@ -105,7 +105,19 @@ def _vision_depicted(
             note="no answer: nothing is recorded, so the map is asked about again next run",
         )
         return None
-    return result if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        from src.extraction import map_depicted
+
+        map_depicted.warn_non_dict_answer(
+            "map_link",
+            VISION_KIND,
+            result,
+            lambda: map_depicted.evict_vision(
+                grok_client, prompt, VISION_KIND, image_url=img_url
+            ),
+        )
+        return None
+    return result
 
 
 def read_in_doc_maps(
@@ -371,6 +383,16 @@ def _read_figure_vision(
         summary["skipped"] += 1
         return
     if not isinstance(answer, dict):
+        from src.extraction import map_depicted
+
+        map_depicted.warn_non_dict_answer(
+            "map_link",
+            VISION_KIND,
+            answer,
+            lambda: map_depicted.evict_vision(
+                how.grok_client, prompt, VISION_KIND, image_base64=data
+            ),
+        )
         summary["skipped"] += 1
         return
     try:
@@ -402,10 +424,12 @@ def _store_answer(
 
     verdict = map_depicted.verdict_for(answer)
     depicted = answer.get("depicted")
+    model = map_depicted.model_for(grok_client, VISION_KIND)
+    map_depicted.warn_provenance_unknown("map_link", VISION_KIND, request_id, model)
     prov = map_depicted.provenance(
         verdict,
         kind=VISION_KIND,
-        model=map_depicted.model_for(grok_client, VISION_KIND),
+        model=model,
         request_id=request_id,
         image_url=image_url,
         found_in=book,

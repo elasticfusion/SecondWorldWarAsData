@@ -15,10 +15,14 @@ This module is the retrieval MECHANISM only. It is intentionally not wired to
 run automatically in a phase; the human-disposition UI (tracked TODO) drives it.
 """
 
+import hashlib
 import logging
+import os
 import random
 import threading
 import time
+import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -26,7 +30,10 @@ from urllib.parse import urlparse
 import yaml
 
 from src.utils.http_pool import BROWSER_USER_AGENT
-from src.utils.observe import observe_error
+from src.utils.fetch_provenance import ERROR, HIT, TEXTUAL, record_fetch_event
+from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.text_utils import safe_path_segment
+from src.utils.url_hygiene import redact_url
 
 logger = logging.getLogger(__name__)
 
@@ -186,30 +193,91 @@ def _download_to_quarantine(
     # address (§1.0d). Pass the ORIGINAL url (not clean_url's normalized form) so a significant
     # query string is preserved — _pinned_get only rewrites the netloc to the vetted IP.
     # a 429 / 5xx / network error is retried by _pinned_get's shared policy (Retry-After)
+    started = time.monotonic()
     resp = _pinned_get(url, host, vetted, timeout=60, headers=BROWSER_HEADERS)
-    if resp.status_code != 200:
-        return {"status": "error", "url": url, "reason": f"HTTP {resp.status_code}"}
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    name = Path(urlparse(url).path).name or "source"
-    out = dest_dir / name
-    written = 0
-    with open(out, "wb") as fh:
-        for chunk in resp.iter_content(chunk_size=65536):
-            if not chunk:
-                continue
-            written += len(chunk)
-            if written > max_bytes:
-                fh.close()
-                out.unlink(missing_ok=True)
-                return {
-                    "status": "too_large",
-                    "url": url,
-                    "reason": f"exceeded {max_bytes} bytes",
-                }
-            fh.write(chunk)
+    with closing(resp):  # streamed body: always release the connection
+        if resp.status_code != 200:
+            _record_download(url, resp.status_code, ERROR, started, error="non-200")
+            return {
+                "status": "error",
+                "url": url,
+                "reason": f"HTTP {resp.status_code}",
+            }
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        part = dest_dir / f".{uuid.uuid4().hex}.part"
+        digest, written = hashlib.sha256(), 0
+        try:
+            with open(part, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > max_bytes:
+                        _record_download(url, 200, ERROR, started, error="too_large")
+                        return {
+                            "status": "too_large",
+                            "url": url,
+                            "reason": f"exceeded {max_bytes} bytes",
+                        }
+                    digest.update(chunk)
+                    fh.write(chunk)
+            sha = digest.hexdigest()
+            out = dest_dir / _quarantine_name(url, sha)
+            part.replace(out)
+        finally:
+            part.unlink(missing_ok=True)
 
+    _record_download(url, 200, HIT, started, summary=f"sha256={sha} bytes={written}")
     # Mark quarantined; explicitly NOT processed.
     entry["retrieval_status"] = "retrieved_pending_review"
     entry["retrieved_path"] = str(out)
+    entry["retrieved_sha256"] = sha
     logger.info("Retrieved (pending review, not processed): %s -> %s", url, out)
-    return {"status": "retrieved_pending_review", "url": url, "path": str(out)}
+    return {
+        "status": "retrieved_pending_review",
+        "url": url,
+        "path": str(out),
+        "sha256": sha,
+    }
+
+
+def _quarantine_name(url: str, sha: str) -> str:
+    """Collision-free, traversal-safe file name: the URL's last path segment reduced to
+    ``[A-Za-z0-9._-]`` (never ``..``/a separator) with the content sha256 prefix before the
+    extension, so two URLs ending in the same name never overwrite each other."""
+    raw = Path(urlparse(url).path).name
+    stem, ext = os.path.splitext(safe_path_segment(raw, fallback="source", limit=100))
+    return f"{stem or 'source'}-{sha[:16]}{ext}"
+
+
+def _record_download(
+    url: str,
+    status: int,
+    outcome: str,
+    started: float,
+    *,
+    summary: Optional[str] = None,
+    error: Optional[str] = None,
+) -> None:
+    """Fetch-provenance event for one quarantine download (URL, time, status, sha256/size).
+    A telemetry failure is alerted, never allowed to fail the download."""
+    try:
+        record_fetch_event(
+            provider="source_retrieval",
+            endpoint=redact_url(url),
+            kind=TEXTUAL,
+            http_status=status,
+            outcome=outcome,
+            result_summary=summary,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            error=error,
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry must not break the download
+        observe_warn_counted(
+            "source_retrieval",
+            "provenance_record_failed",
+            key=(type(exc).__name__,),
+            error=type(exc).__name__,
+            note="fetch-provenance recording failed; the file was still stored. Check the "
+            "fetch-event table/credentials.",
+        )

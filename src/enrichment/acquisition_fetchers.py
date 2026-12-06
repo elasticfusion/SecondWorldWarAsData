@@ -38,6 +38,33 @@ def _http_only(urls: List[str]) -> List[str]:
     ]
 
 
+def _manifest_moved(naid: str, approved: str, looked_up: Dict[str, Any]) -> bool:
+    """True (alerted) when the scan list is not the approved one. A reply with a size missing
+    cannot be compared: it waits for the next run (warned), it is not called a change.
+    """
+    if approved == looked_up.get("manifest_sha256"):
+        return False
+    if any(x.get("size") is None for x in looked_up.get("scans") or []):
+        observe_warn_counted(
+            "acquisition",
+            "nara_scans_size_missing",
+            key=(str(naid),),
+            note="NARA's reply left a scan size out, so the list cannot be compared with the "
+            "approved one; nothing is downloaded now and the next run asks again. If it "
+            f"persists, check https://catalog.archives.gov/id/{naid}",
+            naId=naid,
+        )
+        return True
+    observe_error(
+        "acquisition",
+        "nara_scans_changed",
+        naId=naid,
+        note="NARA's scan list is not the one a person approved; nothing is downloaded. "
+        f"Review the record's scans again (https://catalog.archives.gov/id/{naid})",
+    )
+    return True
+
+
 # --- NARA ----------------------------------------------------------------------------------
 def _nara_fetcher(
     entry: Dict[str, Any], config: Dict[str, Any]
@@ -68,14 +95,7 @@ def _nara_fetcher(
             "(there is no re-approval step yet; TODO Group 3)",
             naId=naid,
         )
-    elif approved != looked_up.get("manifest_sha256"):
-        observe_error(
-            "acquisition",
-            "nara_scans_changed",
-            naId=naid,
-            note="NARA's scan list is not the one a person approved; nothing is downloaded. "
-            f"Review the record's scans again (https://catalog.archives.gov/id/{naid})",
-        )
+    elif _manifest_moved(naid, approved, looked_up):
         return None
     objs = looked_up["object_urls"]
     # NOTE: the api_key is needed ONLY for the metadata lookup above. The objectUrl byte-
@@ -368,13 +388,22 @@ def _plain_scan_parts(p: Any) -> bool:
     return not (odd_path or extras or p.port not in (None, 443))
 
 
+def scan_manifest_sha256(scans: "list") -> str:
+    """The fingerprint of a scan list (each scan's URL and declared size, in order). NARA gives no
+    checksum of its own, so this is the one the approval pins and a download re-checks.
+    """
+    import hashlib
+
+    return hashlib.sha256(
+        json.dumps([[s["url"], s["size"]] for s in scans]).encode("utf-8")
+    ).hexdigest()
+
+
 def nara_scans(record: Dict[str, Any]) -> Dict[str, Any]:
     """The page scans of a NARA record (``digitalObjects``) as a download would fetch them: each
     scan's URL, file name, type and size, in reply order; any URL off NARA's media paths is dropped
     and counted. ``manifest_sha256`` fingerprints the list (URLs + sizes), so a download can tell
     that it still fetches exactly what a person approved."""
-    import hashlib
-
     scans, refused = [], 0
     for o in record.get("digitalObjects") or []:
         if not isinstance(o, dict):
@@ -390,9 +419,7 @@ def nara_scans(record: Dict[str, Any]) -> Dict[str, Any]:
                 "size": small_int_bytes(o.get("objectFileSize")),
             }
         )
-    fingerprint = hashlib.sha256(
-        json.dumps([[s["url"], s["size"]] for s in scans]).encode("utf-8")
-    ).hexdigest()
+    fingerprint = scan_manifest_sha256(scans)
     return {
         "scans": scans,
         "refused": refused,

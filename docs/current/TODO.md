@@ -1222,25 +1222,64 @@ answered yet):**
 
 **Provenance**
 
-- [ ]  src/ecs_entrypoint.py:2625-2670 - _download_phase3_provenance_inputs failure alerts but Phase 3 continues, writing records with no SourceSectionID - stop via _alert_phase_stopped + _queue_followup + _exit_before_work
-- [ ]  src/ecs_entrypoint.py:3442-3455 - unscoped Phase 3 (no BOOK_NAME) skips provenance gate and is never held - validate the corpus or fail closed
-- [ ]  scripts/pin_ghcnd.py:117-134,95-104 - MANIFEST.json has no source bucket/keys/pinned_at/etag/sha256/pinned_by; ghcnd cannot verify; re-pinning with fewer --years silently narrows CURRENT.json; s3.copy no ChecksumAlgorithm - add fields, verify on first read, warn if years not a superset
-- [ ]  src/enrichment/bibliography_resolver.py:2610-2650 - _page_verdict fetches page every pass, uncached, no recorded_fetch provenance - cache per run; record the fetch
-- [ ]  src/enrichment/exact_download.py:463-479,637-642,src/enrichment/acquisition_fetchers.py:69 - NARA PDF built from up to 25 scans; provenance has only catalog URL and PDF hash; no manifest_sha256 check - store scans (url,size,sha256) and manifest_sha256 in provenance and source_metadata.download
-- [ ]  src/enrichment/award_polite_source.py:187-200,award_source_pages.py:44-70,award_hall_of_valor.py:126 - preserve_page path dropped: award carries no pointer to preserved page; cache hit skips preservation; retrieved_date is run date for earlier-cached page - add preserved_path and true fetch date to AwardCitation and award record
-- [ ]  src/enrichment/find_recheck.py:173-185,397,86-87,428 - kept page missing/altered (PageUnusable): live page recorded as new baseline silently; corrupt state silent - observe_warn_counted with fetch_event_id; baseline only when page_kept False
-- [ ]  src/enrichment/unit_patch.py:46-77,183-186,src/enrichment/openserp_enrichment.py:963 - vision_verified asserted for bytes Grok fetched itself; later _download fetches again - send base64 of stored bytes
-- [ ]  src/enrichment/unit_patch.py:250-275 - stored patch has no licence/copyright, fetched_at, page URL, model/request id, fetch_provenance event - same provenance set as web_photos
-- [ ]  src/enrichment/source_retrieval.py:166-170 - output filename from URL path unsanitised (.., duplicates overwrite); response never closed; no recorded_fetch or sha256; module not wired - safe_path_segment + sha256 in name; record fetch
-- [ ]  src/enrichment/wayback.py:222-247 - provenance telemetry failure swallowed; snapshot content fetch records no event - record snapshot fetch; alert on failure
-- [ ]  src/enrichment/places_grok_geocode.py:661-700 - geocode stores no timestamp, geocoder query, model/request id, OSM licence (ODbL)/object id - add geocoded_at, geocode_query, OSM id
-- [ ]  src/extraction/bibliography.py:618-655 - deterministic-pass mention has no EventID/Sub-eventID/SourceSectionID - pass note's SourceSectionID
-- [ ]  src/extraction/images.py:462-470,361-395 - url_capture_date always None and license always "Public Domain - Original source material" regardless of book; no recorded_fetch (uses private url_hygiene._pinned_get); SSRF/not-image/fetch failures DEBUG, reason discarded - take license/copyright_date from chapter meta; stamp capture date; record fetch; count reasons and alert on high failure rate
-- [ ]  src/extraction/link_relevancy.py,image_place_link.py,enrich_biographies.py - grok_client.chat_completion(prompt) for book-bound questions without book= - verify client reads current_book or add parameter
-- [ ]  src/extraction/map_features.py:187-206,map_depicted.py:176-180,map_link_source.py:354-356,282 - non-dict vision answer silent; request_id/model recorded null without log - observe_warn_counted request_id_unknown
-- [ ]  src/extraction/source_recheck.py:356-376,406-418 - Grok failure warning only; post_hook failure debug; stored values str(val) (repr of list/dict); _provenance sourced_from original_text with constant confidence 0.8, no EventID/RequestID/model - validate fields; record ids
-- [ ]  src/extraction/title_memberships.py:400-420 - NO/UNKNOWN answer leaves date_verified False with no checked_at (re-asked each run); YES stores no model/RequestID/asked_at - store checked_at and ids
-- [ ]  src/schemas/bibliography_output.py:326-342 - bibliography mentions: no required (MentionID/EventID/Sub-eventID/verbatim_reference); Sub-eventID non-nullable unlike other entities - require MentionID, EventID; decide nullability once
+- [x]  src/ecs_entrypoint.py:2625-2670 - _download_phase3_provenance_inputs failure alerts but Phase 3 continues, writing records with no SourceSectionID - stop via _alert_phase_stopped + _queue_followup + _exit_before_work
+- [x]  src/ecs_entrypoint.py:3442-3455 - unscoped Phase 3 (no BOOK_NAME) skips provenance gate and is never held - validate the corpus or fail closed
+- [x]  scripts/pin_ghcnd.py:117-134,95-104 - MANIFEST.json has no source bucket/keys/pinned_at/etag/sha256/pinned_by; ghcnd cannot verify; re-pinning with fewer --years silently narrows CURRENT.json; s3.copy no ChecksumAlgorithm - add fields, verify on first read, warn if years not a superset
+- [x]  src/enrichment/bibliography_resolver.py:2610-2650 - _page_verdict fetches page every pass, uncached, no recorded_fetch provenance - cache per run; record the fetch
+- [x]  src/enrichment/exact_download.py:463-479,637-642,src/enrichment/acquisition_fetchers.py:69 - NARA PDF built from up to 25 scans; provenance has only catalog URL and PDF hash; no manifest_sha256 check - store scans (url,size,sha256) and manifest_sha256 in provenance and source_metadata.download
+- [x]  src/enrichment/award_polite_source.py:187-200,award_source_pages.py:44-70,award_hall_of_valor.py:126 - preserve_page path dropped: award carries no pointer to preserved page; cache hit skips preservation; retrieved_date is run date for earlier-cached page - add preserved_path and true fetch date to AwardCitation and award record
+- [x]  src/enrichment/find_recheck.py:173-185,397,86-87,428 - kept page missing/altered (PageUnusable): live page recorded as new baseline silently; corrupt state silent - observe_warn_counted with fetch_event_id; baseline only when page_kept False
+- [x]  src/enrichment/unit_patch.py:46-77,183-186,src/enrichment/openserp_enrichment.py:963 - vision_verified asserted for bytes Grok fetched itself; later _download fetches again - send base64 of stored bytes
+- [x]  src/enrichment/unit_patch.py:250-275 - stored patch has no licence/copyright, fetched_at, page URL, model/request id, fetch_provenance event - same provenance set as web_photos
+- [x]  src/enrichment/source_retrieval.py:166-170 - output filename from URL path unsanitised (.., duplicates overwrite); response never closed; no recorded_fetch or sha256; module not wired - safe_path_segment + sha256 in name; record fetch
+- [x]  src/enrichment/wayback.py:222-247 - provenance telemetry failure swallowed; snapshot content fetch records no event - record snapshot fetch; alert on failure
+- [x]  src/enrichment/places_grok_geocode.py:661-700 - geocode stores no timestamp, geocoder query, model/request id, OSM licence (ODbL)/object id - add geocoded_at, geocode_query, OSM id
+- [x]  src/extraction/bibliography.py:618-655 - deterministic-pass mention has no EventID/Sub-eventID/SourceSectionID - pass note's SourceSectionID
+- [x]  src/extraction/images.py:462-470,361-395 - url_capture_date always None and license always "Public Domain - Original source material" regardless of book; no recorded_fetch (uses private url_hygiene._pinned_get); SSRF/not-image/fetch failures DEBUG, reason discarded - take license/copyright_date from chapter meta; stamp capture date; record fetch; count reasons and alert on high failure rate
+- [x]  src/extraction/link_relevancy.py,image_place_link.py,enrich_biographies.py - grok_client.chat_completion(prompt) for book-bound questions without book= - verify client reads current_book or add parameter
+- [x]  src/extraction/map_features.py:187-206,map_depicted.py:176-180,map_link_source.py:354-356,282 - non-dict vision answer silent; request_id/model recorded null without log - observe_warn_counted request_id_unknown
+- [x]  src/extraction/source_recheck.py:356-376,406-418 - Grok failure warning only; post_hook failure debug; stored values str(val) (repr of list/dict); _provenance sourced_from original_text with constant confidence 0.8, no EventID/RequestID/model - validate fields; record ids
+- [x]  src/extraction/title_memberships.py:400-420 - NO/UNKNOWN answer leaves date_verified False with no checked_at (re-asked each run); YES stores no model/RequestID/asked_at - store checked_at and ids
+- [x]  src/schemas/bibliography_output.py:326-342 - bibliography mentions: no required (MentionID/EventID/Sub-eventID/verbatim_reference); Sub-eventID non-nullable unlike other entities - require MentionID, EventID; decide nullability once
+
+**Provenance (MEDIUM): status and notes (2026-12-05)** - all items fixed in code (tests
+`tests/unit/test_pv*_*.py`), not yet validated on a run. Schemas: bibliography 2.40, people 2.32,
+people_groups 2.33, places 2.35, images 2.31 (all additive). Notes:
+- Phase 3 stops (and the book is queued) when its provenance inputs can't be downloaded; an unscoped
+  Phase 3 validates every book under `output/content/` (stray dirs alerted) and fails closed when none.
+- GHCN-D pin: MANIFEST.json records source bucket/keys, ETag, S3 SHA-256, pinned_at/by; ghcnd verifies
+  each pinned file once per run (mismatch = file not used, alert); a narrowing re-pin needs `--force`.
+  Existing pins have no checksums: one warning per run until re-pinned with `--apply`.
+- NARA exact downloads keep each scan (url, size, sha256) and the approved scan-list fingerprint; an
+  unmeasured size or a truncated body is retried, a confirmed mismatch is refused.
+- Stored Grok RequestIDs are the ids the client actually stamped (`GrokClient.request_id_for`); none
+  is stored for a kind that carries no id, and no model is stored when the client can't say.
+- Images: only a book's own figure inherits the chapter licence; a third-party image is `unknown`.
+  Follow-up: image records written before this keep "Public Domain - Original source material" (no
+  repair script yet).
+- Groups: `_provenance` (written by source_recheck) was not in the groups schema
+  (additionalProperties false), so a schema-checked write of such a record fails validation; it is
+  declared now (2.33). Not checked: whether any group write was actually refused on dev.
+- Bibliography deterministic mentions get the chapter's EventID + SourceSectionID when its
+  source_section record exists (alert otherwise). Older mentions keep none (no repair).
+- `source_retrieval.retrieve_source` has no caller (dormant, kept for the disposition UI).
+- Follow-up: `validate_provenance` has no multi-book pass; the unscoped gate reads the corpus once per
+  book (no paid calls).
+- Follow-up: map vision cache eviction uses the client's private key helpers; a public
+  `GrokClient.evict_vision` would be cleaner.
+
+**Owner questions (Provenance, 2026-12-05):**
+1. Bibliography mentions: require `MentionID` (and later `EventID`)? That is a BREAKING schema step: it
+   needs a release upgrade and a check that no stored mention lacks `MentionID` (minted since
+   2026-03; S3 not checked).
+2. title_memberships: a NO/UNKNOWN answer is now never re-asked. Add a re-ask interval
+   (e.g. `title_membership.recheck_days`)?
+3. find_recheck: a find whose kept page is lost gets `needs_review` + an alert. Also put it in the
+   review queue?
+4. Places: geocoding is not request-bound, so no RequestID is stored. Make `places` request-bound so
+   Grok echoes and the client verifies one?
+5. exact_download: a gated NARA record over the scan limit is released by copying the file by hand.
+   Build an approval item for it?
 
 **Security**
 

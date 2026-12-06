@@ -217,12 +217,18 @@ def test_a_host_that_never_answers_goes_to_a_human(monkeypatch, tmp_path):
 
 
 def test_a_timeout_is_an_outage_and_a_refused_connection_a_dead_link(monkeypatch):
+    """A DNS outage and a timed-out GET are outages (asked again); a refused connection is a
+    dead link. safe_get_with_reason keeps the timeout distinct."""
     import requests
 
     import src.extraction.images as images
     import src.utils.url_hygiene as uh
 
-    monkeypatch.setattr(uh, "resolved_host_is_safe", lambda h: ["93.184.216.34"])
+    monkeypatch.setattr(uh, "resolve_host", lambda h: (None, uh.HOST_TRANSIENT))
+    assert images._safe_image_response_with_reason("https://e.org/x.jpg")[1] == (
+        "fetch_timeout"
+    )
+    monkeypatch.setattr(uh, "resolve_host", lambda h: (["93.184.216.34"], "ok"))
     for exc, reason in (
         (requests.Timeout(), "fetch_timeout"),
         (requests.ConnectionError(), "fetch_error"),
@@ -278,8 +284,14 @@ def test_the_image_fetch_tells_an_outage_from_a_dead_link(monkeypatch, code, rea
     import src.extraction.images as images
     import src.utils.url_hygiene as uh
 
-    monkeypatch.setattr(uh, "resolved_host_is_safe", lambda h: ["93.184.216.34"])
-    monkeypatch.setattr(uh, "_pinned_get", lambda *a, **k: _resp(code))
+    monkeypatch.setattr(uh, "resolve_host", lambda h: (["93.184.216.34"], "ok"))
+    monkeypatch.setattr(
+        uh,
+        "_pinned_get",
+        lambda *a, **k: SimpleNamespace(
+            status_code=code, iter_content=lambda n: [b""], raw=None, close=lambda: None
+        ),
+    )
     assert images._safe_image_response_with_reason("https://example.org/x.jpg") == (
         None,
         reason,

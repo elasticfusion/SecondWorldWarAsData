@@ -81,6 +81,34 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
             "type": ["object", "null"],
             "additionalProperties": True,
             "properties": {
+                # 2.40: an exact download (exact_download): a NARA PDF built from scans keeps each
+                # scan (url, size, sha256) and the approved scan-list fingerprint
+                "download": {
+                    "type": ["object", "null"],
+                    "additionalProperties": True,
+                    "properties": {
+                        "scans": {
+                            "type": ["array", "null"],
+                            "maxItems": 25,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "url": {"type": "string"},
+                                    "size": {"type": "integer"},
+                                    "sha256": {
+                                        "type": "string",
+                                        "pattern": "^[0-9a-f]{64}$",
+                                    },
+                                },
+                            },
+                        },
+                        "manifest_sha256": {
+                            "type": ["string", "null"],
+                            "pattern": "^([0-9a-f]{64})?$",  # "" when none was found
+                        },
+                    },
+                },
                 "findings": {
                     "type": ["array", "null"],
                     "items": {
@@ -342,10 +370,18 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
+                # No required keys yet: requiring MentionID (minted by the one writer,
+                # _build_mention) is a BREAKING step (version_steps) that needs a release upgrade
+                # and a check of the stored records first (owner question). EventID cannot be
+                # required: a deterministic-pass note carries no event at write time.
                 "properties": {
                     "MentionID": ulid_field(),
                     "EventID": ulid_field(),
-                    "Sub-eventID": ulid_field(),
+                    # nullable like every other entity's mention (casualties/images): a citation
+                    # is not always tied to one sub-event
+                    "Sub-eventID": ulid_field(nullable=True),
+                    # 2.40: the source_section the citing note belongs to (durable attribution)
+                    "SourceSectionID": ulid_field(nullable=True),
                     # 2.39: deterministic_ids.book_id(book): the citing book's identity
                     "BookID": ulid_field(),
                     "book": make_nullable("string"),

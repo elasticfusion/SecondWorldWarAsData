@@ -2333,6 +2333,22 @@ class GrokClient:
 
         return f"{prompt}:img_{hashlib.sha256(image_base64.encode()).hexdigest()[:16]}"
 
+    def request_id_for(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        cache_type: str = "default",
+        temperature: float = 0.1,
+    ) -> Optional[str]:
+        """The RequestID ``extract_json(prompt, system_prompt, cache_type=...)`` asks with and
+        checks its answer against (a request-bound kind: derived from its cache key), or None for
+        a kind that carries none (nothing echoes an id then, so none may be recorded).
+        """
+        _, _, rid = self._stored_identity(
+            prompt, system_prompt, cache_type, temperature, None
+        )
+        return rid or None
+
     def vision_base64_request_id(
         self,
         prompt: str,

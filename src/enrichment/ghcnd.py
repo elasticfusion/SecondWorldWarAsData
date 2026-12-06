@@ -32,7 +32,12 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from src.enrichment.noaa_weather import DATATYPE_MAP
 from src.utils.aws_clients import is_s3_not_found, s3_and_bucket
 from src.utils.geo import bearing_deg, compass16, haversine_km
-from src.utils.observe import observe, observe_warn, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -248,12 +253,116 @@ def build_observed(
     return obs
 
 
+class PinVerifyError(Exception):
+    """A pinned object does not match MANIFEST.json."""
+
+
 class PinnedCopy:
     """The pinned copy in our bucket: version, pinned years, the station table."""
 
     def __init__(self, s3: Any, bucket: str, version: str, years: Set[int]):
         self.s3, self.bucket, self.version, self.years = s3, bucket, version, years
         self._stations: Optional[Dict[str, Station]] = None
+        self._manifest: Optional[Dict[str, Dict[str, Any]]] = None
+        self._verified: Set[str] = set()
+        self._warned_legacy = False
+        self._manifest_bad = False
+        self._etags: Dict[str, Optional[str]] = {}  # key -> manifest ETag verified
+
+    def _manifest_objects(self) -> Dict[str, Dict[str, Any]]:
+        """key -> manifest entry for this version ({} for a manifest that predates verification
+        or is absent). A read error other than not-found raises so the caller defers the file.
+        """
+        if self._manifest is None:
+            try:
+                raw = self.s3.get_object(
+                    Bucket=self.bucket, Key=f"{PIN_PREFIX}/{self.version}/MANIFEST.json"
+                )["Body"].read()
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 - not-found = legacy pin; else defer
+                if not is_s3_not_found(exc):
+                    raise
+                self._manifest = {}
+                return self._manifest
+            try:
+                objs = json.loads(raw)["objects"]
+                self._manifest = {o["key"]: o for o in objs if "key" in o}
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                self._manifest_bad = True
+                observe_error(
+                    "ghcnd",
+                    "pin_manifest_malformed",
+                    note=f"{PIN_PREFIX}/{self.version}/MANIFEST.json exists but cannot be "
+                    "parsed, so the pinned copy is NOT used; rerun scripts/pin_ghcnd.py --apply",
+                    error=type(exc).__name__,
+                )
+                self._manifest = {}
+        if self._manifest_bad:
+            raise PinVerifyError(f"{self.version}: MANIFEST.json is malformed")
+        return self._manifest
+
+    def verify(self, key: str) -> None:
+        """Check a pinned object against MANIFEST.json (size, SHA-256 and ETag) once per run.
+        Raises PinVerifyError on a mismatch (the file must not be used). A manifest written
+        before verification existed is accepted with one counted warning."""
+        if key in self._verified:
+            return
+        entry = self._manifest_objects().get(key)
+        if not entry or not (entry.get("checksum_sha256") or entry.get("etag")):
+            self._verified.add(key)
+            if self._warned_legacy:
+                return
+            self._warned_legacy = True
+            observe_warn_counted(
+                "ghcnd",
+                "pin_unverifiable",
+                key=(self.version,),
+                note=f"the pinned {self.version} copy has no checksums in MANIFEST.json, so it "
+                "cannot be verified; rerun scripts/pin_ghcnd.py --apply to re-pin",
+            )
+            return
+        head = self.s3.head_object(Bucket=self.bucket, Key=key, ChecksumMode="ENABLED")
+        self._etags[key] = entry.get("etag")
+        got = {
+            "bytes": head.get("ContentLength"),
+            "checksum_sha256": head.get("ChecksumSHA256"),
+            "etag": head.get("ETag"),
+        }
+        bad = [k for k in got if entry.get(k) is not None and entry[k] != got[k]]
+        if bad:
+            observe_error(
+                "ghcnd",
+                "pin_mismatch",
+                note=f"{key} differs from MANIFEST.json ({', '.join(bad)}); it was NOT used. "
+                "Investigate the bucket, then rerun scripts/pin_ghcnd.py --apply",
+                key=key,
+                fields=",".join(bad),
+            )
+            raise PinVerifyError(key)
+        self._verified.add(key)
+
+    def _get(self, key: str) -> Any:
+        """get_object pinned to the verified manifest ETag (IfMatch), so an object swapped
+        between verify() and the read is refused (412) instead of used."""
+        args: Dict[str, Any] = {"Bucket": self.bucket, "Key": key}
+        if self._etags.get(key):
+            args["IfMatch"] = self._etags[key]
+        try:
+            return self.s3.get_object(**args)
+        except Exception as exc:  # noqa: BLE001 - only a 412 is translated
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+            if code in ("PreconditionFailed", "412"):
+                observe_error(
+                    "ghcnd",
+                    "pin_mismatch",
+                    note=f"{key} changed after verification; it was NOT used. "
+                    "Investigate the bucket, then rerun scripts/pin_ghcnd.py --apply",
+                    key=key,
+                    fields="etag",
+                )
+                raise PinVerifyError(key) from exc
+            raise
 
     @classmethod
     def load(cls, s3: Any, bucket: str) -> Optional["PinnedCopy"]:
@@ -298,19 +407,18 @@ class PinnedCopy:
     @property
     def stations(self) -> Dict[str, Station]:
         if self._stations is None:
-            raw = self.s3.get_object(
-                Bucket=self.bucket,
-                Key=f"{PIN_PREFIX}/{self.version}/ghcnd-stations.txt",
-            )["Body"].read()
+            key = f"{PIN_PREFIX}/{self.version}/ghcnd-stations.txt"
+            self.verify(key)
+            raw = self._get(key)["Body"].read()
             self._stations = parse_stations(raw.decode("utf-8", "replace"))
         return self._stations
 
     def year_rows(
         self, year: int, dates: Set[str], stats: Optional[Dict[str, int]] = None
     ) -> YearRows:
-        body = self.s3.get_object(Bucket=self.bucket, Key=year_key(self.version, year))[
-            "Body"
-        ]
+        key = year_key(self.version, year)
+        self.verify(key)
+        body = self._get(key)["Body"]
         try:
             return read_year_rows(io.BufferedReader(_Raw(body)), dates, stats)
         finally:

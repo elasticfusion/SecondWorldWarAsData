@@ -18,7 +18,12 @@ from src.utils.file_lock import atomic_write_bytes
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
-from src.utils.observe import observe, observe_info, observe_warn
+from src.utils.observe import (
+    observe,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.search_cache import TRANSIENT
 
 logger = logging.getLogger(__name__)
@@ -159,38 +164,55 @@ def _safe_image_response(cleaned: str):
 
 def _safe_image_response_with_reason(cleaned: str, timeout: Optional[float] = None):
     """Reason-aware variant of ``_safe_image_response``. Returns (response, "ok") or
-    (None, <ssrf_blocked|fetch_error|bad_status>)."""
-    from urllib.parse import urlparse
+    (None, <ssrf_blocked|fetch_timeout|fetch_error|bad_status|bad_status_transient>).
 
-    from src.utils.url_hygiene import _pinned_get, resolved_host_is_safe
+    The GET is ``url_hygiene.safe_get`` (the public SSRF-safe fetch: host vetted, connection
+    pinned to a vetted IP, no redirects, body capped, one fetch-provenance event per request),
+    never the private pinned getter. A timeout (or a body too slow to arrive) is ``fetch_timeout``
+    (an outage, asked again); any other transport failure is ``fetch_error``."""
+    from src.utils.url_hygiene import (
+        HOST_BLOCKED,
+        HOST_OK,
+        fetch_refusal,
+        redact_url,
+        safe_get_with_reason,
+    )
 
-    host = (urlparse(cleaned).hostname or "").lower()
-    vetted = resolved_host_is_safe(host)
-    if vetted is None:
-        logger.warning("image fetch blocked (host resolves non-public): %s", host)
-        return None, "ssrf_blocked"
-    try:
-        resp = _pinned_get(
-            cleaned,
-            host,
-            vetted,
-            timeout=timeout or _DOWNLOAD_TIMEOUT,
-            headers={"User-Agent": _USER_AGENT},
-        )
-    except Exception as exc:  # noqa: BLE001 - fetch failure must be non-fatal
-        logger.debug("Failed to download %s: %s", cleaned, exc)
-        import requests
-
-        # a timeout is the host not answering now (an outage); refused / TLS / DNS is a link
-        # that does not work (it uses an attempt, so a dead host cannot stay pending forever)
-        if isinstance(exc, requests.Timeout):
-            return None, "fetch_timeout"
-        return None, "fetch_error"
+    refusal = fetch_refusal(cleaned)
+    if refusal != HOST_OK:
+        if refusal == HOST_BLOCKED:
+            logger.warning(
+                "image fetch blocked (host resolves non-public): %s",
+                redact_url(cleaned)[:120],
+            )
+            return None, "ssrf_blocked"
+        return None, "fetch_timeout"  # DNS did not answer now: asked again next run
+    resp, why = safe_get_with_reason(
+        cleaned,
+        timeout=timeout or _DOWNLOAD_TIMEOUT,
+        headers={"User-Agent": _USER_AGENT},
+        max_bytes=_MAX_IMAGE_BYTES
+        + 1,  # one byte over the cap, so stream_capped sees too_large
+    )
+    if resp is None:
+        if why == "blocked":
+            return None, _blocked_reason(cleaned)
+        # a timeout is the host not answering now (an outage: asked again), not a dead link
+        return None, "fetch_timeout" if why == "timeout" else "fetch_error"
     if resp.status_code != 200:
         # 429 / 5xx: the host is down or throttling, not a dead link (task 1.2f)
         transient = resp.status_code == 429 or resp.status_code >= 500
         return None, "bad_status_transient" if transient else "bad_status"
     return resp, "ok"
+
+
+def _blocked_reason(cleaned: str) -> str:
+    """Reason for a refusal by safe_get's own vetting after fetch_refusal said ok: a DNS transient
+    is an outage (fetch_timeout, asked again), anything else a permanent refusal."""
+    from src.utils.url_hygiene import HOST_BLOCKED, HOST_OK, fetch_refusal
+
+    recheck = fetch_refusal(cleaned)
+    return "ssrf_blocked" if recheck in (HOST_OK, HOST_BLOCKED) else "fetch_timeout"
 
 
 def _is_valid_image_body(body: bytes, content_type: str) -> bool:
@@ -497,8 +519,83 @@ def _image_dimensions(body: bytes) -> Tuple[Optional[int], Optional[int]]:
         return None, None
 
 
+# What to do about each fetch failure reason (the alert says it; counted per reason, not per image)
+_FETCH_FAILURE_NOTES = {
+    "ssrf_blocked": "the image URL points at a non-public host and was refused: fix the image URL in "
+    "the source (it should be a public http(s) address)",
+    "flagged": "the image URL is on a malicious-link list and was refused: check the source link",
+    "not_an_image": "the URL did not return an image (an HTML page or error body): fix the image "
+    "URL in the source",
+    "too_large": "the image is over the size cap and was not kept: fetch it by hand if needed",
+    "bad_status": "the image host answered with an error status (a dead link): fix or replace "
+    "the image URL",
+    "bad_status_transient": "the image host is down or throttling: re-run the images step later",
+    "fetch_timeout": "the image host did not answer in time: re-run the images step later",
+    "fetch_error": "the image could not be fetched (host refused, TLS or network failure): check "
+    "the image URL, then re-run the images step",
+    "figure_unreadable": "the book's own figure file is unreadable in storage: re-run Phase 0 for "
+    "the book",
+}
+# a chapter whose image fetches mostly fail has a broken source or an unreachable host
+FETCH_FAIL_MIN_ATTEMPTS = 5
+FETCH_FAIL_RATE_ALERT = 0.5
+
+
+def _note_fetch(tally: Optional[Counter], url: str, reason: str) -> None:
+    """Count one image fetch (``tally`` = the chapter's) and, for a failure, count its reason
+    (one alert per reason, repeats summarised) so a failure is never silently discarded.
+    """
+    if tally is not None:
+        tally["attempts"] += 1
+        if reason != "ok":
+            tally["failed"] += 1
+            tally[f"reason:{reason}"] += 1
+    if reason == "ok" or reason == "figure_deferred":  # deferred has its own alert
+        return
+    from src.utils.url_hygiene import redact_url
+
+    observe_warn_counted(
+        "images",
+        "fetch_failed",
+        key=(reason,),
+        reason=reason,
+        url=redact_url(url)[:120],
+        note=_FETCH_FAILURE_NOTES.get(
+            reason,
+            "the image fetch failed: check the image URL and re-run the images step",
+        ),
+    )
+
+
+def report_fetch_failure_rate(book: str, chapter: str, tally: Counter) -> bool:
+    """End of a chapter: alert (error) when most of its image fetches failed. True when alerted."""
+    attempts, failed = tally.get("attempts", 0), tally.get("failed", 0)
+    if attempts < FETCH_FAIL_MIN_ATTEMPTS or failed / attempts <= FETCH_FAIL_RATE_ALERT:
+        return False
+    from src.utils.observe import observe_error
+
+    reasons = {k[7:]: v for k, v in tally.items() if k.startswith("reason:")}
+    observe_error(
+        "images",
+        "fetch_failure_rate",
+        book=book,
+        chapter=chapter,
+        attempts=attempts,
+        failed=failed,
+        reasons=reasons,
+        note="most of this chapter's image fetches failed: see the images.fetch_failed alerts for "
+        "the reasons, fix the image URLs (or wait out a host outage), then re-run the images "
+        "step for the book",
+    )
+    return True
+
+
 def _download_image(
-    url: str, image_id: str, storage_dir: Path, defer_transient: bool = False
+    url: str,
+    image_id: str,
+    storage_dir: Path,
+    defer_transient: bool = False,
+    tally: Optional[Counter] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[int], Optional[int], Optional[str]]:
     """Download image (SSRF-safe). Returns (relative_local_path, file_format, width, height,
     encodingFormat) or (None,)*5 on failure. Media metadata (dims + MIME) is derived from the
@@ -509,9 +606,11 @@ def _download_image(
 
     ``defer_transient``: a book figure that could not be read now (outage) raises
     ``FigureDeferred`` instead of returning the same (None,)*5 as a missing one, so the caller
-    can leave the image to be retried next run.
+    can leave the image to be retried next run. ``tally``: the chapter's fetch counts (attempts,
+    failures by reason), for the failure-rate alert.
     """
     body, ext, reason = fetch_image_bytes_with_reason(url)
+    _note_fetch(tally, url, "ok" if body is not None else reason)
     if body is None:
         if defer_transient and reason == "figure_deferred":
             raise FigureDeferred(url)
@@ -572,6 +671,23 @@ def _caption_title(caption: Optional[str]) -> Optional[str]:
     return head if sum(c.isalpha() for c in head) >= 3 else None
 
 
+UNKNOWN_LICENSE = "unknown"
+
+
+def chapter_license(
+    chapter_meta: Optional[Dict[str, Any]], own_figure: bool = True
+) -> Dict[str, Any]:
+    """The licence fields an image inherits from its chapter (the parsed file's ``license`` and
+    ``copyright_date``, set at intake by src/ingestion/book_metadata). A chapter that states no
+    licence gives "unknown": public domain is never assumed. Only the book's OWN figures inherit
+    (owner rule 2026-12-03: a licence is not inherited from the citing page): a third-party image
+    (``own_figure`` False) is "unknown" until a licence lookup decides."""
+    meta = (chapter_meta or {}) if own_figure else {}
+    lic = str(meta.get("license") or "").strip()
+    date = str(meta.get("copyright_date") or "").strip()
+    return {"license": lic or UNKNOWN_LICENSE, "copyright_date": date or None}
+
+
 def _create_image_record(
     img: dict,
     image_id: str,
@@ -582,14 +698,23 @@ def _create_image_record(
     date_val: Optional[str],
     local_copy: Optional[str],
     book: str,
+    chapter_meta: Optional[Dict[str, Any]] = None,
+    capture_date: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create spec-compliant image record."""
+    """Create spec-compliant image record. ``chapter_meta``: the chapter's parsed file (its
+    ``license`` / ``copyright_date`` become the image's); ``capture_date``: when the image bytes
+    were fetched (None when they were not)."""
     url = img.get("url")
     alt = img.get("alt_text", "")
     # The PRINTED caption Phase 1 paired to the figure (src/parser._pair_image_captions): source
     # text, so it is kept verbatim and is the best title when there is no alt text.
     caption = (img.get("caption") or "").strip() or None
     content_type = _classify_content_type(alt, url or "")
+    from src.ingestion import book_figures
+
+    own_figure = bool(url) and book_figures.is_figure_key(url)
+    if own_figure:  # read from storage, not fetched over HTTP: no capture date
+        capture_date = None
 
     record: Dict[str, Any] = {
         "ImageID": image_id,
@@ -604,8 +729,8 @@ def _create_image_record(
         "resource_type": "online" if url else "offline",
         "url": url,
         "local_copy": local_copy,
-        "url_capture_date": None,
-        "license": "Public Domain - Original source material",
+        "url_capture_date": capture_date,
+        **chapter_license(chapter_meta, own_figure),
         "description": alt,
         "caption": caption,
         "extracted_date": utc_now_iso_z(),
@@ -781,6 +906,8 @@ def _process_single_image(
     captioner: Optional[Any] = None,
     place_links: Optional[_LinkIndex] = None,
     date_links: Optional[_LinkIndex] = None,
+    chapter_meta: Optional[Dict[str, Any]] = None,
+    tally: Optional[Counter] = None,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     """Process one image. Returns (record, local_copy).
 
@@ -803,11 +930,14 @@ def _process_single_image(
     local_copy = None
     width = height = None
     encoding_format = None
+    capture_date = None
     url = img.get("url", "")
     if download and url:
         local_copy, _, width, height, encoding_format = _download_image(
-            url, image_id, storage_dir, defer_transient=True
+            url, image_id, storage_dir, defer_transient=True, tally=tally
         )
+        if local_copy:
+            capture_date = utc_now_iso_z()  # the bytes were fetched just now
 
     record = _create_image_record(
         img,
@@ -819,6 +949,8 @@ def _process_single_image(
         date_val,
         local_copy,
         book,
+        chapter_meta,
+        capture_date,
     )
     # Tier-1 deterministic media metadata (schema.org images 2.27+) — derived from the bytes we
     # already downloaded; only set when known (null-over-guess). Fail-safe.
@@ -918,6 +1050,7 @@ def extract_images(
         book = parsed.get("book", "")
         event_data = _load_event_data(parsed_file)
         doc_map_urls = _doc_map_urls(parsed)
+        tally: Counter = Counter()  # this chapter's image fetches
 
         for img in imgs:
             images_seen += 1
@@ -936,10 +1069,13 @@ def extract_images(
                 doc_map_urls,
                 place_links,
                 date_links,
+                parsed,
+                tally,
             )
             extracted += e_d
             downloaded += d_d
             skipped += s_d
+        report_fetch_failure_rate(book, parsed_file.stem, tally)
 
     # Save index under a LOCKED union-merge: re-read the on-disk index inside the lock and merge
     # THIS run's entries, rather than a raw full overwrite that would clobber a concurrent image
@@ -1037,10 +1173,11 @@ def _alert_figure_deferred(book: str, url: str) -> None:
     )
 
 
-def _process_or_defer(img, head: tuple, links: tuple):
-    """(record, local_copy) of one image, or None when its figure is deferred (alerted)."""
+def _process_or_defer(img, head: tuple, links: tuple, chapter: tuple = (None, None)):
+    """(record, local_copy) of one image, or None when its figure is deferred (alerted).
+    ``chapter``: (the chapter's parsed file, its fetch tally)."""
     try:
-        return _process_single_image(img, *head, *links)
+        return _process_single_image(img, *head, *links, *chapter)
     except FigureDeferred:
         _alert_figure_deferred(head[1], str(img.get("url", "")))
         return None
@@ -1084,6 +1221,8 @@ def _extract_one_image(
     doc_map_urls: AbstractSet[str] = frozenset(),
     place_links: Optional[_LinkIndex] = None,
     date_links: Optional[_LinkIndex] = None,
+    chapter_meta: Optional[Dict[str, Any]] = None,
+    tally: Optional[Counter] = None,
 ) -> "Tuple[int, int, int]":
     """Process one parsed image: skip if already-seen or a map, else build+write the entity, update
     the index/existing_urls (by reference), and download the file. Returns (extracted, downloaded,
@@ -1106,6 +1245,7 @@ def _extract_one_image(
         img,
         (event_data, book, places_dir, dates_dir, download, storage_dir, captioner),
         (place_links, date_links),
+        (chapter_meta, tally),
     )
     if processed is None:
         return 0, 0, 0

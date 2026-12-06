@@ -19,6 +19,9 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from src.extraction.source_recheck import answer_identity
+from src.utils.clock import utc_now_iso
+
 logger = logging.getLogger(__name__)
 
 # Title/honorific -> (group name, group_kind). "" = the group is filled from context
@@ -219,27 +222,76 @@ def enrich_title_memberships(person: Dict) -> int:
         return 0
 
 
+def _membership_prompt(name: str, group: str, year: str) -> str:
+    return (
+        f"Historical fact check. Was {name} a member of {group} in {year}? "
+        f"Answer with exactly one word: YES, NO, or UNKNOWN."
+    )
+
+
+def _record_check(
+    aff: Dict[str, Any], choice: str, grok_client: Any, prompt: str
+) -> None:
+    """Stamp the answer onto the affiliation: when, what, and which model/RequestID said it."""
+    aff["checked_at"] = utc_now_iso()
+    aff["check_answer"] = choice
+    for k, v in answer_identity(grok_client, prompt, "default").items():
+        aff[f"check_{k}"] = v
+
+
+def _needs_check(aff: Any) -> bool:
+    """A title-implied affiliation that is neither verified nor already answered."""
+    return (
+        isinstance(aff, dict)
+        and not aff.get("date_verified")
+        and bool(aff.get("implied_from_title"))
+        and not aff.get("checked_at")
+    )
+
+
 def _validate_one_membership(aff: Any, name: str, grok_client: Any) -> int:
-    """Validate one affiliation in place; return 1 if newly verified true, else 0."""
-    if not isinstance(aff, dict) or aff.get("date_verified"):
+    """Validate one affiliation in place; return 1 if newly verified true, else 0.
+
+    EVERY answer (YES, NO, UNKNOWN) is recorded with when/model/RequestID, and an answered NO or
+    UNKNOWN is not asked (and paid for) again: the module has no re-ask interval, so an answer
+    stands until the affiliation is rebuilt. An error or an unusable reply records nothing
+    (deferred: the next run asks again)."""
+    if not _needs_check(aff):
         return 0
-    if not aff.get("implied_from_title"):
-        return 0
-    year = aff.get("as_of_source_date")
-    group = aff.get("group")
+    year, group = aff.get("as_of_source_date"), aff.get("group")
     if not (name and group and year):
         return 0
     try:
-        answer = _ask_membership(grok_client, name, group, year)
-    except Exception as e:  # noqa: BLE001 - leave unverified on error
-        logger.warning("membership temporal-validation skipped (%s): %s", group, e)
+        choice = _ask_membership_choice(grok_client, name, group, year)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - leave unchecked on error: asked again next run
+        _warn_check_failed(group, e)
         return 0
-    if answer is True:
+    if choice is None:
+        return 0  # unusable reply (already observed by ask_choice): deferred, not an answer
+    _record_check(aff, choice, grok_client, _membership_prompt(name, group, year))
+    if choice == "YES":
         aff["date_verified"] = True
         return 1
-    elif answer is False:
-        aff["date_verified"] = False  # explicit negative; keep flagged, not asserted
+    aff["date_verified"] = False  # NO/UNKNOWN: keep flagged, not asserted
     return 0
+
+
+def _warn_check_failed(group: str, error: Exception) -> None:
+    from src.utils.observe import observe_warn_counted
+
+    reason = type(error).__name__
+    observe_warn_counted(
+        "title_memberships",
+        "check_failed",
+        key=(reason,),
+        note=f"the membership date check for '{group}' failed ({reason}); the affiliation "
+        "stays unverified and is asked again next run. Check the Grok key, credit and status "
+        "if this repeats",
+        reason=reason,
+        group=group,
+    )
 
 
 def validate_membership_dates(person: Dict, grok_client: Any) -> int:
@@ -258,21 +310,18 @@ def validate_membership_dates(person: Dict, grok_client: Any) -> int:
     return verified
 
 
-def _ask_membership(
+def _ask_membership_choice(
     grok_client: Any, name: str, group: str, year: str
-) -> Optional[bool]:
-    """Ask Grok a yes/no temporal-membership question. Returns True/False/None(unsure)."""
-    prompt = (
-        f"Historical fact check. Was {name} a member of {group} in {year}? "
-        f"Answer with exactly one word: YES, NO, or UNKNOWN."
-    )
+) -> Optional[str]:
+    """Ask Grok the yes/no temporal-membership question. Returns "YES", "NO", "UNKNOWN", or None
+    when the reply was none of them (nothing to record)."""
+    prompt = _membership_prompt(name, group, year)
     from src.utils.grok_choice import ask_choice, can_reask, evictor
 
-    choice = ask_choice(
+    return ask_choice(
         lambda: grok_client.chat_completion(prompt),
         ("YES", "NO", "UNKNOWN"),
         evictor(grok_client, prompt),
         what="title_membership",
         reask=can_reask(grok_client),
     )
-    return {"YES": True, "NO": False}.get(choice or "")

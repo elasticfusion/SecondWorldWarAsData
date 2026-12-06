@@ -26,11 +26,12 @@ def _findings(ok):
     return SimpleNamespace(ok=ok, failed={"P2-Q1": 0 if ok else 3})
 
 
-def test_no_book_is_skipped_loudly(monkeypatch):
+def test_unscoped_run_with_no_corpus_fails_closed(monkeypatch):
     monkeypatch.delenv("BOOK_NAME", raising=False)
-    with mock.patch.object(ee, "observe_warn") as warn:
-        assert ee._provenance_gate("2") == (True, "no book to validate")
-    assert warn.call_args.args[:2] == ("provenance", "validation_skipped")
+    with mock.patch.object(ee, "observe_error") as err:
+        passed, reason = ee._provenance_gate("2")
+    assert not passed and "could not run" in reason
+    assert err.call_args.args[:2] == ("provenance", "validation_failed")
 
 
 def test_the_book_is_validated_on_the_refreshed_corpus_and_the_report_uploaded(

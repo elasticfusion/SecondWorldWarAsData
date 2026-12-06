@@ -13,8 +13,10 @@ changes, Phase 3 keeps using the earlier pin. The pipeline roles cannot write th
 
 import argparse
 import json
+import getpass
 import logging
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Tuple
 
@@ -22,7 +24,7 @@ from typing import Any, List, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.enrichment.ghcnd import PIN_PREFIX, valid_version, year_key  # noqa: E402
-from src.utils.aws_clients import data_bucket, get_s3  # noqa: E402
+from src.utils.aws_clients import data_bucket, get_s3, is_s3_not_found  # noqa: E402
 
 SOURCE_BUCKET = "noaa-ghcn-pds"
 TABLES = ("ghcnd-stations.txt", "ghcnd-inventory.txt", "ghcnd-version.txt")
@@ -59,9 +61,73 @@ def plan(version: str, years: List[int]) -> List[Tuple[str, str]]:
     return items
 
 
+def identity() -> str:
+    """Who pinned: the AWS caller ARN when STS answers, else the OS user.
+
+    The ARN carries the account id; it is kept on purpose (operator audit needs it)."""
+    try:
+        import boto3
+
+        return boto3.client("sts").get_caller_identity()["Arn"]
+    except Exception:  # noqa: BLE001 - provenance only; the OS user is a fine fallback
+        return getpass.getuser()
+
+
+def current_years(s3: Any, bucket: str) -> List[int]:
+    """Years of the active pin: [] only when there is no CURRENT.json (not found).
+
+    Any other failure (AccessDenied, throttling, unparsable file) raises CurrentUnreadable, so
+    the narrowing guard can never pass because the check itself failed."""
+    try:
+        body = s3.get_object(Bucket=bucket, Key=f"{PIN_PREFIX}/CURRENT.json")["Body"]
+        return sorted(int(y) for y in json.loads(body.read())["years"])
+    except Exception as exc:  # noqa: BLE001 - classified below
+        if is_s3_not_found(exc):
+            return []
+        raise CurrentUnreadable(f"{type(exc).__name__}: {exc}") from exc
+
+
+class CurrentUnreadable(Exception):
+    """CURRENT.json exists but could not be read; the narrowing check cannot run."""
+
+
+def narrowing(old: List[int], new: List[int]) -> List[int]:
+    """Years the active pin has that the new pin would drop."""
+    return sorted(set(old) - set(new))
+
+
+def copy_one(s3: Any, bucket: str, src: str, dst: str) -> dict:
+    """Server-side copy with an S3-computed SHA-256; returns the manifest entry.
+
+    ChecksumAlgorithm=SHA256 makes S3 compute and store the checksum during the copy, so no
+    bytes are downloaded (the by-year files are large). For multipart copies it is a
+    checksum-of-checksums ("<b64>-<parts>"), which is exactly what head_object returns later, so
+    ghcnd can verify without a download. The ETag is recorded as well."""
+    s3.copy(
+        {"Bucket": SOURCE_BUCKET, "Key": src},
+        bucket,
+        dst,
+        ExtraArgs={"ChecksumAlgorithm": "SHA256"},
+    )
+    head = s3.head_object(Bucket=bucket, Key=dst, ChecksumMode="ENABLED")
+    return {
+        "key": dst,
+        "bytes": head["ContentLength"],
+        "source_bucket": SOURCE_BUCKET,
+        "source_key": src,
+        "etag": head.get("ETag"),
+        "checksum_sha256": head.get("ChecksumSHA256"),
+    }
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--years", default=DEFAULT_YEARS)
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="allow a pin whose years do not include every year of CURRENT.json",
+    )
     ap.add_argument("--apply", action="store_true", help="copy (default is a dry run)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -77,6 +143,34 @@ def main(argv=None) -> int:
             e,
         )
         return 1
+
+
+def _blocked_by_narrowing(
+    s3: Any, bucket: str, years: List[int], args: argparse.Namespace
+) -> bool:
+    """Warn when the new pin drops years CURRENT.json has; True = refuse (apply without --force)."""
+    try:
+        old = current_years(s3, bucket)
+    except CurrentUnreadable as exc:
+        logger.error(
+            "Cannot read %s/CURRENT.json (%s), so the narrowing check cannot run. Fix the "
+            "bucket permissions or retry%s.",
+            PIN_PREFIX,
+            exc,
+            "; --apply refused" if args.apply else "",
+        )
+        return bool(args.apply)
+    dropped = narrowing(old, years)
+    if not dropped:
+        return False
+    logger.warning(
+        "--years %s would DROP pinned years %s that CURRENT.json has today; Phase 3 would "
+        "lose them. Add them to --years%s.",
+        args.years,
+        dropped,
+        "" if args.force else " (or pass --force to narrow on purpose)",
+    )
+    return bool(args.apply and not args.force)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -98,13 +192,12 @@ def _run(args: argparse.Namespace) -> int:
     logger.info("GHCND %s -> s3://%s/%s/%s/", version, bucket, PIN_PREFIX, version)
     for src, dst in items:
         logger.info("  %s %s -> %s", "copy" if args.apply else "would copy", src, dst)
+    if _blocked_by_narrowing(s3, bucket, years, args):
+        return 3
     if not args.apply:
         logger.info("Dry run. Rerun with --apply to copy.")
         return 0
-    for src, dst in items:
-        s3.copy(
-            {"Bucket": SOURCE_BUCKET, "Key": src}, bucket, dst
-        )  # server side; multipart for the large files
+    objects = [copy_one(s3, bucket, src, dst) for src, dst in items]
     if (
         read_version(public_s3) != version
     ):  # NOAA refreshed mid-copy: the label would be false
@@ -114,11 +207,13 @@ def _run(args: argparse.Namespace) -> int:
             version,
         )
         return 1
-    sizes = {d: s3.head_object(Bucket=bucket, Key=d)["ContentLength"] for _, d in items}
     manifest = {
         "version": version,
         "years": years,
-        "objects": [{"key": d, "bytes": n} for d, n in sizes.items()],
+        "source_bucket": SOURCE_BUCKET,
+        "pinned_at": datetime.now(timezone.utc).isoformat(),
+        "pinned_by": identity(),
+        "objects": objects,
     }
     s3.put_object(
         Bucket=bucket,

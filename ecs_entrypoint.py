@@ -3129,15 +3129,15 @@ def _download_phase3_provenance_inputs(_s3, book_name: str) -> None:
 
     if book_name:
         if not is_safe_slug(book_name):
-            observe_error(
-                "provenance",
-                "prefetch_refused",
+            _alert_phase_stopped(
+                "provenance_prefetch_refused",
+                "The book name is not a safe slug, so its source sections were NOT downloaded "
+                "and its records would get no SourceSectionID provenance: Phase 3 stopped "
+                "before any work. Fix BOOK_NAME (the slug rule: src/ingestion/book_slug.py). "
+                + _queue_followup("config", f"unsafe book slug {book_name[:80]!r}"),
                 book=book_name[:80],
-                note="The book name is not a safe slug, so its source sections were NOT "
-                "downloaded and its records get no SourceSectionID provenance. Fix BOOK_NAME "
-                "(the slug rule: src/ingestion/book_slug.py), then re-run Phase 3",
             )
-            return
+            _exit_before_work()
         prefix = f"output/content/{book_name}/"
     else:
         prefix = "output/content/"
@@ -3149,16 +3149,17 @@ def _download_phase3_provenance_inputs(_s3, book_name: str) -> None:
             n,
             book_name or "ALL books",
         )
-    except Exception as e:  # noqa: BLE001 - Phase 3 goes on; the gap is alerted
-        observe_error(
-            "provenance",
-            "prefetch_failed",
+    except Exception as e:  # noqa: BLE001 - Phase 3 must not run without its sources
+        _alert_phase_stopped(
+            "provenance_prefetch_failed",
+            "The source sections of this run were not downloaded, so its records would get no "
+            "SourceSectionID provenance: Phase 3 stopped before any work. Check S3 access to "
+            "output/content/. "
+            + _queue_followup("connectivity", f"provenance inputs: {type(e).__name__}"),
             book=book_name or "ALL",
             error=type(e).__name__,
-            note="The book's source sections were not downloaded, so this Phase 3 run "
-            "cannot stamp SourceSectionID provenance. Check S3 access to output/content/, "
-            "then re-run Phase 3 for the book",
         )
+        _exit_before_work()
 
 
 def _download_phase3_from_s3() -> None:
@@ -3976,21 +3977,50 @@ def _refresh_validation_corpus(book: str = "", entities: tuple = ()) -> None:
             _download_s3_prefix_skip_existing(s3, f"output/{ent}/")
 
 
+def _corpus_books() -> List[str]:
+    """The book slugs under the local ``output/content/`` (an unscoped run's whole corpus).
+
+    Only a directory whose name is a valid slug (src.ingestion.book_slug.is_safe_slug) AND that
+    holds at least one ``*-event.json`` is a book. Anything else (a stray directory that would
+    only yield a HARD "no readable event") is skipped with an actionable alert.
+    """
+    from src.ingestion.book_slug import is_safe_slug
+
+    root = WORKDIR / "output" / "content"
+    if not root.is_dir():
+        return []
+    books = []
+    for d in sorted(root.iterdir()):
+        if not d.is_dir():
+            continue
+        if is_safe_slug(d.name) and next(d.glob("*-event.json"), None) is not None:
+            books.append(d.name)
+            continue
+        observe_warn_counted(
+            "provenance",
+            "stray_content_dir",
+            key=("stray", d.name),
+            note=f"output/content/{d.name}/ is not a book (invalid slug or no *-event.json): "
+            "it was skipped by the provenance gate. Remove it locally and from "
+            f"s3://{BUCKET}/output/content/{d.name}/ if it is junk, or fix its name/contents",
+            directory=d.name,
+        )
+    return books
+
+
 def _provenance_gate(phase: str, refresh: bool = True) -> tuple:
-    """Provenance validation of this task's book at a phase end, against the post-sync corpus
-    (scripts/validate_provenance). Returns (passed, reason). The report is uploaded to
+    """Provenance validation at a phase end, against the post-sync corpus
+    (scripts/validate_provenance). Returns (passed, reason). Reports are uploaded to
     ``output/reports/provenance/``. FAIL-CLOSED: a validation that cannot run does not pass.
     ``refresh=False`` when the caller already refreshed the local corpus (Phase 3).
+    A task with a BOOK_NAME validates that book; an UNSCOPED task validates EVERY book of the
+    corpus (none found = failed, not passed), so a whole-corpus run is held like a book's.
+    The corpus is refreshed ONCE, before the per-book loop. COST: scripts.validate_provenance
+    validates one book per call and each call re-reads every entity file of the corpus, so an
+    unscoped run is O(books x entity files) local parsing (no paid calls); there is no
+    multi-book pass to use.
     """
     book = os.environ.get("BOOK_NAME", "")
-    if not book:
-        observe_warn(
-            "provenance",
-            "validation_skipped",
-            phase=phase,
-            note="no BOOK_NAME: provenance validation is per book",
-        )
-        return True, "no book to validate"
     import time as _time
 
     started = _time.monotonic()
@@ -3999,15 +4029,21 @@ def _provenance_gate(phase: str, refresh: bool = True) -> tuple:
 
         if refresh:
             _refresh_validation_corpus(book, vp.TEXT_CITING_ENTITIES)
-        findings, report = vp.validate_and_record(WORKDIR / "output", book, phase)
+        books = [book] if book else _corpus_books()
+        if not books:
+            raise LookupError("no book under output/content/ to validate")
+        results = [
+            (b, *vp.validate_and_record(WORKDIR / "output", b, phase)) for b in books
+        ]
     except Exception as e:  # noqa: BLE001 - fail closed, loudly
         observe_error(
             "provenance",
             "validation_failed",
             phase=phase,
-            book=book,
+            book=book or "ALL",
             error=type(e).__name__,
-            note="provenance validation could not run: treated as failed",
+            note="provenance validation could not run: treated as failed. Check S3 access "
+            "and that output/content/ holds the book's records, then re-run",
         )
         return False, f"provenance validation could not run ({type(e).__name__})"
     observe(
@@ -4015,15 +4051,28 @@ def _provenance_gate(phase: str, refresh: bool = True) -> tuple:
         "gate_timing",
         status="ok",
         phase=phase,
-        book=book,
+        book=book or "ALL",
+        books=len(results),
         seconds=round((_time.monotonic() - started), 1),
     )
-    _upload_provenance_report(report, f"output/{vp.report_key(book, phase)}")
-    if findings.ok:
+    return _provenance_verdict(vp, phase, results)
+
+
+def _provenance_verdict(vp, phase: str, results: list) -> tuple:
+    """Upload each book's report; (passed, reason) over the books' findings."""
+    failed_books, hard = [], 0
+    for b, findings, report in results:
+        _upload_provenance_report(report, f"output/{vp.report_key(b, phase)}")
+        if not findings.ok:
+            failed_books.append(b)
+            hard += sum(findings.failed.values())
+    if not failed_books:
         return True, "provenance validation passed"
+    more = f" (+{len(failed_books) - 5} more)" if len(failed_books) > 5 else ""
     return False, (
-        f"provenance validation failed: {sum(findings.failed.values())} hard finding(s) "
-        f"(report s3://{BUCKET}/output/{vp.report_key(book, phase)})"
+        f"provenance validation failed: {hard} hard finding(s) in "
+        f"{', '.join(failed_books[:5])}{more} "
+        f"(reports s3://{BUCKET}/output/reports/provenance/)"
     )
 
 

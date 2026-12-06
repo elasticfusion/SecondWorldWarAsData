@@ -144,6 +144,9 @@ def extract_bibliography_deterministic(
     if notes is None:
         return 0
     bib_dir = output_root / "bibliography"
+    chapter_ids = _chapter_section_ids(parsed_file, output_root)
+    if chapter_ids:  # parsed notes carry no ids: the chapter's own anchor (note's wins)
+        notes = [{**chapter_ids, **n} for n in notes]
     stored, skipped_stub = _store_notes(notes, bib_dir, book, chapter)
     try:
         observe(
@@ -154,10 +157,56 @@ def extract_bibliography_deterministic(
             notes=len(notes),
             stored=stored,
             skipped_stub=skipped_stub,
+            source_section=bool(chapter_ids),
         )
     except Exception:  # noqa: BLE001 - observability never breaks the pass
         pass
     return stored
+
+
+def _chapter_section_ids(parsed_file: Path, output_root: Path) -> Dict[str, str]:
+    """``{EventID, SourceSectionID}`` of the chapter the parsed file is, or ``{}`` (alerted).
+
+    EventID is derived exactly as the event pass does (``deterministic_ids.event_id`` over the
+    parsed book / chapter_title / section_id, see ``windows.window_event``); it is returned only
+    when the chapter's ``source_section`` record exists, whose SourceSectionID is then read from it
+    (``source_section._find_section_record_by_event_id``: the event's own dir first)."""
+    from src.extraction.source_section import _find_section_record_by_event_id
+    from src.utils.deterministic_ids import event_id
+
+    data = read_json(parsed_file, default=None, on_corrupt=ALERT, scope="bibliography")
+    if not isinstance(data, dict):
+        return {}
+    section = data.get("section_id") or data.get("section") or "full"
+    eid = event_id(data.get("book"), data.get("chapter_title"), section)
+    rec_path = _find_section_record_by_event_id(
+        output_root, eid, near=parsed_file.parent / "source_section"
+    )
+    rec = (
+        read_json(
+            rec_path,
+            default=None,
+            on_corrupt=ALERT,
+            scope="bibliography",
+            note=f"{rec_path.name} cannot be read, so this chapter's mentions get no "
+            "SourceSectionID; repair or delete the file, then re-run the step",
+        )
+        if rec_path
+        else None
+    )
+    sid = rec.get("SourceSectionID") if isinstance(rec, dict) else None
+    if isinstance(sid, str) and ULID_REGEX.match(sid):
+        return {"EventID": eid, "SourceSectionID": sid}
+    observe_warn_counted(
+        "bibliography",
+        "chapter_source_section_missing",
+        key=("no_record" if rec_path is None else "bad_record",),
+        file=parsed_file.name,
+        note="this chapter's bibliography mentions get no SourceSectionID/EventID (provenance "
+        "gap); run the Phase 2 event + source_section pass for the chapter, then re-run the "
+        "bibliography pass",
+    )
+    return {}
 
 
 def materialize_bibliography_to_local(output_root: Path) -> int:
@@ -340,6 +389,11 @@ def _note_to_material(note: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "source_url": url,
         "resource_urls": [],
     }
+    # Provenance the note carries (a real ULID only; _build_mention drops anything else): the
+    # citing source_section and, when known, the event / sub-event.
+    for idf in ("SourceSectionID", "EventID", "Sub-eventID"):
+        if note.get(idf):
+            material[idf] = note[idf]
     # NO licence here (owner 2026-12-03): a bibliography licence is not inherited from the page
     # that cites the work (a HyperWar volume is public domain; a commercial book it cites is
     # not). Each cited work is judged on its own facts by copyright_calculator in Phase 3.
@@ -640,7 +694,7 @@ def _build_mention(
 
     from src.schemas import ULID_PATTERN as _ULID  # single ULID source
 
-    for idf in ("EventID", "Sub-eventID"):
+    for idf in ("EventID", "Sub-eventID", "SourceSectionID"):
         val = material.get(idf)
         if isinstance(val, str) and _re.match(_ULID, val):
             mention[idf] = val

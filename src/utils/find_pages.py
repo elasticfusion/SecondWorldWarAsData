@@ -344,10 +344,20 @@ class PageUnusable(Exception):
     """A find names a kept page that is missing or is not the page it names (never submitted)."""
 
 
+class PageReadFailed(PageUnusable):
+    """The page could not be read for a reason that says nothing about the page (S3 throttling, a
+    timeout, a network or permission error): the page may well exist, so a caller that judges the
+    page (find_recheck) retries later instead of calling it lost. A subclass of ``PageUnusable``
+    so the callers that only catch that (fetch_review: not submitted, tried next batch;
+    web_photos: page fetched again) keep working unchanged."""
+
+
 def load(fields: Dict[str, Any]) -> Optional[bytes]:
     """The kept page of a find (its ``page_sha256``), checked against the checksum. None when the
     find names no page (it was queued before pages were kept, or its write failed). Raises
-    ``PageUnusable`` when the named page is missing or its bytes do not match."""
+    ``PageUnusable`` when the named page is missing (not found) or its bytes do not match, and its
+    subclass ``PageReadFailed`` when the read failed for any other reason (transient: retry).
+    """
     sha = fields.get("page_sha256")
     if not sha:
         return None
@@ -358,8 +368,16 @@ def load(fields: Dict[str, Any]) -> Optional[bytes]:
         body = _storage().read_bytes(page_path)
     except (
         Exception
-    ) as e:  # noqa: BLE001 - a missing or unreadable page is not submitted
-        raise PageUnusable(f"the page could not be read ({type(e).__name__})") from e
+    ) as e:  # noqa: BLE001 - classified below: absent vs. could not be read
+        from src.utils.aws_clients import is_s3_not_found
+
+        if isinstance(e, FileNotFoundError) or is_s3_not_found(e):
+            raise PageUnusable(
+                f"the page could not be read ({type(e).__name__})"
+            ) from e
+        raise PageReadFailed(
+            f"the page read failed, not known to be missing ({type(e).__name__})"
+        ) from e
     if content_sha256(body) != sha:
         raise PageUnusable("the page's bytes do not match its checksum")
     return body

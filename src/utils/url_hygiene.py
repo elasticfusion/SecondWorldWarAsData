@@ -664,12 +664,27 @@ def safe_get(url, *, timeout=None, headers=None, max_bytes=_SAFE_FETCH_MAX_BYTES
 
     Callers that only need HTML text should prefer ``fetch_text_safe``.
     """
+    resp, _reason = safe_get_with_reason(
+        url, timeout=timeout, headers=headers, max_bytes=max_bytes
+    )
+    return resp
+
+
+def safe_get_with_reason(
+    url, *, timeout=None, headers=None, max_bytes=_SAFE_FETCH_MAX_BYTES
+):
+    """``safe_get`` that also says why there is no response: (response, "ok"), or (None, reason)
+    with reason "blocked" (URL refused by the guards), "timeout" (connect/read timed out or the
+    body did not arrive in time: the host is not answering now, an outage, not a dead link) or
+    "error" (any other failure). Same guards as ``safe_get``."""
+    import requests
+
     target, host, vetted, verdict = _vet_fetch_target(url)
     if verdict != HOST_OK or not target:
         logger.warning(
             "safe_get blocked (%s): %s", verdict, redact_url(target or url)[:120]
         )
-        return None
+        return None, "blocked"
     req_headers = {"User-Agent": _SAFE_FETCH_UA}
     if headers:
         req_headers.update(headers)
@@ -682,15 +697,19 @@ def safe_get(url, *, timeout=None, headers=None, max_bytes=_SAFE_FETCH_MAX_BYTES
             timeout=eff_timeout,
             headers=req_headers,
         )
-        body = _read_capped_body(resp, max_bytes, target)
+        body, why = _capped_body_and_reason(resp, max_bytes, target)
         if body is None:
             resp.close()
-            return None  # a failed fetch, like any other (the warning above says why)
+            # a failed fetch, like any other (the warning says why)
+            return None, "timeout" if why == "too_slow" else "error"
         resp._content = body  # noqa: SLF001 - cap the body
-        return resp
+        return resp, "ok"
+    except requests.Timeout as exc:
+        logger.debug("safe_get timed out for %s: %s", redact_url(target), exc)
+        return None, "timeout"
     except Exception as exc:  # noqa: BLE001 - any network failure -> None (fail-closed)
         logger.debug("safe_get failed for %s: %s", redact_url(target), exc)
-        return None
+        return None, "error"
 
 
 # The longest a body may take to arrive, whatever the per-read timeout: a host that drips one
@@ -740,9 +759,14 @@ def _read_capped_body(resp, max_bytes, cleaned) -> Optional[bytes]:
     """``stream_capped`` for safe_get. An over-long body is TRUNCATED to the cap (callers compare
     its size with their cap, as before); a gzip bomb or a body that did not arrive in time is NO
     body (None): half a page must never be read as the page."""
+    return _capped_body_and_reason(resp, max_bytes, cleaned)[0]
+
+
+def _capped_body_and_reason(resp, max_bytes, cleaned):
+    """(body, why) for ``_read_capped_body``: ``why`` is stream_capped's reason."""
     body, why = stream_capped(resp, max_bytes)
     if why == "ok":
-        return body
+        return body, why
     logger.warning(
         "safe_get body %s (cap %d bytes, deadline %.0f s): %s",
         why,
@@ -750,7 +774,7 @@ def _read_capped_body(resp, max_bytes, cleaned) -> Optional[bytes]:
         body_deadline_s(max_bytes),
         redact_url(cleaned),
     )
-    return body if why == "too_large" else None
+    return (body if why == "too_large" else None), why
 
 
 def fetch_text_safe(

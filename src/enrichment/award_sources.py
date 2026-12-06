@@ -158,13 +158,17 @@ class AwardCitation:
     citation_text: str
     source_name: str
     source_url: str
-    retrieved_date: str  # ISO-8601
+    retrieved_date: Optional[
+        str
+    ]  # ISO-8601 date the page was truly fetched (None = unknown)
     award: str = ""  # the award this citation is for, if the source specifies
     verified: bool = False
     language: str = "English"  # source language; non-English is translated on attach
     # The recipient-matching rule that verified this citation (e.g. "full_name_v2"). Copied to
     # the award so a later run can tell rule-verified citations from older ones.
     match_rule: Optional[str] = None
+    # Storage path (S3 key / local path) of the preserved copy of the source page.
+    preserved_path: Optional[str] = None
 
 
 class AwardCitationSource(Protocol):
@@ -481,7 +485,12 @@ def _source_one_award(award: dict, name: str, srcs) -> bool:
         award["citation_language"] = language
     award["source_name"] = citation.source_name
     award["source_url"] = citation.source_url
-    award["retrieved_date"] = citation.retrieved_date
+    if citation.retrieved_date:
+        award["retrieved_date"] = citation.retrieved_date
+    else:
+        award.pop("retrieved_date", None)  # unknown: never keep a stale/guessed date
+    if citation.preserved_path:
+        award["preserved_path"] = citation.preserved_path
     award["verified"] = citation.verified
     if citation.match_rule:
         award["match_rule"] = citation.match_rule

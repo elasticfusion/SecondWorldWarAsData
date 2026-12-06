@@ -322,13 +322,20 @@ def test_nara_scans_are_built_into_one_pdf(bucket, monkeypatch, tmp_path):
                                            "https://catalog.archives.gov/medialive/2.png"]},
     )  # fmt: skip
     monkeypatch.setattr(
-        ed, "fetch", lambda u, s, dest, cap=0: Path(dest).write_bytes(png)
+        ed,
+        "fetch",
+        lambda u, s, dest, cap=0: (
+            Path(dest).write_bytes(png),
+            {"bytes": len(png), "sha256": "a" * 64},
+        )[1],
     )
     entry = _entry(
         url="https://catalog.archives.gov/id/123", source="nara_catalog", naId="123"
     )
     assert ed.download_one(entry, {"nara_api_key": "k"}, bucket, "data") == "ingested"
-    assert entry["source_metadata"]["download"]["pages"] == 2
+    dl = entry["source_metadata"]["download"]
+    assert dl["pages"] == 2
+    assert [s["sha256"] for s in dl["scans"]] == ["a" * 64] * 2
 
 
 def test_the_step_counts_retries_outages_and_alerts_refusals(

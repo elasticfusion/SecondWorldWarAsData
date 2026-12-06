@@ -253,6 +253,12 @@ def test_pin_script_plan_and_years():
     assert items["ghcnd-stations.txt"] == f"{g.PIN_PREFIX}/v9/ghcnd-stations.txt"
 
 
+def _no_such_key():
+    err = Exception("no such key")
+    err.response = {"Error": {"Code": "NoSuchKey"}}
+    return err
+
+
 def test_pin_script_dry_run_copies_nothing(monkeypatch, capsys):
     import scripts.pin_ghcnd as p
 
@@ -261,6 +267,8 @@ def test_pin_script_dry_run_copies_nothing(monkeypatch, capsys):
 
     class C:
         def get_object(self, **k):
+            if k["Key"].endswith("CURRENT.json"):
+                raise _no_such_key()
             return {"Body": _Body(b"3.35-x\n")}
 
         def copy(self, *a, **k):
@@ -381,6 +389,8 @@ def test_pin_script_aborts_when_version_changes_mid_copy(monkeypatch):
 
     class C:
         def get_object(self, **k):
+            if k["Key"].endswith("CURRENT.json"):
+                raise _no_such_key()
             return {"Body": _Body(next(versions))}
 
         def copy(self, *a, **k):

@@ -81,7 +81,9 @@ def test_retrieved_pending_review_quarantine(tmp_path, monkeypatch):
     assert res["status"] == "retrieved_pending_review"
     assert Path(res["path"]).exists()
     assert entry["retrieval_status"] == "retrieved_pending_review"
-    assert entry["retrieved_path"].endswith("book.pdf")
+    assert Path(entry["retrieved_path"]).name.startswith("book-") and entry[
+        "retrieved_path"
+    ].endswith(".pdf")
 
 
 def test_too_large_is_rejected(tmp_path, monkeypatch):

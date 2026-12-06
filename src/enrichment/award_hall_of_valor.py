@@ -212,6 +212,7 @@ class HallOfValorSource(PoliteSource):
             )
             return []  # wrong/unverifiable recipient: do not attach
         results: List[AwardCitation] = []
+        prov = self.page_provenance(url)
         for award_name, citation in self._parse_awards(html):
             if want_award and not _awards_match(award_name, want_award):
                 continue
@@ -224,7 +225,8 @@ class HallOfValorSource(PoliteSource):
                     citation_text=citation,
                     source_name=self.name,
                     source_url=url,
-                    retrieved_date=today_iso(),
+                    retrieved_date=prov["retrieved_date"],
+                    preserved_path=prov["preserved_path"],
                     award=award_name.strip(),
                     # Full-name match with the recipient page (see _names_match) +
                     # (optional) award matched.
@@ -377,6 +379,8 @@ _CITATION_FIELDS = (
     "source_name",
     "source_url",
     "retrieved_date",
+    "preserved_path",
+    "match_rule",
     "verified",
 )
 

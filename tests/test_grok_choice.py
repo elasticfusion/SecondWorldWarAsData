@@ -60,7 +60,7 @@ def test_title_membership_reads_not_sure_as_unknown():
         def chat_completion(self, p):
             return "NOT SURE"
 
-    assert tm._ask_membership(Fake(), "A", "B", "1944") is None
+    assert tm._ask_membership_choice(Fake(), "A", "B", "1944") is None
 
 
 def test_an_unusable_terrain_verdict_is_not_linked():

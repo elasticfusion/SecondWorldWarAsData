@@ -202,7 +202,12 @@ def test_grok_enrich_alt_title_expands_and_syncs_both_levels():
     data = {
         "alt_title": None,
         "citation": {"title": "Unknown", "alt_title": None},
-        "mentions": [{"verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56."}],
+        "mentions": [
+            {
+                "MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
+                "verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56.",
+            }
+        ],
     }
     assert _enrich_alt_title(data, data["citation"], {}, _G()) is True
     assert data["alt_title"] == data["citation"]["alt_title"]
@@ -213,7 +218,9 @@ def test_grok_enrich_alt_title_expands_and_syncs_both_levels():
     d2 = {
         "alt_title": None,
         "citation": {"alt_title": None},
-        "mentions": [{"verbatim_reference": "Ltr x."}],
+        "mentions": [
+            {"MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW", "verbatim_reference": "Ltr x."}
+        ],
     }
     assert _enrich_alt_title(d2, d2["citation"], {}, None) is False
 
@@ -370,7 +377,12 @@ def test_enrich_bib_file_wires_alt_title_expansion(tmp_path):
         "title": "Unknown",
         "alt_title": None,
         "citation": {"title": "Unknown", "alt_title": None},
-        "mentions": [{"verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56."}],
+        "mentions": [
+            {
+                "MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
+                "verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56.",
+            }
+        ],
     }
     f = bib / "rec.json"
     f.write_text(json.dumps(rec))

@@ -264,7 +264,7 @@ def test_safe_get_uses_shared_check_and_fetches_original(monkeypatch):
         return resp
 
     monkeypatch.setattr(url_hygiene, "_pinned_get", fake_pinned)
-    monkeypatch.setattr(url_hygiene, "_read_capped_body", lambda *a: b"x")
+    monkeypatch.setattr(url_hygiene, "_capped_body_and_reason", lambda *a: (b"x", "ok"))
     url = f"{FORUM}?t=1&token=s3&sid=9#f"
     assert url_hygiene.fetch_refusal(url) == "ok"
     assert url_hygiene.safe_get(url) is resp

@@ -15,13 +15,17 @@ Subclasses implement only parsing (``lookup``) and call ``self.polite_get(url)``
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+from src.utils.clock import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +113,9 @@ class PoliteSource:
         self._session = session
         self._storage = storage
         self.last_error: Optional[str] = None  # URL-tagged last fetch error, if any
+        # Provenance observed by THIS process per cache file, so page_provenance still returns the
+        # date just observed when the cache/sidecar write failed.
+        self._observed: Dict[str, dict] = {}
 
     def _ssrf_ok(self, url: str):
         """SSRF-validate an untrusted source url via the shared url_hygiene.vet_url_for_fetch
@@ -147,7 +154,9 @@ class PoliteSource:
         self.last_error = None
         key = self._cache / f"{hashlib.sha256(url.encode()).hexdigest()[:16]}.html"
         if key.exists():
-            return key.read_text(encoding="utf-8", errors="replace")
+            text = key.read_text(encoding="utf-8", errors="replace")
+            self._ensure_preserved(url, key, text)
+            return text
 
         host = urlparse(url).netloc or self._source_id
 
@@ -192,22 +201,148 @@ class PoliteSource:
         except Exception as e:  # noqa: BLE001 - cache best-effort
             logger.debug("cache write skipped for %s: %s", url, e)
 
-        # Preserve the fetched page as a retained primary-source record.
-        if self._storage is not None:
-            try:
-                from src.enrichment.award_source_pages import preserve_page
-
-                preserve_page(
-                    self._storage,
-                    self._source_id,
-                    url,
-                    text.encode("utf-8"),
-                    resp.headers.get("Content-Type", "text/html"),
-                )
-            except Exception as e:  # noqa: BLE001 - preservation best-effort
-                logger.warning("page preservation skipped: %s", e)
-
+        fetched_at = utc_now_iso()
+        headers = getattr(resp, "headers", None) or {}
+        preserved = self._preserve(url, text, headers.get("Content-Type", "text/html"))
+        # preserve_page is idempotent by path: on a re-fetch the stored bytes are the FIRST fetch's.
+        # Keep that fetch's date so fetched_at and preserved_path always describe the same bytes.
+        prior = self._read_meta(key)
+        if (
+            preserved
+            and prior.get("preserved_path") == preserved
+            and prior.get("fetched_at")
+        ):
+            fetched_at = prior["fetched_at"]
+        self._write_meta(key, {"fetched_at": fetched_at, "preserved_path": preserved})
         return text
+
+    # -- provenance sidecar: <cache>.meta.json = {fetched_at, preserved_path} ----------------
+    @staticmethod
+    def _meta_file(key: Path) -> Path:
+        return key.with_name(f"{key.name}.meta.json")
+
+    def _read_meta(self, key: Path) -> dict:
+        """The validated sidecar for a cached page: only ``fetched_at`` (ISO) and ``preserved_path``
+        (a str under the award preserve prefix) are accepted; anything else is ignored with an
+        alert. A legacy cache file without a sidecar has NO fetch date (its mtime can be a restore
+        time, so it is never used). If the sidecar is missing/unreadable, the provenance this
+        process observed for the file is used."""
+        meta: dict = {}
+        try:
+            raw = json.loads(self._meta_file(key).read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                meta = self._valid_meta(key, raw)
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # noqa: BLE001 - corrupt sidecar: treated as absent
+            logger.warning("award cache sidecar unreadable for %s: %s", key, e)
+        seen = self._observed.get(key.name) or {}
+        for field in ("fetched_at", "preserved_path"):
+            if not meta.get(field) and seen.get(field):
+                meta[field] = seen[field]
+        return meta
+
+    @staticmethod
+    def _valid_meta(key: Path, raw: dict) -> dict:
+        from src.enrichment.award_source_pages import PRESERVE_PREFIX
+        from src.utils.observe import observe_warn_counted
+
+        meta: dict = {}
+        fetched, path = raw.get("fetched_at"), raw.get("preserved_path")
+        if fetched is not None:
+            try:
+                if not isinstance(fetched, str):
+                    raise ValueError("not a string")
+                datetime.fromisoformat(fetched)
+                meta["fetched_at"] = fetched
+            except ValueError:
+                observe_warn_counted(
+                    "award_polite_source",
+                    "meta_field_invalid",
+                    key=("fetched_at",),
+                    note="an award cache sidecar has a non-ISO fetched_at, so it was ignored and "
+                    "the citation has no retrieved_date; delete the .meta.json and re-fetch",
+                    cache_file=key.name,
+                )
+        if path is not None:
+            if isinstance(path, str) and path.startswith(f"{PRESERVE_PREFIX}/"):
+                meta["preserved_path"] = path
+            else:
+                observe_warn_counted(
+                    "award_polite_source",
+                    "meta_field_invalid",
+                    key=("preserved_path",),
+                    note="an award cache sidecar has a preserved_path outside the "
+                    f"'{PRESERVE_PREFIX}/' prefix, so it was ignored; delete the .meta.json and "
+                    "re-fetch to preserve the page again",
+                    cache_file=key.name,
+                )
+        return meta
+
+    def _write_meta(self, key: Path, meta: dict) -> None:
+        self._observed[key.name] = dict(meta)
+        try:
+            from src.utils.file_lock import atomic_write_bytes
+
+            atomic_write_bytes(self._meta_file(key), json.dumps(meta).encode("utf-8"))
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - provenance sidecar best-effort, but alert
+            from src.utils.observe import observe_warn_counted
+
+            observe_warn_counted(
+                "award_polite_source",
+                "meta_write_failed",
+                key=(type(e).__name__,),
+                note="the fetch-date/preserved-path sidecar for a cached award page was not "
+                "written, so its date is only known to this process; check the cache directory "
+                "permissions/space",
+                error=str(e)[:200],
+            )
+
+    def _preserve(self, url: str, text: str, content_type: str) -> Optional[str]:
+        """Preserve the page to storage once; return its stored path, or None."""
+        if self._storage is None:
+            return None
+        from src.enrichment.award_source_pages import preserve_page
+        from src.utils.observe import observe_warn_counted
+
+        path = preserve_page(
+            self._storage, self._source_id, url, text.encode("utf-8"), content_type
+        )
+        if path is None:
+            observe_warn_counted(
+                "award_polite_source",
+                "preserve_failed",
+                key=(self._source_id,),
+                note="a fetched award page was not preserved to storage, so its citation has no "
+                "preserved_path; check storage permissions and re-run (the next cache hit retries)",
+                url=url,
+            )
+        return path
+
+    def _ensure_preserved(self, url: str, key: Path, text: str) -> None:
+        """Cache hit: preserve the page once when no preserved_path is recorded yet."""
+        if self._storage is None:
+            return
+        meta = self._read_meta(key)
+        if meta.get("preserved_path"):
+            return
+        path = self._preserve(url, text, "text/html")
+        if path:
+            meta["preserved_path"] = path
+            self._write_meta(key, meta)
+
+    def page_provenance(self, url: str) -> Dict[str, Optional[str]]:
+        """{retrieved_date, preserved_path} of the cached page for ``url`` (the TRUE fetch
+        date, not the run date); values are None when unknown."""
+        key = self._cache / f"{hashlib.sha256(url.encode()).hexdigest()[:16]}.html"
+        meta = self._read_meta(key)
+        fetched = meta.get("fetched_at")
+        return {
+            "retrieved_date": str(fetched)[:10] if fetched else None,
+            "preserved_path": meta.get("preserved_path"),
+        }
 
     # Subclasses must implement the AwardCitationSource protocol.
     def lookup(

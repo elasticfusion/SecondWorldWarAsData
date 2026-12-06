@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 from src.enrichment.places_geo import coords_verified, enrich_place, is_geocodable_name
 from src.utils.record_delta import snapshot
 from src.grok_client import BatchModeCollecting
+from src.utils.clock import utc_now_iso
 from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,18 @@ class GeocodeResult(BaseModel):
     external_ids: list = Field(
         default_factory=list,
         description="Identity URLs (OSM/Wikidata) for sameAs cross-walk",
+    )
+    # Provenance of the answer (all optional: only real values are ever set).
+    query: Optional[str] = Field(
+        default=None, description="The place name the geocoder was asked about"
+    )
+    model: Optional[str] = Field(
+        default=None,
+        description="Grok model the request was sent to (Grok geocoders only)",
+    )
+    request_id: Optional[str] = Field(
+        default=None,
+        description="request_identity.request_id of the Grok request (hash of what was asked)",
     )
     unparsed: bool = Field(
         default=False,
@@ -550,7 +563,9 @@ def geocode_place(name: str, place: dict, grok_client: Any) -> GeocodeResult:
     structured-output path for terse geocode replies: it avoids a reasoning
     model wrapping the answer in prose that trips JSON parsing.)
     """
-    return ask_geocode(grok_client, _prompt_for(name, place), _SYSTEM_PROMPT, "grok")
+    result = ask_geocode(grok_client, _prompt_for(name, place), _SYSTEM_PROMPT, "grok")
+    result.query = name
+    return result
 
 
 def ask_geocode(
@@ -583,6 +598,9 @@ def ask_geocode(
             )
         result = _parse_geocode_reply(raw)
         result.source = source
+        result.model, result.request_id = _grok_identity(
+            grok_client, prompt, system_prompt
+        )
         if not result.unparsed:
             return result
         # never keep an unreadable reply as THE answer (it would be re-read every run)
@@ -597,6 +615,77 @@ def ask_geocode(
             note=result.note or "",
         )
     return result
+
+
+def _grok_identity(
+    grok_client: Any, prompt: str, system_prompt: str
+) -> "tuple[Optional[str], Optional[str]]":
+    """(model, RequestID) of a geocode request, each only when real (``answer_identity``): the
+    model the client sends ``places`` requests to, and the id the client asked with. ``places``
+    is asked through ``chat_completion``, which stamps no identity, so with no book in scope there
+    is no RequestID (None, never a local hash); the lookup is made with no book in scope so a
+    chapter book around the call cannot make the client report an id nothing echoed."""
+    from src.extraction.source_recheck import answer_identity
+    from src.grok_client import current_book
+
+    token = current_book.set(None)
+    try:
+        ident = answer_identity(grok_client, prompt, "places", system_prompt)
+    finally:
+        current_book.reset(token)
+    return ident.get("model"), ident.get("request_id")
+
+
+_OSM_OBJECT_URL = re.compile(
+    r"^https://www\.openstreetmap\.org/(node|way|relation)/(\d+)$"
+)
+_PROVENANCE_KEYS = (
+    "geocode_query",
+    "geocode_license",
+    "geocode_attribution",
+    "geocode_osm_type",
+    "geocode_osm_id",
+    "geocode_model",
+    "geocode_request_id",
+)
+OSM_LICENSE = "ODbL"
+OSM_ATTRIBUTION = "© OpenStreetMap contributors"
+
+
+def _osm_object(external_ids: list) -> Optional[tuple]:
+    """(osm_type, osm_id) from the OSM object URL the geocoder captured, else None."""
+    for url in external_ids or []:
+        found = _OSM_OBJECT_URL.match(str(url))
+        if found:
+            return found.group(1), int(found.group(2))
+    return None
+
+
+def _record_geocode_provenance(place: dict, result: "GeocodeResult") -> None:
+    """Stamp where/when/how a stored coordinate came from. Only values the geocoder really
+    supplied: OSM -> licence + attribution + object type/id (from its captured URL); Grok ->
+    model + RequestID (when the client has one). ``geocoded_at`` and ``geocode_query`` always.
+
+    ``geocoded_at`` is the time the answer was APPLIED: the client does not expose when a cached
+    answer was first given, so for a cache hit it is the apply time, not the ask time.
+    """
+    for (
+        stale
+    ) in _PROVENANCE_KEYS:  # a re-geocode must not keep the previous geocoder's values
+        place.pop(stale, None)
+    place["geocoded_at"] = utc_now_iso()
+    if result.query:
+        place["geocode_query"] = result.query
+    if result.source == "osm":
+        place["geocode_license"] = OSM_LICENSE
+        place["geocode_attribution"] = OSM_ATTRIBUTION
+        obj = _osm_object(list(getattr(result, "external_ids", None) or []))
+        if obj:
+            place["geocode_osm_type"], place["geocode_osm_id"] = obj
+    if result.model:
+        place["geocode_model"] = result.model
+    if result.request_id:
+        place["geocode_request_id"] = result.request_id
 
 
 def _parse_geocode_reply(raw: str) -> GeocodeResult:
@@ -690,6 +779,15 @@ def _non_geocoded_status(place: dict, result: GeocodeResult) -> Optional[str]:
     return None
 
 
+def _clear_geocode_provenance(place: dict) -> None:
+    """A place left WITHOUT a geocoded coordinate carries no geocode provenance (a previous
+    geocoder's values would read as this outcome's). A place that keeps coordinates keeps its.
+    """
+    if not _has_coords(place):
+        for key in (*_PROVENANCE_KEYS, "geocoded_at"):
+            place.pop(key, None)
+
+
 def _apply_result(place: dict, result: GeocodeResult) -> str:
     """Fold a geocode result into ``place``; return the enrichment_status set.
 
@@ -703,12 +801,15 @@ def _apply_result(place: dict, result: GeocodeResult) -> str:
     if early is not None:
         if guessed:
             _drop_guess(place)
+        _clear_geocode_provenance(place)
         return early
 
     # WGS84 range guard: a confident result with impossible coordinates (e.g. an LLM returning
     # lat=999) must NOT be persisted as a valid geocode. Reject as not-found.
     if not _valid_wgs84(result.latitude, result.longitude):
-        return _reject_out_of_range(place, result)
+        status = _reject_out_of_range(place, result)
+        _clear_geocode_provenance(place)
+        return status
 
     place["coordinates"] = {
         "latitude": result.latitude,
@@ -724,6 +825,7 @@ def _apply_result(place: dict, result: GeocodeResult) -> str:
     if result.country:
         place["country"] = result.country
     place["geocode_source"] = result.source
+    _record_geocode_provenance(place, result)
     place["enrichment_status"] = _STATUS_GEOCODED
     # T2-C: fold any identity cross-walk ids the geocoder captured (OSM/Wikidata) into sameAs[].
     ext = getattr(result, "external_ids", None)
@@ -977,6 +1079,8 @@ def cascade_geocoder(*geocoders: Any) -> Any:
         transient_seen: Optional[GeocodeResult] = None
         for n, geocoder in enumerate(geocoders):
             result = _checked_against_area(geocoder(name, place, client), place)
+            if not result.query:
+                result.query = name
             if n == 0 and getattr(result, "transient", False):
                 # the authoritative geocoder (Nominatim) is down: never fall through to an
                 # LLM guess - leave the place retriable (owner decision D8d, task 1.2f)

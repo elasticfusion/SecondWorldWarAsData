@@ -24,10 +24,10 @@ from __future__ import annotations
 import logging
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe_error
+from src.utils.observe import observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -193,3 +193,88 @@ def model_for(grok_client: Any, kind: str) -> Optional[str]:
     except Exception:  # noqa: BLE001 - unknown: recorded as null
         return None
     return model if isinstance(model, str) else None
+
+
+def evict_vision(
+    grok_client: Any,
+    prompt: str,
+    kind: str,
+    *,
+    image_url: Optional[str] = None,
+    image_base64: Optional[str] = None,
+    temperature: float = 0.1,
+) -> bool:
+    """Drop the client's cached vision reply to exactly this request (URL or base64 variant), so
+    the next run asks live instead of reading the same unusable reply. True if one was removed;
+    False for a client that cannot (test doubles) or when the eviction itself failed (alerted).
+    """
+    evict = getattr(grok_client, "evict_completion", None)
+    if evict is None:
+        return False
+    try:
+        if image_base64 is not None:
+            basis = grok_client._base64_key_basis(prompt, image_base64)  # noqa: SLF001
+        else:
+            basis = f"{prompt}:{image_url}"
+        basis = grok_client._vision_key_basis(
+            basis, kind
+        )  # noqa: SLF001 - the client's key
+        return bool(evict(basis, None, kind, temperature))
+    except Exception as exc:  # noqa: BLE001 - eviction is best effort, but never silent
+        observe_warn_counted(
+            "map_depicted",
+            "vision_evict_failed",
+            key=(kind, type(exc).__name__),
+            note="a non-object vision reply could not be evicted from the cache, so the next run "
+            "may read the same reply. Check the Grok cache backend",
+            kind=kind,
+            err=type(exc).__name__,
+        )
+        return False
+
+
+def warn_non_dict_answer(
+    scope: str, kind: str, answer: Any, evict: Optional[Callable[[], Any]] = None
+) -> None:
+    """Say (once per scope/kind/type, then every 25th) that vision answered with something other
+    than a JSON object. Such an answer is never stored, and its cached copy is evicted (``evict``)
+    so the map is asked afresh next run.
+    """
+    if evict is not None:
+        evict()
+    observe_warn_counted(
+        scope,
+        "vision_answer_not_object",
+        key=(kind, type(answer).__name__),
+        note="vision returned a non-object answer, so nothing is recorded, its cached copy is "
+        "evicted and the map is asked again next run. If it repeats, check the prompt's JSON "
+        "schema and the model's output",
+        kind=kind,
+        got=type(answer).__name__,
+    )
+
+
+def warn_provenance_unknown(
+    scope: str, kind: str, request_id: Optional[str], model: Optional[str]
+) -> None:
+    """Say that an answer is being stored without its RequestID and/or model (recorded null)."""
+    if not request_id:
+        observe_warn_counted(
+            scope,
+            "request_id_unknown",
+            key=(kind,),
+            note="the answer is stored with request_id null: the client could not say which "
+            "request made it. The id comes from GrokClient.vision_request_id / "
+            "vision_base64_request_id (the request cache entry); check the client version and "
+            "that use_cache is on",
+            kind=kind,
+        )
+    if not model:
+        observe_warn_counted(
+            scope,
+            "model_unknown",
+            key=(kind,),
+            note="the answer is stored with model null: GrokClient._get_model gave no model for "
+            "this kind. Check the model routing config for it",
+            kind=kind,
+        )

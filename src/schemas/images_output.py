@@ -33,6 +33,8 @@ IMAGES_OUTPUT_SCHEMA = {
         "local_copy": make_nullable("string"),
         "url_capture_date": make_nullable("string"),
         "license": make_nullable("string"),
+        # the chapter's copyright_date (parsed-file meta), kept beside `license`; null when unstated
+        "copyright_date": make_nullable("string"),
         "description": make_nullable("string"),
         "extracted_date": make_nullable("string"),
         # Entity-graph links (nullable — an image may not resolve to all of them)

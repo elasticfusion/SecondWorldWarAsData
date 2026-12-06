@@ -48,7 +48,7 @@ from src.schemas import ULID_BODY, is_ulid
 from src.utils.aws_clients import is_s3_not_found, s3_and_bucket
 from src.utils.clock import utc_now_iso
 from src.utils.hashing import sha256_file
-from src.utils.observe import observe, observe_warn_counted
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +243,14 @@ def fetch(
     raise Refused("too many redirects")
 
 
+def _check_complete(resp: Any, size: int) -> None:
+    """A body shorter than its Content-Length (not for a compressed one) was cut off: an outage."""
+    declared = int(resp.headers.get("Content-Length") or 0)
+    plain = str(resp.headers.get("Content-Encoding") or "").lower() in ("", "identity")
+    if declared and plain and declared != size:
+        raise Unavailable(f"truncated body: {size} of {declared} bytes")
+
+
 def _save(
     resp: Any, url: str, dest: Path, max_bytes: int, deadline: float
 ) -> Dict[str, Any]:
@@ -264,6 +272,7 @@ def _save(
                 raise Unavailable("too slow: over the time allowed for one file")
             h.update(chunk)
             f.write(chunk)
+    _check_complete(resp, size)
     return {
         "resolved_url": url,
         "bytes": size,
@@ -476,28 +485,39 @@ def exists(s3: Any, bucket: str, key: str) -> bool:
 
 def nara_pdf(
     finding: Dict[str, Any], config: Dict[str, Any], work: Path
-) -> Tuple[Path, str]:
-    """The record's page scans, downloaded and built into one PDF; returns (path, URL)."""
+) -> Tuple[Path, str, Dict[str, Any]]:
+    """The record's page scans, downloaded and built into one PDF; returns (path, URL, what the
+    scans were: ``scans`` = [{url, size, sha256}] as fetched, and the ``manifest_sha256`` of the
+    list NARA gave). NARA supplies no checksum, only each scan's size: a scan whose bytes differ
+    in size, or a list that differs from the approved one, is refused (no PDF is used).
+    """
     from src.enrichment import acquisition_fetchers as af
 
     naid = str(finding.get("naId") or "")
     key = str(config.get("nara_api_key") or "")
     if not naid.isdigit() or not key:
         raise Unavailable("no naId or NARA key")
-    urls = _scan_urls(af.nara_digital_objects(naid, key))
-    paths = _fetch_scans(urls, work)
+    found = af.nara_digital_objects(naid, key)
+    scans = _scan_list(found)
+    _check_manifest(finding, naid, found)
+    paths, kept = _fetch_scans(scans, work, naid)
     out = work / "nara.pdf"
     _child(_IMAGES_TO_PDF, str(out), *paths)
     if out.stat().st_size > MAX_BYTES:
         raise Refused(f"the built PDF is over {MAX_BYTES} bytes")
-    return out, str(finding.get("url") or "")
+    manifest = str((found or {}).get("manifest_sha256") or "")
+    return (
+        out,
+        str(finding.get("url") or ""),
+        {"scans": kept, "manifest_sha256": manifest},
+    )
 
 
 _IMAGE_MAGIC = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"II*\x00", b"MM\x00*", b"%PDF-")
 
 
-def _scan_urls(found: Optional[Dict[str, Any]]) -> List[str]:
-    """The record's scan URLs; raises when it was not read, has none (most are not digitized), or
+def _scan_list(found: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The record's scans (url, declared size); raises when it was not read, has none (most are not digitized), or
     has more than are taken unasked."""
     if found is None:
         raise Unavailable("NARA record not read")
@@ -506,7 +526,34 @@ def _scan_urls(found: Optional[Dict[str, Any]]) -> List[str]:
         raise NotAvailable("no page scans")
     if len(urls) > NARA_MAX_SCANS:
         raise _TooLarge(len(urls))
-    return urls
+    sizes = {s.get("url"): s.get("size") for s in found.get("scans") or []}
+    return [{"url": u, "size": sizes.get(u)} for u in urls]
+
+
+def _check_manifest(
+    finding: Dict[str, Any], naid: str, found: Optional[Dict[str, Any]]
+) -> None:
+    """The scan list must be the one a person approved (the finding's ``manifest_sha256``, when
+    it has one); otherwise nothing is built."""
+    approved = finding.get("manifest_sha256")
+    current = (found or {}).get("manifest_sha256")
+    if not (isinstance(approved, str) and approved and approved != current):
+        return
+    if any(s.get("size") is None for s in (found or {}).get("scans") or []):
+        # NARA left a size out of this reply: no full fingerprint, so no verdict; ask again later
+        raise Unavailable("NARA's scan list came without every size")
+    _mismatch(naid, "manifest_changed", "NARA's scan list is not the one approved")
+
+
+def _mismatch(naid: str, event: str, why: str) -> None:
+    observe_error(
+        "exact_download",
+        event,
+        naId=naid,
+        note=f"{why}; no PDF was built from it. Review the record's scans at "
+        f"https://catalog.archives.gov/id/{naid} and re-approve, or leave it",
+    )
+    raise Refused(why)
 
 
 def _check_image(path: Path) -> None:
@@ -517,14 +564,41 @@ def _check_image(path: Path) -> None:
         raise Refused("a NARA scan is not a JPEG, PNG, TIFF or PDF")
 
 
-def _fetch_scans(urls: List[str], work: Path) -> List[str]:
-    paths = []
-    for i, u in enumerate(urls):
+def _fetch_scans(
+    scans: List[Dict[str, Any]], work: Path, naid: str = ""
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Download each scan; returns (paths, [{url, size, sha256}] of the bytes got). A declared
+    size of None or 0 is NARA's "unmeasured": not checked. A scan whose size differs from the
+    declared one is fetched once more; if it differs again it is refused, and if the second fetch
+    fails the record waits (Unavailable)."""
+    paths, kept = [], []
+    for i, scan in enumerate(scans):
+        u = scan["url"]
         p = work / f"scan{i:03d}{Path(urlsplit(u).path).suffix.lower()[:5] or '.img'}"
-        fetch(u, "nara_catalog", p, MAX_SCAN_BYTES)
+        got = fetch(u, "nara_catalog", p, MAX_SCAN_BYTES)
         _check_image(p)
+        declared = scan.get("size")
+        if declared and declared != got["bytes"]:
+            got = _refetch_scan(u, p, naid)
+            if declared != got["bytes"]:
+                _mismatch(
+                    naid,
+                    "scan_size_mismatch",
+                    f"scan {i + 1} is {got['bytes']} bytes, NARA lists {declared}",
+                )
         paths.append(str(p))
-    return paths
+        kept.append({"url": u, "size": got["bytes"], "sha256": got["sha256"]})
+    return paths, kept
+
+
+def _refetch_scan(url: str, path: Path, naid: str) -> Dict[str, Any]:
+    """The second fetch of a scan whose size differed; a failure of it is an outage."""
+    try:
+        got = fetch(url, "nara_catalog", path, MAX_SCAN_BYTES)
+        _check_image(path)
+    except (Refused, Unavailable) as e:
+        raise Unavailable(f"scan re-fetch failed: {_safe(e)}"[:80]) from e
+    return got
 
 
 class _TooLarge(Exception):
@@ -641,7 +715,8 @@ def _download(entry, finding, config, s3, bucket, work: Path) -> str:
     stored = store_original(s3, bucket, entry, finding, path, got, fmt, url)
     intake = f"{INTAKE_PREFIX}{name}.{fmt}"
     meta = {"url": url, "stored_key": stored, "intake_key": intake, "sha256": got["sha256"],
-            "bytes": got["bytes"], "finding_url": finding.get("url"), **size}  # fmt: skip
+            "bytes": got["bytes"], "finding_url": finding.get("url"), **size,
+            **{k: got[k] for k in ("scans", "manifest_sha256") if k in got}}  # fmt: skip
     if not small(size):
         _gate(entry, finding, size, meta, name, fmt)
         return "gated"
@@ -661,8 +736,8 @@ def _hash(path: Path, url: str) -> Dict[str, Any]:
 def _fetched(finding, config, work: Path) -> Tuple[Path, str, str, Dict[str, Any]]:
     """(downloaded file, its URL, format, what the download learnt)."""
     if finding["source"] == "nara_catalog":
-        path, url = nara_pdf(finding, config, work)
-        return path, url, "pdf", _hash(path, url)
+        path, url, scans = nara_pdf(finding, config, work)
+        return path, url, "pdf", {**_hash(path, url), **scans}
     url, fmt = file_url(finding)
     if not url:
         raise NotAvailable("no downloadable file in the item")

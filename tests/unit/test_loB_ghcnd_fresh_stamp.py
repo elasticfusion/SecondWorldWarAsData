@@ -66,7 +66,11 @@ def test_deleted_record_is_skipped_counted_and_alerted(tmp_path, pin, monkeypatc
     _weather_file(tmp_path, "b.json", "1944-12-16", *BASTOGNE)
     warned = []
     monkeypatch.setattr(
-        g, "observe_warn_counted", lambda *a, **k: warned.append((a[1], k["note"]))
+        g,
+        "observe_warn_counted",
+        lambda *a, **k: (  # legacy fake manifest: pin_unverifiable has its own test
+            None if a[1] == "pin_unverifiable" else warned.append((a[1], k["note"]))
+        ),
     )
     summary = {}
     monkeypatch.setattr(
