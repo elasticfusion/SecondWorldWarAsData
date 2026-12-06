@@ -229,6 +229,14 @@ In progress (2026-12-06). JSON only, no dev-data migration. Order:
 5. Each sub-event of the Event record lists the ids of every entity linked to it (all entity types).
 6. Re-run the book on dev.
 
+## Work item: Cross-source episodes (owner 2026-12-06; design docs/current/design/CROSS_SOURCE_EPISODES.md)
+
+Deferred until a second source that overlaps a corpus book is ingested (a NARA AAR, a German KTB,
+a memoir): with one book there is nothing to link and nothing real to test against. All design
+questions are answered. Order: (1) episode record + `EpisodeIDs` on sub-events; (2) citation-chain
+links; (3) scored matching (place + date + units / people), weaker matches to a review queue;
+(4) Grok confirms mid-score candidates. Later: an "undo" for a wrong link.
+
 ## Owner reminders
 
 - **Remove `LambdaExecutionRole` after the per-Lambda roles are deployed (two-release change, owner rule:
