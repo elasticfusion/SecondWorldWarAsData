@@ -27,8 +27,9 @@ reader can.
    `config/source_labels.yaml` (`perspective: US | German | British | ...`,
    `author_role: participant | official_historian | historian`). Per-sub-event perspective (a US
    book quoting a German report) comes from the cited source. OK?
-   > **Owner 2026-12-06: no; asked why it was suggested.** Open (see the reply of 2026-12-06):
-   > dropped from the config; a perspective derived from the data needs no config at all.
+   > **Answered 2026-12-06: no.** No perspective or author-role setting, and no derived "side"
+   > view. The episode page shows each account's source, author and sourcing label; opposing units
+   > for matching come from the units' own records.
 5. **Chapter level.** Also link whole Events (two chapters about Cherbourg), or sub-events only?
    Proposed: sub-events only; an Event's episodes are the union of its sub-events'.
    > **Answered 2026-12-06: sub-events only.** A book dedicated to one happening is covered too:
@@ -51,9 +52,9 @@ these units and people". An episode groups accounts from **different** sources.
   "EpisodeID": "01ULID...",
   "accounts": [
     {"EventID": "...", "Sub-eventID": "...", "BookID": "...", "book": "USA-E-XChannel",
-     "source_label": "secondary_cited", "perspective": "US", "author_role": "official_historian"},
+     "source_label": "secondary_cited"},
     {"EventID": "...", "Sub-eventID": "...", "book": "GER-KTB-709ID",
-     "source_label": "primary", "perspective": "German", "author_role": "participant"}
+     "source_label": "primary"}
   ],
   "evidence": [
     {"kind": "citation", "from": "<Sub-eventID>", "to": "<BibliographyID>"},
@@ -91,8 +92,8 @@ grouped. Prefiltering is by date bucket, so the comparison stays near-linear as 
 
 - A date query (e.g. 24 October 1944) returns the sub-events on that date, and through their
   episodes every other source's account of the same happening.
-- An episode page shows the accounts side by side: source, label (primary, secondary cited, ...),
-  perspective, author role, the quoted text (full text for public-domain sources, an excerpt for
+- An episode page shows the accounts side by side: source, author, label (primary, secondary
+  cited, ...), the quoted text (full text for public-domain sources, an excerpt for
   copyrighted ones), and each account's own citations.
 - Units, places and people pages list the episodes they appear in.
 
@@ -105,8 +106,7 @@ like every Grok submission.
 
 ## Order of work (when approved)
 
-1. Perspective / author role per source (config) and on the sub-event labels.
-2. Episode schema + `EpisodeIDs` on sub-events (forward-compatible).
-3. Citation-chain linking (needs a second, cited source ingested, e.g. a NARA AAR or a KTB).
-4. Score-based matching + candidate review queue.
-5. Grok confirmation of mid-score candidates (approved 2026-12-06).
+1. Episode schema + `EpisodeIDs` on sub-events (forward-compatible).
+2. Citation-chain linking (needs a second, cited source ingested, e.g. a NARA AAR or a KTB).
+3. Score-based matching + candidate review queue.
+4. Grok confirmation of mid-score candidates (approved 2026-12-06).
