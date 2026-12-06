@@ -16,6 +16,10 @@ reader can.
 3. **Grok confirmation.** Proposed: off by default. When on, Grok is asked "do these two passages
    describe the same happening? YES / NO / UNKNOWN" only for mid-score candidates (batched, one
    small call per pair, answer stored with its RequestID). Turn it on?
+   > **Answered 2026-12-06: yes**, for mid-score candidates only. Each pair is asked once (batched,
+   > BookID + RequestID echoed and verified like every book-bound request); YES links, NO rejects,
+   > UNKNOWN stays a candidate for a person. The answer, model and RequestID are stored on the
+   > episode's evidence.
 4. **Perspective.** Proposed: each source states its side and its author's role in
    `config/source_labels.yaml` (`perspective: US | German | British | ...`,
    `author_role: participant | official_historian | historian`). Per-sub-event perspective (a US
@@ -88,8 +92,9 @@ grouped. Prefiltering is by date bucket, so the comparison stays near-linear as 
 ## Cost
 
 Matching is deterministic and runs once per new book (incremental: only the new book's
-sub-events are compared against the corpus). Grok is used only if question 3 is answered yes,
-and then only for mid-score candidates.
+sub-events are compared against the corpus). Grok confirms mid-score candidates only (owner
+2026-12-06), once per pair, batched; the count of pairs sent per book is logged and budget-gated
+like every Grok submission.
 
 ## Order of work (when approved)
 
@@ -97,4 +102,4 @@ and then only for mid-score candidates.
 2. Episode schema + `EpisodeIDs` on sub-events (forward-compatible).
 3. Citation-chain linking (needs a second, cited source ingested, e.g. a NARA AAR or a KTB).
 4. Score-based matching + candidate review queue.
-5. Optional Grok confirmation.
+5. Grok confirmation of mid-score candidates (approved 2026-12-06).
