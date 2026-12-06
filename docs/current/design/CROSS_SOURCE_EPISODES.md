@@ -10,9 +10,12 @@ reader can.
 
 1. **Name.** This proposal calls one real-world happening told by several sources an **episode**
    (`EpisodeID`). Another name?
+   > **Answered 2026-12-06: yes, "episode".**
 2. **Auto-link or review.** Proposed: a link backed by a citation chain, or by a strong
    place + date + unit match, is made automatically; a weaker match is a *candidate* shown to a
    person (Dedup Review style) before it appears on the site. OK?
+   > **Answered 2026-12-06: yes.** An "undo" for a wrong link may be needed later (keep each
+   > link's decision and evidence so it can be reversed).
 3. **Grok confirmation.** Proposed: off by default. When on, Grok is asked "do these two passages
    describe the same happening? YES / NO / UNKNOWN" only for mid-score candidates (batched, one
    small call per pair, answer stored with its RequestID). Turn it on?
@@ -24,8 +27,12 @@ reader can.
    `config/source_labels.yaml` (`perspective: US | German | British | ...`,
    `author_role: participant | official_historian | historian`). Per-sub-event perspective (a US
    book quoting a German report) comes from the cited source. OK?
+   > **Owner 2026-12-06: no; asked why it was suggested.** Open (see the reply of 2026-12-06):
+   > dropped from the config; a perspective derived from the data needs no config at all.
 5. **Chapter level.** Also link whole Events (two chapters about Cherbourg), or sub-events only?
    Proposed: sub-events only; an Event's episodes are the union of its sub-events'.
+   > **Answered 2026-12-06: sub-events only.** A book dedicated to one happening is covered too:
+   > each of its sub-events joins the episode.
 
 ## What it builds on (already in the data)
 
