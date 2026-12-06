@@ -7,13 +7,11 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import requests
-
 from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.utils.record_delta import persist_delta
 from src.utils.clock import utc_today_iso
-from src.utils.http_pool import BROWSER_HEADERS
+from src.utils.search_cache import TRANSIENT as _TRANSIENT  # an outage, not a miss
 from src.utils.observe import (
     observe,
     observe_anomaly,
@@ -48,12 +46,6 @@ def _add_place_sameas(place: dict, extra: Optional[list] = None) -> None:
 SKIP_FILES = frozenset(
     ["index.json", "duplicate_report.json", ".processed_events.json"]
 )
-
-# Grokipedia is not a Wikimedia site: it is fetched with the shared browser profile (see
-# src.utils.http_pool.BROWSER_HEADERS); Wikipedia calls use src.utils.wikimedia_client.USER_AGENT.
-_GROKIPEDIA_HEADERS = {"User-Agent": BROWSER_HEADERS["User-Agent"]}
-
-_WIKI_API = "https://en.wikipedia.org/w/api.php"
 
 PROMPT = """Look up this WWII-era geographic location: {name}
 
@@ -242,6 +234,7 @@ def _fetch_place_wikipedia_full(name: str) -> Optional[dict]:
     from src.utils.wikimedia_client import (
         PLACES,
         TRANSIENT,
+        WIKIPEDIA_API,
         mark_transient,
         wikimedia_json_or_transient,
     )
@@ -249,7 +242,7 @@ def _fetch_place_wikipedia_full(name: str) -> Optional[dict]:
     try:
         data = wikimedia_json_or_transient(
             "wikipedia",
-            _WIKI_API,
+            WIKIPEDIA_API,
             {
                 "action": "query",
                 "titles": name,
@@ -404,9 +397,10 @@ def _apply_place_wikipedia(place: dict, wiki_data: dict) -> None:
         )
 
 
-_TRANSIENT = (
-    object()
-)  # _search_grokipedia_place_status: a transient failure, not a miss
+_GROKIPEDIA_PLACE_NAMESPACE = (
+    "grokipedia_place"  # cache keys stay stable (HTTP-only re-fetch)
+)
+_GROKIPEDIA_PLACE_TIMEOUT = 15
 
 
 def _search_grokipedia_place(name: str) -> Optional[str]:
@@ -418,45 +412,20 @@ def _search_grokipedia_place(name: str) -> Optional[str]:
 
 
 def _search_grokipedia_place_status(name: str) -> Any:
-    """``_search_grokipedia_place``, but a transient failure returns ``_TRANSIENT``."""
-    from src.enrichment.grokipedia import response_text
-    from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
-    from src.utils.search_cache import cache_result, get_cached
+    """``_search_grokipedia_place``, but a transient failure returns ``_TRANSIENT``. The
+    search/cache/outage mechanics live in ``enrichment.grokipedia``; this only supplies the place
+    query, cache namespace and the (stricter) name-matching picker."""
+    from src.enrichment.grokipedia import resolve_grokipedia_url_status
 
-    cached = get_cached("grokipedia_place", name)
-    if cached == "NOT_FOUND":
-        return None
-    # Only a URL this function built is served from cache: the namespace was once shared with
-    # situational_geocode, whose page TEXT is still stored under it for some terms. Anything
-    # else falls through to a live lookup, which overwrites the entry.
-    if cached and cached.startswith("https://grokipedia.com/page/"):
-        return cached
-
-    try:
-        resp = recorded_fetch(
-            "grokipedia",
-            "https://grokipedia.com/search",
-            kind=TEXTUAL,
-            method="GET",
-            params={"q": f"{name} World War"},
-            headers=_GROKIPEDIA_HEADERS,
-            timeout=15,
-            result_summary_fn=lambda r: f"status={r.status_code} place={name[:40]!r}",
-        )
-    except (requests.RequestException, ValueError) as e:
-        observe_info("grokipedia", "transient", place=name[:60], err=str(e)[:80])
-        return _TRANSIENT
-    if resp.status_code != 200:
-        observe_info(
-            "grokipedia",
-            "transient",
-            place=name[:60],
-            http_status=resp.status_code,
-        )
-        return _TRANSIENT
-    url = _matching_place_page(name, response_text(resp))  # UTF-8: accents must match
-    cache_result("grokipedia_place", name, url)
-    return url
+    url, transient = resolve_grokipedia_url_status(
+        name,
+        _GROKIPEDIA_PLACE_TIMEOUT,
+        namespace=_GROKIPEDIA_PLACE_NAMESPACE,
+        query=f"{name} World War",
+        pick=lambda body: _matching_place_page(name, body),
+        min_len=1,  # any real place name, e.g. "Ry"
+    )
+    return _TRANSIENT if transient else url
 
 
 def _matching_place_page(name: str, search_html: str) -> Optional[str]:

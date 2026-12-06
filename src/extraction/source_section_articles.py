@@ -27,7 +27,6 @@ from src.utils.clock import utc_today_iso
 
 logger = logging.getLogger(__name__)
 
-_WIKI_API = "https://en.wikipedia.org/w/api.php"
 _WIKI_LICENSE = "CC BY-SA 4.0"  # Wikipedia text license (stable, documented)
 _MAX_WIKI_TEXT = 6000  # bounded additive text, not the whole article
 _MAX_REFERENCES = 200
@@ -83,11 +82,11 @@ def fetch_wikipedia_article(title: str, timeout: int = 20) -> Any:
     if not title:
         return None
     from src.utils.search_cache import TRANSIENT
-    from src.utils.wikimedia_client import wikimedia_json_or_transient
+    from src.utils.wikimedia_client import WIKIPEDIA_API, wikimedia_json_or_transient
 
     data = wikimedia_json_or_transient(
         "wikipedia",
-        _WIKI_API,
+        WIKIPEDIA_API,
         {
             "action": "parse",
             "page": title,

@@ -181,11 +181,11 @@ def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
         _build_wikipedia_media_list,
         _filter_wikipedia_image_titles,
     )
-    from src.utils.wikimedia_client import wikimedia_json
+    from src.utils.wikimedia_client import COMMONS_API, WIKIPEDIA_API, wikimedia_json
 
     data = wikimedia_json(
         "wikipedia",
-        "https://en.wikipedia.org/w/api.php",
+        WIKIPEDIA_API,
         {
             "action": "query",
             "titles": title,
@@ -202,7 +202,7 @@ def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
     for i in range(0, min(len(files), MAX_CANDIDATES), _COMMONS_BATCH):
         info = wikimedia_json(
             "wikimedia-commons",
-            "https://commons.wikimedia.org/w/api.php",
+            COMMONS_API,
             {
                 "action": "query",
                 "titles": "|".join(files[i : i + _COMMONS_BATCH]),
@@ -290,14 +290,24 @@ def _add_article_candidates(rec: Dict[str, Any], counts: Dict[str, int]) -> None
 _SAFE_FETCH_MAX_BYTES = 10 * 1024 * 1024  # url_hygiene.safe_get's body cap
 
 
-def _fetch_bytes(url: str) -> Optional[bytes]:
-    """SSRF-safe image download (the URL comes from Wikipedia/OpenSERP), held in memory."""
-    from src.utils.url_hygiene import safe_get
+#: User-Agent for image hosts that are not Wikimedia (the Wikimedia UA carries WIKIMEDIA_CONTACT,
+#: which must not be sent to arbitrary third parties).
+_GENERIC_UA = "SecondWorldWarAsData/1.0 (equipment image check)"
 
+
+def _fetch_bytes(url: str) -> Optional[bytes]:
+    """SSRF-safe image download (the URL comes from Wikipedia/OpenSERP), held in memory. The
+    Wikimedia User-Agent (with its contact) goes only to Wikimedia hosts."""
+    from urllib.parse import urlparse
+
+    from src.utils.url_hygiene import safe_get
+    from src.utils.wikimedia_client import USER_AGENT, is_wikimedia_host
+
+    ua = USER_AGENT if is_wikimedia_host(urlparse(url).hostname) else _GENERIC_UA
     resp = safe_get(
         url,
         timeout=30,
-        headers={"User-Agent": "SecondWorldWarAsData/1.0 (equipment image check)"},
+        headers={"User-Agent": ua},
     )
     if resp is None or getattr(resp, "status_code", 0) != 200:
         return None

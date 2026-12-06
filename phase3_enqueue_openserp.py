@@ -121,9 +121,9 @@ def _clients(config: Dict[str, Any]) -> Tuple[Any, Any]:
     import boto3
 
     from src.utils.aws_clients import get_dynamo_table
+    from src.utils.config import get_aws_region
 
-    region = config.get("aws", {}).get("region", "us-east-1")
-    return get_dynamo_table(), boto3.client("sqs", region_name=region)
+    return get_dynamo_table(), boto3.client("sqs", region_name=get_aws_region(config))
 
 
 def _fill_failed(table: Any, book: str, run: str, sent: int, planned: int) -> str:

@@ -472,11 +472,11 @@ def _with_service_on(
 def _wiki_get(params: Dict[str, Any], subject: str) -> Optional[Dict[str, Any]]:
     """One Wikipedia API call (shared Wikimedia client: back-off, provenance). The JSON, or None
     when Wikipedia could not be reached (transient - never cached as a miss)."""
-    from src.utils.wikimedia_client import wikimedia_json
+    from src.utils.wikimedia_client import WIKIPEDIA_API, wikimedia_json
 
     return wikimedia_json(
         "wikipedia",
-        "https://en.wikipedia.org/w/api.php",
+        WIKIPEDIA_API,
         params,
         subject,
         summary="vessel",

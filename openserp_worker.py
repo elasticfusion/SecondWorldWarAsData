@@ -470,7 +470,7 @@ def main() -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(message)s")
     _install_sigterm()
 
-    from src.utils.config import enable_aws_mode, load_config
+    from src.utils.config import enable_aws_mode, get_aws_region, load_config
 
     queue_url = os.environ.get("OPENSERP_WORK_QUEUE_URL", "")
     cache_table = os.environ.get("CACHE_TABLE", "")
@@ -485,11 +485,11 @@ def main() -> int:
             cache_table_set=bool(cache_table),
         )
         return 2
-    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    config = load_config()
+    region = get_aws_region(config)
     enable_aws_mode(
         region, cache_table=cache_table
     )  # the search cache is the api-cache table
-    config = load_config()
     openserp_url = os.environ.get("OPENSERP_URL", "http://localhost:7001")
 
     import boto3

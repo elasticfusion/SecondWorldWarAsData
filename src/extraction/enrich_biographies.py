@@ -236,8 +236,11 @@ def _award_storage():
 _URL_HEADERS = {"User-Agent": BROWSER_HEADERS["User-Agent"]}
 
 
-_GROKIPEDIA_PAGE = "https://grokipedia.com/page/"
-_GROKIPEDIA_UA = BROWSER_HEADERS["User-Agent"]
+from src.enrichment.grokipedia import (  # noqa: E402 - the one home of Grokipedia URLs
+    GROKIPEDIA_PAGE_PREFIX as _GROKIPEDIA_PAGE,
+    slug_from_page_url as _slug_from_page_url,
+)
+
 # A cached article carries the page it came from on its first line (citation provenance that
 # survives across runs; the in-memory slug map does not).
 _SOURCE_HEADER = "SOURCE_URL: "
@@ -253,11 +256,10 @@ def _unpack_article(person_name: str, cached: str) -> str:
         return cached
     header, _, text = cached.partition("\n")
     url = header[len(_SOURCE_HEADER) :].strip()
-    if url.startswith(_GROKIPEDIA_PAGE):
-        from urllib.parse import unquote
-
+    slug = _slug_from_page_url(url)
+    if slug is not None:
         with _bio_cache_lock:
-            _grokipedia_slugs[person_name] = unquote(url[len(_GROKIPEDIA_PAGE) :])
+            _grokipedia_slugs[person_name] = slug
     return text
 
 
@@ -348,36 +350,19 @@ def _grokipedia_query_scan(person_name: str, timeout: int):
     caching (an outage must not suppress the person for NEGATIVE_TTL_DAYS). requests.Timeout /
     other exceptions are NOT caught here (the caller retries / treats them as transient).
     """
-    from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
+    from src.enrichment.grokipedia import fetch_search_body
     from src.utils.search_cache import TRANSIENT, cache_result
 
     last_name, first_initial = _name_match_tokens(person_name)
     first_initial = first_initial.lower()
     transient = False
     for search_q in (f"{person_name} World War", f"{last_name} World War"):
-        response = recorded_fetch(
-            "grokipedia",
-            "https://grokipedia.com/search",
-            kind=TEXTUAL,
-            method="GET",
-            params={"q": search_q},
-            headers={"User-Agent": _GROKIPEDIA_UA},
-            timeout=timeout,
-            allow_redirects=True,
-            result_summary_fn=lambda r: f"status={r.status_code}",
-        )
-        if response.status_code != 200:
+        body = fetch_search_body(search_q, timeout, subject=person_name)
+        if not isinstance(
+            body, str
+        ):  # TRANSIENT (non-200): observed by the owner; next query
             transient = True
-            observe_info(
-                "grokipedia",
-                "transient",
-                http_status=response.status_code,
-                person=person_name[:60],
-            )
             continue
-        from src.enrichment.grokipedia import response_text
-
-        body = response_text(response)  # UTF-8: "Dönitz" must match
         if "/page/" not in body:
             continue
         slug = _match_grokipedia_page(body, last_name.lower(), first_initial)
@@ -463,7 +448,9 @@ def _match_grokipedia_page(
 
 def _build_wikipedia_request(person_name: str) -> tuple[str, dict]:
     """Build Wikipedia API request parameters. Returns (url, params)."""
-    api_url = "https://en.wikipedia.org/w/api.php"
+    from src.utils.wikimedia_client import WIKIPEDIA_API
+
+    api_url = WIKIPEDIA_API
     params = {
         "action": "query",
         "titles": person_name,
@@ -676,12 +663,13 @@ def _search_wikipedia_fallback(person_name: str, timeout: int) -> Any:
             _wikipedia_rate_limit()
             from src.utils.wikimedia_client import (
                 TRANSIENT,
+                WIKIPEDIA_API,
                 wikimedia_json_or_transient,
             )
 
             data = wikimedia_json_or_transient(
                 "wikipedia",
-                "https://en.wikipedia.org/w/api.php",
+                WIKIPEDIA_API,
                 {
                     "action": "query",
                     "list": "search",

@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
+from urllib.parse import urlparse
 
 import requests
 
@@ -25,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 _UA = BROWSER_USER_AGENT
 _HEADERS = {"User-Agent": _UA}
+
+# The one home of the Grokipedia URL literals: every module builds/recognises its URLs from these.
+GROKIPEDIA_PAGE_PREFIX = "https://grokipedia.com/page/"
+GROKIPEDIA_SEARCH_URL = "https://grokipedia.com/search"
 
 
 def grokipedia_page_url(slug: str) -> Optional[str]:
@@ -41,7 +46,74 @@ def grokipedia_page_url(slug: str) -> Optional[str]:
         or any(ord(c) < 32 for c in slug)
     ):
         return None
-    return f"https://grokipedia.com/page/{quote(slug, safe='_-.,()')}"
+    return f"{GROKIPEDIA_PAGE_PREFIX}{quote(slug, safe='_-.,()')}"
+
+
+def slug_from_page_url(url: str) -> Optional[str]:
+    """The (percent-decoded) slug of a Grokipedia ``/page/`` URL, or None for any other URL."""
+    from urllib.parse import unquote
+
+    if isinstance(url, str) and url.startswith(GROKIPEDIA_PAGE_PREFIX):
+        return unquote(url[len(GROKIPEDIA_PAGE_PREFIX) :])
+    return None
+
+
+_GROKIPEDIA_HOSTS = frozenset({"grokipedia.com", "www.grokipedia.com"})
+_PARSE_ERROR = (
+    object()
+)  # sentinel: the result picker raised (a parser bug, not an outage/miss)
+
+
+def fetch_search_body(query: str, timeout: int = 20, subject: str = ""):
+    """GET the Grokipedia SEARCH page for ``query`` (the one search call every entity uses).
+    Returns the decoded body on HTTP 200, else ``search_cache.TRANSIENT`` (non-200, observed).
+    Transport errors (requests.RequestException / ValueError, incl. requests.Timeout) are NOT
+    caught: each caller decides its retry policy, but must treat them as an outage, not a miss.
+    ``subject`` is the entity name, used only in the provenance summary and the alert.
+    """
+    from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
+    from src.utils.search_cache import TRANSIENT
+
+    resp = recorded_fetch(
+        "grokipedia",
+        GROKIPEDIA_SEARCH_URL,
+        kind=TEXTUAL,
+        method="GET",
+        params={"q": query},
+        headers=_HEADERS,
+        timeout=timeout,
+        allow_redirects=True,
+        result_summary_fn=lambda r: f"status={r.status_code} name={subject[:40]!r}",
+    )
+    final_url = getattr(resp, "url", None)
+    final_host = urlparse(
+        final_url if isinstance(final_url, str) and final_url else GROKIPEDIA_SEARCH_URL
+    ).hostname
+    if final_host not in _GROKIPEDIA_HOSTS:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "grokipedia",
+            "redirect_off_host",
+            key=(final_host,),
+            note=(
+                "the Grokipedia search redirected to another host, so its body was NOT used "
+                "(retried next run); check whether grokipedia.com moved or is being intercepted"
+            ),
+            host=str(final_host)[:80],
+            name=subject[:60],
+        )
+        return TRANSIENT
+    if resp.status_code != 200:
+        observe(
+            "grokipedia",
+            "transient",
+            status="ok",
+            http_status=resp.status_code,
+            name=subject[:60],
+        )
+        return TRANSIENT
+    return response_text(resp)  # UTF-8: "Dönitz" must match
 
 
 def resolve_grokipedia_url(name: str, timeout: int = 20) -> Optional[str]:
@@ -51,33 +123,61 @@ def resolve_grokipedia_url(name: str, timeout: int = 20) -> Optional[str]:
 
 
 def resolve_grokipedia_url_status(
-    name: str, timeout: int = 20
+    name: str,
+    timeout: int = 20,
+    *,
+    namespace: str = "grokipedia_url",
+    query: Optional[str] = None,
+    pick: Optional[Callable[[str], Optional[str]]] = None,
+    min_len: int = 3,
 ) -> Tuple[Optional[str], bool]:
     """(url, transient): like resolve_grokipedia_url, but tells a transient failure (not
-    cached; retry later) apart from a genuine miss (negative-cached)."""
-    if not name or len(name) < 3:
-        return None, False
-    from src.utils.search_cache import cache_result, get_cached
+    cached; retry later) apart from a genuine miss (negative-cached).
 
-    cached = get_cached("grokipedia_url", name)
+    Per-entity differences are parameters: ``namespace`` (the search_cache namespace, so each
+    entity keeps its own cache keys), ``query`` (default: the name) and ``pick(search_body) ->
+    /page/ URL | None`` (default ``first_page_url``; places pass a name-matching picker, the
+    stricter behaviour). A cached value is trusted only if it is a /page/ URL this module built
+    (a namespace once held page TEXT for some names: that falls through to a live lookup).
+    ``min_len`` is the shortest name looked up (places pass 1: "Ry" is a real place).
+    A picker that raises is a parser bug: alerted, nothing cached, (None, False).
+    """
+    if not name or len(name) < min_len:
+        return None, False
+    from src.utils.search_cache import TRANSIENT, cache_result, get_cached
+
+    cached = get_cached(namespace, name)
     if cached == "NOT_FOUND":
         return None, False
-    if cached:
+    if isinstance(cached, str) and _is_own_page_url(cached):
         return cached, False
 
-    url = _scrape_grokipedia_url(name, timeout)
-    from src.utils.search_cache import TRANSIENT
-
+    url = _scrape_grokipedia_url(name, timeout, query=query, pick=pick)
     if url is TRANSIENT:
+        # transient failure: don't negative-cache, don't return the sentinel
+        return None, True
+    if url is _PARSE_ERROR:
         return (
             None,
-            True,
-        )  # transient failure: don't negative-cache, don't return the sentinel
-    cache_result("grokipedia_url", name, url if url else None)
+            False,
+        )  # alerted in _scrape; not cached, so it is re-evaluated after a fix
+    cache_result(namespace, name, url if url else None)
     return url, False
 
 
-def _scrape_grokipedia_url(name: str, timeout: int):
+def _is_own_page_url(url: str) -> bool:
+    """True only for a URL grokipedia_page_url would build (slug round-trip)."""
+    slug = slug_from_page_url(url)
+    return slug is not None and grokipedia_page_url(slug) == url
+
+
+def _scrape_grokipedia_url(
+    name: str,
+    timeout: int,
+    *,
+    query: Optional[str] = None,
+    pick: Optional[Callable[[str], Optional[str]]] = None,
+):
     """Return a clean /page/ URL, None on a genuine no-match (200 with no match), or
     search_cache.TRANSIENT on a transient failure (non-200 / network error) so the caller does NOT
     negative-cache a one-off outage for 7 days (which would suppress this name corpus-wide).
@@ -85,32 +185,7 @@ def _scrape_grokipedia_url(name: str, timeout: int):
     from src.utils.search_cache import TRANSIENT
 
     try:
-        from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
-
-        resp = recorded_fetch(
-            "grokipedia",
-            "https://grokipedia.com/search",
-            kind=TEXTUAL,
-            method="GET",
-            params={"q": name},
-            headers=_HEADERS,
-            timeout=timeout,
-            allow_redirects=True,
-            result_summary_fn=lambda r: f"status={r.status_code} name={name[:40]!r}",
-        )
-        if resp.status_code != 200:
-            observe(
-                "grokipedia",
-                "transient",
-                status="ok",
-                http_status=resp.status_code,
-                name=name[:60],
-            )
-            return TRANSIENT
-        body = response_text(resp)
-        if "/page/" not in body:
-            return None  # genuine no-match -> OK to negative-cache
-        return first_page_url(body)
+        body = fetch_search_body(query or name, timeout, subject=name)
     except (requests.RequestException, ValueError) as e:
         observe(
             "grokipedia",
@@ -120,6 +195,29 @@ def _scrape_grokipedia_url(name: str, timeout: int):
             name=name[:60],
         )
         return TRANSIENT
+    if not isinstance(body, str):  # TRANSIENT (non-200, already observed)
+        return TRANSIENT
+    if "/page/" not in body:
+        return None  # genuine no-match -> OK to negative-cache
+    try:
+        return (pick or first_page_url)(body)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - a picker bug must be visible, not a silent outage
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "grokipedia",
+            "pick_failed",
+            key=(type(e).__name__,),
+            note=(
+                "the Grokipedia result picker raised: a parser bug, not an outage. Fix the "
+                "picker; this name is not cached and is looked up again next run"
+            ),
+            err=str(e)[:120],
+            name=name[:60],
+        )
+        return _PARSE_ERROR
 
 
 def first_page_url(search_html: str) -> Optional[str]:

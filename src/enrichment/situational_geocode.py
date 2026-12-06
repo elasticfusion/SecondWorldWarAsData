@@ -33,10 +33,11 @@ from src.enrichment.places_grok_geocode import GeocodeResult, ask_geocode
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.observe import observe
 from src.utils.wikimedia_client import HEADERS as WIKIMEDIA_HEADERS
+from src.utils.wikimedia_client import WIKIPEDIA_API
 
 logger = logging.getLogger(__name__)
 
-_WIKI_ENDPOINT = "https://en.wikipedia.org/w/api.php"
+_WIKI_ENDPOINT = WIKIPEDIA_API  # the one constant lives in wikimedia_client
 _HEADERS = WIKIMEDIA_HEADERS  # the descriptive UA Wikimedia requires
 # Grokipedia is a web app (no public JSON API); we search then fetch a page,
 # mirroring the project's existing Grokipedia usage in enrich_biographies.

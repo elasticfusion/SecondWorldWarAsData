@@ -26,8 +26,6 @@ from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
 
-_WIKI_API = "https://en.wikipedia.org/w/api.php"
-_COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 _MAX_META_CHARS = 2048  # cap on one Commons Artist/Credit value
 _MAX_MEDIA = 25  # bound how many images we pull per section
 
@@ -80,11 +78,14 @@ def _list_article_image_titles(title: str, timeout: int) -> Optional[List[str]]:
     checked.
     """
     from src.utils.search_cache import TRANSIENT
-    from src.utils.wikimedia_client import wikimedia_json_or_transient
+    from src.utils.wikimedia_client import (
+        WIKIPEDIA_API,
+        wikimedia_json_or_transient,
+    )
 
     data = wikimedia_json_or_transient(
         "wikipedia",
-        _WIKI_API,
+        WIKIPEDIA_API,
         {"action": "parse", "page": title, "prop": "images", "redirects": "1"},
         title,
         timeout=timeout,
@@ -126,11 +127,14 @@ def _resolve_commons_image(file_title: str, timeout: int) -> Any:
     Returns the metadata dict, None (Commons has no imageinfo for it: a genuine miss) or
     ``search_cache.TRANSIENT`` (Commons could not answer: not a miss)."""
     from src.utils.search_cache import TRANSIENT
-    from src.utils.wikimedia_client import wikimedia_json_or_transient
+    from src.utils.wikimedia_client import (
+        COMMONS_API,
+        wikimedia_json_or_transient,
+    )
 
     data = wikimedia_json_or_transient(
         "wikimedia-commons",
-        _COMMONS_API,
+        COMMONS_API,
         {
             "action": "query",
             "titles": file_title,

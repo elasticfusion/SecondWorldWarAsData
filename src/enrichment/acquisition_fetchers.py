@@ -116,6 +116,20 @@ def _nara_fetcher(
 
 
 _key_alerted = [False]
+NARA_API_BASE = "https://catalog.archives.gov/api/v2/records"
+NARA_SEARCH_URL = f"{NARA_API_BASE}/search"
+
+
+def nara_record_url(naid: str) -> str:
+    """The direct NARA catalog record URL for a naId."""
+    return f"{NARA_API_BASE}/{naid}"
+
+
+def nara_headers(api_key: str) -> Dict[str, str]:
+    """The request headers every NARA catalog call carries (API key + JSON)."""
+    return {"x-api-key": api_key, "Accept": "application/json"}
+
+
 NARA_KEY_NOTE = (
     "set nara_api_key in config.yaml (the <env>-wwii-pipeline/nara-api-key secret) and re-run "
     "the acquisition pass; until then no NARA record is looked up, so none is downloaded"
@@ -464,14 +478,15 @@ def _fetch_nara_record(naid: str, api_key: str) -> Optional[Dict[str, Any]]:
     try:
         from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
 
-        headers = {"x-api-key": api_key, "Accept": "application/json"}
+        headers = nara_headers(api_key)
         resp = recorded_fetch(
             "nara",
-            f"https://catalog.archives.gov/api/v2/records/{naid}",
+            nara_record_url(naid),
             kind=TEXTUAL,
             method="GET",
             headers=headers,
             timeout=30,
+            allow_redirects=False,
             result_summary_fn=lambda r: f"naid={naid} status={r.status_code}",
         )
         if resp.status_code != 200 and resp.status_code not in (401, 403):
@@ -485,12 +500,13 @@ def _fetch_nara_record(naid: str, api_key: str) -> Optional[Dict[str, Any]]:
             )
             resp = recorded_fetch(
                 "nara",
-                "https://catalog.archives.gov/api/v2/records/search",
+                NARA_SEARCH_URL,
                 kind=TEXTUAL,
                 method="GET",
                 params={"naId": naid, "limit": "1"},
                 headers=headers,
                 timeout=30,
+                allow_redirects=False,
                 result_summary_fn=lambda r: f"naid-search={naid} status={r.status_code}",
             )
         return _nara_payload(resp, naid)
@@ -520,7 +536,8 @@ def _nara_failed(naid: str, op: str, reason: Any, status: Optional[int]) -> None
     warning keyed by the reason. A plain 4xx (e.g. 404) is NARA's answer for this record: the
     warning only, no outage."""
     refused = status in (401, 403)
-    unanswered = status is None or status == 429 or status >= 500
+    # a 3xx is not followed (allow_redirects=False keeps x-api-key on NARA's host): no answer
+    unanswered = status is None or status == 429 or status >= 500 or 300 <= status < 400
     if refused or unanswered or reason == "html_shell":
         from src.utils import service_outage
 

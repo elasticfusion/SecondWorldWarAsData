@@ -17,11 +17,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
+from src.utils.wikimedia_client import COMMONS_API, WIKIPEDIA_API
 from src.utils.wikimedia_client import HEADERS as WIKI_HEADERS
 
 logger = logging.getLogger(__name__)
 
-_WIKI_API = "https://en.wikipedia.org/w/api.php"
+_WIKI_API = WIKIPEDIA_API  # the one constant lives in wikimedia_client
 _PAGE_PARAMS = {
     "action": "query",
     "prop": "extracts|pageimages",
@@ -405,7 +406,7 @@ def fetch_commons_license(filename: str) -> Optional[str]:
 
         resp = wikimedia_get(
             "wikimedia-commons",
-            "https://commons.wikimedia.org/w/api.php",
+            COMMONS_API,
             params={
                 "action": "query",
                 "format": "json",

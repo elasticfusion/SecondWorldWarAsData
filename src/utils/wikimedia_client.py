@@ -69,6 +69,10 @@ USER_AGENT = build_user_agent()
 #: Default headers for a Wikimedia API call.
 HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 
+#: The one MediaWiki API endpoint per Wikimedia project (never repeat these literals).
+WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
+COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+
 #: Providers routed through this client (fetch-provenance provider names).
 WIKIMEDIA_PROVIDERS = ("wikipedia", "wikimedia-commons")
 
@@ -600,3 +604,12 @@ def wikimedia_json(
         provider, endpoint, params, subject, timeout=timeout, summary=summary
     )
     return None if data is TRANSIENT else data
+
+
+def wikipedia_json_or_transient(
+    params: Dict[str, Any], subject: str, *, timeout: float = 15, summary: str = "json"
+) -> Any:
+    """:func:`wikimedia_json_or_transient` against English Wikipedia (JSON dict | TRANSIENT | None)."""
+    return wikimedia_json_or_transient(
+        "wikipedia", WIKIPEDIA_API, params, subject, timeout=timeout, summary=summary
+    )

@@ -1356,9 +1356,27 @@ deterministic_ids normalisation (only alerts added). Notes:
 
 **DRY**
 
-- [ ]  src/ecs_entrypoint.py:7003-7083 - _enqueue_or_alert/_alert_anomaly are a second alert mechanism with raw exception text and no OBSERV key; verification block only logger.warning - replace with observe_error("batch","enqueue_failed",...)
-- [ ]  src/openserp_worker.py:317,src/phase3_enqueue_openserp.py:124 - own region rules instead of config.get_aws_region (disagree when AWS_REGION set) - use get_aws_region(config)
-- [ ]  https://en.wikipedia.org/w/api.php in _wikipedia_common.py:24,enrich_places.py:50,source_section_articles.py:30,source_section_media.py:27,equipment_images.py:156,enrich_biographies.py:365,566, ... (+10 more, see crosscut_obs_ulid_dry) - Wikipedia/Grokipedia/NARA/Gutenberg clients re-implemented 3-7 times - route through src/utils/wikimedia_client, enrichment/grokipedia.py
+- [x]  src/ecs_entrypoint.py:7003-7083 - _enqueue_or_alert/_alert_anomaly are a second alert mechanism with raw exception text and no OBSERV key; verification block only logger.warning - replace with observe_error("batch","enqueue_failed",...)
+- [x]  src/openserp_worker.py:317,src/phase3_enqueue_openserp.py:124 - own region rules instead of config.get_aws_region (disagree when AWS_REGION set) - use get_aws_region(config)
+- [x]  https://en.wikipedia.org/w/api.php in _wikipedia_common.py:24,enrich_places.py:50,source_section_articles.py:30,source_section_media.py:27,equipment_images.py:156,enrich_biographies.py:365,566, ... (+10 more, see crosscut_obs_ulid_dry) - Wikipedia/Grokipedia/NARA/Gutenberg clients re-implemented 3-7 times - route through src/utils/wikimedia_client, enrichment/grokipedia.py
+
+**DRY (MEDIUM): status and notes (2026-12-05)** - fixed in code (tests `tests/unit/test_dry*_*.py`),
+not yet validated on a run. No cache key changed (no re-fetch, no paid re-ask). Notes:
+- Batch enqueue failures alert through `observe_alert` (one alert per orphaned batch); the bespoke
+  `_alert_anomaly` is gone (it fell back to `SNS_TOPIC_ARN`; every task definition sets
+  `NOTIFICATION_TOPIC_ARN`).
+- OpenSERP worker / enqueue take the region from `get_aws_region` (AWS_REGION wins over config).
+- Grokipedia search/page: one implementation (`src/enrichment/grokipedia.py`); places and
+  biographies keep their own query, matching and cache namespace as parameters. Redirects off
+  grokipedia.com are refused (outage); a cached value must round-trip as a page URL; a picker
+  error alerts and is not cached.
+- Wikimedia endpoints are constants in `wikimedia_client` (`WIKIPEDIA_API`, `COMMONS_API`); the
+  equipment image download sends the Wikimedia User-Agent (with contact) only to Wikimedia hosts.
+- NARA: `NARA_SEARCH_URL`/`nara_headers` in acquisition_fetchers; NARA calls no longer follow
+  redirects (the API key is not forwarded; a 3xx is an outage). Gutenberg URL/id helpers live in
+  `document_link` (one id width, 1-8 digits).
+- Not in scope: the operator debug/archive scripts under `scripts/utils/` and `scripts/archive/`
+  still carry their own endpoint literals.
 
 **Lint**
 

@@ -132,12 +132,10 @@ def file_url(finding: Dict[str, Any]) -> Tuple[str, str]:
     """(URL of the file, format) for an archive.org or Gutenberg exact match; ("", "") if none."""
     url = str(finding.get("url") or "")
     if finding.get("source") == "gutenberg":
-        m = re.fullmatch(r"https://www\.gutenberg\.org/ebooks/([0-9]{1,8})", url)
-        return (
-            (f"https://www.gutenberg.org/ebooks/{m.group(1)}.epub3.images", "epub")
-            if m
-            else ("", "")
-        )
+        from src.enrichment.document_link import gutenberg_ebook_id, gutenberg_epub_url
+
+        gid = gutenberg_ebook_id(url)
+        return (gutenberg_epub_url(gid), "epub") if gid else ("", "")
     m = re.fullmatch(r"https://archive\.org/details/([A-Za-z0-9._-]{1,100})", url)
     return _archive_file(m.group(1)) if m else ("", "")
 

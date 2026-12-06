@@ -2498,6 +2498,20 @@ def _interpret_nara_response(resp, safe_q: str) -> Optional[Dict]:
 
     from src.utils import service_outage
 
+    if 300 <= resp.status_code < 400:
+        # we send allow_redirects=False (the x-api-key must not follow a redirect to another
+        # host): a 3xx is no answer, so an outage (deferred), never "not found"
+        service_outage.failed("nara", "search", f"HTTP {resp.status_code} redirect")
+        observe_warn_counted(
+            "nara",
+            "redirect_refused",
+            key=(resp.status_code,),
+            http_status=resp.status_code,
+            note="NARA answered with a redirect, which is not followed (it would forward the API "
+            "key); the citation is deferred to the next run. If it repeats check the NARA API "
+            "base URL (NARA_API_BASE) in acquisition_fetchers",
+        )
+        return None
     if resp.status_code == 429 or resp.status_code >= 500:
         # an outage (task 1.2f): the citation is `backend_down` (retried next run), never
         # queued for a human as "not found online"
@@ -2657,17 +2671,19 @@ def _execute_nara_query(
     params: Dict[str, str] = {"q": safe_q, "limit": "5"}
     if record_group_number:
         params["recordGroupNumber"] = str(record_group_number)
+    from src.enrichment.acquisition_fetchers import NARA_SEARCH_URL, nara_headers
     from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
 
     resp = recorded_fetch(
         "nara",
-        "https://catalog.archives.gov/api/v2/records/search",
+        NARA_SEARCH_URL,
         kind=TEXTUAL,
         method="GET",
         session=session,
         params=params,
-        headers={"x-api-key": api_key, "Accept": "application/json"},
+        headers=nara_headers(api_key),
         timeout=30,
+        allow_redirects=False,
         result_summary_fn=lambda r: f"nara-search status={r.status_code}",
     )
     payload = _interpret_nara_response(resp, safe_q)

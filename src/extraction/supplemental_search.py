@@ -302,11 +302,13 @@ def _append_gutenberg_candidate(book: dict, out: "list[Dict[str, str]]") -> None
     creator (its authors) and no year (Gutendex gives none). Skips a book with no valid id.
     Mutates ``out`` in place."""
     gid = book.get("id")
-    if isinstance(gid, bool) or not re.fullmatch(r"[0-9]{1,8}", str(gid or "")):
+    from src.enrichment.document_link import gutenberg_ebook_url, is_gutenberg_id
+
+    if not is_gutenberg_id(gid):
         return
     out.append(
         {
-            "url": f"https://www.gutenberg.org/ebooks/{gid}",
+            "url": gutenberg_ebook_url(gid),
             "title": str(book.get("title") or "")[:500],
             "creator": "; ".join(_gutendex_authors(book.get("authors")))[:300],
             "year": "",

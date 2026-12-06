@@ -62,7 +62,38 @@ _GENERIC_TYPES = (
     "",
 )
 _ARCHIVE_ITEM = re.compile(r"https://archive\.org/details/([A-Za-z0-9._-]{1,100})/?")
-_GUTENBERG_EBOOK = re.compile(r"https://www\.gutenberg\.org/ebooks/([0-9]{1,6})/?")
+GUTENBERG_EBOOK_BASE = "https://www.gutenberg.org/ebooks"
+#: One width for a Gutenberg ebook id, everywhere (page-URL regex, id check, URL parse).
+_GUTENBERG_ID_DIGITS = r"[0-9]{1,8}"
+_GUTENBERG_EBOOK = re.compile(
+    re.escape(GUTENBERG_EBOOK_BASE) + rf"/({_GUTENBERG_ID_DIGITS})/?"
+)
+_GUTENBERG_ID = re.compile(_GUTENBERG_ID_DIGITS)
+
+
+def gutenberg_ebook_url(gid: Any) -> str:
+    """The canonical Gutenberg ebook page for a numeric id."""
+    return f"{GUTENBERG_EBOOK_BASE}/{gid}"
+
+
+def gutenberg_epub_url(gid: Any) -> str:
+    """The EPUB (with images) download URL for a numeric Gutenberg id."""
+    return f"{gutenberg_ebook_url(gid)}.epub3.images"
+
+
+def is_gutenberg_id(gid: Any) -> bool:
+    """True for a 1-8 digit numeric Gutenberg id (a bool is never one)."""
+    return not isinstance(gid, bool) and bool(_GUTENBERG_ID.fullmatch(str(gid or "")))
+
+
+def gutenberg_ebook_id(url: str) -> str:
+    """The id of a canonical Gutenberg ebook page URL (no trailing slash), or ''."""
+    m = re.fullmatch(
+        re.escape(GUTENBERG_EBOOK_BASE) + rf"/({_GUTENBERG_ID_DIGITS})", url
+    )
+    return m.group(1) if m else ""
+
+
 _FILENAME = re.compile(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", re.IGNORECASE)
 
 Candidate = Tuple[str, str, Optional[int]]  # (url, found_by, pages)
@@ -148,13 +179,7 @@ def _site_candidates(page_url: str) -> List[Candidate]:
         ]
     m = _GUTENBERG_EBOOK.fullmatch(page_url)
     if m:
-        return [
-            (
-                f"https://www.gutenberg.org/ebooks/{m.group(1)}.epub3.images",
-                "gutenberg_ebook",
-                None,
-            )
-        ]
+        return [(gutenberg_epub_url(m.group(1)), "gutenberg_ebook", None)]
     return []
 
 

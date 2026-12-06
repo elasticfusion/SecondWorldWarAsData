@@ -8151,13 +8151,17 @@ def _enqueue_or_alert(
             )
         )
     except Exception as e:
-        _alert_anomaly(
-            "batch-enqueue-failed",
-            f"Batch {batch_id} was SUBMITTED to Grok ({book}, {request_count} reqs) "
-            f"but enqueue_job FAILED ({e}). The batch is ORPHANED — the poller will "
-            f"never retrieve it and the pipeline will stall. Manual recovery: write "
-            f"a batch_job#{batch_id} record (status=pending) so the poller picks it "
-            f"up.",
+        observe_alert(
+            "batch",
+            "enqueue_failed",
+            dedup_key=batch_id,
+            batch=batch_id,
+            book=book,
+            requests=request_count,
+            error=f"{type(e).__name__}: {str(e)[:200]}",
+            note="batch SUBMITTED to Grok but enqueue_job FAILED: it is ORPHANED, the "
+            f"poller will never retrieve it. Recover by writing a batch_job#{batch_id} "
+            "record (status=pending) so the poller picks it up.",
         )
         raise
     if not written:
@@ -8175,34 +8179,28 @@ def _enqueue_or_alert(
         from src.utils.job_queue import get_job as _get_job
 
         if _get_job(batch_id) is None:
-            _alert_anomaly(
-                "batch-enqueue-anomaly",
-                f"Batch {batch_id} ({book}) reported enqueued but the batch_job# "
-                f"record is absent on read-back — anomalous. Treating as orphaned; "
-                f"investigate before the poll cycle.",
+            observe_alert(
+                "batch",
+                "enqueue_readback_missing",
+                dedup_key=batch_id,
+                batch=batch_id,
+                book=book,
+                note="enqueued but the batch_job# record is absent on read-back: treat "
+                "the batch as orphaned; investigate (job_queue table) and re-write "
+                "the record before the poll cycle.",
             )
     except Exception as e:  # verification is best-effort; never mask the enqueue
-        logger.warning("Post-enqueue verification skipped for %s: %s", batch_id, e)
-    return True
-
-
-def _alert_anomaly(kind: str, message: str) -> None:
-    """Publish an anomaly alert to the notification topic (email + Slack). Used
-    for transitions that fail OR complete in an unexplained way. Best-effort:
-    an alerting failure is itself logged loudly but never raises over the caller."""
-    logger.error("ANOMALY [%s]: %s", kind, message)
-    topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", "") or os.environ.get(
-        "SNS_TOPIC_ARN", ""
-    )
-    if not topic_arn:
-        logger.error("No notification topic configured — anomaly UNALERTED: %s", kind)
-        return
-    if not publish_alert(
-        f"WWII Pipeline ANOMALY: {kind}", message, topic_arn=topic_arn, attempts=3
-    ):
-        logger.error(
-            "Failed to publish anomaly alert [%s] (see the warning above)", kind
+        observe_warn_counted(
+            "batch",
+            "enqueue_verify_skipped",
+            key=(type(e).__name__,),
+            batch=batch_id,
+            book=book,
+            error=f"{type(e).__name__}: {str(e)[:200]}",
+            note="post-enqueue read-back could not run, so the enqueue is unverified; "
+            f"check that batch_job#{batch_id} exists and the job_queue table is reachable.",
         )
+    return True
 
 
 def _notify_batch_submitted(
