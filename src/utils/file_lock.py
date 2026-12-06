@@ -336,11 +336,11 @@ def locked_json(filepath: Path):
 
 
 def _repair_empty_ulids(data: Any, left: Optional[list] = None) -> list:
-    """Mint a fresh ULID for an EMPTY-STRING mention id (a key ending ``MentionID``), in place.
+    """Drop an EMPTY-STRING legacy mention id (a key ending ``MentionID``), in place.
 
-    A mention id is the mention's OWN identity (minted per statement, deduplicated by
-    ``entity_records.mention_identity``, never referenced from elsewhere), so filling an empty one
-    loses nothing. Every OTHER empty ``*ID`` / ``*_id`` value is a reference (``EventID``,
+    A mention carries no id of its own any more (owner D38; it is identified by
+    ``entity_records.mention_identity``), and a stored record may still hold an empty one: it is
+    removed, not filled (nothing is minted). Every OTHER empty ``*ID`` / ``*_id`` value is a reference (``EventID``,
     ``Sub-eventID``, ``PlaceID`` in a mention, ...) or a record's primary key
     (``_repair_primary_key`` handles that, for schema-enforced entities): a random id there is a
     valid-looking pointer to nothing, so it is LEFT as it is and its key returned (the schema then
@@ -351,7 +351,7 @@ def _repair_empty_ulids(data: Any, left: Optional[list] = None) -> list:
         for item in data:
             _repair_empty_ulids(item, left)
     elif isinstance(data, dict):
-        for key, value in data.items():
+        for key, value in list(data.items()):
             if _is_empty_id(key, value):
                 _fill_or_leave(data, key, left)
             elif isinstance(value, (dict, list)):
@@ -364,9 +364,9 @@ def _is_empty_id(key: str, value: Any) -> bool:
 
 
 def _fill_or_leave(data: Dict[str, Any], key: str, left: list) -> None:
-    """Fill an empty mention id (its own identity); note any other empty id (a reference)."""
+    """Drop an empty legacy mention id; note any other empty id (a reference)."""
     if key.endswith("MentionID"):
-        data[key] = new_ulid()
+        del data[key]
     else:
         left.append(key)
 
@@ -578,10 +578,20 @@ def _repair_schema_version(
         _repair_failed("schema_version", entity_type, filepath, e)
 
 
+_LEGACY_ID_CLOSED_ENTITIES = frozenset({"bibliography", "images", "maps"})
+
+
 def _prepare_record(entity_type: str, filepath: Path, data: Dict[str, Any]) -> None:
-    """The guard's in-place preparation before the schema check: fill empty mention ids (and
+    """The guard's in-place preparation before the schema check: drop legacy mention ids (and
     report empty references), attach the advisory semantic flags, and de-duplicate result lists.
     None of it changes the allow/block decision; each failure is said."""
+    # D38: a stored record of an entity whose schema is CLOSED where the old ids sat (bibliography
+    # ``mentions`` items, the images and maps top level) is written without the legacy mention-id
+    # keys (no value is invented); the other entities' mention items are open and keep theirs.
+    if entity_type in _LEGACY_ID_CLOSED_ENTITIES:
+        from src.schemas.version_steps import drop_mention_ids
+
+        drop_mention_ids(data)
     try:
         empty = _repair_empty_ulids(data)
         if empty:
@@ -695,7 +705,7 @@ def _validate_entity(
     # record's OWN identity, minted locally (new_ulid()) — it is NOT a reference to another
     # record, so synthesizing one loses nothing and orphans nothing, and needs NO reanalysis of
     # the record. This heals PK-corrupt records (incl. legacy fragments) in-place across ALL
-    # features instead of blocking them. Reference IDs (EventID/Sub_eventID/cross-ref MentionIDs)
+    # features instead of blocking them. Reference IDs (EventID/Sub_eventID)
     # are deliberately NOT regenerated here (that would orphan the link) — only the entity's own
     # required_id primary key.
     if not _repair_primary_key(entity_type, data, filepath):

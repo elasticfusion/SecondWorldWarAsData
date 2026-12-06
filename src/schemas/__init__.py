@@ -44,20 +44,23 @@ from src.utils.clock import utc_today_iso
 # 2026-12-01 every entity +1 (review fix 4): the shared ULID_PATTERN is tightened (first character
 # 0-7, no trailing newline). Every id ulid-py or deterministic_ids makes already matches it, so the
 # step is FORWARD; a stored record with a malformed id now reads "invalid" (it was always wrong).
+# 2026-12-06 (owner D38): places 2.36, people 2.33, people_groups 2.34, equipment 2.33, weather 2.30,
+# dates 2.28, logistics 2.27, bibliography 2.41, images 2.32, maps 2.33 - the mention ids are removed
+# (links are entity ids); version_steps.drop_mention_ids brings stored records forward.
 ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
-    "events": "2.26",
-    "dates": "2.27",
-    "places": "2.35",  # 2.35 geocode provenance (geocoded_at/query/model/request_id/OSM id+ODbL)
-    "people": "2.32",  # 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
-    "people_groups": "2.33",  # 2.33 unit_patch provenance, _provenance
-    "equipment": "2.32",
-    "weather": "2.29",  # 2.28 quote_status/window on unquoted observations; 2.29 mention Sub_eventID
-    "logistics": "2.26",
+    "events": "2.27",  # 2.27 sub-event entity-link lists for every entity type (D38)
+    "dates": "2.28",  # 2.28 D38: mention ids removed
+    "places": "2.36",  # 2.35 geocode provenance (geocoded_at/query/model/request_id/OSM id+ODbL)
+    "people": "2.33",  # 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
+    "people_groups": "2.34",  # 2.33 unit_patch provenance, _provenance
+    "equipment": "2.33",
+    "weather": "2.30",  # 2.28 quote_status/window on unquoted observations; 2.29 mention Sub_eventID
+    "logistics": "2.27",
     "casualties": "2.28",
-    "maps": "2.32",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict; 2.32 features_truncated
+    "maps": "2.33",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict; 2.32 features_truncated
     "map_features": "2.27",  # 2.27 provenance.features_truncated/features_dropped
-    "bibliography": "2.40",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID; 2.40 mention SourceSectionID/nullable Sub-eventID, download scans
-    "images": "2.31",  # 2.31 copyright_date
+    "bibliography": "2.41",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID; 2.40 mention SourceSectionID/nullable Sub-eventID, download scans
+    "images": "2.32",  # 2.31 copyright_date
     "source_section": "2.27",
     "supplemental": "2.26",  # registered 2026-12-05 at the version the fallback stamped
     "narrative_notes": "2.26",  # registered 2026-12-05 at the version the fallback stamped

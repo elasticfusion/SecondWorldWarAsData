@@ -175,10 +175,6 @@ class MediaItem(BaseModel):
 class EquipmentMention(BaseModel):
     """Equipment mention in event."""
 
-    MentionID: Optional[str] = Field(
-        default=None,
-        description="server-minted (required on the stored record); LLM must NOT supply it",
-    )
     book: Optional[str] = None
     author: Optional[str] = None
     series: Optional[str] = None
@@ -217,9 +213,6 @@ class EquipmentMention(BaseModel):
     Sub_event_Name: Optional[str] = None
     date: Optional[str] = None
     DateID: Optional[str] = Field(default=None, description="Links to date file")
-    DateMentionID: Optional[str] = Field(
-        default=None, description="Links to mention in date file"
-    )
     using_unit: Optional[UsingUnit] = None
     using_person: Optional[UsingPerson] = None
     supporting_units: List[SupportingUnit] = Field(default_factory=list)
@@ -537,11 +530,7 @@ def _build_dates_index(output_root: Path) -> Dict[str, Dict[str, str]]:
         for mention in date_data.get("event_mentions", []):
             if "EventID" in mention and "Sub_eventID" in mention:
                 key = f"{mention['EventID']}:{mention['Sub_eventID']}"
-                index[key] = {
-                    "DateID": date_data["DateID"],
-                    "DateMentionID": mention.get("DateMentionID")
-                    or mention.get("MentionID"),
-                }
+                index[key] = {"DateID": date_data["DateID"]}
 
     return index
 
@@ -2970,9 +2959,7 @@ def _build_mention(
 ) -> Dict[str, Any]:
     """Build equipment mention with all metadata."""
     sub_event = _find_sub_event(event_data, eq.paragraph_numbers, settled_se)
-    mention_id = new_ulid()
     mention = {
-        "MentionID": mention_id,
         "EventID": event_data["Event"]["EventID"],
         "Sub_eventID": sub_event.get("Sub-eventID"),
     }
@@ -3647,7 +3634,6 @@ def _stub_mention(
         for k in _SOURCE_LOCATION_KEYS
         if source_mention.get(k) is not None
     }
-    mention["MentionID"] = new_ulid()
     mention["original_text"] = original_text or source_mention.get("original_text")
     mention["context"] = f"named as related equipment ({relation or 'related'})"
     return mention
@@ -3892,7 +3878,6 @@ def _link_date_to_mention(
         return
 
     mention["DateID"] = dates_index[date_key]["DateID"]
-    mention["DateMentionID"] = dates_index[date_key]["DateMentionID"]
 
     # Add human-readable date
     date_file = output_root / "dates" / f"{dates_index[date_key]['DateID']}.json"

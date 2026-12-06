@@ -48,7 +48,7 @@ def test_nested_person_and_group_references():
     assert out["members"][0] == {"GroupID": None, "PersonID": None}
 
 
-def test_mention_references_not_minted():
+def test_legacy_mention_ids_are_neither_minted_nor_dropped():
     rec = {
         "PersonID": ULID,
         "event_mentions": [
@@ -62,20 +62,24 @@ def test_mention_references_not_minted():
         ],
     }
     m = fix_invalid_ulids(rec, "PersonID")["event_mentions"][0]
-    assert ULID_RE.match(m["MentionID"])
+    # D38: no mention id exists any more, so none is minted and none is dropped: an old record's
+    # legacy keys are left exactly as they are
     for k in (
+        "MentionID",
         "PlaceMentionID",
         "DateMentionID",
         "WeatherMentionID",
         "PeopleGroupMentionID",
     ):
-        assert m[k] is None
+        assert m[k] == "bad"
 
 
-def test_event_mention_id_own_and_extra_own_keys():
+def test_no_own_mention_keys_by_default_but_extra_own_keys_still_mint():
     out = fix_invalid_ulids([{"EventMentionID": "bad", "FooMentionID": "bad"}])
-    assert ULID_RE.match(out[0]["EventMentionID"])
-    assert out[0]["FooMentionID"] == "bad"  # not a known id: untouched
+    assert out[0] == {
+        "EventMentionID": "bad",
+        "FooMentionID": "bad",
+    }  # nothing is minted
     out = fix_invalid_ulids({"DateMentionID": "bad"}, extra_own_keys={"DateMentionID"})
     assert ULID_RE.match(out["DateMentionID"])
 

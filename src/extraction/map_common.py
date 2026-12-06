@@ -40,11 +40,10 @@ def base_map_record(
     sub_event_id: Optional[str] = None,
     sub_event_name: Optional[str] = None,
     place_name: Optional[str] = None,
-    place_mention_id: Optional[str] = None,
+    place_id: Optional[str] = None,
     date: Optional[str] = None,
-    date_mention_id: Optional[str] = None,
+    date_id: Optional[str] = None,
     people_group_id: Optional[str] = None,
-    people_group_mention_id: Optional[str] = None,
     people_group_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The fields common to every Map record, regardless of source. Source-specific builders merge
@@ -64,11 +63,10 @@ def base_map_record(
         "Sub_eventID": sub_event_id,
         "Sub_event_Name": sub_event_name,
         "place_name": place_name,
-        "PlaceMentionID": place_mention_id,
+        "PlaceID": place_id,
         "date": date,
-        "DateMentionID": date_mention_id,
+        "DateID": date_id,
         "PeopleGroupID": people_group_id,
-        "PeopleGroupMentionID": people_group_mention_id,
         "PeopleGroup_Name": people_group_name,
         "is_map": None,
         "map_vision_checked_at": None,
@@ -547,7 +545,7 @@ def link_map_entities(
     if not sids:
         return
     linked = []
-    if not record.get("PlaceMentionID"):
+    if not record.get("PlaceID"):
         pid, pname = _resolve_entity_for_subevents(
             output_root / "places",
             sids,
@@ -556,14 +554,14 @@ def link_map_entities(
             prefer_names=_depicted_places(record),
         )
         if pid:
-            record["PlaceMentionID"], record["place_name"] = pid, pname
+            record["PlaceID"], record["place_name"] = pid, pname
             linked.append("place")
-    if not record.get("DateMentionID"):
+    if not record.get("DateID"):
         did, dname = _resolve_entity_for_subevents(
             output_root / "dates", sids, "DateID", "date_start"
         )
         if did:
-            record["DateMentionID"], record["date"] = did, dname
+            record["DateID"], record["date"] = did, dname
             linked.append("date")
     if not record.get("PeopleGroupID"):
         gid, gname = _resolve_entity_for_subevents(

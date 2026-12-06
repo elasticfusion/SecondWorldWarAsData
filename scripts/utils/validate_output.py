@@ -135,13 +135,8 @@ def _check_required_fields(data, required):
 
 
 def _check_ulids(data):
-    """Validate ULIDs in event_mentions and sub-events. Returns error list."""
+    """Validate ULIDs in sub-events (a mention has no id of its own). Returns error list."""
     errors = []
-    for mention in data.get("event_mentions", []):
-        if isinstance(mention, dict):
-            mid = mention.get("MentionID", "")
-            if mid and not is_ulid(mid):
-                errors.append(f"Invalid MentionID ULID: {mid}")
     for se in data.get("Sub-events", []):
         if isinstance(se, dict):
             seid = se.get("Sub-eventID", "")

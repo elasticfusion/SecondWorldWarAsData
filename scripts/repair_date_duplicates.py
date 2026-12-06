@@ -7,7 +7,7 @@ DateIDs. This finds DateIDs whose key under the ONE current key function
 (``src.extraction.dates._normalize_date_key``) is equal and merges each group into one survivor.
 The records that matter are the corpus-wide ones on S3 (owner 2026-12-05): ``output/dates/*.json``,
 the events under ``output/content/<book>/**/*-event.json`` and the entity records that carry a
-DateID / DateMentionID (``ENTITY_DIRS``).
+DateID (``ENTITY_DIRS``).
 
 DRY-RUN by default: reads only, reports the duplicate groups, the index keys that would change and
 the references that would be repointed (events per book, entity files per directory).
@@ -20,9 +20,9 @@ read back; a record the guard refused counts as a failure.
 
 Per group: survivor = the LOWEST DateID (ULIDs sort by creation time; deterministic). Mentions of
 the duplicates are appended to the survivor (an identical mention - same Sub_eventID +
-original_text - is dropped and its mention id redirected). The old DateID is stored as a merge
+original_text - is dropped). The old DateID is stored as a merge
 pointer (``dedup.merge.store_merge_pointer`` -> ``src.utils.id_aliases``, source ``repair_dates``)
-BEFORE any duplicate is deleted. Every reference to an old DateID / DateMentionID is
+BEFORE any duplicate is deleted. Every reference to an old DateID is
 then repointed in ONE pass over the events and the entity records, and the duplicate files are
 deleted (and the book manifests moved to the survivor) ONLY when that pass had no failure; with a
 failure the duplicates stay and the run exits 1 (re-running is safe: it is idempotent).
@@ -98,52 +98,21 @@ def record_key(d: Dict[str, Any]) -> str:
     )
 
 
-def _mention_key(m: Dict[str, Any]) -> Tuple[str, str]:
-    return (
-        str(m.get("Sub_eventID", m.get("Sub-eventID", ""))),
-        str(m.get("original_text", "")),
-    )
-
-
-def _mention_id(m: Dict[str, Any]) -> str:
-    return str(m.get("DateMentionID") or m.get("MentionID") or "")
-
-
-def merge_into_survivor(
-    survivor: Dict[str, Any], dups: List[Dict[str, Any]]
-) -> Dict[str, str]:
-    """Fold the duplicates' mentions into ``survivor`` (in place). Returns {dropped mention id:
-    surviving mention id} for identical mentions that were deduplicated. Also fills the resolved
-    interval / normalized_datetime the survivor lacks (an old Phase 2 record)."""
+def merge_into_survivor(survivor: Dict[str, Any], dups: List[Dict[str, Any]]) -> None:
+    """Fold the duplicates' mentions into ``survivor`` (in place) by the one mention rule
+    (``entity_records.merge_mentions``: the same statement of the same sub-event is one mention;
+    a mention has no id of its own). Also fills the resolved interval / normalized_datetime the
+    survivor lacks (an old Phase 2 record)."""
     mentions = survivor.setdefault("event_mentions", [])
-    kept = {_mention_key(m): _mention_id(m) for m in mentions}
-    redirect: Dict[str, str] = {}
-    from src.utils.entity_records import merge_map_mentions
+    from src.utils.entity_records import merge_map_mentions, merge_mentions
 
     for dup in dups:
-        for m in dup.get("event_mentions", []) or []:
-            _fold_mention(m, mentions, kept, redirect)
+        merge_mentions(mentions, dup.get("event_mentions"))
         merge_map_mentions(survivor, dup)  # the map links of a duplicate are kept too
     if not survivor.get("resolved_earliest"):
         _stamp_resolved_interval(survivor)
     if not survivor.get("normalized_datetime"):
         survivor["normalized_datetime"] = _build_normalized_datetime(survivor)
-    return redirect
-
-
-def _fold_mention(
-    m: Dict[str, Any],
-    mentions: List[Dict[str, Any]],
-    kept: Dict[Tuple[str, str], str],
-    redirect: Dict[str, str],
-) -> None:
-    """Append ``m`` unless an identical mention is kept (then redirect its id to the kept one)."""
-    k = _mention_key(m)
-    if k not in kept:
-        mentions.append(m)
-        kept[k] = _mention_id(m)
-    elif _mention_id(m) and kept[k] and _mention_id(m) != kept[k]:
-        redirect[_mention_id(m)] = kept[k]
 
 
 def _remap_sub_event_dates(doc: Any, ids: Dict[str, str]) -> int:
@@ -162,13 +131,13 @@ def _remap_sub_event_dates(doc: Any, ids: Dict[str, str]) -> int:
 
 def _schema_date_keys(node: Any) -> set:
     """Property names holding a date reference anywhere in a JSON schema (any name containing
-    ``DateID`` or ``DateMentionID``: DateID, DateIDs, DateID_start, DateMentionID, ...).
+    ``DateID``: DateID, DateIDs, DateID_start, ...).
     """
     found: set = set()
     if isinstance(node, dict):
         props = node.get("properties")
         if isinstance(props, dict):
-            found |= {k for k in props if "DateID" in k or "DateMentionID" in k}
+            found |= {k for k in props if "DateID" in k}
         for v in node.values():
             found |= _schema_date_keys(v)
     elif isinstance(node, list):
@@ -340,7 +309,7 @@ def plan_group(
 ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
     """Merge one group in memory: (plan, merged survivor record), or None when a member of the
     group cannot be read (alerted; the group is retried next run). The plan holds ids only
-    {key, survivor (entry), merged (dup entries), redirect (dropped -> kept mention ids)}: the
+    {key, survivor (entry), merged (dup entries)}: the
     record is handed to the caller, who writes it and lets it go (memory stays bounded).
     """
     try:
@@ -355,12 +324,11 @@ def plan_group(
             reason=type(exc).__name__,
         )
         return None
-    redirect = merge_into_survivor(docs[0], docs[1:])
+    merge_into_survivor(docs[0], docs[1:])
     plan = {
         "key": group[0]["key"],
         "survivor": group[0],
         "merged": group[1:],
-        "redirect": redirect,
     }
     return plan, docs[0]
 
@@ -377,7 +345,7 @@ def stage_group(
     storage: Any, plan: Dict[str, Any], doc: Dict[str, Any], ids: Dict[str, str]
 ) -> int:
     """Write the merged survivor ``doc``, then store a merge pointer per duplicate and add its old->new
-    ids (DateIDs + redirected mention ids) to ``ids``. Returns the number of duplicates that may
+    ids (DateIDs) to ``ids``. Returns the number of duplicates that may
     be deleted after the repoint pass (0 when the survivor write failed)."""
     surv = plan["survivor"]
     if not put_verified(storage, f"{DATES}/{surv['name']}", doc):
@@ -391,7 +359,6 @@ def stage_group(
         ):
             ids[dup["id"]] = surv["id"]
             ready.append(dup)
-    ids.update(plan["redirect"])
     plan["ready"] = ready
     return len(ready)
 
@@ -610,7 +577,6 @@ def _planned_ids(plans: List[Dict[str, Any]]) -> Dict[str, str]:
     ids: Dict[str, str] = {}
     for p in plans:
         ids.update({d["id"]: p["survivor"]["id"] for d in p["merged"]})
-        ids.update(p["redirect"])
     return ids
 
 
@@ -657,7 +623,7 @@ def _sweep(storage: Any, ids: Dict[str, str], repoint_failed: int) -> Dict[str, 
             observe_error(
                 SCOPE,
                 "sweep_found_old_ids",
-                note="records still name a merged DateID / DateMentionID (or could not be "
+                note="records still name a merged DateID (or could not be "
                 "checked), so NO duplicate was deleted: see summary['sweep'] in the report for "
                 "the files, fix them (a reference kind the repoint misses needs adding to "
                 "date_ref_scan) and re-run",

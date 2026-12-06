@@ -307,11 +307,10 @@ class Maps(TypedDict):
     Sub_eventID: NotRequired[Union[str, None]]
     Sub_event_Name: NotRequired[Union[str, None]]
     place_name: NotRequired[Union[str, None]]
-    PlaceMentionID: NotRequired[Union[str, None]]
+    PlaceID: NotRequired[Union[str, None]]
     date: NotRequired[Union[str, None]]
-    DateMentionID: NotRequired[Union[str, None]]
+    DateID: NotRequired[Union[str, None]]
     PeopleGroupID: NotRequired[Union[str, None]]
-    PeopleGroupMentionID: NotRequired[Union[str, None]]
     PeopleGroup_Name: NotRequired[Union[str, None]]
     is_map: NotRequired[Union[bool, None]]
     map_vision_checked_at: NotRequired[Union[str, None]]
@@ -398,9 +397,9 @@ Images = TypedDict(
         "Sub-eventID": NotRequired[Union[str, None]],
         "Sub-event_Name": NotRequired[Union[str, None]],
         "place_name": NotRequired[Union[str, None]],
-        "PlaceMentionID": NotRequired[Union[str, None]],
+        "PlaceID": NotRequired[Union[str, None]],
         "date": NotRequired[Union[str, None]],
-        "DateMentionID": NotRequired[Union[str, None]],
+        "DateID": NotRequired[Union[str, None]],
         "caption_confidence": NotRequired[Union[float, None]],
         "caption_method": NotRequired[Union[str, None]],
         "needs_review": NotRequired[Union[bool, None]],

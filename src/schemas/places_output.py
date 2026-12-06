@@ -245,7 +245,6 @@ PLACES_OUTPUT_SCHEMA = {
         # we give it a named field rather than burying it in additionalProperty. null-over-guess.
         "elevation_m": {"type": ["number", "null"]},
         "event_mentions": event_mentions_field(
-            "MentionID",
             "EventID",
             "Event_Name",
             "Sub_eventID",
@@ -257,7 +256,7 @@ PLACES_OUTPUT_SCHEMA = {
             "original_text",
             "role_in_event",
             "date_context",
-            "DateMentionID",
+            "DateID",
             "nationality",
         ),
         "enrichment_status": enum_field(

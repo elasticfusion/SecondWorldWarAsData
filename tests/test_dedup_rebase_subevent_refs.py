@@ -181,9 +181,9 @@ def test_people_path_still_rebases(tmp_path):
 
 
 def test_equipment_merge_rebases_cross_entity_no_zero_warning(tmp_path, caplog):
-    """Equipment has NO sub-event ref array, but an equipment merge must still rebase
-    EquipmentID cross-refs held inside OTHER entity records — and must NOT emit a spurious
-    dedup.rebase.zero warning (equipment legitimately has no sub-event refs)."""
+    """D38: sub-events list equipment too, so an equipment merge repoints the sub-event
+    ``equipment`` refs AND the EquipmentID cross-refs inside OTHER entity records, with no
+    dedup.rebase.zero warning (a ref was repointed)."""
     equip = tmp_path / "equipment"
     equip.mkdir()
     prim = "01HX7YZABCDEFGHJKMNPQRSTEA"
@@ -212,6 +212,8 @@ def test_equipment_merge_rebases_cross_entity_no_zero_warning(tmp_path, caplog):
         encoding="utf-8",
     )
 
+    event_file = _write_event(tmp_path, "equipment", [sec])
+
     with caplog.at_level(logging.WARNING, logger="src.dedup.merge"):
         merge_generic(
             equip,
@@ -226,7 +228,9 @@ def test_equipment_merge_rebases_cross_entity_no_zero_warning(tmp_path, caplog):
     # Cross-entity EquipmentID repointed in the logistics record.
     logi_rec = json.loads((logi / "supply.json").read_text(encoding="utf-8"))
     assert logi_rec["event_mentions"][0]["EquipmentID"] == prim
-    # No spurious zero-rebase warning for equipment (it has no sub-event ref array).
+    # The sub-event's equipment ref is repointed too.
+    ev = json.loads(event_file.read_text(encoding="utf-8"))
+    assert ev["Event"]["Sub-events"][0]["equipment"] == [prim]
     assert not any("dedup.rebase.zero" in r.message for r in caplog.records)
 
 

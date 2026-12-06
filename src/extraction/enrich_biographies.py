@@ -29,7 +29,6 @@ from src.utils.entity_records import (
 )
 from src.utils.find_queue import FindNotStored
 from src.utils.http_pool import BROWSER_HEADERS
-from src.utils.ids import new_ulid
 from src.utils.observe import (
     observe_error,
     observe_info,
@@ -2033,7 +2032,7 @@ def _validate_and_canonicalize_unit(
 
 def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
     """Carry the person's event/source lineage onto a minted group so the group is traceable
-    back to WHERE it came from ("track the event source"). Fresh MentionID per item; the
+    back to WHERE it came from ("track the event source"). No mention id (owner D38); the
     EventID/Sub_eventID references are preserved verbatim (never re-minted)."""
 
     out = []
@@ -2045,7 +2044,6 @@ def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
         # while a person's EventID is nullable — so a None/absent reference must be OMITTED, never
         # written as null (the item has no `required` list, so omission is schema-valid).
         item: Dict[str, Any] = {
-            "MentionID": new_ulid(),
             "context": "Unit membership derived from a person's service record",
         }
         for key in (

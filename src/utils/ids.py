@@ -1,4 +1,4 @@
-"""ULID minting: the one place that mints a new ULID string (PersonID, PlaceID, MentionID, ...)."""
+"""ULID minting: the one place that mints a new ULID string (PersonID, PlaceID, ...)."""
 
 import ulid
 

@@ -25,7 +25,6 @@ def _rec(bid, title, **extra):
         "_schema_version": "2.29",  # the snapshot's version: brought forward on the fly
         "mentions": [
             {
-                "MentionID": "01M6J3NGB3DR9QD7VT6ST9Y8SH",
                 "book": "Book",
                 "chapter": "ch",
                 "reference_number": "1",

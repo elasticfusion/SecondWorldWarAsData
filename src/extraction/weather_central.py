@@ -48,14 +48,8 @@ SCHEMA_TARGET = _entity_version("weather")
 class WeatherMention(BaseModel):
     """Weather mention from document."""
 
-    WeatherMentionID: Optional[str] = Field(
-        default=None,
-        description="server-minted (required on the stored record); LLM must NOT supply it",
-    )
     place_name: str = Field(description="Place name")
-    PlaceMentionID: Optional[str] = Field(default=None, description="Link to place")
     date: str = Field(description="ISO date YYYY-MM-DD")
-    DateMentionID: Optional[str] = Field(default=None, description="Link to date")
     weather_description: str = Field(description="Weather description")
     temperature: Optional[float] = Field(default=None, description="Temperature value")
     temperature_unit: Optional[str] = Field(
@@ -276,14 +270,14 @@ def _resolve_date_link(
 
 
 def _lookup_coordinates(
-    place_mention_id: Optional[str], place_name: str, places_dir: Path
+    place_name: str, places_dir: Path
 ) -> tuple[Optional[float], Optional[float], Optional[str], Optional[str]]:
     """Resolve a weather mention's place to (latitude, longitude, PlaceID, country) using
     the places subsystem's OWN alias-aware index (current_name + every alias), with
     conservative name matching (exact -> whole-word containment -> SequenceMatcher >= 0.88).
 
     Returns (None, None, None, None) when unresolved — NOT (0.0, 0.0) placeholders and NOT
-    the LLM-provided PlaceMentionID echoed as a PlaceID (a mention id is not an entity id).
+    an LLM-echoed id taken as a PlaceID (the PlaceID always comes from the places index).
     Geo is owned by the places subsystem; weather only links to its PlaceID.
     """
     if not places_dir.exists() or not place_name:
@@ -403,7 +397,7 @@ def _maybe_update_coordinates(
     if _has_coords(loc.get("latitude"), loc.get("longitude")):
         return False
     latitude, longitude, place_id, _country = _lookup_coordinates(
-        mention.get("PlaceMentionID"), place_name, places_dir
+        place_name, places_dir
     )
     if not _has_coords(latitude, longitude):
         # still record a resolved PlaceID even if coords aren't geocoded yet
@@ -515,7 +509,7 @@ def _create_new_weather_file(
 
     # Look up coordinates
     latitude, longitude, place_id, _country = _lookup_coordinates(
-        mention.get("PlaceMentionID"), place_name, places_dir
+        place_name, places_dir
     )
 
     # Resolve DateID (exact date_start, else resolved-interval overlap) + time_source.
@@ -568,9 +562,7 @@ def _weather_keys(
     # to ONE weather file per place+date); fall back to the normalized name when the place
     # can't be resolved. Index entries created before this used the name key — tolerate
     # both on lookup.
-    _lat, _lon, place_id, _c = _lookup_coordinates(
-        mention.get("PlaceMentionID"), place_name, places_dir
-    )
+    _lat, _lon, place_id, _c = _lookup_coordinates(place_name, places_dir)
     name_key = _normalize_weather_key(date, place_name)
     weather_key = f"{date}_pid_{place_id}" if place_id else name_key
     if not date and event_id:
@@ -803,13 +795,13 @@ def _build_dates_section(sub_event: Dict[str, Any]) -> str:
         return ""
 
     dates_list = [
-        f"  - {d.get('date_start', 'Unknown')}: {d.get('DateMentionID', 'N/A')}"
+        f"  - {d.get('date_start', 'Unknown')}"
         for d in sub_event["Dates"]
         if isinstance(d, dict)
     ]
 
     if dates_list:
-        return "\n\nAvailable Dates (link to these):\n" + "\n".join(dates_list)
+        return "\n\nDates in this sub-event:\n" + "\n".join(dates_list)
 
     return ""
 
@@ -853,11 +845,8 @@ Return JSON matching this structure:
   "Sub_eventID": "{sub_event_id}",
   "Weather_Mentions": [
     {{
-      "WeatherMentionID": "01KHYP2M4N6P8Q0R2S4T6V8W0X",
       "place_name": "Normandy",
-      "PlaceMentionID": "01KHYP2M4N6P8Q0R2S4T6V8W0X",
       "date": "1944-06-06",
-      "DateMentionID": "01KHYP2M4N6P8Q0R2S4T6V8W0X",
       "weather_description": "Clear skies with light fog",
       "temperature": 15,
       "temperature_unit": "C",
@@ -870,9 +859,7 @@ Return JSON matching this structure:
 }}
 
 IMPORTANT:
-- Link PlaceMentionID and DateMentionID from the available lists above
 - Only extract EXACT dates (YYYY-MM-DD). Skip "early June", "mid-summer", etc.
-- Generate 26-character ULIDs using: 0-9 A-H J-K M-N P-T V-Z
 - EXTRACT a weather specific (temperature, precipitation amount, snow on the ground) ONLY
   when the TEXT explicitly states it; never infer, convert, or invent a value. Unstated
   quantitative specifics are supplied by the weather APIs, not you."""

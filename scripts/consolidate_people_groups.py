@@ -94,11 +94,10 @@ def _group_by_canonical(groups_dir, alias_map):
 def _merge_into(merged_data, data):
     """Merge event mentions and members from data into merged_data."""
     # Merge event mentions
+    from src.utils.entity_records import merge_mentions
+
     existing = merged_data.get("event_mentions", [])
-    ids = {m["MentionID"] for m in existing}
-    for mention in data.get("event_mentions", []):
-        if mention["MentionID"] not in ids:
-            existing.append(mention)
+    merge_mentions(existing, data.get("event_mentions"))
     merged_data["event_mentions"] = existing
 
     # Merge members

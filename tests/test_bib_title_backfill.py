@@ -41,7 +41,6 @@ def test_backfill_repairs_in_place(tmp_path):
                 },
                 "mentions": [
                     {
-                        "MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
                         "verbatim_reference": "MS # B-810",
                     }
                 ],

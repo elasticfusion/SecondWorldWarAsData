@@ -9,8 +9,9 @@ record, inside ``locked_json`` (never held across the slow call).
 Merge rules (``apply_delta``), per key the step changed:
 1. fresh still equals ``before`` there (the common case): set ``after``'s value exactly, at every
    level (order and content preserved).
-2. both changed the list and every dict item of before, after and fresh has a unique
-   ``*MentionID``: merge by id from fresh's order (step removals dropped, additions appended, edits
+2. both changed a mention list (``event_mentions``: ``entity_records.mention_identity``;
+   bibliography ``mentions``: ``citation_identity``; a mention has no id of its own) and every
+   dict item of before, after and fresh has a unique identity: merge by identity from fresh's order (step removals dropped, additions appended, edits
    applied field by field; an edit of an item the writer deleted is not resurrected: conflict).
 3. otherwise a content multiset merge (canonical JSON identity): the step's removals are dropped
    from fresh (first occurrences), its additions appended unless a writer already added the
@@ -29,7 +30,7 @@ import copy
 import json
 from pathlib import Path
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 _MISSING = object()
 
@@ -49,28 +50,33 @@ def _canon(item: Any) -> str:
         return "repr:" + repr(item)
 
 
-def _mention_id(item: Any) -> Optional[tuple]:
-    """(field name, id) of the item's ``*MentionID`` field (exact suffix, truthy str), else None."""
-    if not isinstance(item, dict):
-        return None
-    for k in sorted(k for k in item if isinstance(k, str) and k.endswith("MentionID")):
-        if item[k] and isinstance(item[k], str):
-            return (k, item[k])
-    return None
+def _mention_identity_for(path: str) -> Optional[Callable[[Any], tuple]]:
+    """The identity rule of the mention list at ``path`` (its last key), else None: no mention
+    carries an id of its own (owner D38), so a mention is what ``entity_records`` says it is.
+    """
+    from src.utils.entity_records import citation_identity, mention_identity
+
+    return {"event_mentions": mention_identity, "mentions": citation_identity}.get(
+        path.rsplit(".", 1)[-1]
+    )
 
 
-def _by_mention_id(items: list) -> Optional[Dict[tuple, Any]]:
-    """{id: item} when EVERY item has a MentionID and the ids are unique, else None."""
+def _by_identity(
+    items: list, identity: Callable[[Any], tuple]
+) -> Optional[Dict[tuple, Any]]:
+    """{identity: item} when EVERY item is a dict and the identities are unique, else None."""
     out: Dict[tuple, Any] = {}
     for it in items:
-        mid = _mention_id(it)
-        if mid is None or mid in out:
+        if not isinstance(it, dict):
             return None
-        out[mid] = it
+        key = identity(it)
+        if key in out:
+            return None
+        out[key] = it
     return out
 
 
-def _merge_by_mention_id(
+def _merge_by_identity(
     fresh: Dict[tuple, Any],
     before: Dict[tuple, Any],
     after: Dict[tuple, Any],
@@ -141,11 +147,15 @@ def _canon_all(items: list) -> List[str]:
 def _merge_list(
     fresh: list, before: list, after: list, conflicts: List[str], path: str
 ) -> list:
-    """Both the step and a concurrent writer changed this list: merge by MentionID when every
-    item of all three lists has a unique one, else by content."""
-    b_map, a_map, f_map = (_by_mention_id(x) for x in (before, after, fresh))
-    if b_map is not None and a_map is not None and f_map is not None:
-        return _merge_by_mention_id(f_map, b_map, a_map, conflicts, path)
+    """Both the step and a concurrent writer changed this list: a mention list merges by mention
+    identity when every item of all three lists has a unique one, else by content."""
+    identity = _mention_identity_for(path)
+    if identity is not None:
+        b_map, a_map, f_map = (
+            _by_identity(x, identity) for x in (before, after, fresh)
+        )
+        if b_map is not None and a_map is not None and f_map is not None:
+            return _merge_by_identity(f_map, b_map, a_map, conflicts, path)
     return _merge_by_content(fresh, before, after, conflicts, path)
 
 
@@ -159,7 +169,7 @@ def apply_delta(
 
     Per key the step changed: if ``fresh`` still equals ``before`` there (no concurrent change)
     the step's value is set exactly (order and content). Otherwise both changed it: nested dicts
-    merge key by key; lists merge (by MentionID, else by content, see the module docstring);
+    merge key by key; lists merge (mentions by identity, else by content, see the module docstring);
     anything else takes the step's value. Untouched keys keep their on-disk value.
 
     Returns the number of conflicts (see the module docstring); their key paths are also appended

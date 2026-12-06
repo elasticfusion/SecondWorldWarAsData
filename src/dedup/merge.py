@@ -39,16 +39,18 @@ logger = logging.getLogger(__name__)
 # exactly — passing the PK field-name ("PlaceID"/"GroupID") or the wrong spelling ("groups")
 # silently matched nothing and left every sub-event ref array dangling on a generic
 # auto-merge (§1.0d CRITICAL). Both the PK and the referrer alias map to the same key.
-# (Equipment is deliberately absent: equipment is not written into a sub-event ref array by
-# the extractor — it links via its own mention records — so an equipment merge has no
-# sub-event refs to repoint.)
-_ID_FIELD_TO_REF_KEY = {
-    "PersonID": "people",
-    "PlaceID": "places",
-    "PeopleGroupID": "peoplegroups",
-    "GroupID": "peoplegroups",
-    "DateID": "dates",
-}
+# D38 (2026-12-06): every linked entity type has its sub-event list (src/extraction/
+# sub_event_links), so the map is derived from that ONE list; GroupID's referrer alias
+# PeopleGroupID maps to the same key.
+def _id_field_to_ref_key() -> Dict[str, str]:
+    from src.extraction.sub_event_links import linked_entities
+
+    keys = {pk: key for _, pk, key in linked_entities()}
+    keys["PeopleGroupID"] = keys["GroupID"]
+    return keys
+
+
+_ID_FIELD_TO_REF_KEY = _id_field_to_ref_key()
 
 # An entity record's own PRIMARY-KEY field, per entity-dir name. people_groups records are
 # keyed on GroupID (PeopleGroupID is only the referrer-side alias OTHER entities point with),
@@ -61,10 +63,9 @@ _ENTITY_DIR_PK = {
     "dates": "DateID",
 }
 
-# Entity dirs that the extractor does NOT write into any event sub-event ref array (they link
-# via their own mention records instead). A merge of one of these has no sub-event refs to
-# repoint — cross-entity mention refs are still handled by update_event_refs' entity-dir scan.
-_NO_SUBEVENT_REFS = {"equipment"}
+# Entity dirs with no event sub-event ref array. Empty since D38 (2026-12-06): every linked
+# entity type, equipment included, is listed on its sub-events (src/extraction/sub_event_links).
+_NO_SUBEVENT_REFS: frozenset = frozenset()
 
 
 def load_for_merge(path: Path, entity: str) -> Optional[Dict]:
@@ -590,9 +591,6 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
         "GroupID",
         "EquipmentID",
         "DateID",
-        "DateMentionID",
-        "PlaceMentionID",
-        "WeatherMentionID",
         "WeatherID",
         "EventID",
         "Sub-eventID",
@@ -1011,10 +1009,8 @@ def _rebase_refs_for_merge(
         return
     if old_id == new_id:
         return
-    # Equipment has NO sub-event ref array (it links via its own mention records), but a merge
-    # still must rebase EquipmentID cross-refs held inside OTHER entity records. Run the rebase
-    # with an empty ref_key (the sub-event loop matches nothing; the entity-dir scan still runs)
-    # and do NOT warn on zero sub-event refs — that's expected for equipment.
+    # An entity type with no sub-event ref array (none since D38) still must rebase its id in
+    # OTHER entity records: run with an empty ref_key (the entity-dir scan still runs).
     if entity_dir.name in _NO_SUBEVENT_REFS:
         update_event_refs(entity_dir.parent, old_id, new_id, "")
         return

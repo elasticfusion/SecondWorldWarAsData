@@ -102,11 +102,6 @@ _ULID_REFERENCE_KEYS = frozenset(
         "MaterialID",
         "primary_group_id",
         "superseded_by_map_id",
-        # mention REFERENCES (a mention's own id is in _OWN_MENTION_KEYS)
-        "PlaceMentionID",
-        "DateMentionID",
-        "WeatherMentionID",
-        "PeopleGroupMentionID",
     }
 )
 
@@ -117,11 +112,10 @@ _ALWAYS_SKIP_ULID_KEYS = frozenset(
 )
 
 
-# A mention's OWN identity (the id of the mention record itself). Every other ``*MentionID``
-# (PlaceMentionID, DateMentionID, WeatherMentionID, ...) is a REFERENCE to a mention in another
-# entity: dropped, never minted. A caller whose records own another mention key passes it as
-# ``extra_own_keys``.
-_OWN_MENTION_KEYS = frozenset({"MentionID", "EventMentionID"})
+# No mention carries an id of its own (owner D38), so none is minted or repaired here (an old
+# ``MentionID`` in a stored record is left as it is). A caller whose records own another id key
+# passes it as ``extra_own_keys``.
+_OWN_MENTION_KEYS: frozenset = frozenset()
 
 
 def fix_invalid_ulids(
@@ -138,8 +132,7 @@ def fix_invalid_ulids(
       in a top-level list): a same-named key deeper down (``related_places[].PlaceID``,
       ``containedInPlace[].PlaceID``, a nested GroupID) is a reference to another record.
       Aligned with ``file_lock._repair_primary_key``, which does the same at write time.
-    * a mention's own id (``MentionID``, ``EventMentionID``, plus ``extra_own_keys``) is minted at
-      any depth: it identifies the mention dict it sits in. Other ``*MentionID`` keys are references.
+    * ``extra_own_keys`` (none by default; no mention has an id of its own) are minted at any depth.
     * any other invalid value in a ULID reference field (``_ULID_REFERENCE_KEYS``) becomes None and
       is counted (``json_validator.invalid_reference_dropped``): a random ULID there would point at
       nothing. Never mint a reference. The caller must handle a None where its schema requires an id.

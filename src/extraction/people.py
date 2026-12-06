@@ -24,6 +24,7 @@ from src.extraction._entity_common import (
 from src.extraction.recall_gap import _text_from_sub_event, record_people_recall_gaps
 from src.extraction.starvation_signal import note_empty_fulltext_skip
 from src.grok_client import BatchModeCollecting, GrokClient, current_book
+from src.schemas.version_steps import LEGACY_MENTION_ID_KEYS
 from src.utils.entity_records import canonical_event_mention, merge_mentions
 from src.utils.ids import new_ulid
 from src.utils.json_validator import fix_invalid_ulids
@@ -563,10 +564,6 @@ class BiographicalProfile(BaseModel):
 class PersonEventMention(BaseModel):
     """Event mention linking a person to a specific event."""
 
-    MentionID: Optional[str] = Field(
-        default=None,
-        description="server-minted (required on the stored record); LLM must NOT supply it",
-    )
     Event_Name: str
     EventID: str = Field(description="26-character ULID")
     Sub_event_Name: str = Field(alias="Sub-event_Name")
@@ -575,7 +572,6 @@ class PersonEventMention(BaseModel):
     author: Optional[str] = None
     series: Optional[str] = None
     date: Optional[str] = None
-    DateMentionID: Optional[str] = None
     position_at_event: Optional[str] = None
     life_event: Optional[str] = None
     original_text: Optional[str] = None
@@ -1174,8 +1170,8 @@ def _enrich_person_batch_apply(
 
 
 def _mint_person_ids(person: dict, person_id: str) -> None:
-    """Mint server-side PersonID + per-mention MentionIDs (HIGH#7a), logging when an LLM-supplied
-    value was replaced. Mutates ``person`` in place."""
+    """Mint the server-side PersonID (HIGH#7a), logging when an LLM-supplied value was replaced, and
+    drop any mention id the LLM sent. Mutates ``person`` in place."""
     llm_person_id = person.get("PersonID")
     person["PersonID"] = person_id
     if llm_person_id and llm_person_id != person_id:
@@ -1187,20 +1183,20 @@ def _mint_person_ids(person: dict, person_id: str) -> None:
             field="PersonID",
             replaced_llm_value="1",
         )
-    # HIGH#7a: mint the per-mention MentionID server-side too (consistent with places/dates/weather).
+    # No mention carries an id of its own (owner D38), and an LLM-sent DateID is never trusted (a
+    # date link is set from the real dates index): such values are dropped, and counted.
     for _m in person.get("event_mentions", []) or []:
         if isinstance(_m, dict):
-            _llm_mid = _m.get("MentionID")
-            _m["MentionID"] = new_ulid()
-            if _llm_mid and _llm_mid != _m["MentionID"]:
-                observe(
-                    "id",
-                    "minted",
-                    status="ok",
-                    entity="person",
-                    field="MentionID",
-                    replaced_llm_value="1",
-                )
+            for _key in (*LEGACY_MENTION_ID_KEYS, "DateID"):
+                if _m.pop(_key, None):
+                    observe(
+                        "id",
+                        "dropped",
+                        status="ok",
+                        entity="person",
+                        field=_key,
+                        replaced_llm_value="1",
+                    )
 
 
 def _merge_with_identity(

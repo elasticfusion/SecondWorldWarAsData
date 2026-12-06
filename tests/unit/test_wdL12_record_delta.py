@@ -146,7 +146,8 @@ def test_persist_delta_with_entity_skips_a_future_schema_record(tmp_path):
 
 # ---- list merge (R6) ----
 def _m(i, **kw):
-    return {"MentionID": i, **kw}
+    """A mention: it has no id (D38); it is told apart by its sub-event and its quote."""
+    return {"EventID": "E", "Sub_eventID": f"SE-{i}", "original_text": i, **kw}
 
 
 def copy_of(x):
@@ -155,10 +156,15 @@ def copy_of(x):
     return copy.deepcopy(x)
 
 
-def _merge(fresh, before, after):
-    f = {"l": fresh}
-    n = apply_delta(f, {"l": before}, {"l": after})
-    return f["l"], n
+def _merge(fresh, before, after, key="l"):
+    f = {key: fresh}
+    n = apply_delta(f, {key: before}, {key: after})
+    return f[key], n
+
+
+def _mmerge(fresh, before, after):
+    """The merge of an ``event_mentions`` list (merged by mention identity)."""
+    return _merge(fresh, before, after, "event_mentions")
 
 
 def test_no_concurrent_change_keeps_exact_order_scalar_and_dict():
@@ -166,8 +172,8 @@ def test_no_concurrent_change_keeps_exact_order_scalar_and_dict():
     assert _merge(copy_of(base), base, [3, 1, 2]) == ([3, 1, 2], 0)
     d = [_m("a"), _m("b"), _m("c")]
     after = [_m("a"), _m("b", x=1), _m("c")]
-    assert _merge(copy_of(d), d, after) == (after, 0)
-    assert _merge(copy_of(d), d, [_m("c"), _m("a")]) == ([_m("c"), _m("a")], 0)
+    assert _mmerge(copy_of(d), d, after) == (after, 0)
+    assert _mmerge(copy_of(d), d, [_m("c"), _m("a")]) == ([_m("c"), _m("a")], 0)
 
 
 def test_concurrent_insert_and_edit_of_one_of_three_shared_url_items():
@@ -180,32 +186,32 @@ def test_concurrent_insert_and_edit_of_one_of_three_shared_url_items():
     assert out == [{"url": "u", "n": 0}, a, c, {**b, "caption": "x"}]
 
 
-def test_mention_id_field_level_concurrent_change_survives():
+def test_mention_field_level_concurrent_change_survives():
     base = [_m("a", x=1, y=1), _m("b")]
     after = [_m("a", x=2, y=1), _m("b")]
     fresh = [_m("a", x=1, y=9), _m("b"), _m("w")]
-    out, n = _merge(fresh, base, after)
+    out, n = _mmerge(fresh, base, after)
     assert out == [_m("a", x=2, y=9), _m("b"), _m("w")] and n == 0
 
 
-def test_mention_id_added_removed_and_concurrent_add_kept():
+def test_mention_added_removed_and_concurrent_add_kept():
     base = [_m("a"), _m("b")]
     after = [_m("a"), _m("s")]
-    out, n = _merge([_m("a"), _m("b"), _m("c")], base, after)
+    out, n = _mmerge([_m("a"), _m("b"), _m("c")], base, after)
     assert out == [_m("a"), _m("c"), _m("s")] and n == 0
 
 
-def test_mention_id_step_edit_of_writer_deleted_item_not_resurrected_and_counted():
+def test_mention_step_edit_of_writer_deleted_item_not_resurrected_and_counted():
     base = [_m("a"), _m("b", x=1)]
     after = [_m("a"), _m("b", x=2)]
-    out, n = _merge([_m("a"), _m("c")], base, after)
+    out, n = _mmerge([_m("a"), _m("c")], base, after)
     assert out == [_m("a"), _m("c")] and n == 1
 
 
-def test_duplicate_mention_ids_fall_back_to_content_merge():
+def test_duplicate_mention_identities_fall_back_to_content_mmerge():
     base = [_m("a", x=1), _m("a", x=2)]
     after = [_m("a", x=1)]
-    assert _merge(copy_of(base) + [_m("z")], base, after) == (
+    assert _mmerge(copy_of(base) + [_m("z")], base, after) == (
         [_m("a", x=1), _m("z")],
         0,
     )
@@ -271,7 +277,7 @@ def test_large_list_is_fast():
     after = base + [_m("new")]
     fresh = copy_of(base) + [_m("theirs")]
     t = time.time()
-    out, n = _merge(fresh, base, after)
+    out, n = _mmerge(fresh, base, after)
     assert len(out) == 50002 and n == 0
     plain = [{"v": i} for i in range(50000)]
     out2, _ = _merge(copy_of(plain) + [{"v": -1}], plain, plain + [{"v": -2}])

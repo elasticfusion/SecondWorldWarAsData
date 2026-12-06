@@ -158,19 +158,24 @@ SE = "01JSUBEVENT00000000000000A"
 EV = "01JEVENT0000000000000000001"
 
 
-def _rec(d, kind, n, label, mid):
+def _eid(kind, n):
+    """The entity id of record ``n`` (images link by ENTITY id, not by mention id: D38)."""
+    return f"01J{kind.upper()}{n:020d}"
+
+
+def _rec(d, kind, n, label, _unused=None):
     d.mkdir(exist_ok=True)
     key = {
-        "place": ("PlaceID", "MentionID", "current_name"),
-        "date": ("DateID", "DateMentionID", "date_start"),
+        "place": ("PlaceID", "current_name"),
+        "date": ("DateID", "date_start"),
     }[kind]
     fname = f"{kind}{n}.json"
     (d / fname).write_text(
         json.dumps(
             {
-                key[0]: f"01J{kind.upper()}{n:020d}",
-                key[2]: label,
-                "event_mentions": [{key[1]: mid, "Sub_eventID": SE}],
+                key[0]: _eid(kind, n),
+                key[1]: label,
+                "event_mentions": [{"Sub_eventID": SE}],
             }
         )
     )
@@ -181,10 +186,13 @@ def _rec(d, kind, n, label, mid):
 
 
 def test_caption_disambiguates_place(tmp_path):
-    _rec(tmp_path, "place", 1, "Bastogne", "M1")
-    _rec(tmp_path, "place", 2, "Houffalize", "M2")
+    _rec(tmp_path, "place", 1, "Bastogne")
+    _rec(tmp_path, "place", 2, "Houffalize")
     ix = im._place_links(tmp_path)
-    assert ix.link(SE, "Paratroopers near Houffalize, 1944") == ("M2", "Houffalize")
+    assert ix.link(SE, "Paratroopers near Houffalize, 1944") == (
+        _eid("place", 2),
+        "Houffalize",
+    )
     assert ix.link(SE, "Troops at Bastogne and Houffalize") == (
         None,
         None,
@@ -195,23 +203,29 @@ def test_caption_disambiguates_place(tmp_path):
 
 
 def test_caption_word_boundary(tmp_path):
-    _rec(tmp_path, "place", 1, "Metz", "M1")
-    _rec(tmp_path, "place", 2, "Nancy", "M2")
+    _rec(tmp_path, "place", 1, "Metz")
+    _rec(tmp_path, "place", 2, "Nancy")
     ix = im._place_links(tmp_path)
     assert ix.link(SE, "Palmetz street") == (None, None)
 
 
 def test_caption_disambiguates_date(tmp_path):
-    _rec(tmp_path, "date", 1, "1944-12-16", "D1")
-    _rec(tmp_path, "date", 2, "1944-12-20", "D2")
+    _rec(tmp_path, "date", 1, "1944-12-16")
+    _rec(tmp_path, "date", 2, "1944-12-20")
     ix = im._date_links(tmp_path)
-    assert ix.link(SE, "Photographed on 20 December 1944") == ("D2", "1944-12-20")
-    assert ix.link(SE, "December 16, 1944: the attack") == ("D1", "1944-12-16")
+    assert ix.link(SE, "Photographed on 20 December 1944") == (
+        _eid("date", 2),
+        "1944-12-20",
+    )
+    assert ix.link(SE, "December 16, 1944: the attack") == (
+        _eid("date", 1),
+        "1944-12-16",
+    )
 
 
 def test_no_per_image_warning_and_summary_info(tmp_path, monkeypatch):
-    _rec(tmp_path, "place", 1, "Aaa", "M1")
-    _rec(tmp_path, "place", 2, "Bbb", "M2")
+    _rec(tmp_path, "place", 1, "Aaa")
+    _rec(tmp_path, "place", 2, "Bbb")
     calls = {"info": [], "warn": []}
     monkeypatch.setattr(
         im, "observe_info", lambda *a, **k: calls["info"].append((a, k))
@@ -228,8 +242,8 @@ def test_no_per_image_warning_and_summary_info(tmp_path, monkeypatch):
 
 
 def test_summary_escalates_when_mostly_ambiguous(tmp_path, monkeypatch):
-    _rec(tmp_path, "place", 1, "Aaa", "M1")
-    _rec(tmp_path, "place", 2, "Bbb", "M2")
+    _rec(tmp_path, "place", 1, "Aaa")
+    _rec(tmp_path, "place", 2, "Bbb")
     warns = []
     monkeypatch.setattr(im, "observe_info", lambda *a, **k: warns.append("info"))
     monkeypatch.setattr(im, "observe_warn", lambda *a, **k: warns.append(k))
@@ -241,7 +255,7 @@ def test_summary_escalates_when_mostly_ambiguous(tmp_path, monkeypatch):
 
 
 def test_summary_no_escalation_when_mostly_linked(tmp_path, monkeypatch):
-    _rec(tmp_path, "place", 1, "Aaa", "M1")
+    _rec(tmp_path, "place", 1, "Aaa")
     out = []
     monkeypatch.setattr(im, "observe_info", lambda *a, **k: out.append("info"))
     monkeypatch.setattr(im, "observe_warn", lambda *a, **k: out.append("warn"))
@@ -253,15 +267,17 @@ def test_summary_no_escalation_when_mostly_linked(tmp_path, monkeypatch):
 
 
 def test_index_rebuilt_when_entities_change(tmp_path):
-    _rec(tmp_path, "place", 1, "Aaa", "M1")
+    _rec(tmp_path, "place", 1, "Aaa")
     ix = im._place_links(tmp_path)
-    assert ix.link(SE) == ("M1", "Aaa") and ix.builds == 1
-    assert ix.link(SE) == ("M1", "Aaa") and ix.builds == 1  # unchanged: not rebuilt
-    _rec(tmp_path, "place", 2, "Bbb", "M2")
+    assert ix.link(SE) == (_eid("place", 1), "Aaa") and ix.builds == 1
+    assert (
+        ix.link(SE) == (_eid("place", 1), "Aaa") and ix.builds == 1
+    )  # unchanged: not rebuilt
+    _rec(tmp_path, "place", 2, "Bbb")
     os.utime(
         tmp_path / "index.json", ns=(1, 1)
     )  # make the change visible on coarse clocks
-    assert ix.link(SE, "Bbb") == ("M2", "Bbb")
+    assert ix.link(SE, "Bbb") == (_eid("place", 2), "Bbb")
     assert ix.builds == 2 and ix.rebuilds == 1
 
 

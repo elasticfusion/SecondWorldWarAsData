@@ -110,8 +110,7 @@ def _merge_group(existing: Dict, new_group: Dict) -> Dict:
     """Merge new group data into existing group."""
     merged = existing.copy()
 
-    # Merge event mentions by what they say (MentionIDs are minted per run, so an id match
-    # would duplicate every mention on a re-process).
+    # Merge event mentions by what they say (a mention has no id of its own).
     merged["event_mentions"] = list(merged.get("event_mentions") or [])
     merge_mentions(merged["event_mentions"], new_group.get("event_mentions"))
 

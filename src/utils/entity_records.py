@@ -11,6 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from src.utils.observe import observe
+from src.schemas.version_steps import LEGACY_MENTION_ID_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -270,10 +271,10 @@ def mention_identity(m: Dict[str, Any]) -> tuple:
     return where + (quote, "")
 
 
-# A mention's own minted ids: a re-applied answer gets new ones, so they never tell two statements
-# apart (a link to ANOTHER record, e.g. a person mention's DateMentionID, is content - but dates
-# mint their own mention id under that name, so it is left out too).
-_MINTED_IDS = frozenset(("MentionID", "EventMentionID", "DateMentionID"))
+# Legacy minted mention ids: stored records (dev data is not migrated, owner D38-5) may still carry
+# them, and a re-applied answer got new ones, so they never tell two statements apart. A link to
+# another record (``DateID``, ``PlaceID``) is content and stays in the fingerprint.
+_MINTED_IDS = frozenset(LEGACY_MENTION_ID_KEYS)
 
 
 def _statement_fingerprint(m: Dict[str, Any]) -> str:
@@ -368,7 +369,6 @@ def add_event_mention_outcome(
     entity_file: Path,
     mention_fields: Union[Dict[str, Any], Callable[[Dict[str, Any]], Dict[str, Any]]],
     *,
-    id_key: str = "MentionID",
     target: Optional[str] = None,
     before: Optional[Callable[[Dict[str, Any]], None]] = None,
     after: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -376,9 +376,9 @@ def add_event_mention_outcome(
     """Add one event mention to an entity file, under the file lock (the ONE mention writer of
     dates, places, weather and the batch entities), and say what happened.
 
-    ``mention_fields`` is the mention without its id (or a callable taking the locked record and
-    returning it, for a mention built from the record); the id is minted here under ``id_key``
-    (``MentionID``; dates keep their stored ``DateMentionID``, a required key of the dates schema).
+    ``mention_fields`` is the mention (or a callable taking the locked record and returning it,
+    for a mention built from the record). No mention id is minted (owner D38): a mention is
+    identified by where it is (EventID + Sub_eventID) and what it says (``mention_identity``).
     The record is read under its own entity's schema contract (``target``, default: the entity
     that owns the file's directory): a FUTURE-schema record is skipped (alerted here, as nothing
     was written), an older one merged. The mention is added by the ONE mention rule
@@ -391,7 +391,6 @@ def add_event_mention_outcome(
     """
     from src.schemas.schema_contract import read_for_update
     from src.utils.file_lock import locked_json
-    from src.utils.ids import new_ulid
 
     entity_file = Path(entity_file)
     with locked_json(entity_file) as (data, save):
@@ -404,7 +403,7 @@ def add_event_mention_outcome(
         if before:
             before(data)
         fields = mention_fields(data) if callable(mention_fields) else mention_fields
-        mention = {id_key: new_ulid(), **fields}
+        mention = dict(fields)
         if not merge_mentions(data.setdefault("event_mentions", []), [mention]):
             return data, MentionOutcome.REPEAT
         if after:
@@ -433,7 +432,6 @@ def add_event_mention(
     entity_file: Path,
     mention_fields: Union[Dict[str, Any], Callable[[Dict[str, Any]], Dict[str, Any]]],
     *,
-    id_key: str = "MentionID",
     target: Optional[str] = None,
     before: Optional[Callable[[Dict[str, Any]], None]] = None,
     after: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -444,7 +442,6 @@ def add_event_mention(
     data, outcome = add_event_mention_outcome(
         entity_file,
         mention_fields,
-        id_key=id_key,
         target=target,
         before=before,
         after=after,

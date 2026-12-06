@@ -339,7 +339,7 @@ _EV = "01M00000000000000000000001"
 _SE = "01M00000000000000000000051"
 
 
-def test_add_event_mention_mints_once_and_dedups(tmp_path):
+def test_add_event_mention_mints_no_id_and_dedups(tmp_path):
     from src.utils.entity_records import add_event_mention
 
     f = tmp_path / "weather" / "w.json"
@@ -353,7 +353,7 @@ def test_add_event_mention_mints_once_and_dedups(tmp_path):
     }
     with mock.patch("src.utils.file_lock._validate_entity", return_value=True):
         data, added = add_event_mention(f, dict(fields))
-        assert added and is_ulid(data["event_mentions"][0]["MentionID"])
+        assert added and data["event_mentions"][0] == fields
         _, again = add_event_mention(f, dict(fields))
         assert not again  # the same statement of the same sub-event is a repeat
         _, other = add_event_mention(f, {**fields, "original_text": "Wind."})
@@ -362,7 +362,7 @@ def test_add_event_mention_mints_once_and_dedups(tmp_path):
     assert len(stored["event_mentions"]) == 2
 
 
-def test_dates_keep_their_stored_mention_id_key(tmp_path):
+def test_dates_mention_carries_no_mention_id(tmp_path):
     from src.utils.entity_records import add_event_mention
 
     f = tmp_path / "dates" / "d.json"
@@ -380,10 +380,9 @@ def test_dates_keep_their_stored_mention_id_key(tmp_path):
                 "series": "S",
                 "original_text": "6 June",
             },
-            id_key="DateMentionID",
         )
     (m,) = json.loads(f.read_text(encoding="utf-8"))["event_mentions"]
-    assert is_ulid(m["DateMentionID"]) and "MentionID" not in m
+    assert not [k for k in m if k.endswith("MentionID")]
 
 
 # --- ids and filenames ------------------------------------------------------------------------

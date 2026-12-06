@@ -31,7 +31,6 @@ def _rec(bid, title, ref, verbatim=VERB, **kw):
         "resource_urls": [],
         "mentions": [
             {
-                "MentionID": f"01JQKV6Z9F00000000000000{ref:02d}",
                 "book": "USA-E-XChannel",
                 "chapter": "chapter9full",
                 "reference_number": str(ref),

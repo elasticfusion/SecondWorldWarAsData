@@ -61,7 +61,6 @@ DATES_OUTPUT_SCHEMA = {
             "book",
             "chapter",
             "original_text",
-            DateMentionID=ulid_field(),
             time_start=make_nullable("string"),
         ),
     },

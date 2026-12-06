@@ -62,7 +62,6 @@ LOGISTICS_OUTPUT_SCHEMA = {
             "Sub_eventID",
             "context",
             nullable=("EventID",),
-            EventMentionID=ulid_field(),
             paragraph_numbers={
                 "type": ["array", "null"],
                 "items": {"type": "integer"},

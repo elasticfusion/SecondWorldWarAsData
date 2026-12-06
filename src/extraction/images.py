@@ -321,18 +321,15 @@ class _LinkIndex:
     """Sub_eventID -> candidate entities of one kind (place or date), built ONCE per run (lazily,
     on first lookup) from the entity directory instead of rescanning every record per image.
 
-    A candidate is ``(entity_id, mention_id, label)``: the entity's own id, the MentionID of its
-    event_mentions entry for that sub-event, and its display value (place name / date).
+    A candidate is ``(entity_id, label)``: the entity's own id (PlaceID / DateID; no mention id,
+    owner D38) and its display value (place name / date).
     """
 
-    def __init__(
-        self, entity_dir: Path, kind: str, id_key: str, mention_key: str
-    ) -> None:
+    def __init__(self, entity_dir: Path, kind: str, id_key: str) -> None:
         self._dir = entity_dir
         self.kind = kind
         self._id_key = id_key
-        self._mention_key = mention_key
-        self._by_sub_event: Optional[Dict[str, Dict[str, Tuple[str, str, Any]]]] = None
+        self._by_sub_event: Optional[Dict[str, Dict[str, Tuple[str, Any]]]] = None
         self._built_sig: Tuple[int, int] = (0, 0)
         self.builds = 0
         self.rebuilds = 0
@@ -343,9 +340,9 @@ class _LinkIndex:
             return data.get("date_start") or data.get("date")
         return data.get("current_name")
 
-    def _build(self) -> Dict[str, Dict[str, Tuple[str, str, Any]]]:
+    def _build(self) -> Dict[str, Dict[str, Tuple[str, Any]]]:
         self.builds += 1
-        out: Dict[str, Dict[str, Tuple[str, str, Any]]] = {}
+        out: Dict[str, Dict[str, Tuple[str, Any]]] = {}
         index_file = self._dir / "index.json"
         if not index_file.exists():
             return out
@@ -357,12 +354,11 @@ class _LinkIndex:
             entity_id = data.get(self._id_key)
             for m in data.get("event_mentions") or []:
                 seid = m.get("Sub_eventID")
-                mention_id = m.get(self._mention_key)
-                if not (seid and entity_id and mention_id):
+                if not (seid and entity_id):
                     continue
                 # first mention of each distinct entity wins; entities are what can be ambiguous
                 out.setdefault(seid, {}).setdefault(
-                    entity_id, (entity_id, mention_id, self._label(data))
+                    entity_id, (entity_id, self._label(data))
                 )
         return out
 
@@ -379,7 +375,7 @@ class _LinkIndex:
                 sig.append(0)
         return sig[0], sig[1]
 
-    def _candidates(self, sub_event_id: str) -> Dict[str, Tuple[str, str, Any]]:
+    def _candidates(self, sub_event_id: str) -> Dict[str, Tuple[str, Any]]:
         sig = self._signature()
         if self._by_sub_event is None or sig != self._built_sig:
             if self._by_sub_event is not None:
@@ -404,14 +400,14 @@ class _LinkIndex:
                 forms += [f"{d} {month} {y}", f"{month} {d}, {y}", f"{month} {d} {y}"]
         return forms
 
-    def _named_in(self, cands: Dict[str, Tuple[str, str, Any]], text: str) -> list:
+    def _named_in(self, cands: Dict[str, Tuple[str, Any]], text: str) -> list:
         """The candidates whose label the image's own text names."""
         low = (text or "").lower()
         found = []
         for cand in cands.values():
             if any(
                 re.search(rf"(?<!\w){re.escape(f)}(?!\w)", low)
-                for f in self._label_forms(cand[2])
+                for f in self._label_forms(cand[1])
             ):
                 found.append(cand)
         return found
@@ -419,7 +415,7 @@ class _LinkIndex:
     def link(
         self, sub_event_id: str, text: str = ""
     ) -> Tuple[Optional[str], Optional[Any]]:
-        """(MentionID, label) of the entity this image belongs to; (None, None) for none.
+        """(entity id, label) of the entity this image belongs to; (None, None) for none.
 
         One candidate: it. Several (a sub-event usually mentions several places and dates): the one
         the image's own ``text`` (caption / alt text) names, when it names exactly one; otherwise
@@ -433,9 +429,9 @@ class _LinkIndex:
             if len(cands) != 1:
                 self.stats["ambiguous"] += 1
                 return None, None
-        for _entity_id, mention_id, label in cands.values():
+        for entity_id, label in cands.values():
             self.stats["linked"] += 1
-            return mention_id, label
+            return entity_id, label
         return None, None  # pragma: no cover - cands is non-empty here
 
 
@@ -469,11 +465,11 @@ def report_links(*indexes: "_LinkIndex") -> None:
 
 
 def _place_links(places_dir: Path) -> _LinkIndex:
-    return _LinkIndex(places_dir, "place", "PlaceID", "MentionID")
+    return _LinkIndex(places_dir, "place", "PlaceID")
 
 
 def _date_links(dates_dir: Path) -> _LinkIndex:
-    return _LinkIndex(dates_dir, "date", "DateID", "DateMentionID")
+    return _LinkIndex(dates_dir, "date", "DateID")
 
 
 def _relativize(filepath: Path) -> str:
@@ -692,9 +688,9 @@ def _create_image_record(
     img: dict,
     image_id: str,
     event_ctx: Optional[Dict[str, str]],
-    place_mention_id: Optional[str],
+    place_id: Optional[str],
     place_name: Optional[str],
-    date_mention_id: Optional[str],
+    date_id: Optional[str],
     date_val: Optional[str],
     local_copy: Optional[str],
     book: str,
@@ -723,9 +719,9 @@ def _create_image_record(
         "content_type": content_type,
         "source": f"{IMAGE_SOURCE_PREFIX}{book}",
         "place_name": place_name,
-        "PlaceMentionID": place_mention_id,
+        "PlaceID": place_id,
         "date": date_val,
-        "DateMentionID": date_mention_id,
+        "DateID": date_id,
         "resource_type": "online" if url else "offline",
         "url": url,
         "local_copy": local_copy,
@@ -880,19 +876,17 @@ def _entity_links(
     place_links: Optional[_LinkIndex],
     date_links: Optional[_LinkIndex],
 ) -> Tuple[Optional[str], Optional[Any], Optional[str], Optional[Any]]:
-    """(place MentionID, place name, date MentionID, date) of the image's sub-event; the image's
+    """(PlaceID, place name, DateID, date) of the image's sub-event; the image's
     own caption and alt text break a tie between several candidates."""
     if not (event_ctx and event_ctx.get("Sub-eventID")):
         return None, None, None, None
     seid = event_ctx["Sub-eventID"]
     own_text = f"{img.get('alt_text') or ''} {img.get('caption') or ''}"
-    place_mention_id, place_name = (place_links or _place_links(places_dir)).link(
+    place_id, place_name = (place_links or _place_links(places_dir)).link(
         seid, own_text
     )
-    date_mention_id, date_val = (date_links or _date_links(dates_dir)).link(
-        seid, own_text
-    )
-    return place_mention_id, place_name, date_mention_id, date_val
+    date_id, date_val = (date_links or _date_links(dates_dir)).link(seid, own_text)
+    return place_id, place_name, date_id, date_val
 
 
 def _process_single_image(
@@ -923,7 +917,7 @@ def _process_single_image(
     if event_data:
         event_ctx = _find_sub_event_for_image(img, event_data)
 
-    place_mention_id, place_name, date_mention_id, date_val = _entity_links(
+    place_id, place_name, date_id, date_val = _entity_links(
         img, event_ctx, places_dir, dates_dir, place_links, date_links
     )
 
@@ -943,9 +937,9 @@ def _process_single_image(
         img,
         image_id,
         event_ctx,
-        place_mention_id,
+        place_id,
         place_name,
-        date_mention_id,
+        date_id,
         date_val,
         local_copy,
         book,

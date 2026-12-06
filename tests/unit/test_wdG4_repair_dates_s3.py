@@ -167,20 +167,20 @@ def test_apply_merges_repoints_events_and_entities_and_deletes(
     ]
     surv = _get(s3, "output/dates/b.json")
     assert surv["DateID"] == A and surv["resolved_earliest"].startswith("1942-06-01")
-    assert {m["DateMentionID"] for m in surv["event_mentions"]} == {
-        MA
-    }  # identical dropped
+    assert len(surv["event_mentions"]) == 1  # the identical mention is dropped
     idx = _get(s3, "output/dates/index.json")
     assert idx["1942-summer"] == "b.json" and len(idx) == 2
 
 
-def test_dropped_mention_ids_are_redirected_in_entity_refs(mod):
+def test_identical_mentions_merge_without_mention_ids_and_date_ids_are_repointed(mod):
     surv, dup = _date(A, "1942-summer", MA), _date(B, "summer-1942", MB)
-    redirect = mod.merge_into_survivor(surv, [dup])
-    assert redirect == {MB: MA}
-    ref = {"places": [{"event_mentions": [{"DateMentionID": MB, "DateID": B}]}]}
-    assert mod._remap_id_fields(ref, {B: A, **redirect})
-    assert ref["places"][0]["event_mentions"][0] == {"DateMentionID": MA, "DateID": A}
+    assert (
+        mod.merge_into_survivor(surv, [dup]) is None
+    )  # no mention-id redirect any more
+    assert len(surv["event_mentions"]) == 1  # the identical mention is dropped
+    ref = {"places": [{"event_mentions": [{"DateID": B}]}]}
+    assert mod._remap_id_fields(ref, {B: A})
+    assert ref["places"][0]["event_mentions"][0] == {"DateID": A}
 
 
 def test_apply_without_duplicates_still_rebuilds_index(mod, s3, storage, pointers):
@@ -398,7 +398,8 @@ def _seed_refs(s3):
 def test_schema_derived_scan_covers_every_date_reference_kind(mod):
     dirs, keys = mod.date_ref_scan()
     assert {"casualties", "logistics", "people_groups", "dates", "people"} <= set(dirs)
-    assert {"DateID", "DateIDs", "DateID_start", "DateID_end", "DateMentionID"} <= keys
+    assert {"DateID", "DateIDs", "DateID_start", "DateID_end"} <= keys
+    assert "DateMentionID" not in keys
 
 
 def test_dry_run_counts_casualty_logistics_group_and_date_refs(

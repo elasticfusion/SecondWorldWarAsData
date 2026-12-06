@@ -153,8 +153,8 @@ class TestUlidValidation:
             result["Event"]["Sub-events"][0]["Sub-eventID"] == "ALSO_BAD"
         )  # preserved
         assert (
-            result["Event"]["Sub-events"][0]["DateMentionID"] is None
-        )  # a mention REFERENCE is dropped, never minted
+            result["Event"]["Sub-events"][0]["DateMentionID"] == "BAD_MENTION"
+        )  # no mention id exists any more (D38): a legacy key is left alone, never minted
 
     def test_fix_handles_list_of_dicts(self):
         data = [{"PersonID": "SHORT"}, {"PersonID": "01HX7YZABCDEFGHJKMNPQRSTVW"}]

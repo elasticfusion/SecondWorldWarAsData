@@ -370,12 +370,12 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                # No required keys yet: requiring MentionID (minted by the one writer,
-                # _build_mention) is a BREAKING step (version_steps) that needs a release upgrade
-                # and a check of the stored records first (owner question). EventID cannot be
+                # No required keys yet: requiring one is a BREAKING step (version_steps) that
+                # needs a release upgrade and a check of the stored records first (owner
+                # question). A mention carries no id of its own (D38; stored ones are dropped by
+                # version_steps.drop_mention_ids). EventID cannot be
                 # required: a deterministic-pass note carries no event at write time.
                 "properties": {
-                    "MentionID": ulid_field(),
                     "EventID": ulid_field(),
                     # nullable like every other entity's mention (casualties/images): a citation
                     # is not always tied to one sub-event

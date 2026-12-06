@@ -8,7 +8,7 @@ keeps EXACTLY its stored shape (the per-entity schema fingerprints pin it): this
 seven hand-typed copies, it does not change what any entity accepts.
 
 OWNER QUESTION (BREAKING, not done here): the mentions of every entity share ``required`` /
-``additionalProperties`` gaps (no required EventID/MentionID, items open). Tightening them is a
+``additionalProperties`` gaps (no required EventID, items open). Tightening them is a
 ``version_steps`` breaking step (an owner decision; see the round report).
 """
 
@@ -18,10 +18,8 @@ from src.schemas import make_nullable, ulid_field
 
 # name -> (kind, nullable-by-default). "ulid" fields use ulid_field; "string" use make_nullable.
 _MENTION_FIELDS: Dict[str, Tuple[str, bool]] = {
-    "MentionID": ("ulid", False),
     "EventID": ("ulid", False),
     "Sub_eventID": ("ulid", True),
-    "DateMentionID": ("ulid", True),
     "DateID": ("ulid", True),
     "PlaceID": ("ulid", True),
     "Event_Name": ("string", True),
@@ -51,7 +49,7 @@ def mention_properties(
 ) -> Dict[str, Any]:
     """The ``properties`` of an event mention: the named common fields (one definition each, in
     the order given) plus the entity's own ``extra`` (an extra of the same name overrides the
-    common one). ``nullable`` makes a normally non-null id (``MentionID``, ``EventID``) nullable
+    common one). ``nullable`` makes a normally non-null id (``EventID``) nullable
     for an entity that stores it so. An unknown name is a programming error (KeyError).
     """
     make_null = set(nullable)
@@ -80,8 +78,8 @@ def event_mentions_field(
     }
 
 
-# The people mention (shared name kept for existing importers). Its DateMentionID is a plain
-# string (people link to a date by name today), so it overrides the ULID common field.
+# The people mention (shared name kept for existing importers). It links a date through ``DateID``
+# (an entity id; no mention carries an id of its own, owner D38).
 EVENT_MENTIONS_SCHEMA = event_mentions_field(
     "EventID",
     "Sub_eventID",
@@ -91,12 +89,11 @@ EVENT_MENTIONS_SCHEMA = event_mentions_field(
     "series",
     "Event_Name",
     "original_text",
-    MentionID=ulid_field(nullable=True),
+    "DateID",
     **{
         "Sub-event_Name": make_nullable("string"),
         "Sub_event_Name": make_nullable("string"),
         "date": make_nullable("string"),
-        "DateMentionID": make_nullable("string"),
         "position_at_event": make_nullable("string"),
         "life_event": make_nullable("string"),
     },

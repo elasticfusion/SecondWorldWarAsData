@@ -558,18 +558,7 @@ def _enrich_mention_from_source(
     if date_ctx:
         mention["date_context"] = date_ctx
         if date_id_lookup and date_ctx in date_id_lookup:
-            mention["DateMentionID"] = date_id_lookup[date_ctx]
-
-
-# The mention id key of each entity's own schema (``event_mentions`` items): dates mint
-# ``DateMentionID`` (a dates mention is that date's own id; ``MentionID`` would be an undeclared
-# extra key), every other batch entity ``MentionID``. Keyed by the entity's id field.
-_MENTION_ID_KEY = {"DateID": "DateMentionID"}
-
-
-def mention_id_key(id_field: str) -> str:
-    """The id key a mention of the entity with this id field carries in its own schema."""
-    return _MENTION_ID_KEY.get(id_field, "MentionID")
+            mention["DateID"] = date_id_lookup[date_ctx]
 
 
 def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -582,16 +571,11 @@ def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-pos
     meta: Dict[str, str],
     source_obj: Optional[dict] = None,
     date_id_lookup: Optional[Dict[str, str]] = None,
-    *,
-    id_field: str,
 ) -> bool:
-    """Add event_mention to entity record if not already present (thread-safe), under the
-    entity's own mention id key (``id_field`` is required: an empty one would write a dates
-    mention under ``MentionID``). True when the mention was added or is already stored (the
+    """Add event_mention to entity record if not already present (thread-safe); the mention
+    carries no id of its own (owner D38). True when the mention was added or is already stored (the
     entity is linked); False when it was NOT written: the write guard refused it, or the record's
     schema is newer than this code (both alerted)."""
-    if not id_field:
-        raise ValueError("_add_event_mention_batch needs the entity's id_field")
 
     def _fields(data: dict) -> dict:
         fields = {
@@ -608,9 +592,7 @@ def _add_event_mention_batch(  # pylint: disable=too-many-arguments,too-many-pos
             _enrich_mention_from_source(fields, data, source_obj, date_id_lookup)
         return fields
 
-    data, outcome = add_event_mention_outcome(
-        entity_file, _fields, id_key=mention_id_key(id_field)
-    )
+    data, outcome = add_event_mention_outcome(entity_file, _fields)
     # Update the in-memory record to reflect the change
     record["event_mentions"] = data.get("event_mentions", [])
     if outcome is MentionOutcome.REFUSED:
@@ -653,7 +635,6 @@ def _mention_stored(  # pylint: disable=too-many-arguments,too-many-positional-a
         meta,
         source_obj=obj,
         date_id_lookup=date_id_lookup,
-        id_field=id_field,
     )
 
 
@@ -1632,7 +1613,7 @@ async def extract_all_async(
             if isinstance(res, dict):
                 new_ids = _list_or_empty((res.get("links") or {}).get(seid))
                 existing = set(_list_or_empty(se.get(se_key)))
-                se[se_key] = list(existing | set(new_ids))
+                se[se_key] = sorted(existing | set(new_ids))  # as sub_event_links
 
     saved = write_json_with_lock(event_file, event_data)
     if not saved:

@@ -42,7 +42,7 @@ def _fill_ulids(obj: Any) -> Any:
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if (k.endswith("ID") or k.endswith("MentionID")) and isinstance(v, str):
+            if k.endswith("ID") and isinstance(v, str):
                 out[k] = _ULID
             else:
                 out[k] = _fill_ulids(v)

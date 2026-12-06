@@ -1312,6 +1312,7 @@ def _run_post_extraction_steps(
     source-section enrichment (live: not batch-aware), analysis, stats."""
     _extract_external_maps(base_dir, grok_client, paths, config, logger)
     _extract_images(output_root, config, logger)
+    _link_sub_events(output_root)
     _run_source_section_enrichment(output_root, grok_client, logger)
     _run_analysis(output_root, logger)
     logger.info("Phase 2 complete: %d processed, %d failed", processed, failed)
@@ -1321,6 +1322,26 @@ def _run_post_extraction_steps(
 
     # places without coordinates are geocoded in Phase 3: no defect yet
     _write_val_stats(paths["output_root"], deferred_flags=RESOLVED_IN_PHASE3)
+
+
+def _link_sub_events(output_root) -> None:
+    """D38: every sub-event lists the ids of every entity it mentions (derived from the records
+    just written; no Grok call). Alerts inside; never stops the phase."""
+    from src.extraction.sub_event_links import link_sub_events, scope_book
+
+    try:
+        link_sub_events(Path(output_root), scope_book())
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - links are re-derived by Phase 3; never fail Phase 2
+        observe_error(
+            "sub_event_links",
+            "step_failed",
+            note="the sub-event entity links were not written this run "
+            f"({type(e).__name__}); Phase 3 re-derives them - if it repeats, fix the error and "
+            "re-run Phase 3 for the book",
+            err=type(e).__name__,
+        )
 
 
 def _warn_if_env_contradicts_config(env_value: str, logger) -> None:

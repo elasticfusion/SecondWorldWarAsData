@@ -6,7 +6,7 @@ identically everywhere, instead of ~20 enrichers each half-doing it.
 
 Identity = the SOURCE URL (clean_url: every query param kept except tracking ones), NOT the claim text: the same fact from two
 different URLs is TWO entries (corroboration preserved — the Churchill case); the SAME
-URL re-returned collapses to one. Mentions dedup on MentionID; free-form entries on a
+URL re-returned collapses to one. Mention lists are left to entity_records.merge_mentions; free-form entries on a
 canonical hash.
 
 UPSERT (not discard): on a same-URL match, on a duplicate (or enricher-marked) re-observation refresh `checked_at` and

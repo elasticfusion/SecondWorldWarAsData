@@ -23,11 +23,10 @@ def _reset():
 
 
 def test_own_key_is_repaired_and_mapped_consistently():
-    data = {"PersonID": "bad", "mentions": [{"MentionID": "x"}, {"MentionID": "x"}]}
+    data = {"PersonID": "bad", "mentions": [{"PersonID": "bad"}, {"MentionID": "x"}]}
     out = fix_invalid_ulids(data, "PersonID")
     assert jv._ULID_PATTERN.match(out["PersonID"])
-    assert out["mentions"][0]["MentionID"] == out["mentions"][1]["MentionID"]
-    assert jv._ULID_PATTERN.match(out["mentions"][0]["MentionID"])
+    assert out["mentions"][1] == {"MentionID": "x"}  # no mention id is minted (D38)
     assert data["PersonID"] == "bad"  # input not mutated
 
 

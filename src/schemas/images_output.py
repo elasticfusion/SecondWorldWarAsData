@@ -44,9 +44,9 @@ IMAGES_OUTPUT_SCHEMA = {
         "Sub-eventID": ulid_field(nullable=True),
         "Sub-event_Name": make_nullable("string"),
         "place_name": make_nullable("string"),
-        "PlaceMentionID": ulid_field(nullable=True),
+        "PlaceID": ulid_field(nullable=True),
         "date": make_nullable("string"),
-        "DateMentionID": ulid_field(nullable=True),
+        "DateID": ulid_field(nullable=True),
         # Grok-vision captioning pass (optional; present when images.vision_caption is on).
         "caption_confidence": {"type": ["number", "null"]},
         "caption_method": make_nullable("string"),
@@ -72,7 +72,7 @@ IMAGES_OUTPUT_SCHEMA = {
         "superseded_by_map_id": ulid_field(nullable=True),
         # --- schema.org ImageObject/MediaObject-aligned additive fields (adopted 2026-10-27; see
         # docs/current/design/SCHEMA_ORG_REVIEW.md §5). All nullable; our strict idiom. Existing
-        # url/local_copy/license/description/SourceSectionID(=isBasedOn)/PlaceMentionID/url_capture_date
+        # url/local_copy/license/description/SourceSectionID(=isBasedOn)/PlaceID/url_capture_date
         # /extracted_date/caption_confidence/needs_review are KEPT (no schema.org equivalent for the
         # last two). ---
         # contentUrl / thumbnailUrl (schema.org): the canonical content URL vs a thumbnail, distinct
@@ -85,7 +85,7 @@ IMAGES_OUTPUT_SCHEMA = {
         "copyrightHolder": make_nullable("string"),
         "acquireLicensePage": url_field(nullable=True),
         # contentLocation (schema.org): the PLACE the image DEPICTS, as a typed PlaceID link (M3/M5
-        # compute this). Distinct from PlaceMentionID (a mention) — this is the resolved depicted place.
+        # compute this). Distinct from the top-level PlaceID (the place the image is tied to by its text).
         "contentLocation": {
             "type": ["object", "null"],
             "additionalProperties": False,

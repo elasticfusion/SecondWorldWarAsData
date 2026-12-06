@@ -45,7 +45,10 @@ def _merge_list_by_key(primary: Dict, secondary: Dict, field: str, key: str):
 
 def merge_equipment_data(primary: Dict, secondary: Dict) -> Dict:
     """Merge secondary equipment into primary, deduplicating all lists."""
-    _merge_list_by_key(primary, secondary, "mentions", "MentionID")
+    from src.utils.entity_records import merge_mentions
+
+    primary_mentions = primary.setdefault("event_mentions", [])
+    merge_mentions(primary_mentions, secondary.get("event_mentions"))
     _merge_list_by_key(primary, secondary, "media", "url")
     _merge_list_by_key(primary, secondary, "variants", "variant_name")
 

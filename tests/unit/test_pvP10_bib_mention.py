@@ -63,13 +63,13 @@ def test_deterministic_pass_stores_source_section(tmp_path):
 
 
 def test_schema_mention_sub_event_nullable_and_nothing_required_yet():
-    """2.40 is a FORWARD step: requiring MentionID is a breaking step left to the owner."""
+    """2.40 is a FORWARD step: requiring any mention key is a breaking step left to the owner (no mention id since D38)."""
     items = _find_schema()["properties"]["mentions"]["items"]
     assert "required" not in items
     assert "null" in items["properties"]["Sub-eventID"]["type"]
     assert "SourceSectionID" in items["properties"]
     v = jsonschema.Draft7Validator(items)
-    assert not list(v.iter_errors({"MentionID": new_ulid(), "Sub-eventID": None}))
+    assert not list(v.iter_errors({"EventID": new_ulid(), "Sub-eventID": None}))
     assert not list(v.iter_errors({"book": "x"}))  # an old mention stays valid
 
 

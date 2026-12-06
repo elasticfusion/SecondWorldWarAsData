@@ -204,7 +204,6 @@ def test_grok_enrich_alt_title_expands_and_syncs_both_levels():
         "citation": {"title": "Unknown", "alt_title": None},
         "mentions": [
             {
-                "MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
                 "verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56.",
             }
         ],
@@ -218,9 +217,7 @@ def test_grok_enrich_alt_title_expands_and_syncs_both_levels():
     d2 = {
         "alt_title": None,
         "citation": {"alt_title": None},
-        "mentions": [
-            {"MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW", "verbatim_reference": "Ltr x."}
-        ],
+        "mentions": [{"verbatim_reference": "Ltr x."}],
     }
     assert _enrich_alt_title(d2, d2["citation"], {}, None) is False
 
@@ -379,7 +376,6 @@ def test_enrich_bib_file_wires_alt_title_expansion(tmp_path):
         "citation": {"title": "Unknown", "alt_title": None},
         "mentions": [
             {
-                "MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
                 "verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56.",
             }
         ],
@@ -445,7 +441,6 @@ def test_reconcile_merges_duplicate_records(tmp_path):
                 "resource_urls": [],
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000001",
                         "book": "R",
                         "chapter": "c2",
                         "reference_number": "3",
@@ -464,7 +459,6 @@ def test_reconcile_merges_duplicate_records(tmp_path):
                 "resource_urls": ["https://catalog.archives.gov/id/1"],
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000002",
                         "book": "R",
                         "chapter": "c9",
                         "reference_number": "99",
@@ -583,7 +577,6 @@ def test_reconcile_lists_near_titles_for_review_never_merges_them(tmp_path):
                 "title": "The Siegfried Line Campaign",
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000001",
                         "book": "B",
                         "reference_number": "1",
                     }
@@ -599,7 +592,6 @@ def test_reconcile_lists_near_titles_for_review_never_merges_them(tmp_path):
                 "title": "The Siegfried Line Campain",  # typo -> fuzzy match
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000002",
                         "book": "B",
                         "reference_number": "2",
                     }

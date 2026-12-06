@@ -125,10 +125,10 @@ def find_event_from_place(
     return None
 
 
-def find_place_mention_id(
+def find_place_id(
     place_keywords: List[str], sub_event_id: str, places_dir: Path
 ) -> Optional[str]:
-    """Find PlaceMentionID from keywords within event context."""
+    """Find PlaceID from keywords within event context."""
     for place_file in places_dir.glob("*.json"):
         try:
             with open(place_file, encoding="utf-8") as f:
@@ -155,7 +155,7 @@ def find_place_mention_id(
 
 
 def find_date_match(date_str: str, sub_event_id: str, dates_dir: Path) -> Optional[str]:
-    """Find DateMentionID from date within event context."""
+    """Find DateID from date within event context."""
     for date_file in dates_dir.glob("*.json"):
         try:
             with open(date_file, encoding="utf-8") as f:
@@ -185,8 +185,8 @@ def find_date_match(date_str: str, sub_event_id: str, dates_dir: Path) -> Option
 def create_map_record(
     map_data: Dict[str, Any],
     event_match: tuple[str, str, str, str],
-    place_mention_id: Optional[str],
-    date_mention_id: Optional[str],
+    place_id: Optional[str],
+    date_id: Optional[str],
     storage_backend: str,
 ) -> Dict[str, Any]:
     """Create map record with all metadata."""
@@ -209,9 +209,9 @@ def create_map_record(
             sub_event_id=sub_event_id,
             sub_event_name=sub_event_name,
             place_name=map_data.get("place_keywords", [None])[0],
-            place_mention_id=place_mention_id,
+            place_id=place_id,
             date=map_data.get("date"),
-            date_mention_id=date_mention_id,
+            date_id=date_id,
         ),
         **external_map_fields(
             external_source=map_data["external_source"],
@@ -328,9 +328,9 @@ def _process_single_map(
 
     logger.info(f"  ✓ Event: {event_match[1]} / {event_match[3]}")
 
-    # Get place mention ID
-    place_mention_id = find_place_mention_id(place_keywords, event_match[2], places_dir)
-    if place_mention_id:
+    # Get the PlaceID
+    place_id = find_place_id(place_keywords, event_match[2], places_dir)
+    if place_id:
         logger.info(f"  ✓ Place: {place_keywords[0]}")
 
     # Check for duplicate
@@ -340,19 +340,19 @@ def _process_single_map(
         return False, "⚠ Map already exists for this sub-event"
 
     # Optional: Find date match
-    date_mention_id = None
+    date_id = None
     date_str = map_data.get("date")
     if date_str and dates_dir.exists():
-        date_mention_id = find_date_match(date_str, event_match[2], dates_dir)
-        if date_mention_id:
+        date_id = find_date_match(date_str, event_match[2], dates_dir)
+        if date_id:
             logger.info(f"  ✓ Date: {date_str}")
 
     # Create and save record
     record = create_map_record(
         map_data,
         event_match,
-        place_mention_id,
-        date_mention_id,
+        place_id,
+        date_id,
         storage_backend,
     )
 

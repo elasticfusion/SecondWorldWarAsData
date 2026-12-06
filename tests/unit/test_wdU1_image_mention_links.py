@@ -1,4 +1,4 @@
-"""U1: image PlaceMentionID/DateMentionID hold the MENTION id (not the entity id); ambiguity links none."""
+"""U1: image PlaceID/DateID hold the ENTITY id (D38: no mention ids); ambiguity links none."""
 
 import json
 
@@ -79,14 +79,15 @@ def _force_ctx(monkeypatch):
     )
 
 
-def test_single_match_stores_mention_ids(tmp_path, monkeypatch):
+def test_single_match_stores_entity_ids(tmp_path, monkeypatch):
     _force_ctx(monkeypatch)
     _place(tmp_path / "p", P1, M1, "Bastogne")
     _date(tmp_path / "d", D1, DM1, "1944-12-20")
     (rec,), _, _ = _run(tmp_path / "p", tmp_path / "d")
-    assert rec["PlaceMentionID"] == M1 != P1
+    assert rec["PlaceID"] == P1
     assert rec["place_name"] == "Bastogne"
-    assert rec["DateMentionID"] == DM1 != D1
+    assert rec["DateID"] == D1
+    assert not [k for k in rec if k.endswith("MentionID")]
     assert rec["date"] == "1944-12-20"
 
 
@@ -95,7 +96,7 @@ def test_two_places_link_none_and_count(tmp_path, monkeypatch):
     _place(tmp_path / "p", P1, M1, "A")
     _place(tmp_path / "p", P2, M2, "B")
     (rec,), pl, _ = _run(tmp_path / "p", tmp_path / "d")
-    assert rec["PlaceMentionID"] is None and rec["place_name"] is None
+    assert rec["PlaceID"] is None and rec["place_name"] is None
     assert pl.stats["ambiguous"] == 1  # reported once, in the end-of-run summary
 
 
@@ -114,7 +115,7 @@ def test_same_place_mentioned_twice_is_not_ambiguous(tmp_path, monkeypatch):
         },
     )
     (rec,), _, _ = _run(tmp_path / "p", tmp_path / "d")
-    assert rec["PlaceMentionID"] == M1
+    assert rec["PlaceID"] == P1
 
 
 def test_index_built_once_per_run(tmp_path, monkeypatch):
@@ -129,4 +130,4 @@ def test_index_built_once_per_run(tmp_path, monkeypatch):
     recs, pl, dl = _run(tmp_path / "p", tmp_path / "d", n=3)
     assert pl.builds == 1 and dl.builds == 1
     assert len(calls) == 2  # one place + one date file, read once for three images
-    assert all(r["PlaceMentionID"] == M1 for r in recs)
+    assert all(r["PlaceID"] == P1 for r in recs)

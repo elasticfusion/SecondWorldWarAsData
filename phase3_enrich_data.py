@@ -585,6 +585,15 @@ def _run_document_link_steps(args, config, grok_client, run_step) -> int:
     return enriched
 
 
+def _link_sub_events(out) -> int:
+    """D38 sub-event entity links (src/extraction/sub_event_links). Returns 0: re-linking is not
+    enrichment (the step's own OBSERV line counts the event files changed)."""
+    from src.extraction.sub_event_links import link_sub_events, scope_book
+
+    link_sub_events(out, scope_book())
+    return 0
+
+
 def _stamp_event_provenance(out) -> int:
     """Stamp SourceSectionID onto content events from source_section records. Fail-safe -> 0."""
     from src.extraction.event_provenance import stamp_event_source_sections
@@ -1237,6 +1246,10 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
                     weather_dir, noaa_token, args.max_items or 0
                 ),
             )
+
+    # D38: every sub-event lists the ids of every entity it mentions. LAST, so it sees the final
+    # records (geocoding, images, merges, dropped photos). No Grok call; not an enrichment count.
+    _run_step("sub_event_links", lambda: _link_sub_events(args.output_dir))
 
     return total_enriched
 

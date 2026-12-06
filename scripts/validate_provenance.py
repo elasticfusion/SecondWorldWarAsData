@@ -552,7 +552,7 @@ def _check_record(
     mentions = [m for m in iter_mentions(rec) if isinstance(m, dict)]
     ours = [m for m in mentions if str(m.get("EventID")) in book.chapters]
     for i, m in enumerate(ours):
-        _check_mention(f, book, f"{entity}/{name}#{m.get('MentionID') or i}", m)
+        _check_mention(f, book, f"{entity}/{name}#{i}", m)
     # a record-level quote (dates, logistics, casualties) is checked only when every mention of
     # the record is in ONE chapter of this book (else it may quote another one), and only warns:
     # it is often the extractor's summary, not a quote

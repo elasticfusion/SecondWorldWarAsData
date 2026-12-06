@@ -751,9 +751,9 @@ def _create_map_record(
             sub_event_id=sub_event_id,
             sub_event_name=sub_event_name,
             place_name=place_name,
-            place_mention_id=None,
+            place_id=None,
             date=date,
-            date_mention_id=None,
+            date_id=None,
         ),
         **external_map_fields(
             external_source=(result.get("engine") or "unknown").title(),

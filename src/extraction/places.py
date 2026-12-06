@@ -43,10 +43,6 @@ class MapUrls(BaseModel):
 class PlaceMention(BaseModel):
     """Individual place mention."""
 
-    PlaceMentionID: Optional[str] = Field(
-        default=None,
-        description="server-minted (required on the stored record); LLM must NOT supply it",
-    )
     current_name: str = Field(description="Current name of the place")
     historical_name: Optional[str] = Field(
         default=None, description="Historical name if different"
@@ -499,19 +495,8 @@ def _build_new_place_record(place_name: str, mention: Dict[str, Any]) -> Dict[st
     """Build a new place record (id minted server-side + coordinates + Phase-2 enrich).
 
     Side-effect-free w.r.t. disk/index; the caller persists under the index lock."""
-    # HIGH#7a: PlaceID is a NEW entity id — MINT it server-side. Previously this reused the LLM's
-    # PlaceMentionID (both trusting an LLM id AND conflating a per-mention id with the entity id).
-    llm_place_id = mention.get("PlaceMentionID")
+    # PlaceID is a NEW entity id: MINT it server-side (never an LLM value).
     place_id = new_ulid()
-    if llm_place_id and llm_place_id != place_id:
-        observe(
-            "id",
-            "minted",
-            status="ok",
-            entity="place",
-            field="PlaceID",
-            replaced_llm_value="1",
-        )
 
     place_data: Dict[str, Any] = {
         "PlaceID": place_id,
@@ -953,7 +938,7 @@ def _add_event_mention(
             "author": author,
             "series": series,
             "date_context": mention.get("date_context"),
-            "DateMentionID": None,  # TODO: Link to dates extraction
+            "DateID": None,  # TODO: Link to dates extraction
             "role_in_event": mention.get("role_in_event"),
             "original_text": mention.get("original_text", ""),
         },

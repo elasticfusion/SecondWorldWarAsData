@@ -50,7 +50,6 @@ class TemporalInfo(BaseModel):
     date_type: str = Field(description="specific or range")
     DateID_start: Optional[str] = None
     DateID_end: Optional[str] = None
-    DateMentionID: Optional[str] = None
 
 
 class ImpactedOrganization(BaseModel):
@@ -98,7 +97,6 @@ class WeatherImpact(BaseModel):
 class EventMention(BaseModel):
     """Event mention."""
 
-    EventMentionID: str
     EventID: str
     Sub_eventID: Optional[str] = None
     paragraph_numbers: List[int]
@@ -809,7 +807,6 @@ def _build_logistics_data(
         ),
         "event_mentions": [
             {
-                "EventMentionID": new_ulid(),
                 "EventID": event_data.get("EventID"),
                 "Sub_eventID": sub_event.get("Sub-eventID"),
                 "paragraph_numbers": extraction.paragraphs,

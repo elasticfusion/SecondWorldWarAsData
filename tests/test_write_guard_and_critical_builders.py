@@ -43,9 +43,7 @@ def test_bibliography_mention_omits_non_ulid_ids():
     bib = {
         "BibliographyID": "01HX7YZABCDEFGHJKMNPQRSTVW",
         "title": "X",
-        "mentions": [
-            {"MentionID": "01HX7YZABCDEFGHJKMNPQRSTVW", "book": "b", "chapter": "c"}
-        ],
+        "mentions": [{"book": "b", "chapter": "c"}],
     }
     jsonschema.validate(bib, BIBLIOGRAPHY_OUTPUT_SCHEMA)
 
@@ -80,14 +78,14 @@ def test_guard_never_invents_an_empty_reference_id(tmp_path):
     assert any(c.kwargs.get("field") == "EventID" for c in warn.call_args_list)
 
 
-def test_guard_fills_an_empty_mention_id(tmp_path):
-    """A mention id is the mention's own identity, so an empty one is filled."""
+def test_guard_drops_an_empty_legacy_mention_id(tmp_path):
+    """No mention has an id (D38): an empty legacy one is dropped, nothing is minted."""
     from src.utils.file_lock import _repair_empty_ulids
 
     rec = {"event_mentions": [{"MentionID": "", "EventID": ""}]}
     left = _repair_empty_ulids(rec)
     mention = rec["event_mentions"][0]
-    assert mention["MentionID"] and mention["EventID"] == ""
+    assert "MentionID" not in mention and mention["EventID"] == ""
     assert left == ["EventID"]
 
 

@@ -120,9 +120,9 @@ def test_an_empty_reference_id_is_never_invented():
         "note": None,
     }
     left = _repair_empty_ulids(rec)
-    assert is_ulid(rec["event_mentions"][0]["MentionID"]) and is_ulid(
-        rec["DateMentionID"]
-    )
+    # an empty legacy mention id is dropped, never filled (no mention has an id, D38)
+    assert "MentionID" not in rec["event_mentions"][0]
+    assert "DateMentionID" not in rec
     assert rec["EventID"] == "" and rec["event_mentions"][0]["Sub-eventID"] == ""
     assert rec["event_mentions"][0]["PlaceID"] == "" and rec["note"] is None
     assert sorted(left) == ["EventID", "PlaceID", "Sub-eventID"]

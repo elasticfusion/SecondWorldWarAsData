@@ -727,8 +727,8 @@ def _link_persisted_map(
         return
     snapshot = copy.deepcopy(rec)
     before = (
-        rec.get("PlaceMentionID"),
-        rec.get("DateMentionID"),
+        rec.get("PlaceID"),
+        rec.get("DateID"),
         rec.get("PeopleGroupID"),
         rec.get("is_map"),
         rec.get("map_vision_checked_at"),
@@ -749,8 +749,8 @@ def _link_persisted_map(
         rec, _load_image, grok_client or _grok_client_for_vision()
     )
     after = (
-        rec.get("PlaceMentionID"),
-        rec.get("DateMentionID"),
+        rec.get("PlaceID"),
+        rec.get("DateID"),
         rec.get("PeopleGroupID"),
         rec.get("is_map"),
         rec.get("map_vision_checked_at"),

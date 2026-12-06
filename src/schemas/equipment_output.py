@@ -281,7 +281,6 @@ EQUIPMENT_OUTPUT_SCHEMA = {
         "logistics": _LOGISTICS_SCHEMA,  # enrichment-sourced
         "extracted_date": make_nullable("string"),
         "event_mentions": event_mentions_field(
-            "MentionID",
             "EventID",
             "Sub_eventID",
             "book",
@@ -321,7 +320,6 @@ EQUIPMENT_OUTPUT_SCHEMA = {
             Event_Name=make_nullable("string"),
             Sub_event_Name=make_nullable("string"),
             DateID=ulid_field(nullable=True),
-            DateMentionID=ulid_field(nullable=True),
             paragraph_numbers={
                 "type": ["array", "null"],
                 "items": {"type": "integer"},

@@ -205,7 +205,6 @@ def test_record_stored_under_the_old_dated_key_folds_with_new_writes(tmp_path):
                 "citation": {"title": "Unknown"},
                 "mentions": [
                     {
-                        "MentionID": "01M6J3NGB3DR9QD7VT6ST9Y8SH",
                         "book": "Book",
                         "chapter": "ch",
                         "reference_number": "84",

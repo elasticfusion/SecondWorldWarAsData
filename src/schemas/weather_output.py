@@ -161,7 +161,6 @@ WEATHER_OUTPUT_SCHEMA = {
             },
         },
         "event_mentions": event_mentions_field(
-            "MentionID",
             "EventID",
             # ONE spelling across entities (weather 2.29; was ``Sub-eventID``, which the
             # writer never used, so the written key went unvalidated).
@@ -172,7 +171,6 @@ WEATHER_OUTPUT_SCHEMA = {
             "author",
             "series",
             "original_text",
-            nullable=("MentionID",),
             # 2.25: each mention keeps its own statement (the record's extracted_data
             # holds the first one; later mentions' text was lost before).
             weather_description=make_nullable("string"),

@@ -35,8 +35,8 @@ def test_links_place_date_org_from_subevent(tmp_path):
         "references": [{"paragraph_number": 1, "Sub_eventID": "S1"}],
     }
     link_map_entities(rec, tmp_path)
-    assert rec["PlaceMentionID"] == pid and rec["place_name"] == "Utah Beach"
-    assert rec["DateMentionID"] == did
+    assert rec["PlaceID"] == pid and rec["place_name"] == "Utah Beach"
+    assert rec["DateID"] == did
     assert rec["PeopleGroupID"] == gid and rec["PeopleGroup_Name"] == "4th Inf Div"
 
 
@@ -45,18 +45,18 @@ def test_idempotent_does_not_overwrite_existing_link(tmp_path):
     _entity(tmp_path / "places", "S1", "PlaceID", pid, "current_name", "New")
     rec = {
         "MapID": "m",
-        "PlaceMentionID": "EXISTING",
+        "PlaceID": "EXISTING",
         "references": [{"Sub_eventID": "S1"}],
     }
     link_map_entities(rec, tmp_path)
-    assert rec["PlaceMentionID"] == "EXISTING"  # not overwritten
+    assert rec["PlaceID"] == "EXISTING"  # not overwritten
 
 
 def test_no_subevent_no_link(tmp_path):
     _entity(tmp_path / "places", "S1", "PlaceID", str(ulid.new()), "current_name", "X")
     rec = {"MapID": "m", "references": [{"paragraph_number": 5}]}  # no Sub_eventID
     link_map_entities(rec, tmp_path)
-    assert "PlaceMentionID" not in rec or rec.get("PlaceMentionID") is None
+    assert "PlaceID" not in rec or rec.get("PlaceID") is None
 
 
 def test_missing_entity_dir_graceful(tmp_path):

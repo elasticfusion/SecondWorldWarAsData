@@ -74,7 +74,7 @@ def _discover_edges() -> List[Tuple[str, str, str, bool]]:
     """Derive the reference edges from the registry schemas (single source — cannot drift).
 
     An edge is any schema field whose leaf name is a known PK (``PersonID``, ``EventID``, ...),
-    EXCEPT the entity's own primary key. ``*MentionID`` and other non-PK ``*ID`` names (e.g.
+    EXCEPT the entity's own primary key. Legacy ``*MentionID`` and other non-PK ``*ID`` names (e.g.
     ``maps.Sub_eventID`` with an underscore) are not PKs, so they are naturally excluded (they
     resolve to no PK set). All reference nullable (null/absent reference is allowed)."""
     from src.schemas.entity_registry import ENTITY_REGISTRY, load_schema

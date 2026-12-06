@@ -10,7 +10,7 @@ from src.extraction.dates import (
 
 
 def _add_event_mention(date_file, mention, en, eid, sn, sid, book, author, series):
-    """The dates mention call as Phase 2 makes it (shared helper, DateMentionID key)."""
+    """The dates mention call as Phase 2 makes it (the shared helper, no mention id)."""
     from src.utils.entity_records import add_event_mention
 
     add_event_mention(
@@ -27,7 +27,6 @@ def _add_event_mention(date_file, mention, en, eid, sn, sid, book, author, serie
             "time_start": mention.get("time_start"),
             "original_text": mention.get("original_text", ""),
         },
-        id_key="DateMentionID",
     )
 
 
@@ -85,7 +84,7 @@ def test_normalized_datetime_only_for_exact_iso():
     assert _build_normalized_datetime({"date_start": "early-1944-06"}) is None
 
 
-def test_new_mentions_use_datementionid(tmp_path):
+def test_new_mentions_carry_no_mention_id(tmp_path):
     import json
 
     f = tmp_path / "d.json"
@@ -110,4 +109,4 @@ def test_new_mentions_use_datementionid(tmp_path):
         "S",
     )
     m = json.loads(f.read_text())["event_mentions"][0]
-    assert "DateMentionID" in m and "MentionID" not in m
+    assert not [k for k in m if k.endswith("MentionID")]

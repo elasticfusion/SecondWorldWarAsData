@@ -1,4 +1,4 @@
-"""U3: batch mentions carry the entity's own mention id key; a refused mention is not counted."""
+"""U3: batch mentions carry no mention id (D38); a refused mention is not counted."""
 
 # pylint: disable=missing-function-docstring,import-outside-toplevel
 
@@ -28,43 +28,26 @@ def _record(kind: str, dirpath):
     return f, idf, rec
 
 
-@pytest.mark.parametrize(
-    "id_field,key",
-    [
-        ("DateID", "DateMentionID"),
-        ("PlaceID", "MentionID"),
-        ("GroupID", "MentionID"),
-        ("PersonID", "MentionID"),
-    ],
-)
-def test_mention_id_key_per_entity(id_field, key):
-    assert bp.mention_id_key(id_field) == key
+def test_no_mention_id_key_is_left():
+    """D38: no entity's mention carries an id of its own, so there is no per-entity id key."""
+    assert not hasattr(bp, "mention_id_key") and not hasattr(bp, "_MENTION_ID_KEY")
 
 
-def test_dates_mention_is_written_under_date_mention_id(tmp_path):
-    f, idf, rec = _record("dates", tmp_path)
-    ok = bp._add_event_mention_batch(
-        rec, f, new_ulid(), "se", new_ulid(), "ev", META, id_field=idf
-    )
+@pytest.mark.parametrize("kind", ["dates", "places"])
+def test_a_batch_mention_is_written_without_any_mention_id(tmp_path, kind):
+    f, idf, rec = _record(kind, tmp_path)
+    ok = bp._add_event_mention_batch(rec, f, new_ulid(), "se", new_ulid(), "ev", META)
     assert ok is True
     (m,) = json.loads(f.read_text(encoding="utf-8"))["event_mentions"]
-    assert "DateMentionID" in m and "MentionID" not in m
-
-
-def test_places_mention_keeps_mention_id(tmp_path):
-    f, idf, rec = _record("places", tmp_path)
-    assert bp._add_event_mention_batch(
-        rec, f, new_ulid(), "se", new_ulid(), "ev", META, id_field=idf
-    )
-    (m,) = json.loads(f.read_text(encoding="utf-8"))["event_mentions"]
-    assert "MentionID" in m
+    assert not [k for k in m if k.endswith("MentionID")]
+    assert m["Sub_event_Name"] == "se"
 
 
 def test_repeat_mention_is_still_processed(tmp_path):
     f, idf, rec = _record("dates", tmp_path)
     args = (rec, f, new_ulid(), "se", new_ulid(), "ev", META)
-    assert bp._add_event_mention_batch(*args, id_field=idf)
-    assert bp._add_event_mention_batch(*args, id_field=idf)  # repeat: not a refusal
+    assert bp._add_event_mention_batch(*args)
+    assert bp._add_event_mention_batch(*args)  # repeat: not a refusal
     assert len(json.loads(f.read_text(encoding="utf-8"))["event_mentions"]) == 1
 
 
@@ -102,13 +85,6 @@ def test_refused_mention_is_not_counted_or_linked(tmp_path):
     assert warn.call_args.kwargs["note"]
 
 
-def test_id_field_is_required():
-    with pytest.raises(TypeError):
-        bp._add_event_mention_batch({}, None, "s", "n", "e", "n", META)  # type: ignore[call-arg]
-    with pytest.raises(ValueError):
-        bp._add_event_mention_batch({}, None, "s", "n", "e", "n", META, id_field="")  # type: ignore[arg-type]
-
-
 def test_outcomes_added_repeat_and_wrapper(tmp_path):
     from src.utils.entity_records import MentionOutcome, add_event_mention
     from src.utils.entity_records import add_event_mention_outcome as outcome
@@ -132,7 +108,7 @@ def test_future_schema_record_is_skipped_alerted_not_counted_or_linked(tmp_path)
     ):
         assert (
             bp._add_event_mention_batch(
-                rec, f, new_ulid(), "se", new_ulid(), "ev", META, id_field=idf
+                rec, f, new_ulid(), "se", new_ulid(), "ev", META
             )
             is False
         )

@@ -116,7 +116,6 @@ GROUPS_OUTPUT_SCHEMA = {
         "openserp_searched": {"type": ["boolean", "null"]},
         "openserp_searched_at": {"type": ["number", "null"]},
         "event_mentions": event_mentions_field(
-            "MentionID",
             "EventID",
             "Event_Name",
             "Sub_eventID",

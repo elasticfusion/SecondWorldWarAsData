@@ -41,13 +41,12 @@ MAPS_OUTPUT_SCHEMA = {
         "Sub_eventID": ulid_field(nullable=True),
         "Sub_event_Name": make_nullable("string"),
         "place_name": make_nullable("string"),
-        "PlaceMentionID": ulid_field(nullable=True),
+        "PlaceID": ulid_field(nullable=True),
         "date": make_nullable("string"),
-        "DateMentionID": ulid_field(nullable=True),
+        "DateID": ulid_field(nullable=True),
         # Organization (people_group) link — a map can depict/belong to a unit's operations.
         # Added 2.25 per the maps target architecture (link Event/Place/Date/ORGANIZATION).
         "PeopleGroupID": ulid_field(nullable=True),
-        "PeopleGroupMentionID": ulid_field(nullable=True),
         "PeopleGroup_Name": make_nullable("string"),
         # Tier-3 vision backstop idempotency (5c-ii): is_map = the deterministic/vision verdict;
         # map_vision_checked_at = when the Grok-vision classifier ran (so a re-run does NOT re-submit

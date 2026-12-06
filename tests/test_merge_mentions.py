@@ -91,7 +91,6 @@ def test_a_re_applied_chapter_does_not_stack_quote_less_mentions(tmp_path):
             "C",
             {"book": "B"},
             source_obj=None,
-            id_field="PersonID",
         )
     assert len(json.loads(rec_file.read_text())["event_mentions"]) == 1
 

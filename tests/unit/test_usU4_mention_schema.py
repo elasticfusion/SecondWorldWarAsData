@@ -65,11 +65,11 @@ def test_every_mention_entity_has_a_mention_schema_from_the_shared_builder():
 
 def test_mention_properties_picks_named_fields_and_extra_overrides():
     props = mention_properties(
-        "MentionID", "EventID", "book", nullable=("MentionID",), book={"type": "x"}
+        "Sub_eventID", "EventID", "book", nullable=("EventID",), book={"type": "x"}
     )
-    assert list(props) == ["MentionID", "EventID", "book"]
-    assert props["MentionID"]["type"] == ["string", "null"]
-    assert props["EventID"]["type"] == "string"
+    assert list(props) == ["Sub_eventID", "EventID", "book"]
+    assert props["EventID"]["type"] == ["string", "null"]
+    assert props["Sub_eventID"]["type"] == ["string", "null"]
     assert props["book"] == {"type": "x"}
     with pytest.raises(KeyError):
         mention_properties("NoSuchField")
@@ -80,10 +80,9 @@ def test_item_and_field_builders_shape():
     assert item["type"] == "object" and list(item["properties"]) == ["EventID"]
     assert event_mentions_field("EventID")["items"] == item
     assert event_mentions_field("EventID")["type"] == ["array", "null"]
-    assert EVENT_MENTIONS_SCHEMA["items"]["properties"]["MentionID"]["type"] == [
-        "string",
-        "null",
-    ]
+    props = EVENT_MENTIONS_SCHEMA["items"]["properties"]
+    assert "MentionID" not in props and "DateMentionID" not in props
+    assert props["DateID"]["type"] == ["string", "null"]
 
 
 def test_places_writer_mention_validates():
@@ -107,7 +106,7 @@ def test_places_writer_mention_validates():
             "A",
             "S",
         )
-    _assert_valid("places", {"MentionID": new_ulid(), **captured})
+    _assert_valid("places", captured)
 
 
 def test_weather_writer_mention_validates():
@@ -131,7 +130,7 @@ def test_weather_writer_mention_validates():
             "A",
             "S",
         )
-    _assert_valid("weather", {"MentionID": new_ulid(), **captured})
+    _assert_valid("weather", captured)
 
 
 def test_equipment_writer_mention_validates():
@@ -163,16 +162,15 @@ def test_equipment_writer_mention_validates():
     [
         # people / groups / dates / logistics: the keys their writers emit
         # (entity_records.add_event_mention + batch_parallel fields; logistics._build_logistics).
-        ("people", _base(MentionID=new_ulid(), chapter="1", life_event="born")),
+        ("people", _base(chapter="1", life_event="born", DateID=new_ulid())),
         (
             "people_groups",
-            _base(MentionID=new_ulid(), author="A", series="S", role_in_event="r"),
+            _base(author="A", series="S", role_in_event="r"),
         ),
-        ("dates", _base(DateMentionID=new_ulid(), chapter="1", time_start="0600")),
+        ("dates", _base(chapter="1", time_start="0600")),
         (
             "logistics",
             {
-                "EventMentionID": new_ulid(),
                 "EventID": new_ulid(),
                 "Sub_eventID": None,
                 "paragraph_numbers": [1],
@@ -189,7 +187,7 @@ def test_mention_validates_through_the_write_guard_validator():
     """The cached write-guard validator accepts the same mention inside a full record path."""
     validator = _validator("places")
     sub = validator.schema["properties"]["event_mentions"]["items"]
-    assert not list(item_validator(sub).iter_errors({"MentionID": new_ulid()}))
+    assert not list(item_validator(sub).iter_errors({"EventID": new_ulid()}))
 
 
 def test_validate_item_matches_jsonschema_and_caches():

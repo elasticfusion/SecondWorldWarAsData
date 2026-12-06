@@ -168,13 +168,13 @@ ENTITY_TYPES = tuple(ENTITY_PREFIXES)
 # sub-events store the ref list under (the ON-DISK key the extractor writes — batch_parallel
 # key_map: dates/places/peoplegroups/people; the group array is "peoplegroups", NOT "groups").
 # A UI merge must repoint these refs across the event corpus or every reference to the deleted
-# secondary dangles (§1.0d CRITICAL path 3). Equipment is intentionally omitted: it has no
-# sub-event ref array (links via its own mention records), so there is nothing to repoint.
+# secondary dangles (§1.0d CRITICAL path 3). Since D38 (2026-12-06) sub-events list equipment
+# too (src/extraction/sub_event_links), so an equipment merge repoints its refs as well.
 ENTITY_PK_AND_REFKEY = {
     "people": ("PersonID", "people"),
     "places": ("PlaceID", "places"),
     "groups": ("GroupID", "peoplegroups"),  # people_groups records keyed on GroupID
-    "equipment": ("EquipmentID", ""),
+    "equipment": ("EquipmentID", "equipment"),  # D38: sub-events list equipment too
 }
 
 
@@ -233,7 +233,7 @@ def _rebase_event_refs_storage(storage, old_id, new_id, ref_key):
         )
         return 0
     if old_id == new_id or not ref_key:
-        # ref_key="" is the equipment case (no sub-event ref array) — nothing to repoint.
+        # ref_key="": a type with no sub-event ref array — nothing to repoint.
         return 0
     total = 0
     try:

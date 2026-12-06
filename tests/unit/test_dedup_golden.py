@@ -112,7 +112,6 @@ def _stable_n(*parts: Any) -> int:
 def _mentions(seids: List[str], **fields: Any) -> List[Dict[str, Any]]:
     return [
         {
-            "MentionID": _id("MN", _stable_n(k, sorted(fields.items()))),
             "Event_Name": "Test Event",
             "EventID": _EVENT_ID,
             "Sub_event_Name": f"Sub-event {k}",

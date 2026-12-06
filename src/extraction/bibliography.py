@@ -676,7 +676,6 @@ def _build_mention(
 ) -> Dict[str, Any]:
     """Build a mention entry from a supplemental material."""
     mention = {
-        "MentionID": new_ulid(),
         "book": book,
         "chapter": chapter,
         "reference_type": material.get("reference_type", ""),

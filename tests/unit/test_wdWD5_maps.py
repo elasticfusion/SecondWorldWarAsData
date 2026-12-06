@@ -50,7 +50,7 @@ def test_two_places_share_a_subevent_no_link_and_counted(tmp_path, monkeypatch):
     )
     rec = _rec()
     mc.link_map_entities(rec, tmp_path)
-    assert not rec.get("PlaceMentionID") and not rec.get("place_name")
+    assert not rec.get("PlaceID") and not rec.get("place_name")
     assert alerts and alerts[0]["candidates"] == 2
 
 
@@ -59,7 +59,7 @@ def test_exactly_one_place_links(tmp_path):
     _entities(tmp_path / "places", "PlaceID", "current_name", [(pid, "Caen", ["S1"])])
     rec = _rec()
     mc.link_map_entities(rec, tmp_path)
-    assert rec["PlaceMentionID"] == pid and rec["place_name"] == "Caen"
+    assert rec["PlaceID"] == pid and rec["place_name"] == "Caen"
 
 
 def test_same_place_in_two_subevents_is_one_candidate(tmp_path):
@@ -69,7 +69,7 @@ def test_same_place_in_two_subevents_is_one_candidate(tmp_path):
     )
     rec = {"MapID": "m", "references": [{"Sub_eventID": "S1"}, {"Sub_eventID": "S2"}]}
     mc.link_map_entities(rec, tmp_path)
-    assert rec["PlaceMentionID"] == pid
+    assert rec["PlaceID"] == pid
 
 
 def test_depicted_place_is_preferred(tmp_path):
@@ -82,7 +82,7 @@ def test_depicted_place_is_preferred(tmp_path):
     )
     rec = _rec(depicted={"places": ["bayeux"]})
     mc.link_map_entities(rec, tmp_path)
-    assert rec["PlaceMentionID"] == bayeux
+    assert rec["PlaceID"] == bayeux
 
 
 def test_depicted_naming_none_stays_ambiguous(tmp_path):
@@ -94,7 +94,7 @@ def test_depicted_naming_none_stays_ambiguous(tmp_path):
     )
     rec = _rec(depicted={"places": ["Paris"]})
     mc.link_map_entities(rec, tmp_path)
-    assert not rec.get("PlaceMentionID")
+    assert not rec.get("PlaceID")
 
 
 def test_ambiguous_group_and_date_are_not_linked(tmp_path):
@@ -115,7 +115,7 @@ def test_ambiguous_group_and_date_are_not_linked(tmp_path):
     )
     rec = _rec()
     mc.link_map_entities(rec, tmp_path)
-    assert not rec.get("PeopleGroupID") and not rec.get("DateMentionID")
+    assert not rec.get("PeopleGroupID") and not rec.get("DateID")
 
 
 def test_directory_is_indexed_once_per_run_not_per_map(tmp_path, monkeypatch):
@@ -143,7 +143,7 @@ def test_index_rebuilds_when_the_directory_index_changes(tmp_path):
     )
     rec = _rec()
     mc.link_map_entities(rec, tmp_path)
-    assert not rec.get("PlaceMentionID")
+    assert not rec.get("PlaceID")
 
 
 def test_corrupt_index_is_alerted(tmp_path, monkeypatch):
@@ -164,7 +164,7 @@ def test_entity_rewritten_in_place_is_seen_after_recheck_window(tmp_path, monkey
     monkeypatch.setattr(mc, "_SIGNATURE_RECHECK_SECONDS", 1e9)
     rec = _rec()
     mc.link_map_entities(rec, tmp_path)
-    assert not rec.get("PlaceMentionID")
+    assert not rec.get("PlaceID")
     # a later event_mention is written to the SAME entity file; index.json is untouched
     f = places / "e0.json"
     st = f.stat()
@@ -183,8 +183,8 @@ def test_entity_rewritten_in_place_is_seen_after_recheck_window(tmp_path, monkey
     # inside the recheck window the cached index is reused (one scan per window, not per map)
     stale = _rec()
     mc.link_map_entities(stale, tmp_path)
-    assert not stale.get("PlaceMentionID")
+    assert not stale.get("PlaceID")
     monkeypatch.setattr(mc, "_SIGNATURE_RECHECK_SECONDS", 0.0)
     fresh = _rec()
     mc.link_map_entities(fresh, tmp_path)
-    assert fresh["PlaceMentionID"] == pid
+    assert fresh["PlaceID"] == pid
