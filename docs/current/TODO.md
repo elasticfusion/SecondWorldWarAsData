@@ -12,7 +12,9 @@ points here.
 
 ### Data model and ids
 
-- **Q1 - event mentions: require `MentionID` and `EventID`?** (was ULID/schema Q1 and Provenance Q1)
+- **Q1 - event mentions: require `MentionID` and `EventID`?** **Answered 2026-12-06: remove
+  `MentionID`; link entities through shared statements (PHASE3_DECISIONS D37, work item "Entity
+  links through shared statements" below the open questions).** Original question: (was ULID/schema Q1 and Provenance Q1)
   Making them required, with `additionalProperties: false` and one sub-event key, is a BREAKING
   schema step for people, people_groups, places, equipment, dates (key `DateMentionID`), logistics
   (key `EventMentionID`, nullable `EventID`), weather and bibliography `mentions`. It needs rename
@@ -68,6 +70,7 @@ points here.
   >   rewrites every reference (`dedup/merge._replace_id_in_obj`). The audit needs the dev S3 data
   >   (not available locally; no AWS credentials in this session).
 - **Q4 - dates mentions stored with `MentionID` instead of `DateMentionID` (batch path): rename?**
+  **Moot after D37 (2026-12-06): both keys go; dates mentions get a `StatementID` like every entity.**
   > Pending Q1 (owner 2026-12-06: "answer Q1, then decide"). What it affects: images and
   > equipment find a date's mention by its `DateMentionID` (`images._date_links`,
   > `equipment._link_date_to_mention`), so a dates mention stored under `MentionID` cannot be
@@ -150,6 +153,24 @@ points here.
   decision (`map_features.enabled: true` on dev); confirm.
 
 ---
+
+## Work item: Entity links through shared statements (owner 2026-12-06, PHASE3_DECISIONS D37)
+
+Not started. One breaking release, then re-run the book on dev. Order:
+1. `deterministic_ids.statement_id(event_id, sub_event_id, sentence_index)`; a sentence splitter and
+   `quote_match.locate` to map a mention's quote to its sentence(s) in `Sub-event_fulltext`; tests on
+   real chapter text (paraphrased quotes -> sub-event fallback, counted).
+2. Schemas (every entity's `event_mentions`, bibliography `mentions`): drop `MentionID` and the
+   `*MentionID` link fields, add `StatementID`, require `EventID`; `version_steps` breaking step;
+   cross-record links as entity ids (weather/images/maps/equipment `PlaceID`/`DateID`).
+3. Writers: `entity_records.add_event_mention_outcome` stamps `StatementID` instead of minting an id;
+   people/places/dates/weather/equipment/groups/logistics/casualties/bibliography/images extractors.
+4. `record_delta` list merge and `mention_identity` without `MentionID`; `referential_integrity`,
+   `json_validator`, `file_lock` repair lists, `dedup/merge` id replacement.
+5. Loader: `mentions` keyed (entity_type, entity_id, statement_id); a statement -> entities view for
+   the site / API / RAG; the co-occurrence query ("everything linked to Eisenhower").
+6. Docs: `ENTITY_RELATIONSHIP_MAP.md`, `SCHEMA_REFERENCE.md`, prompts that ask Grok for mention ids.
+7. Together with the EventID re-key (Q2); re-run the book; measure the sub-event fallback rate.
 
 ## Owner reminders
 

@@ -126,6 +126,11 @@ graph TD
 
 ## Notes for Data Scientists
 
+0. **Target model (decided 2026-12-06, PHASE3_DECISIONS D37, not built yet):** `MentionID` is removed.
+   Every mention carries a `StatementID` (the sentence in its sub-event), and any two entities that
+   share a statement are linked: a person, the places, the weather and the date one sentence names
+   are all linked to each other and to that Event. The notes below describe the current data.
+
 1. **MentionID** is per-appearance tracking — the same person in different sub-events gets different MentionIDs but the same PersonID.
 2. **PlaceMentionID** (from Phase 2 extraction) ≠ **PlaceID** (from consolidated place file). Weather files should reference PlaceID but some have stale PlaceMentionIDs.
 3. **EventIDs are stable across re-extractions** — `event_id(book, chapter, section)` is a pure function of the source location. **Sub-eventIDs are not guaranteed stable**: they come from the paragraph range of each sub-event, and Grok's grouping into sub-events varies per run. A re-extracted chapter mints new Sub-eventIDs; purge it first (`scripts/purge_chapter_event.py`, see `entity_records.mention_identity`).

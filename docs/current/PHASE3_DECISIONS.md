@@ -23,6 +23,27 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   Transliteration, the canonical unit key, similarity ratios, abbreviations and synonyms are NOT exact.
   Add new rules to the rule log as cases come up. (TODO: "Merges: exact only ...")
 
+- **D37** - Entity links through shared statements; `MentionID` removed (owner 2026-12-06: "This is
+  what I've been aiming for since the beginning of the project"). Every entity must be linkable to
+  every other entity when the source puts them together. Example: "It was raining so hard in Paris
+  that Eisenhower had to drive to Belgium on October 5 1944" links Eisenhower to Paris, Belgium, the
+  rain (weather) and 5 Oct 1944, and links Paris to that day's weather, all through that sentence and
+  its Event.
+  - Each mention carries a `StatementID` instead of `MentionID`: deterministic from EventID +
+    Sub-eventID + sentence position, found by locating the mention's quote in the sub-event text
+    (`quote_match.locate`); no Grok cost. A quote that cannot be located anchors to the sub-event
+    only (counted alert).
+  - Two entities are linked when they share a `StatementID`. Links are derived (loader: one
+    statement -> entity table), not written into each record.
+  - Cross-record id fields hold entity ids (`PlaceID`, `DateID`), not mention ids;
+    `PlaceMentionID` / `DateMentionID` / `EventMentionID` / `WeatherMentionID` go.
+  - Concurrent-write list merge (`record_delta`) and mention dedup match by (sub-event, quote).
+  - One breaking schema release together with the EventID re-key (TODO Q2), then the book is re-run.
+  - Defaults assumed until the owner changes them: sentence granularity (sub-event fallback); shared-
+    statement links only, typed relations ("drove to") later as an opt-in Grok step; links built at
+    load (a per-book static `links.json` only if wanted). (TODO: "Entity links through shared
+    statements")
+
 ## Answered 2026-11-25 (owner comments kept below, under each question)
 
 - **D4 / D5** - NOT Phase 3 (owner 2026-11-25): the site database (PostgreSQL) has not been built. Moved to the
