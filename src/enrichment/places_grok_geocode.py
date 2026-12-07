@@ -11,8 +11,9 @@ enricher (single source of truth for that derivation).
 
 Design choices that match the existing pipeline:
 
-* Uses :meth:`GrokClient.extract_structured` with ``cache_type="places"`` so
-  repeated runs hit the shared places cache (no duplicate spend).
+* Asks through :meth:`GrokClient.extract_json` with the request-bound kind ``place_geocode``
+  (``src/utils/request_identity``): repeated runs hit its cache (no duplicate spend) and an
+  answer that does not echo the request's RequestID is never trusted.
 * Verification, not fabrication: Grok returns a confidence and may return
   ``found=false``; a low-confidence or not-found result is recorded as an
   ``enrichment_status`` note and left un-geocoded (never a guessed coordinate).
@@ -31,7 +32,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -578,8 +579,8 @@ def _prompt_for(name: str, place: dict) -> str:
 def geocode_place(name: str, place: dict, grok_client: Any) -> GeocodeResult:
     """Ask Grok to geocode one place name; returns the structured result.
 
-    Uses ``chat_completion`` with an explicit bare-JSON instruction and parses
-    the reply into :class:`GeocodeResult`. (This is more robust than the generic
+    Asks through ``ask_geocode`` (request-bound ``extract_json``) with an explicit bare-JSON
+    instruction and reads the reply into :class:`GeocodeResult`. (This is more robust than the generic
     structured-output path for terse geocode replies: it avoids a reasoning
     model wrapping the answer in prose that trips JSON parsing.)
     """
@@ -588,38 +589,70 @@ def geocode_place(name: str, place: dict, grok_client: Any) -> GeocodeResult:
     return result
 
 
-def ask_geocode(
-    grok_client: Any, prompt: str, system_prompt: str, source: str
-) -> GeocodeResult:
-    """The ONE way a Grok geocoder asks and reads its answer (places, hills, situational areas;
-    task 1.2f). A Grok error is ``transient`` (the place is retried next run, never stored as
-    not-found; an outage itself stops the run, it is not an Exception). A reply that cannot be
-    read is evicted from the cache and asked once more; still unreadable, it is ``unparsed``:
-    retried next run, never a not-found."""
-    from src.grok_client import BatchModeCollecting
-    from src.utils.grok_choice import can_reask, evictor
+GEOCODE_KIND = (
+    "place_geocode"  # request-bound (request_identity.REQUEST_BOUND), owner Q7
+)
+_GEOCODE_TEMPERATURE = 0.1
 
-    evict = evictor(grok_client, prompt, system_prompt, "places", 0.1)
-    result = GeocodeResult(found=False, note="not asked", unparsed=True, source=source)
-    for attempt in (1, 2) if can_reask(grok_client) else (1,):
-        try:
-            raw = grok_client.chat_completion(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                temperature=0.1,
-                cache_type="places",
-            )
-        except BatchModeCollecting:
-            raise  # queued for the batch: not an error
-        except Exception as exc:  # noqa: BLE001 - one place's error: retried next run
-            logger.warning("Geocode (%s) Grok call failed: %s", source, exc)
-            return GeocodeResult(
+
+def _ask_geocode_once(
+    grok_client: Any, prompt: str, system_prompt: str, source: str
+) -> Tuple[GeocodeResult, bool]:
+    """One identity-checked geocode ask: ``(result, final)``; ``final`` = return it as is (an
+    identity mismatch or a Grok error: retried next run, never re-asked now)."""
+    from src.grok_client import GrokIdentityError, GrokParseError, GrokTruncationError
+
+    try:
+        data = grok_client.extract_json(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=_GEOCODE_TEMPERATURE,
+            cache_type=GEOCODE_KIND,
+        )
+    except BatchModeCollecting:
+        raise  # queued for the batch: not an error
+    except GrokIdentityError as exc:
+        # the answer belongs to another request: never used (the client evicted it and
+        # alerted); retried next run
+        return _unusable(source, f"answer identity mismatch: {exc}", "identity"), True
+    except (GrokParseError, GrokTruncationError) as exc:
+        return _unread(f"unreadable reply: {clean_free_text(exc)}"), False
+    except Exception as exc:  # noqa: BLE001 - one place's error: retried next run
+        logger.warning("Geocode (%s) Grok call failed: %s", source, exc)
+        return (
+            GeocodeResult(
                 found=False,
                 note=f"grok error: {clean_free_text(exc)}",
                 source=source,
                 transient=True,
-            )
-        result = _parse_geocode_reply(raw)
+            ),
+            True,
+        )
+    return _geocode_from_data(data), False
+
+
+def ask_geocode(
+    grok_client: Any, prompt: str, system_prompt: str, source: str
+) -> GeocodeResult:
+    """The ONE way a Grok geocoder asks and reads its answer (places, hills, situational areas;
+    task 1.2f). The request is REQUEST-BOUND (owner Q7, 2026-12-07): asked through ``extract_json``
+    with ``place_geocode``, so it carries its own RequestID and an answer that does not echo it is
+    never trusted (``src/utils/request_identity``).
+
+    A Grok error is ``transient`` (the place is retried next run, never stored as not-found; an
+    outage itself stops the run, it is not an Exception). A reply that cannot be read, or whose
+    identity is wrong, is evicted from the cache and (unreadable only) asked once more; still
+    unusable, it is ``unparsed``: retried next run, never a not-found."""
+    from src.utils.grok_choice import can_reask, evictor
+
+    evict = evictor(
+        grok_client, prompt, system_prompt, GEOCODE_KIND, _GEOCODE_TEMPERATURE
+    )
+    result = GeocodeResult(found=False, note="not asked", unparsed=True, source=source)
+    for attempt in (1, 2) if can_reask(grok_client) else (1,):
+        result, final = _ask_geocode_once(grok_client, prompt, system_prompt, source)
+        if final:
+            return result
         result.source = source
         result.model, result.request_id = _grok_identity(
             grok_client, prompt, system_prompt
@@ -640,23 +673,41 @@ def ask_geocode(
     return result
 
 
+def _unread(note: str) -> GeocodeResult:
+    return GeocodeResult(found=False, note=note, unparsed=True)
+
+
+def _unusable(source: str, note: str, why: str) -> GeocodeResult:
+    """A reply that is never used and not asked again now (retried next run)."""
+    observe(
+        "geocode",
+        "unparsed_reply",
+        status="warn",
+        source=source,
+        attempt=1,
+        note=f"{why}: {note}"[:200],
+    )
+    return GeocodeResult(found=False, note=note, unparsed=True, source=source)
+
+
 def _grok_identity(
     grok_client: Any, prompt: str, system_prompt: str
 ) -> "tuple[Optional[str], Optional[str]]":
-    """(model, RequestID) of a geocode request, each only when real (``answer_identity``): the
-    model the client sends ``places`` requests to, and the id the client asked with. ``places``
-    is asked through ``chat_completion``, which stamps no identity, so with no book in scope there
-    is no RequestID (None, never a local hash); the lookup is made with no book in scope so a
-    chapter book around the call cannot make the client report an id nothing echoed."""
+    """(model, RequestID) of a geocode request, each only when real: the model the client sends
+    ``place_geocode`` requests to, and the RequestID it asked with - recorded only when the
+    answer ECHOED it (``answer_was_proven``): an answer accepted without its echo is not proven to
+    be this request's, and its provenance must not claim it."""
     from src.extraction.source_recheck import answer_identity
-    from src.grok_client import current_book
 
-    token = current_book.set(None)
-    try:
-        ident = answer_identity(grok_client, prompt, "places", system_prompt)
-    finally:
-        current_book.reset(token)
-    return ident.get("model"), ident.get("request_id")
+    ident = answer_identity(grok_client, prompt, GEOCODE_KIND, system_prompt)
+    rid = ident.get("request_id")
+    proven = getattr(grok_client, "answer_was_proven", None)
+    if rid and not (
+        callable(proven)
+        and proven(prompt, system_prompt, GEOCODE_KIND, _GEOCODE_TEMPERATURE)
+    ):
+        rid = None
+    return ident.get("model"), rid
 
 
 _OSM_OBJECT_URL = re.compile(
@@ -712,24 +763,35 @@ def _record_geocode_provenance(place: dict, result: "GeocodeResult") -> None:
 
 
 def _parse_geocode_reply(raw: str) -> GeocodeResult:
-    """Parse a Grok reply into a GeocodeResult, tolerating code fences/prose.
+    """Parse a Grok reply (text) into a GeocodeResult, tolerating code fences/prose.
 
     Extracts the first JSON object in the reply; a reply with no parseable JSON (or one that
     is not a geocode) is ``unparsed`` rather than raising, so one odd reply never aborts a
     batch - and is never read as "not found" (task 1.2f).
     """
-    from pydantic import ValidationError
-
     text = (raw or "").strip()
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
-        return GeocodeResult(found=False, note="no JSON in reply", unparsed=True)
+        return _unread("no JSON in reply")
     try:
         data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return _unread("unparseable reply")
+    return _geocode_from_data(data)
+
+
+def _geocode_from_data(data: Any) -> GeocodeResult:
+    """A parsed JSON answer as a GeocodeResult; anything that is not a geocode object is
+    ``unparsed`` (never a not-found)."""
+    from pydantic import ValidationError
+
+    if not isinstance(data, dict):
+        return _unread("reply is not a JSON object")
+    try:
         result = GeocodeResult.model_validate(data)
-    except (json.JSONDecodeError, ValidationError, TypeError):
-        return GeocodeResult(found=False, note="unparseable reply", unparsed=True)
+    except (ValidationError, TypeError):
+        return _unread("unparseable reply")
     # our own flags, never Grok's: a reply cannot mark itself an outage or unreadable
     result.unparsed = result.transient = False
     # Grok-authored free text is shown to reviewers: bounded and without control characters
@@ -943,7 +1005,7 @@ def geocode_places_dir(
     Args:
         places_dir: The places output directory.
         grok_client: A ``GrokClient`` (or compatible) exposing
-            ``chat_completion``. May be None if a non-LLM ``geocoder`` is given.
+            ``extract_json``. May be None if a non-LLM ``geocoder`` is given.
         write: Persist updated place files when True.
         force: Re-attempt places already marked attempted.
         limit: Optional cap on the number of geocode calls (for a bounded run).

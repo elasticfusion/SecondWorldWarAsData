@@ -175,10 +175,14 @@ def test_request_id_for_is_none_for_a_kind_that_echoes_no_id():
     assert _bare_client().request_id_for("P", None, "default") is None
 
 
-def test_places_geocode_has_no_id_even_inside_a_book_scope():
+def test_places_geocode_id_is_request_only_inside_a_book_scope():
     from src.enrichment import places_grok_geocode as g
     from src.grok_client import book_scope
 
     client = _bare_client()
+    outside = client.request_id_for("P", "S", g.GEOCODE_KIND)
     with book_scope("Some_Book"):
-        assert g._grok_identity(client, "P", "S") == ("m-default", None)
+        inside = client.request_id_for("P", "S", g.GEOCODE_KIND)
+    assert (
+        outside and outside == inside
+    )  # no BookID: the cache and id are shared across books

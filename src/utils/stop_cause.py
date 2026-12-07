@@ -75,8 +75,25 @@ def run_main(main: Callable[[], Any]) -> Any:
     )
     from src.utils.observe import observe_error
 
+    from src.utils.wikimedia_client import WikimediaBlocked
+
     try:
         return main()
+    except WikimediaBlocked as e:
+        # owner TODO Q18: a Wikimedia 403 stops the run and a PERSON finds out why; held for the
+        # operator (like a config stop), never resumed on its own into the same 403.
+        # escalate=False: wikimedia.blocked already alerted with the host, User-Agent and checks
+        observe_error(
+            "phase",
+            "stopped",
+            escalate=False,
+            cause="wikimedia_blocked",
+            detail=str(e)[:200],
+            note="Wikimedia refused the pipeline (HTTP 403): see the wikimedia.blocked alert "
+            "for what to check (User-Agent / WIKIMEDIA_CONTACT, egress IP block, request rate); "
+            "fix it, then `python3 scripts/resume_book.py <book>`",
+        )
+        return EXIT_CONFIG
     except GrokGateMisconfigured as e:
         # escalate=False: credit_gate's no_budget/bad_budget alert and the run's failure notice
         # already say it

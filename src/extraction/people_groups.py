@@ -483,9 +483,16 @@ def _call_groups_grok(prompt, event_file, event_data, grok_client):
 
 
 def _enrich_and_save_groups(
-    groups: list, groups_dir: Path, book: str, author: str, series: str
+    groups: list,
+    groups_dir: Path,
+    book: str,
+    author: str,
+    series: str,
+    grok_client: Any = None,
 ) -> int:
-    """Enrich (Wikipedia, best-effort) and save each group; returns how many were NOT saved."""
+    """Enrich (Wikipedia, best-effort) and save each group; returns how many were NOT saved.
+    ``grok_client`` (the pipeline's) checks each lead image by vision; None: kept, flagged.
+    """
     index_file = groups_dir / "index.json"
     unsaved = 0
     for group in groups:
@@ -495,7 +502,7 @@ def _enrich_and_save_groups(
         try:
             from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
 
-            enrich_group_from_wikipedia(group)
+            enrich_group_from_wikipedia(group, grok_client)
         except Exception as e:  # noqa: BLE001 - enrichment is best-effort
             observe_warn_counted(
                 "groups",
@@ -580,7 +587,9 @@ def extract_people_groups(
     groups = fix_invalid_ulids(groups, "GroupID")
     groups = _validate_group_items(groups)
 
-    unsaved = _enrich_and_save_groups(groups, groups_dir, book, author, series)
+    unsaved = _enrich_and_save_groups(
+        groups, groups_dir, book, author, series, grok_client
+    )
     if unsaved:
         _alert_groups_unsaved(unsaved, groups, event_data, event_file)
         return groups_dir  # deferred, not dropped: not marked processed, so re-run next time

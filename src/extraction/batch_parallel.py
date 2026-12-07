@@ -2059,8 +2059,9 @@ async def _enrich_each(
     (current_book, observe context); the event loop stays free for heartbeats and other chapters.
     Records run one after another, bounded by a semaphore across concurrent callers.
 
-    Grok client: the place and group lookups touch no Grok client, only their own record file under
-    its file lock. The person enrichment (``_enrich_person_batch_apply``) does use one, and
+    Grok client: the place lookups touch no Grok client, only their own record file under its file
+    lock. The person enrichment (``_enrich_person_batch_apply``) and the group enrichment (the
+    lead-image vision check) do use one, and
     ``GrokClient`` is not fully thread-safe: the cache, the collector (``BatchCollector.add``) and
     the cache counters are under locks, but the ``_json_*`` parse counters
     (``extract_json``) are bare ``+=``. So an ``enrich_record`` marked ``uses_grok_client = True``
@@ -2085,11 +2086,27 @@ async def _enrich_each(
             )
 
 
+def _read_unlocked(entity_file: Path) -> Optional[dict]:
+    """The record as a plain read (no lock), for work that must happen before the lock."""
+    try:
+        data = json.loads(entity_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None  # the locked step reports an unreadable record
+    return data if isinstance(data, dict) else None
+
+
 def _enrich_in_place(
-    entity_file: Path, enrich: Callable[[dict], Any], entity: str
+    entity_file: Path,
+    enrich: Callable[..., Any],
+    entity: str,
+    prepare: Optional[Callable[[dict], Any]] = None,
 ) -> None:
     """Run ``enrich(record)`` on the just-written record under its file lock and save it when it
-    changed. HTTP lookups only (no Grok): never fails extraction."""
+    changed; never fails extraction. The lock covers quick, local work only: slow work (a download,
+    a Grok call) goes in ``prepare(record)``, run BEFORE the lock on an unlocked read, and its
+    return is passed as ``enrich(record, prepared)``. ``BatchModeCollecting`` from ``prepare``
+    means that work was queued: the record is left as it is and looked at again after the batch.
+    """
     import os
 
     from src.schemas.schema_contract import read_for_update
@@ -2107,6 +2124,15 @@ def _enrich_in_place(
         )
         return  # off (tests: no network)
     try:
+        args: tuple = ()
+        if prepare is not None:
+            current = _read_unlocked(entity_file)
+            if current is None:
+                return
+            try:
+                args = (prepare(current),)
+            except BatchModeCollecting:
+                return
         with locked_json(entity_file) as (data, save):
             data, skip = read_for_update(
                 data, entity_target_for(entity_file), logger, entity_file.name
@@ -2114,7 +2140,7 @@ def _enrich_in_place(
             if skip or not isinstance(data, dict):
                 return
             before = json.dumps(data, sort_keys=True, default=str)
-            enrich(data)
+            enrich(data, *args)
             if json.dumps(data, sort_keys=True, default=str) != before:
                 save(data)
     except (
@@ -2144,10 +2170,30 @@ def _enrich_place_record(entity_file: Path) -> None:
     _enrich_in_place(entity_file, both, "places")
 
 
-def _enrich_group_record(entity_file: Path) -> None:
-    from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
+def _enrich_group_record(entity_file: Path, grok_client: Any = None) -> None:
+    """Wikipedia/Grokipedia lookup for a unit just written. The lead-image check (Grok vision, the
+    pipeline's ``grok_client``; none: image kept, flagged pending) runs before the file lock.
+    """
+    from src.enrichment import groups_wikipedia as gw
 
-    _enrich_in_place(entity_file, enrich_group_from_wikipedia, "people_groups")
+    _enrich_in_place(
+        entity_file,
+        lambda group, vetted: gw.enrich_group_from_wikipedia(
+            group, grok_client, vetted=vetted
+        ),
+        "people_groups",
+        prepare=lambda group: gw.prevet_group_image(group, grok_client),
+    )
+
+
+def _group_enricher(grok_client: Any) -> Callable[[Path], None]:
+    """The people_groups ``enrich_record``, marked as using the Grok client (see ``_enrich_each``)."""
+
+    def enrich(entity_file: Path) -> None:
+        _enrich_group_record(entity_file, grok_client)
+
+    enrich.uses_grok_client = True  # type: ignore[attr-defined]
+    return enrich
 
 
 async def extract_people_groups_batch_async(
@@ -2290,7 +2336,7 @@ def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
         },
         id_field="GroupID",
         sub_event_key="peoplegroups",
-        enrich_record=_enrich_group_record,
+        enrich_record=_group_enricher(grok_client),
     )
 
 

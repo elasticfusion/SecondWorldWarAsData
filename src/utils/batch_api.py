@@ -336,6 +336,28 @@ def strict_alignment(phase: str = "") -> bool:
     return "phase3" in (phase or os.environ.get("PIPELINE_PHASE", ""))
 
 
+def has_unechoed_kind(submitted: Iterable[Any]) -> bool:
+    """Whether a submitted ``(request_id, cache_type)`` is of a kind that is neither book-,
+    request- nor document-bound: its answer carries no echo of the request's identity.
+    """
+    from src.utils import request_identity
+
+    bound = (
+        request_identity.BOOK_BOUND
+        | request_identity.REQUEST_BOUND
+        | request_identity.DOC_BOUND
+    )
+    return any(ct not in bound for _, ct in submitted)
+
+
+def requires_id_alignment(submitted: Iterable[Any], phase: str = "") -> bool:
+    """THE rule for pairing answers with requests only by the id the batch returned (never by
+    position): a Phase 3 batch, or any batch holding a kind that cannot echo its identity
+    (translation, vision, global lookups). Shared by the in-task path (``GrokClient.submit_batch``)
+    and the retrieve-only poller route (``ecs_entrypoint._cache_batch_answers``)."""
+    return strict_alignment(phase) or has_unechoed_kind(list(submitted))
+
+
 def align_by_request_id(
     submitted: List[Any],
     ordered: List["BatchResult"],

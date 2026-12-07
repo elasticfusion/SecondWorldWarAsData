@@ -583,21 +583,41 @@ def get_wikipedia_image(person_name: str) -> Optional[dict]:
         return _wikipedia_images.get(person_name)
 
 
+class _PortraitRejected(Exception):
+    """The portrait check said NO: the image is thrown away (Q14), nothing is stored."""
+
+
+# Per person, set for the span of one enrichment (``_run_enrichment_steps``): the Grok client and
+# the years of the person's events, which the portrait check needs deep inside the Wikipedia fetch.
+_portrait_contexts: dict = {}
+# People whose portrait check was queued under --batch: the run is collected, not marked not_found.
+_portrait_pending: set = set()
+
+
 def _store_wikipedia_image(person_name: str, response_json: dict) -> None:
     """Record a person's Wikipedia portrait (url + license) AND preserve the photo
     itself to storage (S3/local) as a retained source record — same principle as the
-    award source pages. Fail-safe: any error leaves the text enrichment unaffected."""
+    award source pages. The image is first checked ONCE by Grok vision (Q14,
+    src/enrichment/portrait_check): a NO (not this person / another time frame) is thrown away
+    (not stored); YES / UNKNOWN keep it with the verdict in ``info["portrait_check"]``.
+    Fail-safe: any error leaves the text enrichment unaffected."""
     img_url = _extract_page_image(response_json)
     if not img_url:
         return
     filename = _extract_page_image_filename(response_json)
     license_info = _fetch_image_license(filename) if filename else None
     info = {"url": img_url, "license": license_info or "unknown"}
-    # Download + preserve the actual photo bytes.
+    # Download + check + preserve the actual photo bytes.
     try:
-        preserved = _preserve_person_photo(person_name, img_url)
+        preserved = _preserve_person_photo(person_name, img_url, info)
         if preserved:
             info["preserved_path"] = preserved
+    except _PortraitRejected:
+        return  # thrown away (counted and warned by portrait_check)
+    except BatchModeCollecting:
+        with _bio_cache_lock:
+            _portrait_pending.add(person_name)  # re-raised by _run_enrichment_steps
+        return
     except Exception as e:  # noqa: BLE001 - preservation best-effort, never fatal
         observe_warn_counted(
             "enrich_biographies",
@@ -614,15 +634,32 @@ def _store_wikipedia_image(person_name: str, response_json: dict) -> None:
         _wikipedia_images[person_name] = info
 
 
-def _preserve_person_photo(person_name: str, img_url: str) -> Optional[str]:
-    """Fetch the portrait bytes (polite UA) and store them to the configured storage
-    backend as a retained record under person_photos/. Returns the stored path."""
+def _check_person_photo(
+    person_name: str, img_url: str, body: Optional[bytes], info: dict
+) -> None:
+    """The Q14 portrait check on the fetched bytes (``body`` None: not fetched, so not checked).
+    Records the verdict on ``info``; raises ``_PortraitRejected`` on NO, ``BatchModeCollecting``
+    when the check was queued."""
+    from src.enrichment import portrait_check as pc
+
+    with _bio_cache_lock:
+        client, time_range = _portrait_contexts.get(person_name, (None, None))
+    verdict = pc.vet(body, person_name, pc.PERSON, img_url, time_range, client)
+    if not verdict.keep:
+        raise _PortraitRejected(person_name)
+    info["portrait_check"] = pc.cache_fields(verdict)
+
+
+def _preserve_person_photo(
+    person_name: str, img_url: str, info: Optional[dict] = None
+) -> Optional[str]:
+    """Fetch the portrait bytes (polite UA), check them (Q14: ``_PortraitRejected`` on NO, nothing
+    stored) and store them to the configured storage backend as a retained record under
+    person_photos/. Returns the stored path."""
     from src.enrichment.award_source_pages import preserve_page
     from src.utils.http_pool import browser_headers
 
-    storage = _award_storage()  # reuse the configured storage backend (local/S3)
-    if storage is None:
-        return None
+    info = {} if info is None else info
     # img_url is UNTRUSTED (Grokipedia/Wikipedia response), so route through safe_get (SSRF-safe:
     # clean_url + DNS-rebind resolve-check + no redirects + byte cap), preserving .content/.headers.
     from src.utils.url_hygiene import safe_get
@@ -635,6 +672,7 @@ def _preserve_person_photo(person_name: str, img_url: str) -> Optional[str]:
             url=str(img_url)[:120],
             note="ssrf_or_fetch_fail",
         )
+        _check_person_photo(person_name, img_url, None, info)
         return None
     if resp.status_code != 200 or not resp.content:
         observe_warn_counted(
@@ -647,7 +685,12 @@ def _preserve_person_photo(person_name: str, img_url: str) -> Optional[str]:
             "preserved. A 403/429 from upload.wikimedia.org means Wikimedia is blocking us: check "
             "the User-Agent/IP standing before the next run",
         )
+        _check_person_photo(person_name, img_url, None, info)
         return None
+    _check_person_photo(person_name, img_url, resp.content, info)
+    storage = _award_storage()  # reuse the configured storage backend (local/S3)
+    if storage is None:
+        return None  # checked above, so the image's verdict is kept; just not preserved
     content_type = resp.headers.get("Content-Type", "image/jpeg")
     person_slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in person_name)[
         :60
@@ -1580,15 +1623,31 @@ def _run_enrichment_steps(
     """Run all enrichment steps, return True if any data added. Pages Grok suggested are queued
     for review (``person_data``'s ULID is their origin) and do not count as data added.
     """
-    added = _search_and_enrich(
-        person_name, "Grokipedia", search_grokipedia, bio_profile, grok_client
-    )
-    added = (
-        _search_and_enrich(
-            person_name, "Wikipedia", search_wikipedia, bio_profile, grok_client
+    from src.enrichment import portrait_check as pc
+
+    with _bio_cache_lock:
+        _portrait_contexts[person_name] = (grok_client, pc.year_range(person_data))
+        _portrait_pending.discard(person_name)
+    try:
+        added = _search_and_enrich(
+            person_name, "Grokipedia", search_grokipedia, bio_profile, grok_client
         )
-        or added
-    )
+        added = (
+            _search_and_enrich(
+                person_name, "Wikipedia", search_wikipedia, bio_profile, grok_client
+            )
+            or added
+        )
+        with _bio_cache_lock:
+            queued = person_name in _portrait_pending
+        if (
+            queued
+        ):  # the portrait check was queued: collect the run, do not mark not_found
+            raise BatchModeCollecting(f"portrait_check queued for {person_name}")
+    finally:
+        with _bio_cache_lock:
+            _portrait_contexts.pop(person_name, None)
+            _portrait_pending.discard(person_name)
     if search_references_flag:
         added = _follow_references(bio_profile, grok_client) or added
     _queue_suggested_urls(bio_profile, person_data, person_name, grok_client)
@@ -2464,7 +2523,12 @@ def _enrich_people_parallel(
 
     failed = 0
     try:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        from src.utils.pool_abort import cancel_queued_on_abort
+
+        with (
+            ThreadPoolExecutor(max_workers=max_workers) as pool,
+            cancel_queued_on_abort(pool),
+        ):
             futures = {pool.submit(_enrich_one, pf): pf for pf in person_files}
             for future in as_completed(futures):
                 pf = futures[future]

@@ -323,6 +323,19 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
 > Q14 (images that are not the person: needs a vision check = new Grok cost); Q18 (Wikimedia 403
 > stops the run) lives in `wikimedia_client.py`, not done; Q7 (request-bound geocoding) changes the
 > places prompt and cache key, not done.
+>
+> **Done 2026-12-07 (before the re-run):** Q14 Grok vision check of Wikipedia lead images on people and
+> units (`portrait_check`, NO discards); Q7 request-bound geocoding (`place_geocode`, RequestID in
+> geocode provenance; no BookID: place coordinates are cross-book); Q18 a Wikimedia 403 stops the run
+> and holds the book (EXIT_CONFIG), disambiguation pages skipped in `_wikipedia_common`; item 913 map
+> licence derived from the site licence type (`config/map_licences.yaml`) unless the host is
+> government or a listed public-domain host; the two review follow-ups (one shared id-alignment rule
+> for both batch paths; a schema-invalid structured answer re-asked once). The 129 old image records
+> were deleted from dev S3 and `output/images/index.json` emptied (restorable from versions).
+> Open: owner rule "no licence text = assumed public domain" (2026-12-04) still applies to maps;
+> non-commercial maps are allowed with a "non-commercial use only" reason (no reuse field yet);
+> disambiguation is not checked in the people / places / equipment Wikipedia lookups; a 403 on an
+> image download (upload.wikimedia.org) does not stop the run.
 
 Second comprehensive review of the Phase 3 import closure (231 files, ~100k lines: `phase3_enrich_data.py`, `openserp_worker.py`, `phase3_enqueue_openserp.py`, the Phase 3 paths of `ecs_entrypoint.py`, the Phase 3 operator scripts, and the shared code they import; Lambda handlers and Phase 0/1/2 are out of scope except imported code). 18 reports: 12 code, 5 security, 1 cross-cut (observability, ULID/schema, DRY). Raw count before dedup: 564 findings per `REVIEW.md` (code 487 = C3/H60/M253/L171, security 77 = H5/M30/L42), plus about 40 cross-cut items that `REVIEW.md` does not total. After dedup: 490 entries (CRITICAL 3, HIGH 70, MEDIUM 241, LOW 176). Defects reported by several reviewers are one entry that cites every location at the highest severity given; a pattern at many sites is one entry (listing the sites, or the count and the report that lists them); false positives and checked-and-fine items are dropped. HIGH grew because the cross-cut systemic findings and several multi-site patterns were added or promoted; LOW entries for silent handlers are grouped per report. A cut line ends with `[full: <report>]`. The credit_gate `reserve` ConditionExpression finding is fixed (2026-12-03). Not run, only read: no reviewer had the MCP graph (callers are grep-based) and nothing was run against AWS or Grok.
 

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
+from src.extraction import map_licence
 from src.extraction.map_common import base_map_record, external_map_fields
 from src.extraction.search_external_maps import (
     VerificationUnavailable,
@@ -310,14 +311,43 @@ def _verdict(
     }
 
 
-_NOT_FREE_LICENSES = frozenset({"unknown", "all rights reserved"})
+ASSUMED_PUBLIC_DOMAIN = "Public Domain (assumed: no licence stated)"
 
 
-def _contradicts_allowed(license_: Any) -> bool:
-    """True when the stated licence is one that cannot allow reuse (``Unknown`` / ``All Rights
-    Reserved``), whatever the model's boolean says. An absent licence key is not judged here.
-    """
-    return isinstance(license_, str) and license_.strip().lower() in _NOT_FREE_LICENSES
+def _unrecognised(stated: Any) -> str:
+    """The reason for a licence the table does not list, and a counted warning that names it (the
+    operator's fix is an alias in config/map_licences.yaml, then a restart)."""
+    from src.utils.observe import observe_warn_counted
+    from src.utils.url_hygiene import scrub
+
+    shown = " ".join(scrub(str(stated)).split())[:80]
+    observe_warn_counted(
+        "openserp_maps",
+        "licence_unrecognised",
+        key=(shown.lower(),),
+        license=shown,
+        note=f"a site states the licence {shown!r}, which config/map_licences.yaml does not list, "
+        "so its maps are rejected; if it is a real reuse licence, add an alias to "
+        "config/map_licences.yaml and restart the process",
+    )
+    return f"licence {shown!r} is not a recognised licence that permits reuse"
+
+
+def _licence_decision(result: dict) -> tuple[bool, str]:
+    """``(allowed, reason)`` from the licence TYPE the site states (owner decision 913): allowed
+    only for a licence in config/map_licences.yaml that permits reuse, and only when the model's
+    boolean agrees; a non-commercial licence is allowed for this non-commercial check and says so
+    in the reason. The model's boolean alone is never enough."""
+    stated = result.get("license")
+    found = map_licence.classify(stated)
+    why = str(result.get("reason") or "")
+    if not result.get("non_commercial_allowed"):
+        return False, why or f"the terms restrict this use (licence {stated!r})"
+    if found is None:  # the model said yes, the stated licence does not back it
+        return False, _unrecognised(stated)
+    if found[1] == map_licence.REUSE_NON_COMMERCIAL:
+        why = f"non-commercial use only. {why}"
+    return True, why
 
 
 def _analyze_license_with_grok(
@@ -345,19 +375,17 @@ def _analyze_license_with_grok(
         raise VerificationUnavailable(
             "license", "the answer has no boolean non_commercial_allowed"
         )
-    if allowed and _contradicts_allowed(result.get("license")):
-        # a hostile page can talk the model into "allowed" while it names no free licence:
-        # fail closed (the stated licence, not the boolean, decides)
-        allowed = False
-        result = {
-            **result,
-            "reason": f"licence {result.get('license')!r} is not a free licence",
-        }
+    allowed, why = _licence_decision(result)
+    result = {**result, "reason": why or result.get("reason")}
     logger.info(
         f"   📋 License: {result.get('license', 'Unknown')} - {result.get('reason', 'Unknown')}"
     )
     if not allowed:
         logger.warning(f"   🚫 {domain}: license prohibits use (cached as the verdict)")
+    observe_info(
+        "openserp_maps", "licence_verdict", site=domain[:80], allowed=allowed,
+        licence=str(result.get("license"))[:60], basis="site_licence_type",
+    )  # fmt: skip
     return _verdict(allowed, result.get("license"), result.get("reason"), url)
 
 
@@ -463,6 +491,24 @@ def _cache_trouble(event: str, error: BaseException, note: str) -> None:
     )  # fmt: skip
 
 
+def _recheck_licence(verdict: dict) -> dict:
+    """A cached "allowed" is held to the CURRENT licence table (the table may have tightened since
+    it was stored, up to VERDICT_TTL_DAYS ago): a licence it no longer recognises is downgraded
+    to not allowed, no Grok call. The owner-rule "no licence stated" verdict has no licence text
+    to check and stands."""
+    if not verdict["allowed"] or verdict["license"] == ASSUMED_PUBLIC_DOMAIN:
+        return verdict
+    if map_licence.classify(verdict["license"]) is not None:
+        return verdict
+    return _verdict(
+        False,
+        verdict["license"],
+        _unrecognised(verdict["license"]) + " (cached verdict re-checked)",
+        verdict["terms_url"],
+        verdict["asked_at"],
+    )
+
+
 def _cached_verdict(site: str) -> Optional[dict]:
     """The site's cached verdict, or None (not judged yet, or the cache is unreadable: the
     site is judged again, which costs one Grok call, not a wrong answer)."""
@@ -472,10 +518,10 @@ def _cached_verdict(site: str) -> Optional[dict]:
         raw = search_cache.get_cached(_VERDICT_SOURCE, site)
         data = json.loads(raw) if raw and raw != "NOT_FOUND" else None
         if isinstance(data, dict) and isinstance(data.get("allowed"), bool):
-            return _verdict(  # sanitised again: the cache may hold older, unscrubbed text
+            return _recheck_licence(_verdict(  # sanitised again: the cache may hold older, unscrubbed text
                 data["allowed"], data.get("license"), data.get("reason"),
                 data.get("terms_url"), str(data.get("asked_at") or "") or None,
-            )  # fmt: skip
+            ))  # fmt: skip
     except Exception as e:  # noqa: BLE001 - judged again
         _cache_trouble(
             "verdict_cache_unreadable", e,
@@ -521,7 +567,7 @@ def _judge_site(
         return (
             _verdict(
                 True,
-                "Public Domain (assumed: no licence stated)",
+                ASSUMED_PUBLIC_DOMAIN,
                 reason,
                 license_url or url,
             ),
@@ -539,8 +585,9 @@ def _check_license_terms(
     url: str, grok_client: GrokClient, page_timeout: int = 10
 ) -> dict:
     """The site's verdict on non-commercial use of its images: ``{"allowed", "license", "reason",
-    "terms_url", "asked_at"}``. A government host (config/government_domains.yaml) is public domain; any other site is judged
-    once (cached per site for VERDICT_TTL_DAYS), so a "not allowed" is the cached verdict, not
+    "terms_url", "asked_at"}``. A government host (config/government_domains.yaml) or a configured public-domain source
+    (config/map_licences.yaml) is public domain without a Grok call; any other site is judged from the
+    licence type its terms state, once (cached per site for VERDICT_TTL_DAYS), so a "not allowed" is the cached verdict, not
     a blacklist edit. Not allowed also when the terms page is permanently unreadable (not
     cached). Raises ``VerificationUnavailable`` when undecided (Grok error, transient fetch
     failure, answer without ``non_commercial_allowed``): never a rejection, never cached.
@@ -551,6 +598,13 @@ def _check_license_terms(
         if gov:
             logger.info(f"   ✅ Government host ({host}) - skipping license check")
             return _government_verdict(gov, url)
+        pd_host = map_licence.is_public_domain_host(host)
+        if pd_host:
+            logger.info(
+                f"   ✅ Public-domain source ({pd_host}) - skipping license check"
+            )
+            observe_info("openserp_maps", "licence_verdict", site=host[:80], allowed=True, basis="public-domain source")  # fmt: skip
+            return _verdict(True, "Public Domain (known public-domain source)", f"{pd_host} is a configured public-domain source (config/map_licences.yaml)", url)  # fmt: skip
         site = _verdict_key(url)
         cached = _cached_verdict(site) if site else None
         if cached is not None:

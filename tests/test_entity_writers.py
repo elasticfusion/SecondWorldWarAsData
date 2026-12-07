@@ -23,7 +23,9 @@ def _lookups(monkeypatch):
     monkeypatch.setattr(ep, "enrich_place_from_grokipedia", lambda p: None)
     monkeypatch.setattr(ep, "enrich_place_from_wikipedia", lambda p: None)
     monkeypatch.setattr(
-        gw, "enrich_group_from_wikipedia", lambda g: seen.append(g["group_name"])
+        gw,
+        "enrich_group_from_wikipedia",
+        lambda g, *a, **k: seen.append(g["group_name"]),
     )
     return seen
 
@@ -40,7 +42,7 @@ def test_a_new_group_is_looked_up_once_and_an_existing_one_not_again(
 def test_a_failed_group_lookup_still_saves_the_group(tmp_path, monkeypatch, caplog):
     import src.enrichment.groups_wikipedia as gw
 
-    def boom(g):
+    def boom(g, *a, **k):
         raise RuntimeError("wiki down")
 
     monkeypatch.setattr(gw, "enrich_group_from_wikipedia", boom)

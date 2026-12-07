@@ -216,11 +216,13 @@ def find_or_create_group(
     book: str = "",
     author: str = "",
     series: str = "",
+    grok_client: Any = None,
 ) -> Optional[Path]:
     """The people-group record for ``group`` (``group_name`` plus any fields the groups extractor
     writes), merged into the existing group of that name or created. ``book``/``author``/``series``
     are stamped on its event mentions, as Phase 2 does (on a copy: the caller's are untouched). A
-    NEW group is looked up on Wikipedia first, as Phase 2 does. Returns the group file, or None when the schema guard refused the write. Raises ValueError for
+    NEW group is looked up on Wikipedia first, as Phase 2 does (``grok_client``, the pipeline's, checks
+    its lead image; none: kept, flagged pending). Returns the group file, or None when the schema guard refused the write. Raises ValueError for
     an unusable group or past the creation cap."""
     from src.extraction.people_groups import _save_group
     from src.utils.entity_records import load_json_index_keys
@@ -243,7 +245,7 @@ def find_or_create_group(
     known = name_key in load_json_index_keys(groups_dir / "index.json")
     if not known:
         _check_cap("people_groups")
-        _enrich_new_group(record)
+        _enrich_new_group(record, grok_client)
     saved = _save_group(
         groups_dir, groups_dir / "index.json", record, book, author, series
     )
@@ -252,14 +254,14 @@ def find_or_create_group(
     return saved
 
 
-def _enrich_new_group(record: Dict[str, Any]) -> None:
+def _enrich_new_group(record: Dict[str, Any], grok_client: Any = None) -> None:
     """A new group gets the same Wikipedia lookup (text and images) Phase 2 gives every group it
     saves (as ``find_or_create_place`` does for a new place). Best effort, never blocks the save.
     """
     try:
         from src.enrichment.groups_wikipedia import enrich_group_from_wikipedia
 
-        enrich_group_from_wikipedia(record)
+        enrich_group_from_wikipedia(record, grok_client)
     except Exception as e:  # noqa: BLE001 - enrichment is best-effort
         from src.utils.observe import observe_warn
 

@@ -120,7 +120,7 @@ def _no_web_lookups(monkeypatch):
     monkeypatch.setattr(
         gw,
         "enrich_group_from_wikipedia",
-        lambda g: looked_up.append(("group_wikipedia", g.get("group_name"))),
+        lambda g, *a, **k: looked_up.append(("group_wikipedia", g.get("group_name"))),
     )
     return looked_up
 
@@ -855,7 +855,7 @@ def _no_lookups_again(monkeypatch):
         (ep, "enrich_place_from_wikipedia"),
         (gw, "enrich_group_from_wikipedia"),
     ):
-        monkeypatch.setattr(mod, name, lambda r: None)
+        monkeypatch.setattr(mod, name, lambda r, *a, **k: None)
 
 
 def test_a_refused_creation_keeps_the_map_unread(tmp_path, monkeypatch, caplog):

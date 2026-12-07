@@ -1,0 +1,36 @@
+# Licences that let an external map be reused (owner decision 913): the verdict for a non-government
+# site is derived from the licence TYPE its terms page states, never from the model's own
+# "allowed" boolean. Read by src/extraction/map_licence.py. A new licence = a new alias, no code change.
+#
+# Matching: the stated licence and every alias are normalised the same way (lower case, punctuation
+# and version numbers dropped, filler words such as "licence" / "international" / "unported"
+# dropped, and a two-letter country code closing the text after a version, except the licence elements
+# by/nc/nd/sa), then compared whole (never a substring): "CC BY 4.0", "CC-BY", "cc_by_3.0 us" all
+# become "cc by". No alias may be empty once normalised or listed under two licences (the table is
+# then unusable and every map is rejected, with an alert). The table is read once per process:
+# restart after editing it. Anything not listed (Unknown, None, n/a, copyrighted, All Rights Reserved,
+# NoDerivatives, a custom text) is NOT recognised and so is not allowed.
+#
+# reuse: full            = reuse permitted, commercial included
+# reuse: non_commercial  = non-commercial reuse only (the check this project asks is non-commercial)
+filler_words: [licence, license, licensed, under, the, a, work, version, v, international, generic, unported, universal, deed]
+licences:
+  public_domain:
+    reuse: full
+    aliases: [public domain, pd, pdm, public domain mark, pd us, pd usgov, pd usgov nasa, pd usgov military, pd usgov military navy, pd usgov military army, pd usgov military air force, pd usgov cia, pd usgov usgs, us government work, us federal government work, no known copyright restrictions, cc0, cc zero, creative commons zero]
+  cc_by:
+    reuse: full
+    aliases: [cc by, creative commons attribution]
+  cc_by_sa:
+    reuse: full
+    aliases: [cc by sa, creative commons attribution sharealike, creative commons attribution share alike]
+  cc_by_nc:
+    reuse: non_commercial
+    aliases: [cc by nc, creative commons attribution noncommercial, creative commons attribution non commercial]
+  cc_by_nc_sa:
+    reuse: non_commercial
+    aliases: [cc by nc sa, creative commons attribution noncommercial sharealike, creative commons attribution non commercial share alike]
+# Sites whose maps are public domain without a licence check (no Grok call). Government hosts are
+# NOT listed here: they come from config/government_domains.yaml. A host matches when it IS the
+# entry or ends with "." + entry. Add only a source that is public domain as a whole.
+public_domain_hosts: []  # a list of hostnames, each with 2+ labels (e.g. maps.example.org)

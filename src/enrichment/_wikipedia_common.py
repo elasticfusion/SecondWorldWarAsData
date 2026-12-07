@@ -11,6 +11,7 @@ licence lookup (:func:`fetch_commons_license`).
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import time
@@ -25,7 +26,8 @@ logger = logging.getLogger(__name__)
 _WIKI_API = WIKIPEDIA_API  # the one constant lives in wikimedia_client
 _PAGE_PARAMS = {
     "action": "query",
-    "prop": "extracts|pageimages",
+    "prop": "extracts|pageimages|pageprops",
+    "ppprop": "disambiguation",  # only that property: a disambiguation page carries it (any value)
     "exintro": "True",
     "explaintext": "True",
     "redirects": "1",
@@ -78,6 +80,46 @@ def _remember_article(subject: str, title: str, result: dict) -> None:
     )
 
 
+def is_disambiguation(page_data: dict) -> bool:
+    """True for a Wikipedia disambiguation page (MediaWiki ``pageprops.disambiguation`` is present
+    on one, with an empty value)."""
+    return "disambiguation" in (page_data.get("pageprops") or {})
+
+
+def _entity_pages(data: dict, title: str):
+    """The answer's real pages: not the missing page ("-1") and not a disambiguation page ("X
+    may refer to ..." lists other articles: never an entity's own article, though its extract can
+    pass a keyword / WWII check, so a genuine miss for this title)."""
+    for page_id, page_data in (data.get("query") or {}).get("pages", {}).items():
+        if page_id == "-1":
+            continue
+        if is_disambiguation(page_data):
+            logger.debug("wikipedia disambiguation page skipped title=%s", title[:80])
+            continue
+        yield page_data
+
+
+def _first_accepted(data: dict, subject: str, title: str, accept_page) -> Any:
+    """The first page ``accept_page`` accepts (kept unless its image licence is pending),
+    TRANSIENT when a page cannot be judged yet, else None."""
+    from src.utils.search_cache import TRANSIENT
+
+    for page_data in _entity_pages(data, title):
+        result = accept_page(page_data, title)
+        if result is TRANSIENT:
+            return (
+                TRANSIENT  # e.g. an unresolved image licence: never kept as an answer
+            )
+        if result is not None:
+            # an article whose image licence was unresolved is not kept: the next lookup fetches
+            # it again and so re-resolves the image (the licence lookup is only ever cached on
+            # success)
+            if not result.pop(IMAGE_PENDING, False):
+                _remember_article(subject, title, result)
+            return result
+    return None
+
+
 def lookup_wikipedia_page(
     title: str,
     *,
@@ -114,19 +156,7 @@ def lookup_wikipedia_page(
         )
         if not isinstance(data, dict):
             return TRANSIENT  # TRANSIENT, or non-200 / not JSON / error body: not a genuine miss
-        for page_id, page_data in (data.get("query") or {}).get("pages", {}).items():
-            if page_id == "-1":
-                continue
-            result = accept_page(page_data, title)
-            if result is TRANSIENT:
-                return TRANSIENT  # e.g. an unresolved image licence: never kept as an answer
-            if result is not None:
-                # an article whose image licence was unresolved is not kept: the next lookup
-                # fetches it again and so re-resolves the image (the licence lookup is only
-                # ever cached on success)
-                if not result.pop(IMAGE_PENDING, False):
-                    _remember_article(subject, title, result)
-                return result
+        return _first_accepted(data, subject, title, accept_page)
     except (
         Exception
     ) as e:  # noqa: BLE001 - unknown failure: defer, never negative-cache
@@ -141,7 +171,6 @@ def lookup_wikipedia_page(
             "miss). If it repeats for every title, check the Wikipedia response format/network",
         )
         return TRANSIENT
-    return None
 
 
 def page_result(
@@ -255,10 +284,15 @@ def enrich_file(
     entity: str,
     namespace: str,
     search: Callable[[str], Optional[dict]],
-    apply: Callable[[dict, Optional[dict]], dict],
+    apply: Callable[..., dict],
     label: str,
+    prepare: Optional[Callable[[dict, dict], Any]] = None,
 ) -> Tuple[bool, bool]:
     """Enrich one entity file. Returns ``(did_lookup, enriched)``.
+
+    ``prepare(record, result)`` (optional, only for a found article) runs BEFORE the record's file
+    lock is taken, for slow work (a download, a Grok call); its return is passed to ``apply`` as a
+    third argument. ``BatchModeCollecting`` from it means the work was queued: nothing is stamped.
 
     ``did_lookup`` is True only when the file passed every gate and a lookup ran (the caller then
     sleeps for the rate limit). Gates: corrupt record (alerted by ``load_record``), already enriched
@@ -279,7 +313,21 @@ def enrich_file(
     result = search(name)
     if lookup_was_transient(namespace, name, result):
         return True, False  # unknown, not a miss: do NOT stamp wikipedia_checked_at
+    if prepare is not None and result:
+        from src.grok_client import BatchModeCollecting
+
+        try:
+            prepared = prepare(data, result)
+        except BatchModeCollecting:
+            return True, False  # queued: looked at again after the batch
+        apply = functools.partial(_apply_prepared, apply, prepared)
     return _write_and_record(f, scope, entity, apply, result, name, label)
+
+
+def _apply_prepared(
+    apply: Callable[..., dict], prepared: Any, rec: dict, result: Optional[dict]
+) -> dict:
+    return apply(rec, result, prepared)
 
 
 def _write_and_record(

@@ -596,6 +596,10 @@ class GrokClient:
 
         # Cache keys a batch-mode identity mismatch already evicted + re-queued (a second one raises)
         self._identity_reasked: set = set()
+        # Cache keys of schema-invalid structured answers already evicted for ONE re-ask, and
+        # those already alerted on (a deterministically wrong prompt/schema must not pay every round)
+        self._structured_reasked: set = set()
+        self._structured_alerted: set = set()
 
         # Cache stats
         self._cache_hits = 0
@@ -1030,13 +1034,13 @@ class GrokClient:
         from src.utils.batch_api import (
             align_by_request_id,
             alignment_degraded,
-            strict_alignment,
+            requires_id_alignment,
         )
 
         # a kind whose answer cannot echo an id of its own (translation, language_detect, vision,
         # global lookups) is proven only by the id the batch returns with it: positional pairing
         # is refused for any batch holding one, as for Phase 3
-        strict = strict_alignment() or self._has_unechoed_kind(submitted)
+        strict = requires_id_alignment(submitted)
         ordered = align_by_request_id(
             submitted, ordered, batch_id=batch_id, strict=strict
         )
@@ -1071,17 +1075,6 @@ class GrokClient:
         self.batch_mode = False
 
         return batch_id
-
-    @staticmethod
-    def _has_unechoed_kind(submitted) -> bool:
-        """Whether a submitted kind is neither book-, request- nor document-bound (its answer
-        carries no echo of the request's identity)."""
-        bound = (
-            request_identity.BOOK_BOUND
-            | request_identity.REQUEST_BOUND
-            | request_identity.DOC_BOUND
-        )
-        return any(ct not in bound for _, ct in submitted)
 
     def _retrieve_complete(self, batch_id: str, count: int) -> list:
         """The batch's results; a short list is fetched ONCE more first (a paging hiccup costs
@@ -3286,22 +3279,41 @@ class GrokClient:
     def _evict_invalid_structured(
         self, prompt, system_prompt, cache_type, cache, cache_key, schema, error
     ) -> None:
-        """An answer (paid for) that does not fit ``schema``: say so and evict both cache entries
-        it may sit under, so the next pass asks afresh instead of re-reading it."""
-        cache.pop(cache_key, None)
-        cache.pop(
-            self.cache_key_for(prompt, system_prompt, cache_type, 0.1),
-            None,
-        )
-        observe_error(
-            "grok",
-            "structured_invalid",
-            cache_type=cache_type,
-            schema=schema.__name__,
-            errors=error.error_count(),
-            note="Grok's answer does not fit the schema; it was evicted and the request is "
-            "asked again next pass (paid again). If this repeats, the prompt or schema is wrong",
-        )
+        """An answer (paid for) that does not fit ``schema``. The FIRST time per cache key per
+        process both cache entries it may sit under are evicted, so the next pass asks once more
+        (a one-off malformed answer). The second time the answer is KEPT in the cache as evidence
+        (a re-read costs nothing, a re-ask is paid again) and stays out of the record because the
+        caller raises; ONE actionable ``structured_invalid`` error names the kind and schema.
+        """
+        with self._cache_lock:
+            first = cache_key not in self._structured_reasked
+            self._structured_reasked.add(cache_key)
+            alert = not first and cache_key not in self._structured_alerted
+            if alert:
+                self._structured_alerted.add(cache_key)
+        if first:
+            cache.pop(cache_key, None)
+            cache.pop(self.cache_key_for(prompt, system_prompt, cache_type, 0.1), None)
+            logger.warning(
+                "Structured answer for %s (%s) does not fit the schema (%d errors); evicted, "
+                "asking once more",
+                schema.__name__,
+                cache_type,
+                error.error_count(),
+            )
+            return
+        if alert:
+            observe_error(
+                "grok",
+                "structured_invalid",
+                cache_type=cache_type,
+                schema=schema.__name__,
+                errors=error.error_count(),
+                note=f"{cache_type}: Grok's answer fits {schema.__name__} neither first time nor on "
+                "its one re-ask; the answer is kept cached as evidence, NOT used, and not asked "
+                "again this process. The prompt or the schema is wrong: fix it, then clear that "
+                "cache entry",
+            )
 
     def extract_structured(
         self,

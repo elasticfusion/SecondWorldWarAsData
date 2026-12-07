@@ -717,7 +717,7 @@ def read_pending_maps(
         return summary
     due = _due_maps(out, int(cfg.get("max_maps_per_run", DEFAULT_MAX_MAPS_PER_RUN)))
     pending, linker = Pending(), Linker(
-        out
+        out, grok_client=grok_client
     )  # one linker per run: indexes are read once
     for map_file, rec in due:
         summary["maps"] += 1

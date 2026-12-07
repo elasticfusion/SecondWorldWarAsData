@@ -1,5 +1,7 @@
 """P9: a stored geocode carries when/what/who (timestamp, query, OSM id + ODbL, Grok model + id)."""
 
+import json
+
 from unittest.mock import MagicMock
 
 from src.enrichment import places_grok_geocode as g
@@ -45,7 +47,7 @@ def test_osm_without_object_url_stores_no_invented_id():
 def test_grok_hit_records_model_and_request_id():
     client = MagicMock()
     client._get_model.return_value = "grok-x"
-    client.chat_completion.return_value = (
+    client.extract_json.return_value = json.loads(
         '{"found": true, "latitude": 50.7, "longitude": 6.0, "confidence": 0.9}'
     )
     result = g.geocode_place("Aachen", {}, client)
@@ -61,7 +63,7 @@ def test_grok_hit_records_model_and_request_id():
 
 def test_non_string_model_is_not_stored():
     client = MagicMock()  # _get_model returns a MagicMock, not a real model name
-    client.chat_completion.return_value = (
+    client.extract_json.return_value = json.loads(
         '{"found": true, "latitude": 1.0, "longitude": 2.0, "confidence": 0.9}'
     )
     place = {}
@@ -108,7 +110,7 @@ def test_grok_request_id_stored_only_when_the_client_has_one():
     client = MagicMock()
     client._get_model.return_value = "grok-x"
     client.request_id_for.return_value = "RID1"
-    client.chat_completion.return_value = (
+    client.extract_json.return_value = json.loads(
         '{"found": true, "latitude": 50.7, "longitude": 6.0, "confidence": 0.9}'
     )
     place = {}
@@ -123,7 +125,7 @@ def test_grok_request_id_stored_only_when_the_client_has_one():
 def test_default_model_name_is_not_stored():
     client = MagicMock()
     client._get_model.return_value = "default"
-    client.chat_completion.return_value = (
+    client.extract_json.return_value = json.loads(
         '{"found": true, "latitude": 1.0, "longitude": 2.0, "confidence": 0.9}'
     )
     place = {}

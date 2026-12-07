@@ -8563,13 +8563,13 @@ def _cache_batch_answers(batch_id: str) -> int:
     cache_dir.mkdir(parents=True, exist_ok=True)
     grok_client = GrokClient(cache_dir)
 
-    from src.utils.batch_api import strict_alignment
+    from src.utils.batch_api import requires_id_alignment
 
     mapped = _map_batch_results(
         submitted,
         ordered_results,
         batch_id,
-        strict=strict_alignment(_current_phase_script),
+        strict=requires_id_alignment(submitted, _current_phase_script),
     )
     populated = _populate_cache(grok_client, mapped.mapped, batch_id)
     _check_batch_answers(batch_id, submitted, mapped, populated)

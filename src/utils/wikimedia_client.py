@@ -17,8 +17,14 @@ Policy (polite AND fast):
 * A short wait (<= :data:`MAX_INLINE_WAIT_SECONDS`) is waited out in-process, by every thread that
   meets it, then the request proceeds; a longer one returns TRANSIENT (the caller defers the lookup
   to the next run).
-* 403 (block) backs the host off for :data:`BLOCK_BACKOFF_SECONDS`; 5xx and transport errors are
-  TRANSIENT.
+* 403 STOPS the run (owner decision Q18, 2026-12-07): Wikimedia answers 403 for a User-Agent
+  that does not name a contact, an IP block or a bot-policy breach, and none of them fixes itself
+  by waiting. :class:`WikimediaBlocked` (a ``grok_models.ServiceUnreachable``, so a BaseException no
+  ``except Exception`` can turn into "not found"; ``stop_cause.run_main`` exits EXIT_CONFIG and the
+  book is HELD for the operator, resumed with ``scripts/resume_book.py`` once the cause is fixed) is raised, one
+  ``OBSERV wikimedia.blocked status=error`` alert names the host, the User-Agent in use and what to
+  check, and every later call in the process raises before touching the network. 5xx and transport
+  errors are TRANSIENT.
 * Transient outcomes are counted. ``OBSERV wikimedia.transient status=warn`` names the CAUSE once per
   outage episode (and every 25th repeat) with the action to take; ``backoff_active`` is a symptom and
   only counted. :func:`summarize` emits one end-of-phase ``OBSERV wikimedia.summary``.
@@ -47,6 +53,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from src.utils.grok_models import ServiceUnreachable
 from src.utils.search_cache import TRANSIENT
 
 logger = logging.getLogger(__name__)
@@ -88,8 +95,6 @@ MAX_INLINE_WAIT_SECONDS = 15
 DEFAULT_BACKOFF_SECONDS = 60
 #: Ceiling on any stored back-off, so one hostile/buggy header cannot silence a host all run.
 MAX_BACKOFF_SECONDS = 900
-#: Back-off after a 403 (a Wikimedia block is host-wide, retrying at once only repeats it).
-BLOCK_BACKOFF_SECONDS = 60
 #: Bound on remembered deferred subjects (a long ECS task must not grow without limit).
 MAX_DEFERRED = 10_000
 #: Least time between two requests to one Wikimedia host, across all threads of the process
@@ -119,11 +124,20 @@ _ACTIONS = {
     "rate_limited": "Wikimedia is rate limiting this pipeline's egress IP; lookups are deferred to "
     "the next run. If this repeats every run, reduce request rate or contact Wikimedia",
     "backoff_active": "lookups skipped while a Wikimedia back-off is active; deferred to next run",
-    "blocked": "Wikimedia returned 403 (blocked); check the User-Agent/IP standing with Wikimedia",
     "http_error": "Wikimedia server errors; deferred to next run. Check status.wikimedia.org if persistent",
     "fetch_error": "network/timeout reaching Wikimedia from the task; check NAT/egress if persistent",
 }
 
+
+class WikimediaBlocked(ServiceUnreachable):
+    """Wikimedia answered HTTP 403: the run STOPS and a human is alerted (owner decision Q18). Not an
+    ``Exception`` (see ``grok_models.GrokModelUnavailable``): no fail-safe handler absorbs it as a
+    miss, a thread pool or ``gather`` hands it on, and ``stop_cause.run_main`` maps it to
+    EXIT_CONFIG: the book is HELD for the operator (``scripts/resume_book.py`` after the fix), not
+    retried on its own into the same 403."""
+
+
+_blocked: Dict[str, str] = {}  # {"reason": ...} once a 403 stopped this process
 _backoff_until: Dict[str, float] = {}  # host -> time.monotonic() deadline
 _transient_counts: Dict[Tuple[str, str], int] = (
     {}
@@ -168,7 +182,8 @@ def _retry_after_seconds(response: requests.Response) -> Optional[int]:
 def _transient(provider: str, subject: str, reason: str, **fields: Any) -> object:
     """Count a transient outcome and return TRANSIENT.
 
-    Actionable alerts only: the CAUSE (rate_limited / blocked / http_error / fetch_error) warns on
+    Actionable alerts only: the CAUSE (rate_limited / http_error / fetch_error; a 403 is not
+    transient, it stops the run: :func:`_stop_blocked`) warns on
     the first occurrence of each distinct (provider, reason, status-or-error) per outage episode and
     every 25th after, with the running count and what to do. ``backoff_active`` is only a symptom of
     an earlier cause, so it is counted (see :func:`summarize`) and never warns by itself.
@@ -230,7 +245,7 @@ def summarize(phase: str) -> Dict[str, int]:
         records_deferred=deferred,
         by_reason=by_reason or None,
         note=(
-            "lookups were rate limited/blocked; those records were left unstamped and are "
+            "lookups were rate limited or failed transiently; those records were left unstamped and are "
             "looked up again next run. See the wikimedia.transient warning for the cause"
             if total
             else ""
@@ -274,6 +289,7 @@ def reset_state() -> None:
     """Forget all recorded back-offs and deferred subjects (tests / a new process run)."""
     global _episode, _had_transient
     with _lock:
+        _blocked.clear()
         _backoff_until.clear()
         _deferred.clear()
         _transient_counts.clear()
@@ -283,7 +299,7 @@ def reset_state() -> None:
 
 def mark_transient(namespace: str, subject: str, reason: str) -> None:
     """Record that the ``namespace`` lookup for ``subject`` failed transiently. Debug only: the
-    actionable signal is the rate-limited/blocked warning from the client that caused it.
+    actionable signal is the rate-limited / http_error warning from the client that caused it.
     """
     with _lock:
         if len(_deferred) >= MAX_DEFERRED:
@@ -325,8 +341,54 @@ def _send(provider: str, endpoint: str, subject: str, request: Dict[str, Any]):
         return _transient(provider, subject, "fetch_error", error=type(e).__name__)
 
 
+def _raise_if_blocked() -> None:
+    """Raise :class:`WikimediaBlocked` (no network, no new alert) once a 403 stopped this process."""
+    with _lock:
+        reason = _blocked.get("reason")
+    if reason:
+        raise WikimediaBlocked(f"stopped earlier - {reason}")
+
+
+def _stop_blocked(resp, provider: str, subject: str, host: str) -> None:
+    """A 403: record the stop, alert once, raise :class:`WikimediaBlocked` (Q18). The alert names
+    the host, the User-Agent in use (``USER_AGENT`` / ``WIKIMEDIA_CONTACT``) and Wikimedia's own
+    reason (a short, whitespace-collapsed body excerpt) so the operator can tell which cause it is.
+    """
+    from src.utils.observe import observe_error
+
+    from src.utils.url_hygiene import scrub
+
+    # the body is Wikimedia's (or a proxy's) text: control/bidi characters out before it is alerted
+    excerpt = " ".join(scrub(str(getattr(resp, "text", "") or "")).split())[:160]
+    reason = f"HTTP 403 from {host} ({provider})"
+    with _lock:
+        first = "reason" not in _blocked
+        _blocked.setdefault("reason", reason)
+    if first:
+        observe_error(
+            "wikimedia",
+            "blocked",
+            provider=provider,
+            host=host,
+            http_status=403,
+            user_agent=USER_AGENT,
+            contact_set=bool(os.environ.get("WIKIMEDIA_CONTACT")),
+            subject=subject[:80] or None,
+            wikimedia_says=excerpt or None,
+            note="Wikimedia refused with HTTP 403 and every Wikimedia call in this run is stopped. "
+            "Check, in order: (1) the User-Agent above names a real contact: set WIKIMEDIA_CONTACT "
+            "(email or URL) per https://foundation.wikimedia.org/wiki/Policy:User-Agent_policy; "
+            "(2) the task's egress (NAT) IP is not blocked: look it up at "
+            "https://en.wikipedia.org/wiki/Special:BlockList or by loading the API from that IP; "
+            "(3) request rate / bot policy (https://www.mediawiki.org/wiki/API:Etiquette). "
+            "Then resume the book",
+        )
+    raise WikimediaBlocked(reason)
+
+
 def _classify(resp, provider: str, subject: str, host: str):
-    """Map a response to the return contract (TRANSIENT for rate limit / block / 5xx)."""
+    """Map a response to the return contract (TRANSIENT for rate limit / 5xx; a 403 raises
+    ``WikimediaBlocked``, the run stops)."""
     if resp is TRANSIENT:
         return resp
     status = resp.status_code
@@ -338,8 +400,7 @@ def _classify(resp, provider: str, subject: str, host: str):
             provider, subject, "rate_limited", http_status=status, backoff_s=wait
         )
     if status == 403:
-        _back_off(host, BLOCK_BACKOFF_SECONDS)
-        return _transient(provider, subject, "blocked", http_status=status)
+        _stop_blocked(resp, provider, subject, host)
     if status >= 500:
         return _transient(provider, subject, "http_error", http_status=status)
     _recovered()
@@ -425,10 +486,12 @@ def wikimedia_get(
 
     ``subject`` names what is being looked up (person/unit/place) for the OBSERV line only.
     ``session`` is for dependency injection (tests); production callers omit it.
-    Raises only what ``recorded_fetch`` raises for an unsafe host (``ValueError``).
+    Raises ``WikimediaBlocked`` (a run stop, see the module doc) on an HTTP 403, and again on every
+    later call; otherwise only what ``recorded_fetch`` raises for an unsafe host (``ValueError``).
     """
     from src.utils.fetch_provenance import TEXTUAL
 
+    _raise_if_blocked()
     host = urlparse(endpoint).hostname or endpoint
     if not _wait_if_short(host):
         return _transient(
@@ -483,7 +546,7 @@ _BAD_SUBJECT_STATUSES = (400, 414)
 
 
 def _non_200_outcome(provider: str, subject: str, status: int) -> Any:
-    """The answer for a non-200 that ``_classify`` let through (429/403/5xx are already TRANSIENT).
+    """The answer for a non-200 that ``_classify`` let through (429/5xx are already TRANSIENT, a 403 already raised ``WikimediaBlocked``).
     404/410 is a genuine miss (None). 400/414 is deterministic for the subject (malformed or too
     long): a definite miss (None, a counted warning naming the subject, so it is cached as not
     found and not retried every run). Anything else (401 auth, a refused redirect) is OUR
@@ -534,7 +597,8 @@ def wikimedia_json_or_transient(
     summary: str = "json",
 ) -> Any:
     """GET a MediaWiki API call (``format=json`` added) and return the JSON dict, ``TRANSIENT``
-    (rate limit / block / 5xx / network: the client already warned; also a transient MediaWiki
+    (rate limit / 5xx / network: the client already warned; a 403 raises ``WikimediaBlocked``, the run
+    stops; also a transient MediaWiki
     error body: ``maxlag``, ``ratelimited``, ``readonly``, ``internal_api_error_*``, which warns),
     or None (a real miss: 404/410, not JSON, or any other error body such as ``missingtitle``,
     a debug line only). ``summary`` labels the fetch-provenance record."""

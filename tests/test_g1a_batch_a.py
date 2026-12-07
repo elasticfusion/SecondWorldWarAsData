@@ -231,11 +231,10 @@ def test_forced_live_retries_are_capped_and_alerted(client):
 
 
 def test_unbound_kinds_need_id_alignment():
-    assert gc.GrokClient._has_unechoed_kind([("a", "translation")])
-    assert gc.GrokClient._has_unechoed_kind([("a", "events"), ("b", "language_detect")])
-    assert not gc.GrokClient._has_unechoed_kind(
-        [("a", "events"), ("b", "license_check")]
-    )
+    has_unechoed_kind = ba.has_unechoed_kind
+    assert has_unechoed_kind([("a", "translation")])
+    assert has_unechoed_kind([("a", "events"), ("b", "language_detect")])
+    assert not has_unechoed_kind([("a", "events"), ("b", "license_check")])
 
 
 # --- 1218: vision ------------------------------------------------------------------------------
@@ -300,13 +299,14 @@ def test_extract_structured_queues_under_the_key_the_batch_fills(client):
     assert req.request_id == client.cache_key_for("P", None, "places")
 
 
-def test_an_invalid_structured_answer_is_alerted_and_evicted(client):
+def test_an_invalid_structured_answer_is_evicted_once_without_an_alert(client):
+    # the first invalid answer is a re-ask (see tests/test_review_followups_*.py for the cap)
     key = client.cache_key_for("P", None, "places")
     client._get_cache("places")[key] = '{"n": "not a number"}'
     with mock.patch.object(gc, "observe_error") as err:
         with pytest.raises(Exception):
             client.extract_structured("P", Out, cache_type="places")
-    assert err.call_args.args[:2] == ("grok", "structured_invalid")
+    assert not err.called
     assert key not in client._get_cache("places")
 
 

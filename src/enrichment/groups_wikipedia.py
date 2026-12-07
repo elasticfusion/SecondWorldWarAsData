@@ -6,8 +6,9 @@ Searches Wikipedia for military unit articles, extracts images + metadata.
 import logging
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Tuple
 
+from src.grok_client import BatchModeCollecting
 from src.utils.clock import utc_today_iso
 from src.utils.observe import observe
 
@@ -112,19 +113,93 @@ def _fetch_license(filename: str) -> Optional[str]:
     return fetch_commons_license(filename)
 
 
-def enrich_group_from_wikipedia(group: dict) -> bool:
+def _vetted_result(
+    rec: dict,
+    name: str,
+    result: dict,
+    grok_client: Any = None,
+    years: Any = None,
+    vetted: Optional[dict] = None,
+) -> Tuple[dict, Any]:
+    """``(result, verdict)``: the article's lead image checked ONCE (Q14, src/enrichment/
+    portrait_check) against this unit and the years of its event mentions. A NO returns a copy of
+    ``result`` without the image (thrown away: not stored); YES / UNKNOWN keep it. An image the
+    record already lists is not asked about again. ``vetted`` is ``{image url: Verdict}`` from
+    ``prevet_group_image`` (the check done before any file lock); an image in it is not fetched or
+    asked about here. Without it, this fetches and asks (so never call it under a file lock).
+    May raise ``BatchModeCollecting`` (queued).
+    """
+    image = result.get("image")
+    if not image or image in _listed_images(rec):
+        return result, None
+    from src.enrichment import portrait_check as pc
+
+    verdict = (vetted or {}).get(image) or pc.vet_url(
+        image, name, pc.UNIT, rec, grok_client, years
+    )
+    if verdict.verdict == pc.NO:
+        return {k: v for k, v in result.items() if k != "image"}, verdict
+    return result, verdict
+
+
+def _listed_images(rec: dict) -> set:
+    return {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
+
+
+def prevet_group_image(
+    group: dict,
+    grok_client: Any = None,
+    years: Any = None,
+    result: Optional[dict] = None,
+) -> dict:
+    """The lead-image check for ``group``'s article, done BEFORE the record's file lock is taken
+    (the download and the Grok vision call must not run under it): ``{image url: Verdict}``, empty
+    when there is nothing to check. ``result`` is the article (``search_group_wikipedia`` when not
+    given: it is search-cached). Raises ``BatchModeCollecting`` when the check was queued.
+    """
+    name = str(group.get("group_name") or "")
+    if group.get("wikipedia_checked_at") or len(name) < 3:
+        return {}
+    if result is None:
+        result = search_group_wikipedia(name)
+    if not isinstance(result, dict) or not result.get("image"):
+        return {}  # no article, or a transient-lookup sentinel, or no image
+    _, verdict = _vetted_result(group, name, result, grok_client, years)
+    return {} if verdict is None else {result["image"]: verdict}
+
+
+def _add_vetted_image(rec: dict, result: dict, verdict: Any) -> None:
+    """Add the article's image (once) and carry the check's verdict on its record."""
+    from src.enrichment import portrait_check as pc
+    from src.enrichment._wikipedia_common import add_wikipedia_image
+
+    add_wikipedia_image(rec, result)
+    if verdict is None:
+        return
+    for entry in rec.get("images") or []:
+        if isinstance(entry, dict) and entry.get("url") == result.get("image"):
+            entry.update(pc.image_fields(verdict))
+            return
+
+
+def enrich_group_from_wikipedia(
+    group: dict,
+    grok_client: Any = None,
+    years: Any = None,
+    vetted: Optional[dict] = None,
+) -> bool:
     """Phase-2 in-place Wikipedia enrichment for a single group record.
 
     Reuses search_group_wikipedia (the single source of the Wikipedia HTTP code — we do
     NOT duplicate it) to set wikipedia_url + wikipedia_extract + images on the group
     record. wikipedia_checked_at is stamped even on a MISS so we never re-fetch, and the
     whole step is GATED on wikipedia_checked_at (idempotent across runs). Performs NO
-    file I/O — the caller (extractor) owns the native save path.
+    file I/O — the caller (extractor) owns the native save path. The lead image is checked by
+    Grok vision (``grok_client``; none: kept, flagged pending); a caller that holds a file lock
+    passes ``vetted`` (``prevet_group_image``, run before the lock) so nothing slow runs under it.
 
     Returns True if a Wikipedia hit was applied, else False.
     """
-
-    from src.enrichment._wikipedia_common import add_wikipedia_image
 
     # Gate: already checked (hit or miss) -> never re-fetch.
     if group.get("wikipedia_checked_at"):
@@ -151,9 +226,18 @@ def enrich_group_from_wikipedia(group: dict) -> bool:
         logger.debug("No Wikipedia extract for group %s", name)
         return changed
 
+    try:
+        result, verdict = _vetted_result(
+            group, name, result, grok_client, years, vetted
+        )
+    except BatchModeCollecting:
+        group.pop(
+            "wikipedia_checked_at", None
+        )  # the image check is queued: look again next run
+        return changed
     group["wikipedia_url"] = result["wikipedia_url"]
     group["wikipedia_extract"] = result["extract"][:500]
-    add_wikipedia_image(group, result)
+    _add_vetted_image(group, result, verdict)
     logger.debug("Wikipedia enriched group %s → %s", name, result["wikipedia_url"])
     return True
 
@@ -177,22 +261,32 @@ def _apply_group_grokipedia(group: dict, name: str) -> bool:
     return False
 
 
-def _apply_group_wikipedia(rec, result):
-    """Stamp wikipedia_checked_at always; fold in result fields when present."""
+def _apply_group_wikipedia(rec, result, vetted: Optional[dict] = None):
+    """Stamp wikipedia_checked_at always; fold in result fields when present (the lead image only
+    when the portrait check keeps it). Runs under the record's file lock: the image check was done
+    before it (``vetted``, from ``prevet_group_image``)."""
 
-    from src.enrichment._wikipedia_common import add_wikipedia_image
-
+    verdict = None
+    if result:
+        try:
+            result, verdict = _vetted_result(
+                rec, str(rec.get("group_name") or ""), result, vetted=vetted
+            )
+        except BatchModeCollecting:
+            return rec  # the image check is queued: nothing stamped, looked at again next run
     rec["wikipedia_checked_at"] = utc_today_iso()
     if result:
         rec["wikipedia_url"] = result["wikipedia_url"]
         rec["wikipedia_extract"] = result["extract"][:500]
-        add_wikipedia_image(rec, result)
+        _add_vetted_image(rec, result, verdict)
         rec["enrichment_status"] = "enriched"
     return rec
 
 
-def _enrich_one_group_file(f: Path) -> tuple[bool, bool]:
-    """Process one group file. Returns (did_lookup, enriched): see ``enrich_file``."""
+def _enrich_one_group_file(f: Path, grok_client: Any = None) -> tuple[bool, bool]:
+    """Process one group file. Returns (did_lookup, enriched): see ``enrich_file``. The lead image
+    is checked before the file lock is taken (``grok_client`` None: kept, flagged pending).
+    """
     from src.enrichment._wikipedia_common import enrich_file
     from src.utils.wikimedia_client import GROUPS
 
@@ -205,15 +299,23 @@ def _enrich_one_group_file(f: Path) -> tuple[bool, bool]:
         search=search_group_wikipedia,  # resolved at call time (tests patch it)
         apply=_apply_group_wikipedia,
         label="group",
+        prepare=lambda data, result: prevet_group_image(
+            data, grok_client, result=result
+        ),
     )
 
 
 def enrich_all_groups_wikipedia(
-    groups_dir: Path, max_items: Optional[int] = None
+    groups_dir: Path, max_items: Optional[int] = None, grok_client: Any = None
 ) -> int:
-    """Enrich people_groups entities with Wikipedia data. Returns count enriched."""
+    """Enrich people_groups entities with Wikipedia data. Returns count enriched. Pass the
+    pipeline's ``grok_client`` for the lead-image check (none: images kept, flagged pending).
+    """
     from src.enrichment._wikipedia_common import enrich_files
 
     return enrich_files(
-        groups_dir, _enrich_one_group_file, label="Groups", max_items=max_items
+        groups_dir,
+        lambda f: _enrich_one_group_file(f, grok_client),
+        label="Groups",
+        max_items=max_items,
     )

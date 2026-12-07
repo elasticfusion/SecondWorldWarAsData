@@ -285,8 +285,8 @@ class Linker:
     once and kept up to date as records are made); ``start_map`` resets the per-map counts.
     """
 
-    def __init__(self, out: Path, book: str = "") -> None:
-        self.out, self.book = out, book
+    def __init__(self, out: Path, book: str = "", grok_client: Any = None) -> None:
+        self.out, self.book, self.grok_client = out, book, grok_client
         self.places_dir = out / "places"
         self.groups_dir = out / "people_groups"
         self.dates_dir = out / "dates"
@@ -541,7 +541,12 @@ class Linker:
         # Only the name: a symbol's "friend" / "hostile" is relative to the map's maker (a German
         # Feindlage map plots the Allies as the enemy), so no side is written onto the record.
         try:
-            f = find_or_create_group({"group_name": label}, self.groups_dir, self.book)
+            f = find_or_create_group(
+                {"group_name": label},
+                self.groups_dir,
+                self.book,
+                grok_client=self.grok_client,
+            )
         except (ValueError, RuntimeError) as e:
             self._refused("group_not_created", e)
             return None

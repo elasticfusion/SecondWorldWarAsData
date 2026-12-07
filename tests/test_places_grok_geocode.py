@@ -10,13 +10,14 @@ import json
 import pytest
 from pathlib import Path
 
+from tests.geocode_fakes import ExtractJsonFromText
 from src.enrichment.places_grok_geocode import (
     GeocodeResult,
     geocode_places_dir,
 )
 
 
-class _FakeGrok:
+class _FakeGrok(ExtractJsonFromText):
     """Returns a scripted GeocodeResult per place name (as a JSON reply)."""
 
     def __init__(self, answers):
@@ -221,7 +222,7 @@ def test_error_recorded_and_batch_continues(tmp_path: Path) -> None:
         {"PlaceID": "01HZZZZZZZZZZZZZZZZZZZZZ00", "current_name": "Metz Town"},
     )
 
-    class _Boom:
+    class _Boom(ExtractJsonFromText):
         def chat_completion(self, **_):
             raise RuntimeError("api down")
 
@@ -233,7 +234,7 @@ def test_error_recorded_and_batch_continues(tmp_path: Path) -> None:
     assert report.retriable == 2  # counted (and the OBSERV summary is status=warn)
 
 
-class _Scripted:
+class _Scripted(ExtractJsonFromText):
     """chat_completion answers from a list; records evictions."""
 
     def __init__(self, *replies):
@@ -254,7 +255,11 @@ def test_an_unreadable_reply_is_evicted_and_asked_once_more() -> None:
     good = '{"found": true, "latitude": 50.77, "longitude": 6.08, "confidence": 0.9}'
     client = _Scripted("I think it is near Aachen", good)
     result = ask_geocode(client, "p", "s", "grok")
-    assert result.found and result.latitude == 50.77 and client.evicted == ["places"]
+    assert (
+        result.found
+        and result.latitude == 50.77
+        and client.evicted == ["place_geocode"]
+    )
 
 
 def test_a_reply_unreadable_twice_is_left_retriable_not_not_found(tmp_path) -> None:
@@ -262,7 +267,9 @@ def test_a_reply_unreadable_twice_is_left_retriable_not_not_found(tmp_path) -> N
 
     client = _Scripted("no idea", '{"found": "maybe", "latitude": "north"}')
     result = ask_geocode(client, "p", "s", "grok")
-    assert result.unparsed and not result.found and client.evicted == ["places"] * 2
+    assert (
+        result.unparsed and not result.found and client.evicted == ["place_geocode"] * 2
+    )
     place: dict = {}
     from src.enrichment.places_grok_geocode import _non_geocoded_status
 
@@ -330,7 +337,7 @@ def test_grok_errors_do_not_look_like_a_nominatim_outage(tmp_path, monkeypatch):
     alerts = []
     monkeypatch.setattr(pg, "_alert_geocoder_down", alerts.append)
 
-    class _Boom:
+    class _Boom(ExtractJsonFromText):
         def chat_completion(self, **_):
             raise RuntimeError("bad request")
 
@@ -342,7 +349,7 @@ def test_a_batch_collect_is_not_a_geocode_error() -> None:
     from src.enrichment.places_grok_geocode import ask_geocode
     from src.grok_client import BatchModeCollecting
 
-    class _Collecting:
+    class _Collecting(ExtractJsonFromText):
         batch_mode = True
 
         def chat_completion(self, **_):

@@ -35,6 +35,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
+from src.utils.pool_abort import cancel_queued_on_abort
+
 logger = logging.getLogger(__name__)
 
 # Conservative built-in default used when config is absent/invalid. Small and
@@ -150,9 +152,12 @@ def prefetch_enrichment(
         workers,
     )
 
-    with ThreadPoolExecutor(
-        max_workers=workers, thread_name_prefix="bio-enrich"
-    ) as pool:
+    with (
+        ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="bio-enrich"
+        ) as pool,
+        cancel_queued_on_abort(pool),
+    ):
         futures = {
             pool.submit(_fetch_one, person, grok_client, enrich_fn): person
             for person in targets

@@ -72,6 +72,15 @@ REQUEST_BOUND = frozenset(
         "external_maps_verification",
         "nara_scan_vision",  # a NARA scan page against its citation (src/enrichment/nara_vision)
         "photo_relevance_vision",  # a web photo against its entity (src/enrichment/web_photos)
+        # a person's portrait against the person it is filed for. Vision kind, like the two above:
+        # the caller must use extract_json_with_image / extract_json_with_image_base64 with
+        # cache_type="portrait_check" and ask for a JSON OBJECT (an array cannot echo the id).
+        # RequestID only (the client stamps no BookID on a request-bound kind, only on DOC_BOUND).
+        "portrait_check",
+        # a place's coordinates (src/enrichment/places_grok_geocode.ask_geocode, owner Q7
+        # 2026-12-07): read through extract_json; the answer is about a place name, shared across
+        # books, so its cache key stays book-free and it carries the RequestID alone.
+        "place_geocode",
     }
 )
 DOC_BOUND = frozenset({"in_doc_map_vision", "map_features_legend", "map_features_tile"})

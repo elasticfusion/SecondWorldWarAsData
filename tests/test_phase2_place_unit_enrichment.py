@@ -64,12 +64,18 @@ def test_a_unit_written_by_the_batch_path_is_looked_up(tmp_path):
         },
     )
 
-    def wiki(group):
+    def wiki(group, *a, **k):
         group["wikipedia_checked_at"] = "2026-11-14"
         group["wikipedia_url"] = "https://en.wikipedia.org/wiki/1st_Infantry_Division"
 
-    with mock.patch(
-        "src.enrichment.groups_wikipedia.enrich_group_from_wikipedia", side_effect=wiki
+    with (
+        mock.patch(
+            "src.enrichment.groups_wikipedia.enrich_group_from_wikipedia",
+            side_effect=wiki,
+        ),
+        mock.patch(
+            "src.enrichment.groups_wikipedia.prevet_group_image", return_value={}
+        ),
     ):
         bp._enrich_group_record(f)
     assert json.loads(f.read_text())["wikipedia_url"].endswith("Division")
@@ -82,9 +88,14 @@ def test_a_failed_lookup_never_fails_extraction(tmp_path, caplog):
         {"GroupID": "01HZZZZZZZZZZZZZZZZZZZZZG1", "group_name": "X Corps"},
     )
     before = f.read_text()
-    with mock.patch(
-        "src.enrichment.groups_wikipedia.enrich_group_from_wikipedia",
-        side_effect=RuntimeError("boom"),
+    with (
+        mock.patch(
+            "src.enrichment.groups_wikipedia.enrich_group_from_wikipedia",
+            side_effect=RuntimeError("boom"),
+        ),
+        mock.patch(
+            "src.enrichment.groups_wikipedia.prevet_group_image", return_value={}
+        ),
     ):
         bp._enrich_group_record(f)
     assert f.read_text() == before
@@ -95,7 +106,7 @@ def test_the_batch_path_wires_the_hooks():
     import inspect
 
     src = inspect.getsource(bp._places_spec) + inspect.getsource(bp._people_groups_spec)
-    assert "_enrich_place_record" in src and "_enrich_group_record" in src
+    assert "_enrich_place_record" in src and "_group_enricher" in src
 
 
 # --- units: WWII pages only ---------------------------------------------------------------------

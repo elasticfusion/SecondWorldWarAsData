@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from tests.geocode_fakes import ExtractJsonFromText
 from src.enrichment.elevation_verify import check_designation
 from src.enrichment.hill_geocode import (
     elevation_of,
@@ -65,7 +66,7 @@ def test_check_gross_mismatch_flagged(tmp_path: Path) -> None:
 
 
 def test_check_unavailable_when_api_fails(tmp_path: Path) -> None:
-    class _Boom:
+    class _Boom(ExtractJsonFromText):
         def request(self, *a, **_):
             raise RuntimeError("down")
 
@@ -77,7 +78,7 @@ def test_check_unavailable_when_api_fails(tmp_path: Path) -> None:
 # --- end-to-end hill geocoder -------------------------------------------
 
 
-class _FakeGrok:
+class _FakeGrok(ExtractJsonFromText):
     def __init__(self, reply: GeocodeResult):
         self._reply = reply
 
@@ -126,7 +127,7 @@ def test_hill_geocoder_rejects_wrong_location(tmp_path: Path) -> None:
 
 
 def test_hill_geocoder_unverified_capped(tmp_path: Path) -> None:
-    class _Boom:
+    class _Boom(ExtractJsonFromText):
         def request(self, *a, **_):
             raise RuntimeError("down")
 
