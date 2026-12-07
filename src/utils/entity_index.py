@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.schemas import ULID_CHARS
+from src.schemas import ULID_BODY
 from src.utils.aws_clients import is_s3_not_found
 
 logger = logging.getLogger(__name__)
@@ -32,8 +32,21 @@ _SKIP_FILES = frozenset(
     ]
 )
 
-# ULID pattern: 8+ chars from the ULID alphabet at end of stem
-_ULID_SUFFIX = re.compile(rf"_({ULID_CHARS}{{8,26}})$")
+# A full 26-char ULID at the end of the stem (a truncated id is NOT an entity id: the record is
+# read instead). ``(?![\s\S])`` not ``$``: see src.schemas.ULID_PATTERN.
+_ULID_SUFFIX = re.compile(rf"_({ULID_BODY})(?![\s\S])")
+
+
+# the 8-character id tail new files carry (``entity_id_suffix``): part of the file name, never of
+# the entity's name
+_ID_TAIL8 = re.compile(r"_[0-9A-HJKMNP-TV-Z]{8}(?![\s\S])")
+
+
+def strip_id_tail(stem: str) -> str:
+    """A file stem without its entity-id tail (the full 26-character ULID or the 8-character
+    ``entity_id_suffix``): ``Aachen_01HZABCD`` -> ``Aachen``."""
+    stem = _ULID_SUFFIX.sub("", stem)
+    return _ID_TAIL8.sub("", stem)
 
 
 def _parse_filename(stem: str) -> tuple[str, Optional[str]]:
@@ -41,13 +54,14 @@ def _parse_filename(stem: str) -> tuple[str, Optional[str]]:
 
     Handles two patterns:
       'dwight d. eisenhower'          → ('dwight d. eisenhower', None)
-      '105mm_Field_Gun_01KPST7X'      → ('105mm Field Gun', '01KPST7X')
+      '105mm_Field_Gun_<26-char ULID>' → ('105mm Field Gun', '<ULID>')
     """
     match = _ULID_SUFFIX.search(stem)
     if match:
         name = stem[: match.start()].replace("_", " ").strip()
         return name, match.group(1)
-    return stem.replace("_", " ").strip(), None
+    # an 8-character id tail is no id (the id is read from the file) and no part of the name
+    return strip_id_tail(stem).replace("_", " ").strip(), None
 
 
 def build_name_index(
@@ -225,12 +239,12 @@ def _build_from_index_json(
         stem = Path(filename).stem
         _, file_id = _parse_filename(stem)
         if file_id:
-            index[name.lower()] = file_id
+            index.setdefault(name.lower(), file_id)
         else:
             # ID not in filename — must read the file
             entity_id = _id_of(_read_json(entity_dir / filename, failed), id_field)
             if entity_id:
-                index[name.lower()] = entity_id
+                index.setdefault(name.lower(), entity_id)
     _say_failures(str(entity_dir), failed)
 
     logger.debug(
@@ -244,12 +258,12 @@ def _build_from_filenames(entity_dir: Path, id_field: str) -> Dict[str, str]:
     index: Dict[str, str] = {}
     needs_read = []
 
-    for f in entity_dir.glob("*.json"):
+    for f in sorted(entity_dir.glob("*.json")):
         if f.name in _SKIP_FILES:
             continue
         name, file_id = _parse_filename(f.stem)
         if file_id:
-            index[name.lower()] = file_id
+            index.setdefault(name.lower(), file_id)
         else:
             needs_read.append((name, f))
 
@@ -258,7 +272,7 @@ def _build_from_filenames(entity_dir: Path, id_field: str) -> Dict[str, str]:
     for name, f in needs_read:
         entity_id = _id_of(_read_json(f, failed), id_field)
         if entity_id:
-            index[name.lower()] = entity_id
+            index.setdefault(name.lower(), entity_id)
     _say_failures(str(entity_dir), failed)
 
     logger.debug(
@@ -319,7 +333,7 @@ def _build_from_s3_index_json(
         stem = Path(filename).stem
         _, file_id = _parse_filename(stem)
         if file_id:
-            index[name.lower()] = file_id
+            index.setdefault(name.lower(), file_id)
         else:
             needs_read.append((name, f"{prefix}{filename}"))
 
@@ -347,7 +361,7 @@ def _read_s3_ids(
             failed.append(f"{key.rsplit('/', 1)[-1]}:{type(e).__name__}")
             continue
         if entity_id:
-            index[name.lower()] = entity_id
+            index.setdefault(name.lower(), entity_id)
     _say_failures(f"s3://{bucket}/{prefix}", failed)
 
 
@@ -369,7 +383,7 @@ def _build_from_s3_listing(
             stem = Path(filename).stem
             name, file_id = _parse_filename(stem)
             if file_id:
-                index[name.lower()] = file_id
+                index.setdefault(name.lower(), file_id)
             else:
                 needs_read.append((name, key))
 

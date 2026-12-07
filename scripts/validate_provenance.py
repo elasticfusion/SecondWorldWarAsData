@@ -609,12 +609,12 @@ def check_bib_source(f: Findings, where: str, rec: Dict[str, Any]) -> None:
     license_ = str(rec.get("license") or "").strip()
     if not license_:
         f.add(HARD, "P3-R1", where, "no license")
-    elif license_ == "unknown":
+    elif license_.casefold() == "unknown":
         f.add(WARN, "P3-R1", where, "license unknown")
     if not rec.get("copyright_status"):
         f.add(WARN, "P3-R1", where, "no copyright_status")
     ref = str(rec.get("archive_reference_number") or "").strip()
-    if (not ref or ref == "None") and is_nara_source(rec):
+    if (not ref or ref.casefold() in ("none", "null")) and is_nara_source(rec):
         f.add(WARN, "P3-R1", where, "NARA source without an archive_reference_number")
 
 

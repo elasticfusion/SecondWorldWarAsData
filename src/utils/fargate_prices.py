@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, Optional, Tuple
 
+from src.utils.clock import utc_now
+
 SPOT_WINDOW_DAYS = 7
 DEFAULT_MAX_AGE_DAYS = 3
 MIN_SPOT_RATIO = 0.2
@@ -168,7 +170,9 @@ def on_demand_rates(pricing: Any, region: str) -> Tuple[float, float]:
 def refresh(ce: Any, pricing: Any, table: Any, region: str) -> Rates:
     """Fetch both rate sets and store them. Raises on any failure (the caller alerts); the last
     good item is left in place."""
-    spot_vcpu, spot_gb = spot_rates_from_ce(ce, region, date.today())
+    spot_vcpu, spot_gb = spot_rates_from_ce(
+        ce, region, utc_now().date()
+    )  # UTC, not the host's local day
     od_vcpu, od_gb = on_demand_rates(pricing, region)
     rates = Rates(spot_vcpu, spot_gb, od_vcpu, od_gb, int(time.time()))
     if not rates.sane():

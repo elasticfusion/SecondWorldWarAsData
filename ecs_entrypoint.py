@@ -8262,10 +8262,16 @@ def _populate_cache(grok_client, mapped: dict, batch_id: str) -> int:
 
 
 def _map_batch_results_by_index(submitted, ordered_results, batch_id="", strict=False):
+    """The answers only: ``_map_batch_results(...).mapped`` ({cache_type: {our_id: content}})."""
+    return _map_batch_results(submitted, ordered_results, batch_id, strict).mapped
+
+
+def _map_batch_results(submitted, ordered_results, batch_id="", strict=False):
     """Map batch results to OUR cache keys by POSITION (the xAI results API does not
     echo our custom_id — only a server batch_request_id). ``submitted`` is the
     submission-ordered list of (our_request_id, cache_type); ``ordered_results`` is
-    the API-ordered list of BatchResult. Returns {cache_type: {our_id: cleaned_content}}.
+    the API-ordered list of BatchResult. Returns ``MappedResults`` (``mapped`` =
+    {cache_type: {our_id: cleaned_content}}, plus ``failed_ids`` and ``count_mismatch``).
 
     Delegates to the SHARED positional mapper (src.utils.batch_api.map_results_positionally) so this
     retrieve-only path carries the SAME safety as the realtime grok_client path — in particular the
@@ -8295,13 +8301,58 @@ def _map_batch_results_by_index(submitted, ordered_results, batch_id="", strict=
             ),
         )
 
-    result = map_results_positionally(
+    return map_results_positionally(
         submitted,
         ordered_results,
         batch_id=batch_id,
         on_desync=_on_desync,
     )
-    return result.mapped
+
+
+class BatchAnswersNotMapped(RuntimeError):
+    """A retrieved (paid) batch whose answers could not be put in the cache: the run must not
+    resume, or it would ask Grok the same requests again."""
+
+
+def _check_batch_answers(batch_id, submitted, mapped, populated) -> None:
+    """Alert (``observe_error``) when the retrieved batch's answers did not all reach the cache,
+    and raise ``BatchAnswersNotMapped`` when NONE can be used (nothing submitted on record, a
+    count mismatch, or nothing stored): resuming then re-asks every request (double spend).
+    Some per-request failures (a truncated or empty answer) alert but let the resume re-ask just
+    those."""
+    expected = len(submitted)
+    if expected == 0:
+        why = "no submitted request ids are on record for it (metrics missing or empty)"
+    elif mapped.count_mismatch:
+        why = "its result count differs from what was submitted"
+    elif populated == 0:
+        why = "none of its answers was stored (cache disabled, or every answer failed)"
+    elif populated < expected:
+        observe_error(
+            "batch",
+            "answers_partly_cached",
+            batch=batch_id,
+            submitted=expected,
+            cached=populated,
+            failed=len(mapped.failed_ids),
+            note="Some answers of the retrieved batch were not cached (failed, truncated or "
+            "empty): the resumed run asks just those again (paid). See the result_unmapped / "
+            "batch_result_failed lines for the cause",
+        )
+        return
+    else:
+        return
+    observe_error(
+        "batch",
+        "answers_not_cached",
+        batch=batch_id,
+        submitted=expected,
+        cached=populated,
+        note=f"The retrieved batch was NOT marked retrieved: {why}. Resuming would ask Grok "
+        "for every request again (paid twice). Check the batch's metrics file (submitted_request_ids) "
+        "and its results at xAI, fix the cause, then re-queue the batch job as ready",
+    )
+    raise BatchAnswersNotMapped(f"batch {batch_id}: {why}")
 
 
 def _resumes_rounds(phase_script: str) -> bool:
@@ -8514,13 +8565,15 @@ def _cache_batch_answers(batch_id: str) -> int:
 
     from src.utils.batch_api import strict_alignment
 
-    mapped = _map_batch_results_by_index(
+    mapped = _map_batch_results(
         submitted,
         ordered_results,
         batch_id,
         strict=strict_alignment(_current_phase_script),
     )
-    return _populate_cache(grok_client, mapped, batch_id)
+    populated = _populate_cache(grok_client, mapped.mapped, batch_id)
+    _check_batch_answers(batch_id, submitted, mapped, populated)
+    return populated
 
 
 def run_retrieve_only(phase_script: str, extra_args: list, batch_id: str) -> None:
@@ -8624,6 +8677,19 @@ def _retrieve_job(batch_id: str) -> Any:
     return job
 
 
+def _answers_cached(batch_id: str) -> bool:
+    """Cache the batch's answers; False (the job marked ``failed``, already alerted) when none
+    could be used - the batch is then NOT marked retrieved and no run resumes on it."""
+    from src.utils.job_queue import update_job_status
+
+    try:
+        _cache_batch_answers(batch_id)
+    except BatchAnswersNotMapped:
+        update_job_status(batch_id, "failed")
+        return False
+    return True
+
+
 def _load_retrieved_answers(phase_script: str, batch_id: str) -> bool:
     """Put the batch's answers in the cache and download the inputs. Phase 3: the answers first
     (free, no lock, only the metrics), then the lock, THEN the inputs - a resumed run must not
@@ -8634,7 +8700,8 @@ def _load_retrieved_answers(phase_script: str, batch_id: str) -> bool:
 
     if "phase3" in phase_script:
         _download_s3_prefix(_s3_client(), "output/metrics/")
-        _cache_batch_answers(batch_id)
+        if not _answers_cached(batch_id):
+            return False
         update_job_status(batch_id, "retrieved")
         _current_resume_batch = batch_id
         if not _begin_phase3_resume(phase_script):
@@ -8648,7 +8715,8 @@ def _load_retrieved_answers(phase_script: str, batch_id: str) -> bool:
     _download_inputs(phase_script)
     # Download metrics so cache_type mapping is available for result classification
     _download_s3_prefix(_s3_client(), "output/metrics/")
-    _cache_batch_answers(batch_id)
+    if not _answers_cached(batch_id):
+        return False
     if _resumes_rounds(phase_script):
         # the answers are in the (shared) cache: the job is retrieved NOW, not after the resumed
         # run - that run can take several 90-min rounds, past the poller's retrieve claim, and a

@@ -6,10 +6,10 @@ shoulder-sleeve insignia / patch. Fail-closed: no vision client, a vision error,
 or no confirmed patch -> store nothing (null-over-fake).
 
 Flow:
-  1. For each candidate URL, ask Grok vision "is this a unit patch for {unit}?".
-  2. For vision-confirmed candidates, download the bytes + measure dimensions.
-  3. Keep the LARGEST (width*height) confirmed patch; store its master via
-     artifact_store; return a ``unit_patch`` record for the group.
+  1. Download every candidate IMAGE URL (SSRF-vetted) and measure it (no paid call).
+  2. Ask Grok vision "is this a unit patch for {unit}?" on the bytes, largest first, and stop
+     at the first confirmed one (= the largest confirmed).
+  3. Store its master via artifact_store; return a ``unit_patch`` record for the group.
 """
 
 from __future__ import annotations
@@ -32,7 +32,8 @@ _MAX_BYTES = 15 * 1024 * 1024  # 15 MB cap per candidate image
 # Strict decoded-pixel cap (defuse image/decompression bombs: a few-KB file can
 # decode to billions of pixels). ~50 MP is far above any real unit patch.
 _MAX_PIXELS = 50_000_000
-# Most candidates downloaded (each a paid vision call when it is a readable image) per unit.
+# Most candidates downloaded per unit (at most one paid vision call is spent per readable image,
+# largest first, stopping at the first confirmed).
 _MAX_CANDIDATES = 6
 # What vision looked at: the prepared (resized/re-encoded) derivative of the STORED bytes.
 VISION_INPUT = "prepared_from_stored"
@@ -224,19 +225,10 @@ def _fetch_and_measure(url: str) -> Optional[tuple]:
     return (data, dims, fetched_at) if dims else None
 
 
-def _evaluate_patch_candidate(
-    cand: Dict[str, str],
-    unit_name: str,
-    nationality: str,
-    grok_client: Any,
-    seen: set,
-) -> Optional[Dict[str, Any]]:
-    """SSRF-gate, download ONCE, measure, then vision-confirm those same bytes (one candidate).
-
-    Order: _safe_url -> _download -> _dimensions -> _vision_is_patch(bytes). The bytes that
-    vision verified are the bytes stored (the vision call carries them base64; nothing is fetched
-    a second time). Mutates `seen` for dedup. Returns {url,title,page_url,data,width,height,area,
-    fetched_at,vision} or None to skip."""
+def _fetch_patch_candidate(cand: Dict[str, str], seen: set) -> Optional[Dict[str, Any]]:
+    """SSRF-gate, download ONCE and measure one candidate (no paid call). Mutates `seen` for
+    dedup. Returns {url,title,page_url,data,width,height,area,fetched_at} or None to skip.
+    """
     raw = (cand or {}).get("url", "")
     if not raw:
         return None
@@ -250,21 +242,38 @@ def _evaluate_patch_candidate(
     if got is None:
         return None
     data, dims, fetched_at = got
-    vision = _vision_is_patch(data, unit_name, nationality, grok_client)
-    if not vision:
-        return None
-    area = dims[0] * dims[1]
     return {
         "url": url,
         "title": (cand or {}).get("title", ""),
         "page_url": _clean_page_url((cand or {}).get("page_url")),
         "fetched_at": fetched_at,
-        "vision": vision,
         "data": data,
         "width": dims[0],
         "height": dims[1],
-        "area": area,
+        "area": dims[0] * dims[1],
     }
+
+
+def _evaluate_patch_candidate(
+    cand: Dict[str, str],
+    unit_name: str,
+    nationality: str,
+    grok_client: Any,
+    seen: set,
+) -> Optional[Dict[str, Any]]:
+    """SSRF-gate, download ONCE, measure, then vision-confirm those same bytes (one candidate).
+
+    Order: _safe_url -> _download -> _dimensions -> _vision_is_patch(bytes). The bytes that
+    vision verified are the bytes stored (the vision call carries them base64; nothing is fetched
+    a second time). Mutates `seen` for dedup. Returns {url,title,page_url,data,width,height,area,
+    fetched_at,vision} or None to skip."""
+    fetched = _fetch_patch_candidate(cand, seen)
+    if fetched is None:
+        return None
+    vision = _vision_is_patch(fetched["data"], unit_name, nationality, grok_client)
+    if not vision:
+        return None
+    return {**fetched, "vision": vision}
 
 
 def _select_best_patch(
@@ -273,26 +282,36 @@ def _select_best_patch(
     nationality: str,
     grok_client: Any,
 ) -> Optional[Dict[str, Any]]:
-    """Pick the highest-resolution VISION-CONFIRMED patch among candidates. SSRF-gates each URL
-    (clean + public-resolving host) BEFORE any fetch/vision call, dedups, and skips bytes that
-    aren't a readable/safe image. Returns the winning ``_evaluate_patch_candidate`` entry (without ``area``) or None.
-    """
-    best: Optional[Dict[str, Any]] = None
-    best_area = -1
+    """The highest-resolution VISION-CONFIRMED patch among candidates, paying for as few vision
+    calls as possible: every candidate is SSRF-gated, downloaded and measured first (free), then
+    the decodable ones go to vision LARGEST FIRST and the first confirmed one wins (it is the
+    largest confirmed). Returns the winning entry (without ``area``) or None."""
+    fetched: List[Dict[str, Any]] = []
     seen: set = set()
     for cand in candidates:
-        if len(seen) >= _MAX_CANDIDATES:  # bound downloads + paid vision calls per unit
+        if len(seen) >= _MAX_CANDIDATES:  # bound downloads per unit
             break
-        evaluated = _evaluate_patch_candidate(
-            cand, unit_name, nationality, grok_client, seen
+        got = _fetch_patch_candidate(cand, seen)
+        if got is not None:
+            fetched.append(got)
+    if not fetched:
+        observe_warn_counted(
+            "unit_patch",
+            "no_decodable_candidate",
+            key=(unit_name,),
+            unit=unit_name[:80],
+            candidates=len(candidates),
+            note="None of a unit's patch image candidates could be downloaded as a readable "
+            "image (blocked host, non-200, too large or not an image), so no vision call was "
+            "made and no patch stored. If this is common, check the image search results "
+            "(url must be an image file) and the download errors in the DEBUG log",
         )
-        if evaluated is None:
-            continue
-        area = evaluated["area"]
-        if area > best_area:
-            best_area = area
-            best = {k: v for k, v in evaluated.items() if k != "area"}
-    return best
+        return None
+    for item in sorted(fetched, key=lambda c: c["area"], reverse=True):
+        vision = _vision_is_patch(item["data"], unit_name, nationality, grok_client)
+        if vision:
+            return {k: v for k, v in {**item, "vision": vision}.items() if k != "area"}
+    return None
 
 
 def acquire_unit_patch(
@@ -318,7 +337,15 @@ def acquire_unit_patch(
         # No synced local store root (e.g. the S3-storage-based SQS worker). Writing
         # a master to ./artifacts there would NEVER sync -> a durable dangling
         # pointer. Skip rather than lie. (M1: give the worker an S3-backed store.)
-        logger.debug("unit patch skipped: no synced artifact root (output_root=None)")
+        observe_warn_counted(
+            "unit_patch",
+            "no_output_root",
+            key=("output_root_none",),
+            note="Unit patches are skipped in this process: it has no synced artifact root "
+            "(output_root=None, e.g. the S3-storage SQS worker), so no unit gets a patch. Give "
+            "the worker an S3-backed artifact store, or run unit-patch acquisition where "
+            "output_root is set",
+        )
         return None
 
     best = _select_best_patch(candidates, unit_name, nationality, grok_client)

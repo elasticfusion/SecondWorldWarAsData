@@ -731,12 +731,43 @@ def stream_capped(
     off the socket, pre-decode) and a wall-clock deadline. ``why`` is ``ok``, ``too_large``,
     ``compressed_too_large`` or ``too_slow``; the body read so far is returned in every case.
     """
+    import threading
     import time
 
     chunks: list = []
     size = 0
     raw = getattr(resp, "raw", None)
-    ends = time.monotonic() + (deadline_s or body_deadline_s(max_bytes))
+    limit = deadline_s or body_deadline_s(max_bytes)
+    ends = time.monotonic() + limit
+    # a host that drips one byte at a time keeps each read inside its own timeout: the watchdog
+    # closes the response at the deadline, which ends the blocked read (the loop then sees the
+    # deadline passed). One short-lived timer per body read.
+    watchdog = threading.Timer(limit, _close_quietly, args=(resp,))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        return _stream_chunks(resp, raw, max_bytes, ends, chunks, size)
+    except (
+        Exception
+    ):  # noqa: BLE001 - a read ended by the watchdog (or the host): what arrived
+        if time.monotonic() > ends:
+            return b"".join(chunks), "too_slow"
+        raise
+    finally:
+        watchdog.cancel()
+
+
+def _close_quietly(resp) -> None:
+    try:
+        resp.close()
+    except Exception:  # noqa: BLE001 - closing a response that is already gone
+        pass
+
+
+def _stream_chunks(resp, raw, max_bytes: int, ends: float, chunks: list, size: int):
+    """The capped read loop of ``stream_capped``."""
+    import time
+
     for chunk in resp.iter_content(8192):
         chunks.append(chunk)
         size += len(chunk)
@@ -752,6 +783,9 @@ def stream_capped(
             return b"".join(chunks), "too_large"
         if time.monotonic() > ends:
             return b"".join(chunks), "too_slow"
+    # a stream the watchdog closed ends quietly: past the deadline it is NOT a whole body
+    if time.monotonic() > ends:
+        return b"".join(chunks), "too_slow"
     return b"".join(chunks), "ok"
 
 

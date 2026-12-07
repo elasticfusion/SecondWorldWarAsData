@@ -15,6 +15,7 @@ from src.utils.search_cache import TRANSIENT as _TRANSIENT  # an outage, not a m
 from src.utils.observe import (
     observe,
     observe_anomaly,
+    observe_error,
     observe_info,
     observe_warn_counted,
 )
@@ -998,7 +999,13 @@ def enrich_all_places(
 ) -> int:
     """Enrich all places. Returns count enriched."""
     if not places_dir.exists():
-        logger.error("Directory not found: %s", places_dir)
+        observe_error(
+            "places",
+            "enrich_dir_missing",
+            note="the places directory does not exist, so NO place was enriched; check that "
+            "Phase 2 wrote places and that the step is pointed at the right book/output path",
+            directory=str(places_dir)[:200],
+        )
         return 0
 
     files = [f for f in places_dir.glob("*.json") if f.name not in SKIP_FILES]

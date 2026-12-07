@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -81,17 +82,27 @@ def _summary(entry: Dict[str, Any], source: str) -> str:
     return f"{source} copy for bibliography record: {what}"
 
 
-# naId -> its catalog reply, for this process
+# naId -> its catalog reply, for this RUN (``reset_memo``: the resolver calls it when a run starts,
+# so a warm process never serves a stale scan list or verdict)
 _LOOKED_UP: Dict[str, Dict[str, Any]] = {}
 # (naId, citation, scan-list fingerprint) -> vision verdict, for this process
 _VISION: Dict[tuple, Dict[str, Any]] = {}
-_MEMO_MAX = 256  # records remembered per process (oldest forgotten first)
+_MEMO_MAX = 256  # records remembered per run (oldest forgotten first)
+_MEMO_LOCK = threading.Lock()  # Phase 3 searches run in threads
+
+
+def reset_memo() -> None:
+    """Forget every remembered catalog reply and vision verdict (a new run starts)."""
+    with _MEMO_LOCK:
+        _LOOKED_UP.clear()
+        _VISION.clear()
 
 
 def _remember(memo: Dict[Any, Any], key: Any, value: Any) -> Any:
-    if key not in memo and len(memo) >= _MEMO_MAX:
-        memo.pop(next(iter(memo)))
-    memo[key] = value
+    with _MEMO_LOCK:
+        if key not in memo and len(memo) >= _MEMO_MAX:
+            memo.pop(next(iter(memo)))
+        memo[key] = value
     return value
 
 
@@ -101,12 +112,14 @@ def _looked_up(naid: str, api_key: str) -> Optional[Dict[str, Any]]:
     """
     from src.enrichment import acquisition_fetchers as af
 
-    if naid not in _LOOKED_UP:
-        found = af.nara_digital_objects(naid, api_key)
-        if found is None:
-            return None
-        _remember(_LOOKED_UP, naid, found)
-    return _LOOKED_UP[naid]
+    with _MEMO_LOCK:
+        known = _LOOKED_UP.get(naid)
+    if known is not None:
+        return known
+    found = af.nara_digital_objects(naid, api_key)
+    if found is None:
+        return None
+    return _remember(_LOOKED_UP, naid, found)
 
 
 def nara_download_details(
@@ -144,12 +157,16 @@ def _vision(naid, citation, found, details, grok_client) -> Dict[str, Any]:
     from src.enrichment import nara_vision
 
     key = (naid, citation, found.get("manifest_sha256"))
-    if key not in _VISION:
-        verdict = nara_vision.check_scans(
-            found["scans"], citation, details, grok_client
+    with _MEMO_LOCK:
+        known = _VISION.get(key)
+    if known is not None:
+        return known
+    verdict = nara_vision.check_scans(found["scans"], citation, details, grok_client)
+    if verdict.get("verdict") == nara_vision.UNCHECKED:
+        return (
+            verdict  # a failed / impossible check is not remembered: it is asked again
         )
-        _remember(_VISION, key, verdict)
-    return _VISION[key]
+    return _remember(_VISION, key, verdict)
 
 
 def _location(found: Dict[str, Any]) -> Dict[str, Any]:
@@ -194,6 +211,8 @@ def _existing(
     from src.utils.url_hygiene import clean_url
 
     clean = clean_url(url)
+    if not clean:  # an unusable URL must not equal a stored event with no endpoint
+        return None
     return next(
         (
             e
@@ -213,7 +232,9 @@ def queue_findings(
     config: Dict[str, Any],
     details: Optional[Dict[str, Any]] = None,
 ) -> Queued:
-    """Queue each ``(url, source)`` finding of one record for human review. Never raises.
+    """Queue each ``(url, source)`` finding of one record for human review. A store failure is
+    counted (``Queued.failed``), not raised; ``BatchModeCollecting`` (a request queued for the
+    batch, by design) propagates, as does an unexpected error of the queue.
 
     ``details``: metadata the finder read (Archive.org's PDF link and page count), kept on the find
     and applied to the record only if it is approved. Without a Grok client nothing is queued: a

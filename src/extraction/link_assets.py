@@ -33,13 +33,17 @@ logger = logging.getLogger(__name__)
 
 from src.utils.observe import observe, observe_info, observe_warn  # noqa: E402
 
-# [text](target) — ordinary markdown links. Images (![...]) are handled by the M2/M3 image path, so
+# [text](target) - ordinary markdown links. Images (![...]) are handled by the M2/M3 image path, so
 # exclude a leading '!' via a negative lookbehind. target stops at the first ')' or whitespace.
-_MD_LINK = re.compile(r"(?<!\!)\[([^\]]*)\]\(([^)\s]+)\)")
-# Bare HTML anchors that survive conversion: <a href="...">text</a>.
+# Every quantifier is bounded (untrusted text: an unclosed "[" must not scan quadratically), and the
+# text is scanned in SCAN_CAP pieces (parser._cap_scanned). Raw HTML anchors that survive
+# conversion use the same bounds as parser._HTML_ANCHOR_RE, but a quoted href may hold a space or
+# a line break so that a malformed target is REJECTED (has_url_junk), not cut short and repaired.
 _HTML_HREF = re.compile(
-    r"<a\s+[^>]*href=[\"']([^\"'>]+)[\"'][^>]*>(.*?)</a>", re.IGNORECASE | re.DOTALL
+    r"<a\s[^>]{0,500}?href=[\"']([^\"'>]{1,2000})[\"'][^>]{0,500}>(.{0,4000}?)</a>",
+    re.IGNORECASE | re.DOTALL,
 )
+_MD_LINK = re.compile(r"(?<!\!)\[([^\]]{0,500})\]\(([^)\s]{1,2000})\)")
 
 
 @dataclass
@@ -116,22 +120,30 @@ def extract_link_assets(content: str, base_url: str = "") -> List[LinkAsset]:
     resolved against ``base_url`` (the source document URL), deduped by resolved URL. Pure;
     fail-safe -> [] on any error."""
     out: List[LinkAsset] = []
+    seen: set = set()
     try:
-        seen: set = set()
         for text, target in _iter_raw_links(content):
-            resolved = _resolve_target(target, base_url)
-            if resolved is None:
-                continue
-            url, is_anchor = resolved
-            if url in seen:
-                continue
-            seen.add(url)
-            mt = "unsupported" if is_anchor else _recognize_media_type(url)
-            out.append(
-                LinkAsset(
-                    url=url, text=text.strip(), media_type=mt, is_anchor=is_anchor
+            try:  # one bad link must not drop the links after it
+                resolved = _resolve_target(target, base_url)
+                if resolved is None:
+                    continue
+                url, is_anchor = resolved
+                if url in seen:
+                    continue
+                seen.add(url)
+                mt = "unsupported" if is_anchor else _recognize_media_type(url)
+                out.append(
+                    LinkAsset(
+                        url=url, text=text.strip(), media_type=mt, is_anchor=is_anchor
+                    )
                 )
-            )
+            except Exception as e:  # noqa: BLE001
+                _link_failed(
+                    "extract_link",
+                    e,
+                    "one link could not be read and was skipped (the others were kept); code "
+                    "defect in extract_link_assets, fix it and re-run the link-asset step",
+                )
     except Exception as e:  # noqa: BLE001
         _link_failed(
             "extract",
@@ -144,11 +156,13 @@ def extract_link_assets(content: str, base_url: str = "") -> List[LinkAsset]:
 
 def _iter_raw_links(content: str):
     """Yield (text, target) for each markdown link and HTML anchor in ``content``."""
-    for m in _MD_LINK.finditer(content or ""):
-        yield m.group(1), m.group(2)
-    for m in _HTML_HREF.finditer(content or ""):
-        # group(1)=href, group(2)=inner text (strip any nested tags for a clean label)
-        yield re.sub(r"<[^>]+>", "", m.group(2)), m.group(1)
+    from src.parser import _cap_scanned
+
+    for piece in _cap_scanned(content or "", "link_assets"):
+        for m in _MD_LINK.finditer(piece):
+            yield m.group(1), m.group(2)
+        for m in _HTML_HREF.finditer(piece):
+            yield re.sub(r"<[^>]{0,2000}>", "", m.group(2)), m.group(1)
 
 
 def enqueue_doc_links(

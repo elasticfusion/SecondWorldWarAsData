@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 import requests
 from dotenv import load_dotenv
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -126,6 +126,15 @@ def _cache_routing_header(messages: list) -> Dict[str, str]:
         return {}
     digest = hashlib.sha256(str(first.get("content", "")).encode("utf-8")).hexdigest()
     return {"x-grok-conv-id": f"src-{digest[:32]}"}
+
+
+_CACHE_MISS: Any = object()  # "not cached" (a cached value can be any object)
+
+# unproven answers of one kind after which the warning escalates to an error (1539)
+IDENTITY_UNPROVEN_ERROR_AT = 100
+
+# most live (full-price) retries one results-envelope problem may cause (1217)
+FORCED_RETRY_CAP = 100
 
 
 @contextlib.contextmanager
@@ -608,6 +617,16 @@ class GrokClient:
 
             self._batch_collector = BatchCollector()
 
+    _stats_lock = (
+        threading.Lock()
+    )  # class-wide: counters are touched for an instant only
+
+    def _bump(self, counter: str) -> None:
+        """Count one event on a stats counter (workers run concurrently: ``+=`` alone loses
+        increments)."""
+        with GrokClient._stats_lock:
+            setattr(self, counter, getattr(self, counter) + 1)
+
     def _get_cache(self, cache_type: str = "default") -> "CacheBackend":
         """Get or create cache for specific type.
 
@@ -927,6 +946,34 @@ class GrokClient:
             "a live call",
         )
 
+    @staticmethod
+    def _new_batch_metrics(
+        batch_id: str,
+        batch_name: str,
+        count: int,
+        batch_state: Dict[str, Any],
+        submitted: "list[Tuple[str, str]]",
+        ordered: "list[Any]",
+    ) -> Any:
+        """The ``BatchMetrics`` of a submitted batch: what was submitted, which models served the
+        answers, and the API's own success/error counts."""
+        from src.utils.batch_api import BatchMetrics
+
+        served = Counter(br.model for br in ordered if getattr(br, "model", ""))
+        metrics = BatchMetrics(
+            batch_id=batch_id,
+            batch_name=batch_name,
+            total_requests=count,
+            poll_seconds=batch_state.get("_poll_seconds", 0.0),
+        )
+        metrics.submitted_request_ids = [[rid, ct] for rid, ct in submitted]
+        metrics.served_models = dict(served)
+        metrics.submitted_at = int(_time.time())
+        state = batch_state.get("state", {})
+        metrics.api_successes = state.get("num_success", 0)
+        metrics.api_errors = state.get("num_error", 0)
+        return metrics
+
     def submit_batch(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self, batch_name: str = "pipeline", max_wait_minutes: Optional[float] = None
     ) -> Optional[str]:
@@ -943,10 +990,6 @@ class GrokClient:
         unbatched, answer = self._answer_without_batch(batch_name)
         if unbatched:
             return answer
-
-        from src.utils.batch_api import (
-            BatchMetrics,
-        )
 
         # Write JSONL
         jsonl_path, count = self._write_batch_jsonl()
@@ -990,25 +1033,16 @@ class GrokClient:
             strict_alignment,
         )
 
-        strict = strict_alignment()
+        # a kind whose answer cannot echo an id of its own (translation, language_detect, vision,
+        # global lookups) is proven only by the id the batch returns with it: positional pairing
+        # is refused for any batch holding one, as for Phase 3
+        strict = strict_alignment() or self._has_unechoed_kind(submitted)
         ordered = align_by_request_id(
             submitted, ordered, batch_id=batch_id, strict=strict
         )
-        served = Counter(br.model for br in ordered if getattr(br, "model", ""))
-
-        # Build metrics
-        metrics = BatchMetrics(
-            batch_id=batch_id,
-            batch_name=batch_name,
-            total_requests=count,
-            poll_seconds=batch_state.get("_poll_seconds", 0.0),
+        metrics = self._new_batch_metrics(
+            batch_id, batch_name, count, batch_state, submitted, ordered
         )
-        metrics.submitted_request_ids = [[rid, ct] for rid, ct in submitted]
-        metrics.served_models = dict(served)
-        metrics.submitted_at = int(_time.time())
-        state = batch_state.get("state", {})
-        metrics.api_successes = state.get("num_success", 0)
-        metrics.api_errors = state.get("num_error", 0)
 
         failed_ids, count_mismatch = self._map_ordered_results(
             submitted, ordered, metrics, requests_by_id, batch_id
@@ -1037,6 +1071,36 @@ class GrokClient:
         self.batch_mode = False
 
         return batch_id
+
+    @staticmethod
+    def _has_unechoed_kind(submitted) -> bool:
+        """Whether a submitted kind is neither book-, request- nor document-bound (its answer
+        carries no echo of the request's identity)."""
+        bound = (
+            request_identity.BOOK_BOUND
+            | request_identity.REQUEST_BOUND
+            | request_identity.DOC_BOUND
+        )
+        return any(ct not in bound for _, ct in submitted)
+
+    def _retrieve_complete(self, batch_id: str, count: int) -> list:
+        """The batch's results; a short list is fetched ONCE more first (a paging hiccup costs
+        nothing to repeat, a live retry of every request is paid)."""
+        from src.utils.batch_api import retrieve_results_ordered
+
+        ordered = retrieve_results_ordered(self.api_key, batch_id)
+        if len(ordered) != count:
+            observe_warn(
+                "batch",
+                "results_refetch",
+                batch=batch_id,
+                results=len(ordered),
+                submitted=count,
+                note="fewer/more results than submitted: fetching them once more (free) "
+                "before any request is retried live (paid)",
+            )
+            ordered = retrieve_results_ordered(self.api_key, batch_id)
+        return ordered
 
     def _retry_unless_unproven(
         self, strict, ordered, failed_ids, requests_by_id, metrics, count, force
@@ -1187,12 +1251,9 @@ class GrokClient:
             # custom_id (only a server-assigned batch_request_id), so results MUST be mapped to our
             # cache keys by POSITION (submission order), NOT by id — mirrors the AWS retrieve-only
             # path (ecs_entrypoint._map_batch_results_by_index / retrieve_results_ordered).
-            from src.utils.batch_api import (
-                retrieve_results_ordered,
-                verify_served_models,
-            )
+            from src.utils.batch_api import verify_served_models
 
-            ordered = retrieve_results_ordered(self.api_key, batch_id)
+            ordered = self._retrieve_complete(batch_id, count)
             verify_served_models(ordered, "batch_retrieve")
         except BatchPending:
             raise
@@ -1340,7 +1401,12 @@ class GrokClient:
                 # set, a batch result must NOT repopulate the cache (metrics/detail accounting is
                 # unaffected — only the persisted write is suppressed).
                 if not _cache_globally_disabled():
-                    self._get_cache(ct)[our_id] = self._sanitize_content(br.content)
+                    self._store_answer(
+                        ct,
+                        our_id,
+                        self._sanitize_content(br.content),
+                        getattr(requests_by_id.get(our_id), "book", ""),
+                    )
                 metrics.add_detail(
                     RequestDetail(
                         request_id=our_id,
@@ -1449,6 +1515,20 @@ class GrokClient:
         can't positionally map, not because the model systemically failed (so suppressing retry
         would needlessly zero the whole batch)."""
         failure_pct = len(failed_ids) / count * 100
+        if force and len(failed_ids) > FORCED_RETRY_CAP:
+            observe_error(
+                "batch",
+                "forced_retry_capped",
+                batch=getattr(metrics, "batch_id", ""),
+                requests=len(failed_ids),
+                retried_live=FORCED_RETRY_CAP,
+                left_for_next_round=len(failed_ids) - FORCED_RETRY_CAP,
+                note="the batch's results did not match what was submitted: only the first "
+                f"{FORCED_RETRY_CAP} requests are re-asked live (each paid at the full, not the "
+                "batch, price); the rest stay unanswered and the next round asks again. Check "
+                "the batch's results at xAI and batch_api.retrieve_results_ordered if this repeats",
+            )
+            failed_ids = failed_ids[:FORCED_RETRY_CAP]
         metrics.retried = len(failed_ids)
 
         if failure_pct > 20 and not force:
@@ -1522,8 +1602,16 @@ class GrokClient:
         # Respect the global kill-switch here too (this path has no use_cache param):
         # with GROK_CACHE_DISABLED set, a live answer must NOT repopulate the cache.
         if not _cache_globally_disabled():
-            self._get_cache(cache_type)[rid] = content
+            self._store_answer(cache_type, rid, content, getattr(req, "book", ""))
         return content
+
+    def _store_answer(self, cache_type: str, key: str, content: str, book: str) -> None:
+        """Cache a batch/live-retry answer in the cache of the book that ASKED (recorded on the
+        request at queue time): the submit/retrieve may run outside that book's scope, and the
+        re-run reads ``books/<book>/<kind>`` - an answer cached elsewhere is a paid miss.
+        """
+        with book_scope(book or None):
+            self._get_cache(cache_type)[key] = content
 
     def _answer_small_batch_live(self, batch_name: str) -> str:
         """Fewer requests than ``batch.min_requests``: answer them live now instead of waiting up
@@ -1923,8 +2011,8 @@ class GrokClient:
         return ask()
 
     def _single_flight(
-        self, cache: Any, cache_type: str, cache_key: str, ask: Callable[[], str]
-    ) -> str:
+        self, cache: Any, cache_type: str, cache_key: str, ask: Callable[[], Any]
+    ) -> Any:
         """One live request per cache key at a time: identical requests made concurrently
         (equipment prepares a chapter's items in parallel: "Sherman" twice) wait for the first
         one's answer instead of each paying for it. If the first fails (or outlasts the wait),
@@ -2143,6 +2231,8 @@ class GrokClient:
                 model=model_used,
                 temperature=temperature,
                 cache_type=cache_type,
+                book=current_book.get()
+                or "",  # where the answer is cached, at ANY later time
             )
         )
         raise BatchModeCollecting(cache_key)
@@ -2282,16 +2372,22 @@ class GrokClient:
         cache = self._get_cache(cache_type)
         model = self._get_model(cache_type)
         key_basis = self._vision_key_basis(key_basis, cache_type)
+        # the system prompt is NOT in this key: it is constant per kind, and adding it would make
+        # every stored caption miss once (paid again). Kept as the stored answers were keyed.
         cache_key = self._make_cache_key(key_basis, temperature, model)
         asked, bid, rid = self._identity(
             prompt, system_prompt, cache_type, None, key_basis
         )
-        if use_cache and cache_key in cache:
-            logger.info("Cache hit for image analysis")
-            cached = self._vision_read(cache, cache_key, cache_type, asked, temperature)
-            return self._vision_proof(
-                cached, (bid, rid), cache, cache_key, cache_type, use_cache
-            )
+        if use_cache:
+            cached = self._cache_lookup(cache, cache_key)  # ONE read: no check-then-get
+            if cached is not _CACHE_MISS:
+                logger.info("Cache hit for image analysis")
+                cached = self._vision_read(
+                    cache, cache_key, cache_type, asked, temperature, cached
+                )
+                return self._vision_proof(
+                    cached, (bid, rid), cache, cache_key, cache_type, use_cache
+                )
 
         messages = self._build_vision_messages(asked, image_data_url(), system_prompt)
         if self.batch_mode:
@@ -2303,18 +2399,39 @@ class GrokClient:
                 cache_key,
                 model,
             )
-        response = self._call_api(messages, temperature, model)
-        content = self._sanitize_json_response(
-            self._strip_markdown_wrapper(response["choices"][0]["message"]["content"])
+
+        def ask() -> Any:
+            response = self._call_api(messages, temperature, model)
+            content = self._sanitize_json_response(
+                self._strip_markdown_wrapper(
+                    response["choices"][0]["message"]["content"]
+                )
+            )
+            answer = self._parse_image_json(content, cache_type, asked, temperature)
+            if use_cache and not isinstance(
+                answer, str
+            ):  # a cached str is read as batch text
+                cache[cache_key] = answer
+            return answer
+
+        # identical concurrent vision requests are paid once (as text requests are)
+        result = (
+            self._single_flight(cache, cache_type, cache_key, ask)
+            if use_cache
+            else ask()
         )
-        result = self._parse_image_json(content, cache_type, asked, temperature)
-        if use_cache and not isinstance(
-            result, str
-        ):  # a cached str is read as batch text
-            cache[cache_key] = result
         return self._vision_proof(
             result, (bid, rid), cache, cache_key, cache_type, use_cache
         )
+
+    @staticmethod
+    def _cache_lookup(cache: Any, key: str) -> Any:
+        """``cache[key]`` or ``_CACHE_MISS``: one read, so an entry evicted between a membership
+        test and the read cannot raise."""
+        try:
+            return cache[key]
+        except KeyError:
+            return _CACHE_MISS
 
     @staticmethod
     def _vision_key_basis(key_basis: str, cache_type: str) -> str:
@@ -2422,10 +2539,10 @@ class GrokClient:
         cache_type: str,
         prompt: str,
         temperature: float,
+        value: Any,
     ) -> Any:
-        """A cached vision answer: the parsed object (a live answer), or text (a batch answer),
-        parsed now."""
-        value = cache[cache_key]
+        """A cached vision answer ``value``: the parsed object (a live answer), or text (a batch
+        answer), parsed now."""
         if not isinstance(value, str):
             return value
         content = self._sanitize_json_response(self._strip_markdown_wrapper(value))
@@ -2584,8 +2701,11 @@ class GrokClient:
         cache_type: str,
         prompt: str,
         temperature: float,
+        cache_key: Optional[str] = None,
     ) -> None:
-        """Handle short/invalid response errors with auto-clear."""
+        """Handle short/invalid response errors with auto-clear. ``cache_key`` is the key the
+        answer was stored under (stable override or system-prompt-inclusive hash): without it
+        the 3-argument recompute names another entry and the bad answer stays cached."""
         logger.error(
             "API returned short/invalid response (%d chars) — cache cleared, will retry",
             len(response),
@@ -2594,11 +2714,10 @@ class GrokClient:
 
         # Auto-clear corrupted cache entry
         cache = self._get_cache(cache_type)
-        cache_key = self._make_cache_key(
+        cache_key = cache_key or self._make_cache_key(
             prompt, temperature, self._get_model(cache_type)
         )
-        if cache_key in cache:
-            cache.pop(cache_key, None)
+        cache.pop(cache_key, None)
 
         raise _parse_error(
             f"API returned invalid response: {error_msg}. Response: {response[:200]}",
@@ -2751,8 +2870,18 @@ class GrokClient:
             for k, v in obj.items():
                 if isinstance(v, list) and isinstance(merged.setdefault(k, []), list):
                     merged[k].extend(v)
-                else:
-                    merged.setdefault(k, v)
+                elif k not in merged:
+                    merged[k] = v
+                elif merged[k] != v:
+                    # the later answer is dropped (keep-first): say so, it is lost data
+                    observe_warn_counted(
+                        "grok",
+                        "merge_scalar_conflict",
+                        key=(k,),
+                        field=k,
+                        note="concatenated JSON objects disagree on a scalar field; the first "
+                        "value was kept, the later one dropped. Check the Grok answer if it repeats",
+                    )
         return merged
 
     def _try_repair_json(
@@ -2905,9 +3034,10 @@ class GrokClient:
         if self.batch_mode:
             if status == "missing":
                 return False
-            if key in self._identity_reasked:
-                return False
-            self._identity_reasked.add(key)
+            with self._cache_lock:
+                if key in self._identity_reasked:
+                    return False
+                self._identity_reasked.add(key)
         self._observe_identity(status, ask.cache_type, rid, retried=False)
         self._get_cache(ask.cache_type).pop(key, None)
         return True
@@ -2921,7 +3051,8 @@ class GrokClient:
         the echo fields, which would make it read as proven."""
         rid = ids[1]
         if status == "ok":
-            self._identity_reasked.discard(self._ask_key(ask))
+            with self._cache_lock:
+                self._identity_reasked.discard(self._ask_key(ask))
             return result
         if status in ("unverifiable", "unproven"):
             # a non-object answer, or one accepted unproven before (alerted then): not an alert
@@ -2943,23 +3074,54 @@ class GrokClient:
             )
         return result
 
-    @staticmethod
     def _observe_identity(
-        status: str, cache_type: str, rid: str, retried: bool
+        self, status: str, cache_type: str, rid: str, retried: bool
     ) -> None:
-        """OBSERV grok.identity_<status>: an answer not proven to be this request's."""
-        emit = observe_error if status == "mismatch" and retried else observe_warn
-        emit(
-            "grok",
-            f"identity_{status}",
-            cache_type=cache_type,
-            request_id=rid,
-            action=(
-                "raise"
-                if emit is observe_error
-                else ("accept" if retried else "re-ask")
-            ),
+        """OBSERV grok.identity_<status>: an answer not proven to be this request's. A mismatch
+        that is final is an error each time. The rest are counted per (status, kind, action) on
+        this client: the first and every 25th warn, and every ``IDENTITY_UNPROVEN_ERROR_AT``-th
+        escalates to an error (the model is not echoing: the defence is off for that kind).
+        """
+        action = (
+            "raise"
+            if status == "mismatch" and retried
+            else ("accept" if retried else "re-ask")
         )
+        if action == "raise":
+            observe_error(
+                "grok",
+                f"identity_{status}",
+                cache_type=cache_type,
+                request_id=rid,
+                action=action,
+            )
+            return
+        with GrokClient._stats_lock:
+            counts = self.__dict__.setdefault("_identity_counts", {})
+            n = counts[(status, cache_type, action)] = (
+                counts.get((status, cache_type, action), 0) + 1
+            )
+        if n == 1 or n % 25 == 0:
+            observe_warn(
+                "grok",
+                f"identity_{status}",
+                cache_type=cache_type,
+                request_id=rid,
+                action=action,
+                count=n,
+                note="An answer did not prove it belongs to its request (see status/action); "
+                "counted per kind - check the kind's prompt if it repeats",
+            )
+        if n % IDENTITY_UNPROVEN_ERROR_AT == 0:
+            observe_error(
+                "grok",
+                f"identity_{status}_repeated",
+                cache_type=cache_type,
+                count=n,
+                note=f"{n} answers of this kind were not proven to belong to their requests: "
+                "the injection/mis-mapping defence is effectively off for it. Check that the "
+                "model echoes the identity block (prompt) and the batch result ids",
+            )
 
     def _extract_json(
         self,
@@ -3002,14 +3164,14 @@ class GrokClient:
         payload = self._strip_markdown_wrapper(response)
         had_markdown = payload != response.strip()
         if had_markdown:
-            self._json_markdown_stripped += 1
+            self._bump("_json_markdown_stripped")
         response = self._sanitize_json_response(payload)
 
         # Try to parse
         try:
             result = json.loads(response)
             if not had_markdown:
-                self._json_clean += 1
+                self._bump("_json_clean")
             return result
         except json.JSONDecodeError as e:
             return self._handle_json_decode_error(
@@ -3074,7 +3236,7 @@ class GrokClient:
         # Handle short responses (auto-clear cache)
         if len(response) < 500 and not _retried:
             self._handle_short_response_error(
-                response, error_msg, cache_type, prompt, temperature
+                response, error_msg, cache_type, prompt, temperature, resolved_key
             )
 
         # Handle truncated responses (auto-clear cache)
@@ -3084,7 +3246,7 @@ class GrokClient:
         # comma) is malformed JSON - re-asking returns the same answer, so it was evicted and
         # re-asked every batch round (chapter 8, 2026-11-14); it goes to the repair below.
         if _starts_as_json(response) and _cut_short(response, e):
-            self._json_truncated += 1
+            self._bump("_json_truncated")
             self._handle_truncation_error(
                 response, error_msg, cache_type, prompt, temperature, resolved_key
             )
@@ -3092,12 +3254,12 @@ class GrokClient:
         # Try to repair JSON
         repaired = self._try_repair_json(response, error_msg)
         if repaired is not None:
-            self._json_repaired += 1
+            self._bump("_json_repaired")
             return repaired
 
         # All repair attempts failed — auto-clear so retry gets fresh response. Evict the RESOLVED
         # key (stable-override/system_prompt-inclusive) in addition to the legacy 2-arg clear.
-        self._json_failed += 1
+        self._bump("_json_failed")
         self._get_cache(cache_type).pop(resolved_key, None)
         self.clear_cache_entry(prompt, cache_type, temperature)
         # PATTERN-8: a total JSON parse-loss at the point of loss must be a LOUD canonical OBSERV
@@ -3120,6 +3282,26 @@ class GrokClient:
             f"Last 500 chars: {response[-500:]}",
             response,
         ) from e
+
+    def _evict_invalid_structured(
+        self, prompt, system_prompt, cache_type, cache, cache_key, schema, error
+    ) -> None:
+        """An answer (paid for) that does not fit ``schema``: say so and evict both cache entries
+        it may sit under, so the next pass asks afresh instead of re-reading it."""
+        cache.pop(cache_key, None)
+        cache.pop(
+            self.cache_key_for(prompt, system_prompt, cache_type, 0.1),
+            None,
+        )
+        observe_error(
+            "grok",
+            "structured_invalid",
+            cache_type=cache_type,
+            schema=schema.__name__,
+            errors=error.error_count(),
+            note="Grok's answer does not fit the schema; it was evicted and the request is "
+            "asked again next pass (paid again). If this repeats, the prompt or schema is wrong",
+        )
 
     def extract_structured(
         self,
@@ -3150,6 +3332,8 @@ class GrokClient:
         cache = self._get_cache(cache_type)
 
         # Check cache
+        # the system prompt is NOT in this key (constant per kind; adding it would make every
+        # stored people/places answer miss once, paid again)
         cache_key = self._make_cache_key(
             f"{prompt}:{schema.__name__}", 0.1, self._get_model(cache_type)
         )
@@ -3168,12 +3352,22 @@ class GrokClient:
             prompt=prompt,
             system_prompt=system_prompt,
             temperature=0.1,
-            use_cache=False,  # We handle caching here
+            # live: this method caches the PARSED answer (below). Batch mode: the request is
+            # queued under extract_json's own key and the batch writes its answer there, so that
+            # key must be read (and the request answered once) - use_cache=False never consumed
+            # the paid answer and re-queued the request every round
+            use_cache=use_cache and self.batch_mode,
             cache_type=cache_type,
         )
 
         # Validate and parse with Pydantic
-        parsed = schema.model_validate(json_response)
+        try:
+            parsed = schema.model_validate(json_response)
+        except ValidationError as e:
+            self._evict_invalid_structured(
+                prompt, system_prompt, cache_type, cache, cache_key, schema, e
+            )
+            raise
 
         # Cache the result (respect use_cache so GROK_CACHE_DISABLED suppresses writes too —
         # the read above is already gated; an unconditional write here would repopulate a cache

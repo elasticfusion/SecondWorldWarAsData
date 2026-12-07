@@ -16,6 +16,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from src.utils.observe import observe_warn_counted
+
 logger = logging.getLogger(__name__)
 
 # Source directories, split by processing state. A citation matching a PROCESSED
@@ -72,15 +74,29 @@ def normalize_source_id(text: str) -> Optional[str]:
 def _index_dir(root: Path) -> Dict[str, str]:
     """Map canonical source-id -> file path for source docs under ``root``."""
     index: Dict[str, str] = {}
+    root = root.resolve()  # a relative root is anchored to the cwd of THIS run, once
     if not root.exists():
         return index
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
+    # sorted: the first file of a duplicate id wins, not whichever the filesystem lists first
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
         canon = normalize_source_id(path.stem)
         if canon and canon not in index:
             index[canon] = str(path)
     return index
+
+
+def _warn_if_roots_missing(roots: List[Path]) -> None:
+    """Alert when none of the holdings directories exist (a wrong cwd), else do nothing."""
+    if roots and not any(Path(r).exists() for r in roots):
+        observe_warn_counted(
+            "bib",
+            "local_holdings_roots_missing",
+            key=("roots_missing",),
+            note="none of the local holdings directories exist (cwd "
+            f"{Path.cwd()}); no citation can match a held document, so held sources are "
+            "searched online instead. Run from the project root or pass the directories",
+            roots=",".join(str(r) for r in roots)[:200],
+        )
 
 
 def build_holdings_index(
@@ -102,6 +118,7 @@ def build_holdings_index(
         else list(UNPROCESSED_SOURCE_DIRS)
     )
     index: Dict[str, Tuple[str, str]] = {}
+    _warn_if_roots_missing([*u_dirs, *p_dirs])
     # Unprocessed first, then processed overrides (processed wins).
     for root in u_dirs:
         for canon, path in _index_dir(root).items():

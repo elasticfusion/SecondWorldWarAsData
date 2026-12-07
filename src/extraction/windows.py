@@ -34,7 +34,7 @@ from src.utils.quote_match import (
     normalize,
     source_passage,
 )
-from src.utils.observe import observe, observe_info, observe_warn
+from src.utils.observe import observe, observe_info, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -170,21 +170,31 @@ def chapter_windows(
 ) -> Optional[Dict[str, Any]]:
     """The window event of a parsed chapter file, or None when it is unreadable or malformed
     (the caller's per-sub-event path then, said in the log)."""
+    name = getattr(parsed_file, "name", parsed_file)
     try:
-        return window_event(
-            json.loads(Path(parsed_file).read_text(encoding="utf-8")),
-            size or window_size(),
-        )
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - unreadable or malformed: the caller's legacy path
+        text = Path(parsed_file).read_text(encoding="utf-8")
+    except OSError as e:
         observe_warn(
             "windows",
             "no_parsed_file",
-            file=getattr(parsed_file, "name", parsed_file),
+            file=name,
             err=type(e).__name__,
             detail=e,
-            note="asked per sub-event",
+            note="the chapter's parsed file cannot be read; asked per sub-event",
+        )
+        return None
+    try:
+        return window_event(json.loads(text), size or window_size())
+    except Exception as e:  # noqa: BLE001 - malformed: the caller's per-sub-event path
+        observe_warn_counted(
+            "windows",
+            "parsed_file_unusable",
+            key=(str(name), type(e).__name__),
+            file=name,
+            err=type(e).__name__,
+            detail=e,
+            note="the parsed file is malformed or its windows could not be built (a code or "
+            "data defect); asked per sub-event. Fix the parsed file and re-run the chapter",
         )
         return None
 

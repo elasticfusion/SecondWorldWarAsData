@@ -16,7 +16,8 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     lat1, lon1, lat2, lon2 = map(radians, [lat1, lon1, lat2, lon2])
     dlat, dlon = lat2 - lat1, lon2 - lon1
     a = sin(dlat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
-    return 2 * asin(sqrt(a)) * EARTH_RADIUS_KM
+    # rounding can push ``a`` just past 1 for near-antipodal points: clamp, else asin raises
+    return 2 * asin(sqrt(min(1.0, max(0.0, a)))) * EARTH_RADIUS_KM
 
 
 def haversine_km_opt(
@@ -57,6 +58,22 @@ def compass16(bearing: float) -> str:
 
 
 _MAX_LAT, _MAX_LON = 90.0, 180.0
+
+
+def wrap_lon(lon: float) -> float:
+    """``lon`` wrapped into [-180, 180) (190 -> -170)."""
+    return (lon + 180.0) % 360.0 - 180.0
+
+
+def median_lon(lons: "list[float]") -> float:
+    """The median longitude of points that may straddle the antimeridian (179.5 and -179.5 are
+    1 degree apart, their median is 180, not 0): measured as offsets from the first point.
+    """
+    import statistics
+
+    ref = lons[0]
+    offsets = [wrap_lon(x - ref) for x in lons]
+    return wrap_lon(ref + statistics.median(offsets))
 
 
 def bounding_box(lat: float, lon: float, half_deg: float = 0.9) -> dict:

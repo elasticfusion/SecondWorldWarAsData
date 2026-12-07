@@ -172,14 +172,20 @@ def derive_title_memberships(person: Dict) -> List[Dict[str, Any]]:
         )
 
     state = _find_state(text)
+    titled = False
     for pattern, group, kind in _TITLE_GROUPS:
         m = re.search(pattern, blob)
         if not m:
             continue
+        titled = True
         name = _resolve_group(group, kind, m.group(0), state)
         if not name:
             _warn_unnamed_title(m.group(0))
         add(name, kind, m.group(0))
+    if (
+        not titled
+    ):  # a state / party with no civilian title is not a title-derived membership
+        return out
     if state:
         add(state[0], "state", state[1])
     party = _find_party(text)

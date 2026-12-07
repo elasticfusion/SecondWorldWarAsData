@@ -1,5 +1,6 @@
 """U3: fix_invalid_ulids mints only an entity's OWN key; references become None (counted)."""
 
+from src.schemas import is_ulid
 import json
 from unittest import mock
 
@@ -25,7 +26,7 @@ def _reset():
 def test_own_key_is_repaired_and_mapped_consistently():
     data = {"PersonID": "bad", "mentions": [{"PersonID": "bad"}, {"MentionID": "x"}]}
     out = fix_invalid_ulids(data, "PersonID")
-    assert jv._ULID_PATTERN.match(out["PersonID"])
+    assert is_ulid(out["PersonID"])
     assert out["mentions"][1] == {"MentionID": "x"}  # no mention id is minted (D38)
     assert data["PersonID"] == "bad"  # input not mutated
 

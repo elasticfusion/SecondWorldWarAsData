@@ -17,12 +17,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from src.extraction import sub_events as per_sub_event
 from src.extraction import windows as _windows
 from src.extraction._entity_common import load_json_index, persist_index
+from src.extraction.dates import DATE_PRECISIONS
 from src.grok_client import (
     SOURCE_TEXT_INTRO,
     BatchModeCollecting,
     GrokClient,
     current_book,
 )
+from src.schemas import is_ulid
 from src.utils.deterministic_ids import _normalize_ulid
 from src.utils.entity_records import (
     MentionOutcome,
@@ -34,7 +36,7 @@ from src.utils.file_lock import write_json_with_lock
 from src.utils.grok_models import GrokModelUnavailable, raise_if_unavailable
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, read_json
-from src.utils.json_validator import _ULID_PATTERN, fix_invalid_ulids
+from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
     observe,
     observe_error,
@@ -828,7 +830,7 @@ def _count_preserved_seids(response: dict, response_key: str) -> int:
         for it in _list_or_empty(response.get(response_key))
         if isinstance(it, dict)
         and (sid := it.get("sub_event_id"))
-        and not _ULID_PATTERN.match(str(sid))
+        and not is_ulid(str(sid))
     )
 
 
@@ -2094,6 +2096,15 @@ def _enrich_in_place(
     from src.utils.file_lock import locked_json
 
     if os.environ.get("PHASE2_REFERENCE_LOOKUPS", "1") == "0":
+        observe_warn_counted(  # said once per run: every record of the run is skipped
+            entity,
+            "enrich_lookups_off",
+            key=("PHASE2_REFERENCE_LOOKUPS",),
+            every=10**9,
+            note="PHASE2_REFERENCE_LOOKUPS=0: Wikipedia/Grokipedia reference enrichment is "
+            "OFF for this run, so new records carry no reference data; unset it (or set 1) "
+            "and re-run Phase 2 unless this is a test/no-network run",
+        )
         return  # off (tests: no network)
     try:
         with locked_json(entity_file) as (data, save):
@@ -2202,7 +2213,7 @@ def _dates_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
             '{"date_start": "YYYY-MM-DD", "date_end": null, '
             '"time_start": "HH:MM or null", "time_end": null, '
             '"time_precision": "exact|approximate|null", '
-            '"date_precision": "exact|early|mid|late|spring|summer|fall|winter", '
+            f'"date_precision": "{"|".join(DATE_PRECISIONS)}", '
             '"time_source": "German|Allied|Zulu|Local|null", '
             '"original_text": "ONE passage copied exactly from the text"}'
             "]}]}\n"

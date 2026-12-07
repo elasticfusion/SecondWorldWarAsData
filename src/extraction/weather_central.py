@@ -414,7 +414,11 @@ def _maybe_update_coordinates(
 
 def _has_coords(lat, lon) -> bool:
     """True only for real (non-null, non-0.0-sentinel) coordinates."""
-    return lat not in (None, 0.0) or lon not in (None, 0.0)
+    if (
+        lat is None or lon is None
+    ):  # a half-set pair is not a coordinate (never sent as "None")
+        return False
+    return not (lat == 0.0 and lon == 0.0)
 
 
 def _maybe_fetch_api_data(

@@ -39,7 +39,7 @@ from src.enrichment.places_geo import coords_verified, enrich_place, is_geocodab
 from src.utils.record_delta import snapshot
 from src.grok_client import BatchModeCollecting
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +231,26 @@ def _known_person_names(places_dir: Path) -> set:
         return set()
 
 
+_ULID_TAIL = re.compile(r"[_\-. ]*[0-9A-HJKMNP-TV-Z]{26}$", re.IGNORECASE)
+
+
+def _stem_name(stem: str) -> str:
+    """The place name in a file stem: the entity-id tail (``Aachen_01HZ...``) is not part of it
+    (it would never match a corroborating mention)."""
+    from src.utils.entity_index import strip_id_tail
+
+    return strip_id_tail(_ULID_TAIL.sub("", stem.strip())).strip()
+
+
+def clean_free_text(value: object, cap: int = 200) -> str:
+    """Grok- or exception-authored text, safe to store in a place record that reviewers read:
+    control/invisible characters removed, whitespace collapsed, at most ``cap`` characters.
+    """
+    from src.utils.text_controls import scrub
+
+    return " ".join(scrub(value).split())[:cap]
+
+
 def _place_name(
     place: dict, stem: Optional[str] = None, person_names: Optional[set] = None
 ) -> Optional[str]:
@@ -253,7 +273,7 @@ def _place_name(
         return name
     # The file stem IS the place name (entity key). Clean, already-resolved — short is fine.
     if stem:
-        s = stem.strip()
+        s = _stem_name(stem)
         if s and s.lower() not in ("index", "duplicate_report"):
             return s
     # Last resort: recover a toponym from a mention's prose.
@@ -594,7 +614,10 @@ def ask_geocode(
         except Exception as exc:  # noqa: BLE001 - one place's error: retried next run
             logger.warning("Geocode (%s) Grok call failed: %s", source, exc)
             return GeocodeResult(
-                found=False, note=f"grok error: {exc}", source=source, transient=True
+                found=False,
+                note=f"grok error: {clean_free_text(exc)}",
+                source=source,
+                transient=True,
             )
         result = _parse_geocode_reply(raw)
         result.source = source
@@ -709,6 +732,11 @@ def _parse_geocode_reply(raw: str) -> GeocodeResult:
         return GeocodeResult(found=False, note="unparseable reply", unparsed=True)
     # our own flags, never Grok's: a reply cannot mark itself an outage or unreadable
     result.unparsed = result.transient = False
+    # Grok-authored free text is shown to reviewers: bounded and without control characters
+    if result.note:
+        result.note = clean_free_text(result.note)
+    if result.country:
+        result.country = clean_free_text(result.country, 80)
     return result
 
 
@@ -841,7 +869,14 @@ def _apply_result(place: dict, result: GeocodeResult) -> str:
                 count=len(ext),
             )
         except Exception as e:  # noqa: BLE001
-            logger.debug("sameAs(osm) fold skipped: %s", e)
+            observe_warn_counted(
+                "geocode",
+                "sameas_fold_failed",
+                key=(type(e).__name__,),
+                note="the OSM/Wikidata links of a geocoded place were not folded into sameAs; "
+                "code defect in _add_place_sameas, fix it and re-run the geocode step",
+                err=type(e).__name__,
+            )
     _capture_elevation(place, result.latitude, result.longitude)
     enrich_place(place)  # derive bounding_box + map_urls + any outlier flag
     return _STATUS_GEOCODED
@@ -867,7 +902,14 @@ def _capture_elevation(place: dict, lat: float, lon: float) -> None:
                 m=round(place["elevation_m"], 1),
             )
     except Exception as e:  # noqa: BLE001 - elevation is best-effort, never fatal
-        logger.debug("elevation capture skipped: %s", e)
+        observe_warn_counted(
+            "geocode",
+            "elevation_capture_failed",
+            key=(type(e).__name__,),
+            note="a place's measured elevation was not captured (the geocode itself is kept); "
+            "check the elevation service/cache if this repeats",
+            err=type(e).__name__,
+        )
 
 
 def _already_attempted(place: dict) -> bool:

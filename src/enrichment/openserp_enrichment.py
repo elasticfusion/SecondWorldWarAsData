@@ -3365,7 +3365,7 @@ def group_queries(category: str, name: str, nationality: str) -> List[str]:
 
 def unit_patch_queries(name: str, nationality: str) -> List[str]:
     """The patch-ONLY image queries (insignia + unit patch, not generic photographs) for a unit's
-    shoulder-sleeve insignia, sent as WEB searches."""
+    shoulder-sleeve insignia, sent as IMAGE searches (``_acquire_group_unit_patch``)."""
     return [
         q
         for q in group_queries("images", name, nationality)
@@ -3401,7 +3401,16 @@ def _apply_group_unit_patch(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - never block group enrichment
-        logger.debug("unit patch acquisition failed for %s: %s", name, e)
+        observe_warn_counted(
+            "openserp_enrichment",
+            "unit_patch_failed",
+            key=(type(e).__name__,),
+            unit=str(name)[:80],
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="Unit-patch acquisition failed for a unit (group enrichment continues without "
+            "a patch). Check the error type: OpenSERP image search, the download, or Grok vision",
+        )
     return False
 
 
@@ -3423,7 +3432,9 @@ def _acquire_group_unit_patch(
     candidates: List[Dict[str, str]] = []
     seen: set = set()
     for query in unit_patch_queries(name, nationality):
-        for r in _search_openserp(query, openserp_url):
+        # IMAGE search: each hit's url is an image file (a web search gives pages, which are
+        # never images and each cost a paid vision call)
+        for r in _search_openserp_images(query, openserp_url):
             url = r.get("url", "")
             if url and url not in seen:
                 seen.add(url)

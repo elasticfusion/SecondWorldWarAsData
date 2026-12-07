@@ -7,6 +7,7 @@ Validates source URLs by fetching content and verifying relevance via Grok.
 """
 
 import copy
+from functools import lru_cache
 import json
 import logging
 import math
@@ -30,6 +31,7 @@ from src.utils.entity_records import (
 from src.utils.find_queue import FindNotStored
 from src.utils.http_pool import BROWSER_HEADERS
 from src.utils.observe import (
+    observe_anomaly,
     observe_error,
     observe_info,
     observe_warn,
@@ -78,7 +80,16 @@ def _source_award_citations(person_data: Dict[str, Any]) -> None:
         # Persist any errored attempts durably (S3/local) for later retry + UI review.
         _persist_award_errors(person_data, storage)
     except Exception as e:  # noqa: BLE001 - enrichment extra; never block the person
-        logger.warning("Award-citation sourcing skipped: %s", e)
+        observe_warn_counted(
+            "enrich_biographies",
+            "award_sourcing_skipped",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="Award-citation sourcing raised for a person, so their awards got no citation "
+            "this run (the person is still enriched). Check the error type: the award registry "
+            "config, the Hall of Valor source or award storage",
+        )
 
 
 def _derive_and_validate_title_memberships(
@@ -109,7 +120,16 @@ def _derive_and_validate_title_memberships(
             if v:
                 logger.info("  ✓ Temporal-validated %d membership(s)", v)
     except Exception as e:  # noqa: BLE001 - never block the person
-        logger.warning("Title-membership enrichment skipped: %s", e)
+        observe_warn_counted(
+            "enrich_biographies",
+            "title_membership_skipped",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="Title-implied group memberships could not be derived/validated for a person, "
+            "so none were added this run. Check the error type (title_memberships module or "
+            "the Grok validation)",
+        )
 
 
 def _persist_award_errors(person_data: Dict[str, Any], storage) -> None:
@@ -119,7 +139,16 @@ def _persist_award_errors(person_data: Dict[str, Any], storage) -> None:
     try:
         _persist_award_attempts(person_data, storage)
     except Exception as e:  # noqa: BLE001
-        logger.debug("award error persistence skipped: %s", e)
+        observe_warn_counted(
+            "enrich_biographies",
+            "award_errors_not_persisted",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="Award sourcing attempts could not be written to the durable error log, so "
+            "failed award lookups are not recorded for retry/review. Check the award storage "
+            "(S3 permissions / path)",
+        )
 
 
 def _persist_award_attempts(person_data: Dict[str, Any], storage) -> None:
@@ -225,7 +254,16 @@ def _award_storage():
         base = Path(os.getenv("AWARD_PAGES_DIR", "output"))
         return _SerializedStorage(create_storage(config, base))
     except Exception as e:  # noqa: BLE001
-        logger.debug("award page storage unavailable (%s); pages not preserved", e)
+        observe_warn_counted(
+            "enrich_biographies",
+            "award_storage_unavailable",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="The storage backend for award pages could not be built, so source pages of "
+            "award citations are NOT preserved (a citation without its preserved page loses "
+            "provenance). Check the storage config / AWARD_PAGES_DIR / S3 access",
+        )
         return None
 
 
@@ -561,7 +599,17 @@ def _store_wikipedia_image(person_name: str, response_json: dict) -> None:
         if preserved:
             info["preserved_path"] = preserved
     except Exception as e:  # noqa: BLE001 - preservation best-effort, never fatal
-        logger.debug("Wikipedia photo preservation skipped for %s: %s", person_name, e)
+        observe_warn_counted(
+            "enrich_biographies",
+            "photo_preservation_failed",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            name=person_name[:60],
+            note="A person's Wikipedia portrait could not be preserved to storage, so the image "
+            "has no preserved_path (provenance) this run. Check the award/person_photos storage "
+            "backend (S3 permissions / path)",
+        )
     with _bio_cache_lock:
         _wikipedia_images[person_name] = info
 
@@ -589,7 +637,16 @@ def _preserve_person_photo(person_name: str, img_url: str) -> Optional[str]:
         )
         return None
     if resp.status_code != 200 or not resp.content:
-        logger.debug("photo fetch %s -> HTTP %s", img_url, resp.status_code)
+        observe_warn_counted(
+            "enrich_biographies",
+            "photo_fetch_failed",
+            key=(resp.status_code,),
+            url=str(img_url)[:120],
+            http_status=resp.status_code,
+            note="A person's Wikipedia portrait download returned a non-200, so the image is not "
+            "preserved. A 403/429 from upload.wikimedia.org means Wikimedia is blocking us: check "
+            "the User-Agent/IP standing before the next run",
+        )
         return None
     content_type = resp.headers.get("Content-Type", "image/jpeg")
     person_slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in person_name)[
@@ -843,16 +900,19 @@ def _mark_transient_miss(person_name: str, reason: str) -> None:
     mark_transient(PEOPLE, person_name, reason)
 
 
+_rate_limit_init_lock = threading.Lock()
+
+
 def _wikipedia_rate_limit() -> None:
     """Global rate limit: max 1 Wikipedia request per 5 seconds across all threads.
     Extracted verbatim from search_wikipedia's prelude (same lock/_last_call attrs
     on search_wikipedia, same 5s window)."""
-    import threading
     import time
 
-    if not hasattr(search_wikipedia, "_lock"):
-        search_wikipedia._lock = threading.Lock()  # type: ignore[attr-defined]
-        search_wikipedia._last_call = 0.0  # type: ignore[attr-defined]
+    with _rate_limit_init_lock:  # two first callers must not each create their own lock
+        if not hasattr(search_wikipedia, "_lock"):
+            search_wikipedia._lock = threading.Lock()  # type: ignore[attr-defined]
+            search_wikipedia._last_call = 0.0  # type: ignore[attr-defined]
     with search_wikipedia._lock:  # type: ignore[attr-defined]
         elapsed = time.time() - search_wikipedia._last_call  # type: ignore[attr-defined]
         if elapsed < 5:
@@ -1044,9 +1104,9 @@ def extract_biographical_data(
     source_text: str,
     source_name: str,
     grok_client: GrokClient,
-    max_retries: int = 2,
 ) -> Optional[Dict[str, Any]]:
-    """Extract structured biographical data from source text using Grok."""
+    """Extract structured biographical data from source text using Grok (one billed call; None
+    for an empty answer or a failure, the latter leaving the person unstamped)."""
     from src.utils.prompt_loader import render_prompt
 
     prompt = render_prompt(
@@ -1056,38 +1116,41 @@ def extract_biographical_data(
         text=source_text[:5000],
     )
 
-    for attempt in range(max_retries):
-        try:
-            result = grok_client.extract_json(
-                prompt=prompt,
-                cache_type="api",
-                temperature=0.1,
-                use_cache=(attempt == 0),  # Use cache on first attempt only
-            )
+    # ONE billed call: a failure is not retried here (a retry with use_cache=False paid a second
+    # time for the same prompt). The person is left unstamped (``_mark_transient_miss``), so the
+    # next run asks again (answered from the cache if the first call did land).
+    try:
+        result = grok_client.extract_json(
+            prompt=prompt,
+            cache_type="api",
+            temperature=0.1,
+            use_cache=True,
+        )
+    except BatchModeCollecting:
+        raise
+    except Exception as e:  # noqa: BLE001 - an outage is not "no data"
+        _mark_transient_miss(person_name, f"grok_extract:{type(e).__name__}")
+        observe_warn_counted(
+            "enrich_biographies",
+            "grok_extract_failed",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            name=person_name[:60],
+            note="The Grok biography extraction failed; the person is NOT stamped not_found and "
+            "is asked again next run (no immediate paid retry). If it repeats, check Grok "
+            "availability, the XAI key and credit",
+        )
+        return None
 
-            if isinstance(result, dict) and result:
-                # Add source tracking
-                # Grok's JSON comes from untrusted page text: it may never set our private
-                # provenance keys (a "_source_url" there would become a citation)
-                for private in _PRIVATE_SOURCE_KEYS:
-                    result.pop(private, None)
-                result["_source"] = source_name
-                return result
-
-            return None
-
-        except BatchModeCollecting:
-            raise
-        except Exception as e:
-            if attempt < max_retries - 1:
-                logger.debug(
-                    f"Biographical extraction failed for {person_name}, retrying ({attempt + 2}/{max_retries})..."
-                )
-            else:
-                logger.debug(
-                    "Biographical extraction failed for %s: %s", person_name, e
-                )
-
+    if isinstance(result, dict) and result:
+        # Add source tracking
+        # Grok's JSON comes from untrusted page text: it may never set our private
+        # provenance keys (a "_source_url" there would become a citation)
+        for private in _PRIVATE_SOURCE_KEYS:
+            result.pop(private, None)
+        result["_source"] = source_name
+        return result
     return None
 
 
@@ -1571,9 +1634,16 @@ def enrich_person_biography(
         logger.info("  No new data found")
         person_data["enrichment_status"] = "not_found"
         person_data["last_enrichment_search"] = utc_today_iso()
-        persist_delta(
-            person_file, base, person_data, "people", entity="people"
-        )  # refusal: guard alerts
+        if not persist_delta(person_file, base, person_data, "people", entity="people"):
+            observe_warn_counted(
+                "enrich_biographies",
+                "not_found_not_written",
+                key=(getattr(person_file, "name", str(person_file)),),
+                file=getattr(person_file, "name", str(person_file)),
+                note="A person had no data found but the not_found stamp could not be written "
+                "(the write guard refused or the file is gone), so they are searched again next "
+                "run (a paid search). See the preceding write-guard alert",
+            )
         return False
 
     person_data["biographical_profile"] = bio_profile
@@ -1857,6 +1927,19 @@ def _find_group_file(
     return _find_group_file_by_key(unit_name, group_index, groups_dir)
 
 
+class GroupLookupFailed(Exception):
+    """The canonical-key group lookup raised: the unit's group is UNKNOWN (not "absent")."""
+
+
+@lru_cache(maxsize=16384)
+def _unit_key(name: str):
+    """``derive_unit_key(name)``, once per distinct name (the group index is walked for every
+    unit of every person)."""
+    from src.dedup.unit_key import derive_unit_key
+
+    return derive_unit_key(name)
+
+
 def _find_group_file_by_key(
     unit_name: str, group_index: Dict[str, str], groups_dir: Path
 ) -> Optional[Path]:
@@ -1866,13 +1949,15 @@ def _find_group_file_by_key(
     from src.dedup.unit_key import NicknameTableError
 
     try:
-        from src.dedup.unit_key import derive_unit_key, unit_keys_match
+        from src.dedup.unit_key import unit_keys_match
 
-        uk = derive_unit_key(unit_name)
+        uk = _unit_key(unit_name)
         if not uk.numbers:
             return None  # no number -> can't canonical-key match (avoid false links)
         for key, filename in group_index.items():
-            gk = derive_unit_key(key)
+            gk = _unit_key(
+                key
+            )  # derived once per distinct name (cached), not per person x unit
             if not gk.numbers:
                 continue
             matched, _ = unit_keys_match(uk, gk)
@@ -1882,8 +1967,21 @@ def _find_group_file_by_key(
                     return path
     except NicknameTableError:
         raise  # the table is missing/corrupt (alerted once): hold the step, never link blindly
-    except Exception:  # noqa: BLE001 - linking is best-effort; never block enrichment
-        return None
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - linking is best-effort; never block enrichment
+        observe_warn_counted(
+            "biographies",
+            "group_lookup_failed",
+            key=(type(e).__name__,),
+            unit=unit_name[:80],
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="Looking up the group of a unit raised, so the person is not linked to it and "
+            "NO provisional group is created for it (that would duplicate an existing group). "
+            "Check the error type (src.dedup.unit_key) and re-run Phase 3 biography enrichment",
+        )
+        raise GroupLookupFailed(unit_name) from e
     return None
 
 
@@ -2124,7 +2222,17 @@ def _create_provisional_group(
             canonical, group, group_index, people_groups_dir, unit_name, person_data
         )
     except Exception as e:  # noqa: BLE001 - best-effort; never block linking
-        logger.debug("provisional group create skipped for %r: %s", unit_name, e)
+        observe_warn_counted(
+            "group",
+            "provisional_create_failed",
+            key=(type(e).__name__,),
+            unit=unit_name[:80],
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="A provisional group could not be created for a person's unit, so the person "
+            "is not linked to it (retried next run). Check the error type (people_groups."
+            "_save_group, the group index) and re-run Phase 3 biography enrichment",
+        )
         return None
 
 
@@ -2169,7 +2277,10 @@ def _resolve_or_create_group_file(
     """Find the matching group file; if none and creation is enabled (grok_client+person_data
     both present), LLM-validate the unit and mint a provisional group. Returns a path or None.
     """
-    group_file = _find_group_file(unit_name, group_index, people_groups_dir)
+    try:
+        group_file = _find_group_file(unit_name, group_index, people_groups_dir)
+    except GroupLookupFailed:
+        return None  # alerted: absent is not known, so nothing is minted
     if group_file or grok_client is None or person_data is None:
         return group_file
     canon = _validate_and_canonicalize_unit(grok_client, unit_name)
@@ -2351,26 +2462,51 @@ def _enrich_people_parallel(
     def _enrich_one(pf):
         return enrich_person_biography(pf, grok_client, search_references_flag)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_enrich_one, pf): pf for pf in person_files}
-        for future in as_completed(futures):
-            pf = futures[future]
-            processed += 1
-            try:
-                if future.result():
-                    enriched += 1
-            except Exception as e:
-                logger.warning("Failed to enrich %s: %s", pf.stem, e)
-            if processed % 10 == 0 or processed == total:
-                logger.info(
-                    "  People progress: %d/%d done (%d enriched)",
-                    processed,
-                    total,
-                    enriched,
-                )
-            heartbeat.ping(f"{pf.stem} ({enriched} enriched)")
-
-    heartbeat.stop()
+    failed = 0
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(_enrich_one, pf): pf for pf in person_files}
+            for future in as_completed(futures):
+                pf = futures[future]
+                processed += 1
+                try:
+                    if future.result():
+                        enriched += 1
+                except (
+                    Exception
+                ) as e:  # noqa: BLE001 - one person must not stop the rest
+                    failed += 1
+                    observe_warn_counted(
+                        "enrich_biographies",
+                        "person_worker_failed",
+                        key=(type(e).__name__,),
+                        file=pf.stem,
+                        error=type(e).__name__,
+                        reason=str(e)[:200],
+                        note="Enriching one person raised; the person is skipped this run and "
+                        "retried next run. Check the error type; a code bug repeats for every "
+                        "person",
+                    )
+                if processed % 10 == 0 or processed == total:
+                    logger.info(
+                        "  People progress: %d/%d done (%d enriched)",
+                        processed,
+                        total,
+                        enriched,
+                    )
+                heartbeat.ping(f"{pf.stem} ({enriched} enriched)")
+    finally:
+        heartbeat.stop()
+    if failed:
+        observe_anomaly(
+            "enrich_biographies",
+            "people_workers_failed",
+            note="Some people could not be enriched because their worker raised (see the "
+            "person_worker_failed alerts); they are retried next run",
+            needed=total,
+            enriched=enriched,
+            failed=failed,
+        )
     return enriched
 
 

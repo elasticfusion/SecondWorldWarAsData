@@ -197,7 +197,17 @@ def _event_files(storage: Any) -> List[str]:
                     out.append(rel)
         except (
             Exception
-        ):  # noqa: BLE001  # nosec B112 - benign pattern-listing fallback (tries next glob; a real listing failure still yields [] which the caller surfaces)
+        ) as e:  # noqa: BLE001 - tries the next glob; an empty result is surfaced
+            observe_warn_counted(
+                "referential",
+                "event_listing_failed",
+                key=(pattern, type(e).__name__),
+                pattern=pattern,
+                reason=type(e).__name__,
+                note="listing event files failed for this pattern (the next pattern is tried); "
+                "if every pattern fails the event key-space is empty and references look "
+                "dangling - check storage access",
+            )
             continue
         if out:
             return out
@@ -759,7 +769,14 @@ def enforce(
     try:
         report = audit(storage)
     except Exception as e:  # noqa: BLE001
-        logger.warning("referential-integrity enforcement skipped (audit error): %s", e)
+        observe_error(
+            "referential",
+            "enforce_skipped",
+            reason=type(e).__name__,
+            err=str(e)[:200],
+            note="the referential-integrity audit failed, so NO dangling reference was checked "
+            "or repaired (status unknown, not clean); fix the error and re-run the phase",
+        )
         # status='unknown': audit did not complete -> this 0 is "not measured", not "clean".
         return {"edges": [], "total_dangling": 0, "error": str(e), "status": "unknown"}
 
@@ -878,7 +895,14 @@ def _enforce_for_phase(
         report.setdefault("status", "unknown" if report.get("error") else "ok")
         return report
     except Exception as e:  # noqa: BLE001
-        logger.warning("referential-integrity enforcement skipped: %s", e)
+        observe_error(
+            "referential",
+            "run_skipped",
+            reason=type(e).__name__,
+            err=str(e)[:200],
+            note="referential-integrity enforcement did not run (status unknown, not clean); "
+            "check storage access and re-run the phase",
+        )
         return _unknown_report(error=str(e))
 
 

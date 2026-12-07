@@ -12,7 +12,7 @@ from src.utils.text_utils import strip_control_chars
 _JSON_BLOCK_PATTERN = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
 _CODE_BLOCK_PATTERN = re.compile(r"```\s*\n(.*?)\n```", re.DOTALL)
 # ULID pattern: single source of truth (src.schemas.ULID_REGEX).
-from src.schemas import ULID_REGEX as _ULID_PATTERN
+from src.schemas import ULID_BODY, is_ulid
 
 
 class ValidationError(Exception):
@@ -58,10 +58,8 @@ def validate_ulid(value: str) -> bool:
     Raises:
         ValidationError: If invalid
     """
-    if not _ULID_PATTERN.match(value):
-        raise ValidationError(
-            f"Invalid ULID format: {value}. Must be 26 characters [0-9A-HJKMNP-TV-Z]"
-        )
+    if not is_ulid(value):
+        raise ValidationError(f"Invalid ULID format: {value}. Must match {ULID_BODY}")
     return True
 
 

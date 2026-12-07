@@ -322,6 +322,9 @@ def _store_notes(
     """
     stored = 0
     skipped_stub = 0
+    failed: List[str] = (
+        []
+    )  # "<note number>:<ExceptionType>" per citation that failed to store
     works_so_far: List[Dict[str, str]] = []
     for note in _expand_multidoc_notes(notes):
         material = _note_to_material(note)
@@ -356,6 +359,22 @@ def _store_notes(
                 note.get("number"),
                 e,
             )
+            failed.append(f"{note.get('number')}:{type(e).__name__}")
+    if failed:
+        observe_error(
+            "bib",
+            "store_notes_failed",
+            note=(
+                f"{len(failed)} citation(s) of {chapter} were not stored (no record, so no "
+                "provenance for them); see the per-note warnings, fix the cause and re-run "
+                "Phase 2 for this chapter"
+            ),
+            book=book,
+            chapter=chapter,
+            failed=len(failed),
+            stored=stored,
+            first=",".join(failed[:5]),
+        )
     return stored, skipped_stub
 
 
@@ -738,6 +757,13 @@ def _derive_bib_title(citation: Dict[str, Any], material: Dict[str, Any]) -> str
     return "Unknown"
 
 
+def clean_archive_reference(value: Any) -> Optional[str]:
+    """An archive reference as text, or None: the LLM / a stringified None writes "None" / "null"
+    for "no reference", which is not one."""
+    text = str(value).strip() if value is not None else ""
+    return None if text.casefold() in ("", "none", "null", "n/a") else text
+
+
 def _build_bib_entry(material: Dict[str, Any]) -> Dict[str, Any]:
     """Build a new bibliography entry from a material."""
     citation = material.get("citation") or {}
@@ -748,7 +774,9 @@ def _build_bib_entry(material: Dict[str, Any]) -> Dict[str, Any]:
         "citation": citation,
         "availability": material.get("availability", "unknown"),
         "resource_urls": material.get("resource_urls", []),
-        "archive_reference_number": material.get("archive_reference_number"),
+        "archive_reference_number": clean_archive_reference(
+            material.get("archive_reference_number")
+        ),
         "archive_physical_address": material.get("archive_physical_address"),
         "license": material.get("license", "unknown"),
         "license_notes": material.get("license_notes"),
@@ -1218,8 +1246,12 @@ def _merge_bib_fields(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
     every copy, and the furthest resolution state."""
     _merge_titles(base, rec)
     _merge_blocks(base, rec)
-    if not base.get("archive_reference_number") and rec.get("archive_reference_number"):
-        base["archive_reference_number"] = rec["archive_reference_number"]
+    if not clean_archive_reference(
+        base.get("archive_reference_number")
+    ) and clean_archive_reference(rec.get("archive_reference_number")):
+        base["archive_reference_number"] = clean_archive_reference(
+            rec["archive_reference_number"]
+        )
     _merge_copies(base, rec)
     if _resolution_rank(rec) > _resolution_rank(base):
         # as a unit: a stale field of the other record never mixes in
@@ -1795,6 +1827,7 @@ def _persist_merged_bib(canon_path, canon_name, merged, files, removed=None) -> 
     from src.utils.file_lock import write_json_with_lock
 
     merged_away = 0
+    unlink_failed: List[str] = []
     try:
         if not write_json_with_lock(canon_path, merged, entity="bibliography"):
             observe_error(
@@ -1815,8 +1848,29 @@ def _persist_merged_bib(canon_path, canon_name, merged, files, removed=None) -> 
                     if removed is not None:
                         removed.append(f.name)
                 except OSError:
-                    pass
+                    unlink_failed.append(f.name)
     except Exception as e:  # noqa: BLE001 - reconcile must never break the run
-        logger.warning("reconcile bibliography %s failed: %s", canon_name, e)
+        observe_error(
+            "bib",
+            "reconcile_failed",
+            canon=canon_name,
+            shards=len(files),
+            error=type(e).__name__,
+            action="shards_kept",
+            note="the canonical write raised; all source shards are kept (no data deleted). "
+            "Fix the error named here and re-run the bibliography merge",
+        )
         return -1
+    if unlink_failed:
+        observe_error(
+            "bib",
+            "reconcile_shard_left",
+            canon=canon_name,
+            left=len(unlink_failed),
+            first=",".join(unlink_failed[:5]),
+            action="canonical_written_shards_left",
+            note="the merged record is written but these source shards could not be deleted; "
+            "they will be merged again (harmless) until removed: check the folder's "
+            "permissions / S3 mount and delete them",
+        )
     return merged_away

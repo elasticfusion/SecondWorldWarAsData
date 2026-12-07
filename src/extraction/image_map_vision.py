@@ -33,7 +33,7 @@ from src.extraction.media_classify import (
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
-from src.utils.observe import observe, observe_warn
+from src.utils.observe import observe, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -160,13 +160,22 @@ MAX_VISION_ATTEMPTS = 3
 MAX_HOST_UNAVAILABLE_RUNS = 5
 
 
+def _to_person(rec: Dict[str, Any]) -> str:
+    """Hand the image's map decision to a person: ``map_vision_needs_human`` (its own marker:
+    ``needs_review`` is also set by the caption step for unrelated reasons) and ``needs_review``
+    (what a person looks at). Not re-asked or re-alerted until a person clears the marker.
+    """
+    rec["needs_review"] = True
+    rec["map_vision_needs_human"] = True
+    return "needs_human"
+
+
 def _vision_step(rec: Dict[str, Any], output_root: Path, grok_client) -> str:
     """Decide a pending image's map-vs-image. Returns 'map' | 'not_map' | 'undecided' |
     'needs_human' (attempt cap reached)."""
     attempts = int(rec.get("map_vision_attempts") or 0)
     if attempts >= MAX_VISION_ATTEMPTS:
-        rec["needs_review"] = True
-        return "needs_human"
+        return _to_person(rec)
     try:
         is_map, classification, description = _decide(rec, output_root, grok_client)
     except ImageHostUnavailable as e:
@@ -179,8 +188,7 @@ def _vision_step(rec: Dict[str, Any], output_root: Path, grok_client) -> str:
         runs = int(rec.get("host_unavailable_runs") or 0) + 1
         rec["host_unavailable_runs"] = runs
         if runs >= MAX_HOST_UNAVAILABLE_RUNS:
-            rec["needs_review"] = True
-            return "needs_human"
+            return _to_person(rec)
         return "host_unavailable"
     if is_map is None:
         rec["map_vision_attempts"] = attempts + 1
@@ -218,6 +226,12 @@ def _resolve_one(
         if rec.get("map_check_basis") == "grok_vision"
         else None
     )
+    from src.utils.url_hygiene import clean_url
+
+    if not clean_url(str(rec.get("url") or "")):
+        # a URL that is rejected never becomes acceptable on a retry: a terminal state for a
+        # person, not a "persist_failed" that alerts every run for ever
+        return _to_person(rec)
     map_id = _persist_as_map(rec, output_root, vision_at, download, grok_client)
     if not map_id:
         # Classified as a map but the Map could not be created: keep it retryable (pending) WITH
@@ -236,6 +250,8 @@ def _needs_resolution(rec: Any) -> bool:
     if not isinstance(rec, dict):
         return False
     check = rec.get("map_check")
+    if check == MAP_CHECK_PENDING and rec.get("map_vision_needs_human"):
+        return False  # handed to a person (alerted when it was): not re-asked or re-alerted
     return check == MAP_CHECK_PENDING or (
         check == MAP_CHECK_MAP and not rec.get("superseded_by_map_id")
     )
@@ -263,13 +279,27 @@ def _resolve_file(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - one image must not abort the step
+        logger.exception("map vision failed for %s", f.name)
         observe(
             "images",
             "map_vision_error",
             status="warn",
             image=f.name,
             err=type(e).__name__,
+            note="map vision raised after (maybe) a verdict; the verdict is saved so Grok is not "
+            "asked again. Fix the error in the traceback above and re-run Phase 3",
         )
+        # a verdict reached before the exception (is_map / map_vision_checked_at on ``rec``) is
+        # kept: the next run retries only what failed, not the paid vision call
+        if rec != snapshot and not persist_delta(f, snapshot, rec, f.parent.name):
+            observe_warn_counted(
+                "images",
+                "map_vision_verdict_not_saved",
+                key=(type(e).__name__,),
+                note="a vision verdict could not be saved after an error, so Grok is asked "
+                "again next run; fix the write error in this task's log",
+                image=f.name,
+            )
         return "undecided"
     # Every outcome changes the record (verdict, attempt counter, needs_review) — persist it so
     # the next run neither loses the verdict nor re-asks Grok.

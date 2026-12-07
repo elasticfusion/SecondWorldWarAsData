@@ -37,6 +37,7 @@ from src.utils.url_hygiene import (
     has_secret_params,
     redact_url,
     resolved_host_is_safe,
+    stream_capped,
     validated_fetch_url,
 )
 
@@ -145,31 +146,50 @@ def _one_hop(session, url: str, timeout: int, read_body: bool = True):
     if read_body and not (
         resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308)
     ):
-        resp._wwii_text = _read_hop_text(resp, url)
-    try:
-        resp.close()
-    except Exception:  # noqa: BLE001
-        pass
+        text = _read_hop_text(resp, url)
+        if text is None:
+            _close_quietly(resp)
+            return None  # a failed hop: transient, never "dead"
+        resp._wwii_text = text
+    _close_quietly(resp)
     return resp
 
 
-def _read_hop_text(resp, url: str) -> str:
-    """Stream a terminal hop's body with a hard byte cap; decode to text. Fail-safe to ''."""
+def _close_quietly(resp) -> None:
     try:
-        body = b""
-        for chunk in resp.iter_content(8192):
-            body += chunk
-            if len(body) > _MAX_BYTES:
-                logger.warning(
-                    "response exceeded %d bytes, truncating: %s",
-                    _MAX_BYTES,
-                    redact_url(url),
-                )
-                break
-        return body.decode(resp.encoding or "utf-8", "replace")
-    except Exception as e:  # noqa: BLE001
+        resp.close()
+    except Exception as e:  # noqa: BLE001 - closing is best-effort
+        logger.debug("response close failed: %s", _safe_text(e))
+
+
+def _read_hop_text(resp, url: str) -> Optional[str]:
+    """Stream a terminal hop's body through the ONE capped reader (``stream_capped``: decoded cap,
+    compressed-read cap against a gzip bomb, wall-clock deadline against a slow-drip host) and
+    decode it. None = the hop FAILED (over a cap, too slow, unreadable): half a page must never be
+    read as the page, so the caller treats it as a transient hop (Wayback fallback)."""
+    try:
+        body, why = stream_capped(resp, _MAX_BYTES)
+    except Exception as e:  # noqa: BLE001 - a body read error is a failed hop
+        why, body = type(e).__name__, b""
         logger.debug("body read error for %s: %s", redact_url(url), _safe_text(e))
-        return ""
+    if why != "ok":
+        observe_warn_counted(
+            "url_fetch",
+            "body_read_failed",
+            key=(why, urlparse(url).hostname or ""),
+            reason=why,
+            host=urlparse(url).hostname or "",
+            note="a fetched page body was not read in full (over the size cap, a compressed "
+            "bomb, too slow, or a read error), so the hop was treated as failed and the "
+            "Wayback fallback used. A repeating host: add it to the blocklist or check its size",
+        )
+        return None
+    try:
+        return body.decode(resp.encoding or "utf-8", "replace")
+    except (
+        LookupError
+    ):  # a charset Python does not know (host-controlled): read as UTF-8
+        return body.decode("utf-8", "replace")
 
 
 def _hop_text(resp) -> str:

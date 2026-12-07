@@ -71,7 +71,18 @@ def _not_kept(what: str, source: str, error: str, note: str) -> None:
 
 
 def _make_key(source: str, query: str) -> str:
-    """Create cache key from source and query."""
+    """Create cache key from source and query. The FULL digest (security verdicts such as
+    ``link_allowed_v1`` are keyed on attacker-chosen URLs: a 64-bit prefix is birthday-searchable)
+    over a length-prefixed source, so ``("a:b", "c")`` and ``("a", "b:c")`` never collide.
+    """
+    h = hashlib.sha256(f"{len(source)}:{source}\0{query}".encode()).hexdigest()
+    return f"search#{source}#{h}"
+
+
+def _legacy_key(source: str, query: str) -> str:
+    """The key entries were stored under before 2026-12-07 (64-bit prefix). Read only, so stored
+    verdicts (OpenSERP answers, Nominatim, operator ``link_allowed_v1`` overrides) are not lost
+    and paid for again; they expire under their own TTL. Never written."""
     h = hashlib.sha256(f"{source}:{query}".encode()).hexdigest()[:16]
     return f"search#{source}#{h}"
 
@@ -79,8 +90,8 @@ def _make_key(source: str, query: str) -> str:
 def get_cached(source: str, query: str) -> Optional[str]:
     """Get cached search result. Returns content string, "NOT_FOUND" for negative cache, or None if not cached."""
     backend = _get_backend()
-    key = _make_key(source, query)
-    return backend.get(key)
+    found = backend.get(_make_key(source, query))
+    return found if found is not None else backend.get(_legacy_key(source, query))
 
 
 def cache_result(

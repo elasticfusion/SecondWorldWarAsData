@@ -1,5 +1,6 @@
 """Markdown content parsing with entity extraction."""
 
+import bisect
 import functools
 import logging
 import re
@@ -18,7 +19,12 @@ from src.models import (
     PageMarker,
     Paragraph,
 )
-from src.utils.observe import observe, observe_error, observe_warn_counted
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn_counted,
+)
 
 # Compiled regex patterns for performance
 _BLOCKQUOTE_PATTERN = re.compile(r"^>\s*")
@@ -450,6 +456,19 @@ def _extract_anchor_maps(
 _MAP_IMG_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".webp")
 
 
+def _absolute_map_allowed(url: str, base_url: str) -> bool:
+    """An ABSOLUTE map link is fetched as an image only when it names an image file or lives on the
+    source document's own host: ``https://www.google.com/maps/...`` is a web page, not a map image.
+    """
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    if parts.path.lower().endswith(_MAP_IMG_EXTS):
+        return True
+    base_host = urlsplit(base_url).hostname if base_url else None
+    return bool(base_host) and (parts.hostname or "").lower() == base_host.lower()
+
+
 def _resolve_map_target(target: str, base_url: str) -> str:
     """Resolve a ``[Map X](target)`` target to an absolute URL, or "" if it should be skipped.
 
@@ -463,7 +482,7 @@ def _resolve_map_target(target: str, base_url: str) -> str:
 
     low = target.lower()
     if low.startswith("http://") or low.startswith("https://"):
-        return target
+        return target if _absolute_map_allowed(target, base_url) else ""
     is_asset = low.endswith(_MAP_IMG_EXTS) or low.startswith("maps/") or "/maps/" in low
     if not (base_url and is_asset):
         return ""
@@ -592,6 +611,12 @@ def _build_page_map(content: str) -> Dict[int, int]:
 _ANY_PAGE_MARKER = re.compile(r'<(a|span) id="page(\d+)"></\1>|\*\\--(\d+)--\*')
 
 
+class _PageMap(dict):
+    """{position: page} plus the sorted positions, so a lookup is a bisect, not a sort."""
+
+    sorted_keys: List[int]
+
+
 def _paginate(content: str) -> Tuple[str, Dict[int, int], List[Tuple[int, str]]]:
     """(content WITHOUT page markers, {position in it: page}, [(page, marker type)]).
 
@@ -599,7 +624,7 @@ def _paginate(content: str) -> Tuple[str, Dict[int, int], List[Tuple[int, str]]]
     marker-free content: a marker inside a paragraph's first 60 characters (a HyperWar paragraph
     rejoined across a page) would otherwise make it unlocatable."""
     pieces: List[str] = []
-    page_map: Dict[int, int] = {}
+    page_map = _PageMap()
     markers: List[Tuple[int, str]] = []
     size = 0
     last = 0
@@ -612,6 +637,9 @@ def _paginate(content: str) -> Tuple[str, Dict[int, int], List[Tuple[int, str]]]
         markers.append((page, "anchor" if m.group(2) else "separator"))
         last = m.end()
     pieces.append(content[last:])
+    page_map.sorted_keys = sorted(
+        page_map
+    )  # bisect index, built once (not per paragraph)
     return "".join(pieces), page_map, markers
 
 
@@ -667,22 +695,32 @@ def _find_page_number(
 
 def _page_in_effect(page_map: Dict[int, int], located: int) -> Optional[int]:
     """The page whose marker is at or before ``located`` (markers precede the text they page)."""
-    current_page = None
-    for pos in sorted(page_map.keys()):
-        if pos <= located:
-            current_page = page_map[pos]
-        else:
-            break
-    return current_page
+    keys = getattr(page_map, "sorted_keys", None)
+    if keys is None:
+        keys = sorted(page_map)
+    index = bisect.bisect_right(keys, located)
+    return page_map[keys[index - 1]] if index else None
 
 
 def _page_end(
-    page_map: Dict[int, int], found_pos: int, page: Optional[int], text: str
+    page_map: Dict[int, int],
+    found_pos: int,
+    page: Optional[int],
+    text: str,
+    content: str = "",
 ) -> Optional[int]:
     """The page a paragraph ends on when it runs past the page it starts on, else None."""
     if found_pos == -1 or page is None:
         return None
-    end_page = _page_in_effect(page_map, found_pos + max(len(text) - 1, 0))
+    # ``text`` has lost its "> " block-quote prefixes, so its length undershoots the span in the
+    # content: anchor on the paragraph's last line instead, found from its start.
+    tail = text.rstrip().rsplit("\n", 1)[-1][-40:]
+    tail_pos = content.find(tail, found_pos) if content and tail else -1
+    end_pos = max(
+        tail_pos + len(tail) - 1 if tail_pos != -1 else 0,
+        found_pos + max(len(text) - 1, 0),
+    )
+    end_page = _page_in_effect(page_map, end_pos)
     return end_page if end_page is not None and end_page != page else None
 
 
@@ -844,7 +882,7 @@ def _create_paragraphs(
         else:
             search_from = found_pos + 1  # advance so repeats resolve sequentially
 
-        page_end = _page_end(page_map, found_pos, current_page, para_text)
+        page_end = _page_end(page_map, found_pos, current_page, para_text, content)
         para = Paragraph(
             absolute_number=para_num,
             text=para_text,
@@ -1683,6 +1721,15 @@ def parse_content_file(
     from src.notes import separate_notes_detailed
 
     body, notes, separation = separate_notes_detailed(content, metadata.source_url)
+    if separation.nav_lines_removed:
+        observe_info(
+            "parser",
+            "nav_lines_removed",
+            note="site-navigation links removed from the body (expected on HyperWar pages)",
+            book=metadata.book,
+            file=str(file_path),
+            count=separation.nav_lines_removed,
+        )
     if separation.duplicates:
         from src.utils.observe import observe_warn_counted
 

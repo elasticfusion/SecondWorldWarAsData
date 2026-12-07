@@ -465,9 +465,21 @@ def _grok_provenance(grok_client: Any) -> Dict[str, Any]:
     }
 
 
-def _death_date_provenance(grok_client: Any, answer_date: str) -> Dict[str, Any]:
-    """Where a death date came from (it is an LLM answer, not a record): deterministic provenance."""
-    return {**_grok_provenance(grok_client), "death_date": answer_date}
+def _death_date_provenance(
+    grok_client: Any, answer_date: str, author: str = ""
+) -> Dict[str, Any]:
+    """Where a death date came from (it is an LLM answer, not a record): deterministic provenance,
+    with the RequestID of the question (``request_identity.request_id``, the same hash the request
+    carries) so the answer can be traced to its request."""
+    out = {**_grok_provenance(grok_client), "death_date": answer_date}
+    if author:
+        from src.utils import request_identity
+        from src.utils.prompt_loader import render_prompt as _rp
+
+        out["request_id"] = request_identity.request_id(
+            _rp("author_death_date", author=author), None, "supplemental_advanced"
+        )
+    return out
 
 
 def _open_library_death_source(entry: dict) -> Optional[Dict[str, Any]]:
@@ -502,7 +514,7 @@ def _write_copyright_status(
         death_date = get_author_death_date(author, grok_client)
         if death_date is None:
             return False  # alerted by get_author_death_date
-        source = _death_date_provenance(grok_client, death_date)
+        source = _death_date_provenance(grok_client, death_date, author)
     copyright_status = determine_copyright_status(
         citation, death_date, citation.get("publication_country"), source
     )

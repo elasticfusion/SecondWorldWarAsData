@@ -73,6 +73,45 @@ _EXACT_ISO = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
 
 _ZULU_SOURCES = ("zulu", "gmt", "utc")
 
+# The precision tags the Phase 2 dates prompt offers (``batch_parallel._dates_spec`` builds its
+# text from these, so prompt and validation cannot drift).
+DATE_PRECISIONS = (
+    "exact",
+    "early",
+    "mid",
+    "late",
+    "spring",
+    "summer",
+    "fall",
+    "winter",
+)
+TIME_PRECISIONS = ("exact", "approximate")
+
+
+def _checked_precision(value: Any, allowed: tuple, field: str) -> Optional[str]:
+    """``value`` when it is one of ``allowed`` (case-folded), else None with a counted warning: an
+    LLM tag outside the offered set is not a stated precision and must not be stored as one.
+    """
+    if value is None or value == "":
+        return None
+    tag = str(value).strip().lower()
+    if tag in ("null", "none"):  # the prompt spells "no value" as null
+        return None
+    if tag in allowed:
+        return tag
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "dates",
+        "bad_precision",
+        key=(field, tag[:20]),
+        note=f"the model returned {field}={str(value)[:30]!r}, not one of "
+        f"{'|'.join(allowed)}; stored as null (date_start/original_text are unchanged). "
+        "If it repeats, review the dates prompt",
+        field=field,
+    )
+    return None
+
 
 def _build_normalized_datetime(mention: Dict[str, Any]) -> Optional[str]:
     """ISO-8601 normalized datetime, ONLY for an exact-ISO ``date_start`` (YYYY, YYYY-MM,
@@ -121,8 +160,12 @@ def make_date_record(
         "date_end": obj.get("date_end"),
         "time_start": obj.get("time_start"),
         "time_end": obj.get("time_end"),
-        "time_precision": obj.get("time_precision"),
-        "date_precision": obj.get("date_precision"),
+        "time_precision": _checked_precision(
+            obj.get("time_precision"), TIME_PRECISIONS, "time_precision"
+        ),
+        "date_precision": _checked_precision(
+            obj.get("date_precision"), DATE_PRECISIONS, "date_precision"
+        ),
         "time_source": obj.get("time_source"),
         "original_text": obj.get("original_text", ""),
         "normalized_datetime": _build_normalized_datetime(obj),

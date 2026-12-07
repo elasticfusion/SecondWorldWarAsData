@@ -2,8 +2,11 @@
 
 import json
 import logging
+import math
+import os
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -31,7 +34,7 @@ def _xai_wait(resp: Optional[requests.Response], attempt: int) -> float:
         wait = float(raw) if raw is not None else 4.0 * 2**attempt
     except (TypeError, ValueError):
         wait = 4.0 * 2**attempt
-    if wait != wait:  # NaN
+    if math.isnan(wait):
         wait = 4.0 * 2**attempt
     return max(0.0, min(wait, XAI_MAX_WAIT_S))
 
@@ -180,9 +183,7 @@ def batch_min_requests(config: Optional[Dict[str, Any]] = None) -> int:
     """The smallest request count worth a batch: ``BATCH_MIN_REQUESTS`` (env), else
     ``batch.min_requests``, else 50. Fewer are answered live (``GrokClient.submit_batch``);
     0 batches everything."""
-    import os as _os
-
-    raw = _os.environ.get("BATCH_MIN_REQUESTS") or (
+    raw = os.environ.get("BATCH_MIN_REQUESTS") or (
         ((config or {}).get("batch") or {}).get("min_requests")
     )
     try:
@@ -206,9 +207,7 @@ def in_task_wait_minutes(config: Optional[Dict[str, Any]] = None) -> float:
     ``batch.in_task_wait_minutes``, else 5 (the task is the expensive part: an unanswered
     round goes to the poller Lambda, which checks every 5 minutes, and a new task resumes the run).
     """
-    import os as _os
-
-    raw = _os.environ.get("BATCH_IN_TASK_WAIT_MINUTES") or (
+    raw = os.environ.get("BATCH_IN_TASK_WAIT_MINUTES") or (
         ((config or {}).get("batch") or {}).get("in_task_wait_minutes")
     )
     try:
@@ -246,6 +245,9 @@ DEFAULT_BATCH_MIN_REQUESTS = 50
 MAX_IN_TASK_WAIT_MINUTES = 100.0  # < the poller's 2 h in_task adopt age, with margin
 
 
+_NOT_OK_FINISH = ("length", "content_filter")
+
+
 @dataclass
 class BatchResult:
     """Result for a single request in a batch."""
@@ -266,7 +268,11 @@ class BatchResult:
         on =='stop' discarded valid content (re-billed via realtime retry + counted as a partial
         failure). Only a genuine truncation ('length') or an error/empty body is NOT ok.
         """
-        return bool(self.content) and self.finish_reason != "length" and not self.error
+        return (
+            bool(self.content)
+            and self.finish_reason not in _NOT_OK_FINISH
+            and not self.error
+        )
 
     @property
     def truncated(self) -> bool:
@@ -280,6 +286,8 @@ class BatchResult:
             return "error"
         if self.finish_reason == "length":
             return "truncated"
+        if self.finish_reason == "content_filter":
+            return "error"  # a filtered answer is cut short or refused: never valid
         return "valid"
 
     @property
@@ -325,9 +333,7 @@ def strict_alignment(phase: str = "") -> bool:
     """Phase 3 pairs an answer with a request ONLY by the id the batch returned with it (owner
     2026-11-20: provenance guaranteed). ``phase`` is a phase script / PIPELINE_PHASE name; empty
     reads PIPELINE_PHASE."""
-    import os as _os
-
-    return "phase3" in (phase or _os.environ.get("PIPELINE_PHASE", ""))
+    return "phase3" in (phase or os.environ.get("PIPELINE_PHASE", ""))
 
 
 def align_by_request_id(
@@ -388,7 +394,7 @@ def _no_ids_of_ours(
             note="no result carries our request id; mapping by position",
         )
         return ordered
-    from src.utils.observe import observe_error
+    from src.utils.observe import observe_error  # tests patch the source module
 
     observe_error(
         "batch",
@@ -508,15 +514,20 @@ class BatchMetrics:  # pylint: disable=too-many-instance-attributes
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize metrics to dict for JSON persistence."""
-        from dataclasses import asdict  # pylint: disable=import-outside-toplevel
-
         return asdict(self)
 
 
 class BatchRequest:
     """A single request to be submitted in a batch."""
 
-    __slots__ = ("request_id", "messages", "model", "temperature", "cache_type")
+    __slots__ = (
+        "request_id",
+        "messages",
+        "model",
+        "temperature",
+        "cache_type",
+        "book",
+    )
 
     def __init__(
         self,
@@ -525,7 +536,11 @@ class BatchRequest:
         model: str,
         temperature: float,
         cache_type: str,
+        book: str = "",
     ):
+        self.book = (
+            book  # the book whose cache the answer belongs to (set at queue time)
+        )
         self.request_id = request_id
         self.messages = messages
         self.model = model
@@ -565,8 +580,6 @@ class BatchCollector:
     """Collects API requests for batch submission instead of real-time calls."""
 
     def __init__(self):
-        import threading
-
         self.requests: List[BatchRequest] = []
         self._seen: Dict[str, BatchRequest] = {}
         self._lock = threading.Lock()
@@ -619,10 +632,8 @@ class BatchCollector:
 
         Fails LOUD on an absolute request-count or byte ceiling (independent of the default-off
         credit gate) so a runaway batch can't be submitted unbounded."""
-        import os as _os
-
-        max_reqs = int(_os.environ.get("BATCH_MAX_REQUESTS", "20000"))
-        max_bytes = int(_os.environ.get("BATCH_MAX_BYTES", str(512 * 1024 * 1024)))
+        max_reqs = _env_int("BATCH_MAX_REQUESTS", 20000)
+        max_bytes = _env_int("BATCH_MAX_BYTES", 512 * 1024 * 1024)
         n = len(self.requests)
         if n > max_reqs:
             raise _submission_error(
@@ -634,19 +645,24 @@ class BatchCollector:
             )
         path.parent.mkdir(parents=True, exist_ok=True)
         total_bytes = 0
-        with open(path, "w", encoding="utf-8") as f:
-            for req in self.requests:
-                line = req.to_jsonl() + "\n"
-                total_bytes += len(line.encode("utf-8"))
-                if total_bytes > max_bytes:
-                    raise _submission_error(
-                        f"Batch JSONL exceeds BATCH_MAX_BYTES={max_bytes} at request "
-                        f"~{len(self.requests)} — refusing to submit (raise the limit explicitly).",
-                        "split the work or raise BATCH_MAX_BYTES deliberately, then rerun",
-                        reason="max_bytes",
-                        requests=n,
-                    )
-                f.write(line)
+        tmp = path.with_name(path.name + ".tmp")  # renamed only when complete
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                for req in self.requests:
+                    line = req.to_jsonl() + "\n"
+                    total_bytes += len(line.encode("utf-8"))
+                    if total_bytes > max_bytes:
+                        raise _submission_error(
+                            f"Batch JSONL exceeds BATCH_MAX_BYTES={max_bytes} at request "
+                            f"~{len(self.requests)} — refusing to submit (raise the limit explicitly).",
+                            "split the work or raise BATCH_MAX_BYTES deliberately, then rerun",
+                            reason="max_bytes",
+                            requests=n,
+                        )
+                    f.write(line)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
         observe(
             "batch",
             "size",
@@ -659,6 +675,26 @@ class BatchCollector:
         return n
 
 
+def _env_int(name: str, default: int) -> int:
+    """A whole-number env setting; a bad value alerts and falls back to the default."""
+    raw = os.environ.get(name)
+    if raw in (None, ""):
+        return default
+    try:
+        return int(str(raw))
+    except ValueError:
+        observe(
+            "batch",
+            "env_invalid",
+            status="warn",
+            name=name,
+            value=str(raw)[:40],
+            default=default,
+            note=f"{name} is not a whole number: using the default; fix the setting",
+        )
+        return default
+
+
 def _not_created(e: BaseException) -> bool:
     """A create xAI cannot have run: still rate-limited / unavailable, or never sent."""
     text = str(e)
@@ -667,7 +703,7 @@ def _not_created(e: BaseException) -> bool:
 
 def _alert_create_uncertain(batch_name: str, file_id: Any) -> None:
     """The create may have reached xAI: say so, so nobody pays for the batch twice."""
-    from src.utils.observe import observe_error
+    from src.utils.observe import observe_error  # tests patch the source module
 
     observe_error(
         "batch",
@@ -882,6 +918,47 @@ def retrieve_results(api_key: str, batch_id: str) -> Dict[str, BatchResult]:
     return results
 
 
+def _fetch_results_page(
+    api_key: str, batch_id: str, params: Dict[str, Any]
+) -> Dict[str, Any]:
+    """One page of the batch's results from the xAI API."""
+    return xai_request(
+        "GET",
+        f"/batches/{batch_id}/results",
+        api_key,
+        what="retrieve",
+        timeout=60,
+        params=params,
+    ).json()
+
+
+def _error_text(batch_result: Dict[str, Any]) -> str:
+    """The error of one batch result as text (a non-string error is JSON-encoded)."""
+    raw_error = batch_result.get("error") or ""
+    return (
+        raw_error if isinstance(raw_error, str) else json.dumps(raw_error, default=str)
+    )
+
+
+def _batch_result_from_item(item: Dict[str, Any]) -> "BatchResult":
+    """The ``BatchResult`` of one results-page item (an error result when it has no choices)."""
+    rid = item.get("batch_request_id", "")
+    batch_result = item.get("batch_result") or {}
+    error_msg = _error_text(batch_result)
+    response = batch_result.get("response") or {}
+    completion = response.get("chat_get_completion") or {}
+    choices = completion.get("choices") or []
+    if choices:
+        return BatchResult(
+            request_id=rid,
+            content=(choices[0].get("message") or {}).get("content") or "",
+            finish_reason=choices[0].get("finish_reason", "unknown"),
+            error=error_msg,
+            model=str(completion.get("model") or ""),
+        )
+    return BatchResult(request_id=rid, error=error_msg or "no choices returned")
+
+
 def retrieve_results_ordered(api_key: str, batch_id: str) -> List["BatchResult"]:
     """Retrieve all batch results as a LIST in the API's order (NOT submission order: callers
     must ``align_by_request_id`` first - each item's ``batch_request_id`` is our custom_id,
@@ -889,43 +966,29 @@ def retrieve_results_ordered(api_key: str, batch_id: str) -> List["BatchResult"]
     submission order no longer holds). Order is preserved across pagination."""
     ordered: List["BatchResult"] = []
     pagination_token: Optional[str] = None
+    seen_tokens: set = set()
     while True:
         params: Dict[str, Any] = {"page_size": 100}
         if pagination_token:
             params["pagination_token"] = pagination_token
-        data = xai_request(
-            "GET",
-            f"/batches/{batch_id}/results",
-            api_key,
-            what="retrieve",
-            timeout=60,
-            params=params,
-        ).json()
-        for item in data.get("results", []):
-            rid = item.get("batch_request_id", "")
-            batch_result = item.get("batch_result", {})
-            error_msg = batch_result.get("error", "")
-            completion = batch_result.get("response", {}).get("chat_get_completion", {})
-            choices = completion.get("choices", [])
-            if choices:
-                ordered.append(
-                    BatchResult(
-                        request_id=rid,
-                        content=choices[0].get("message", {}).get("content", ""),
-                        finish_reason=choices[0].get("finish_reason", "unknown"),
-                        error=error_msg,
-                        model=str(completion.get("model") or ""),
-                    )
-                )
-            else:
-                ordered.append(
-                    BatchResult(
-                        request_id=rid, error=error_msg or "no choices returned"
-                    )
-                )
+        data = _fetch_results_page(api_key, batch_id, params)
+        ordered.extend(
+            _batch_result_from_item(item) for item in data.get("results", [])
+        )
         pagination_token = data.get("pagination_token")
         if not pagination_token:
             break
+        if pagination_token in seen_tokens:
+            observe_error(
+                "batch",
+                "pagination_loop",
+                batch=batch_id,
+                results=len(ordered),
+                note="xAI repeated a results pagination token: stopped paging; the missing "
+                "requests are retried. If this repeats, check the xAI results API",
+            )
+            break
+        seen_tokens.add(pagination_token)
     logger.info("Retrieved %d ordered results from batch %s", len(ordered), batch_id)
     return ordered
 

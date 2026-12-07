@@ -60,7 +60,7 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "maps": "2.33",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict; 2.32 features_truncated
     "map_features": "2.27",  # 2.27 provenance.features_truncated/features_dropped
     "bibliography": "2.42",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID; 2.40 mention SourceSectionID/nullable Sub-eventID, download scans; 2.42 source_label (D8/D9)
-    "images": "2.32",  # 2.31 copyright_date
+    "images": "2.33",  # 2.31 copyright_date; 2.33 map_vision_needs_human
     "source_section": "2.27",
     "supplemental": "2.26",  # registered 2026-12-05 at the version the fallback stamped
     "narrative_notes": "2.26",  # registered 2026-12-05 at the version the fallback stamped

@@ -488,7 +488,9 @@ def test_accented_place_and_resolver_match(cache, web):
         EP._search_grokipedia_place("Sainte-M\u00e8re-\u00c9glise")
         == "https://grokipedia.com/page/Sainte-M%C3%A8re-%C3%89glise"
     )
-    assert G._scrape_grokipedia_url("Karl D\u00f6nitz", 10) is not None
+    assert (
+        G._scrape_grokipedia_url("Sainte-M\u00e8re-\u00c9glise", 10) is not None
+    )  # the page must be the entity's: another name's first hit is no longer accepted
 
 
 def test_response_text_honours_a_declared_charset():

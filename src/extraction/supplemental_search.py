@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from src.utils.search_cache import cached_answer
 from src.grok_client import BatchModeCollecting
-from src.utils.observe import observe, observe_warn
+from src.utils.observe import observe, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,24 @@ def _unreachable(service: str, op: str, e: Exception) -> None:
     from src.utils import service_outage
 
     service_outage.failed(service, op, type(e).__name__)
+
+
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")  # an archive.org item identifier
+_LLM_URL_MAX = 500
+
+
+def _valid_llm_url(url: str) -> bool:
+    """An http(s) URL with a host, no whitespace / control characters, bounded length: the LLM's
+    reply is untrusted text, not yet a URL."""
+    from urllib.parse import urlsplit
+
+    if not url or len(url) > _LLM_URL_MAX or re.search(r"[\s\x00-\x1f\x7f]", url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        return False
 
 
 def search_archive_org(
@@ -134,7 +152,7 @@ def _search_archive_org_api(
 
             if docs:
                 identifier = docs[0].get("identifier")
-                if identifier:
+                if identifier and _IDENTIFIER_RE.fullmatch(str(identifier)):
                     result_url = f"https://archive.org/details/{identifier}"
                     logger.info("Found on Archive.org: %s", result_url)
                     return result_url
@@ -180,7 +198,7 @@ def _append_archive_candidate(doc: dict, out: "list[Dict[str, str]]") -> None:
     list-valued field read as its values. Skips docs with no identifier. Mutates ``out``.
     """
     identifier = doc.get("identifier")
-    if not identifier or not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", str(identifier)):
+    if not identifier or not _IDENTIFIER_RE.fullmatch(str(identifier)):
         return  # not an archive.org identifier: never built into a URL
     creator = doc.get("creator") or ""
     out.append(
@@ -429,7 +447,7 @@ def _fetch_archive_metadata(identifier: str) -> Optional[Dict]:
 
         resp = recorded_fetch(
             "archive-org",
-            f"https://archive.org/metadata/{identifier}",
+            f"https://archive.org/metadata/{quote(str(identifier), safe='')}",
             kind=TEXTUAL,
             method="GET",
             timeout=30.0,
@@ -612,7 +630,8 @@ def _extension(f: Dict[str, str]) -> str:
 
 
 def _dl_url(identifier: str, name: str) -> str:
-    return f"https://archive.org/download/{identifier}/{name}"
+    # file names are item data (spaces, '#', '?'): quoted, one path segment per part
+    return f"https://archive.org/download/{quote(identifier, safe='')}/{quote(name, safe='/')}"
 
 
 def _select_archive_pdf(identifier: str, files: list) -> Optional[str]:
@@ -844,9 +863,18 @@ def search_llm(
         )
 
         url = response.strip()
-        if url and url != "NOT_FOUND" and url.startswith("http"):
-            logger.info("Found via LLM: %s", url)
-            return url
+        if url and url != "NOT_FOUND":
+            if _valid_llm_url(url):
+                logger.info("Found via LLM (unverified, LLM-sourced): %s", url)
+                return url  # the caller marks it source "llm" and content-verifies it
+            observe_warn_counted(
+                "bib",
+                "llm_search_bad_url",
+                key=("llm_search_bad_url",),
+                note="the LLM answered with text that is not a usable http(s) URL; it was "
+                "dropped (cached answer: no copy via the LLM for this citation); find the copy by hand if it matters",
+                reply=url[:80],
+            )
 
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure

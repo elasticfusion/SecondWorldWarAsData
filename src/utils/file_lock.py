@@ -62,6 +62,83 @@ def _annotate_semantic_flags(filepath: Path, data: Any) -> None:
         _advisory_failed("semantic_flags", filepath.parent.name, e)
 
 
+def _fsync_dir(directory: str) -> None:
+    """fsync the directory so the rename of ``os.replace`` survives a power loss / SIGKILL of the
+    host (the file's own fsync does not cover its directory entry). Best-effort: platforms that
+    cannot open a directory skip it."""
+    import os as _os
+
+    try:
+        fd = _os.open(directory or ".", _os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        _os.fsync(fd)
+    except OSError as e:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "locked_json",
+            "dir_fsync_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="a directory could not be fsynced after a write: the rename may not survive a "
+            "crash of the host. A repeating error: check the output volume's health",
+        )
+    finally:
+        _os.close(fd)
+
+
+_TMP_SWEPT: set = set()
+_STALE_TMP_SECONDS = 3600.0
+
+
+def sweep_stale_tmp(directory: str, max_age_s: float = _STALE_TMP_SECONDS) -> int:
+    """Delete ``tmp*.tmp`` files older than ``max_age_s`` in ``directory``: the temp file of a
+    writer that was SIGKILLed between mkstemp and os.replace is never otherwise removed. Done once
+    per directory per process. Returns how many were removed."""
+    import os as _os
+    import time as _time
+
+    if directory in _TMP_SWEPT:
+        return 0
+    _TMP_SWEPT.add(directory)
+    removed = 0
+    try:
+        with _os.scandir(directory or ".") as it:
+            for entry in it:
+                if not (entry.name.startswith("tmp") and entry.name.endswith(".tmp")):
+                    continue
+                try:
+                    if _time.time() - entry.stat().st_mtime > max_age_s:
+                        _os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    continue  # raced with its writer or another sweeper
+    except OSError as e:
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "locked_json",
+            "tmp_sweep_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="stale temp files could not be listed in an output directory; check its "
+            "permissions",
+        )
+    if removed:
+        from src.utils.observe import observe_info
+
+        observe_info(
+            "locked_json",
+            "stale_tmp_removed",
+            note="temp files left by a killed writer were removed",
+            directory=directory,
+            removed=removed,
+        )
+    return removed
+
+
 def _atomic_write_json(filepath: Path, data: Any) -> None:
     """Crash-atomic JSON write: serialize fully, temp file in the same dir, fsync, os.replace. Never
     truncate-in-place (a mid-write crash would corrupt the file)."""
@@ -70,6 +147,7 @@ def _atomic_write_json(filepath: Path, data: Any) -> None:
 
     payload = json.dumps(data, indent=2, ensure_ascii=False)
     d = _os.path.dirname(str(filepath)) or "."
+    sweep_stale_tmp(d)
     tfd, tname = _tf.mkstemp(dir=d, suffix=".tmp")
     try:
         with _os.fdopen(tfd, "w", encoding="utf-8") as tf:
@@ -77,6 +155,7 @@ def _atomic_write_json(filepath: Path, data: Any) -> None:
             tf.flush()
             _os.fsync(tf.fileno())
         _os.replace(tname, filepath)
+        _fsync_dir(d)
     except BaseException as _se:
         if _os.path.exists(tname):
             _os.unlink(tname)
@@ -104,7 +183,9 @@ def atomic_write_bytes(filepath: Path, payload: bytes) -> None:
         mode = _os.stat(filepath).st_mode & 0o777
     except OSError:
         mode = 0o644
-    tfd, tname = _tf.mkstemp(dir=_os.path.dirname(str(filepath)) or ".", suffix=".tmp")
+    d = _os.path.dirname(str(filepath)) or "."
+    sweep_stale_tmp(d)
+    tfd, tname = _tf.mkstemp(dir=d, suffix=".tmp")
     try:
         with _os.fdopen(tfd, "wb") as tf:
             tf.write(payload)
@@ -112,6 +193,7 @@ def atomic_write_bytes(filepath: Path, payload: bytes) -> None:
             _os.fsync(tf.fileno())
         _os.chmod(tname, mode)
         _os.replace(tname, filepath)
+        _fsync_dir(d)
     except BaseException:
         if _os.path.exists(tname):
             _os.unlink(tname)

@@ -163,8 +163,6 @@ _SITUATIONAL_GEO_TYPES = (
     "bridgehead",
     "beachhead",
     "sector",
-    "bank",
-    "landmark",
 )
 
 

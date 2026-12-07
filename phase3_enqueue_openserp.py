@@ -26,7 +26,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn
 
 logger = logging.getLogger("phase3_enqueue_openserp")
 
@@ -62,21 +62,26 @@ def build_messages(
     corrupt-record alert."""
     from src.enrichment import openserp_enrichment as oe
     from src.enrichment.openserp_plan import MAX_SEARCHES, plan
+    from src.utils.entity_records import is_record_file, load_record
     from src.utils.config import load_config
 
     limit = oe._results_per_query(load_config().get("openserp", {}))
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
     messages: List[dict] = []
     per_type: Dict[str, int] = {}
+    skipped = 0
     for etype, f in _records(output_root):
         if f.name in oe.SKIP_FILES:
             continue
         if max_items and per_type.get(etype, 0) >= max_items:
             continue
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            logger.debug("skip unreadable %s: %s", f, e)
+        if not is_record_file(f):
+            continue  # an index / report / dotfile: not an entity
+        data = load_record(
+            f, "phase3_enqueue_openserp"
+        )  # corrupt -> alert + hold, not a skip
+        if data is None:
+            skipped += 1
             continue
         searches = plan(etype, data, limit)
         if not searches or all(oe.search_is_cached(*s) for s in searches):
@@ -92,6 +97,15 @@ def build_messages(
                 "enqueued_at": now,
                 "searches": [list(s) for s in searches[:MAX_SEARCHES]],
             }
+        )
+    if skipped:
+        observe_warn(
+            "phase3",
+            "openserp_fill_records_skipped",
+            skipped=skipped,
+            note="Entity files that could not be loaded were left out of the OpenSERP fill; a "
+            "corrupt one was alerted by name (record.corrupt) and holds the book. Fix or restore "
+            "those files, then re-run",
         )
     return messages
 

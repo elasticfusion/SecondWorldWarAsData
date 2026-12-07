@@ -17,12 +17,19 @@ from src.extraction.enrich_groups import enrich_all_groups
 from src.extraction.enrich_places import enrich_all_places
 from src.extraction.places import link_parent_place_ids
 from src.extraction.supplemental_advanced import enrich_bibliography
-from src.grok_client import BatchModeCollecting, GrokClient
+from src.grok_client import BatchModeCollecting, GrokClient, book_scope
 from src.schemas.entity_registry import PHASE3_COUNTED_ENTITY_DIRS
 from src.utils.batch_pending import Pending
 from src.utils.config import load_config
 from src.utils.logger import setup_logging
-from src.utils.observe import observe, observe_anomaly, observe_error, observe_warn
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
@@ -966,7 +973,15 @@ def _book_section_index(out):
         from src.extraction.image_place_link import _build_book_section_index
 
         return _build_book_section_index(out)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        observe_warn_counted(
+            "phase3",
+            "book_section_index_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="the book's SourceSectionID index could not be built, so images/maps linked "
+            "this run carry no origin_SourceSectionID; fix the error and re-run the step",
+        )
         return {}
 
 
@@ -1169,12 +1184,14 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
         )
 
         # Resolve bibliography sources (NARA, Archive.org, LOC)
-        from src.enrichment.bibliography_resolver import resolve_bibliography_dir
-
         resolve_config = _bibliography_resolve_config(config)
         resolve_stats: dict = {}
 
         def _resolve_bib() -> int:
+            # imported inside the step: an import failure is this step's failure (run_step
+            # records it), not a crash of the whole phase
+            from src.enrichment.bibliography_resolver import resolve_bibliography_dir
+
             resolve_stats.update(
                 resolve_bibliography_dir(
                     bib_dir, grok_client, resolve_config, max_items=args.max_items
@@ -1246,15 +1263,23 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
         noaa_token = config.get("api", {}).get("noaa_api_token", "")
         logger.info("[phase3 step 6/6] observed weather (pinned GHCN-Daily / NOAA)")
         _update_lock_status("step 6/6: enriching weather (NOAA)")
-        from src.enrichment.ghcnd import enrich_weather_observed
-
         weather_dir = args.output_dir / "weather"
+
+        def _observed_weather() -> int:
+            from src.enrichment.ghcnd import enrich_weather_observed
+
+            return enrich_weather_observed(weather_dir, noaa_token, args.max_items or 0)
+
         if weather_dir.exists():
-            total_enriched += _run_step(
-                "noaa_weather",
-                lambda: enrich_weather_observed(
-                    weather_dir, noaa_token, args.max_items or 0
-                ),
+            total_enriched += _run_step("noaa_weather", _observed_weather)
+        else:
+            observe_info(
+                "phase3",
+                "noaa_weather_skipped",
+                note="no weather records in this book's output (no output/weather directory), "
+                "so the observed-weather step did nothing; expected only for a book with no "
+                "dated weather",
+                weather_dir=str(weather_dir),
             )
 
     # D38: every sub-event lists the ids of every entity it mentions. LAST, so it sees the final
@@ -1376,10 +1401,13 @@ def _run_batch_rounds(
         )
         suffix = f"-r{rounds.count}-{len(queued)}reqs"
         try:
-            batch_id = grok_client.submit_batch(
-                batch_name=f"phase3-{book}"[: 128 - len(suffix)] + suffix,
-                max_wait_minutes=wait_minutes,
-            )
+            # in the book's scope: answers of requests queued outside it are cached where the
+            # re-run reads them (each request also records its own book at queue time)
+            with book_scope(os.environ.get("BOOK_NAME")):
+                batch_id = grok_client.submit_batch(
+                    batch_name=f"phase3-{book}"[: 128 - len(suffix)] + suffix,
+                    max_wait_minutes=wait_minutes,
+                )
         except BatchPending as e:
             logger.info("[phase3] %s: handed to the poller", e)
             _results_note(
@@ -1544,6 +1572,8 @@ def main():
 
     from src.utils.validation_stats import write_validation_stats as _write_val_stats
 
+    # no deferred_flags on purpose: semantic_flags.RESOLVED_IN_PHASE3 (geo_missing_coords) is
+    # resolved BY this phase, so after it the flag is a real signal and must alert (Phase 2 passes it)
     _write_val_stats(args.output_dir)
     # Referential-integrity repair + validate_phase3:
     #   • ECS/S3 run (S3_BUCKET set): do NOT run here. The local tree is synced to S3 AFTER this

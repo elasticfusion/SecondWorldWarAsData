@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Protocol
+from typing import Callable, List, Optional, Protocol, Set
 
 from src.utils.clock import utc_today_iso
 
@@ -332,18 +332,36 @@ _AWARD_POWER_PATTERNS = [
 ]
 
 
+def _compile_award_patterns() -> list:
+    """[(code, compiled whole-phrase regex, pattern length)] for every award pattern."""
+    return [
+        (code, re.compile(r"(?<!\w)" + re.escape(p) + r"(?!\w)"), len(p))
+        for code, patterns in _AWARD_POWER_PATTERNS
+        for p in patterns
+    ]
+
+
+_COMPILED_AWARD_PATTERNS = _compile_award_patterns()
+
+
 def awarding_power(award_name: Optional[str]) -> Optional[str]:
     """The nation that ISSUED an award, inferred from its name (not the recipient's
-    nationality). Returns a canonical code (USA/GBR/DEU/FRA/ITA/BEL/NLD) or None if
-    the award name is not recognized. Note the UK/French DFC collision resolves to
-    GBR here; a French DFC is vanishingly rare in this corpus and offline anyway."""
+    nationality). Returns a canonical code (USA/GBR/DEU/FRA/ITA/BEL/NLD/...) or None if
+    the award name is not recognized OR is ambiguous. Patterns match as whole phrases and the
+    LONGEST matching pattern wins ("croix de guerre 1940" -> BEL, not FRA's "croix de guerre").
+    Two nations with an equally long match (the Distinguished Flying Cross is both USA and GBR)
+    give None: the caller then falls back to the recipient's own nationality."""
     if not award_name:
         return None
     name = award_name.strip().lower()
-    for code, patterns in _AWARD_POWER_PATTERNS:
-        if any(p in name for p in patterns):
-            return code
-    return None
+    best_len = 0
+    codes: Set[str] = set()
+    for code, rx, n in _COMPILED_AWARD_PATTERNS:
+        if n >= best_len and rx.search(name):
+            if n > best_len:
+                best_len, codes = n, set()
+            codes.add(code)
+    return next(iter(codes)) if len(codes) == 1 else None
 
 
 def award_source_nationality(award: dict, person: dict) -> Optional[str]:
@@ -440,9 +458,11 @@ def enrich_person_awards(
 
 
 def _gather_person_awards(person: dict):
-    """Resolve (awards, name) for a person, setting up the biographical_profile. Mirrors the
+    """Resolve (awards, name) for a person (does not modify the person). Mirrors the
     original field-precedence (biographical_profile first, then top-level)."""
-    bp = person.setdefault("biographical_profile", {})
+    # read-only: the awards are filled in place, so the person is never given an empty profile
+    bp = person.get("biographical_profile")
+    bp = bp if isinstance(bp, dict) else {}
     awards = bp.get("military_awards") or person.get("military_awards") or []
     name = person.get("name") or person.get("current_name") or ""
     return awards, name

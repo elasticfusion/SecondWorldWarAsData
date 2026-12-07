@@ -498,24 +498,24 @@ def test_orphan_map_claims_no_vision_timestamp(tmp_path, monkeypatch):
     assert m["source_url"] == orphan and not m.get("map_vision_checked_at")
 
 
-def test_map_persist_failure_is_retryable_and_alerts(tmp_path, monkeypatch):
-    f = _pending_image(tmp_path, url="not a url")  # clean_url rejects -> no Map
-    alerts = []
-    monkeypatch.setattr(imv, "observe_warn", lambda *a, **k: alerts.append(a[1]))
+def test_a_map_whose_url_is_rejected_goes_to_a_person_once(tmp_path, monkeypatch):
+    # a URL clean_url rejects can never become a Map: terminal needs_review, not retried and
+    # re-alerted every run (Phase 3 review item)
+    f = _pending_image(tmp_path, url="not a url")
     monkeypatch.setattr(imv, "_image_bytes", lambda rec, root: b"img")
     monkeypatch.setattr(imv, "vision_is_map", lambda b, c, g: (True, _cap("map")))
-    assert imv.resolve_pending(tmp_path, object())["persist_failed"] == 1
+    assert imv.resolve_pending(tmp_path, object())["needs_human"] == 1
     rec = json.loads(f.read_text())
     assert (
-        rec["map_check"] == "pending_vision" and rec["is_map"] is True
+        rec["is_map"] is True and rec["map_vision_needs_human"] is True
     )  # verdict kept
-    assert alerts == ["map_persist_failed"]
 
     def _no_call(*_a):
-        pytest.fail("persist retry must not re-ask Grok")
+        pytest.fail("a record waiting for a person must not re-ask Grok")
 
     monkeypatch.setattr(imv, "vision_is_map", _no_call)
-    assert imv.resolve_pending(tmp_path, object())["persist_failed"] == 1
+    second = imv.resolve_pending(tmp_path, object())
+    assert second["needs_human"] == 0 and second["persist_failed"] == 0
 
 
 def test_link_persisted_map_uses_callers_grok_client(tmp_path, monkeypatch):

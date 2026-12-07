@@ -200,6 +200,58 @@ def _section_end(content: str, start: int) -> int:
     return len(content)
 
 
+def _warn_notes_after_rule(content: str, rule_end: int, ended_by: str) -> None:
+    """A horizontal rule ended the notes: when note definitions follow it, those notes stay in the
+    body. Name the rule as the cause so the source markdown can be fixed."""
+    if rule_end >= len(content) or ended_by:
+        return
+    rest = content[rule_end:]
+    later = [
+        n
+        for n in (definition_number(line) for line in rest.splitlines())
+        if n is not None
+    ]
+    if later:
+        observe_warn_counted(
+            "notes",
+            "rule_ended_notes",
+            key=(str(later[0]),),
+            note="a horizontal rule inside the notes section ended it early; the notes after it "
+            "stay in the body - remove the rule from the source markdown",
+            first_stranded_note=later[0],
+            stranded=len(later),
+        )
+
+
+def _ended_by(lines: List[str], used: int) -> str:
+    """The first line the parser did not read as a note (``""`` when it read them all)."""
+    return _QUOTE_PREFIX.sub("", lines[used]).strip() if used < len(lines) else ""
+
+
+def _section_notes_end(
+    head_start: int, rule_end: int, raw: List[str], lines: List[str], used: int
+) -> int:
+    """End offset of the notes section: only what the parser read, unless a nav line (or the
+    footer text up to the rule) follows, which goes with the notes."""
+    # A heading after the notes starts a section (an appendix, a "Bibliographical Note")
+    # that stays in the body: cut only what the parser read. A site-navigation line is
+    # page chrome: it and the footer text up to the rule go with the notes, as before.
+    end = head_start + sum(len(r) for r in raw[: 1 + used])
+    ended_by = _ended_by(lines, used)
+    if end < rule_end and is_nav_line(ended_by):
+        end = rule_end
+    elif end < rule_end and _MD_HEADING.match(ended_by):
+        observe_warn_counted(
+            "notes",
+            "heading_ended_notes",
+            key=(ended_by[:60],),
+            note="a section follows the notes with no rule between; it was kept in the "
+            "body. Check it is narrative and not more notes",
+            heading=ended_by[:120],
+        )
+    return end
+
+
 def _find_section(
     content: str, base_url: str
 ) -> Optional[Tuple[int, int, Dict[int, Note], List[int]]]:
@@ -215,37 +267,34 @@ def _find_section(
         )
         if not notes:
             continue
-        # A heading after the notes starts a section (an appendix, a "Bibliographical Note")
-        # that stays in the body: cut only what the parser read. A site-navigation line is
-        # page chrome: it and the footer text up to the rule go with the notes, as before.
-        end = head.start() + sum(len(r) for r in raw[: 1 + used])
-        ended_by = (
-            _QUOTE_PREFIX.sub("", lines[used]).strip() if used < len(lines) else ""
-        )
-        if end < rule_end and is_nav_line(ended_by):
-            end = rule_end
-        elif end < rule_end and _MD_HEADING.match(ended_by):
-            observe_warn_counted(
-                "notes",
-                "heading_ended_notes",
-                key=(ended_by[:60],),
-                note="a section follows the notes with no rule between; it was kept in the "
-                "body. Check it is narrative and not more notes",
-                heading=ended_by[:120],
-            )
+        end = _section_notes_end(head.start(), rule_end, raw, lines, used)
+        ended_by = _ended_by(lines, used)
+        _warn_notes_after_rule(content, rule_end, ended_by or "")
         return head.start(), end, notes, duplicates
     return None
 
 
+_NAV_ANCHOR = re.compile(
+    r"\[(?:Table of Contents|Previous Chapter|Next Chapter)\]\([^)\s]{0,300}\)",
+    re.IGNORECASE,
+)
+
+
 def _strip_nav(text: str) -> Tuple[str, int]:
+    """Remove the navigation LINKS of each navigation line (and the separators between them). Words
+    on the same line that are not navigation are narrative and stay."""
     removed = 0
 
     def _sub(m: "re.Match[str]") -> str:
         nonlocal removed
-        if len(_NAV_LINK.findall(m.group(0))) < _NAV_MIN_LINKS:
-            return m.group(0)
+        line = m.group(0)
+        if len(_NAV_LINK.findall(line)) < _NAV_MIN_LINKS:
+            return line
         removed += 1
-        return ""
+        rest = _NAV_ANCHOR.sub(" ", _QUOTE_PREFIX.sub("", line))
+        if not re.search(r"\w", rest):
+            return ""
+        return re.sub(r"\s{2,}", " ", rest).strip(" \t*|-")
 
     return _NAV.sub(_sub, text), removed
 

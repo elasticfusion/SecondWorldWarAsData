@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import unicodedata
 from typing import Any, Callable, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -20,6 +22,9 @@ import requests
 
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.http_text import response_text  # Grokipedia serves undeclared UTF-8
+from src.utils import (
+    observe as _obs,
+)  # late-bound: observe_warn_counted is looked up at call time
 from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
@@ -90,9 +95,7 @@ def fetch_search_body(query: str, timeout: int = 20, subject: str = ""):
         final_url if isinstance(final_url, str) and final_url else GROKIPEDIA_SEARCH_URL
     ).hostname
     if final_host not in _GROKIPEDIA_HOSTS:
-        from src.utils.observe import observe_warn_counted
-
-        observe_warn_counted(
+        _obs.observe_warn_counted(
             "grokipedia",
             "redirect_off_host",
             key=(final_host,),
@@ -200,13 +203,11 @@ def _scrape_grokipedia_url(
     if "/page/" not in body:
         return None  # genuine no-match -> OK to negative-cache
     try:
-        return (pick or first_page_url)(body)
+        return (pick or (lambda b: first_page_url(b, name)))(body)
     except (
         Exception
     ) as e:  # noqa: BLE001 - a picker bug must be visible, not a silent outage
-        from src.utils.observe import observe_warn_counted
-
-        observe_warn_counted(
+        _obs.observe_warn_counted(
             "grokipedia",
             "pick_failed",
             key=(type(e).__name__,),
@@ -220,8 +221,26 @@ def _scrape_grokipedia_url(
         return _PARSE_ERROR
 
 
-def first_page_url(search_html: str) -> Optional[str]:
-    """The first real result's /page/ URL in a Grokipedia SEARCH page, or None. ``data-slug``
+def _name_tokens(text: str) -> "set[str]":
+    """Lower-case ASCII alphanumeric tokens of a name or slug ("James_M._Gavin" -> james, m,
+    gavin); a parenthesised disambiguation "(general)" is dropped."""
+    text = re.sub(r"\([^)]*\)", " ", text or "")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def slug_matches_name(slug: str, name: str) -> bool:
+    """True when the slug is plausibly the page of ``name``: every token of the name is in the
+    slug ("James Gavin" -> James_M._Gavin) or every token of the slug is in the name ("M4
+    Sherman tank" -> M4_Sherman). "Bruce Clarke" never matches Bruce_Willis."""
+    want, got = _name_tokens(name), _name_tokens(slug)
+    return bool(want) and bool(got) and (want <= got or got <= want)
+
+
+def first_page_url(search_html: str, name: Optional[str] = None) -> Optional[str]:
+    """The first real result's /page/ URL in a Grokipedia SEARCH page, or None. With ``name`` the
+    first result whose slug matches the name (``slug_matches_name``): the search ranks other
+    people's pages first often, and the first hit is not always the entity. ``data-slug``
     carries the raw slug (HTML-escaped: "A_&amp;_B"); an href is percent-encoded and must be read
     WHOLE (the old [A-Za-z0-9_-]+ cut "/page/James_M._Gavin" to the wrong page "James_M"). The
     page's JS template fragments (' + escHtml(s.slug) + ') are skipped."""
@@ -237,7 +256,8 @@ def first_page_url(search_html: str) -> Optional[str]:
         # the page's JS template fragment (' + escHtml(s.slug) + ') has spaces and '+'; real
         # slugs never do (apostrophes are real: "O'Daniel")
         if url and not any(c in slug for c in '" +'):
-            return url
+            if name is None or slug_matches_name(slug, name):
+                return url
     return None
 
 
@@ -246,6 +266,50 @@ def first_page_url(search_html: str) -> Optional[str]:
 _MAX_RENDERED_CHARS = 8000  # bound the captured article text
 # Chrome/nav chrome that leaks into inner_text("body") on Grokipedia; trimmed from the lead.
 _CHROME_PREFIXES = ("⌘K", "Suggest edit", "Sign in", "Contents")
+
+
+_RENDERED_NS = (
+    "grokipedia_rendered"  # search_cache namespace: url -> rendered article text
+)
+
+
+def _cached_rendered(url: str) -> Optional[str]:
+    """The text a render of ``url`` gave earlier (any entity, any run), or None."""
+    from src.utils.search_cache import get_cached
+
+    try:
+        cached = get_cached(_RENDERED_NS, url)
+    except Exception as e:  # noqa: BLE001 - no cache: render for real
+        _registry_failed("rendered_cache_read", e)
+        return None
+    return cached if cached and cached != "NOT_FOUND" else None
+
+
+def _remember_rendered(url: str, text: str) -> None:
+    """Keep the rendered text for the registry's own window: ``_grokipedia_dedup_skip`` skips a
+    render for that long, so a second entity sharing the page must be answered from this text.
+    """
+    from src.utils.search_cache import cache_result
+    from src.utils.url_registry import RETENTION_DAYS
+
+    try:
+        cache_result(_RENDERED_NS, url, text, positive_days=RETENTION_DAYS)
+    except Exception as e:  # noqa: BLE001 - the text is still returned
+        _registry_failed("rendered_cache_write", e)
+
+
+def _registry_failed(step: str, e: Exception) -> None:
+    _obs.observe_warn_counted(
+        "grokipedia",
+        "url_registry_failed",
+        key=(step, type(e).__name__),
+        step=step,
+        error=type(e).__name__,
+        reason=str(e)[:200],
+        note="The url_registry / render cache failed for a Grokipedia page, so the 90-day "
+        "cross-entity dedup of renders is not working (pages may be rendered again). Check the "
+        "url registry table and the search cache backend",
+    )
 
 
 def _grokipedia_dedup_skip(url: str) -> bool:
@@ -261,8 +325,8 @@ def _grokipedia_dedup_skip(url: str) -> bool:
                 "Grokipedia page already searched (<90d) — skip render: %s", url
             )
             return True
-    except Exception:  # noqa: BLE001 - never block enrichment
-        pass
+    except Exception as e:  # noqa: BLE001 - never block enrichment
+        _registry_failed("should_fetch_content", e)
     return False
 
 
@@ -273,9 +337,7 @@ def _render_grokipedia_text(url: str, timeout_ms: int) -> Optional[str]:
     except ImportError:
         # Only reached for a SHELL page (articles are served server-side), so a missing browser
         # loses real text: say so once per process, with the action.
-        from src.utils.observe import observe_warn_counted
-
-        observe_warn_counted(
+        _obs.observe_warn_counted(
             "grokipedia",
             "playwright_missing",
             key=(),
@@ -310,7 +372,17 @@ def _render_grokipedia_text(url: str, timeout_ms: int) -> Optional[str]:
     except (
         Exception
     ) as e:  # noqa: BLE001 - render is best-effort; never block enrichment
-        logger.warning("Grokipedia headless render failed for %s: %s", url, e)
+        _obs.observe_warn_counted(
+            "grokipedia",
+            "render_failed",
+            key=(type(e).__name__,),
+            url=url,
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="The headless render of a Grokipedia shell page failed, so its text is "
+            "unavailable this run (retried next run). If it repeats, check Chromium/Playwright "
+            "in the image and grokipedia.com availability",
+        )
         return None
     return text
 
@@ -323,8 +395,8 @@ def _finalize_grokipedia(url: str, result: Optional[str]) -> None:
         url_registry.finalize_searched(
             url, relevant=bool(result), context="grokipedia", source="grokipedia"
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        _registry_failed("finalize_searched", e)
 
 
 def fetch_grokipedia_rendered(url: str, timeout_ms: int = 30000) -> Optional[str]:
@@ -337,6 +409,9 @@ def fetch_grokipedia_rendered(url: str, timeout_ms: int = 30000) -> Optional[str
     behavior. Bounded to _MAX_RENDERED_CHARS."""
     if not url:
         return None
+    kept = _cached_rendered(url)
+    if kept:
+        return kept  # an earlier entity/run rendered this page: its text, not a 90-day miss
     if _grokipedia_dedup_skip(url):
         return None
 
@@ -350,6 +425,8 @@ def fetch_grokipedia_rendered(url: str, timeout_ms: int = 30000) -> Optional[str
         if cleaned.startswith(prefix):
             cleaned = cleaned[len(prefix) :].strip()
     result = cleaned[:_MAX_RENDERED_CHARS] or None
+    if result:
+        _remember_rendered(url, result)  # before the registry says "done"
     _finalize_grokipedia(url, result)
     return result
 
@@ -431,11 +508,15 @@ def fetch_grokipedia_article_text(url: str, timeout: int = 30, session: Any = No
         # failed" and "rendered <90d ago" alike - none of which proves there is no article, so
         # it is TRANSIENT (retry next run), never a 7-day negative. Remembered per process so
         # one shell page costs at most one render attempt per run.
-        if url in _SHELL_UNRENDERABLE:
-            return TRANSIENT
+        with _shell_lock:
+            if url in _SHELL_UNRENDERABLE:
+                return TRANSIENT
         text = fetch_grokipedia_rendered(url)
         if not text:
-            _SHELL_UNRENDERABLE.add(url)
+            with _shell_lock:
+                if len(_SHELL_UNRENDERABLE) >= _SHELL_MAX:
+                    _SHELL_UNRENDERABLE.clear()  # bounded: a retry per URL is the worst case
+                _SHELL_UNRENDERABLE.add(url)
             observe(
                 "grokipedia",
                 "render_unavailable",
@@ -449,4 +530,6 @@ def fetch_grokipedia_article_text(url: str, timeout: int = 30, session: Any = No
 
 _SHELL_UNRENDERABLE: set = (
     set()
-)  # shell pages whose render yielded nothing, this process
+)  # shell pages whose render yielded nothing, this process (guarded by _shell_lock, bounded)
+_shell_lock = threading.Lock()
+_SHELL_MAX = 5000

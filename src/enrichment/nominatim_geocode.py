@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -102,7 +103,8 @@ def _country_hint(place: dict) -> Optional[str]:
             hierarchy if isinstance(hierarchy, str) else " ".join(map(str, hierarchy))
         )
         for known in _COUNTRY_TO_ISO:
-            if known in text.lower():
+            # whole words only: "india" must not match "Indiana"
+            if re.search(rf"(?<!\w){re.escape(known)}(?!\w)", text.lower()):
                 cand = known
                 break
     cand = str(cand).strip().lower()
@@ -119,9 +121,8 @@ def _normalize_country(country: Optional[str]) -> Optional[str]:
     (Tunisia, Japan, ...) are never mangled."""
     if not country:
         return country
-    import re
-
-    for part in re.split(r"[/;,]", country):
+    # "," is NOT a separator: "Korea, Republic of" is one name
+    for part in re.split(r"[/;]", country):
         part = part.strip()
         if part:
             return part
@@ -401,12 +402,15 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
             Exception
         ) as exc:  # noqa: BLE001 - TRANSIENT (outage/timeout), not a genuine miss
             logger.warning("Nominatim query failed for %s: %s", query, exc)
+            from src.utils.url_hygiene import scrub
+
+            note_text = " ".join(scrub(str(exc)).split())[:200]
             # transient=True -> caller records a NON-terminal geocode_error (retried next run), and
             # we do NOT cache it (a cached transient would suppress retries).
             return GeocodeResult(
                 found=False,
                 confidence=0.0,
-                note=f"error: {exc}",
+                note=f"error: {note_text}",
                 source="osm",
                 transient=True,
             )
@@ -441,7 +445,9 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
         # Try the primary name first; on a miss, try translated/historical/alias
         # variants (source docs may use a translated or period place name).
         result = _lookup(name, country_code, box)
-        if result.found:
+        if result.found or result.transient:
+            # an outage is not a miss: the aliases would fail the same way (1.1 s each) and
+            # the place is retried next run
             return result
         for alias in _alias_names(place, name):
             alt = _lookup(alias, country_code, box)

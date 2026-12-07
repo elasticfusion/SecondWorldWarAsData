@@ -310,6 +310,16 @@ def _verdict(
     }
 
 
+_NOT_FREE_LICENSES = frozenset({"unknown", "all rights reserved"})
+
+
+def _contradicts_allowed(license_: Any) -> bool:
+    """True when the stated licence is one that cannot allow reuse (``Unknown`` / ``All Rights
+    Reserved``), whatever the model's boolean says. An absent licence key is not judged here.
+    """
+    return isinstance(license_, str) and license_.strip().lower() in _NOT_FREE_LICENSES
+
+
 def _analyze_license_with_grok(
     domain: str, url: str, license_text: str, grok_client: GrokClient
 ) -> dict:
@@ -335,6 +345,14 @@ def _analyze_license_with_grok(
         raise VerificationUnavailable(
             "license", "the answer has no boolean non_commercial_allowed"
         )
+    if allowed and _contradicts_allowed(result.get("license")):
+        # a hostile page can talk the model into "allowed" while it names no free licence:
+        # fail closed (the stated licence, not the boolean, decides)
+        allowed = False
+        result = {
+            **result,
+            "reason": f"licence {result.get('license')!r} is not a free licence",
+        }
     logger.info(
         f"   📋 License: {result.get('license', 'Unknown')} - {result.get('reason', 'Unknown')}"
     )
@@ -893,10 +911,15 @@ def _judge(
     output_dir: Path,
 ) -> Optional[tuple]:
     """Grok's validation of a web find (vision relevance, then the licence unless a government
-    map) and the duplicate check: (depicted, request_id, approved_image_url, licence verdict or
+    map); the free duplicate check runs first: (depicted, request_id, approved_image_url, licence verdict or
     None), or None (refused).
     """
     url = result["url"]
+    if output_dir is not None and _check_duplicate_map(
+        url, output_dir
+    ):  # free: before any paid vision / licence call
+        logger.info("   ⚠  Already imported")
+        return None
     logger.info(f"   🔍 Verifying: {result['title'][:60]}...")
     is_relevant, is_government_map, approved_image_url, depicted, request_id = (
         _verify_map_relevance(
@@ -922,9 +945,6 @@ def _judge(
         if not verdict["allowed"]:
             logger.info("   ⚠  Rejected by license check")
             return None
-    if _check_duplicate_map(url, output_dir):
-        logger.info("   ⚠  Already imported")
-        return None
     return depicted, request_id, approved_image_url, verdict
 
 

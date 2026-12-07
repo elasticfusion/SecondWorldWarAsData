@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -23,6 +24,7 @@ from typing import Callable, Dict, List, Optional
 import yaml
 
 from src.enrichment.award_sources import AwardCitationSource, canonical_nationality
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -34,17 +36,34 @@ def _registry_path() -> Path:
 
 
 @lru_cache(maxsize=4)
+def _parse_registry(path: str) -> tuple:
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return tuple(data.get("sources", []))
+
+
 def load_registry(path: Optional[str] = None) -> tuple:
     """Load + parse the registry YAML into an immutable tuple of source dicts.
 
-    Cached (the file is static per run). Returns () if the file is missing.
+    A present file is parsed once and cached (it is static per run). A MISSING file returns ()
+    and is NOT cached (so adding the file fixes the next call) and alerts: award sourcing is
+    off without it.
     """
     p = Path(path) if path else _registry_path()
     if not p.is_file():
-        logger.warning("Award registry not found at %s", p)
+        observe_warn_counted(
+            "award_registry",
+            "registry_missing",
+            key=(str(p),),
+            path=str(p),
+            note="The award-source registry file is missing, so NO award citation source is "
+            "enabled and awards get no citations. Restore config/award_sources.yaml or set "
+            "AWARD_SOURCES_REGISTRY to the right path",
+        )
         return ()
-    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-    return tuple(data.get("sources", []))
+    return _parse_registry(str(p))
+
+
+load_registry.cache_clear = _parse_registry.cache_clear  # type: ignore[attr-defined]
 
 
 # adapter name -> builder(entry, storage) -> AwardCitationSource | None
@@ -92,16 +111,29 @@ def build_source(entry: dict, storage=None) -> Optional[AwardCitationSource]:
     adapter = entry.get("adapter")
     builder = _ADAPTER_BUILDERS.get(adapter)
     if builder is None:
-        logger.debug(
-            "Award source '%s' adapter '%s' not implemented yet; skipping",
-            entry.get("id"),
-            adapter,
+        observe_warn_counted(
+            "award_registry",
+            "adapter_not_implemented",
+            key=(entry.get("id"), adapter),
+            source=entry.get("id"),
+            adapter=adapter,
+            note="An ENABLED award source names an adapter with no implementation, so it is "
+            "skipped and its awards get no citations. Add the adapter to _ADAPTER_BUILDERS "
+            "or set enabled: false for the source in config/award_sources.yaml",
         )
         return None
     try:
         return builder(entry, storage)
     except Exception as e:  # noqa: BLE001 - a bad source must not break the rest
-        logger.warning("Failed to build award source '%s': %s", entry.get("id"), e)
+        observe_warn_counted(
+            "award_registry",
+            "source_build_failed",
+            key=(entry.get("id"), type(e).__name__),
+            source=entry.get("id"),
+            reason=str(e)[:200],
+            note="An enabled award source could not be built, so its awards get no citations. "
+            "Fix the source's registry entry or its adapter (reason in this alert)",
+        )
         return None
 
 
@@ -127,8 +159,18 @@ def sources_for(
 def make_selector(storage=None, registry_path: Optional[str] = None):
     """Return a selector(code)->sources closure for enrich_person_awards."""
 
+    cache: Dict[Optional[str], List[AwardCitationSource]] = {}
+    lock = threading.Lock()
+
     def _selector(code: Optional[str]) -> List[AwardCitationSource]:
-        return sources_for(code, storage=storage, registry_path=registry_path)
+        # Built once per code for this selector's storage (not per person per award); one shared
+        # instance also keeps one rate limiter per source across worker threads.
+        with lock:
+            if code not in cache:
+                cache[code] = sources_for(
+                    code, storage=storage, registry_path=registry_path
+                )
+            return cache[code]
 
     return _selector
 

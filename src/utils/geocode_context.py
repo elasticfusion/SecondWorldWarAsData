@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.schemas import is_ulid
-from src.utils.geo import haversine_km
+from src.utils.geo import haversine_km, median_lon, wrap_lon
 
 MIN_RADIUS_KM = 30.0
 MIN_RADIUS_FEW_KM = 75.0  # one or two known places say little about how wide the map is
@@ -128,7 +128,7 @@ def area_of(
     if not pts:
         return None
     lat = statistics.median(p[0] for p in pts)
-    lon = statistics.median(p[1] for p in pts)
+    lon = median_lon([p[1] for p in pts])  # across the antimeridian too
     return Area(
         lat,
         lon,
@@ -204,9 +204,9 @@ def viewbox(area: Area) -> str:
     d_lat = (round(area.radius_km, -1) + SLACK_KM) / 111.0
     d_lon = d_lat / max(0.2, cos(radians(lat)))
     corners = (
-        lon - d_lon,
+        wrap_lon(lon - d_lon),
         min(90.0, lat + d_lat),
-        lon + d_lon,
+        wrap_lon(lon + d_lon),
         max(-90.0, lat - d_lat),
     )
     return ",".join(f"{round(c, 1):.1f}" for c in corners)

@@ -605,7 +605,8 @@ def _target(value: str, base: str) -> Optional[str]:
 def strip_flagged_links(page: str, page_url: str = "") -> Tuple[str, int]:
     """``page`` (allowlist-cleaned HTML, ``html_safety``) with the ``href`` / ``src`` of every
     flagged URL removed - the link text stays. ``page_url`` resolves relative links. At most
-    ``_PAGE_MAX`` distinct links are checked (the rest are said, and kept). Returns the page and
+    ``_PAGE_MAX`` distinct links are checked; the href/src of every link beyond that is REMOVED (an attacker must
+    not hide a malicious link behind a page of benign ones). Returns the page and
     the number of attributes removed."""
     from src.utils.find_queue import clean_for_log
 
@@ -628,17 +629,18 @@ def strip_flagged_links(page: str, page_url: str = "") -> Tuple[str, int]:
             key=("page",),
             every=25,
             note=f"a kept page has more than {_PAGE_MAX} distinct links: only the first were "
-            "checked for malicious sites, the rest are kept unchecked. Many of these: raise "
-            "link_safety._PAGE_MAX",
+            "checked for malicious sites; the href/src of the rest were removed (counted in "
+            "page_links_removed). Many of these: raise link_safety._PAGE_MAX or inspect the page",
             page=clean_for_log(page_url),
             links=len(todo),
         )
     bad = set(flagged(todo[:_PAGE_MAX], f"page {page_url[:150]}")) | {_UNREADABLE}
+    unchecked = set(todo[_PAGE_MAX:])  # never checked: removed, not kept (fail closed)
     counts = {"flagged": 0, "unreadable": 0}
 
     def drop(m: "re.Match[str]") -> str:
         target = _target(m.group(2), page_url)
-        if target not in bad:
+        if target not in bad and target not in unchecked:
             return m.group(0)
         counts["unreadable" if target == _UNREADABLE else "flagged"] += 1
         return ""

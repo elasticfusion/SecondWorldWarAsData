@@ -90,7 +90,13 @@ def _group(data: Dict, limit: int) -> List[Search]:
             oe.group_queries(category, name, nationality), limit, start=start
         )
     if not data.get("unit_patch") and data.get("GroupID"):
-        out += _searches(oe.unit_patch_queries(name, nationality), limit)
+        # image searches: Phase 3 reads unit-patch candidates from the image results; a patch
+        # query already planned as a photo image search is the same search (planned once)
+        out += [
+            s
+            for s in _searches(oe.unit_patch_queries(name, nationality), limit, True)
+            if s not in out
+        ]
     return out
 
 

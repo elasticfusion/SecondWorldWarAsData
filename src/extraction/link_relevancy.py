@@ -19,7 +19,8 @@ import logging
 from typing import Any, List, Optional
 from urllib.parse import urlparse
 from src.grok_client import BatchModeCollecting
-from src.utils.observe import observe_warn
+from src.utils.observe import observe_warn_counted
+from src.utils.text_controls import scrub
 
 logger = logging.getLogger(__name__)
 
@@ -52,12 +53,32 @@ def is_whitelisted(url: str, whitelist: Optional[List[str]] = None) -> bool:
     return trust_basis(url) is not None
 
 
+_TEXT_MAX = 200
+
+
+def _identity(prompt: str, book: str) -> dict:
+    """BookID + RequestID of one relevancy question, for its log lines (a one-word answer cannot
+    echo them; the batch returns the request id with each result). Never raises."""
+    try:
+        from src.utils import request_identity
+        from src.utils.deterministic_ids import book_id
+
+        return {
+            "BookID": book_id(book),
+            "RequestID": request_identity.request_id(prompt, None, "link_relevancy"),
+        }
+    except Exception:  # noqa: BLE001 - identity is log context only
+        return {}
+
+
 def grok_link_verdict(
     grok_client: Any, text: str, url: str, context: str
 ) -> Optional[str]:
     """Grok's one-word verdict on a cited link: ``YES``, ``NO``, ``UNKNOWN``, or None (an unusable
     reply twice, or an error). A queued batch request is not a verdict (``BatchModeCollecting``).
     """
+    text = scrub(text)[:_TEXT_MAX]  # untrusted link text: one line, bounded
+    prompt = ""
     try:
         prompt = (
             "You are curating a World War II primary-source history corpus. A document links to "
@@ -78,11 +99,15 @@ def grok_link_verdict(
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001
-        observe_warn(
+        observe_warn_counted(
             "link_asset",
             "grok_error",
+            key=(type(e).__name__,),
             reason=str(e)[:120],
-            note="undecided: not queued, asked again next run",
+            url=url[:200],
+            **_identity(prompt, context),
+            note="the link's relevancy was not answered (a Grok error): it is undecided, not "
+            "queued, and asked again next run. A repeating error: check the Grok key/quota",
         )
         return None
 
@@ -113,5 +138,15 @@ def should_enqueue_link(
         return (False, "undecided")
     except BatchModeCollecting:
         raise  # queued for the batch: not an answer, not a failure
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        observe_warn_counted(
+            "link_asset",
+            "relevancy_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            url=url[:200],
+            book=context[:80],
+            note="the link relevancy gate raised, so the link is undecided (not queued) and "
+            "asked again next run; a repeating error is a code defect in should_enqueue_link",
+        )
         return (False, "undecided")

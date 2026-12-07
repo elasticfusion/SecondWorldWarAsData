@@ -70,6 +70,9 @@ IMAGES_OUTPUT_SCHEMA = {
         # attempt; at the cap the image goes to a human (needs_review). Task 1.2f, 2026-11-18.
         "host_unavailable_runs": {"type": ["integer", "null"], "minimum": 0},
         "superseded_by_map_id": ulid_field(nullable=True),
+        # 2.33: the map-vs-image decision was handed to a person (attempt cap, host never
+        # answers, rejected URL); image_map_vision skips the image until a person clears it
+        "map_vision_needs_human": {"type": ["boolean", "null"]},
         # --- schema.org ImageObject/MediaObject-aligned additive fields (adopted 2026-10-27; see
         # docs/current/design/SCHEMA_ORG_REVIEW.md §5). All nullable; our strict idiom. Existing
         # url/local_copy/license/description/SourceSectionID(=isBasedOn)/PlaceID/url_capture_date

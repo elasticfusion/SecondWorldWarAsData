@@ -25,7 +25,7 @@ _custom_validators_enabled = True
 
 # Compiled regex patterns for performance
 # ULID pattern: single source of truth (src.schemas.ULID_REGEX) — do NOT re-compile the literal.
-from src.schemas import ULID_REGEX as _ULID_PATTERN
+from src.schemas import is_ulid
 
 
 def sanitize_json_string(json_str: str) -> str:
@@ -72,7 +72,7 @@ def _is_ulid_field(key: str, value: Any) -> bool:
         return False
     if not (key.endswith("ID") or key.endswith("_id")):
         return False
-    return not _ULID_PATTERN.match(value)
+    return not is_ulid(value)
 
 
 # Reference fields whose schema type is a ULID (``ulid_field`` / ULID_PATTERN). An invalid value in

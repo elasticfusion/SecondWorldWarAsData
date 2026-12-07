@@ -293,6 +293,10 @@ def _is_wwii_citation(citation: str) -> bool:
     return any(1937 <= y <= 1946 for y in years)
 
 
+_MAX_CITATION_CHARS = 4000
+CITATION_TRUNCATED_MARKER = " [... citation truncated by importer]"
+
+
 def _extract_citation(prose: str) -> str:
     """Return the citation sentence(s) from a prose block, or '' if none looks like
     a citation. Citations typically contain 'for ... in action' / 'gallantry' /
@@ -314,7 +318,19 @@ def _extract_citation(prose: str) -> str:
     # Trim to the citation portion: start at the first marker.
     starts = [low.find(m) for m in markers if low.find(m) >= 0]
     begin = min(starts) if starts else 0
-    return prose[begin:][:4000].strip()
+    cite = prose[begin:].strip()
+    if len(cite) <= _MAX_CITATION_CHARS:
+        return cite
+    _count("citation_truncated")
+    observe_warn_counted(
+        "award_hall_of_valor",
+        "citation_truncated",
+        key=("max_chars",),
+        note=f"A Hall of Valor citation is longer than {_MAX_CITATION_CHARS} characters and was cut; "
+        "the stored text ends with a truncation marker so it is not presented as verbatim. "
+        "If citations are really this long, raise _MAX_CITATION_CHARS",
+    )
+    return cite[:_MAX_CITATION_CHARS].rstrip() + CITATION_TRUNCATED_MARKER
 
 
 _RANKS = frozenset(

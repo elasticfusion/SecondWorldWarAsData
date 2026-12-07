@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from src.utils.clock import utc_today_iso
 
@@ -64,7 +65,8 @@ def _build_wiki_article_record(
     return {
         "source": "wikipedia",
         "title": resolved_title,
-        "url": f"https://en.wikipedia.org/wiki/{resolved_title.replace(' ', '_')}",
+        "url": "https://en.wikipedia.org/wiki/"
+        + quote(resolved_title.replace(" ", "_"), safe="_()',:!-.~"),
         "extract": extract,
         "references": references or None,
         "license": _WIKI_LICENSE,

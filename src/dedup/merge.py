@@ -22,7 +22,7 @@ import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
 from src.utils.entity_records import merge_map_mentions, merge_mentions
 from src.utils.observe import observe, observe_error, observe_warn_counted
@@ -34,8 +34,9 @@ logger = logging.getLogger(__name__)
 # sub-events actually store the ref list under. These are the keys the extractor
 # (batch_parallel.py:952 key_map + the sub_event_key args) writes into each sub-event:
 # dates / places / peoplegroups / people. NOTE the group ref array is "peoplegroups" (one
-# word) ON DISK — the events_output schema's "groups" property is NOT what the extractor
-# writes. update_event_refs reads se.get(ref_key), so ref_key MUST match the on-disk key
+# word) ON DISK (``sub_event_links._KEY_OVERRIDE``); the events_output schema must declare that
+# same key (a "groups" property there is schema/disk drift: REPORTED, schema not changed here).
+# update_event_refs reads se.get(ref_key), so ref_key MUST match the on-disk key
 # exactly — passing the PK field-name ("PlaceID"/"GroupID") or the wrong spelling ("groups")
 # silently matched nothing and left every sub-event ref array dangling on a generic
 # auto-merge (§1.0d CRITICAL). Both the PK and the referrer alias map to the same key.
@@ -51,6 +52,16 @@ def _id_field_to_ref_key() -> Dict[str, str]:
 
 
 _ID_FIELD_TO_REF_KEY = _id_field_to_ref_key()
+
+# Every field a merged-away id can sit in on another record: the primary key of each linked entity
+# type (Person/Place/Group/Equipment/Date/Weather/Logistics/Casualty/Map/Bibliography/Image/
+# NarrativeNote ... derived from the registry, so a new entity type is rebased too), the
+# PeopleGroupID alias, and the event / sub-event ids.
+_REBASED_ID_FIELDS = frozenset(_ID_FIELD_TO_REF_KEY) | {
+    "EventID",
+    "Sub-eventID",
+    "Sub_eventID",
+}
 
 # An entity record's own PRIMARY-KEY field, per entity-dir name. people_groups records are
 # keyed on GroupID (PeopleGroupID is only the referrer-side alias OTHER entities point with),
@@ -433,15 +444,25 @@ def store_merge_pointer(
     record twice, or an old id that is not a ULID: no reference can hold it). A valid old id with
     no valid survivor is refused (False): it would be deleted with nowhere to point. False: keep
     the secondary (retried next run). ``source`` names the writer on the pointer row."""
-    from src.schemas import ULID_REGEX
+    from src.schemas import is_ulid
     from src.utils import id_aliases
 
-    def ok(i: str) -> bool:
-        return isinstance(i, str) and bool(ULID_REGEX.fullmatch(i))
-
-    if not ok(old_id) or old_id == survivor_id:
+    if old_id == survivor_id:
         return True
-    if not ok(survivor_id):
+    if not is_ulid(old_id):
+        if old_id:  # an empty id is reported by the rebase (rebase.noid)
+            observe_warn_counted(
+                "dedup",
+                "merge_pointer_skipped",
+                key=(entity,),
+                entity=entity,
+                old=str(old_id)[:40],
+                note="the merged-away record's id is not a ULID, so no merge pointer was stored "
+                "and refs holding it are not redirected; fix that record's id (the write "
+                "guard re-mints it) and re-run dedup",
+            )
+        return True
+    if not is_ulid(survivor_id):
         observe_error(
             "dedup",
             "merge_pointer_refused",
@@ -584,20 +605,7 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
         event_refs_changed += _rebase_event_file(f, old_id, new_id, ref_key)
 
     # Update entity files that reference the old ID (targeted field replacement)
-    id_fields = {
-        "PersonID",
-        "PlaceID",
-        "PeopleGroupID",
-        "GroupID",
-        "EquipmentID",
-        "DateID",
-        "WeatherID",
-        "EventID",
-        "Sub-eventID",
-        "Sub_eventID",
-        "CasualtyID",
-        "LogisticsID",
-    }
+    id_fields = _REBASED_ID_FIELDS
     # Scan ALL entity dirs that can hold cross-references (not just logistics/casualties/
     # weather) — e.g. equipment mentions carry PlaceID/PeopleGroupID/PersonID/EquipmentID,
     # so a place/person/group merge must rebase those too or they dangle.
@@ -643,7 +651,9 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
     return event_refs_changed
 
 
-def _replace_id_in_dict(obj: dict, old_id: str, new_id: str, id_fields: set) -> bool:
+def _replace_id_in_dict(
+    obj: dict, old_id: str, new_id: str, id_fields: AbstractSet[str]
+) -> bool:
     """Dict branch of _replace_id_in_obj. Returns True if changed."""
     changed = False
     for key, val in obj.items():
@@ -656,7 +666,9 @@ def _replace_id_in_dict(obj: dict, old_id: str, new_id: str, id_fields: set) -> 
     return changed
 
 
-def _replace_id_in_list(obj: list, old_id: str, new_id: str, id_fields: set) -> bool:
+def _replace_id_in_list(
+    obj: list, old_id: str, new_id: str, id_fields: AbstractSet[str]
+) -> bool:
     """List branch of _replace_id_in_obj. Returns True if changed."""
     changed = False
     for i, item in enumerate(obj):
@@ -669,7 +681,9 @@ def _replace_id_in_list(obj: list, old_id: str, new_id: str, id_fields: set) -> 
     return changed
 
 
-def _replace_id_in_obj(obj, old_id: str, new_id: str, id_fields: set) -> bool:
+def _replace_id_in_obj(
+    obj, old_id: str, new_id: str, id_fields: AbstractSet[str]
+) -> bool:
     """Recursively replace old_id with new_id only in known ID fields. Returns True if changed."""
     if isinstance(obj, dict):
         return _replace_id_in_dict(obj, old_id, new_id, id_fields)

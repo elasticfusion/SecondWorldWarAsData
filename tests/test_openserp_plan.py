@@ -164,9 +164,13 @@ def test_a_record_without_a_ulid_has_no_plan_and_logs_nothing(world, kind, caplo
 
 def test_full_records_plan_no_photo_searches(world):
     full = [{"url": f"https://e.org/{i}.jpg"} for i in range(3)]
+    # a unit-patch search is an image search too, but for the patch, not for photos
+    patches = set(oe.unit_patch_queries(GROUP["group_name"], GROUP["nationality"]))
     for kind in ("people", "people_groups", "places"):
         planned = plan_mod.plan(kind, dict(KINDS[kind][0], images=full))
-        assert planned and not [s for s in planned if s[1]], kind
+        assert planned and not [
+            s for s in planned if s[1] and s[0] not in patches
+        ], kind
     assert plan_mod.plan("equipment", dict(EQUIPMENT, images=full)) == []
 
 
@@ -183,9 +187,11 @@ def test_a_group_with_a_patch_plans_no_patch_search(world):
     patch_queries = set(
         oe.unit_patch_queries(GROUP["group_name"], GROUP["nationality"])
     )
-    assert patch_queries and not [
-        s for s in with_patch if s[0] in patch_queries and not s[1]
-    ]
+    without = plan_mod.plan("people_groups", dict(GROUP, images=[]))
+    # the patch queries are also photo image searches: each is planned exactly once either way
+    for q in patch_queries:
+        assert [s[0] for s in with_patch].count(q) <= 1
+        assert [s[0] for s in without].count(q) == 1
 
 
 def test_an_unknown_kind_or_a_non_record_has_no_plan(world):

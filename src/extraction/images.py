@@ -20,6 +20,7 @@ from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
 from src.utils.observe import (
     observe,
+    observe_error,
     observe_info,
     observe_warn,
     observe_warn_counted,
@@ -50,6 +51,21 @@ def book_from_image_source(record: Dict[str, Any]) -> str:
     return (
         src[len(IMAGE_SOURCE_PREFIX) :] if src.startswith(IMAGE_SOURCE_PREFIX) else ""
     )
+
+
+def no_url_key(record: Dict[str, Any]) -> str:
+    """Dedupe key of an image record that has no URL (no bytes to hash, so its identity is its
+    book + title + printed caption + located sub-event): a re-run must not write it again.
+    """
+    import hashlib
+
+    parts = [
+        book_from_image_source(record),
+        str(record.get("image_title") or ""),
+        str(record.get("caption") or ""),
+        str(record.get("Sub-eventID") or ""),
+    ]
+    return "nourl:" + hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
 def fetch_image_bytes(url: str) -> Tuple[Optional[bytes], Optional[str]]:
@@ -814,6 +830,8 @@ def _apply_vision_caption(
             "date": date_val or "",
             "book": book,
             "classification": record.get("content_type", "unknown"),
+            "image_id": record.get("ImageID", ""),  # for logs only: not in the prompt
+            "url": record.get("url") or "",
         },
     )
     cap = caption.to_dict()
@@ -977,6 +995,8 @@ def _load_existing_urls(images_dir: Path, index: dict) -> set:
         )  # corrupt: alerted once, skipped
         if data and data.get("url"):
             urls.add(data["url"])
+        elif data:
+            urls.add(no_url_key(data))  # a url-less image is deduped by its key
     return urls
 
 
@@ -1017,7 +1037,15 @@ def extract_images(
                 captioner = ImageCaptioner()
                 logger.info("Image vision captioning enabled")
         except Exception as e:  # noqa: BLE001 - captioning is optional
-            logger.warning("Could not init image captioner (skipping): %s", e)
+            observe_error(
+                "images",
+                "captioner_init_failed",
+                note="vision captioning was requested (images.vision_caption) but the captioner "
+                "could not start, so this run's images get NO vision caption or classification; "
+                "fix the error named (XAI_API_KEY / config) and re-run the images step",
+                err=type(e).__name__,
+                detail=str(e)[:160],
+            )
 
     index_path = images_dir / "index.json"
     index = load_json_index(index_path, "images")  # an unreadable index raises
@@ -1180,6 +1208,8 @@ def _process_or_defer(img, head: tuple, links: tuple, chapter: tuple = (None, No
 def _write_image_record(record, local_copy, ctx: tuple, alt: str, url: str):
     """Write + index + register one image record; (extracted, downloaded, skipped) deltas."""
     images_dir, storage_dir, index, existing_urls, book = ctx
+    if not url and no_url_key(record) in existing_urls:
+        return 0, 0, 1  # the same url-less image was written by an earlier run
     out_file = images_dir / f"{record['ImageID']}.json"
     from src.utils.file_lock import write_json_with_lock
 
@@ -1190,8 +1220,7 @@ def _write_image_record(record, local_copy, ctx: tuple, alt: str, url: str):
         return 0, 0, 0
     index[record["ImageID"]] = out_file.name
     register_image(book, out_file.name)
-    if url:
-        existing_urls.add(url)
+    existing_urls.add(url or no_url_key(record))
     logger.info(
         "  ✓ %s — %s",
         alt[:50] or "Untitled",

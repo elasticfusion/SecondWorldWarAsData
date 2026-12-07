@@ -132,7 +132,7 @@ def test_call_site_passes_the_page_url(monkeypatch):
     seen = {}
     monkeypatch.setattr(
         oe,
-        "_search_openserp",
+        "_search_openserp_images",
         lambda q, u: [
             {"url": "https://e.org/p.png", "title": "t", "page_url": "https://e.org/pg"}
         ],

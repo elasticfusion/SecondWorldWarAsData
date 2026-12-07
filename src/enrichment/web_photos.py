@@ -127,6 +127,16 @@ class Budget:
         return self._left <= 0
 
 
+def _take_check(budget: Optional[Budget]) -> bool:
+    """Spend one of the entity's photo checks: False once none is left (no budget: unbounded)."""
+    if budget is None:
+        return True
+    if budget.spent():
+        return False
+    budget.spend()
+    return True
+
+
 def find_photos(
     results: List[Dict[str, Any]],
     subject: Subject,
@@ -143,6 +153,8 @@ def find_photos(
     """
     if wanted <= 0 or not grok_client:
         return []
+    if budget is not None and budget.spent():
+        return []  # before the text prefilter: that is a Grok call too
     known = _Known.of(existing)
     fresh = _fresh(results, known, subject)
     if not fresh:
@@ -151,10 +163,8 @@ def find_photos(
     for r in _prefilter(fresh, subject, grok_client):
         if len(photos) >= wanted:
             break
-        if budget is not None:
-            if budget.spent():
-                break
-            budget.spend()
+        if not _take_check(budget):
+            break
         photo = _check(r, subject, grok_client, known)
         if photo is not None:
             photos.append(photo)

@@ -61,10 +61,17 @@ def enriched_person(people_dir):
 def mock_grok():
     """Mock GrokClient that returns canned biography synthesis."""
     client = Mock(
-        spec=["chat_completion", "batch_mode", "_batch_collector", "log_cache_stats"]
+        spec=[
+            "chat_completion",
+            "extract_json",
+            "batch_mode",
+            "_batch_collector",
+            "log_cache_stats",
+        ]
     )
     client.batch_mode = False
     client._batch_collector = None
+    client.extract_json = Mock(return_value={})  # an empty answer: no data
     client.chat_completion = Mock(
         return_value=json.dumps(
             {

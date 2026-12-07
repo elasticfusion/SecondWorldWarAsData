@@ -125,13 +125,17 @@ def _nara(monkeypatch, status):
     return session, store
 
 
-def test_nara_400_marks_the_query_invalid_once_and_never_not_found(monkeypatch):
+def test_nara_400_is_not_cached_not_re_asked_this_run_and_never_not_found(monkeypatch):
+    # owner Q10 (2026-12-06): an invalid query is not cached; it is held for this run only and
+    # reported for review
     session, store = _nara(monkeypatch, 400)
     assert br._search_nara("Bad Query", "key", MagicMock(), "v") is None
     assert br._search_nara("Bad Query", "key", MagicMock(), "v") is None
-    assert session.request.call_count == 1  # not re-asked
-    assert store[(br._NARA_INVALID_NS, "Bad Query")] == "400"
-    assert ("nara", "Bad Query") not in store  # no not_found evidence about the work
+    assert session.request.call_count == 1  # not re-asked in this run
+    assert not store  # nothing cached: no invalid marker, no not_found evidence
+    br.reset_nara_run_state()
+    br._search_nara("Bad Query", "key", MagicMock(), "v")
+    assert session.request.call_count == 2  # a later run asks again
 
 
 def test_nara_auth_refusal_stops_calls_for_the_run(monkeypatch):

@@ -483,6 +483,7 @@ def _translate_chunk(
     :class:`TranslationRejected` after an alert."""
     prompt = render_prompt("translation", source_language=language, markdown=chunk)
     reason = ""
+    finish: Optional[str] = None
     for attempt, temperature in enumerate((0.1, _RETRY_TEMPERATURE)):
         answer, finish = _ask(
             grok,
@@ -511,6 +512,8 @@ def _translate_chunk(
             "Check the chunk's text (OCR garbage? content filter?) and re-run the book.",
             language=language,
             chunk_chars=len(chunk),
+            reason=reason,
+            finish_reason=finish if finish is not None else "unknown",
         )
         raise TranslationRejected(f"{reason}: {len(chunk)}-char {language} chunk")
     return "\n\n".join(

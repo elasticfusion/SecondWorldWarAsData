@@ -4,6 +4,7 @@ import bisect
 import json
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -14,41 +15,72 @@ from src.json_schemas import EVENT_SCHEMA
 from src.schemas import ULID_PATTERN
 from src.schemas._common import validate_item
 
-from src.utils.observe import observe, observe_error, observe_info, observe_warn
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.paragraph_numbers import paragraph_key
 
 logger = logging.getLogger(__name__)
 
 
-def _is_footnote_paragraph(para: Dict[str, Any], all_paragraphs: list) -> bool:
-    """Check if a paragraph is part of the footnote section."""
-    text = para["text"].strip()
+_FOOTNOTE_HEADERS = frozenset(
+    {"### footnotes", "## footnotes", "# footnotes", "footnotes"}
+)
+_NO_INDEX = object()
 
-    # Check if this is the footnote section header
-    if text.lower() in ["### footnotes", "## footnotes", "# footnotes", "footnotes"]:
+
+def _is_ascii_number(value: Any) -> bool:
+    """A string of ASCII digits only: ``str.isdigit`` also accepts superscripts and other Unicode
+    digits that ``int()`` then rejects."""
+    text = str(value)
+    return text.isascii() and text.isdigit()
+
+
+def _is_footnote_header(para: Dict[str, Any]) -> bool:
+    return para["text"].strip().lower() in _FOOTNOTE_HEADERS
+
+
+def _footnote_header_index(all_paragraphs: list) -> Optional[int]:
+    """Index of the LAST footnote header among ``all_paragraphs``, else None: computed once per
+    chapter, not once per paragraph."""
+    found = None
+    for i, p in enumerate(all_paragraphs):
+        if _is_footnote_header(p):
+            found = i
+    return found
+
+
+def _content_paragraphs_of(all_paragraphs: list) -> list:
+    """``all_paragraphs`` without the footnote section (one pass)."""
+    header_idx = _footnote_header_index(all_paragraphs)
+    return [
+        p
+        for i, p in enumerate(all_paragraphs)
+        if not _is_footnote_header(p) and (header_idx is None or i < header_idx)
+    ]
+
+
+def _is_footnote_paragraph(
+    para: Dict[str, Any], all_paragraphs: list, header_idx: Any = _NO_INDEX
+) -> bool:
+    """Check if a paragraph is part of the footnote section. Pass ``header_idx``
+    (``_footnote_header_index``) when testing many paragraphs of one list."""
+    if _is_footnote_header(para):
         return True
-
-    # Find if there's a footnote header before this paragraph
+    if header_idx is _NO_INDEX:
+        header_idx = _footnote_header_index(all_paragraphs)
+    if header_idx is None:
+        return False
     para_idx = None
-    footnote_header_idx = None
-
     for i, p in enumerate(all_paragraphs):
         if p == para:
             para_idx = i
-        p_text = p["text"].strip().lower()
-        if p_text in ["### footnotes", "## footnotes", "# footnotes", "footnotes"]:
-            footnote_header_idx = i
-
-    # If we found both and this para is after the footnote header, it's a footnote
-    if (
-        para_idx is not None
-        and footnote_header_idx is not None
-        and para_idx > footnote_header_idx
-    ):
-        return True
-
-    return False
+    return para_idx is not None and para_idx > header_idx
 
 
 def validate_event_json(data: Dict[str, Any]) -> None:
@@ -389,7 +421,7 @@ def _marks_from_refs(refs) -> set:
     return {
         int(r)
         for r in refs
-        if isinstance(r, int) or (isinstance(r, str) and r.isdigit())
+        if isinstance(r, int) or (isinstance(r, str) and _is_ascii_number(r))
     }
 
 
@@ -421,10 +453,16 @@ def _classify_marks(marks: set, fn_nums: set, en_nums: set) -> tuple:
     return fnotes, enotes
 
 
+_norefs_lock = threading.Lock()
+_norefs_sampled = False
+
+
 def _sample_norefs(se: dict) -> None:
     """One-time OBSERV sample explaining why a sub-event yielded no marks."""
-    if not getattr(_populate_footnote_refs, "_sampled", False):
-        _populate_footnote_refs._sampled = True  # type: ignore[attr-defined]
+    global _norefs_sampled
+    with _norefs_lock:
+        first, _norefs_sampled = not _norefs_sampled, True
+    if first:
         observe_info(
             "events",
             "refs.sample",
@@ -466,7 +504,20 @@ def _populate_footnote_refs(response: dict, parsed_data: dict) -> dict:
             if enotes:
                 se["Endnote_References"] = enotes
         except Exception as e:  # noqa: BLE001 - additive; never block extraction
-            logger.debug("footnote-ref population skipped for a sub-event: %s", e)
+            observe_warn_counted(
+                "events",
+                "refs_population_failed",
+                key=(type(e).__name__,),
+                reason=type(e).__name__,
+                sub_event=(
+                    str(se.get("Sub-eventID") or se.get("Sub-event_Title") or "?")[:80]
+                    if isinstance(se, dict)
+                    else "?"
+                ),
+                note="a sub-event lost its footnote/endnote references (its note text will not "
+                "reach the bibliography step); fix the cause and re-run Phase 2 events for the "
+                "book",
+            )
     return response
 
 
@@ -544,9 +595,7 @@ def create_event_prompt(parsed_data: Dict[str, Any]) -> Optional[str]:
 
     # Filter out footnote paragraphs
     all_paragraphs = parsed_data["paragraphs"]
-    content_paragraphs = [
-        p for p in all_paragraphs if not _is_footnote_paragraph(p, all_paragraphs)
-    ]
+    content_paragraphs = _content_paragraphs_of(all_paragraphs)
 
     # Skip files that contain only footnotes
     if not content_paragraphs:
@@ -706,11 +755,13 @@ def _coverage_of(response: dict, paragraphs: list):
 
 def _narrative_sizes(paragraphs: list) -> Dict[int, int]:
     """{paragraph number: characters} of the narrative: no footnotes, no tables."""
+    header_idx = _footnote_header_index(paragraphs)
     return {
         int(p["absolute_number"]): len(str(p.get("text", "")))
-        for p in paragraphs
+        for i, p in enumerate(paragraphs)
         if _is_numbered(p)
-        and not _is_footnote_paragraph(p, paragraphs)
+        and not _is_footnote_header(p)
+        and (header_idx is None or i < header_idx)
         and not _is_table(p)
     }
 
@@ -721,7 +772,9 @@ def _is_table(p: dict) -> bool:
 
 
 def _is_numbered(p: Any) -> bool:
-    return isinstance(p, dict) and str(p.get("absolute_number", "")).isdigit()
+    return (
+        _is_ascii_number(p.get("absolute_number", "")) if isinstance(p, dict) else False
+    )
 
 
 def _covered_paragraphs(response: dict) -> set:
@@ -730,7 +783,7 @@ def _covered_paragraphs(response: dict) -> set:
         fulltext = se.get("Sub-event_fulltext") if isinstance(se, dict) else None
         for key in fulltext or {}:
             key = str(key)
-            if key.startswith("Paragraph_") and key[10:].isdigit():
+            if key.startswith("Paragraph_") and _is_ascii_number(key[10:]):
                 covered.add(int(key[10:]))
     return covered
 
@@ -777,7 +830,16 @@ def _emit_source_section_safe(
             )
         emit_source_section(response, output_dir, source=source)
     except Exception as e:  # noqa: BLE001
-        logger.warning("source_section emit skipped: %s", e)
+        observe_error(
+            "events",
+            "source_section_emit_failed",
+            note="the source_section anchor of this section was NOT written, so its entities "
+            "have no entity->event->section link; fix the error and re-run Phase 2 event "
+            "extraction for the book",
+            file=parsed_file.name,
+            reason=type(e).__name__,
+            err=str(e)[:200],
+        )
 
 
 def _split_paragraphs(paragraphs: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
@@ -934,11 +996,7 @@ def _auto_split_and_extract(
     ``require_coverage`` the merged sub-events must hold the chapter's narrative (_MIN_COVERAGE):
     otherwise nothing is saved, the chunks' cached answers are evicted, and None is returned.
     """
-    content_paras = [
-        p
-        for p in parsed_data["paragraphs"]
-        if not _is_footnote_paragraph(p, parsed_data["paragraphs"])
-    ]
+    content_paras = _content_paragraphs_of(parsed_data["paragraphs"])
     chunks = _split_paragraphs(content_paras)
     if len(chunks) < 2:
         return None
@@ -1016,7 +1074,7 @@ def _valid_paragraph_set(parsed_data: dict) -> set:
     return {
         int(p["absolute_number"])
         for p in parsed_data.get("paragraphs", [])
-        if isinstance(p, dict) and str(p.get("absolute_number", "")).isdigit()
+        if _is_numbered(p)
     }
 
 
@@ -1051,7 +1109,19 @@ def _validate_paragraph_range(response: dict, parsed_data: dict, attempt: int) -
         out_of_range = [n for n in nums if n not in valid]
         frac = len(out_of_range) / len(nums)
         max_valid = max(valid)
-    except Exception:  # noqa: BLE001 - bookkeeping must never crash extraction
+    except Exception as e:  # noqa: BLE001 - bookkeeping must never crash extraction
+        observe_warn_counted(
+            "events",
+            "paragraph_range_check_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            file=str(
+                parsed_data.get("file_path") or parsed_data.get("chapter_title") or "?"
+            )[:120],
+            note="the paragraph-range check of an events answer failed, so it was NOT validated "
+            "against the input paragraphs (a hallucinated range would pass). Check the parsed "
+            "file's paragraph numbers and re-run the chapter",
+        )
         return
     # A few stray refs are tolerable; a MAJORITY out-of-range is a hallucinated response.
     if frac < 0.5:
@@ -1404,8 +1474,17 @@ def _normalize_event_response(response, parsed_data, parsed_file):
             with_refs=with_refs,
             parsed_footnotes=len(parsed_data.get("footnotes", [])),
         )
-    except Exception:  # noqa: BLE001 - observability must never break extraction
-        pass
+    except Exception as e:  # noqa: BLE001 - observability must never break extraction
+        observe_warn_counted(
+            "events",
+            "refs_observation_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            file=getattr(parsed_file, "name", "?"),
+            note="the per-file footnote-reference summary could not be written (the references "
+            "themselves are unaffected); a repeating error is a code defect in the refs "
+            "summary of _normalize_event_response",
+        )
     # Replace LLM-supplied event ids with deterministic, content-derived ids (idempotent across
     # re-runs → no cross-reference ripple; the model's id is derived, not trusted).
     _apply_deterministic_ids(response, parsed_data)

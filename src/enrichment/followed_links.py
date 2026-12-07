@@ -28,7 +28,7 @@ import threading
 from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urldefrag, urljoin, urlsplit
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,16 @@ def _loaded_config() -> Dict[str, Any]:
         from src.utils.config import load_config
 
         return load_config() or {}
-    except Exception:  # noqa: BLE001 - the defaults
+    except Exception as e:  # noqa: BLE001 - the defaults
+        observe_warn_counted(
+            "followed_links",
+            "config_unreadable",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            reason=str(e)[:200],
+            note="The config could not be loaded, so link following runs on its defaults "
+            "(max_per_run, exclude_sites). Fix the config file / src.utils.config.load_config",
+        )
         return {}
 
 
@@ -121,7 +130,17 @@ def candidates(
     try:
         parser.feed((html or "")[:_MAX_HTML_CHARS])
         parser.close()
-    except Exception:  # noqa: BLE001 - a page that cannot be read gives no links
+        parser._close()  # an <a> still open at EOF is a link too (HTMLParser never ends it)
+    except Exception as e:  # noqa: BLE001 - a page that cannot be read gives no links
+        observe_warn_counted(
+            "followed_links",
+            "html_unparsable",
+            key=(type(e).__name__,),
+            url=page_url[:200],
+            error=type(e).__name__,
+            note="A verified page's HTML could not be parsed, so none of its links are followed. "
+            "Check the error type and the page (url) in the task log",
+        )
         return []
     own = urldefrag(page_url)[0]
     exact = _exact_host_only(page_url)
@@ -279,7 +298,6 @@ def _spend(url: str, config: Optional[Dict[str, Any]]) -> bool:
 
 def _link_failed(url: str, e: Exception) -> None:
     from src.utils.find_queue import clean_for_log
-    from src.utils.observe import observe_warn_counted
 
     observe_warn_counted(
         "followed_links",
@@ -298,7 +316,16 @@ def kept_html(url: str) -> str:
 
     try:
         body = find_pages.load(find_pages.lookup(url))
-    except Exception:  # noqa: BLE001 - no kept page: nothing to follow
+    except Exception as e:  # noqa: BLE001 - no kept page: nothing to follow
+        observe_warn_counted(
+            "followed_links",
+            "kept_page_unreadable",
+            key=(type(e).__name__,),
+            url=url[:200],
+            error=type(e).__name__,
+            note="The kept copy of a verified page could not be read (find_pages), so its links "
+            "are not followed. Check find_pages storage access / the error type",
+        )
         return ""
     return body.decode("utf-8", errors="replace") if body else ""
 
