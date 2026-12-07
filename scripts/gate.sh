@@ -3,8 +3,10 @@
 # Run this as a matter of course before every commit. Runs ALL linters over the
 # correct scopes (src/ AND lambda_handlers/), then the test suite.
 #
-#   bash scripts/gate.sh            # full gate
-#   bash scripts/gate.sh --no-tests # linters only (faster)
+#   bash scripts/gate.sh              # full gate
+#   bash scripts/gate.sh --no-tests   # linters only (faster)
+#   bash scripts/gate.sh --tests-only # the test suite only, against config.yaml.example
+#                                     # (deploy_all.sh's QA step: the same swap, one definition)
 #
 # Companion (NON-deterministic, opt-in): scripts/ai_review.sh runs the independent
 # code-review + security sub-agents on the diff. Run it on significant changes / in CI on PRs;
@@ -29,6 +31,7 @@ run() {  # run <name> <cmd...>
   fi
 }
 
+if [ "${1:-}" != "--tests-only" ]; then  # the linters (skipped by --tests-only)
 echo "=== Quality gate (CI-equivalent) ==="
 # shellcheck disable=SC2086
 run "black"    python -m black --check $BLACK_SCOPE
@@ -183,6 +186,8 @@ if bash scripts/check_raw_writes.sh >/tmp/gate_rawwrites 2>&1; then
 else
   cat /tmp/gate_rawwrites; fail=1
 fi
+
+fi  # --tests-only
 
 if [ "${1:-}" != "--no-tests" ]; then
   echo "--- tests (CI-equivalent: example config) ---"

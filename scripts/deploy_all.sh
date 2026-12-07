@@ -479,7 +479,13 @@ if errors:
     sys.exit(1)
 print(f'  Search queries OK ({len(REQUIRED)} validated)')
 " || { echo "  ✗ Search query check failed — aborting deploy"; exit 1; }
-python3 -m pytest tests/ -m "not slow and not requires_api" -q --tb=short || { echo "  ✗ Tests failed — aborting deploy"; exit 1; }
+# The tests run as CI and scripts/gate.sh run them: against config.yaml.example (gate.sh swaps the
+# deployed config.yaml out and always restores it) and without the operator's AWS credentials. With
+# the deployed config (credit gating on) and the credentials, credit-gate and Grok-client tests reach
+# the real dev spend counter and fail the deploy.
+env -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+  -u AWS_CREDENTIAL_EXPIRATION \
+  bash scripts/gate.sh --tests-only || { echo "  ✗ Tests failed — aborting deploy"; exit 1; }
 # Hard stop if the stored data has not had a breaking schema step of this code (owner 2026-11-25,
 # D2-4): the release script must upgrade it first. One S3 read; passes while no step is breaking.
 python3 scripts/schema_upgrade.py check --env "$ENV" --region "$REGION" || { echo "  ✗ Breaking schema step(s) not yet applied to the stored data — run scripts/schema_upgrade.py (dry run, then --apply), then deploy"; exit 1; }

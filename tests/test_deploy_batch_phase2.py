@@ -242,14 +242,14 @@ def test_access_denied_is_not_mistaken_for_missing_stack(monkeypatch):
 
 
 def test_batch_phase2_is_not_exported_to_the_qa_test_run():
-    """BATCH_PHASE2 is consumed into BATCH_ARG and UNSET before the QA pytest step: left exported
+    """BATCH_PHASE2 is consumed into BATCH_ARG and UNSET before the QA test step: left exported
     it made tests/test_batch_routing_guard.py fail and aborted the deploy before it deployed.
     """
     src = (ROOT / "scripts" / "deploy_all.sh").read_text()
     unset = src.index("unset BATCH_PHASE2")
     assert unset < src.index("=== 0. Select config profile")
-    assert unset < src.index("python3 -m pytest tests/")
-    assert "$BATCH_PHASE2" not in src[src.index("python3 -m pytest tests/") :]
+    assert unset < src.index("scripts/gate.sh --tests-only")
+    assert "$BATCH_PHASE2" not in src[src.index("scripts/gate.sh --tests-only") :]
 
 
 def test_unset_after_parse_hides_value_from_child_processes():
