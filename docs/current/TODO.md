@@ -251,6 +251,13 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
 
 ## Owner reminders
 
+- **TODO (owner 2026-12-07) [MED · ops] Slack notification for Phase 3.** Send a Slack message (and
+  email, the project's two-channel rule: publish to `{env}-wwii-phase2-complete`, formatted by
+  `{env}-wwii-slack-formatter`) when a book's Phase 3 starts, finishes (with its counts: records
+  enriched, sources labelled, sub-event links, alerts raised) or stops / is held (with the cause and
+  what to do). Today Phase 2 completion and failure alerts reach Slack; Phase 3 completion does not.
+  Check which Phase 3 outcomes already publish before adding any, so none is sent twice.
+
 - **Remove `LambdaExecutionRole` after the per-Lambda roles are deployed (two-release change, owner rule:
   never delete before the replacement is live).** Release 1 (this branch) moves every function to its own
   role and keeps `LambdaExecutionRole` + the `LambdaExecutionRoleArn` output in `cloudformation/iam.yaml`,
