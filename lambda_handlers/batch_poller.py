@@ -8,6 +8,7 @@ ECS retrieve task when a batch completes.
 import json
 import logging
 import os
+import time
 
 from typing import Any
 
@@ -310,6 +311,24 @@ def _note_xai_unavailable(batch_id: str, stop: Exception) -> None:
     )
 
 
+def _cancelled_or_never_ingested(
+    batch: dict, batch_id: str, submitted_at: int, total: int
+) -> bool:
+    """xAI cancelled the batch, or it holds no request well after submission (its file was
+    rejected at validation): the ONE rule the in-task path uses
+    (``batch_api.check_batch_submission_ok``). Logged with xAI's reason."""
+    from src.utils import batch_api
+
+    grace = bool(submitted_at) and time.time() - int(submitted_at) > 3600
+    try:
+        # "submitted" is unknown here: 1 = something was sent (a job row exists for it)
+        batch_api.check_batch_submission_ok(batch, batch_id, 1, total, grace)
+    except batch_api.BatchSubmissionError as e:
+        logger.warning("Batch %s will never be answered: %s", batch_id[:12], e)
+        return True
+    return False
+
+
 def _check_batch_status(api_key: str, batch_id: str, submitted_at: int = 0) -> str:
     """Check batch status via Grok API. Returns 'complete', 'pending', or 'failed'."""
 
@@ -329,6 +348,8 @@ def _check_batch_status(api_key: str, batch_id: str, submitted_at: int = 0) -> s
         total = state.get("num_requests", 0)
         success = state.get("num_success", 0)
         error = state.get("num_error", 0)
+        if _cancelled_or_never_ingested(batch, batch_id, submitted_at, total):
+            return "failed"  # nothing will ever be answered: never "still waiting"
 
         logger.info(
             "Batch %s: %d/%d (%d ok, %d err)",

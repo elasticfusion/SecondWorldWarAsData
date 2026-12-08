@@ -206,6 +206,37 @@ def _say_failures(where: str, failed: List[str], fatal: bool = True) -> None:
         )
 
 
+def _missing(path: Path) -> bool:
+    """The file does not exist (only ``FileNotFoundError``: ``is_file`` also says False for a
+    file it may not stat, which would hide a real read failure)."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # exists but cannot be checked: read it, and fail loudly there
+    return False
+
+
+def _say_stale(entity_dir: Path, stale: List[str]) -> None:
+    """ONE counted warning per directory whose index.json names files that do not exist."""
+    if not stale:
+        return
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "entity_index",
+        "stale_entries",
+        key=(entity_dir.name,),
+        dir=entity_dir.name,
+        entries=len(stale),
+        first=stale[0][:120],
+        note="index.json lists files that do not exist (their records were deleted by a purge "
+        "or merge); they were skipped (no record is missing). Remove those entries from the "
+        "directory's index.json (first one named) so the warning stops",
+    )
+
+
 def _name_and_id_from_file(
     filepath: Path, id_field: str, name_field: str, failed: List[str]
 ) -> tuple[Optional[str], Optional[str]]:
@@ -235,7 +266,14 @@ def _build_from_index_json(
 
     index: Dict[str, str] = {}
     failed: List[str] = []
+    stale: List[str] = []
     for name, filename in raw.items():
+        if not isinstance(filename, str) or _missing(entity_dir / filename):
+            # the index names a file that is not there (deleted by a purge / merge): there is no
+            # record to miss, so it is no hole in the index - skipped, said once below. Any
+            # other read problem (permissions, I/O) stays a failure that stops the build.
+            stale.append(str(filename))
+            continue
         stem = Path(filename).stem
         _, file_id = _parse_filename(stem)
         if file_id:
@@ -246,6 +284,7 @@ def _build_from_index_json(
             if entity_id:
                 index.setdefault(name.lower(), entity_id)
     _say_failures(str(entity_dir), failed)
+    _say_stale(entity_dir, stale)
 
     logger.debug(
         "Built %s index from index.json: %d entries", entity_dir.name, len(index)

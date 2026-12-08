@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import requests
 
@@ -155,6 +155,14 @@ GROK_MAX_TOKENS = 131072
 # treat "submitted N but num_requests=0" as a rejection (file validation is
 # usually near-instant; this is a safety margin).
 _SUBMIT_GRACE_SECS = 120
+
+# xAI rejects a batch input file over "200 MB" ("JSONL file validation failed: File exceeds maximum
+# size of 200 MB"; whether that is 10^6 or 2^20 is not documented). A file of 209,933,901 bytes was
+# refused, which is over both, so the default stays under the SMALLER (200 * 10^6) with a margin.
+# A round larger than this is SPLIT into several batches (``BatchCollector.split``), never failed.
+XAI_FILE_LIMIT_BYTES = 200_000_000  # xAI refuses a larger batch file ("200 MB")
+DEFAULT_BATCH_MAX_BYTES = 180 * 1000 * 1000
+DEFAULT_BATCH_MAX_REQUESTS = 20000
 
 
 class BatchSubmissionError(RuntimeError):
@@ -649,13 +657,44 @@ class BatchCollector:
     def __len__(self) -> int:
         return len(self.requests)
 
+    def split(self) -> "BatchSplit":
+        """Cut the queued requests (in order) into parts that each fit ONE xAI batch: at most
+        ``BATCH_MAX_REQUESTS`` requests and ``BATCH_MAX_BYTES`` of JSONL. A request that is over
+        the byte cap on its own cannot be sent in any batch: it is returned apart (``oversized``).
+        One ``OBSERV batch.split`` line (parts, bytes per part) is emitted whenever the round
+        needs more than one part or holds an oversized request.
+        """
+        max_reqs, max_bytes = batch_limits()
+        parts: List[BatchCollector] = []
+        part_bytes: List[int] = []
+        oversized: List[Tuple["BatchRequest", int]] = []
+        cur: List["BatchRequest"] = []
+        cur_bytes = 0
+        for req in list(self.requests):
+            size = len((req.to_jsonl() + "\n").encode("utf-8"))
+            if size > max_bytes:
+                oversized.append((req, size))
+                continue
+            if cur and (len(cur) >= max_reqs or cur_bytes + size > max_bytes):
+                parts.append(_part_of(cur))
+                part_bytes.append(cur_bytes)
+                cur, cur_bytes = [], 0
+            cur.append(req)
+            cur_bytes += size
+        if cur:
+            parts.append(_part_of(cur))
+            part_bytes.append(cur_bytes)
+        if len(parts) > 1 or oversized:
+            _observe_split(len(self.requests), parts, part_bytes, oversized)
+        return BatchSplit(parts, part_bytes, oversized)
+
     def write_jsonl(self, path: Path) -> int:
         """Write all requests to JSONL file. Returns count.
 
         Fails LOUD on an absolute request-count or byte ceiling (independent of the default-off
-        credit gate) so a runaway batch can't be submitted unbounded."""
-        max_reqs = _env_int("BATCH_MAX_REQUESTS", 20000)
-        max_bytes = _env_int("BATCH_MAX_BYTES", 512 * 1024 * 1024)
+        credit gate): ``GrokClient.submit_batch`` splits a round first (``split``), so a part is
+        always under both; this is the last guard before a file is sent."""
+        max_reqs, max_bytes = batch_limits()
         n = len(self.requests)
         if n > max_reqs:
             raise _submission_error(
@@ -715,6 +754,68 @@ def _env_int(name: str, default: int) -> int:
             note=f"{name} is not a whole number: using the default; fix the setting",
         )
         return default
+
+
+class BatchSplit(NamedTuple):
+    """``BatchCollector.split``: the parts (each fits one xAI batch file), the JSONL bytes of each
+    part, and the (request, bytes) pairs too big for any batch file."""
+
+    parts: "List[BatchCollector]"
+    part_bytes: List[int]
+    oversized: "List[Tuple[BatchRequest, int]]"
+
+
+def _observe_split(
+    requests_: int, parts: list, part_bytes: List[int], oversized: list
+) -> None:
+    """The ONE ``OBSERV batch.split`` line of a round that needs several batches."""
+    max_reqs, max_bytes = batch_limits()
+    observe(
+        "batch",
+        "split",
+        status="ok",
+        requests=requests_,
+        parts=len(parts),
+        part_bytes=",".join(str(b) for b in part_bytes),
+        part_requests=",".join(str(len(p)) for p in parts),
+        oversized=len(oversized),
+        cap_bytes=max_bytes,
+        cap_requests=max_reqs,
+        note="the round is over one xAI batch file's limit: sent as several batches, one "
+        "after the other; requests over the limit on their own are answered live "
+        "(alerted as batch.oversized_request)",
+    )
+
+
+def _part_of(requests_: "List[BatchRequest]") -> "BatchCollector":
+    """A collector holding exactly these (already de-duplicated) requests."""
+    part = BatchCollector()
+    for r in requests_:
+        part.add(r)
+    return part
+
+
+def batch_limits() -> Tuple[int, int]:
+    """(max requests, max JSONL bytes) of one xAI batch file (``BATCH_MAX_REQUESTS`` /
+    ``BATCH_MAX_BYTES``)."""
+    requests = _env_int("BATCH_MAX_REQUESTS", DEFAULT_BATCH_MAX_REQUESTS)
+    size = _env_int("BATCH_MAX_BYTES", DEFAULT_BATCH_MAX_BYTES)
+    if not 0 < size <= XAI_FILE_LIMIT_BYTES or requests <= 0:
+        observe_error(
+            "batch",
+            "bad_limits",
+            max_bytes=size,
+            max_requests=requests,
+            note="BATCH_MAX_BYTES must be 1..200,000,000 (xAI refuses larger files) and "
+            "BATCH_MAX_REQUESTS above 0; the defaults are used. Fix the environment value",
+        )
+        size = (
+            min(max(size, 1), XAI_FILE_LIMIT_BYTES)
+            if size > 0
+            else DEFAULT_BATCH_MAX_BYTES
+        )
+        requests = requests if requests > 0 else DEFAULT_BATCH_MAX_REQUESTS
+    return requests, size
 
 
 def _not_created(e: BaseException) -> bool:
@@ -798,7 +899,7 @@ def submit_batch(api_key: str, jsonl_path: Path, batch_name: str = "pipeline") -
     return batch_id
 
 
-def _check_batch_submission_ok(
+def check_batch_submission_ok(
     batch: dict, batch_id: str, submitted_count: int, total: int, grace_elapsed: bool
 ) -> None:
     """Raise BatchSubmissionError if xAI cancelled/rejected the batch, or if we
@@ -858,7 +959,7 @@ def poll_batch(
         # Fail fast on xAI cancellation/rejection or an empty accepted batch
         # (raises BatchSubmissionError) instead of polling 0/0 for hours.
         try:
-            _check_batch_submission_ok(
+            check_batch_submission_ok(
                 batch,
                 batch_id,
                 submitted_count,

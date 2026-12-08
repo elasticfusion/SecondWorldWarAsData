@@ -146,7 +146,7 @@ def test_the_poll_loop_records_each_change_and_a_timeout(monkeypatch):
 
     monkeypatch.setattr(batch_api.requests, "request", fake_get)
     monkeypatch.setattr(batch_api.time, "sleep", lambda s: None)
-    monkeypatch.setattr(batch_api, "_check_batch_submission_ok", lambda *a, **k: None)
+    monkeypatch.setattr(batch_api, "check_batch_submission_ok", lambda *a, **k: None)
     calls = []
     monkeypatch.setattr(
         batch_api.batch_stats, "record_progress", lambda *a, **k: calls.append(a[1])

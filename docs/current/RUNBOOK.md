@@ -7,6 +7,14 @@ Key catalogue for locks, leases and queues: [core/LOCKS_AND_LEASES.md](core/LOCK
 
 ## Re-run a Failed Phase
 
+**Rule (owner 2026-12-08): shared code changed -> deploy-all, then re-run from the earliest
+affected phase.** Phases 0-3 share code (`src/parser.py`, `src/notes.py`, `src/utils/*`,
+`src/grok_client.py`, the schemas). Before an end-to-end test of a change: (1) `scripts/gate.sh`,
+commit; (2) `scripts/deploy_all.sh`; (3) clear the generated output of the phases being re-run;
+(4) re-run from the EARLIEST phase whose code changed (a parser / notes change means Phase 1), never
+only the phase being fixed on output an older build produced; (5) validate each phase's output on
+S3 before starting the next.
+
 ### Local
 
 ```bash

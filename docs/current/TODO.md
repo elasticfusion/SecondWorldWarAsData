@@ -251,6 +251,12 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
 
 ## Owner reminders
 
+- **Rule (owner 2026-12-08): shared code changed -> deploy-all, then re-run from the earliest
+  affected phase** (RUNBOOK "Re-run a Failed Phase"). The 2026-12-08 Phase 2 re-run ran deployed
+  code on Phase 1 output made by the parser / notes code from before the G1 fixes: not an
+  end-to-end test. Redo: deploy, clear the book's generated output and the DynamoDB run queues,
+  re-run Phase 1, then 2, dedup, 3.
+
 - **TODO (found 2026-12-08, XChannel re-run start) [HIGH · ops] The credit-check Lambda does not load.**
   `dev-wwii-credit-check` fails every call with `Runtime.ImportModuleError: No module named
   'lambda_handlers.credit_check'` (the deployed package lacks the module, or the handler name is

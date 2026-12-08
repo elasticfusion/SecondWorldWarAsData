@@ -427,6 +427,16 @@ class BatchModeCollecting(Exception):
     """Raised in batch mode when a request is queued instead of sent."""
 
 
+def _part_batch_name(name: str, part: int, parts: int) -> str:
+    """The name of part ``part`` of ``parts`` of a split round: a ``-p<k>of<n>`` suffix after the
+    caller's ``-r<round>-<k>reqs`` tail (kept whole: a resumed task reads the round from it), the
+    whole name within xAI's 128 characters."""
+    suffix = f"-p{part}of{parts}"
+    m = re.search(r"-r\d+-\d+reqs$", name)
+    head, tail = (name[: m.start()], name[m.start() :]) if m else (name, "")
+    return head[: 128 - len(tail) - len(suffix)] + tail + suffix
+
+
 def _save_metrics(metrics: Any) -> None:
     """Persist batch metrics to local JSON and optionally DynamoDB."""
     import time as _t
@@ -615,6 +625,9 @@ class GrokClient:
         # Batch mode — collect requests instead of sending them
         self.batch_mode = batch_mode
         self._batch_collector = None
+        # requests over the xAI batch file limit by themselves: never queued again this process
+        # (set aside, alerted), so a round of only such requests cannot loop or pay live
+        self._oversized_ids: set = set()
         self._batch_meta: Dict[str, str] = {}
         if batch_mode:
             from src.utils.batch_api import BatchCollector
@@ -994,7 +1007,86 @@ class GrokClient:
         unbatched, answer = self._answer_without_batch(batch_name)
         if unbatched:
             return answer
+        split = self._collector().split()
+        self._set_aside_oversized(split.oversized, batch_name)
+        if not split.parts:  # every request was over the file limit by itself
+            self._batch_collector = None
+            self.batch_mode = False
+            return f"set-aside-{len(split.oversized)}reqs-{int(_time.time())}"
+        if len(split.parts) == 1 and not split.oversized:
+            return self._submit_one_batch(batch_name, max_wait_minutes)
+        return self._submit_parts(split.parts, batch_name, max_wait_minutes)
 
+    def _submit_parts(
+        self, parts: list, batch_name: str, max_wait_minutes: Optional[float]
+    ) -> str:
+        """A round over one xAI batch file's limit: its parts are submitted, polled and answered
+        ONE AFTER THE OTHER, each a complete batch of its own (own batch id, credit reservation,
+        metrics, in-task job and cache keys), so at most one batch is ever in flight and the
+        hand-off to the poller (``BatchPending``) names exactly that one. When part k is handed
+        off, the later parts were never submitted: they are dropped from the queue and the resumed
+        run asks them again as new requests (never counted as an answered round).
+        Returns the last part's batch id."""
+        from src.utils.batch_api import BatchPending
+
+        started = _time.monotonic()
+        batch_id = ""
+        for i, part in enumerate(parts, 1):
+            self._batch_collector = part
+            wait = (
+                None
+                if max_wait_minutes is None
+                else max(0.0, max_wait_minutes - (_time.monotonic() - started) / 60)
+            )
+            try:
+                batch_id = self._submit_one_batch(
+                    _part_batch_name(batch_name, i, len(parts)), wait
+                )
+            except BatchPending:
+                later = sum(len(p) for p in parts[i:])
+                if later:
+                    observe(
+                        "batch",
+                        "split_deferred",
+                        status="ok",
+                        batch=batch_name,
+                        part=i,
+                        parts=len(parts),
+                        deferred_requests=later,
+                        note="part not answered in the wait: handed to the poller; the later "
+                        "parts were not submitted and are asked again by the resumed run",
+                    )
+                raise
+        return batch_id
+
+    def _set_aside_oversized(self, oversized: list, batch_name: str) -> None:
+        """Requests over the batch file limit BY THEMSELVES cannot go in any batch, and no model
+        takes a prompt that size live either (a live ask would be paid and fail, or hold the book
+        on the credit gate): they are SET ASIDE - not asked, never queued again this process (the
+        entity is retried on a later run) - and one alert names them."""
+        if not oversized:
+            return
+        self._oversized_ids.update(req.request_id for req, _size in oversized)
+        biggest = max(oversized, key=lambda rs: rs[1])
+        observe_error(
+            "batch",
+            "oversized_request",
+            batch=batch_name,
+            requests=len(oversized),
+            largest_bytes=biggest[1],
+            cache_type=biggest[0].cache_type,
+            example=biggest[0].request_id[:40],
+            note="a single request is over the xAI batch file limit (BATCH_MAX_BYTES), so it was "
+            "NOT asked (set aside for this run, nothing paid). Find what makes this prompt that "
+            "large (an image or a whole-document prompt) and shrink it, then re-run the phase",
+        )
+
+    def _submit_one_batch(
+        self, batch_name: str, max_wait_minutes: Optional[float] = None
+    ) -> str:
+        """Submit the collector's requests as ONE batch (the collector fits one file), poll,
+        retrieve, cache every answer under its own key and retry the failures. Returns the id.
+        """
         # Write JSONL
         jsonl_path, count = self._write_batch_jsonl()
 
@@ -1278,8 +1370,13 @@ class GrokClient:
                 note="The batch failed before it was answered, so its reservation went back "
                 "to the budget; the failure itself is reported where it is raised",
             )
-            if isinstance(_batch_exc, grok_models.GrokModelUnavailable):
-                # a deliberate stop: the in_task job must not be adopted and retried forever
+            from src.utils.batch_api import BatchSubmissionError
+
+            if isinstance(
+                _batch_exc, (grok_models.GrokModelUnavailable, BatchSubmissionError)
+            ):
+                # a deliberate stop, or a batch xAI cancelled / never ingested: the in_task job
+                # must not be adopted, polled and reported "still waiting" for ever
                 from src.utils.job_queue import mark_in_task
 
                 mark_in_task(submitted_id, "failed")
@@ -2208,6 +2305,11 @@ class GrokClient:
         from src.utils.batch_api import BatchRequest
 
         prompt, system_prompt = asked
+        if cache_key in self._oversized_ids:
+            raise GrokAPIError(
+                "set aside: this request is over the batch file limit by itself "
+                "(batch.oversized_request alerted); shrink the prompt or image"
+            )
         self._observe_cache_key(
             "submit",
             cache_type,

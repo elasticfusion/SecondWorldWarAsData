@@ -38,17 +38,16 @@ def test_count_mismatch_alerts_with_counts(calls):
 
 def test_cancelled_batch_emits_submission_error(calls):
     with pytest.raises(ba.BatchSubmissionError):
-        ba._check_batch_submission_ok(
-            {"cancel_by_xai_message": "bad"}, "B2", 3, 0, True
-        )
+        ba.check_batch_submission_ok({"cancel_by_xai_message": "bad"}, "B2", 3, 0, True)
     assert calls[0][1] == ("batch", "submission_error")
     assert calls[0][2]["batch_id"] == "B2"
 
 
 def test_size_ceiling_emits_submission_error(calls, monkeypatch, tmp_path):
-    monkeypatch.setenv("BATCH_MAX_REQUESTS", "0")
+    # 0 is refused as a limit (bad_limits): use 1 with two requests to hit the ceiling
+    monkeypatch.setenv("BATCH_MAX_REQUESTS", "1")
     c = ba.BatchCollector()
-    c.requests = [MagicMock()]
+    c.requests = [MagicMock(), MagicMock()]
     with pytest.raises(ba.BatchSubmissionError):
         c.write_jsonl(tmp_path / "x.jsonl")
     assert calls[0][1] == ("batch", "submission_error")

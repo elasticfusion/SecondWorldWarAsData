@@ -15,6 +15,7 @@ os.environ.setdefault("GROK_API_KEY", "test-key")
 import pytest
 
 from src.grok_client import GrokClient
+from src.utils.batch_api import BatchSplit
 
 pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
 
@@ -59,6 +60,7 @@ def test_submit_holds_when_gate_refuses(tmp_path):
     collector.requests = [_fake_request("z" * 100, "events")]
     collector.__len__ = lambda self: 1
     collector.write_jsonl = MagicMock(return_value=1)
+    collector.split = lambda: BatchSplit([collector], [100], [])  # one part: no split
     c._batch_collector = collector
 
     from src.utils import grok_models
@@ -78,6 +80,7 @@ def test_submit_releases_reservation_on_submit_failure(tmp_path):
     collector.requests = [_fake_request("z" * 100, "events")]
     collector.__len__ = lambda self: 1
     collector.write_jsonl = MagicMock(return_value=1)
+    collector.split = lambda: BatchSplit([collector], [100], [])  # one part: no split
     c._batch_collector = collector
 
     with patch("src.utils.credit_gate.reserve", return_value=True):
