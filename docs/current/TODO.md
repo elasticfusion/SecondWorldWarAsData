@@ -251,6 +251,22 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
 
 ## Owner reminders
 
+- **TODO (found 2026-12-08, XChannel re-run start) [HIGH · ops] The credit-check Lambda does not load.**
+  `dev-wwii-credit-check` fails every call with `Runtime.ImportModuleError: No module named
+  'lambda_handlers.credit_check'` (the deployed package lacks the module, or the handler name is
+  wrong). The trigger then cannot read the xAI balance and launches anyway (`credit.gate_unreadable`
+  warn); the task's own preflight still checks. Fix the package / handler, add a deploy check that
+  every Lambda imports.
+- **TODO (found 2026-12-08) [MED · ops] First Phase 2 task after a cold NAT fails its preflight.** The
+  NAT gateway is created on demand (created 02:47:08, route switched 02:50:24); the task's "NAT
+  ready" check passed and its first outbound calls (xAI balance, SNS publish) timed out 6-16 s later,
+  so the phase stopped before any spend (correctly) and the alert reached nobody. A manual re-trigger
+  worked. Make the preflight retry the connectivity-dependent checks for about a minute before
+  stopping, and treat an alert that cannot be published as a reason to retry.
+- **TODO (found 2026-12-08) [LOW · data] people_groups index entry for a deleted file.**
+  `entity_index.load_skipped dir=people_groups key=kampfgruppe err=FileNotFoundError`: the purge left
+  an index entry whose file is gone. Drop index entries whose file is missing when the index loads,
+  and check purge_chapter_event's index cleanup.
 - **TODO (owner 2026-12-07) [MED · ops] Slack notification for Phase 3.** Send a Slack message (and
   email, the project's two-channel rule: publish to `{env}-wwii-phase2-complete`, formatted by
   `{env}-wwii-slack-formatter`) when a book's Phase 3 starts, finishes (with its counts: records
