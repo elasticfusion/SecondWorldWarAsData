@@ -257,7 +257,22 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   end-to-end test. Redo: deploy, clear the book's generated output and the DynamoDB run queues,
   re-run Phase 1, then 2, dedup, 3.
 
-- **TODO (found 2026-12-08, XChannel re-run) [HIGH · data] Fix the bibliography ID.**
+- **TODO (owner 2026-12-08, D39) [HIGH · cost/provenance] Grok cache: key on the request as sent.**
+  See `PHASE3_DECISIONS.md` D39. (1) Request-only kinds: key on the prompt WITH its identity block
+  (`GrokClient.extract_json` keys them on the prompt before it); re-key, at no cost, the cached
+  answers that echo their RequestID (they answered the full prompt). (2) The six callers with their
+  own keys (`equipment_disambiguation._grok_cache_key`, `equipment.py` broad/refine/enrichment,
+  `casualties.py`, `fetch_review.py`) add a hash of the prompt template. (3) Stamp model + prompt
+  hash + date on every record built from a Grok answer. (4) With (1) done, `grok.identity_missing`
+  only counts fresh answers that did not echo: check that alert's note still says what to do.
+  Cost counted on dev 2026-12-08 (cache scan, 47,622 rows) - answers that would be asked again:
+  `equipment_source_recheck` 3,385 (none echo), `equipment_disambiguation` 1,882 (none echo);
+  `portrait_check` 60 all echo (re-keyed free). For the custom-key kinds the owner decides whether
+  answers that echo are taken as answers to the CURRENT template (re-keyed free) or asked again:
+  `equipment_refine` 5,429, `equipment_broad` 1,230, `casualties` 282, `equipment_enrichment` 53.
+  Book-bound kinds without their own key (events, dates, places, people, ...) already key on the
+  full prompt: no change.
+- **DONE in code 2026-12-08 (deploy, then the clean-up below) — was TODO (found 2026-12-08, XChannel re-run) [HIGH · data] Fix the bibliography ID.** Now `deterministic_ids.bibliography_id(<file hash>)`; a stored record keeps its id (`bibliography._survivor_bib_id`); tests `tests/test_bibliography_deterministic_id.py`.
   `BibliographyID` is a random ULID minted on every build (`bibliography._build_bib_entry`:
   `new_ulid()`), while the file name comes from the citation (`_deterministic_bib_filename`). When
   the bibliography pass runs again in the same task (after each batch round) it rebuilds the
@@ -5152,7 +5167,7 @@ against S3, with a test like `tests/unit/test_phase2_resume_rehydrate.py`.
   (dedup gate) - with a test that two years' mentions resolve to their two ships.
 - **[MED · provenance] People marked `enriched` with no source link (P3-A5, 4 people: J. M. Stagg, M. D. Taylor, G. C. Marshall,
   D. D. Eisenhower; found 2026-11-07).** `validate_phase3` FAIL: `enrichment_status=enriched but no source link (top-level/biographical_profile/external_data)`. Find which enrichment path sets `enriched` without writing a source URL.
-- **[LOW · observability] `enrich.summary` label `skipped_already` is misleading** (`src/extraction/people.py:893`). The
+- **DONE 2026-12-08 (`already_enriched` is now its own counter; `skipped` keeps the rest) — was [LOW · observability] `enrich.summary` label `skipped_already` is misleading** (`src/extraction/people.py:893`). The
   `skipped` counter also counts "attempted, not enriched" (e.g. Wikipedia rate-limit deferral), so 59 of 62 people read as
   "already enriched" when they were deferred. Split into `skipped_already` vs `deferred`.
 - **[MED · enrichment] Deferred Wikipedia lookups have no automatic retry.** XChannel-8: 194 transient (28 `rate_limited`,

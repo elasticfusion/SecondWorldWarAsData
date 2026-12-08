@@ -466,9 +466,12 @@ class GroupAffiliation(BaseModel):
 
 
 class Education(BaseModel):
-    """Educational institution attended by a person."""
+    """Educational institution attended by a person. ``institution`` may be unknown (a degree or
+    year with no named school, e.g. "graduated in law, 1912"): nullable, as the people schema has
+    it, so such an entry never makes the whole person record fail validation and go unsaved.
+    """
 
-    institution: str
+    institution: Optional[str] = None
     degree: Optional[str] = None
     year: Optional[str] = None
 
@@ -963,7 +966,14 @@ _enrich_counts: ContextVar[Dict[str, int]] = ContextVar("enrich_counts")
 
 def _reset_enrich_counts() -> None:
     _enrich_counts.set(
-        {"total": 0, "enriched": 0, "skipped": 0, "collecting": 0, "errors": 0}
+        {
+            "total": 0,
+            "enriched": 0,
+            "skipped": 0,
+            "already": 0,
+            "collecting": 0,
+            "errors": 0,
+        }
     )
 
 
@@ -987,19 +997,26 @@ def _emit_enrich_summary(path: str) -> None:
         path=path,
         total=c["total"],
         enriched=c["enriched"],
-        skipped_already=c["skipped"],
+        skipped=c["skipped"],
+        already_enriched=c.get("already", 0),
         collecting=c["collecting"],
         errors=c["errors"],
     )
-    # Anomaly: people were extracted but NONE enriched and NONE merely collecting/skipped-as-fresh
-    # -> the enrichment path is effectively dead (the class of bug that hid before). Flag loudly.
-    if c["total"] > 0 and c["enriched"] == 0 and c["collecting"] == 0:
+    # Anomaly: people NEEDED enrichment (not already enriched and fresh) but NONE was enriched or
+    # queued -> the enrichment path is effectively dead (the class of bug that hid before). A run
+    # whose people were all enriched already is not an anomaly (2026-12-08: total=1 skipped=1
+    # alerted as "zero_enriched" - a benign alert). Only ``already`` (the already-enriched gate)
+    # is subtracted: ``skipped`` also counts lookups that found nothing or failed, which is the
+    # dead path this alert exists to catch.
+    needed = c["total"] - c.get("already", 0)
+    if needed > 0 and c["enriched"] == 0 and c["collecting"] == 0:
         observe_anomaly(
             "enrich",
             "zero_enriched",
             entity="person",
             path=path,
             extracted=c["total"],
+            needed=needed,
             enriched=0,
             collecting=0,
             note="people were extracted but none enriched or queued; enrichment may be "
@@ -1048,8 +1065,13 @@ def _enrich_person_phase2(
         return
     _bump_enrich("total")
     try:
-        from src.extraction.enrich_biographies import enrich_person_from_sources
+        from src.extraction.enrich_biographies import (
+            _is_already_enriched,
+            enrich_person_from_sources,
+        )
 
+        if _is_already_enriched(person_data):
+            _bump_enrich("already")  # gated inside: no fetch, not a failed lookup
         enriched_now = enrich_person_from_sources(person_data, grok_client)
         _bump_enrich("enriched" if enriched_now else "skipped")
         _observe_enrich_persisted(person_data, bool(enriched_now))
@@ -1599,6 +1621,7 @@ def _maybe_prefetch_enrichment(
         for person in already:
             _bump_enrich("total")
             _bump_enrich("skipped")
+            _bump_enrich("already")
             _observe_enrich_persisted(person, False)
 
         _bp.prefetch_enrichment(

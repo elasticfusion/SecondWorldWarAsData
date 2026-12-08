@@ -118,6 +118,14 @@ def _ulid_from_key(key: str) -> str:
     return str(ulid.from_bytes(digest))
 
 
+def bibliography_id(group_hash: str) -> str:
+    """Deterministic ``BibliographyID`` of a cited work, from the 16-hex grouping hash that also
+    names its file (``bibliography._bib_hash``: ``bib_<hash>.json``). One citation therefore has
+    one id in every task and every round, so the shared-record upload never sees two ids for one
+    file (``record_lock.key_collision``). The ``v1`` is part of the stored identity."""
+    return _ulid_from_key(f"bibliography|v1|{group_hash}")
+
+
 def equipment_stub_id(name: Optional[str]) -> Optional[str]:
     """Deterministic EquipmentID of a related-equipment stub, from the normalised name; ``None``
     when the name has no letters or digits (the caller mints a random id). The ``v1`` here is part

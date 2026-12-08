@@ -56,8 +56,8 @@ carries the provenance chain: `EventID`, `Sub_eventID`, `book`, `author`, `serie
 
 ### A4. Did Grokipedia/Wikipedia enhancement occur? (+ is it linked back to source?)
 Phase-2 enriches **people** from Grokipedia/Wikipedia in place (moved from Phase 3). Validate:
-- **Coverage:** the `enrich.summary` rollup (people `total=N enriched=M skipped_already=K
-  collecting=J errors=E`) — assert **not** `total>0 && enriched==0 && collecting==0` (the
+- **Coverage:** the `enrich.summary` rollup (people `total=N enriched=M skipped=S already_enriched=K
+  collecting=J errors=E`) — assert **not** `total-already_enriched>0 && enriched==0 && collecting==0` (the
   `enrich.anomaly` case = enrichment dead, the exact bug that hid before).
 - **Per obvious candidate:** a configurable sample of well-known people (e.g. named generals) SHOULD
   have `enrichment_status == "enriched"` OR a recorded `not_found` with `last_enrichment_search`

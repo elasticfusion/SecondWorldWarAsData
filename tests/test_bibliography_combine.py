@@ -64,8 +64,10 @@ def test_records_citing_the_same_footnote_are_combined(tmp_path):
     removed = []
     assert reconcile_bibliography_dir(tmp_path, removed=removed) == 2
     (rec,) = _records(tmp_path)
-    assert rec["BibliographyID"] == A  # the lowest id survives (deterministic)
-    assert rec["merged_from"] == [B, C]  # the provenance of the merge
+    # the fold lands in the smallest group key (bib_060f..., B's file): B keeps its id, so the
+    # canonical file is never re-uploaded with another id (record_lock.key_collision)
+    assert rec["BibliographyID"] == B
+    assert rec["merged_from"] == [A, C]  # the provenance of the merge
     refs = sorted(m["reference_number"] for m in rec["mentions"])
     assert refs == ["64", "64", "81"] or refs == [
         "64",
@@ -107,7 +109,11 @@ def test_a_combined_record_keeps_what_it_absorbed_earlier(tmp_path):
     _write(tmp_path, "bib_b.json", _rec(A, "Unknown", 2))
     reconcile_bibliography_dir(tmp_path)
     (rec,) = _records(tmp_path)
-    assert rec["BibliographyID"] == A and rec["merged_from"] == [B, C]
+    # neither file is the canonical bib_<hash>.json: the record takes the canonical file's
+    # deterministic id, and every id it absorbed stays findable through merged_from
+    canon = next(tmp_path.glob("bib_*.json")).name
+    assert rec["BibliographyID"] == b.bibliography_id(b._hash_from_bib_filename(canon))
+    assert rec["merged_from"] == [A, B, C]
 
 
 def test_finds_queued_under_an_absorbed_id_belong_to_the_combined_record():

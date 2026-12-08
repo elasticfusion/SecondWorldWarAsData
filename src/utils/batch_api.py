@@ -156,12 +156,15 @@ GROK_MAX_TOKENS = 131072
 # usually near-instant; this is a safety margin).
 _SUBMIT_GRACE_SECS = 120
 
-# xAI rejects a batch input file over "200 MB" ("JSONL file validation failed: File exceeds maximum
-# size of 200 MB"; whether that is 10^6 or 2^20 is not documented). A file of 209,933,901 bytes was
-# refused, which is over both, so the default stays under the SMALLER (200 * 10^6) with a margin.
-# A round larger than this is SPLIT into several batches (``BatchCollector.split``), never failed.
-XAI_FILE_LIMIT_BYTES = 200_000_000  # xAI refuses a larger batch file ("200 MB")
-DEFAULT_BATCH_MAX_BYTES = 180 * 1000 * 1000
+# Two xAI limits apply to one batch file, and the code must stay under the LOWER:
+# - the files upload (``POST /v1/files``) answers 413 "Payload Too Large" above ~100 MB:
+#   a 102,453,946-byte file was refused, a 76 MB file accepted (2026-12-08);
+# - batch validation refuses a file over "200 MB" (209,933,901 bytes was refused).
+# 102,453,946 is under 100 * 2^20, so the upload limit is read as 100 * 10^6, and the default
+# keeps a 10% margin under it. A round larger than this is SPLIT into several batches
+# (``BatchCollector.split``), never failed.
+XAI_FILE_LIMIT_BYTES = 100_000_000  # xAI /v1/files answers 413 above this
+DEFAULT_BATCH_MAX_BYTES = 90 * 1000 * 1000
 DEFAULT_BATCH_MAX_REQUESTS = 20000
 
 
@@ -806,8 +809,9 @@ def batch_limits() -> Tuple[int, int]:
             "bad_limits",
             max_bytes=size,
             max_requests=requests,
-            note="BATCH_MAX_BYTES must be 1..200,000,000 (xAI refuses larger files) and "
-            "BATCH_MAX_REQUESTS above 0; the defaults are used. Fix the environment value",
+            note=f"BATCH_MAX_BYTES must be 1..{XAI_FILE_LIMIT_BYTES:,} (xAI refuses larger files) "
+            "and BATCH_MAX_REQUESTS above 0. A value above the limit is lowered to it; zero or "
+            "below uses the default. Fix the environment value",
         )
         size = (
             min(max(size, 1), XAI_FILE_LIMIT_BYTES)

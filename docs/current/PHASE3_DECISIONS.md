@@ -41,6 +41,23 @@ decisions first (D6-D9: they shape the schema), then the bibliography/NARA ones
   - D38-5 no repair or migration of the dev data: future code does not write `MentionID`; the book
     is re-run. Stored mentions that still carry the old keys stay valid (mention items stay open).
 
+- **D39** - The Grok cache serves only the exact request it answered (owner 2026-12-08). "A request
+  for checking the data is the same thing, its an improved request to grok, invalidating the old
+  cache." Any change to what is sent (prompt text, the identity block, the system prompt, the
+  model, the temperature) is a new request: the old cached answer is not used for it, and the new
+  request is asked. Improvements do not invalidate data already accepted: records stay as they are,
+  and only requests that run again pay.
+  - D39-1 the cache's one job is not paying twice for the same request. It is not the record of what
+    was produced (the data on S3 is), so the 90-day expiry stays.
+  - D39-2 provenance belongs on the record: model, a hash of the prompt and the date it was asked.
+  - D39-3 two places break the rule today and are to be fixed: request-only kinds
+    (`request_identity.REQUEST_BOUND`) are keyed on the prompt WITHOUT the identity block
+    (`GrokClient.extract_json`), and six callers pass their own keys without the prompt
+    (equipment disambiguation / broad / refine / enrichment, casualties, fetch review).
+  - D39-4 the old cached equipment disambiguation answers are left alone (not re-asked now); under
+    this rule they are re-asked when next needed.
+  (TODO: "Grok cache: key on the request as sent (D39)")
+
 ## Answered 2026-11-25 (owner comments kept below, under each question)
 
 - **D4 / D5** - NOT Phase 3 (owner 2026-11-25): the site database (PostgreSQL) has not been built. Moved to the

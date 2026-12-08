@@ -12,8 +12,10 @@ from unittest import mock
 
 import pytest
 
+from src.utils import batch_api as ba
 from src.utils.batch_api import (
     DEFAULT_BATCH_MAX_BYTES,
+    XAI_FILE_LIMIT_BYTES,
     BatchCollector,
     BatchRequest,
     BatchResult,
@@ -44,11 +46,21 @@ def _line_bytes(req: BatchRequest) -> int:
 # --- the cap ----------------------------------------------------------------------------------
 
 
-def test_default_cap_is_under_both_readings_of_xais_200_mb():
-    assert DEFAULT_BATCH_MAX_BYTES == 180 * 1000 * 1000
-    assert DEFAULT_BATCH_MAX_BYTES < 200 * 1000 * 1000  # 200 MB = 10^6
-    assert DEFAULT_BATCH_MAX_BYTES < 200 * 1024 * 1024  # 200 MB = 2^20
-    assert 209_933_901 > DEFAULT_BATCH_MAX_BYTES  # the file xAI refused
+def test_default_cap_is_under_xais_upload_and_validation_limits():
+    assert DEFAULT_BATCH_MAX_BYTES == 90 * 1000 * 1000
+    assert DEFAULT_BATCH_MAX_BYTES < XAI_FILE_LIMIT_BYTES == 100 * 1000 * 1000
+    assert 102_453_946 > DEFAULT_BATCH_MAX_BYTES  # the upload xAI answered 413
+    assert 102_453_946 > XAI_FILE_LIMIT_BYTES  # an env override cannot reach it either
+    assert 76_000_000 < DEFAULT_BATCH_MAX_BYTES  # the size xAI accepted
+    assert 209_933_901 > DEFAULT_BATCH_MAX_BYTES  # the file batch validation refused
+
+
+def test_env_override_above_the_upload_limit_is_clamped(monkeypatch, caplog):
+    monkeypatch.setenv("BATCH_MAX_BYTES", "150000000")
+    with caplog.at_level(logging.ERROR):
+        _, size = ba.batch_limits()
+    assert size == XAI_FILE_LIMIT_BYTES
+    assert "batch.bad_limits" in caplog.text
 
 
 def test_a_round_under_the_cap_is_one_part_and_logs_no_split(caplog, monkeypatch):

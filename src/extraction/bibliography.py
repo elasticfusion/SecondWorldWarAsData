@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from src.schemas import ULID_REGEX
 from src.utils.entity_records import citation_identity, load_record, merge_mentions
-from src.utils.deterministic_ids import book_id
+from src.utils.deterministic_ids import bibliography_id, book_id
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
 from src.utils.observe import (
@@ -765,11 +765,14 @@ def clean_archive_reference(value: Any) -> Optional[str]:
 
 
 def _build_bib_entry(material: Dict[str, Any]) -> Dict[str, Any]:
-    """Build a new bibliography entry from a material."""
+    """Build a new bibliography entry from a material. Its ``BibliographyID`` is derived from the
+    same match key that names its file, so rebuilding the entry (each batch round, each task)
+    gives the same id."""
     citation = material.get("citation") or {}
+    title = _derive_bib_title(citation, material)
     return {
-        "BibliographyID": new_ulid(),
-        "title": _derive_bib_title(citation, material),
+        "BibliographyID": bibliography_id(_bib_hash(_match_keys(material, title))),
+        "title": title,
         "alt_title": citation.get("alt_title"),
         "citation": citation,
         "availability": material.get("availability", "unknown"),
@@ -1076,13 +1079,18 @@ def record_merge_pointers(bib_dir: Path) -> bool:
     return ok == stored and not unreadable
 
 
-def _merge_bib_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _merge_bib_records(
+    records: List[Dict[str, Any]], keep_id: Optional[str] = None
+) -> Dict[str, Any]:
     """Merge records that share a match key into one: union mentions (entity_records
     .citation_identity), and prefer the most-enriched base fields (a real title over 'Unknown', non-empty
     alt_title/author/resource_urls). Deterministic: records sorted by BibliographyID so the
-    outcome is stable regardless of listing order."""
+    outcome is stable regardless of listing order. ``keep_id`` is the id the result keeps (see
+    ``_survivor_bib_id``); every other id goes to ``merged_from``."""
     records = sorted(records, key=lambda r: str(r.get("BibliographyID") or ""))
     base = dict(records[0])
+    if keep_id:
+        base["BibliographyID"] = keep_id
     merged_mentions: List[Dict[str, Any]] = []
     for rec in records:
         _merge_bib_fields(base, rec)
@@ -1792,6 +1800,28 @@ def _canonical_bib_name(f: Path, data: Dict[str, Any]) -> str:
     return _deterministic_bib_filename(_match_keys(data, title))
 
 
+def _survivor_bib_id(canon_name: str, items: "List[tuple]") -> Optional[str]:
+    """The id a merged citation group keeps. It must be the id the canonical file has (or will
+    have) everywhere, or the shared-record upload refuses the file as ``record_lock.key_collision``
+    (a Phase 2 task reconciles only its own shards and derives the deterministic id):
+
+    1. the id of the record already in the canonical file - an id already published never changes
+       (records written before ids were deterministic keep theirs);
+    2. else the deterministic id of the canonical file's hash - also when other stored groups are
+       folded in (a same-footnote fold): their files are merged away, and their ids go to
+       ``merged_from`` (and from there to the id-alias pointers), so a reference to one still
+       finds the record.
+
+    None when the canonical name carries no hash (the merge keeps its sorted-first id).
+    """
+    for f, d in items:
+        bid = str(d.get("BibliographyID") or "")
+        if f.name == canon_name and ULID_REGEX.match(bid):
+            return bid
+    group_hash = _hash_from_bib_filename(canon_name)
+    return bibliography_id(group_hash) if group_hash else None
+
+
 def _reconcile_bib_group(
     bib_dir: Path,
     canon_name: str,
@@ -1803,7 +1833,11 @@ def _reconcile_bib_group(
     and index the result. Returns the count merged away. Fail-safe (never raises)."""
     files = [f for f, _ in items]
     records = [d for _, d in items]
-    merged = _merge_bib_records(records) if len(records) > 1 else records[0]
+    merged = (
+        _merge_bib_records(records, _survivor_bib_id(canon_name, items))
+        if len(records) > 1
+        else records[0]
+    )
     canon_path = bib_dir / canon_name
     merged_away = _persist_merged_bib(canon_path, canon_name, merged, files, removed)
     if merged_away < 0:
