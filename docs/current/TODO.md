@@ -257,6 +257,23 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   end-to-end test. Redo: deploy, clear the book's generated output and the DynamoDB run queues,
   re-run Phase 1, then 2, dedup, 3.
 
+- **TODO (found 2026-12-08, XChannel re-run) [HIGH · data] Fix the bibliography ID.**
+  `BibliographyID` is a random ULID minted on every build (`bibliography._build_bib_entry`:
+  `new_ulid()`), while the file name comes from the citation (`_deterministic_bib_filename`). When
+  the bibliography pass runs again in the same task (after each batch round) it rebuilds the
+  record with a NEW id: the upload guard refuses it (`record_lock.key_collision`, 497 copies held
+  under `needs-review/conflicting-shared-records/` on dev, identical except the id), and a
+  citation has two ids (S3 vs the task's copy), so sub-event `cited_sources` can point at the one
+  not stored. Fix: derive `BibliographyID` deterministically from the citation's match key
+  (`deterministic_ids`, like EventID / ImageID) and keep the id a stored record already has. Then:
+  clear `output/bibliography/` and the held copies, re-run the bibliography pass (cached answers),
+  re-run the sub-event link step.
+- **TODO (found 2026-12-08, XChannel re-run) [MED · data] Pydantic models stricter than the JSON
+  schemas.** `werner_ostendorff.json` was refused (`people.person_invalid`): `Education.institution`
+  was a required `str` in the Person model while the people schema allows null, so one
+  education entry without a school made the whole person go unsaved. Fixed for `Education`
+  (nullable). Check every extraction model against its output schema (a test that each model
+  field's nullability matches the schema) so no other field drops a whole record.
 - **TODO (found 2026-12-08, XChannel re-run start) [HIGH · ops] The credit-check Lambda does not load.**
   `dev-wwii-credit-check` fails every call with `Runtime.ImportModuleError: No module named
   'lambda_handlers.credit_check'` (the deployed package lacks the module, or the handler name is
