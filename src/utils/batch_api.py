@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -898,6 +899,75 @@ def _alert_create_uncertain(batch_name: str, file_id: Any) -> None:
     )
 
 
+# Every batch file is named for what it is, the same on xAI, in the S3 request archive and in
+# the logs: ``wwii~<env>~<batch name>~<UTC time>.jsonl``. ``~`` cannot appear in a book slug
+# (``[A-Za-z0-9._-]``, src/ingestion/book_slug), so the name always splits back into its parts;
+# the batch name already holds the phase, book, round and part (``phase2-<book>-...-r3-1159reqs``).
+REQUEST_FILE_PREFIX = "wwii"
+REQUEST_ARCHIVE_PREFIX = "grok-requests/"  # S3: the exact requests sent (provenance)
+DEFAULT_FILE_EXPIRY_HOURS = (
+    168  # xAI deletes an uploaded batch file 7 days after upload
+)
+_XAI_EXPIRY_HOURS = (1, 720)  # xAI accepts expires_after between 1 hour and 30 days
+
+
+def request_file_name(batch_name: str, now: Optional[float] = None) -> str:
+    """``wwii~<env>~<batch name>~<yyyymmddThhmmssZ>.jsonl`` (any character outside the slug set
+    becomes ``-``)."""
+    env = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ.get("ENV_NAME") or "local")
+    name = re.sub(r"[^A-Za-z0-9._-]", "-", batch_name or "pipeline")
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+    return f"{REQUEST_FILE_PREFIX}~{env}~{name}~{stamp}.jsonl"
+
+
+def file_expiry_seconds() -> int:
+    """How long xAI keeps an uploaded batch file (``BATCH_FILE_EXPIRY_HOURS``, default 7 days).
+    A batch is answered within 24 h and collected soon after; nothing of ours reads the file
+    again (the answers are cached, the request is archived on S3). Clamped to xAI's 1 h - 30 d.
+    """
+    lo, hi = _XAI_EXPIRY_HOURS
+    hours = _env_int("BATCH_FILE_EXPIRY_HOURS", DEFAULT_FILE_EXPIRY_HOURS)
+    if not lo <= hours <= hi:
+        observe_error(
+            "batch",
+            "bad_file_expiry",
+            hours=hours,
+            note=f"BATCH_FILE_EXPIRY_HOURS must be {lo}..{hi} (xAI's limits); "
+            f"{min(max(hours, lo), hi)} is used. Fix the environment value",
+        )
+        hours = min(max(hours, lo), hi)
+    return hours * 3600
+
+
+def archive_request_file(name: str, body: bytes) -> str:
+    """Keep the exact requests sent on S3 (``grok-requests/<name>``) BEFORE they go to xAI: each
+    answer's cache key is its line's ``custom_id``, so every answer traces to the prompt that
+    produced it after xAI's copy expires. Returns the S3 key, or "" when it could not be kept
+    (alerted: the batch still goes, but its prompts have no kept copy)."""
+    from src.utils.aws_clients import s3_and_bucket
+
+    key = REQUEST_ARCHIVE_PREFIX + name
+    try:
+        s3, bucket = s3_and_bucket()
+        if s3 is None:
+            return ""  # local run: no bucket
+        s3.put_object(
+            Bucket=bucket, Key=key, Body=body, ContentType="application/x-ndjson"
+        )
+        return key
+    except Exception as e:  # noqa: BLE001 - the batch is not held for its archive copy
+        observe_error(
+            "batch",
+            "request_archive_failed",
+            file=name,
+            error=type(e).__name__,
+            note="the exact requests of this batch were NOT kept on S3, so its answers cannot "
+            f"be traced to their prompts once xAI deletes its copy. Check the task role's "
+            f"s3:PutObject on {REQUEST_ARCHIVE_PREFIX}; the batch itself was sent",
+        )
+        return ""
+
+
 def submit_batch(api_key: str, jsonl_path: Path, batch_name: str = "pipeline") -> str:
     """Upload JSONL and create batch. Returns batch_id."""
 
@@ -920,8 +990,13 @@ def submit_batch(api_key: str, jsonl_path: Path, batch_name: str = "pipeline") -
         },
     )
 
-    # Upload file (read once: a retry sends the same bytes again)
+    # Upload file (read once: a retry sends the same bytes again). Named for what it is, kept on
+    # S3 first, and set to expire on xAI (``expires_after`` - requests sends form fields before
+    # the file, which xAI requires).
     body = jsonl_path.read_bytes()
+    name = request_file_name(batch_name)
+    archived = archive_request_file(name, body)
+    expiry = file_expiry_seconds()
     try:
         resp = xai_request(
             "POST",
@@ -929,7 +1004,8 @@ def submit_batch(api_key: str, jsonl_path: Path, batch_name: str = "pipeline") -
             api_key,
             what="upload",
             timeout=120,
-            files={"file": (jsonl_path.name, body)},
+            data={"expires_after": str(expiry)},
+            files={"file": (name, body)},
         )
     except requests.HTTPError as e:
         if getattr(e.response, "status_code", None) == 413:
@@ -937,7 +1013,16 @@ def submit_batch(api_key: str, jsonl_path: Path, batch_name: str = "pipeline") -
             raise UploadTooLarge(batch_name, len(body)) from e
         raise
     file_id = resp.json()["id"]
-    logger.info("Uploaded %s as file %s", jsonl_path.name, file_id)
+    observe(
+        "batch",
+        "request_file",
+        status="ok",
+        file=name,
+        file_id=file_id,
+        archive=archived or "none",
+        expires_hours=expiry // 3600,
+        requests=line_count,
+    )
 
     from src.utils import grok_models
 

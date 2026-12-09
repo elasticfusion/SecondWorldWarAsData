@@ -71,6 +71,10 @@ Parameters:
     Default: ""
     Description: Second GPU-capable AZ (deploy-time probe). Empty -> !GetAZs fallback.
 
+Conditions:
+  # prod keeps the exact Grok requests (provenance); other environments delete them after 90 days
+  IsProd: !Equals [!Ref EnvironmentName, prod]
+
 Resources:
   NetworkStack:
     Type: AWS::CloudFormation::Stack
@@ -87,6 +91,7 @@ Resources:
       TemplateURL: !Sub https://${TemplateBucket}.s3.amazonaws.com/cloudformation/storage.yaml
       Parameters:
         EnvironmentName: !Ref EnvironmentName
+        RequestArchiveExpireDays: !If [IsProd, 0, 90]
 
   IAMStack:
     Type: AWS::CloudFormation::Stack

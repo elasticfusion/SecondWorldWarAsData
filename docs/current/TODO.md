@@ -257,6 +257,33 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   end-to-end test. Redo: deploy, clear the book's generated output and the DynamoDB run queues,
   re-run Phase 1, then 2, dedup, 3.
 
+- **DONE in code 2026-12-09 (deploy pending) — Grok request provenance + xAI file clean-up.** Every
+  batch file is named `wwii~<env>~<batch name>~<UTC>.jsonl` (`batch_api.request_file_name`; `~`
+  is outside the slug set), archived on S3 under `grok-requests/` BEFORE upload (each line's
+  `custom_id` is the answer's cache key: an answer traces to its exact prompt), and uploaded with
+  `expires_after` 7 days (`BATCH_FILE_EXPIRY_HOURS`). S3 lifecycle `GrokRequestArchive`: Glacier IR
+  at 30 days, deleted after `RequestArchiveExpireDays` (dev 90; prod 0 = kept).
+- **DONE 2026-12-09 (owner go-ahead): 394 files (4.44 GiB) deleted, 9 kept (under 7 days old, or used by the pending round-4 batch). — was TODO (owner 2026-12-09) [MED · cost] Clean up the batch files already on xAI.** 402 files,
+  4.85 GiB, never expiring (~$0.12/day), 400 named `batch_requests.jsonl` (no env). Delete every
+  file older than 7 days that no unfinished batch uses. Needs the owner's go-ahead (permanent).
+- **TODO (owner 2026-12-09) [MED · cost] Cross-task duplicate Grok requests once `multi_doc` is
+  on.** Today one Phase 2/3 task per phase runs (`lock#<family>`), so an unanswered request is never
+  sent twice. With `multi_doc`, books run the same phase at once and the shared kinds (places,
+  equipment, units) can be sent again while the first batch is at xAI. Plan: a DynamoDB "sent" row
+  per request (`request#<type>#<key>` -> batch id/name/env, conditional put), released when its
+  batch fails or expires; a round waits on another task's batch instead of resending. Must be built
+  before `multi_doc` is turned on.
+- **TODO (owner 2026-12-09) [MED · cost/isolation] A separate xAI team for prod.** Files and
+  prepaid credit are per team: with one team, dev runs share prod's file list and can drain prod's
+  balance or trip its credit floor. Prod gets its own team, key secret and management key.
+- **TODO (found 2026-12-09) [MED · ops] `credit_alert_usd` (10) is below `credit_floor_usd` (50).**
+  A run is refused at $50 before the $10 warning can fire, so a low balance only shows as a stop.
+  Put the alert line above the floor (e.g. 75) and check the hourly alert path.
+- **TODO (owner 2026-12-09) [LOW · quality/cost] Compare grok-4.3 with grok-4.7 on a sample.**
+  4.3 is the cheapest current model ($1.25/$2.50 per 1M in/out; 4.5-4.7 are $2/$6 and 4.7 reasons
+  `high` by default: likely 3-5x per request). Run a few chapters (e.g. chapter2/chapter8, which
+  failed event coverage) on both, compare, and only move request types where 4.7 is clearly better
+  (`model_map`). A model change is a new request (D39): every moved request is paid again.
 - **TODO (owner 2026-12-09) [HIGH · ops/security] Deploys must not depend on the operator's local
   AWS login.** `scripts/deploy_all.sh` runs on the owner's machine with AWS SSO credentials; on
   2026-12-09 the SSO token expired mid-deploy (`TokenRetrievalError` in the schema-upgrade check)

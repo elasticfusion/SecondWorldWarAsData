@@ -99,6 +99,7 @@ src/ingestion/web_video.py	out_path.write_text(markdown, encoding="utf-8")	inges
 src/url_extractor.py	content_file.write_text(chapter.get("content", ""), encoding="utf-8")	writes extracted chapter source files (meta/content) that Phase 1 parses; not an entity record
 src/url_extractor.py	content_file.write_text(content, encoding="utf-8")	writes extracted chapter source files (meta/content) that Phase 1 parses; not an entity record
 src/url_extractor.py	meta_file.write_text(meta_content, encoding="utf-8")	writes extracted chapter source files (meta/content) that Phase 1 parses; not an entity record
+src/utils/batch_api.py	s3.put_object(	S3 put of the exact Grok batch requests (grok-requests/ JSONL provenance archive), not an entity record
 src/utils/batch_api.py	with open(tmp, "w", encoding="utf-8") as f:	batch request JSONL for the Grok batch API (transient input, not a record; written to a temp file, then renamed)
 src/utils/batch_api.py	os.replace(tmp, path)	the atomic rename of that batch request JSONL (not a record)
 src/utils/config.py	os.replace(tmp, path)  # never a half-written config	atomic tmp+os.replace of the local config file (not a record)

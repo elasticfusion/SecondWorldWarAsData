@@ -513,3 +513,114 @@ def test_cuts_are_bounded(client, monkeypatch):
     result, _ = _run(client, fake, c)
     assert isinstance(result, ba.BatchSubmissionError)
     assert len(fake.refused) <= 3  # the round, then each half once: no loop
+
+
+# --- request files: named, archived on S3, set to expire on xAI (owner 2026-12-09) -----------
+
+
+def test_request_file_name_is_env_batch_and_time_and_splits_back(monkeypatch):
+    monkeypatch.setenv("ENV_NAME", "dev")
+    name = ba.request_file_name("phase2-USA-E-XChannel-21files-r3-1159reqs", now=0)
+    assert (
+        name
+        == "wwii~dev~phase2-USA-E-XChannel-21files-r3-1159reqs~19700101T000000Z.jsonl"
+    )
+    assert name[: -len(".jsonl")].split("~")[1:3] == [
+        "dev",
+        "phase2-USA-E-XChannel-21files-r3-1159reqs",
+    ]
+
+
+def test_a_slug_with_dots_and_odd_characters_still_splits(monkeypatch):
+    monkeypatch.setenv("ENV_NAME", "prod")
+    name = ba.request_file_name("phase3-Vol.2_Book-r1-5reqs~x/y", now=0)
+    assert name.count("~") == 3 and "/" not in name
+
+
+def test_file_expiry_defaults_to_seven_days_and_is_clamped(monkeypatch, caplog):
+    monkeypatch.delenv("BATCH_FILE_EXPIRY_HOURS", raising=False)
+    assert ba.file_expiry_seconds() == 7 * 24 * 3600
+    monkeypatch.setenv("BATCH_FILE_EXPIRY_HOURS", "5000")
+    with caplog.at_level(logging.ERROR):
+        assert ba.file_expiry_seconds() == 720 * 3600
+    assert "batch.bad_file_expiry" in caplog.text
+
+
+class _S3:
+    def __init__(self, error=None):
+        self.puts, self.error = [], error
+
+    def put_object(self, **kw):
+        if self.error:
+            raise self.error
+        self.puts.append(kw)
+
+
+def test_the_upload_is_archived_first_named_and_set_to_expire(
+    tmp_path, monkeypatch, caplog
+):
+    import requests as rq
+
+    monkeypatch.setenv("ENV_NAME", "dev")
+    monkeypatch.delenv("BATCH_FILE_EXPIRY_HOURS", raising=False)
+    s3 = _S3()
+    monkeypatch.setattr("src.utils.aws_clients.s3_and_bucket", lambda: (s3, "bkt"))
+    path = tmp_path / "batch_requests.jsonl"
+    path.write_text('{"custom_id": "k1"}\n')
+    calls = []
+
+    def fake(method, url_path, api_key, **kw):
+        calls.append((url_path, kw))
+        resp = rq.Response()
+        resp.status_code = 200
+        resp._content = (
+            b'{"id": "file_1"}' if url_path == "/files" else b'{"batch_id": "batch_1"}'
+        )
+        return resp
+
+    monkeypatch.setattr(ba, "xai_request", fake)
+    with caplog.at_level(logging.INFO):
+        assert ba.submit_batch("key", path, "phase2-b-r1-1reqs") == "batch_1"
+    (put,) = s3.puts
+    assert put["Bucket"] == "bkt" and put["Key"].startswith(
+        "grok-requests/wwii~dev~phase2-b-r1-1reqs~"
+    )
+    assert put["Body"] == path.read_bytes()
+    upload = calls[0][1]
+    assert upload["data"] == {"expires_after": str(7 * 24 * 3600)}
+    sent_name = upload["files"]["file"][0]
+    assert put["Key"] == "grok-requests/" + sent_name  # one name everywhere
+    assert "batch.request_file" in caplog.text and "file_id=file_1" in caplog.text
+
+
+def test_expires_after_is_sent_before_the_file(tmp_path):
+    """xAI rejects (400) an expires_after field that comes after the file in the form body."""
+    import requests as rq
+
+    req = rq.Request(
+        "POST",
+        "https://example.invalid/v1/files",
+        data={"expires_after": "604800"},
+        files={"file": ("f.jsonl", b"{}\n")},
+    ).prepare()
+    body = req.body
+    assert body.index(b'name="expires_after"') < body.index(b'name="file"')
+
+
+def test_a_failed_archive_is_alerted_and_the_batch_still_goes(monkeypatch, caplog):
+    monkeypatch.setattr(
+        "src.utils.aws_clients.s3_and_bucket",
+        lambda: (_S3(error=RuntimeError("denied")), "bkt"),
+    )
+    with caplog.at_level(logging.ERROR):
+        assert ba.archive_request_file("wwii~dev~x~t.jsonl", b"x") == ""
+    assert (
+        "batch.request_archive_failed" in caplog.text and "s3:PutObject" in caplog.text
+    )
+
+
+def test_no_bucket_is_a_local_run_not_an_alert(monkeypatch, caplog):
+    monkeypatch.setattr("src.utils.aws_clients.s3_and_bucket", lambda: (None, ""))
+    with caplog.at_level(logging.ERROR):
+        assert ba.archive_request_file("n", b"x") == ""
+    assert "request_archive_failed" not in caplog.text

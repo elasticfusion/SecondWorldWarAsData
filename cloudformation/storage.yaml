@@ -13,8 +13,17 @@ Parameters:
       quarantine=true (data-quality backstop). Default empty = no DENY applied (the pipeline's own
       producing role must NOT be denied). Populate when a distinct RAG/API reader role exists.
 
+  RequestArchiveExpireDays:
+    Type: Number
+    Default: 90
+    MinValue: 0
+    Description: >-
+      Days the exact Grok requests (grok-requests/, src/utils/batch_api.archive_request_file) are
+      kept: the provenance of every Grok answer. 0 keeps them (prod); dev deletes them after 90.
+
 Conditions:
   HasQuarantineDenyRoles: !Not [!Equals [!Join ['', !Ref QuarantineDenyRoleArns], '']]
+  ExpireRequestArchive: !Not [!Equals [!Ref RequestArchiveExpireDays, 0]]
 
 Resources:
   DataBucket:
@@ -52,6 +61,19 @@ Resources:
             ExpirationInDays: 90
             NoncurrentVersionExpiration:
               NoncurrentDays: 7
+          # The exact requests sent to Grok (provenance; xAI deletes its copy after 7 days). Read
+          # rarely, so Glacier Instant Retrieval after 30 days; deleted after
+          # RequestArchiveExpireDays unless that is 0 (kept).
+          - Id: GrokRequestArchive
+            Prefix: grok-requests/
+            Status: Enabled
+            Transitions:
+              - StorageClass: GLACIER_IR
+                TransitionInDays: 30
+            ExpirationInDays: !If
+              - ExpireRequestArchive
+              - !Ref RequestArchiveExpireDays
+              - !Ref AWS::NoValue
           - Id: TransitionOldOutputToIA
             Prefix: output/
             Status: Enabled

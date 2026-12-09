@@ -90,9 +90,10 @@ def test_submit_sends_the_same_bytes_on_a_retry(monkeypatch, slept, tmp_path):
     monkeypatch.setattr(ba.requests, "request", req)
     assert ba.submit_batch("k", f, "n") == "B1"
     uploads = [c for c in req.call_args_list if c.args[1].endswith("/files")]
-    assert len(uploads) == 2 and all(
-        c.kwargs["files"]["file"] == ("b.jsonl", b'{"x": 1}\n') for c in uploads
-    )
+    sent = [c.kwargs["files"]["file"] for c in uploads]
+    # the same file (one name, the same bytes) both times
+    assert len(sent) == 2 and sent[0] == sent[1] and sent[0][1] == b'{"x": 1}\n'
+    assert sent[0][0].startswith("wwii~") and sent[0][0].endswith(".jsonl")
 
 
 def test_retrieve_goes_through_the_policy(monkeypatch, slept):
