@@ -351,6 +351,38 @@ def _deduplicate_ranks(ranks: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     return result
 
 
+# The single-value biographical fields that are FREE TEXT: a model may answer one as a LIST (a
+# person with two roles, two birthplace names - 2026-12-09: pietro_badoglio's role_type), and
+# the list is kept as comma-separated text, every value in order (the form the biography prompt
+# itself uses). Codes, ids and dates (nationality, primary_group_id, birth_date, ...) are NOT
+# joined: a list there is not one value, so it still fails validation with its alert.
+BIO_TEXT_FIELDS = ("role_type", "birth_place", "death_place", "biographical_details")
+
+
+def join_text(value: Any) -> Any:
+    """A list/tuple of text as one comma-separated string (blanks, None and duplicates dropped,
+    order kept; nothing left -> None). Anything else is returned as it is."""
+    if not isinstance(value, (list, tuple)):
+        return value
+    items = [str(v).strip() for v in value if v is not None and str(v).strip()]
+    return ", ".join(dict.fromkeys(items)) or None
+
+
+def normalize_bio_text_fields(record: dict) -> int:
+    """Join, IN the record that will be saved, every free-text biographical field answered as a
+    list (the model's own copy is checked separately, so the stored record must be fixed here).
+    Returns how many fields were joined."""
+    bio = record.get("biographical_profile")
+    if not isinstance(bio, dict):
+        return 0
+    joined = 0
+    for field in BIO_TEXT_FIELDS:
+        if isinstance(bio.get(field), (list, tuple)):
+            bio[field] = join_text(bio[field])
+            joined += 1
+    return joined
+
+
 class MilitaryAward(BaseModel):
     """Military award or decoration received by a person."""
 
@@ -562,6 +594,12 @@ class BiographicalProfile(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     biography_sources: list[BiographySource] = Field(default_factory=list)
     biographical_details: Optional[str] = None
+
+    @field_validator(*BIO_TEXT_FIELDS, mode="before")
+    @classmethod
+    def _text_list_as_text(cls, value: Any) -> Any:
+        """A free-text field answered as a LIST is kept as comma-separated text (``join_text``)."""
+        return join_text(value)
 
 
 class PersonEventMention(BaseModel):
@@ -1106,7 +1144,19 @@ def _enrich_person_phase2(
 
 def _validate_person_or_alert(record: dict, where: str, file: str) -> bool:
     """True when ``record`` is a valid Person; otherwise alert (what to do) and False, so the
-    caller does not save it."""
+    caller does not save it. Free-text fields answered as lists are joined in ``record`` first
+    (``normalize_bio_text_fields``): the caller saves ``record``, not the validated copy.
+    """
+    joined = normalize_bio_text_fields(record)
+    if joined:
+        observe(
+            "people",
+            "text_list_joined",
+            status="ok",
+            where=where,
+            file=file,
+            fields=joined,
+        )
     try:
         Person(**record)
         return True
@@ -1320,6 +1370,9 @@ def _create_new_person(
     filename = _name_to_filename(name, person_id)
     person_file = people_dir / filename
     _enrich_person_phase2(person, grok_client, prefetched=prefetched)
+    normalize_bio_text_fields(
+        person
+    )  # a list answered for a free-text field: kept as text
     if not _save_person_file(person_file, person):
         return False
     index[name_key] = filename

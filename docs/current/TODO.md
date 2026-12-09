@@ -332,6 +332,9 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`deterministic_ids`, like EventID / ImageID) and keep the id a stored record already has. Then:
   clear `output/bibliography/` and the held copies, re-run the bibliography pass (cached answers),
   re-run the sub-event link step.
+- **2026-12-09 second case, fixed in code:** `pietro_badoglio.json` (`role_type` answered as a list
+  of two roles; now kept as comma-separated text, `BiographicalProfile._role_type_as_text`). The
+  check below should also cover a model answering a LIST for a single-value field.
 - **TODO (found 2026-12-08, XChannel re-run) [MED · data] Pydantic models stricter than the JSON
   schemas.** `werner_ostendorff.json` was refused (`people.person_invalid`): `Education.institution`
   was a required `str` in the Person model while the people schema allows null, so one
