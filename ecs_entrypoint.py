@@ -7799,38 +7799,35 @@ def run_submit_only(
     _settle_phase2_task(phase_script, result.returncode)
 
 
-def _alert_handed_off(
+def _log_handed_off(
     batch_id: str, batch_name: str, phase_script: str = "phase2_extract.py"
 ) -> None:
-    """Operator alert (phase2-complete topic: email + Slack) that a Phase 2 or Phase 3 batch round
-    went to the poller: which book and round, and what happens next. Informational, not an error.
+    """A Phase 2 or Phase 3 batch round went to the poller: logged, NOT sent to email/Slack
+    (owner 2026-12-09: normal progress, no action - "benign" alerts are disallowed). The poller's
+    "batch complete" notice, or a failed or expired batch's alert, is what the operator hears.
     """
     label = _phase_label(phase_script)
     from src.utils.batch_api import in_task_wait_minutes
     from src.utils.batch_rounds import round_of
 
-    book = os.environ.get("BOOK_NAME", "") or "?"
-    rnd = round_of(batch_name)
     try:
         from src.utils.config import load_config
 
         wait = in_task_wait_minutes(load_config())
-    except Exception:  # noqa: BLE001 - the alert must not fail on config
+    except Exception:  # noqa: BLE001 - the log line must not fail on config
         wait = in_task_wait_minutes()
-    publish_alert(
-        f"WWII Pipeline: {label} round {rnd or '?'} handed to the poller ({book})"[
-            :100
-        ],
-        (
-            f"{label} for {book}: batch round {rnd or '?'} (batch {batch_id}) was not answered "
-            f"within the {wait:.0f}-minute in-task wait, so this task ended.\n\n"
-            "Next: the batch poller checks it every poll interval; when Grok has answered it, a "
-            "retrieve task loads the answers and resumes the book from the next round (same "
-            "wait rule). Nothing was retried live.\n\n"
-            f"Batch: {batch_name or batch_id}\n"
-            "Logs: OBSERV batch.handed_off / batch.round lines of this task; batch_stats for "
-            "the batch's progress."
-        ),
+    observe(
+        "batch",
+        "handed_off_task",
+        status="ok",
+        phase=label,
+        book=os.environ.get("BOOK_NAME", "") or "?",
+        round=round_of(batch_name) or "?",
+        batch=batch_id,
+        batch_name=batch_name or batch_id,
+        wait_minutes=f"{wait:.0f}",
+        note="not answered within the in-task wait: the poller resumes the book from the next "
+        "round when Grok has answered (nothing was retried live)",
     )
 
 
@@ -7839,7 +7836,7 @@ def _enqueue_from_metrics(
 ) -> bool:
     """Find the latest batch metrics (or those of ``batch_id``) and enqueue the job. Returns True
     if a batch was enqueued. ``notify`` - send the "batch submitted" notification for a pending
-    job (Phase 2's hand-off sends its own alert instead)."""
+    job (Phase 2's hand-off is logged instead)."""
     metrics = _batch_metrics(batch_id)
     if metrics is None:
         return False
@@ -8060,9 +8057,14 @@ def _settle_handed_off(phase_script: str) -> None:
         _leave_phase3_for_poller(handed_off=enqueued)
     if not enqueued:
         _handoff_not_enqueued(pending)
-    _send_handoff_alert(
-        pending, str(results.get("pending_batch_name") or ""), phase_script
-    )
+    try:
+        _log_handed_off(
+            pending, str(results.get("pending_batch_name") or ""), phase_script
+        )
+    except (
+        Exception
+    ):  # noqa: BLE001 - the batch IS enqueued; a log line never fails the settle
+        logger.warning("hand-off log line failed for batch %s", pending, exc_info=True)
     logger.info(
         "%s handed batch %s to the poller; this task ends.",
         _phase_label(phase_script),
@@ -8084,23 +8086,6 @@ def _handoff_not_enqueued(pending: str) -> NoReturn:
         "or re-trigger the phase for this book (its answers are cached)",
     )
     sys.exit(1)
-
-
-def _send_handoff_alert(pending: str, batch_name: str, phase_script: str) -> None:
-    """The hand-off notice (advisory: the batch is enqueued already). Never raises."""
-    try:
-        _alert_handed_off(pending, batch_name, phase_script)
-    except Exception as e:  # noqa: BLE001 - the poller resumes the book either way
-        observe(
-            "batch",
-            "handoff_alert_failed",
-            status="warn",
-            err=type(e).__name__,
-            note=(
-                "the batch IS enqueued (the poller resumes the book); only the hand-"
-                "off notice was not sent"
-            ),
-        )
 
 
 def _phase_label(phase_script: str) -> str:

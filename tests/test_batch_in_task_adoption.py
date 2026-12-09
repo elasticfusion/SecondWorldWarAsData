@@ -214,14 +214,19 @@ def test_the_submitted_ids_fall_back_to_the_dynamo_metrics_copy(ep):
 # --- observability --------------------------------------------------------------------------
 
 
-def test_a_hand_off_alerts_the_book_and_round_on_the_standard_topic(ep, monkeypatch):
+def test_a_hand_off_is_logged_not_alerted(ep, monkeypatch, caplog):
+    """Owner 2026-12-09: a round handed to the poller is normal progress - a log line with the
+    book and round, never an email/Slack alert."""
+    import logging
+
     monkeypatch.setenv("BOOK_NAME", "USA-E-XChannel")
     monkeypatch.delenv("BATCH_IN_TASK_WAIT_MINUTES", raising=False)
-    with mock.patch.object(ep, "publish_alert") as alert:
-        ep._alert_handed_off("b-5", "phase2-USA-E-XChannel-15files-r3-812reqs")
-    subject, text = alert.call_args.args
-    assert "round 3 handed to the poller" in subject and "USA-E-XChannel" in subject
-    assert "b-5" in text and "Nothing was retried live" in text
+    with mock.patch.object(ep, "publish_alert") as alert, caplog.at_level(logging.INFO):
+        ep._log_handed_off("b-5", "phase2-USA-E-XChannel-15files-r3-812reqs")
+    alert.assert_not_called()
+    assert "OBSERV batch.handed_off_task status=ok" in caplog.text
+    assert "book=USA-E-XChannel" in caplog.text and "round=3" in caplog.text
+    assert "batch=b-5" in caplog.text
 
 
 def test_the_hand_off_does_not_also_send_the_old_submitted_notice(

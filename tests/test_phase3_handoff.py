@@ -67,7 +67,7 @@ def test_a_handed_off_phase3_round_is_enqueued_and_the_task_leaves_cleanly(ep):
     _results(ee, pending_batch="b9", pending_batch_name="phase3-BookA-r2-40reqs")
     with (
         mock.patch.object(ee, "_enqueue_from_metrics", return_value=True) as enq,
-        mock.patch.object(ee, "_alert_handed_off") as alert,
+        mock.patch.object(ee, "_log_handed_off") as alert,
     ):
         ee._settle_phase2_task(P3, 75)  # no SystemExit
     enq.assert_called_once_with(P3, batch_id="b9", notify=False)
@@ -133,16 +133,16 @@ def test_the_resumed_task_continues_the_round_count_for_both_phases():
     assert ee._resumes_rounds(P3) and not ee._resumes_rounds("phase1_parse.py")
 
 
-def test_the_handed_off_alert_names_phase_3(monkeypatch):
-    sent = []
-    monkeypatch.setattr(ee, "publish_alert", lambda s, m: sent.append((s, m)))
+def test_the_handed_off_log_names_the_phase(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(ee, "publish_alert", lambda *a: pytest.fail("not an alert"))
     monkeypatch.setenv("BOOK_NAME", "BookA")
-    ee._alert_handed_off("b9", "phase3-BookA-r2-40reqs", P3)
-    subject, text = sent[0]
-    assert "Phase 3 round 2 handed to the poller (BookA)" in subject
-    assert text.startswith("Phase 3 for BookA")
-    ee._alert_handed_off("b8", "phase2-BookA-1files-r1-9reqs")
-    assert "Phase 2 round 1" in sent[1][0]
+    with caplog.at_level(logging.INFO):
+        ee._log_handed_off("b9", "phase3-BookA-r2-40reqs", P3)
+        ee._log_handed_off("b8", "phase2-BookA-1files-r1-9reqs")
+    assert "phase=Phase_3 book=BookA round=2 batch=b9" in caplog.text
+    assert "phase=Phase_2 book=BookA round=1 batch=b8" in caplog.text
 
 
 # --- the resume ----------------------------------------------------------------------------------

@@ -660,7 +660,7 @@ exist and none has `noaa_observed` (`validate_phase3.py:172-208`), on every run.
 5. Each round waits in the task up to `batch.in_task_wait_minutes` (default 5, shared with Phase 2). A round not
    answered by then exits `HANDED_OFF_EXIT` (75) with `pending_batch` in the results file; `_settle_phase2_task`
    enqueues the batch for the poller, gives back the task's attempt (a round trip is progress, not a failure),
-   frees the lock and drops the NAT lease, and the task ends (alert `Phase 3 round N handed to the poller`).
+   frees the lock and drops the NAT lease, and the task ends (log line `OBSERV batch.handed_off_task`, not an alert: owner 2026-12-09).
    While the batch is live (`batch_job#` pending / ready / in_task) the trigger does not launch the book
    again (`trigger_handler._phase3_batch_live`): a second run would submit and pay for the same requests.
    When the poller sees the batch answered it starts `--retrieve-only`: the answers are cached, the job is

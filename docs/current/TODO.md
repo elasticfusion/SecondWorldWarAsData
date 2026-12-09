@@ -279,11 +279,16 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
 - **TODO (found 2026-12-09) [MED · ops] `credit_alert_usd` (10) is below `credit_floor_usd` (50).**
   A run is refused at $50 before the $10 warning can fire, so a low balance only shows as a stop.
   Put the alert line above the floor (e.g. 75) and check the hourly alert path.
-- **TODO (owner 2026-12-09) [LOW · quality/cost] Compare grok-4.3 with grok-4.7 on a sample.**
-  4.3 is the cheapest current model ($1.25/$2.50 per 1M in/out; 4.5-4.7 are $2/$6 and 4.7 reasons
-  `high` by default: likely 3-5x per request). Run a few chapters (e.g. chapter2/chapter8, which
-  failed event coverage) on both, compare, and only move request types where 4.7 is clearly better
-  (`model_map`). A model change is a new request (D39): every moved request is paid again.
+- **TODO (owner 2026-12-09) [LOW · quality/cost] Compare grok-4.3 with grok-4.7 by simulating our
+  most complex request.** Owner: "I'd want to simulate our most complex request." 4.3 is the
+  cheapest current model ($1.25/$2.50 per 1M in/out; 4.5-4.7 are $2/$6 and 4.7 reasons `high` by
+  default: likely 3-5x per request). Step 1: pick the most complex request from the S3 request
+  archive (`grok-requests/`) - the largest/most demanding kind (e.g. a whole-chapter `events`
+  request; chapter2/chapter8 failed event coverage on 4.3). Step 2: send the SAME request to both
+  models live (a handful of calls, cents to a few dollars), with each one's reasoning effort set
+  explicitly. Step 3: compare against the source text: coverage, quotes found in the source,
+  dates, identity echo, tokens and cost. Only a request type where 4.7 is clearly better moves
+  (`model_map`); a model change is a new request (D39), so every moved request is paid again.
 - **TODO (owner 2026-12-09) [HIGH · ops/security] Deploys must not depend on the operator's local
   AWS login.** `scripts/deploy_all.sh` runs on the owner's machine with AWS SSO credentials; on
   2026-12-09 the SSO token expired mid-deploy (`TokenRetrievalError` in the schema-upgrade check)

@@ -56,7 +56,7 @@ def test_a_handed_off_round_enqueues_that_batch_and_ends(ep):
     with (
         mock.patch.object(ep, "_enqueue_or_alert") as enqueue,
         mock.patch.object(ep, "_notify_batch_submitted") as old_notice,
-        mock.patch.object(ep, "_alert_handed_off") as alert,
+        mock.patch.object(ep, "_log_handed_off") as alert,
         mock.patch("src.utils.job_queue.update_job_status") as status,
         mock.patch("src.utils.job_queue.get_active_jobs", return_value=[]),
         mock.patch("src.utils.job_queue._get_table"),
@@ -67,18 +67,18 @@ def test_a_handed_off_round_enqueues_that_batch_and_ends(ep):
     assert enqueue.call_args.args[3] == "phase2-B-1files-r2-new"  # the round travels on
     alert.assert_called_once_with(
         "new", "phase2-B-1files-r2-new", "phase2_extract.py"
-    )  # standard topic
+    )  # a log line, not an alert
     old_notice.assert_not_called()  # not also the old "batch submitted" notice
     status.assert_called_once_with("prev", "retrieved")
     ep._post_process.assert_not_called()
 
 
-def test_a_failing_hand_off_alert_does_not_fail_the_settle(ep):
+def test_a_failing_hand_off_log_does_not_fail_the_settle(ep):
     _results(ep, pending_batch="new")
     _metrics(ep, "new", 1000)
     with (
         mock.patch.object(ep, "_enqueue_or_alert"),
-        mock.patch.object(ep, "_alert_handed_off", side_effect=RuntimeError("sns")),
+        mock.patch.object(ep, "_log_handed_off", side_effect=RuntimeError("sns")),
         mock.patch("src.utils.job_queue.get_active_jobs", return_value=[]),
         mock.patch("src.utils.job_queue._get_table"),
     ):
