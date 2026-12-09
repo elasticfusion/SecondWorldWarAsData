@@ -306,6 +306,15 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   education entry without a school made the whole person go unsaved. Fixed for `Education`
   (nullable). Check every extraction model against its output schema (a test that each model
   field's nullability matches the schema) so no other field drops a whole record.
+- **DONE in code 2026-12-09 (deploy pending) — root cause: `scripts/update_lambdas.sh` updated a
+  hand-kept list of functions that left out credit-check, clamp-pool, enumerate-pending, human-gate
+  and price-refresh (all still on their first package), and the metrics API's handler
+  (`scripts/view_metrics.py`) was not packaged. The list is now discovered
+  (`scripts/lambda_targets.py`), every handler module is checked in the package before upload, and
+  every function's CodeSha256 is checked after. Also 2026-12-09: a 413 on a batch upload is cut in
+  two and resent (`GrokClient._resplit`, up to 4 cuts) instead of failing the run; a Phase 2 stop
+  whose book is still queued says it resumes by itself (the scheduled reconcile relaunches it).**
+  Was:
 - **TODO (found 2026-12-08, XChannel re-run start) [HIGH · ops] The credit-check Lambda does not load.**
   `dev-wwii-credit-check` fails every call with `Runtime.ImportModuleError: No module named
   'lambda_handlers.credit_check'` (the deployed package lacks the module, or the handler name is

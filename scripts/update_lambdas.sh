@@ -26,7 +26,14 @@ pip install -r requirements-lambda.txt -t lambda_package/ -q \
   --only-binary=:all: --upgrade
 # prompts/: the OCR merge Lambda renders prompts (book_metadata) - load_prompt reads them locally
 cp -r src/ lambda_handlers/ prompts/ config.yaml lambda_package/
-# The dedup detectors live in src/dedup/ (copied above); no scripts/ files are needed.
+# The dedup detectors live in src/dedup/ (copied above). The metrics API's handler is a script.
+mkdir -p lambda_package/scripts
+cp scripts/__init__.py scripts/view_metrics.py lambda_package/scripts/
+# Every packaged Lambda's handler module must be in the package (a missing one fails every call
+# with Runtime.ImportModuleError): hard stop before anything is uploaded.
+python3 scripts/lambda_targets.py check-handlers --env "$ENV" --region "$REGION" \
+  --package lambda_package \
+  || { echo "  ✗ a Lambda handler is missing from the package (see above) - nothing deployed"; exit 1; }
 # Scan Lambda dependencies for vulnerabilities
 if command -v trivy &>/dev/null; then
   trivy fs lambda_package/ --severity HIGH,CRITICAL --exit-code 0 2>&1 | tail -5
@@ -44,17 +51,29 @@ echo "=== Updating Lambda functions ==="
 # Lambda can advertise which validation code it is running — the deploy preflight compares this to
 # repo-HEAD to catch a stale backstop.
 VALIDATION_FP="$(bash scripts/validation_fingerprint.sh 2>/dev/null || echo unknown)"
-# Only update Lambdas that use the S3 code package.
-# Skip: dedup-auth (inline ZipFile), trigger (inline ZipFile), pipeline phases (now ECS).
-for fn in dedup-gate dedup-ui openserp-manager nat-manager openserp-worker-autoscaler metrics batch-poller trigger ocr-merge slack-formatter mdreview-ui urlreview-ui s3-validation-backstop idle-backstop-reaper nat-teardown; do
-  echo "  Updating ${ENV}-wwii-${fn}..."
+# Every Lambda that runs the S3 code package, DISCOVERED (scripts/lambda_targets.py): a
+# hand-kept list left five functions on their first package (credit-check among them).
+TARGETS="$(python3 scripts/lambda_targets.py list --env "$ENV" --region "$REGION")" \
+  || { echo "  ✗ could not list the Lambdas to update: $TARGETS"; exit 1; }
+for fn in $TARGETS; do
+  echo "  Updating ${fn}..."
   aws lambda update-function-code \
-    --function-name "${ENV}-wwii-${fn}" \
+    --function-name "${fn}" \
     --s3-bucket "$BUCKET" \
     --s3-key lambda/code.zip \
     --region "$REGION" \
     --no-cli-pager > /dev/null
 done
+
+# Proof: every packaged Lambda now runs the package just uploaded (its CodeSha256). Before the
+# backstop's configuration stamp below: a configuration update while the code update is still in
+# progress is refused (ResourceConflictException) and the stamp was dropped silently.
+for fn in $TARGETS; do
+  aws lambda wait function-updated --function-name "$fn" --region "$REGION" \
+    || { echo "  ✗ ${fn} did not finish updating"; rm -f lambda-code.zip; exit 1; }
+done
+python3 scripts/lambda_targets.py verify --env "$ENV" --region "$REGION" --zip lambda-code.zip \
+  || { echo "  ✗ a Lambda is not running the uploaded package (see above)"; rm -f lambda-code.zip; exit 1; }
 
 # Stamp the validation fingerprint onto the backstop Lambda's env (best-effort; the function may
 # not exist yet on a first deploy — the CFN sets a default).

@@ -5105,9 +5105,27 @@ def _next_step_without_queue(book: str) -> str:
         from src.ingestion.ocr_chunk_manifest import redrive_command
 
         return "Then re-drive the OCR merge: " + redrive_command(book)
+    if book and "phase2" in _current_phase_script and _phase2_still_queued(book):
+        return (
+            "It stays on the Phase 2 queue: the trigger's scheduled check launches it again "
+            "once the cause is cleared (for credit: once the balance is over the floor). No "
+            "re-trigger is needed"
+        )
     if not book or "phase3" not in _current_phase_script:
         return "Then re-trigger the phase for this book"
     return ""
+
+
+def _phase2_still_queued(book: str) -> bool:
+    """True when the book's Phase 2 queue row (``pending#parsed#<book>``) is still there: a run
+    that stops before reading its manifest leaves it, and the trigger's scheduled reconcile
+    relaunches the book from it. Any doubt (unreadable) is False: the alert then says to
+    re-trigger, which is never wrong."""
+    try:
+        item = _cache_table().get_item(Key={"cache_key": f"pending#parsed#{book}"})
+    except Exception:  # noqa: BLE001 - the caller is on its way to exit
+        return False
+    return bool((item.get("Item") or {}).get("keys"))
 
 
 def _deferred_next_step(book: str, cause: str, deferred: str) -> str:

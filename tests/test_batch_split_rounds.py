@@ -366,33 +366,51 @@ def test_part_names_keep_the_round_tail_within_128_characters():
     assert _part_batch_name("plain", 1, 2) == "plain-p1of2"
 
 
-def test_an_upload_refused_as_too_large_is_its_own_alert(tmp_path, monkeypatch, caplog):
-    monkeypatch.delenv("BATCH_MAX_BYTES", raising=False)
-    """2026-12-08: an 89.5 MB file got 413 from /v1/files and the task only said "exited with
-    code 1". It is now a BatchSubmissionError with an alert naming the size and the setting.
-    """
+def _refuse_413(monkeypatch):
     import requests
 
-    path = tmp_path / "batch_requests.jsonl"
-    path.write_text('{"x": 1}\n')
     resp = requests.Response()
     resp.status_code = 413
     err = requests.HTTPError("413 Client Error: Payload Too Large", response=resp)
+    monkeypatch.setattr(ba, "xai_request", lambda *a, **k: (_ for _ in ()).throw(err))
 
-    def refuse(*_a, **_k):
-        raise err
 
-    monkeypatch.setattr(ba, "xai_request", refuse)
-    with caplog.at_level(logging.ERROR):
-        with pytest.raises(ba.BatchSubmissionError):
+def test_an_upload_refused_as_too_large_raises_upload_too_large_quietly(
+    tmp_path, monkeypatch, caplog
+):
+    """A 413 is not alerted where it happens: nothing was created, and the client splits the
+    part and sends it again. Only giving up is an alert (below)."""
+    path = tmp_path / "batch_requests.jsonl"
+    path.write_text('{"x": 1}\n')
+    _refuse_413(monkeypatch)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ba.UploadTooLarge) as exc:
             ba.submit_batch("key", path, "phase2-test-r2")
-    assert "batch.submission_error" in caplog.text
-    assert "upload_too_large" in caplog.text and "BATCH_MAX_BYTES" in caplog.text
-    size = path.stat().st_size
-    assert f"bytes={size}" in caplog.text
+    assert isinstance(exc.value, ba.BatchSubmissionError)
+    assert exc.value.size == path.stat().st_size
+    assert "batch.submission_error" not in caplog.text
+
+
+def test_giving_up_on_a_too_large_upload_is_one_actionable_alert(monkeypatch, caplog):
+    monkeypatch.delenv("BATCH_MAX_BYTES", raising=False)
+    with caplog.at_level(logging.ERROR):
+        err = ba.upload_too_large_error("phase2-test-r2", 89_494_794)
+    assert isinstance(err, ba.BatchSubmissionError)
+    assert "batch.submission_error" in caplog.text and "upload_too_large" in caplog.text
+    assert "bytes=89494794" in caplog.text and "BATCH_MAX_BYTES" in caplog.text
     assert f"cap_bytes={DEFAULT_BATCH_MAX_BYTES}" in caplog.text
     assert f"limit_bytes={XAI_FILE_LIMIT_BYTES}" in caplog.text
-    assert "batch.bad_limits" not in caplog.text  # one failure, one alert
+    assert caplog.text.count("OBSERV batch.") == 1
+
+
+def test_giving_up_with_an_over_limit_env_cap_is_still_one_alert(monkeypatch, caplog):
+    monkeypatch.setenv(
+        "BATCH_MAX_BYTES", "80000000"
+    )  # above the limit: batch_limits would clamp
+    with caplog.at_level(logging.ERROR):
+        ba.upload_too_large_error("phase2-test-r2", 1000)
+    assert caplog.text.count("OBSERV batch.") == 1
+    assert "cap_bytes=80000000" in caplog.text
 
 
 def test_another_upload_error_is_not_reported_as_too_large(tmp_path, monkeypatch):
@@ -404,26 +422,94 @@ def test_another_upload_error_is_not_reported_as_too_large(tmp_path, monkeypatch
     resp.status_code = 400
     err = requests.HTTPError("400 Client Error", response=resp)
     monkeypatch.setattr(ba, "xai_request", lambda *a, **k: (_ for _ in ()).throw(err))
-    with pytest.raises(requests.HTTPError):
+    with pytest.raises(requests.HTTPError) as exc:
         ba.submit_batch("key", path, "phase2-test-r2")
+    assert not isinstance(exc.value, ba.UploadTooLarge)
 
 
-def test_a_too_large_upload_with_an_over_limit_env_cap_is_still_one_alert(
-    tmp_path, monkeypatch, caplog
+def test_halve_keeps_order_and_every_request():
+    c = _collector(7, size=300)
+    a, b = ba.halve(c)
+    assert [r.request_id for r in a.requests + b.requests] == [
+        r.request_id for r in c.requests
+    ]
+    assert a.requests and b.requests
+
+
+# --- 413 self-healing through GrokClient.submit_batch (2026-12-09) ---------------------------
+
+
+class RefusingXai(FakeXai):
+    """xAI whose upload answers 413 above ``limit`` bytes (its real, unpublished limit)."""
+
+    def __init__(self, limit):
+        super().__init__()
+        self.limit, self.refused = limit, []
+
+    def submit(self, api_key, jsonl_path, batch_name="pipeline"):
+        size = jsonl_path.stat().st_size
+        if size > self.limit:
+            self.refused.append(size)
+            raise ba.UploadTooLarge(batch_name, size)
+        return super().submit(api_key, jsonl_path, batch_name)
+
+
+def test_a_round_refused_as_too_large_is_cut_and_every_request_answered(
+    client, monkeypatch, caplog
 ):
-    import requests
+    monkeypatch.delenv(
+        "BATCH_MAX_BYTES", raising=False
+    )  # the cap thinks it fits in one
+    c = _collector(16, size=400)
+    one = _line_bytes(c.requests[0])
+    fake = RefusingXai(limit=one * 5)  # xAI takes 5 requests' worth, the cap thought 16
+    with caplog.at_level(logging.WARNING):
+        result, _ = _run(client, fake, c)
+    assert not isinstance(result, Exception), result
+    assert fake.refused  # it was refused first
+    sent = [i for _n, ids, _s in fake.files.values() for i in ids]
+    assert sorted(sent) == sorted(
+        r.request_id for r in c.requests
+    )  # each sent once, all
+    assert all(size <= fake.limit for _n, _i, size in fake.files.values())
+    cache = client._get_cache("equipment_broad")
+    for r in c.requests:
+        assert json.loads(cache[r.request_id]) == {"id": r.request_id}
+    assert "batch.upload_resplit" in caplog.text
+    assert "batch.submission_error" not in caplog.text  # healed: no error alert
 
-    monkeypatch.setenv(
-        "BATCH_MAX_BYTES", "80000000"
-    )  # above the limit: batch_limits would clamp
-    path = tmp_path / "batch_requests.jsonl"
-    path.write_text('{"x": 1}\n')
-    resp = requests.Response()
-    resp.status_code = 413
-    err = requests.HTTPError("413", response=resp)
-    monkeypatch.setattr(ba, "xai_request", lambda *a, **k: (_ for _ in ()).throw(err))
+
+def test_a_part_of_a_split_round_refused_as_too_large_is_cut_too(client, monkeypatch):
+    c = _collector(24, size=400)
+    one = _line_bytes(c.requests[0])
+    monkeypatch.setenv("BATCH_MAX_BYTES", str(one * 12 + 5))  # two parts of 12
+    fake = RefusingXai(limit=one * 7)
+    result, _ = _run(client, fake, c)
+    assert not isinstance(result, Exception), result
+    sent = [i for _n, ids, _s in fake.files.values() for i in ids]
+    assert sorted(sent) == sorted(r.request_id for r in c.requests)
+
+
+def test_a_single_request_refused_as_too_large_gives_up_with_the_alert(
+    client, monkeypatch, caplog
+):
+    monkeypatch.delenv("BATCH_MAX_BYTES", raising=False)
+    fake = RefusingXai(limit=10)  # refuses everything
     with caplog.at_level(logging.ERROR):
-        with pytest.raises(ba.BatchSubmissionError):
-            ba.submit_batch("key", path, "phase2-test-r2")
-    assert caplog.text.count("OBSERV batch.") == 1
-    assert "cap_bytes=80000000" in caplog.text
+        result, _ = _run(client, fake, _collector(3, size=400))
+    assert isinstance(result, ba.BatchSubmissionError)
+    assert not isinstance(result, ba.UploadTooLarge)
+    assert "upload_too_large" in caplog.text
+    assert not fake.files  # nothing was ever created
+
+
+def test_cuts_are_bounded(client, monkeypatch):
+    import src.grok_client as gc
+
+    monkeypatch.delenv("BATCH_MAX_BYTES", raising=False)
+    monkeypatch.setattr(gc, "MAX_UPLOAD_RESPLITS", 1)
+    c = _collector(16, size=400)
+    fake = RefusingXai(limit=_line_bytes(c.requests[0]) * 2)  # needs 3 cuts
+    result, _ = _run(client, fake, c)
+    assert isinstance(result, ba.BatchSubmissionError)
+    assert len(fake.refused) <= 3  # the round, then each half once: no loop

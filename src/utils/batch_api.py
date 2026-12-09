@@ -57,9 +57,10 @@ def _give_up(what: str, detail: str, funding: bool, stop: bool) -> None:
     grok_models.stop_run(cls, f"batch_api.{what}", detail)
 
 
-def _upload_too_large(batch_name: str, size: int) -> "BatchSubmissionError":
-    """xAI's upload refused the batch file as too large (HTTP 413): nothing was created and
-    nothing was spent. Alerted with the size and the two settings to change. The configured cap
+def upload_too_large_error(batch_name: str, size: int) -> "BatchSubmissionError":
+    """xAI's upload refused a batch file as too large (HTTP 413) and splitting it smaller did not
+    get it accepted (``GrokClient`` re-splits first): nothing was created and nothing was spent.
+    Alerted with the size and the two settings to change. The configured cap
     is read as set (not through ``batch_limits``, whose own clamp alert would add a second error
     line to this one failure)."""
     configured = os.environ.get("BATCH_MAX_BYTES") or str(DEFAULT_BATCH_MAX_BYTES)
@@ -192,6 +193,35 @@ class BatchSubmissionError(RuntimeError):
     """A batch was rejected/cancelled by xAI at submission/validation time
     (e.g. unsupported model, malformed JSONL) — distinct from a batch that ran
     and had per-request errors. Fail fast; do not poll for hours."""
+
+
+class UploadTooLarge(BatchSubmissionError):
+    """xAI's file upload answered 413 for this batch file: no file, no batch, nothing paid, so the
+    requests can be split smaller and sent again (``GrokClient._submit_parts``)."""
+
+    def __init__(self, batch_name: str, size: int):
+        super().__init__(
+            f"xAI refused batch file {batch_name} ({size:,} bytes): HTTP 413"
+        )
+        self.batch_name, self.size = batch_name, size
+
+
+def _line_bytes(req: "BatchRequest") -> int:
+    """The bytes one request takes in the batch file (its JSONL line and newline)."""
+    return len((req.to_jsonl() + "\n").encode("utf-8"))
+
+
+def halve(part: "BatchCollector") -> "List[BatchCollector]":
+    """The part's requests, in order, as two parts of about half the bytes each."""
+    reqs = list(part.requests)
+    sizes = [_line_bytes(r) for r in reqs]
+    half, acc, cut = sum(sizes) / 2, 0, 1
+    for i, size in enumerate(sizes[:-1], 1):
+        acc += size
+        cut = i
+        if acc >= half:
+            break
+    return [_part_of(reqs[:cut]), _part_of(reqs[cut:])]
 
 
 def _submission_error(msg: str, note: str, **fields: Any) -> "BatchSubmissionError":
@@ -639,6 +669,9 @@ class BatchCollector:
         self.duplicates = (
             0  # identical requests folded into one (expected; counted, not alerted)
         )
+        # times this part was cut in two after xAI's upload refused it as too large (HTTP 413):
+        # GrokClient._resplit gives up after MAX_UPLOAD_RESPLITS
+        self.upload_resplits = 0
 
     def add(self, req: BatchRequest) -> None:
         """Add request if not already queued (thread-safe).
@@ -694,7 +727,7 @@ class BatchCollector:
         cur: List["BatchRequest"] = []
         cur_bytes = 0
         for req in list(self.requests):
-            size = len((req.to_jsonl() + "\n").encode("utf-8"))
+            size = _line_bytes(req)
             if size > max_bytes:
                 oversized.append((req, size))
                 continue
@@ -900,7 +933,8 @@ def submit_batch(api_key: str, jsonl_path: Path, batch_name: str = "pipeline") -
         )
     except requests.HTTPError as e:
         if getattr(e.response, "status_code", None) == 413:
-            raise _upload_too_large(batch_name, len(body)) from e
+            # not alerted here: the caller splits the part and resubmits (nothing was created)
+            raise UploadTooLarge(batch_name, len(body)) from e
         raise
     file_id = resp.json()["id"]
     logger.info("Uploaded %s as file %s", jsonl_path.name, file_id)

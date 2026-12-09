@@ -427,6 +427,11 @@ class BatchModeCollecting(Exception):
     """Raised in batch mode when a request is queued instead of sent."""
 
 
+# How many times a part refused by xAI's upload as too large (HTTP 413) is cut in two before the
+# run gives up: 4 cuts = a sixteenth of the file, far below any size xAI has accepted.
+MAX_UPLOAD_RESPLITS = 4
+
+
 def _part_batch_name(name: str, part: int, parts: int) -> str:
     """The name of part ``part`` of ``parts`` of a split round: a ``-p<k>of<n>`` suffix after the
     caller's ``-r<round>-<k>reqs`` tail (kept whole: a resumed task reads the round from it), the
@@ -1014,8 +1019,41 @@ class GrokClient:
             self.batch_mode = False
             return f"set-aside-{len(split.oversized)}reqs-{int(_time.time())}"
         if len(split.parts) == 1 and not split.oversized:
-            return self._submit_one_batch(batch_name, max_wait_minutes)
+            from src.utils.batch_api import UploadTooLarge
+
+            part = split.parts[0]
+            try:
+                return self._submit_one_batch(batch_name, max_wait_minutes)
+            except UploadTooLarge as e:
+                halves = self._resplit(part, e, 0)
+            return self._submit_parts(halves, batch_name, max_wait_minutes)
         return self._submit_parts(split.parts, batch_name, max_wait_minutes)
+
+    def _resplit(self, part: Any, err: Any, done: int) -> list:
+        """xAI's upload refused ``part``'s file as too large (HTTP 413: nothing created, nothing
+        paid): its requests are cut in two and sent again - xAI's real upload limit is not
+        published, so a guess that is too high costs a retry, not the run. Gives up (the alert
+        ``batch.submission_error`` what=upload_too_large) after ``MAX_UPLOAD_RESPLITS`` cuts or
+        when a single request is refused."""
+        from src.utils.batch_api import halve, upload_too_large_error
+
+        if len(part.requests) < 2 or done >= MAX_UPLOAD_RESPLITS:
+            raise upload_too_large_error(err.batch_name, err.size) from err
+        observe_warn(
+            "batch",
+            "upload_resplit",
+            batch=err.batch_name,
+            bytes=err.size,
+            requests=len(part.requests),
+            cuts=done + 1,
+            note=f"xAI's upload refused a {err.size:,}-byte batch file (HTTP 413, nothing paid); it "
+            "was cut in two and sent again. Lower BATCH_MAX_BYTES and XAI_FILE_LIMIT_BYTES "
+            f"(src/utils/batch_api.py) below {err.size:,} so later rounds are not refused first",
+        )
+        halves = halve(part)
+        for h in halves:
+            h.upload_resplits = done + 1
+        return halves
 
     def _submit_parts(
         self, parts: list, batch_name: str, max_wait_minutes: Optional[float]
@@ -1027,11 +1065,15 @@ class GrokClient:
         off, the later parts were never submitted: they are dropped from the queue and the resumed
         run asks them again as new requests (never counted as an answered round).
         Returns the last part's batch id."""
-        from src.utils.batch_api import BatchPending
+        from src.utils.batch_api import BatchPending, UploadTooLarge
 
         started = _time.monotonic()
         batch_id = ""
-        for i, part in enumerate(parts, 1):
+        parts = list(parts)
+        i = 0
+        while i < len(parts):
+            part = parts[i]
+            i += 1
             self._batch_collector = part
             wait = (
                 None
@@ -1042,6 +1084,10 @@ class GrokClient:
                 batch_id = self._submit_one_batch(
                     _part_batch_name(batch_name, i, len(parts)), wait
                 )
+            except UploadTooLarge as e:
+                parts[i - 1 : i] = self._resplit(part, e, part.upload_resplits)
+                i -= 1  # send the first half next
+                continue
             except BatchPending:
                 later = sum(len(p) for p in parts[i:])
                 if later:
