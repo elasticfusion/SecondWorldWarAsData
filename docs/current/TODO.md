@@ -257,6 +257,18 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   end-to-end test. Redo: deploy, clear the book's generated output and the DynamoDB run queues,
   re-run Phase 1, then 2, dedup, 3.
 
+- **TODO (owner 2026-12-09) [HIGH · ops/security] Deploys must not depend on the operator's local
+  AWS login.** `scripts/deploy_all.sh` runs on the owner's machine with AWS SSO credentials; on
+  2026-12-09 the SSO token expired mid-deploy (`TokenRetrievalError` in the schema-upgrade check)
+  and the deploy aborted. Enable the CI deploy path that is built but off
+  (`docs/current/GITHUB_ACTIONS_AWS_SETUP.md`): (1) deploy the IAM stack with `GitHubOrg` set, which
+  creates the GitHub OIDC provider and a least-privilege deploy role (`cloudformation/iam.yaml`) -
+  the one step that needs admin credentials; (2) add `AWS_DEPLOY_ROLE_ARN` to the repo;
+  (3) turn on the `deploy.yml` trigger so a commit that passes the pipeline tests deploys from
+  GitHub with short-lived credentials; (4) every check `deploy_all.sh` runs (gate, trivy,
+  schema-upgrade check, QA) runs in the workflow; (5) RUNBOOK: local `deploy_all.sh` becomes the
+  documented fallback only. Starting a book's run (the trigger Lambda) is the only operator action
+  left; moving that behind an API/UI is a separate decision. Do after the XChannel rebuild.
 - **TODO (owner 2026-12-08, D39) [HIGH · cost/provenance] Grok cache: key on the request as sent.**
   See `PHASE3_DECISIONS.md` D39. (1) Request-only kinds: key on the prompt WITH its identity block
   (`GrokClient.extract_json` keys them on the prompt before it); re-key, at no cost, the cached
