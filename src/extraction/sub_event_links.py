@@ -362,6 +362,24 @@ def link_sub_events(out: Path, book: Optional[str] = None) -> int:
     is counted, never stops the rest; ONE alert at the end names what to fix. While any entity
     record is unreadable nothing is written (its links would be erased)."""
     files = list(_event_files(Path(out), book))  # a bad book slug raises here
+    # bibliography mentions name a note, not a sub-event: place them first (one rule, no Grok)
+    from src.extraction import footnote_sub_events
+
+    try:
+        footnote_sub_events.anchor_bibliography(Path(out), book)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - the links of every other entity still get written
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "footnote_sub_events",
+            "anchor_failed",
+            book=book or "",
+            err=f"{type(e).__name__}: {e}"[:200],
+            note="bibliography mentions were not placed in their sub-events this run (the other "
+            "entities were linked): fix the cause shown in err, then re-run Phase 2 for the book",
+        )
     walk = _Walk(known=known_sub_events(Path(out), book), scoped=bool(book))
     _collect(Path(out), walk)
     _label_books(Path(out), files, walk)

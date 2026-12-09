@@ -289,6 +289,19 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   explicitly. Step 3: compare against the source text: coverage, quotes found in the source,
   dates, identity echo, tokens and cost. Only a request type where 4.7 is clearly better moves
   (`model_map`); a model change is a new request (D39), so every moved request is paid again.
+- **TODO (owner 2026-12-09) [HIGH · dev cost/speed] Run the gate's test suite in parallel
+  (pytest-xdist).** `scripts/gate.sh` runs every linter over all code and the whole suite
+  (~12,100 tests, `pytest tests/ -m "not slow and not requires_api"`) serially: ~22 of its ~25
+  minutes, and it ran ~10 times on 2026-12-09. This machine has 24 cores. (1) Add `pytest-xdist`
+  to the dev requirements and run the suite with `-n auto` in `gate.sh` and the CI `tests.yml`
+  (the gate must keep mirroring CI). (2) Find and fix tests that share state: at least
+  `tests/test_phase3_handoff.py::test_a_task_that_never_took_the_lock_does_not_remove_it`
+  passes alone and fails in a combined run (order-dependent), and others patch module globals or
+  environment (`S3_BUCKET`, `BATCH_MAX_BYTES`). Each must pass under `-n auto` and with
+  `-p randomly` (or a seeded random order) before the switch. (3) Keep `config.yaml` swap safety:
+  the gate swaps in `config.yaml.example` for the run; workers must read the swapped file, and the
+  swap must still be restored on any exit. (4) Measure: record serial vs parallel time in the
+  commit; target under 5 minutes.
 - **TODO (owner 2026-12-09) [HIGH · ops/security] Deploys must not depend on the operator's local
   AWS login.** `scripts/deploy_all.sh` runs on the owner's machine with AWS SSO credentials; on
   2026-12-09 the SSO token expired mid-deploy (`TokenRetrievalError` in the schema-upgrade check)
