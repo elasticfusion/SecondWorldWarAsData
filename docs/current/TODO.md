@@ -269,6 +269,11 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   schema-upgrade check, QA) runs in the workflow; (5) RUNBOOK: local `deploy_all.sh` becomes the
   documented fallback only. Starting a book's run (the trigger Lambda) is the only operator action
   left; moving that behind an API/UI is a separate decision. Do after the XChannel rebuild.
+  (6) Today the deploy runs as the owner's SSO `AWSAdministratorAccess` (no deploy role exists, the
+  script never assumes one): define ONE least-privilege deploy role (ECR push, the stacks,
+  Lambda/ECS updates, the S3 config and schema-upgrade prefixes) that both GitHub (OIDC) and a
+  local fallback deploy assume (`deploy_all.sh` calls `sts assume-role` first), and fail fast at
+  the start when the session will not last a full deploy (~50 min).
 - **TODO (owner 2026-12-08, D39) [HIGH · cost/provenance] Grok cache: key on the request as sent.**
   See `PHASE3_DECISIONS.md` D39. (1) Request-only kinds: key on the prompt WITH its identity block
   (`GrokClient.extract_json` keys them on the prompt before it); re-key, at no cost, the cached
