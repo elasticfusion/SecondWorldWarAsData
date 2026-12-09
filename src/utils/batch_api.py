@@ -57,6 +57,26 @@ def _give_up(what: str, detail: str, funding: bool, stop: bool) -> None:
     grok_models.stop_run(cls, f"batch_api.{what}", detail)
 
 
+def _upload_too_large(batch_name: str, size: int) -> "BatchSubmissionError":
+    """xAI's upload refused the batch file as too large (HTTP 413): nothing was created and
+    nothing was spent. Alerted with the size and the two settings to change. The configured cap
+    is read as set (not through ``batch_limits``, whose own clamp alert would add a second error
+    line to this one failure)."""
+    configured = os.environ.get("BATCH_MAX_BYTES") or str(DEFAULT_BATCH_MAX_BYTES)
+    return _submission_error(
+        f"xAI refused batch file {batch_name} ({size:,} bytes) as too large (HTTP 413)",
+        "xAI's file upload limit is below this size, although its docs say 200 MB. Nothing was "
+        f"created or spent. Lower both below {size:,}: the BATCH_MAX_BYTES environment setting "
+        f"(now {configured}) and the XAI_FILE_LIMIT_BYTES constant in src/utils/batch_api.py "
+        f"(now {XAI_FILE_LIMIT_BYTES:,}); deploy, then re-trigger the phase for the book",
+        what="upload_too_large",
+        batch=batch_name,
+        bytes=size,
+        cap_bytes=configured,
+        limit_bytes=XAI_FILE_LIMIT_BYTES,
+    )
+
+
 def _retriable_error(e: Exception, idempotent: bool) -> bool:
     """A transport error worth another try. A request that may have reached xAI (a read
     timeout, a reset after sending) is retried only when repeating it is harmless."""
@@ -156,15 +176,15 @@ GROK_MAX_TOKENS = 131072
 # usually near-instant; this is a safety margin).
 _SUBMIT_GRACE_SECS = 120
 
-# Two xAI limits apply to one batch file, and the code must stay under the LOWER:
-# - the files upload (``POST /v1/files``) answers 413 "Payload Too Large" above ~100 MB:
-#   a 102,453,946-byte file was refused, a 76 MB file accepted (2026-12-08);
-# - batch validation refuses a file over "200 MB" (209,933,901 bytes was refused).
-# 102,453,946 is under 100 * 2^20, so the upload limit is read as 100 * 10^6, and the default
-# keeps a 10% margin under it. A round larger than this is SPLIT into several batches
-# (``BatchCollector.split``), never failed.
-XAI_FILE_LIMIT_BYTES = 100_000_000  # xAI /v1/files answers 413 above this
-DEFAULT_BATCH_MAX_BYTES = 90 * 1000 * 1000
+# xAI documents a 200 MB batch input file (docs.grok.com/docs/guides/batch-api), but its file
+# UPLOAD (``POST /v1/files``) answers 413 "Payload Too Large" well below that, at a limit it does
+# not publish: 89,494,794 and 102,453,946 bytes were refused, 76 MB was accepted (2026-12-08).
+# The hard limit is therefore the largest size seen ACCEPTED, and the default keeps a wide margin
+# under it. A round larger than the cap is SPLIT into several batches run one after another
+# (``BatchCollector.split``): the same tokens, never failed. A 413 that still happens is its own
+# alert (``batch.submission_error``, ``upload_too_large``), not a bare non-zero exit.
+XAI_FILE_LIMIT_BYTES = 76_000_000  # the largest batch file xAI's upload has accepted
+DEFAULT_BATCH_MAX_BYTES = 50 * 1000 * 1000
 DEFAULT_BATCH_MAX_REQUESTS = 20000
 
 
@@ -869,14 +889,19 @@ def submit_batch(api_key: str, jsonl_path: Path, batch_name: str = "pipeline") -
 
     # Upload file (read once: a retry sends the same bytes again)
     body = jsonl_path.read_bytes()
-    resp = xai_request(
-        "POST",
-        "/files",
-        api_key,
-        what="upload",
-        timeout=120,
-        files={"file": (jsonl_path.name, body)},
-    )
+    try:
+        resp = xai_request(
+            "POST",
+            "/files",
+            api_key,
+            what="upload",
+            timeout=120,
+            files={"file": (jsonl_path.name, body)},
+        )
+    except requests.HTTPError as e:
+        if getattr(e.response, "status_code", None) == 413:
+            raise _upload_too_large(batch_name, len(body)) from e
+        raise
     file_id = resp.json()["id"]
     logger.info("Uploaded %s as file %s", jsonl_path.name, file_id)
 

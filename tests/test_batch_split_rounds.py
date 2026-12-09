@@ -46,17 +46,23 @@ def _line_bytes(req: BatchRequest) -> int:
 # --- the cap ----------------------------------------------------------------------------------
 
 
-def test_default_cap_is_under_xais_upload_and_validation_limits():
-    assert DEFAULT_BATCH_MAX_BYTES == 90 * 1000 * 1000
-    assert DEFAULT_BATCH_MAX_BYTES < XAI_FILE_LIMIT_BYTES == 100 * 1000 * 1000
-    assert 102_453_946 > DEFAULT_BATCH_MAX_BYTES  # the upload xAI answered 413
-    assert 102_453_946 > XAI_FILE_LIMIT_BYTES  # an env override cannot reach it either
-    assert 76_000_000 < DEFAULT_BATCH_MAX_BYTES  # the size xAI accepted
-    assert 209_933_901 > DEFAULT_BATCH_MAX_BYTES  # the file batch validation refused
+def test_default_cap_is_under_the_largest_upload_xai_accepted():
+    assert DEFAULT_BATCH_MAX_BYTES == 50 * 1000 * 1000
+    assert (
+        DEFAULT_BATCH_MAX_BYTES < XAI_FILE_LIMIT_BYTES == 76_000_000
+    )  # 76 MB was accepted
+    for refused in (
+        89_494_794,
+        102_453_946,
+        209_933_901,
+    ):  # xAI answered 413 / refused these
+        assert (
+            refused > XAI_FILE_LIMIT_BYTES
+        )  # an env override cannot reach them either
 
 
 def test_env_override_above_the_upload_limit_is_clamped(monkeypatch, caplog):
-    monkeypatch.setenv("BATCH_MAX_BYTES", "150000000")
+    monkeypatch.setenv("BATCH_MAX_BYTES", "80000000")
     with caplog.at_level(logging.ERROR):
         _, size = ba.batch_limits()
     assert size == XAI_FILE_LIMIT_BYTES
@@ -358,3 +364,66 @@ def test_part_names_keep_the_round_tail_within_128_characters():
     assert len(name) <= 128
     assert name.endswith("-r3-1592reqs-p2of11")
     assert _part_batch_name("plain", 1, 2) == "plain-p1of2"
+
+
+def test_an_upload_refused_as_too_large_is_its_own_alert(tmp_path, monkeypatch, caplog):
+    monkeypatch.delenv("BATCH_MAX_BYTES", raising=False)
+    """2026-12-08: an 89.5 MB file got 413 from /v1/files and the task only said "exited with
+    code 1". It is now a BatchSubmissionError with an alert naming the size and the setting.
+    """
+    import requests
+
+    path = tmp_path / "batch_requests.jsonl"
+    path.write_text('{"x": 1}\n')
+    resp = requests.Response()
+    resp.status_code = 413
+    err = requests.HTTPError("413 Client Error: Payload Too Large", response=resp)
+
+    def refuse(*_a, **_k):
+        raise err
+
+    monkeypatch.setattr(ba, "xai_request", refuse)
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(ba.BatchSubmissionError):
+            ba.submit_batch("key", path, "phase2-test-r2")
+    assert "batch.submission_error" in caplog.text
+    assert "upload_too_large" in caplog.text and "BATCH_MAX_BYTES" in caplog.text
+    size = path.stat().st_size
+    assert f"bytes={size}" in caplog.text
+    assert f"cap_bytes={DEFAULT_BATCH_MAX_BYTES}" in caplog.text
+    assert f"limit_bytes={XAI_FILE_LIMIT_BYTES}" in caplog.text
+    assert "batch.bad_limits" not in caplog.text  # one failure, one alert
+
+
+def test_another_upload_error_is_not_reported_as_too_large(tmp_path, monkeypatch):
+    import requests
+
+    path = tmp_path / "batch_requests.jsonl"
+    path.write_text('{"x": 1}\n')
+    resp = requests.Response()
+    resp.status_code = 400
+    err = requests.HTTPError("400 Client Error", response=resp)
+    monkeypatch.setattr(ba, "xai_request", lambda *a, **k: (_ for _ in ()).throw(err))
+    with pytest.raises(requests.HTTPError):
+        ba.submit_batch("key", path, "phase2-test-r2")
+
+
+def test_a_too_large_upload_with_an_over_limit_env_cap_is_still_one_alert(
+    tmp_path, monkeypatch, caplog
+):
+    import requests
+
+    monkeypatch.setenv(
+        "BATCH_MAX_BYTES", "80000000"
+    )  # above the limit: batch_limits would clamp
+    path = tmp_path / "batch_requests.jsonl"
+    path.write_text('{"x": 1}\n')
+    resp = requests.Response()
+    resp.status_code = 413
+    err = requests.HTTPError("413", response=resp)
+    monkeypatch.setattr(ba, "xai_request", lambda *a, **k: (_ for _ in ()).throw(err))
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(ba.BatchSubmissionError):
+            ba.submit_batch("key", path, "phase2-test-r2")
+    assert caplog.text.count("OBSERV batch.") == 1
+    assert "cap_bytes=80000000" in caplog.text
