@@ -531,6 +531,21 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
   ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
   ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
+- **TODO (owner 2026-12-10) [MED · data integrity] Book manifests must follow every delete, and
+  Phase 3 checks them before it downloads.** On 2026-12-10 a manual clean-up deleted 184
+  duplicated figure records from `output/images/` but left their names in the DynamoDB manifest
+  `book_manifest#USA-E-XChannel#images`; the next Phase 3 tried all 184 and logged 184
+  `download.file_missing` errors (one reached Slack). No data was lost (they were the duplicates);
+  the names were removed by hand (list in
+  `backups/pre-phase3-20261210/manifest_removed_images.txt`). Build: (1) every delete of a manifested
+  record, pipeline or operator script, goes through one helper in `src/utils/book_manifest.py`
+  that deletes the S3 object and removes the name from the manifest together (no script deletes
+  manifested keys directly); (2) Phase 3's scoped download (`ecs_entrypoint`, the
+  `phase3.scoped_download` step) first compares each manifest with an S3 listing and sends ONE
+  alert per entity type with the count and the first names missing (`book_manifest.stale`, with
+  how to fix it), downloading only what exists, instead of one `download.file_missing` per file.
+  Tests: a delete through the helper leaves no manifest entry; a stale manifest gives one alert
+  and no per-file errors.
 - **TODO (owner 2026-12-10) [MED · dedup] A nickname table for people (deterministic).** There is
   one for units (`data/unit_nicknames.yaml`, `src/dedup/unit_key.py`) but none for people, so
   "Bob Smith" and "Robert Smith" are linked only by the surname and fuzzy similarity. Add
