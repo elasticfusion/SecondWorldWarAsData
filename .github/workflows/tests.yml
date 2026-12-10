@@ -7,6 +7,11 @@ on:
     branches: [main, master]
   workflow_call:
 
+# read-only token: the tests only check out code and upload the coverage artifact (a caller such
+# as deploy.yml can only narrow this, never widen it)
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest

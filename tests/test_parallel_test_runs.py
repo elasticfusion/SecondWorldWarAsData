@@ -152,3 +152,10 @@ def test_a_serial_run_keeps_the_one_log_file(monkeypatch):
     config = _Config("logs/test.log")
     _conftest().pytest_configure(config)
     assert config.option.log_file == "logs/test.log"
+
+
+def test_the_ci_test_workflow_has_a_read_only_token():
+    import yaml
+
+    workflow = yaml.safe_load(CI)
+    assert workflow["permissions"] == {"contents": "read"}
