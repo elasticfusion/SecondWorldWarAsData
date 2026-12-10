@@ -466,6 +466,71 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   Same for every entity type the UI serves (people, places, groups, equipment). Code:
   `lambda_handlers/dedup_ui_handler.py` `_handle_action` / `_do_skip` / `_do_exclude` /
   `_remove_group_from_report`.
+- **TODO (owner 2026-12-10) [HIGH · dedup] Rank as a real dedup signal, especially for
+  common-named enlisted men (deterministic, from data Phase 2 already extracted).** Today rank is
+  used once: `find_duplicate_people._rank_proximity_penalty` gives -0.6 / -0.2 when the two records'
+  rank strings are disjoint AND their names appear close together in the text, and 0 otherwise. So
+  across books or far-apart chapters rank counts for nothing, and the same rank never counts for
+  anything. The extracted data has more than the scoring uses: each `biographical_profile.ranks[]`
+  entry carries `date` and `branch`, and each `units_served[]` entry carries `from` / `to`.
+  Build:
+  1. **A rank table** (`data/ranks.yaml`, loaded the way the unit nickname table is): every
+     written form mapped to one rank with its grade order and its class (enlisted / NCO / warrant /
+     officer / general officer), per army: US (Pvt, PFC, T/5, Cpl, T/4, Sgt, S/Sgt, T/Sgt, 1st Sgt,
+     M/Sgt, 2nd Lt / 2d Lt, ...), British and Commonwealth (L/Cpl, Bdr, ...), German (Schütze,
+     Gefreiter, Unteroffizier, Feldwebel, ... Oberst, Generalleutnant), and others as they appear. Today
+     `_RANK_TOKENS` has 18 English words, and "S/Sgt", "T/5" and "PFC" are not matched to anything.
+  2. **Dated rank sequences.** With dates on both sides, a sequence that only goes up over time
+     (Captain 1943, Major 1944) supports one person. A reversal (Major in 1943, Captain in 1944),
+     or a gap no career covers in the dates given (a private and a colonel in the same year), counts
+     strongly against, whatever the distance in the text. Without dates, use only the class: a
+     private and a general with the same name are not one person. One move between classes is
+     allowed: a battlefield commission takes an NCO to second lieutenant.
+  3. **Enlisted men with common names need more than the name.** Thousands of "John Smith"
+     privates served, and they rarely have a Wikipedia/Grokipedia page to settle it. For an
+     enlisted or NCO record with a common surname (`_is_common_surname`), never auto-merge on the
+     name or an alias. Raise the pair for review only with a corroborating signal at the smallest
+     echelon (same company or battalion in `units_served` at overlapping dates, same sub-event, or
+     same serial number if one was extracted). A same-name pair with nothing more stays out of the
+     queue, so it doesn't fill the review with guesses.
+  4. **Same rank counts for something only when it is rare.** Two generals with the same surname
+     in the same army are a strong signal; two privates are not.
+  5. **A bare "Sgt. Smith" stays ambiguous.** It links to at most one full name, as
+     `_limit_single_name_matches` does today. It goes to the Robert J / Robert M choice card (the
+     group-bridging TODO), never into a group with both. Its rank and the date of its mention can
+     still pick out the right candidate.
+  6. **The context card shows each record's dated ranks and units**, so the reviewer can see why
+     rank counted.
+  Tests: the US enlisted abbreviations; a promotion in date order versus a reversal; a private and
+  a general with the same name; two "John Smith" privates in different companies with nothing else
+  in common are not offered; the same company at the same date is offered.
+- **TODO (owner 2026-12-10) [MED · people_groups dedup] The most complete unit name is the
+  default.** For "115th", "115th Infantry" and "115th Infantry Regiment" the merged record should be
+  named "115th Infantry Regiment". Today the shorter form usually wins:
+  - The Review UI sorts a unit group's records alphabetically and pre-selects the first as the
+    merge target (`dedup_ui_handler.py`, the `radio-primary` default `checked:(j===0)` after the
+    `p.get("name").lower()` sort). "115th" sorts first.
+  - Auto-merge keeps the first record in the report (`ecs_entrypoint._auto_merge_group` ->
+    `merge_generic(..., 0, ...)`), whatever its name.
+  - The survivor keeps its own name and the others become aliases (`merge_generic`, `name_fields`).
+
+  Build one deterministic rule, used by both paths (DRY, in `src/dedup/`): the most complete form is
+  the one whose words contain every other member's words, after expanding abbreviations ("Inf" /
+  "Infantry", "Regt" / "Regiment", "2d" / "2nd", from the unit-key normalisation in
+  `src/dedup/unit_key.py`). Ties go to the form with more mentions, then the alphabetical one.
+  "Longest" alone is not the rule:
+  - a longer name can carry noise ("115th Infantry Regiment, 29th Division, near St-Lô");
+  - a longer name can be a different unit;
+  - when no form contains all the others, nothing is pre-selected by this rule; the UI marks the
+    group so the reviewer picks.
+
+  In the UI, pre-select that record as the merge target, but the reviewer can still choose
+  another. When the reviewer keeps a shorter record (for its ID or its data), offer to take the
+  complete form as its name, with the short forms kept as aliases. Every alias must stay, so a
+  search for "115th Infantry" still finds the record. Log the choice
+  (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
+  ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
+  ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
 - **TODO (owner 2026-12-10) [MED · dedup] A nickname table for people (deterministic).** There is
   one for units (`data/unit_nicknames.yaml`, `src/dedup/unit_key.py`) but none for people, so
   "Bob Smith" and "Robert Smith" are linked only by the surname and fuzzy similarity. Add
