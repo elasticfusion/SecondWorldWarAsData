@@ -175,16 +175,16 @@ def check_referential_integrity(root: Path, rep: Report) -> None:
 
 # --- A4: enrichment coverage + source linkage --------------------------------------------------
 def _enrichment_signals(rec: Dict[str, Any]) -> Tuple[bool, bool, list]:
-    """(is_enriched, has_source_link, biography_sources) for a person record."""
+    """(is_enriched, has_source_link, biography_sources) for a person record. The link test is the
+    ONE attribution predicate (``entity_records.has_source_link``, as Phase 3's P3-A5/P3-A1): a
+    biography built from sources names them in ``biography_sources[].page`` (2026-12-09: all 224
+    enriched USA-E-XChannel people did, and this check - which looked only for a top-level
+    wikipedia_url / grokipedia_url - failed every one)."""
+    from src.utils.entity_records import has_source_link
+
     bp = rec.get("biographical_profile")
     bp = bp if isinstance(bp, dict) else {}
-    links = (
-        rec.get("wikipedia_url"),
-        rec.get("grokipedia_url"),
-        bp.get("wikipedia_url"),
-        bp.get("grokipedia_url"),
-    )
-    has_link = any(links)
+    has_link = has_source_link(rec)
     sources = bp.get("biography_sources") or []
     is_enriched = bool(
         rec.get("enrichment_status") == "enriched" or has_link or sources
@@ -200,7 +200,7 @@ def _check_one_person_enrichment(f: Path, rec: Dict[str, Any], rep: Report) -> b
     if not has_link:
         rep.fail(
             "A4",
-            f"people/{f.name}: enriched but no wikipedia_url/grokipedia_url (un-linkable)",
+            f"people/{f.name}: enriched but names no source (no wiki/grok URL, no biography_sources page)",
             record=f,
         )
     if not sources:

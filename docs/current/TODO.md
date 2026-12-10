@@ -289,6 +289,21 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   explicitly. Step 3: compare against the source text: coverage, quotes found in the source,
   dates, identity echo, tokens and cost. Only a request type where 4.7 is clearly better moves
   (`model_map`); a model change is a new request (D39), so every moved request is paid again.
+- **TODO (found 2026-12-10, XChannel validation) [MED · provenance] 2,678 mentions have no
+  `book` (mostly equipment; validate_phase2 A3 warning).** Each has its EventID, and an event
+  file's folder IS the book slug: fill `book` (and `BookID`) deterministically in the link-step
+  repairs, like quote_relocation / footnote_sub_events, then find the extractor that omits it.
+- **TODO (found 2026-12-10) [MED · provenance] 92 casualty records with an empty `original_text`
+  (validate_phase2 A3 warning).** Find why the casualty extractor stores no quote; a casualty
+  figure must trace to its sentence.
+- **TODO (owner 2026-12-09) [HIGH · cost/AV] Skip AV for figures derived from an already-scanned
+  source; one ClamAV task per drained set.** (1) a figure read from
+  `contentrepository/<book>/_figures/files/` and written to `output/images/files/` is registered
+  as a trusted copy (figure key + sha256 of the bytes); the sync uploads it to `output/` only when
+  the key is a real figure key and the bytes still match, recording the source as the image's scan
+  provenance; every other binary is still staged in `unscanned/`. (2) the drain hands the whole
+  queue to one ClamAV task (98 images took 5 Lambda-deadline-bound runs). (3) "scan started" stays
+  an alert until 1 and 2 are proven on a real run, then becomes a log line (owner).
 - **TODO (owner 2026-12-09) [HIGH · dev cost/speed] Run the gate's test suite in parallel
   (pytest-xdist).** `scripts/gate.sh` runs every linter over all code and the whole suite
   (~12,100 tests, `pytest tests/ -m "not slow and not requires_api"`) serially: ~22 of its ~25
