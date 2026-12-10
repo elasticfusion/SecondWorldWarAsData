@@ -929,7 +929,14 @@ def _process_single_image(
     deterministic ``content_type`` is the prior; vision fills the semantic
     residual, low-confidence results are flagged needs_review, never fabricated.
     """
-    image_id = new_ulid()
+    from src.utils.deterministic_ids import chapter_image_id
+
+    chapter_event = ((event_data or {}).get("Event") or {}).get("EventID")
+    image_id = (
+        chapter_image_id(book, chapter_event, img["url"])
+        if img.get("url")
+        else new_ulid()  # no URL names the image: nothing stable to key it on
+    )
 
     event_ctx = None
     if event_data:

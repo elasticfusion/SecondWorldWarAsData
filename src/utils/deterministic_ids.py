@@ -391,6 +391,20 @@ def weather_id(weather_key: str) -> str:
     return _ulid_from_key(json.dumps(["weather", _SCHEMA, str(weather_key)]))
 
 
+def chapter_image_id(book: str, event_id: Optional[str], url: str) -> str:
+    """Deterministic ``ImageID`` (ULID) of one image printed in one chapter: the same image (its
+    URL - for a book's own figure, its ``_figures/files/`` key) in the same chapter (its EventID)
+    is the same record on every run, so a Phase 2 re-run updates it instead of adding a copy
+    (2026-12-09: every re-run duplicated the book's 92 figures under new random ids)."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(
+            ["chapterimage", _SCHEMA, str(book or ""), str(event_id or ""), str(url)]
+        )
+    )
+
+
 def image_id(source_section_id: Optional[str], url: str) -> str:
     """Deterministic ``ImageID`` (ULID) of one image of one source section: the same image URL for
     the same section is the same image on every run, so a re-run reuses the record instead of
