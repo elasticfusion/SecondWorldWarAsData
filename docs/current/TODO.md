@@ -276,9 +276,21 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
 - **TODO (owner 2026-12-09) [MED · cost/isolation] A separate xAI team for prod.** Files and
   prepaid credit are per team: with one team, dev runs share prod's file list and can drain prod's
   balance or trip its credit floor. Prod gets its own team, key secret and management key.
-- **TODO (found 2026-12-09) [MED · ops] `credit_alert_usd` (10) is below `credit_floor_usd` (50).**
-  A run is refused at $50 before the $10 warning can fire, so a low balance only shows as a stop.
-  Put the alert line above the floor (e.g. 75) and check the hourly alert path.
+- **DONE (owner 2026-12-10) The xAI balance floor holds for the whole run; the cumulative budget
+  is off.** Was: `credit_alert_usd` (10) below `credit_floor_usd` (50), and the only in-run guard
+  was the cumulative `cost.budget_usd` counter (`credit#spend`), which reached $99.9998 since
+  2026-12-03 and held Phase 3 at a $100 balance (reset to 0 by hand, old value in
+  `tmp/credit_spend_before_reset_20261210.json`). Now: `api.grok.credit_warn_usd` ($60, above the
+  floor) warns hourly during a run; under `credit_floor_usd` ($50) the ECS wrapper's balance monitor
+  writes the funds-stop file named in the phase's environment (`grok_models.FUNDS_STOP_ENV`), and
+  the phase's next Grok call (live, batch or `billed_post`) stops as `GrokFundsExhausted` (exit 80,
+  book deferred `funding`, resumed after a top-up). The billing key stays in the wrapper only.
+  `cost.credit_gating: false` in the deployed config. The balance is read every
+  `balance_check_minutes` (15), so spend between two reads can take it a little under the floor.
+  **Not covered yet (TODO, LOW):** the submit-only and retrieve re-run phase launches
+  (`ecs_entrypoint` `run_submit_only` and the retrieve re-run `_run_child`) start no monitor and get
+  no stop file; they are short and still checked at the start (preflight floor). Wire them to the
+  same `_funds_stop_file` / `_start_balance_monitor` if they grow.
 - **TODO (owner 2026-12-09) [LOW · quality/cost] Compare grok-4.3 with grok-4.7 by simulating our
   most complex request.** Owner: "I'd want to simulate our most complex request." 4.3 is the
   cheapest current model ($1.25/$2.50 per 1M in/out; 4.5-4.7 are $2/$6 and 4.7 reasons `high` by
@@ -2825,8 +2837,9 @@ continues from where it stopped. Order: 1.2b, 1.1b, 1.2c, 1.2e, 1.2d, 1.2f, 1.1c
   `<env>-wwii-pipeline/xai-management-key` (ECSTaskRole only; Lambda and deploy roles denied).
   Phase 2/3 start: under `api.grok.credit_floor_usd` ($50) stop, alert `phase.grok_credits_low`,
   defer `funding`; unreadable: stop (`config` held / `connectivity` auto-resumes), never guess.
-  During the run: every `balance_check_minutes` (15), at or under `credit_alert_usd` ($10) an
-  hourly `grok.credits_critical` alert, the run goes on. Owner 2026-11-18: a Phase 0 import whose title-page
+  During the run: every `balance_check_minutes` (15), at or under `credit_warn_usd` ($60) an
+  hourly `grok.credits_low` warning, and under the floor the phase stops its Grok work (changed
+  2026-12-10; was `credit_alert_usd` $10 / `grok.credits_critical`, the run went on). Owner 2026-11-18: a Phase 0 import whose title-page
   Grok request is on is gated too (deal with it earlier); `api.grok.balance_check: false` switches
   the check off for other deployments (open source); auto top-up is the operator's call.
   `phase0_ingest`'s translation pass has no NAT, so it is not gated. Follow-ups: DONE

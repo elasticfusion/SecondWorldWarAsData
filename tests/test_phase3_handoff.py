@@ -289,7 +289,7 @@ def _retrieve_mocks(monkeypatch, begin=True):
     monkeypatch.setattr(
         ee, "_begin_phase3_resume", lambda ph: order.append("begin") or begin
     )
-    monkeypatch.setattr(ee, "_start_balance_monitor", lambda ph: None)
+    monkeypatch.setattr(ee, "_start_balance_monitor", lambda ph, f=None: None)
     monkeypatch.setattr(
         ee, "_settle_phase2_task", lambda *a, **k: order.append(("settle", k))
     )

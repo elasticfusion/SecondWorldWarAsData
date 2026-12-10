@@ -172,21 +172,46 @@ def model_unavailable(requested: str, where: str, served: str = "", detail: str 
     raise GrokModelUnavailable(f"{where}: {note}")
 
 
+# The ECS wrapper (the only process holding the xAI billing key) reads the balance during a run;
+# under the floor it writes this file, and every Grok call of the phase - this process and any it
+# starts - stops as out of funds (owner 2026-12-10: the floor holds for the whole run).
+FUNDS_STOP_ENV = "GROK_FUNDS_STOP_FILE"
+
+
+def _funds_stop_reason() -> str:
+    """Why the wrapper stopped this run's Grok work ("" when it did not). Never raises: an
+    unreadable stop file still stops (the wrapper only writes it to stop)."""
+    path = os.environ.get(FUNDS_STOP_ENV, "")
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read(500).strip()
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        text = f"the funds-stop file is unreadable ({type(e).__name__})"
+    text = " ".join(text.split())  # one line, no control characters: it is logged
+    return text or "the xAI credit balance is under the floor"
+
+
 def ensure_running() -> None:
     """Raise ``GrokModelUnavailable`` (no network, no new alert) when this process already
-    stopped on an unavailable model. Called before every Grok call."""
+    stopped on an unavailable model, and a funding stop when the ECS wrapper found the balance
+    under the floor (``FUNDS_STOP_ENV``). Called before every Grok call."""
     reason = _stopped.get("reason")
     if reason:  # a missing model: permanent
         raise GrokModelUnavailable(f"stopped earlier - {reason}")
     transient = _stopped.get("transient")
-    if not transient:
-        return
-    import time as _time
+    if transient:
+        import time as _time
 
-    if _time.time() >= transient["until"]:
-        clear_transient_stop()
-        return
-    raise transient["cls"](f"stopped earlier - {transient['reason']}")
+        if _time.time() < transient["until"]:
+            raise transient["cls"](f"stopped earlier - {transient['reason']}")
+        clear_transient_stop()  # expired: the floor is checked below before this call goes out
+    funds = _funds_stop_reason()
+    if funds:
+        stop_run(GrokFundsExhausted, "credit_floor", funds)
 
 
 def raise_if_unavailable(results: Iterable[Any]) -> None:

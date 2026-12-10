@@ -2,9 +2,12 @@
 
 * under ``api.grok.credit_floor_usd`` ($50) when a Grok phase starts: stop before any Grok spend,
   alert, defer the book ``funding`` (it resumes on its own after a top-up);
-* at or under ``api.grok.credit_alert_usd`` ($10) during a run: a loud alert, repeated every hour
-  while it lasts; the run continues (if xAI then refuses for credit, HTTP 402, task 1.2e defers
-  the book ``funding``);
+* at or under ``api.grok.credit_warn_usd`` ($60) during a run: a warning, repeated every hour
+  while it lasts; the run continues;
+* under the floor during a run (owner 2026-12-10): the ECS wrapper's monitor tells the phase to
+  stop its Grok work (``grok_models.FUNDS_STOP_ENV``) and the book is deferred ``funding``, as at
+  the start - the floor holds for the whole run, not only when it starts (an xAI HTTP 402 still
+  stops it too, task 1.2e);
 * balance unreadable: stop, do not guess.
 
 The balance is NOT ``/prepaid/balance``'s ``total``: that is a ledger, and xAI posts each month's
@@ -29,7 +32,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ PREVIEW_URL = (
 )
 MANAGEMENT_KEY_ENV = "GROK_MANAGEMENT_API_KEY"
 FLOOR_USD = 50.0
-ALERT_USD = 10.0
+WARN_USD = 60.0  # owner 2026-12-10: warn before the floor stops the work
 CHECK_MINUTES = 15
 _TIMEOUT = (5, 15)  # connect, read
 # a balance outside this many cents ($100k) is not this account's balance (a changed, broken or
@@ -94,9 +97,10 @@ def check_enabled(config: Optional[dict]) -> bool:
 
 
 def thresholds(config: Optional[dict]) -> Tuple[float, float, int]:
-    """(floor_usd, alert_usd, check_minutes) from ``api.grok`` in config.yaml, else the owner's
+    """(floor_usd, warn_usd, check_minutes) from ``api.grok`` in config.yaml, else the owner's
     defaults. A value that is not a positive number falls back to its default (never 0: a 0
-    floor would let a run start with no credit)."""
+    floor would let a run start with no credit). The warning must be ABOVE the floor (it warns
+    before the floor stops the work); otherwise both fall back to the defaults, said."""
     grok = ((config or {}).get("api") or {}).get("grok") or {}
 
     def pick(key: str, default: float) -> float:
@@ -106,21 +110,19 @@ def thresholds(config: Optional[dict]) -> Tuple[float, float, int]:
             return default
         return v if v > 0 else default
 
-    floor, alert = pick("credit_floor_usd", FLOOR_USD), pick(
-        "credit_alert_usd", ALERT_USD
-    )
-    if alert >= floor:
+    floor, warn = pick("credit_floor_usd", FLOOR_USD), pick("credit_warn_usd", WARN_USD)
+    if warn <= floor:
         observe(
             "grok",
             "thresholds_invalid",
             status="warn",
             floor=round(floor, 2),
-            alert=round(alert, 2),
-            note="api.grok.credit_alert_usd must be under credit_floor_usd; using "
-            f"${FLOOR_USD:.0f} / ${ALERT_USD:.0f}. Fix config.yaml",
+            warn=round(warn, 2),
+            note="api.grok.credit_warn_usd must be above credit_floor_usd; using "
+            f"${FLOOR_USD:.0f} / ${WARN_USD:.0f}. Fix config.yaml",
         )
-        floor, alert = FLOOR_USD, ALERT_USD
-    return floor, alert, int(pick("balance_check_minutes", CHECK_MINUTES))
+        floor, warn = FLOOR_USD, WARN_USD
+    return floor, warn, int(pick("balance_check_minutes", CHECK_MINUTES))
 
 
 def _get(session: Any, url: str, key: str, what: str) -> dict:
@@ -200,8 +202,9 @@ def balance_usd(
 
 
 class LowBalanceMonitor:
-    """During a run, read the balance every ``minutes`` and call ``alert(usd)`` while it is at or
-    under ``alert_usd`` (the caller dedups per hour, so the alert repeats while it lasts). An
+    """During a run, read the balance every ``minutes``: call ``alert(usd)`` while it is at or
+    under ``alert_usd`` (the warning; the caller dedups per hour, so it repeats while it lasts), and
+    ``floor_reached(usd)`` ONCE when it is under ``floor_usd`` (the caller stops the Grok work). An
     unreadable balance mid-run is reported through ``unreadable(reason)`` and the run goes on: a
     real exhaustion still stops it (HTTP 402, task 1.2e). Never raises into the run."""
 
@@ -212,12 +215,17 @@ class LowBalanceMonitor:
         alert: Callable[[float], None],
         unreadable: Callable[[str], None],
         read: Callable[[], float] = balance_usd,
+        floor_usd: float = 0.0,
+        floor_reached: Optional[Callable[[float], None]] = None,
     ):
         self._alert_usd = alert_usd
         self._interval = max(60, int(minutes) * 60)
         self._alert = alert
         self._unreadable = unreadable
         self._read = read
+        self._floor_usd = floor_usd
+        self._floor_reached = floor_reached
+        self._floor_said = False
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -239,8 +247,27 @@ class LowBalanceMonitor:
             alert_at=round(self._alert_usd, 2),
         )
         if (
-            usd <= self._alert_usd and not self._stop.is_set()
-        ):  # not after the phase ended
+            self._stop.is_set() or self._floor_said
+        ):  # the phase ended, or its work stopped
+            return usd
+        if self._floor_reached is not None and usd < self._floor_usd:
+            self._floor_said = True
+            try:
+                self._floor_reached(usd)
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - said; a monitor bug must not stop the run
+                observe_error(
+                    "grok",
+                    "floor_stop_failed",
+                    error=type(e).__name__,
+                    usd=round(usd, 2),
+                    note="the xAI balance is under the floor but the phase could not be told to "
+                    "stop its Grok work, so it goes on spending: stop the ECS task by hand and "
+                    "check the task's disk (the funds-stop file is written to /tmp)",
+                )
+            return usd
+        if usd <= self._alert_usd:
             self._alert(usd)
         return usd
 

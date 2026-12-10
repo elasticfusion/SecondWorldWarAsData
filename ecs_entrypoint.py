@@ -1986,7 +1986,7 @@ def _preflight_balance_check(phase_script: str) -> None:
             ),
         )
         return
-    floor, alert_at, _ = grok_balance.thresholds(_config_or_empty())
+    floor, warn_at, _ = grok_balance.thresholds(_config_or_empty())
     try:
         usd = grok_balance.balance_usd()
     except grok_balance.BalanceUnreadable as e:
@@ -2024,35 +2024,71 @@ def _preflight_balance_check(phase_script: str) -> None:
         status="ok",
         usd=round(usd, 2),
         floor=round(floor, 2),
-        alert_at=round(alert_at, 2),
+        warn_at=round(warn_at, 2),
     )
 
 
-def _start_balance_monitor(phase_script: str):
-    """During a Grok phase, a loud alert every hour while the balance is at or under
-    ``credit_alert_usd`` ($10); the run continues (owner). Returns the monitor (``stop()`` it),
-    or None for other phases."""
+def _funds_stop_file() -> Path:
+    """The file this phase run's balance monitor writes to stop its Grok work under the floor
+    (``grok_models.FUNDS_STOP_ENV``): in the task's own temp dir, and a new name for every phase
+    run, so a monitor of an earlier phase in the same task can never stop a later one.
+    """
+    import tempfile
+    import uuid
+
+    path = Path(tempfile.gettempdir()) / f"wwii-grok-funds-stop-{uuid.uuid4().hex}"
+    path.unlink(missing_ok=True)
+    return path
+
+
+def _start_balance_monitor(phase_script: str, stop_file: Optional[Path] = None):
+    """During a Grok phase, read the xAI balance every ``balance_check_minutes``: a warning every
+    hour while it is at or under ``credit_warn_usd`` ($60), and under ``credit_floor_usd`` ($50)
+    the phase's Grok work stops (``stop_file``) and the book is deferred (funding), as at the start
+    (owner 2026-12-10). Returns the monitor (``stop()`` it), or None for other phases.
+    """
     from src.utils import grok_balance
 
     if not _uses_grok(phase_script) or not grok_balance.check_enabled(
         _config_or_empty()
     ):
         return None
-    _, alert_at, minutes = grok_balance.thresholds(_config_or_empty())
+    floor, warn_at, minutes = grok_balance.thresholds(_config_or_empty())
     task = os.environ.get("ECS_TASK_ID", "") or "local"
+    book = os.environ.get("BOOK_NAME", "")
 
     def alert(usd: float) -> None:
         observe_alert(
             "grok",
-            "credits_critical",
+            "credits_low",
             note=(
-                f"xAI prepaid credit is ${usd:.2f} (alert at ${alert_at:.2f}). The run goes on; "
-                "when it runs out the book is deferred (funding) and resumes after a top-up. "
-                "Top up now at https://console.x.ai (Billing)"
+                f"xAI prepaid credit is ${usd:.2f} (warning at ${warn_at:.2f}). At "
+                f"${floor:.2f} this phase stops its Grok work and the book is deferred (funding) "
+                "until a top-up. Top up now at https://console.x.ai (Billing)"
             ),
             dedup_key=f"{task}.{grok_balance.hour_bucket()}",
             balance_usd=f"{usd:.2f}",
-            book=os.environ.get("BOOK_NAME", ""),
+            book=book,
+        )
+
+    def floor_reached(usd: float) -> None:
+        detail = f"the xAI balance ${usd:.2f} is under the ${floor:.2f} floor (read during the run)"
+        if stop_file is None:
+            raise RuntimeError("no funds-stop file for this phase")
+        tmp = stop_file.with_suffix(".tmp")
+        tmp.write_text(detail, encoding="utf-8")
+        tmp.replace(stop_file)  # whole or absent: the phase never reads half a file
+        # alerted now (escalated): the phase may be minutes from its next Grok call, where it
+        # stops and its FAILED notice for the funding exit follows
+        observe(
+            "grok",
+            "floor_reached",
+            status="error",
+            usd=round(usd, 2),
+            floor=round(floor, 2),
+            book=book,
+            note="the phase stops its Grok work now and the book is deferred (funding); top up "
+            "at https://console.x.ai (Billing) and it resumes on its own",
         )
 
     def unreadable(reason: str) -> None:
@@ -2062,14 +2098,21 @@ def _start_balance_monitor(phase_script: str):
             key=(task,),
             every=4,
             note=(
-                "The xAI credit balance could not be read mid-run, so the low-credit alert "
-                "cannot fire; the run goes on (no credit still stops it, HTTP 402). Check the "
-                "xai-management-key secret and status.x.ai"
+                "The xAI credit balance could not be read mid-run, so the low-credit warning and "
+                "the floor stop cannot act; the run goes on (no credit still stops it, HTTP 402). "
+                "Check the xai-management-key secret and status.x.ai"
             ),
             reason=reason,
         )
 
-    monitor = grok_balance.LowBalanceMonitor(alert_at, minutes, alert, unreadable)
+    monitor = grok_balance.LowBalanceMonitor(
+        warn_at,
+        minutes,
+        alert,
+        unreadable,
+        floor_usd=floor,
+        floor_reached=floor_reached,
+    )
     monitor.start()
     return monitor
 
@@ -2505,7 +2548,11 @@ def run_phase(phase_script: str, extra_args: list) -> None:
     import time as _time
 
     _phase_start = _time.monotonic()
-    balance_monitor = _start_balance_monitor(phase_script)
+    from src.utils import grok_models
+
+    funds_stop = _funds_stop_file()
+    env[grok_models.FUNDS_STOP_ENV] = str(funds_stop)
+    balance_monitor = _start_balance_monitor(phase_script, funds_stop)
     try:
         result = _run_child(cmd, env=env)
     finally:

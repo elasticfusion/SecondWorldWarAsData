@@ -1150,6 +1150,7 @@ class GrokClient:
         est_cost = self._estimate_batch_cost()
         from src.utils import credit_gate
 
+        grok_models.ensure_running()  # a stopped run (incl. the in-run funds floor) submits nothing
         if not credit_gate.reserve(est_cost, config=self._config):
             # the same run stop as a held live call (never a plain error the phase would count
             # as a failure and retry): over budget defers the book, no budget holds it

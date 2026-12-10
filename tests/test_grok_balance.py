@@ -116,15 +116,15 @@ def test_no_management_key_is_unreadable_config(monkeypatch):
 
 
 def test_thresholds_default_to_the_owners_and_never_to_zero():
-    assert gb.thresholds({}) == (50.0, 10.0, 15)
-    assert gb.thresholds(None) == (50.0, 10.0, 15)
-    cfg = {"api": {"grok": {"credit_floor_usd": 75, "credit_alert_usd": "20"}}}
-    assert gb.thresholds(cfg) == (75.0, 20.0, 15)
-    bad = {"api": {"grok": {"credit_floor_usd": 0, "credit_alert_usd": "x"}}}
-    assert gb.thresholds(bad)[:2] == (50.0, 10.0)
-    # an alert line at or over the floor could never fire: the owner's defaults
-    inverted = {"api": {"grok": {"credit_floor_usd": 20, "credit_alert_usd": 30}}}
-    assert gb.thresholds(inverted)[:2] == (50.0, 10.0)
+    assert gb.thresholds({}) == (50.0, 60.0, 15)
+    assert gb.thresholds(None) == (50.0, 60.0, 15)
+    cfg = {"api": {"grok": {"credit_floor_usd": 75, "credit_warn_usd": "90"}}}
+    assert gb.thresholds(cfg) == (75.0, 90.0, 15)
+    bad = {"api": {"grok": {"credit_floor_usd": 0, "credit_warn_usd": "x"}}}
+    assert gb.thresholds(bad)[:2] == (50.0, 60.0)
+    # a warning at or under the floor would come after the work stopped: the owner's defaults
+    inverted = {"api": {"grok": {"credit_floor_usd": 70, "credit_warn_usd": 60}}}
+    assert gb.thresholds(inverted)[:2] == (50.0, 60.0)
 
 
 def test_the_held_management_key_is_used_and_not_put_in_the_environment():
@@ -339,10 +339,11 @@ def test_the_run_monitor_alerts_hourly_per_task(monkeypatch):
     monkeypatch.setattr(ee, "observe_warn_counted", lambda s, e, **k: warned.append(e))
     m = ee._start_balance_monitor("phase3_enrich_data.py")
     assert started == [m]
-    m._read = lambda: 9.0
+    m._read = lambda: 55.0  # under the $60 warning, over the $50 floor
     m.check()
     [(event, fields)] = sent
-    assert event == "credits_critical" and "$9.00" in fields["note"]
+    assert event == "credits_low" and "$55.00" in fields["note"]
+    assert "$50.00" in fields["note"]  # says where the work stops
     assert fields["dedup_key"] == f"t1.{gb.hour_bucket()}"
     m._read = mock.Mock(side_effect=gb.BalanceUnreadable("config", "x"))
     m.check()
@@ -382,7 +383,7 @@ def test_run_phase_stops_the_monitor_when_the_phase_ends(monkeypatch):
     order: list = []
     _stub_run_phase_to_failure(monkeypatch, order)
     monitor = mock.Mock()
-    monkeypatch.setattr(ee, "_start_balance_monitor", lambda s: monitor)
+    monkeypatch.setattr(ee, "_start_balance_monitor", lambda s, f=None: monitor)
     with pytest.raises(SystemExit):
         ee.run_phase("phase3_enrich_data.py", [])
     monitor.stop.assert_called_once()

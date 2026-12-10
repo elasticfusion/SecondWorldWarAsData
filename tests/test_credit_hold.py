@@ -76,7 +76,7 @@ def test_a_low_balance_is_not_allowed_and_a_good_one_is(table):
 
 
 def test_the_floor_comes_from_config(table):
-    cfg = {"api": {"grok": {"credit_floor_usd": 70, "credit_alert_usd": 5}}}
+    cfg = {"api": {"grok": {"credit_floor_usd": 70, "credit_warn_usd": 80}}}
     assert cg.launch_allowed(table, _lambda({"usd": 62.31}), cfg)[0] is False
 
 

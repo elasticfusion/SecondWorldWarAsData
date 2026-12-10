@@ -146,3 +146,4 @@ src/ingestion/book_figures.py	s3.upload_file(str(path), bucket, f"{prefix}files/
 src/ingestion/book_figures.py	shutil.copy2(local / REPORT_NAME, out / REPORT_NAME)	figure report/file copy and S3 upload of extracted figure files (binary artefacts + report, not entity records)
 src/utils/fetch_provenance.py	f.write(json.dumps(record) + "\n")	append-only local fetch-provenance JSONL ledger (provenance log, not an entity record)
 src/utils/id_aliases.py	f.write(json.dumps(row) + "\n")	append-only local id-alias pointer JSONL (alias index, not an entity record)
+ecs_entrypoint.py	tmp.write_text(detail, encoding="utf-8")	the in-run funds-stop flag file (one status line for the phase subprocess, /tmp; not an entity record)
