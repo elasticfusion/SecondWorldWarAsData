@@ -531,6 +531,38 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
   ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
   ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
+- **TODO (owner 2026-12-10) [HIGH · Phase 3 start-up] Retry the xAI balance read before
+  deferring the book.** The first Phase 3 start on 2026-12-10 (task `a95e6694…`) read the balance
+  about 6 s after the NAT default route became active and got one `ConnectionError` on the team
+  lookup (`GET /v1/api-key`); `src/utils/grok_balance._get` makes ONE attempt (timeout `(5, 15)`)
+  and raises `BalanceUnreadable("connectivity")`, so the whole launch was thrown away
+  (`queue.enrich_deferred`, about 7 minutes and a NAT with a 4-hour lease floor) and the book waited
+  for the hourly reconcile. A second start 2 minutes later read $105.28 at once. Retry
+  connectivity failures (transport errors, 429, 5xx) 3 times with backoff (2, 5, 10 s) inside the
+  balance read, logging each retry (`grok.balance_retry`: attempt, reason); defer only after the
+  last. Never retry a `config` failure (401/403, bad JSON): that does not fix itself. Tests: one
+  `ConnectionError` then 200 reads the balance; three failures defer as today; a 401 is not retried.
+- **TODO (owner 2026-12-10) [HIGH · Phase 3 start-up] The task's nat-manager call must wait as
+  long as the Lambda can take.** `ecs_entrypoint._invoke_nat_manager` uses a default boto3 Lambda
+  client (60 s read timeout, legacy retries). On 2026-12-10 the trigger's create took 165 s
+  (VPC endpoints + NAT, nat-manager REPORT `Duration: 165060 ms`), and the task's own create call
+  failed after about 6 minutes with `InvalidSignatureException: Signature expired` (signed 19:15:45,
+  received 19:21:33); the retry 10 s later succeeded in 3 s. Give that client
+  `botocore.config.Config(read_timeout=<nat-manager timeout + margin>, connect_timeout=10,
+  retries={"max_attempts": 0})`, with the outer `_nat_attempt` loop the only retry, so a slow
+  create is waited for once instead of re-sent with a stale signature. Read the timeout from the
+  function (or the template) rather than hard-coding it. Also check why the task's request took
+  6 minutes to arrive while the trigger's create was running (nat-manager reserved concurrency of 1
+  queuing the second call?) and say it in the log (`nat.create_waiting`). Test: the client
+  config; a slow invoke is not retried by botocore.
+- **TODO (owner 2026-12-10) [LOW · alerts] No warning for an OpenSERP task that is still
+  starting.** Each Phase 3 start scales OpenSERP from 0 to 1 and polls for its IP; the first poll
+  logs `openserp.ip_discovery status=warn reason=no_running_task` ("If this persists, check...")
+  although the task is still starting (ready 32 s later on 2026-12-10). That is a warning for a
+  normal state (the owner rule: no benign alerts). Warn only when no task is RUNNING after the
+  expected start time (e.g. 120 s, configurable), and log the normal wait as INFO
+  (`openserp.starting`, waited_s). Code: `ecs_entrypoint._warn_openserp_ip` and its 3 callers
+  (~line 1492-1512). Test: a task that is RUNNING on the third poll logs no warning.
 - **TODO (owner 2026-12-10) [MED · data integrity] Book manifests must follow every delete, and
   Phase 3 checks them before it downloads.** On 2026-12-10 a manual clean-up deleted 184
   duplicated figure records from `output/images/` but left their names in the DynamoDB manifest
