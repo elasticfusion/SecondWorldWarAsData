@@ -93,10 +93,12 @@ from src.utils.quote_match import (  # noqa: E402
     EXACT,
     NEAR,
     Index,
+    base_note,
     build_index,
     contains,
     in_paragraphs,
     normalize,
+    quotes_note,
     too_short,
 )
 from src.utils.observe import observe, observe_error  # noqa: E402
@@ -486,12 +488,6 @@ def check_quote(
         f.add(level, "P2-Q1", where, "quote is not in the book", quote=_snippet(quote))
 
 
-def _quotes_note(quote: str, note: str) -> bool:
-    """The quote is (part of) the note, or the whole note is in the quote - a note of fewer than
-    ``MIN_VERIFY_WORDS`` ("Ibid.") is never proof of the latter."""
-    return contains(note, quote) or (not too_short(note) and contains(quote, note))
-
-
 def check_note(f: Findings, where: str, chapter: Chapter, m: Dict[str, Any]) -> None:
     """P2-Q2: a bibliography mention quotes the note it cites."""
     quote = normalize(m.get("verbatim_reference"))
@@ -504,6 +500,8 @@ def check_note(f: Findings, where: str, chapter: Chapter, m: Dict[str, Any]) -> 
             )
         return
     texts = [normalize(t) for t in chapter.notes.get(number, [])]
+    if not texts:  # "20b": one of several citations in note 20 (quote_match.base_note)
+        texts = [normalize(t) for t in chapter.notes.get(base_note(number)[0], [])]
     if texts and not any(texts):
         f.add(
             WARN,
@@ -513,10 +511,10 @@ def check_note(f: Findings, where: str, chapter: Chapter, m: Dict[str, Any]) -> 
             note=number,
         )
         return
-    if any(_quotes_note(quote, t) for t in texts):
+    if any(quotes_note(quote, t) for t in texts):
         return
     if any(
-        _quotes_note(quote, normalize(t)) for ts in chapter.notes.values() for t in ts
+        quotes_note(quote, normalize(t)) for ts in chapter.notes.values() for t in ts
     ):
         f.add(WARN, "P2-Q2", where, "quote is under another note number", note=number)
         return

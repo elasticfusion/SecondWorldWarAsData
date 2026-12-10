@@ -46,6 +46,9 @@ class Chapter:
     note_paragraph: Dict[str, int] = field(default_factory=dict)
     paragraph_sub_event: Dict[int, str] = field(default_factory=dict)
     listed: Dict[str, str] = field(default_factory=dict)
+    note_text: Dict[str, str] = field(
+        default_factory=dict
+    )  # note number -> its parsed text
     parsed: bool = (
         True  # the parsed chapter was read (else only Footnote_References place notes)
     )
@@ -79,6 +82,8 @@ _COUNTS = (
     "event_mismatch",
     "no_note_number",
     "kept_apart_quotes_differ",
+    "by_lettered_note",
+    "lettered_quote_not_in_note",
     "chapters_without_parsed",
     "symlink_skipped",
     "write_failed",
@@ -117,6 +122,18 @@ def paragraph_sub_events(event: Dict[str, Any]) -> Dict[int, str]:
             m = _PARAGRAPH_KEY.fullmatch(str(key))
             if m:
                 out.setdefault(int(m.group(1)), str(se["Sub-eventID"]))
+    return out
+
+
+def note_texts(parsed: Any) -> Dict[str, str]:
+    """``{note number: its text}`` of a Phase 1 parsed chapter (its ``footnotes``)."""
+    out: Dict[str, str] = {}
+    notes = parsed.get("footnotes") if isinstance(parsed, dict) else None
+    for n in notes or []:
+        if isinstance(n, dict) and isinstance(n.get("text"), str):
+            key = note_key(n.get("number"))
+            if key:
+                out.setdefault(key, n["text"])
     return out
 
 
@@ -168,6 +185,7 @@ def chapter_anchors(out: Path, book: Optional[str]) -> Anchors:
             paragraph_sub_event=paragraph_sub_events(event),
             listed=footnote_map(event),
             parsed=isinstance(parsed, dict),
+            note_text=note_texts(parsed),
         )
     return anchors
 
@@ -179,15 +197,12 @@ def anchor_mention(m: Dict[str, Any], anchors: Anchors, counts: Dict[str, int]) 
     if mention_sub_event(m):
         counts["already_placed"] += 1
         return False
-    number = note_key(m.get("reference_number"))
-    if (
-        not number.isdigit()
-    ):  # a chapter bibliography entry: no marker in the text to place
-        counts["no_note_number"] += 1
-        return False
     found = anchors.get((str(m.get("book") or ""), str(m.get("chapter") or "")))
     if found is None:
         counts["no_event_file"] += 1
+        return False
+    number, lettered = _note_to_place(m, found, counts)
+    if not number:
         return False
     if m.get("EventID") and str(m["EventID"]) != found.event_id:
         counts["event_mismatch"] += 1  # another event's id: never overwritten
@@ -200,7 +215,42 @@ def anchor_mention(m: Dict[str, Any], anchors: Anchors, counts: Dict[str, int]) 
     m["Sub-eventID"] = sub_id
     counts["mentions_anchored"] += 1
     counts[rule] += 1
+    counts["by_lettered_note"] += lettered
     return True
+
+
+def _note_to_place(
+    m: Dict[str, Any], chapter: Chapter, counts: Dict[str, int]
+) -> Tuple[str, bool]:
+    """(the note number to place the mention by, whether it was a lettered number's base). A note
+    with its own marker in the text ("12a" printed as a note of its own) is placed by itself;
+    only a lettered number the book does not print is one citation of its base note."""
+    number = note_key(m.get("reference_number"))
+    if number.isdigit() or number in chapter.note_paragraph:
+        return number, False
+    return _lettered_base(m, chapter, counts), True
+
+
+def _lettered_base(m: Dict[str, Any], chapter: Chapter, counts: Dict[str, int]) -> str:
+    """The base note of a lettered note ("20b": one of several citations in note 20) when the
+    mention's quote IS in that note's text (``quote_match.quotes_note``, the P2-Q2 rule) and is
+    long enough to prove it ("Ibid." proves nothing); else "" and counted - a chapter
+    bibliography entry with no number, or a lettered note whose quote does not prove its base
+    note (never placed by guess)."""
+    from src.utils.quote_match import base_note, normalize, quotes_note, too_short
+
+    base, letter = base_note(m.get("reference_number"))
+    if not letter:
+        counts[
+            "no_note_number"
+        ] += 1  # a chapter bibliography entry: no marker in the text
+        return ""
+    text = chapter.note_text.get(base)
+    quote = normalize(m.get("verbatim_reference"))
+    if text and quote and not too_short(quote) and quotes_note(quote, normalize(text)):
+        return base
+    counts["lettered_quote_not_in_note"] += 1
+    return ""
 
 
 def _quotes_agree(a: Dict[str, Any], b: Dict[str, Any]) -> bool:

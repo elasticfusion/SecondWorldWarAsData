@@ -204,7 +204,7 @@ def test_a_failing_anchor_step_is_alerted_and_the_links_still_run(
     )
     with caplog.at_level(logging.ERROR):
         sub_event_links.link_sub_events(root, BOOK)
-    assert "footnote_sub_events.anchor_failed" in caplog.text
+    assert "footnote_sub_events.repair_failed" in caplog.text
     event = json.loads(
         (root / "content" / BOOK / "chapter3full-event.json").read_text()
     )
@@ -223,3 +223,76 @@ def test_a_symlinked_record_is_skipped_and_counted(tmp_path):
     counts = fse.anchor_bibliography(root, BOOK)
     assert counts["symlink_skipped"] == 1
     assert "Sub-eventID" not in json.loads(outside.read_text())["mentions"][0]
+
+
+# --- lettered notes: "20b" is one of several citations in note 20 (2026-12-09) ----------------
+
+
+def _parsed_with_texts(root):
+    notes = [
+        {
+            "number": 1,
+            "paragraph_number": 4,
+            "text": "COS (43) 217th Mtg (0), 16 Sep 43; COS (43) 624 (0), 13 Oct 43.",
+        },
+        {"number": 2, "paragraph_number": 5, "text": "Ibid."},
+        {"number": 3, "paragraph_number": 5, "text": "Fuehrer Directive No. 40."},
+    ]
+    (root / "content" / BOOK / "chapter3full-parsed.json").write_text(
+        json.dumps({"footnotes": notes})
+    )
+
+
+def test_a_lettered_note_is_placed_by_its_base_note_when_it_quotes_it(tmp_path):
+    root = _tree(tmp_path)
+    _parsed_with_texts(root)
+    f = _bib(root, [_m("1b", verbatim_reference="COS (43) 624 (0), 13 Oct 43.")])
+    counts = fse.anchor_bibliography(root, BOOK)
+    (m,) = _mentions(f)
+    assert (
+        m["Sub-eventID"] == S1 and m["reference_number"] == "1b"
+    )  # the number is kept
+    assert counts["by_lettered_note"] == 1
+
+
+def test_a_lettered_note_whose_quote_is_not_in_its_base_note_is_not_placed(tmp_path):
+    root = _tree(tmp_path)
+    _parsed_with_texts(root)
+    f = _bib(root, [_m("1b", verbatim_reference="Fuehrer Directive No. 40.")])
+    counts = fse.anchor_bibliography(root, BOOK)
+    assert "Sub-eventID" not in _mentions(f)[0]
+    assert counts["lettered_quote_not_in_note"] == 1
+
+
+def test_base_note():
+    from src.utils.quote_match import base_note
+
+    assert base_note("20b") == ("20", "b") and base_note("101A") == ("101", "a")
+    assert base_note("20") == ("20", "") and base_note("") == ("", "")
+
+
+def test_a_lettered_note_printed_as_its_own_note_is_placed_by_itself(tmp_path):
+    """A book that prints note 2a after note 2: "2a" is a note of its own, not note 2."""
+    root = _tree(tmp_path)
+    notes = [
+        {"number": 2, "paragraph_number": 5, "text": "Fuehrer Directive No. 40."},
+        {"number": "2a", "paragraph_number": 4, "text": "COS (43) 624 (0), 13 Oct 43."},
+    ]
+    (root / "content" / BOOK / "chapter3full-parsed.json").write_text(
+        json.dumps({"footnotes": notes})
+    )
+    f = _bib(root, [_m("2a", verbatim_reference="COS (43) 624 (0), 13 Oct 43.")])
+    counts = fse.anchor_bibliography(root, BOOK)
+    assert (
+        _mentions(f)[0]["Sub-eventID"] == S1
+    )  # its own paragraph 4, not note 2's paragraph 5
+    assert counts["by_lettered_note"] == 0
+
+
+def test_a_short_lettered_quote_proves_nothing(tmp_path):
+    root = _tree(tmp_path)
+    _parsed_with_texts(root)
+    f = _bib(root, [_m("2b", verbatim_reference="Ibid.")])
+    counts = fse.anchor_bibliography(root, BOOK)
+    assert "Sub-eventID" not in _mentions(f)[0]
+    assert counts["lettered_quote_not_in_note"] == 1

@@ -363,23 +363,29 @@ def link_sub_events(out: Path, book: Optional[str] = None) -> int:
     record is unreadable nothing is written (its links would be erased)."""
     files = list(_event_files(Path(out), book))  # a bad book slug raises here
     # bibliography mentions name a note, not a sub-event: place them first (one rule, no Grok)
-    from src.extraction import footnote_sub_events
+    from src.extraction import footnote_sub_events, quote_relocation
 
-    try:
-        footnote_sub_events.anchor_bibliography(Path(out), book)
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - the links of every other entity still get written
-        from src.utils.observe import observe_error
+    # deterministic repairs before the links are read (no Grok); each guarded on its own, so one
+    # failing never skips the other or the linking
+    for step, repair in (
+        ("quote_relocation", quote_relocation.relocate_quotes),
+        ("footnote_sub_events", footnote_sub_events.anchor_bibliography),
+    ):
+        try:
+            repair(Path(out), book)
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - the links of every entity still get written
+            from src.utils.observe import observe_error
 
-        observe_error(
-            "footnote_sub_events",
-            "anchor_failed",
-            book=book or "",
-            err=f"{type(e).__name__}: {e}"[:200],
-            note="bibliography mentions were not placed in their sub-events this run (the other "
-            "entities were linked): fix the cause shown in err, then re-run Phase 2 for the book",
-        )
+            observe_error(
+                step,
+                "repair_failed",
+                book=book or "",
+                err=f"{type(e).__name__}: {e}"[:200],
+                note=f"the {step} repair did not run this run (the entities were still "
+                "linked, as stored): fix the cause shown in err, then re-run Phase 2 for the book",
+            )
     walk = _Walk(known=known_sub_events(Path(out), book), scoped=bool(book))
     _collect(Path(out), walk)
     _label_books(Path(out), files, walk)
