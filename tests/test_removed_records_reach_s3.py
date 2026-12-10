@@ -25,6 +25,9 @@ def work(tmp_path, monkeypatch):
     monkeypatch.setattr(ee, "_synced_at", {})
     monkeypatch.setattr(ee, "_synced_etag", {})
     monkeypatch.setattr(ee, "_deleted_keys", set())
+    # the once-per-process "no record lock" alert (no CACHE_TABLE here) is not what these tests
+    # check: mark it sent, so no test depends on whether an earlier one in the process sent it
+    monkeypatch.setattr(ee, "_unlocked_alerted", [1])
     s3 = mock.Mock()
     s3.head_object.return_value = {
         "LastModified": dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)

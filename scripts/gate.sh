@@ -242,8 +242,20 @@ if [ "${1:-}" != "--no-tests" ]; then
     GATE_CFG_BACKUP=""
   }
   # <<< gate-config-swap
+  # pytest-xdist: a FIXED worker count, never -n auto (auto starts one worker per CPU; 24 workers
+  # ran this machine out of memory). 8 workers peak at ~7 GB. GATE_TEST_WORKERS overrides; 0 runs
+  # serially (no xdist).
+  workers="${GATE_TEST_WORKERS:-8}"
+  case "$workers" in ''|*[!0-9]*) echo "  ✗ GATE_TEST_WORKERS='$workers' is not a whole number; set e.g. 8 (0 = serial)"; exit 1 ;; esac
+  if [ "$workers" != "0" ] && ! python -c "import xdist" 2>/dev/null; then
+    echo "  ✗ pytest-xdist is not installed: pip install -r requirements-test.txt (or GATE_TEST_WORKERS=0 to run serially)"; exit 1
+  fi
+  xdist_args=""
+  [ "$workers" != "0" ] && xdist_args="-n $workers"
+  echo "  pytest workers: $workers"
   gate_swap_config
-  if python -m pytest tests/ -m "not slow and not requires_api" -q --tb=short >/tmp/gate_tests 2>&1; then
+  # shellcheck disable=SC2086  # xdist_args is empty or two words
+  if python -m pytest tests/ -m "not slow and not requires_api" -q --tb=short $xdist_args >/tmp/gate_tests 2>&1; then
     grep -E "[0-9]+ passed" /tmp/gate_tests | tail -1 | sed 's/^/  ✓ pytest: /'
   else
     echo "  ✗ pytest"; grep -E "FAILED|ERROR" /tmp/gate_tests | head -10 | sed 's/^/      /'; fail=1

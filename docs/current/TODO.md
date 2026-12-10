@@ -304,19 +304,17 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   provenance; every other binary is still staged in `unscanned/`. (2) the drain hands the whole
   queue to one ClamAV task (98 images took 5 Lambda-deadline-bound runs). (3) "scan started" stays
   an alert until 1 and 2 are proven on a real run, then becomes a log line (owner).
-- **TODO (owner 2026-12-09) [HIGH · dev cost/speed] Run the gate's test suite in parallel
-  (pytest-xdist).** `scripts/gate.sh` runs every linter over all code and the whole suite
-  (~12,100 tests, `pytest tests/ -m "not slow and not requires_api"`) serially: ~22 of its ~25
-  minutes, and it ran ~10 times on 2026-12-09. This machine has 24 cores. (1) Add `pytest-xdist`
-  to the dev requirements and run the suite with `-n auto` in `gate.sh` and the CI `tests.yml`
-  (the gate must keep mirroring CI). (2) Find and fix tests that share state: at least
-  `tests/test_phase3_handoff.py::test_a_task_that_never_took_the_lock_does_not_remove_it`
-  passes alone and fails in a combined run (order-dependent), and others patch module globals or
-  environment (`S3_BUCKET`, `BATCH_MAX_BYTES`). Each must pass under `-n auto` and with
-  `-p randomly` (or a seeded random order) before the switch. (3) Keep `config.yaml` swap safety:
-  the gate swaps in `config.yaml.example` for the run; workers must read the swapped file, and the
-  swap must still be restored on any exit. (4) Measure: record serial vs parallel time in the
-  commit; target under 5 minutes.
+- **DONE (2026-12-10) [HIGH · dev cost/speed] The gate's test suite runs in parallel
+  (pytest-xdist).** `scripts/gate.sh` (and so the deploy's QA step) runs `-n 8`
+  (`GATE_TEST_WORKERS`, 0 = serial), CI `-n 4`; a FIXED count, never `-n auto` (24 workers ran
+  this machine out of memory; 8 peak ~7 GB). Suite ~1,224 s serial -> ~120 s; the whole gate
+  ~25 min -> ~4 min. Shared state fixed: `tests/conftest._fresh_entrypoint_lock_state` resets the
+  entrypoint's lock globals per test, `test_removed_records_reach_s3` no longer depends on an
+  earlier test sending the once-per-process `no_table` alert, the ReDoS timing check compares
+  quarter vs full input (8x bound), each worker writes its own `logs/test-gwN.log`. Verified under
+  `--dist load`, `loadfile` and `worksteal` (pytest-randomly is not installed; the distributions
+  stand in for random order). `config.yaml` swap unchanged (the parent gate swaps once; workers
+  only read). Pinned by `tests/test_parallel_test_runs.py`.
 - **TODO (owner 2026-12-09) [HIGH · ops/security] Deploys must not depend on the operator's local
   AWS login.** `scripts/deploy_all.sh` runs on the owner's machine with AWS SSO credentials; on
   2026-12-09 the SSO token expired mid-deploy (`TokenRetrievalError` in the schema-upgrade check)

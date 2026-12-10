@@ -164,12 +164,14 @@ def _elapsed(text: str) -> float:
     ],
 )
 def test_mask_secrets_is_linear_on_adversarial_input(adv):
-    """No ReDoS: doubling the input at most ~doubles the time (quadratic would be 4x), and a
-    100k-character input stays far below a second-scale stall even on a slow runner."""
-    half = adv[: len(adv) // 2]
-    t_half, t_full = _elapsed(half), _elapsed(adv)
+    """No ReDoS: quadrupling the input at most ~quadruples the time (quadratic would be 16x; the
+    8x bound leaves 2x either side, so parallel test workers sharing the CPU do not trip it), and
+    a 100k-character input stays far below a second-scale stall even on a slow runner.
+    """
+    quarter = adv[: len(adv) // 4]
+    t_quarter, t_full = _elapsed(quarter), _elapsed(adv)
     assert t_full < 5.0
-    assert t_full < 3.0 * max(t_half, 0.005)
+    assert t_full < 8.0 * max(t_quarter, 0.005)
 
 
 @pytest.mark.parametrize(

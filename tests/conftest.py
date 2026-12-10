@@ -27,6 +27,20 @@ from unittest.mock import Mock
 import pytest
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    """Under pytest-xdist each worker writes its own log file (logs/test-gw0.log, ...): with the
+    one ``log_file`` from pyproject.toml every worker would write the same file and their lines
+    would overwrite and interleave. Runs before the logging plugin opens the file."""
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    log_file = config.getoption("log_file", None) or config.getini("log_file")
+    if worker and log_file:
+        path = Path(log_file)
+        config.option.log_file = str(
+            path.with_name(f"{path.stem}-{worker}{path.suffix}")
+        )
+
+
 @pytest.fixture
 def mock_grok_client():
     """Mock GrokClient for testing without API calls."""
@@ -463,6 +477,34 @@ def _no_noted_manifest_moves():
     book_manifest.discard_moves()
     yield
     book_manifest.discard_moves()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_entrypoint_lock_state(monkeypatch):
+    """ecs_entrypoint keeps the task's lock state in module globals (the SIGTERM flags, the lost /
+    released locks, their tokens, whether this task holds its lock). A test that sets one and
+    exits without clearing it changes how the next test's ``_remove_lock`` decides; which test runs
+    next depends on the order (pytest-xdist splits files across workers). Each test starts as a
+    fresh task. Only when a test has imported the entrypoint: importing it here would load it
+    into every test."""
+    import sys
+
+    ee = sys.modules.get("ecs_entrypoint")
+    if ee is None:
+        yield
+        return
+
+    def _clear():
+        ee._sigterm_running.clear()
+        ee._sync_still_running.clear()
+        ee._lock_lost_alerted.clear()
+        ee._released_locks.clear()
+        ee._lock_token.clear()
+
+    _clear()
+    monkeypatch.setattr(ee, "_lock_owned", True)
+    yield
+    _clear()
 
 
 @pytest.fixture

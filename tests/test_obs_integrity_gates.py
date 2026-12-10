@@ -217,13 +217,13 @@ def test_small_batch_below_min_count_does_not_escalate():
     assert vs.systematic_clusters() == []
 
 
-def test_small_batch_alert_body(monkeypatch):
+def test_small_batch_alert_body(monkeypatch, tmp_path):
     monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:aws:sns:us-east-1:1:topic")
     for _ in range(7):
         vs.record_validation("places", "allow_empty", "below_floor", "ok")
     sns = MagicMock()
     with patch("boto3.client", return_value=sns):
-        vs.write_validation_stats("/tmp/vstest_smallbatch")
+        vs.write_validation_stats(tmp_path)
     sns.publish.assert_called_once()
     body = sns.publish.call_args.kwargs["Message"]
     assert "places" in body and "allow_empty" in body
