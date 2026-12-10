@@ -429,6 +429,72 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   new one (`people` -> `peoplegroups`, ...), record the old ID for provenance (the target schemas have
   `additionalProperties: false`, so this needs a schema field + version bump), take an undo snapshot first.
   Code: `lambda_handlers/dedup_ui_handler.py` `_reclassify` / `_refuse_if_referenced`.
+- **Owner rule (2026-12-10) for the people-dedup items below: deterministic first, then answers the
+  LLM already gave, and a NEW Grok call only as the last resort.** Most of the evidence a reviewer
+  needs is already in the records Phase 2 wrote (`event_mentions[].original_text` with
+  book/chapter/page, `biographical_profile.units_served` with `GroupID`, rank, positions,
+  nationality, sub-event dates, co-mentioned people, cached Wikipedia/Grokipedia URLs). Use it before
+  asking Grok anything. Today people dedup uses no LLM at all: Phase 3 runs
+  `src.dedup.find_duplicate_people.main()`, which calls `generate_duplicate_report` without a Grok
+  client, so the scoring is fully deterministic.
+- **TODO (owner 2026-12-10) [HIGH · dedup review] A context card per candidate in the Dedup Review
+  UI (deterministic, no Grok).** The UI shows a record's JSON and the reasons, not the evidence a
+  historian decides on. For each person, show: 2-3 of its own quotes (`original_text`) with book,
+  chapter and page; the date range of its mentions; its units served, linked to the people-group
+  records; rank, positions, nationality; the people named alongside it; and the score broken down by
+  reason (the `_score_pair` checks and their weights). All read from the records already on S3.
+  Code: `lambda_handlers/dedup_ui_handler.py`; the score parts from
+  `src/dedup/find_duplicate_people._score_pair` (return them per check, not only the sum).
+- **TODO (owner 2026-12-10) [HIGH · dedup correctness] A group must not join two people the
+  scoring kept apart.** `find_duplicate_people._union_find_groups` joins every linked pair, so a
+  name that matches both "Robert J Smith" and "Robert M Smith" (e.g. "Bob Smith", two words, so not
+  limited by `_limit_single_name_matches`) puts all three on one card, though the conflicting
+  middle initial (`_check_conflicting_middle`) scored J and M as different people. One Merge click
+  would merge all three. Never join two records into one group when the pair between them is vetoed
+  (conflicting middle initial, different surnames, nationality); show the bridging record as a
+  choice instead ("same as A / same as B / neither"). Test: the Robert J / Bob / Robert M case.
+- **TODO (owner 2026-12-10) [HIGH · dedup review] Remove one record from a group's queue
+  without acting on the group.** Today the UI acts on a whole group only: Merge (with unticked
+  records left out), Skip/Dismiss (`_do_skip`: remembered as reviewed, group removed from the
+  report) and Not Duplicates (`_do_exclude`). There is no way to take ONE record out of a group (the
+  "Robert M Smith" a bridging "Bob Smith" pulled onto the card) and leave the rest for review. Add a
+  per-record "Remove from this group" action: record the removed record against EACH other member
+  as not-the-same (the exclusion store, so the next detector run does not offer those pairs again),
+  rewrite the group in `duplicate_report.json` without it (drop the group when fewer than two
+  remain), and keep the record itself untouched in `output/people/` (no delete). Take an undo
+  snapshot first, like a merge, and log `dedup_ui.record_removed` (entity, record, group files).
+  Same for every entity type the UI serves (people, places, groups, equipment). Code:
+  `lambda_handlers/dedup_ui_handler.py` `_handle_action` / `_do_skip` / `_do_exclude` /
+  `_remove_group_from_report`.
+- **TODO (owner 2026-12-10) [MED · dedup] A nickname table for people (deterministic).** There is
+  one for units (`data/unit_nicknames.yaml`, `src/dedup/unit_key.py`) but none for people, so
+  "Bob Smith" and "Robert Smith" are linked only by the surname and fuzzy similarity. Add
+  `data/person_nicknames.yaml` (Bob/Robert, Bill/William, Dick/Richard, Ike/Dwight, ...) as a
+  scoring signal that raises the pair for review, never an auto-merge by itself; load it the way the
+  unit table is loaded (missing or unreadable holds the step loudly).
+- **TODO (owner 2026-12-10) [MED · dedup] Use unit evidence over time (deterministic, from
+  `units_served` and the sub-event dates Phase 2 already extracted).** Today a shared unit is only a
+  small bonus (`_shared_unit_affiliation`), and different units never count against a match. Add:
+  the same unit at overlapping dates counts more for a match; different units of the same army at
+  the same date counts against it. It must be time-aware, because people change units, so with no
+  dates on either side it stays neutral.
+- **TODO (owner 2026-12-10) [MED · dedup safety] An alias auto-merge on a common name needs
+  corroboration.** After the reviewer merges "Bob Smith" into "Robert J Smith", "Bob Smith" is an
+  alias, and `src/dedup/exact_match.auto_merge_rule` (ALIAS) would auto-merge every later
+  "Bob Smith" from any book, unless a fact such as nationality conflicts. For a common surname
+  (`find_duplicate_people._is_common_surname`), require a corroborating signal (a shared unit at
+  overlapping dates, a shared Wikipedia/Grokipedia URL, overlapping events) before an alias
+  auto-merge; otherwise send the pair to review.
+- **TODO (owner 2026-12-10) [LOW · dedup, after the items above] Grok as an adviser for the pairs
+  still ambiguous, never the decider.** Only for pairs left after the deterministic rules, and only
+  once the context card exists: send that card (the quotes, units, dates already extracted) in
+  batch mode, cache the answer with its request provenance (BookID/RequestID echo,
+  `src/utils/request_identity`), and show it in the UI as a recommendation with its reasoning. It
+  never merges or excludes by itself. Reuse a cached answer for the same pair and the same evidence;
+  ask again only when the evidence changed (D39). Do NOT switch on the dormant
+  `find_duplicate_people._verify_ambiguous_matches` as it is: it auto-excludes on a "NO", sends thin
+  context (3 positions, 3 event names, nationality) and logs its own failures at debug level only.
+  Retire it, or rebuild it to this design.
 - **DONE 2026-12-03 (speech-to-text goes through `grok_client.billed_post`: estimated from the WAV's length at `credit_gate.STT_USD_PER_HOUR` $0.10/h, override `api.grok.pricing.stt.usd_per_hour`; released on a non-200). Was: TODO (2026-12-03, owner: "fix video transcription") [MED · cost] Gate the xAI speech-to-text
   call.** `src/ingestion/web_video.py` `GrokSttTranscriber._request` posts the video to `/v1/stt`
   without the credit gate, so it is the one billed xAI call `cost.credit_gating` does not hold. Needs
