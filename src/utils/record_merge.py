@@ -77,10 +77,17 @@ def _identity_fn(
 ) -> Optional[Callable[[Any], Any]]:
     """How two items of these lists are the same item (None: they cannot be told apart)."""
     fn: Callable[[Any], Any]
-    if path.rsplit("/", 1)[-1] == "event_mentions":
+    last = path.rsplit("/", 1)[-1]
+    if last == "event_mentions":
         from src.utils.entity_records import mention_identity
 
         fn = mention_identity
+    elif (
+        last == "mentions"
+    ):  # a bibliography record's citations: one item per note cited
+        from src.utils.entity_records import note_identity
+
+        fn = note_identity
     else:
         key = _id_key(lists)
         fn = _by_key(key) if key else _content

@@ -1000,6 +1000,11 @@ def _build_casualty(
         casualty["event_context"] = {
             "EventID": event_id,
             "Sub-eventID": sub_event_id or None,
+            # the book, as the schema has it: a casualty's mention names its book like every
+            # other record's (2026-12-10). Its ``chapter`` is the event file's name
+            # ("chapter8full", as bibliography mentions have it), set by the link step's
+            # mention_repairs - not ``chapter`` here, which is the chapter's title
+            "book": book or None,
         }
 
     if "count" in casualty_data:

@@ -289,11 +289,11 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   explicitly. Step 3: compare against the source text: coverage, quotes found in the source,
   dates, identity echo, tokens and cost. Only a request type where 4.7 is clearly better moves
   (`model_map`); a model change is a new request (D39), so every moved request is paid again.
-- **TODO (found 2026-12-10, XChannel validation) [MED · provenance] 2,678 mentions have no
+- **DONE in code 2026-12-10 (S3 data repaired; deploy pending): equipment mentions now take the book from `current_book` (event files carry no `metadata`), a casualty `event_context` names its book and chapter, and `mention_repairs` fills stored mentions from the EventID's event file (2,678 filled). — was TODO (found 2026-12-10, XChannel validation) [MED · provenance] 2,678 mentions have no
   `book` (mostly equipment; validate_phase2 A3 warning).** Each has its EventID, and an event
   file's folder IS the book slug: fill `book` (and `BookID`) deterministically in the link-step
   repairs, like quote_relocation / footnote_sub_events, then find the extractor that omits it.
-- **TODO (found 2026-12-10) [MED · provenance] 92 casualty records with an empty `original_text`
+- **DONE in code 2026-12-10 for 79 of 92: the check read the quote from `event_context`, which the schema gives no quote field (now the record's `original_text`); 19 records with no quote take their `description`, proven verbatim in the chapter. LEFT: 13 casualties whose description is a paraphrase - their source sentence needs Grok or a person (validate_phase2 still warns). — was TODO (found 2026-12-10) [MED · provenance] 92 casualty records with an empty `original_text`
   (validate_phase2 A3 warning).** Find why the casualty extractor stores no quote; a casualty
   figure must trace to its sentence.
 - **TODO (owner 2026-12-09) [HIGH · cost/AV] Skip AV for figures derived from an already-scanned

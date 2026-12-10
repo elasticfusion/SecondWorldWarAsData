@@ -146,7 +146,13 @@ def _check_record_mentions(entity, f, rec, rep: Report) -> None:
             continue
         if not str(m.get("EventID", "")).strip():
             rep.fail("A3", f"{entity}/{f.name}: a mention has no EventID", record=f)
-        if not str(m.get("original_text", "")).strip():
+        # a casualty's quote is the record's (its event_context has no quote field in the schema)
+        quote = (
+            rec.get("original_text")
+            if m is rec.get("event_context")
+            else m.get("original_text")
+        )
+        if not str(quote or "").strip():
             rep.warn("A3", f"{entity}/{f.name}: a mention has empty original_text")
         if not str(m.get("book", "")).strip():
             rep.warn("A3", f"{entity}/{f.name}: a mention has no book")

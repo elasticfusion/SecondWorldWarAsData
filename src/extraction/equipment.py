@@ -3838,11 +3838,14 @@ def _build_performance_notes(eq: EquipmentExtraction) -> Optional[Dict[str, List
 def _add_metadata_to_mention(
     mention: Dict[str, Any], event_data: Dict[str, Any]
 ) -> None:
-    """Add book metadata to mention."""
+    """Add book metadata to mention. The book is the slug, like every other record's mention (not
+    the display title: one book, one name): the event's ``metadata`` when it has one, else the book
+    this chapter is extracted for (``current_book``) - event files carry no ``metadata``, so every
+    equipment mention had no book (2026-12-10: 2,586 on USA-E-XChannel)."""
     metadata = event_data.get("metadata", {})
-    if metadata.get("book"):
-        # the slug, like every other record's mention (not the display title: one book, one name)
-        mention["book"] = metadata["book"]
+    book = metadata.get("book") or current_book.get() or ""
+    if book:
+        mention["book"] = book
     if metadata.get("author"):
         mention["author"] = metadata["author"]
     if metadata.get("series"):

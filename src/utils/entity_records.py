@@ -301,6 +301,20 @@ def citation_identity(m: Dict[str, Any]) -> tuple:
     return (str(m.get("EventID") or ""), mention_sub_event(m), number, text)
 
 
+def note_identity(m: Dict[str, Any]) -> tuple:
+    """Which note of which chapter a bibliography mention cites - whatever it has been PLACED in
+    (EventID / Sub-eventID) or how much of its quote it carries: (book, chapter, note number), or
+    the quote for a note without a number. The shared-record merge (``record_merge``) matches a
+    stored mention with ours by it, so a mention placed in its sub-event REPLACES its unplaced
+    copy instead of being added beside it (2026-12-10: on S3, 1,204 USA-E-XChannel records held
+    both, because whole-content matching saw two different mentions)."""
+    from src.utils.quote_match import normalize
+
+    number = str(m.get("reference_number") or "").strip().lower()
+    text = "" if number else normalize(m.get("verbatim_reference"))
+    return (str(m.get("book") or ""), str(m.get("chapter") or ""), number, text)
+
+
 def merge_mentions(
     into: List[Dict[str, Any]], more: Any, identity=mention_identity
 ) -> int:
