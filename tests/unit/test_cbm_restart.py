@@ -117,12 +117,32 @@ def _alive(p) -> bool:
     return p.poll() is None
 
 
+def _answers(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(0.2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _spawn_ui(env, tries: int = 5):
+    """A fake UI on a free port, up and answering: (process, port). ``_free_port`` lets the port
+    go before the fake binds it, so another test worker (pytest -n) can take it in between and the
+    fake exits; then a new port is tried."""
+    for _ in range(tries):
+        port = _free_port()
+        p = env.spawn("--ui=true", f"--port={port}")
+        end = time.monotonic() + 5
+        while time.monotonic() < end and _alive(p) and not _answers(port):
+            time.sleep(0.05)
+        if _alive(p) and _answers(port):
+            return p, port
+    raise AssertionError(f"no fake UI came up in {tries} tries")
+
+
 def test_restart_stops_ui_and_daemon_keeps_others_and_comes_up(env):
-    port, other = _free_port(), _free_port()
-    ui = env.spawn("--ui=true", f"--port={port}")
+    ui, port = _spawn_ui(env)
     daemon = env.spawn("--cbm-daemon-internal")
     stdio = env.spawn()
-    other_ui = env.spawn("--ui=true", f"--port={other}")
+    other_ui, _ = _spawn_ui(env)
     bystander_file = env.tmp / "codebase-memory-mcp.log"
     bystander_file.write_text("")
     bystander = subprocess.Popen(
@@ -172,8 +192,7 @@ def test_sigterm_ignored_gets_sigkill(env):
 
 
 def test_dry_run_changes_nothing(env):
-    port = _free_port()
-    ui = env.spawn("--ui=true", f"--port={port}")
+    ui, port = _spawn_ui(env)
     r = env.run("--dry-run", port=port)
     assert r.returncode == 0, r.stderr
     assert f"stopping {ui.pid}" in r.stdout
