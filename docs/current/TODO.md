@@ -543,6 +543,21 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
   ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
   ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
+- **TODO (owner 2026-12-11) [HIGH · review with the owner] Walk through the NARA search logic
+  together.** Owner: "I want to walk through the NARA search logic again." Cover, with the code and
+  this run's numbers in front of us (USA-E-XChannel Phase 3, 2026-12-11: 1,204 citations; 759 went
+  NARA-only as archival papers and produced all 23 finds now waiting for review; record group
+  identified for 700; 340 not found; 97 "backend down"; 0 resolved until a find is approved):
+  (1) routing - which citations reach NARA: `_is_archival_paper` / `_resolver_for`,
+  `_is_nara_searchable` + `_NARA_INDICATORS`, `_pick_resolver`; (2) record-group identification -
+  `_identify_record_group` and `src/enrichment/nara_record_groups.py` (deterministic first, when
+  Grok is asked); (3) the catalog search itself - `_find_in_nara` (query building, what is sent to
+  the NARA API, digital objects `_nara_digital_object_count`, `_nara_match_context`, the cache and
+  `_nara_not_asked`), and when a hit is Grok-verified; (4) what a find becomes - review queue,
+  approval, the pull list (`nara_pull_list.py`) for records with no digital copy, and
+  `nara_vision.py`; (5) why 340 were not found and which service the 97 outages were; (6) what
+  provenance each step stores on the record. Outcome: the owner's decisions on what to change,
+  recorded here.
 - **TODO (owner 2026-12-11) [LOW · portability] No hard-coded war, theater or dates in the
   code.** Owner: "Remove all hard coded dating and reference to WWII, ETO, etc... move to
   configuration files." The code names the war and its theaters directly (e.g. "WWII" in search
