@@ -108,16 +108,24 @@ def _has_real_value(value: Any) -> bool:
     return str(value).strip().lower() not in _PLACEHOLDER_VALUES
 
 
-# Citation-shaped signals: RG/box/folder, p./pp., a 4-digit year, "Last, First".
-_STRUCT_PATTERNS = (
-    r"\bRG\s*\d+",
+# Citation-shaped signals, in two groups: a PUBLISHED work's (a page, a volume or issue) and an
+# unpublished ARCHIVAL paper's (a record group, box or file, a military document type, a planning
+# paper's series number, minutes, a war diary). Both make a citation (``_STRUCT_PATTERNS``); only an
+# archival paper with no published-work signal is searched in NARA alone (``_is_archival_paper``).
+_PUBLISHED_PATTERNS = (
     r"\b(?:pp?\.|p\.)\s*\d+",
-    r"\b(?:box|folder|file|vol\.?|no\.?)\s*\d+",
+    r"\b(?:vol\.?|no\.?)\s*\d+",
+)
+_ARCHIVAL_PAPER_PATTERNS = (
+    r"\bRG\s*\d+",
+    r"\b(?:box|folder|file)\s*\d+",
     # --- Military / archival citation forms (US Army CMH "green book" footnotes). These
     # are unambiguously citational (archival document references) and are precisely the
     # NARA-resolvable ones, yet they carry none of the book-citation signals above — so
     # without these they were wrongly rejected as "not_citation" and NARA never ran.
-    r"\bMS\s*#?\s*[A-Z]-?\d+",  # manuscript series, e.g. "MS # B-810"
+    # manuscript series, e.g. "MS # B-810" (one whitespace run: "\s*#?\s*" was quadratic on a
+    # long run of spaces, review 2026-12-11)
+    r"\bMS(?:\s*#\s*|\s+)?[A-Z]-?\d+",
     # military document-type abbreviations, each a strong citational signal
     r"\b(?:Ltr|Memo|Interv|Rpt|Jnl|Diary|Telecon|Telg|Msg|Cbl|Cable|Opns?|Per\s+Rpt|"
     r"AAR|FO|GO|SO|TWX|Ltr\s+of\s+Instrs?)\b",
@@ -145,6 +153,54 @@ _STRUCT_PATTERNS = (
     r"\b(?:Conf|Dirs?)\b(?=\s*[,.]|\s+\d)",
     r"\bMinutes of (?:a |the )?(?:\w+ )?(?:Meeting|Mtg|Conference)\b",
 )
+_STRUCT_PATTERNS = _PUBLISHED_PATTERNS + _ARCHIVAL_PAPER_PATTERNS
+
+
+# Published collections and series that look archival in a footnote but ARE online (review
+# 2026-12-11): they keep the full search. Checked case-insensitively, before the archival signals.
+_ONLINE_COLLECTIONS = re.compile(
+    r"Foreign Relations of the United States|\bFRUS\b|Hansard|Parliamentary Debates|"
+    r"Documents on German Foreign Policy|\bDGFP\b|Papers of Dwight|"
+    r"United States Army in World War II|Army Air Forces in World War II|Official History|"
+    r"\bMS(?:\s*#\s*|\s+)?[A-Z]-?\d+",  # Foreign Military Studies: scanned (CARL, archive.org)
+    re.IGNORECASE,
+)
+# a published work's page, volume or chapter, as footnotes write them ("Vol. II", "ch. IV", "p. 3")
+_PUBLISHED_SIGNAL = re.compile(
+    r"\b(?:pp?\.\s*\d|vol\.?\s*(?:\d|[IVXLC]+\b)|ch\.\s*(?:\d|[IVXLC]+\b))",
+    re.IGNORECASE,
+)
+
+
+def _is_archival_paper(text: str) -> bool:
+    """An unpublished archival document (a CCS/JCS/COS paper, a staff letter or message, minutes,
+    a unit file, a war diary): an archival signal and no published-work one. Such papers are not
+    on the web, so they are looked up in NARA only - no web search, archive.org or LLM search, and
+    no Grok verification of web results (owner 2026-12-11: 11 h and about 2,776 verify calls for 0
+    finds). A letter QUOTED in a published book ("..., p. 45") is still searched as the book, and so
+    is a published collection (FRUS, Hansard, the official histories, the Foreign Military
+    Studies). A heuristic: any published signal wins, even a page inside an archival file. Only the
+    citation text given (the record's first mention) is read."""
+    if not text:
+        return False
+    text = text[:2000]  # a footnote: bounds the regex work on a pathological record
+    if _ONLINE_COLLECTIONS.search(text) or _PUBLISHED_SIGNAL.search(text):
+        return False
+    return any(re.search(p, text) for p in _ARCHIVAL_PAPER_PATTERNS)
+
+
+def _search_kind(kind: str, text: str) -> str:
+    """``kind``, or ``ARCHIVAL_PAPER`` for an unpublished archival paper whatever route it came by
+    (an untyped one takes the book order)."""
+    return ARCHIVAL_PAPER if _is_archival_paper(text) else kind
+
+
+def _llm_search_allowed(entry: Dict, kind: str, findings: list) -> bool:
+    """The Grok "LLM search" is the last resort: only when nothing else found a copy, not during
+    an outage, and never for an archival paper (it is not on the web)."""
+    return not findings and not entry.get("_backend_down") and kind != ARCHIVAL_PAPER
+
+
 # Weak = corroborating, not establishing. A military short date ("12 Sep 44") appears
 # PERVASIVELY in WWII narrative prose, so on its own it is NOT a citation (that caused
 # ~36% false positives on prose) — it only counts toward the 2-signal threshold alongside
@@ -261,7 +317,7 @@ def resolve_bibliography_entry(
     # would default to the generic resolver (no NARA). Route by NARA-searchability of the
     # verbatim when the type is unknown, so archival refs reach _resolve_archive -> NARA.
     nara_ok = _is_nara_searchable(entry, _entry_verbatim(entry))
-    resolver = _pick_resolver(doc_type, availability, nara_ok)
+    resolver = _resolver_for(entry, doc_type, availability, nara_ok)
     result = resolver(entry, citation, grok_client, cfg)
 
     _apply_result(entry, result, grok_client, cfg)
@@ -284,6 +340,11 @@ def _bookseller_if_nothing_found(
 
 
 def _is_published_work(entry: Dict, doc_type: str, nara_ok: bool) -> bool:
+    """A book to look up editions and booksellers for - never an archival paper, whatever type the
+    extraction gave it (Open Library and the Amazon search + Grok verify find nothing for one).
+    """
+    if _is_archival_paper(_entry_verbatim(entry)):
+        return False
     return doc_type in BOOK_TYPES or _untyped_published_work(entry, doc_type, nara_ok)
 
 
@@ -582,6 +643,14 @@ def _entry_verbatim(entry: Dict[str, Any]) -> str:
         if mv.strip():
             return mv
     return ""
+
+
+def _resolver_for(entry: Dict, doc_type: str, availability: str, nara_ok: bool):
+    """The resolver for ``entry``: an archival paper always takes the archive resolver (its record
+    group, then NARA), whatever type the extraction gave it; else ``_pick_resolver``."""
+    if _is_archival_paper(_entry_verbatim(entry)):
+        return _resolve_archive
+    return _pick_resolver(doc_type, availability, nara_ok)
 
 
 def _pick_resolver(doc_type: str, availability: str, nara_searchable: bool = False):
@@ -1122,6 +1191,7 @@ def _holding_address(entry: Dict, number: int) -> Dict:
 
 
 ARCHIVAL, BOOK, ARTICLE = "archival", "book", "article"
+ARCHIVAL_PAPER = "archival_paper"  # an unpublished archival document: NARA only
 
 
 @dataclass
@@ -1178,6 +1248,9 @@ def _openserp(s: "_Search") -> "list[Tuple[str, str]]":
 # (resolve_bibliography_entry); an archival record's group is identified first (deterministic).
 _SEARCH_ORDER = {
     ARCHIVAL: (_nara, _archive_org, _openserp),
+    ARCHIVAL_PAPER: (
+        _nara,
+    ),  # not on the web: no web search, no LLM search (_is_archival_paper)
     BOOK: (_archive_org, _gutenberg, _openserp),
     ARTICLE: (_archive_org, _openserp),
 }
@@ -1225,6 +1298,7 @@ def _search_in_order(
     """Search ``kind``'s sources in order and queue EVERY verified copy for review (a document can
     be in several repositories). Returns the first find as ``(url, source)`` (the single-result
     contract of ``_apply_result``), or None."""
+    kind = _search_kind(kind, verbatim or search_text)
     search_title, author, query = _online_search_params(entry, verbatim, title)
     s = _Search(
         entry,
@@ -1245,7 +1319,7 @@ def _search_in_order(
                 return _apply_exact(entry, slot["found"], config)
     pages: Dict[str, str] = {}
     findings = _content_checked(entry, findings, query, grok_client, pages)
-    if not findings and not entry.get("_backend_down"):
+    if _llm_search_allowed(entry, kind, findings):
         # Grok "LLM search" last and only when nothing else found a copy: a Grok call plus a
         # content-verify call per citation, and the most hallucination-prone source. Not during an
         # outage (a source or a check was unavailable): the record is searched again anyway.

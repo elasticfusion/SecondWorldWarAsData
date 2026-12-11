@@ -1915,7 +1915,10 @@ class GrokClient:
         elif finish_reason != "stop":
             logger.warning(f"Unexpected finish_reason: {finish_reason}")
 
-        if len(content) < 200 and not _parses(json_payload(content)):
+        # a one-word verdict (a verify prompt asks for YES / NO) is the expected answer, not a
+        # suspiciously short one (2,776 benign warnings in one night, 2026-12-11)
+        verdict = content.strip().rstrip(".").upper() in ("YES", "NO")
+        if len(content) < 200 and not verdict and not _parses(json_payload(content)):
             logger.warning(f"API returned very short response: {len(content)} chars")
             logger.warning(f"Content: {content}")
 

@@ -543,6 +543,27 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
   ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
   ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
+- **TODO (owner 2026-12-11) [LOW · portability] No hard-coded war, theater or dates in the
+  code.** Owner: "Remove all hard coded dating and reference to WWII, ETO, etc... move to
+  configuration files." The code names the war and its theaters directly (e.g. "WWII" in search
+  queries and prompts, "ETO"/"ETOUSA"/"SHAEF" in the NARA indicators and citation patterns of
+  `bibliography_resolver`, 1939-1945 date bounds, "WWII map" in `openserp_maps`). Move every such
+  value into configuration (a corpus profile: the conflict's name, date range, theaters,
+  commands, archival series), read through one loader, with the current values as the WWII
+  profile, so another conflict or period is a new profile and not a code change. Inventory with a
+  grep first (WWII, World War, ETO, SHAEF, 19[34]\d, ...) and list what each use does.
+- **DONE (owner 2026-12-11) Archival papers are looked up in NARA only.** `bibliography_resolver
+  ._is_archival_paper` (an archival signal - RG, file, military document type, CCS/JCS/COS series,
+  minutes, KTB - and no published-work one, a page or volume): `_search_in_order` uses the
+  `archival_paper` order, NARA alone (record group still identified), whatever route the citation
+  came by; no web search, archive.org or LLM search, so no Grok verification of web results. On the
+  S3 bibliography: 719 of 1,204 citations are papers. A letter quoted in a published book (a page
+  number) keeps the full search, as do the online collections (FRUS, Hansard, DGFP, the official
+  histories, the Foreign Military Studies "MS # B-441"); a paper typed as a book gets no Open
+  Library / bookseller search and is routed to the archive resolver (record group identified).
+  `grok_client` no longer warns "very short response" for a one-word YES/NO verdict. Known edge
+  (review): a published diary cited with no page ("Halder Diary") is NARA-only; 25 of the 719
+  papers rely on Diary/Cable/Memo alone and the sample was archival. Was the TODO below.
 - **TODO (owner 2026-12-11) [HIGH · cost/time] Archival citations are not web-searched and
   Grok-verified.** Cross-Channel Attack's bibliography_resolve ran 11.3 h and resolved 0 of 1,479:
   CCS/JCS/COSSAC/SHAEF papers are archival documents, not online, yet each was searched through
@@ -557,7 +578,10 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   caller asked for a one-word verdict; (3) footnote cross-references ("See above, Ch. IX, n. 31",
   "ROUNDUP Plan cited n. 18") are kept as narrative notes but should link to the note they point
   to (provenance); (4) `ecs_entrypoint._get_openserp_alb_dns` repeats
-  `openserp_client._get_task_url` (DRY: use the client's).
+  `openserp_client._get_task_url` (DRY: use the client's); (5) some bibliography records whose text
+  is narrative ("General Montgomery came to this post with a brilliant record...") count as
+  citations through their structured fields (citation.title etc.): check what put those fields
+  there. The routing part of this TODO is DONE (above).
 - **DONE (owner 2026-12-11) Archival citations are no longer moved out as narrative notes; a
   replaced OpenSERP task is followed.** `bibliography_resolver._STRUCT_PATTERNS` recognises the
   strategic-planning document series (CCS/JCS/COSSAC/JB/ABC/OPD..., meeting minutes, directives,

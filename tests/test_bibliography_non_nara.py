@@ -180,7 +180,13 @@ def test_unknown_title_feeds_verbatim_not_placeholder_to_sources():
         ),
     ):
         br._search_in_order(
-            entry, br.BOOK, "Ltr, Cole to OCMH, 1954", "", "Unknown", None, config
+            entry,
+            br.BOOK,
+            "Cole, The Lorraine Campaign, 1950",
+            "",
+            "Unknown",
+            None,
+            config,
         )
 
     # alt_title preferred over the 'Unknown' placeholder
