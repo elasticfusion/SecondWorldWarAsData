@@ -149,9 +149,9 @@ def test_the_wrapper_writes_the_stop_file_under_the_floor(monkeypatch, tmp_path)
     monkeypatch.setattr(ee, "observe", lambda s, e, **k: said.append((e, k)))
     stop = tmp_path / "stop"
     m = ee._start_balance_monitor("phase3_enrich_data.py", stop)
-    m._read = lambda: 49.5
+    m._read = lambda: 24.5
     m.check()
-    assert "$49.50" in stop.read_text() and "$50.00 floor" in stop.read_text()
+    assert "$24.50" in stop.read_text() and "$25.00 floor" in stop.read_text()
     assert "floor_reached" in [e for e, _ in said]
     monkeypatch.setenv(grok_models.FUNDS_STOP_ENV, str(stop))
     with pytest.raises(grok_models.GrokFundsExhausted):
@@ -181,7 +181,7 @@ def test_run_phase_names_the_stop_file_in_the_phase_environment(monkeypatch):
 
 def test_the_example_config_has_the_owners_funding_settings():
     cfg = yaml.safe_load((ROOT / "config.yaml.example").read_text())
-    assert gb.thresholds(cfg) == (50.0, 60.0, 15)
+    assert gb.thresholds(cfg) == (25.0, 50.0, 15)
     assert cfg["cost"]["credit_gating"] is False
 
 

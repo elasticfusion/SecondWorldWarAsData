@@ -66,12 +66,12 @@ def _lambda(answer=None, error=False, raises=None):
 
 
 def test_a_low_balance_is_not_allowed_and_a_good_one_is(table):
-    assert cg.launch_allowed(table, _lambda({"usd": 12.5}), {}) == (False, 12.5, 50.0)
+    assert cg.launch_allowed(table, _lambda({"usd": 12.5}), {}) == (False, 12.5, 25.0)
     table.delete_item(Key={"cache_key": cg.BALANCE_KEY})
     assert cg.launch_allowed(table, _lambda({"usd": 62.31}), {}, now=1e9) == (
         True,
         62.31,
-        50.0,
+        25.0,
     )
 
 

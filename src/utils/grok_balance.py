@@ -1,8 +1,8 @@
 """The live xAI prepaid credit balance and the owner's thresholds (task 1.1c, owner 2026-11-18):
 
-* under ``api.grok.credit_floor_usd`` ($50) when a Grok phase starts: stop before any Grok spend,
+* under ``api.grok.credit_floor_usd`` ($25) when a Grok phase starts: stop before any Grok spend,
   alert, defer the book ``funding`` (it resumes on its own after a top-up);
-* at or under ``api.grok.credit_warn_usd`` ($60) during a run: a warning, repeated every hour
+* at or under ``api.grok.credit_warn_usd`` ($50) during a run: a warning, repeated every hour
   while it lasts; the run continues;
 * under the floor during a run (owner 2026-12-10): the ECS wrapper's monitor tells the phase to
   stop its Grok work (``grok_models.FUNDS_STOP_ENV``) and the book is deferred ``funding``, as at
@@ -50,8 +50,8 @@ PREVIEW_URL = (
     "https://management-api.x.ai/v1/billing/teams/{team}/postpaid/invoice/preview"
 )
 MANAGEMENT_KEY_ENV = "GROK_MANAGEMENT_API_KEY"
-FLOOR_USD = 50.0
-WARN_USD = 60.0  # owner 2026-12-10: warn before the floor stops the work
+FLOOR_USD = 25.0  # owner 2026-12-11 (was 50)
+WARN_USD = 50.0  # owner 2026-12-11: warn before the floor stops the work (was 60)
 CHECK_MINUTES = 15
 _TIMEOUT = (5, 15)  # connect, read
 # a balance outside this many cents ($100k) is not this account's balance (a changed, broken or

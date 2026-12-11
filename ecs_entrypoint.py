@@ -1966,7 +1966,7 @@ def _uses_grok(phase_script: str) -> bool:
 
 def _preflight_balance_check(phase_script: str) -> None:
     """Task 1.1c (owner 2026-11-18): read the LIVE xAI credit balance before any Grok spend.
-    Under the floor ($50): stop, alert, defer ``funding`` (resumes on its own after a top-up).
+    Under the floor ($25): stop, alert, defer ``funding`` (resumes on its own after a top-up).
     Unreadable: stop, do not guess (``config`` is held for the operator; ``connectivity``
     resumes on its own). Other phases: nothing."""
     global _balance_checked
@@ -2043,7 +2043,7 @@ def _funds_stop_file() -> Path:
 
 def _start_balance_monitor(phase_script: str, stop_file: Optional[Path] = None):
     """During a Grok phase, read the xAI balance every ``balance_check_minutes``: a warning every
-    hour while it is at or under ``credit_warn_usd`` ($60), and under ``credit_floor_usd`` ($50)
+    hour while it is at or under ``credit_warn_usd`` ($50), and under ``credit_floor_usd`` ($25)
     the phase's Grok work stops (``stop_file``) and the book is deferred (funding), as at the start
     (owner 2026-12-10). Returns the monitor (``stop()`` it), or None for other phases.
     """

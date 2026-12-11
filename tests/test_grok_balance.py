@@ -116,15 +116,15 @@ def test_no_management_key_is_unreadable_config(monkeypatch):
 
 
 def test_thresholds_default_to_the_owners_and_never_to_zero():
-    assert gb.thresholds({}) == (50.0, 60.0, 15)
-    assert gb.thresholds(None) == (50.0, 60.0, 15)
+    assert gb.thresholds({}) == (25.0, 50.0, 15)
+    assert gb.thresholds(None) == (25.0, 50.0, 15)
     cfg = {"api": {"grok": {"credit_floor_usd": 75, "credit_warn_usd": "90"}}}
     assert gb.thresholds(cfg) == (75.0, 90.0, 15)
     bad = {"api": {"grok": {"credit_floor_usd": 0, "credit_warn_usd": "x"}}}
-    assert gb.thresholds(bad)[:2] == (50.0, 60.0)
+    assert gb.thresholds(bad)[:2] == (25.0, 50.0)
     # a warning at or under the floor would come after the work stopped: the owner's defaults
     inverted = {"api": {"grok": {"credit_floor_usd": 70, "credit_warn_usd": 60}}}
-    assert gb.thresholds(inverted)[:2] == (50.0, 60.0)
+    assert gb.thresholds(inverted)[:2] == (25.0, 50.0)
 
 
 def test_the_held_management_key_is_used_and_not_put_in_the_environment():
@@ -211,12 +211,12 @@ def stopped(monkeypatch):
 def test_a_balance_under_the_floor_stops_the_phase_and_defers_funding(
     monkeypatch, stopped
 ):
-    monkeypatch.setattr(gb, "balance_usd", lambda: 49.99)
+    monkeypatch.setattr(gb, "balance_usd", lambda: 24.99)
     with pytest.raises(SystemExit) as e:
         ee._preflight_balance_check("phase3_enrich_data.py")
     assert e.value.code == 1
     [(event, note, fields)] = stopped["alerts"]
-    assert event == "grok_credits_low" and "$49.99" in note and "$50.00" in note
+    assert event == "grok_credits_low" and "$24.99" in note and "$25.00" in note
     assert "console.x.ai" in note and note.endswith("QUEUED")
     assert stopped["queued"] == ["funding"]  # resumes on its own after a top-up
     assert stopped["freed"] == ["lock", "nat"]  # lock freed at once (D10)
@@ -339,11 +339,11 @@ def test_the_run_monitor_alerts_hourly_per_task(monkeypatch):
     monkeypatch.setattr(ee, "observe_warn_counted", lambda s, e, **k: warned.append(e))
     m = ee._start_balance_monitor("phase3_enrich_data.py")
     assert started == [m]
-    m._read = lambda: 55.0  # under the $60 warning, over the $50 floor
+    m._read = lambda: 45.0  # under the $50 warning, over the $25 floor
     m.check()
     [(event, fields)] = sent
-    assert event == "credits_low" and "$55.00" in fields["note"]
-    assert "$50.00" in fields["note"]  # says where the work stops
+    assert event == "credits_low" and "$45.00" in fields["note"]
+    assert "$25.00" in fields["note"]  # says where the work stops
     assert fields["dedup_key"] == f"t1.{gb.hour_bucket()}"
     m._read = mock.Mock(side_effect=gb.BalanceUnreadable("config", "x"))
     m.check()
