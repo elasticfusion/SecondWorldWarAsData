@@ -1202,7 +1202,7 @@ class BackgroundSync:
                 )
                 self._stop.set()
                 try:
-                    _notify_failure(_current_phase_script, -1)
+                    _notify_failure(_current_phase_script, -1, av_line=False)
                 except (
                     Exception
                 ) as e:  # noqa: BLE001 - the SIGTERM below alerts instead
@@ -2548,6 +2548,7 @@ def run_phase(phase_script: str, extra_args: list) -> None:
     import time as _time
 
     _phase_start = _time.monotonic()
+    _av_snapshot()
     from src.utils import grok_models
 
     funds_stop = _funds_stop_file()
@@ -7105,10 +7106,72 @@ def _stop_openserp_if_running(phase_script: str) -> None:
         logger.warning("Failed to scale OpenSERP to 0: %s", e)
 
 
-def _notify_failure(phase_script: str, returncode: int, next_step: str = "") -> None:
+# the run's AV totals when this phase started (src/utils/av_totals): the phase notice reports the
+# difference - the one AV notification of a run (owner 2026-12-11). None: not taken (or not
+# readable) - the line then gives no counts, never cumulative ones.
+_av_at_start: Dict[str, Optional[Dict[str, int]]] = {"totals": None}
+
+
+def _av_snapshot() -> None:
+    """Remember the AV totals at the start of the phase. Never raises."""
+    from src.utils import av_totals
+
+    try:
+        _av_at_start["totals"] = av_totals.read(_cache_table())
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - no table here: the line gives no counts, said
+        _av_at_start["totals"] = None
+        observe_warn_counted(
+            "av",
+            "run_snapshot_failed",
+            key=(type(e).__name__,),
+            note="the AV totals at the phase start could not be read, so the phase notice's AV "
+            "line gives no counts. Check the task role's DynamoDB read",
+            err=type(e).__name__,
+        )
+
+
+def _av_section() -> str:
+    """The AV line of the phase notice: what the AV passes did since this phase started (all
+    books) and what still waits in unscanned/. "" when nothing happened and nothing waits. A file
+    that keeps waiting is named in every notice until it clears (it needs a person). Never
+    raises."""
+    from src.utils import av_totals
+
+    try:
+        table = _cache_table()
+        line = av_totals.run_line(
+            _av_at_start["totals"],
+            av_totals.read(table),
+            av_totals.waiting(_s3_client(), BUCKET),
+            av_totals.last_errors(table),
+        )
+    except Exception as e:  # noqa: BLE001 - the notice goes out without it, said
+        observe_warn_counted(
+            "av",
+            "run_summary_failed",
+            key=(type(e).__name__,),
+            note="the phase notice has no AV line: check the task role's DynamoDB / S3 reads",
+            err=type(e).__name__,
+        )
+        return ""
+    observe(
+        "av",
+        "run_summary",
+        status=("warn" if line.action else "ok"),
+        line=line.line[:300],
+    )
+    return "" if line.empty else f"\n\n{line.line}"
+
+
+def _notify_failure(
+    phase_script: str, returncode: int, next_step: str = "", av_line: bool = True
+) -> None:
     """Publish the failure notification (the one publisher, publish_alert). Marks the stop
     alerted only when it was delivered, so a failed publish does not suppress a later alert.
     ``next_step``: what happens to the book now (a queue deferral), added to the message.
+    ``av_line``: False on a path that must not wait on S3 / DynamoDB reads (the watchdog).
     """
     phase_name = PHASE_NAMES.get(phase_script, phase_script)
     # one line, bounded (the slug is validated at intake; do not trust it in a message body)
@@ -7118,7 +7181,8 @@ def _notify_failure(phase_script: str, returncode: int, next_step: str = "") -> 
         f"{phase_name} failed with exit code {returncode} for book {book}.\nBucket: {BUCKET}\n\n"
         + (f"{next_step}.\n\n" if next_step else "")
         + "Check logs: aws logs tail "
-        + f"/ecs/{os.environ.get('ENV_NAME', 'dev')}-wwii-pipeline --region {REGION} --since 30m",
+        + f"/ecs/{os.environ.get('ENV_NAME', 'dev')}-wwii-pipeline --region {REGION} --since 30m"
+        + (_av_section() if av_line else ""),
     )
     if sent:
         _mark_stop_alerted()
@@ -7168,6 +7232,7 @@ def _notify_complete(phase_script: str, outcome: str = _OUTCOME_COMPLETE) -> Non
     message = f"{phase_name} completed successfully.\nBucket: {BUCKET}"
     message += _build_results_section()
     message += _build_phase_section(phase_script)
+    message += _av_section()
 
     # the ONE publisher (observe.publish_alert): never raises, says a failure
     if publish_alert(

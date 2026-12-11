@@ -66,6 +66,7 @@ PHASE0_TASK_DEF = os.environ.get("PHASE0_TASK_DEF", f"{ENV_NAME}-wwii-phase0-con
 # either way so the gate state is always visible in logs.
 AV_SCAN_ENABLED = os.environ.get("AV_SCAN_ENABLED", "true").lower() == "true"
 AV_SCAN_TASK_DEF = os.environ.get("AV_SCAN_TASK_DEF", f"{ENV_NAME}-wwii-av-scan")
+AV_SCAN_FAMILY = "av-scan"  # the launch family of the ClamAV task (_launch_ecs_task)
 # Envs where a disabled AV gate is permissible (local iteration only). Anything
 # else (staging/prod/etc.) MUST have the gate on.
 _AV_PERMISSIVE_ENVS = {"dev", "local", "test"}
@@ -79,7 +80,7 @@ def _enforce_av_gate_policy() -> None:
         observe(
             "av",
             "gate_enabled",
-            status="warn",
+            status="ok",  # a state, not a problem (owner rule: no benign warnings)
             env=ENV_NAME,
             note=(
                 "untrusted binaries will be ClamAV-scanned before any parser touches"
@@ -2234,6 +2235,21 @@ def _start_av_drain(reason: str) -> None:
         )
 
 
+def _add_av_totals(out, gate: bool = False) -> None:
+    """Add one AV pass's once-per-file counts (promoted, infected) to the run's AV totals (the
+    phase notice reports them, src/utils/av_totals). ``gate``: the upload gate moves nothing it
+    clears (and its clean list holds the batch's text files) and a retried batch is scanned
+    again, so only its infected files - moved to quarantine/, never seen twice - are added.
+    Never raises."""
+    from src.utils import av_totals
+
+    if hasattr(out, "totals"):
+        counts = out.totals()
+        if gate:
+            counts = {"infected": counts.get("infected", 0)}
+        av_totals.add(dynamo, counts)
+
+
 def _say_drain_left(out, where: str = "phase_drain", held: str = "") -> None:
     """What an AV pass left unpromoted, by cause: clean files whose promotion FAILED (a role / S3
     problem: the move alert names the error) apart from files the scanner gave NO verdict for (a
@@ -2242,10 +2258,16 @@ def _say_drain_left(out, where: str = "phase_drain", held: str = "") -> None:
     no-verdict note."""
     failed = len(getattr(out, "promote_failed_keys", None) or [])
     no_verdict = len(out.unscanned_keys) - failed
+    # owner 2026-12-11: a drain's leftovers are logged, not alerted per pass - they stay in
+    # unscanned/, so the phase notice counts them and the stuck backstop alerts a lasting one. The
+    # GATE's leftovers sit at their own key, outside unscanned/, and are dropped from this batch:
+    # nothing else would ever say so, so the gate still alerts.
+    escalate = where == "gate"
     if failed:
         observe_error(
             "av",
             f"{where}_promote_failed",
+            escalate=escalate,
             count=failed,
             note="the scanner CLEARED these binaries but moving them to their production key "
             "failed, so they stay unpromoted and are rescanned every pass. The "
@@ -2256,6 +2278,7 @@ def _say_drain_left(out, where: str = "phase_drain", held: str = "") -> None:
         observe_error(
             "av",
             f"{where}_unscanned",
+            escalate=escalate,
             count=no_verdict,
             note=held
             or "the scanner gave no verdict for these staged binaries, so they were NOT "
@@ -2272,20 +2295,36 @@ def _run_av_drain(context) -> dict:
 
     remaining = context.get_remaining_time_in_millis() / 1000 if context else 900.0
     deadline = time.monotonic() + max(0.0, remaining - _AV_CHUNK_BUDGET_S)
+    from src.utils import av_totals
+
     try:
-        out = drain_unscanned(s3, BUCKET, _make_av_scanner(), deadline=deadline)
-    except Exception as e:  # noqa: BLE001 - said; the scheduled check drains again
-        observe(
-            "av",
-            "phase_drain_failed",
-            status="warn",
-            reason=type(e).__name__,
-            note=(
-                "the staged binaries wait for the next drain. Check the ClamAV task "
-                "(AvScanTaskDef) logs"
-            ),
-        )
-        return {"action": "av_drain", "ok": False}
+        try:
+            out = drain_unscanned(s3, BUCKET, _make_av_scanner(), deadline=deadline)
+        except Exception as e:  # noqa: BLE001 - said; the scheduled check drains again
+            observe(
+                "av",
+                "phase_drain_failed",
+                status="warn",
+                reason=type(e).__name__,
+                note=(
+                    "the staged binaries wait for the next drain. Check the ClamAV task "
+                    "(AvScanTaskDef) logs"
+                ),
+            )
+            # an earlier drain's move errors are no longer what is true now
+            av_totals.set_last_errors(dynamo, {})
+            return {"action": "av_drain", "ok": False}
+        return _after_av_drain(out)
+    finally:
+        # the backstop runs whatever the drain did - a drain that fails every time is exactly
+        # when files pile up in unscanned/ (review 2026-12-11)
+        av_totals.alert_if_stuck(dynamo, s3, BUCKET)
+
+
+def _after_av_drain(out) -> dict:
+    """Log, count and continue one finished drain (``_run_av_drain``)."""
+    from src.utils import av_totals
+
     observe(
         "av",
         "phase_drain",
@@ -2296,6 +2335,8 @@ def _run_av_drain(context) -> dict:
         more=out.more,
     )
     _say_drain_left(out)
+    _add_av_totals(out)
+    av_totals.set_last_errors(dynamo, getattr(out, "move_errors", None) or {})
     if out.more and (out.clean_keys or out.quarantined_keys):
         _start_av_drain("continue")  # only while it progresses: never a loop of no-ops
     return {"action": "av_drain", "ok": True, "more": out.more}
@@ -2753,6 +2794,7 @@ def _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries):
             len(binaries),
             len(outcome.unscanned_keys),
         )
+    _add_av_totals(outcome, gate=True)
     _say_drain_left(
         outcome,
         where="gate",
@@ -3392,7 +3434,7 @@ def _run_av_scan(task_def, source, extra_env) -> None:
     _fire_nat_warmup("av-scan")
     # nothing ever holds this key: only the launch-failure path deletes it
     lock_key = f"lock#av-scan#{uuid.uuid4().hex}"
-    _launch_ecs_task(task_def, source, "", extra_env, lock_key, "av-scan")
+    _launch_ecs_task(task_def, source, "", extra_env, lock_key, AV_SCAN_FAMILY)
 
 
 def _fire_nat_warmup(family: str) -> None:
@@ -3511,8 +3553,12 @@ def _launch_ecs_task(
         logger.error("run_task failed for %s (%s) — releasing lock", lock_key, e)
         _release_launch_lock(lock_key, launch_token, book_name)
         raise
-    # Notify operator that a task was launched
-    _notify_launch(family, book_name, source)
+    # Notify operator that a task was launched - not for an AV scan: it is launched every drain
+    # while files wait, and its outcome is a total in the run's notice (owner 2026-12-11)
+    if family != AV_SCAN_FAMILY:
+        _notify_launch(family, book_name, source)
+    else:
+        observe("av", "scan_launched", status="ok", family=family, source=source)
 
 
 class NoPlacement(RuntimeError):

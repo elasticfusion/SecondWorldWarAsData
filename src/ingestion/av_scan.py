@@ -109,6 +109,9 @@ class AvOutcome:
     more: bool = False  # a drain stopped at its deadline with keys left (drain again)
     clean_keys: list[str] = field(default_factory=list)
     quarantined_keys: list[str] = field(default_factory=list)  # INFECTED only
+    # the part of quarantined_keys still in unscanned/ (its move or delete failed): the next
+    # drain finds it again, so the run's totals count it only once it is really handled
+    infected_retry_keys: list[str] = field(default_factory=list)
     # No verdict (scanner error / promote failed): the file was NOT cleared. Staged keys stay in
     # unscanned/ and the next drain retries; never promoted (fail-closed).
     unscanned_keys: list[str] = field(default_factory=list)
@@ -116,6 +119,31 @@ class AvOutcome:
     # problem, not a scanner one): said apart so the alert points at the right cause
     promote_failed_keys: list[str] = field(default_factory=list)
     results: list[ScanResult] = field(default_factory=list)
+
+    # S3 error code -> failed moves in this pass (the run's AV line names them)
+    move_errors: Dict[str, int] = field(default_factory=dict)
+
+    def merge(self, other: "AvOutcome") -> None:
+        """Add one chunk's outcome to this aggregate (the drain)."""
+        self.results.extend(other.results)
+        self.clean_keys.extend(other.clean_keys)
+        self.quarantined_keys.extend(other.quarantined_keys)
+        self.infected_retry_keys.extend(other.infected_retry_keys)
+        self.unscanned_keys.extend(other.unscanned_keys)
+        self.promote_failed_keys.extend(other.promote_failed_keys)
+        for code, n in other.move_errors.items():
+            self.move_errors[code] = self.move_errors.get(code, 0) + n
+
+    def totals(self) -> Dict[str, int]:
+        """This pass's counts for the run's AV totals (src/utils/av_totals.FIELDS): only what
+        happens ONCE per file - cleared and infected. A file that stays in unscanned/ is rescanned
+        every drain, so it is read from unscanned/ when the run ends, never summed per pass; an
+        infected file whose move or delete failed is counted on the pass that finally handles it.
+        """
+        return {
+            "promoted": len(self.clean_keys),
+            "infected": len(self.quarantined_keys) - len(self.infected_retry_keys),
+        }
 
     @property
     def all_clear(self) -> bool:
@@ -292,6 +320,8 @@ def _move_object(
     reason: str = "",
     sleep=None,
     retry_hint: str = "the next drain retries.",
+    alert: bool = False,
+    errors: "Dict[str, int] | None" = None,
 ) -> bool:
     """Move ``src`` to ``dest`` in the bucket: verified copy, THEN delete the original (a failed
     copy never loses the file). Each step is retried (3 attempts, backoff). Returns True when the
@@ -320,9 +350,16 @@ def _move_object(
         from src.utils.aws_clients import s3_error_code
 
         code = s3_error_code(e) or type(e).__name__
+        if errors is not None:
+            errors[code] = errors.get(code, 0) + 1
+        quarantine = dest.startswith("quarantine/")
         observe_error(
             "av",
             "quarantine_move_failed",
+            # owner 2026-12-11: AV notices are a total at the end of a run. ``alert`` (the
+            # caller's decision): an infected file's quarantine, or an upload the gate could not
+            # quarantine (it stays at its key, outside unscanned/, where no backstop sees it)
+            escalate=alert,
             note=(
                 f"{step} of {src} to {dest} failed after {_MOVE_ATTEMPTS} attempts ({code}); the "
                 f"file is still at {src} and was NOT moved (reason: {reason or 'n/a'}). Check the "
@@ -333,7 +370,7 @@ def _move_object(
             key=src,
             dest=dest,
             step=step,
-            move=("quarantine" if dest.startswith("quarantine/") else "promote"),
+            move=("quarantine" if quarantine else "promote"),
             error=code,
         )
         return False
@@ -347,7 +384,14 @@ _LEGACY_RETRY_HINT = (
 
 
 def _quarantine(
-    s3_client, bucket: str, key: str, *, reason: str, region: str, sleep=None
+    s3_client,
+    bucket: str,
+    key: str,
+    *,
+    reason: str,
+    region: str,
+    sleep=None,
+    errors: "Dict[str, int] | None" = None,
 ) -> bool:
     """Move (copy + delete) an infected/unscannable file to quarantine/ and
     reject-to-review + alert. Returns False when the move failed: the file is still at ``key``,
@@ -362,6 +406,8 @@ def _quarantine(
         reason=reason,
         sleep=sleep,
         retry_hint=_LEGACY_RETRY_HINT,
+        alert=True,  # the upload stays at its key: nothing retries it, no backstop sees it
+        errors=errors,
     )
     if not moved:
         return False
@@ -438,7 +484,9 @@ def _emit_av_summary(outcome: AvOutcome) -> None:
         pass
 
 
-def _scan_binaries_failclosed(scanner: Scanner, bucket: str, binaries: list) -> list:
+def _scan_binaries_failclosed(
+    scanner: Scanner, bucket: str, binaries: list, *, alert: bool = True
+) -> list:
     """Scan the binaries; fail closed (Verdict.ERROR) if the scanner raises AND for any binary
     the scanner did not report on. Preserves the fail-closed security contract exactly.
     """
@@ -451,6 +499,10 @@ def _scan_binaries_failclosed(scanner: Scanner, bucket: str, binaries: list) -> 
         observe_error(
             "av",
             "scanner_error",
+            # the upload gate alerts at once (its unscannable uploads are quarantined, outside
+            # unscanned/: no backstop sees them); the drain's files wait in unscanned/ (the
+            # stuck-files backstop and the run's AV line say it) - owner 2026-12-11
+            escalate=alert,
             binaries=len(binaries),
             detail=str(e)[:120],
             action="fail_closed_all",
@@ -530,7 +582,17 @@ def _quarantine_and_freeze(r, outcome, s3_client, bucket: str, region: str) -> N
         if r.verdict is Verdict.INFECTED
         else ""
     )
-    _quarantine(s3_client, bucket, r.key, reason=reason, region=region)
+    moved = _quarantine(
+        s3_client,
+        bucket,
+        r.key,
+        reason=reason,
+        region=region,
+        errors=outcome.move_errors,
+    )
+    if r.verdict is Verdict.INFECTED and not moved:
+        # still at its key: a retried batch finds it again, so the totals wait for the move
+        outcome.infected_retry_keys.append(r.key)
     if r.verdict is Verdict.INFECTED:
         freeze_submitter(
             s3_client,
@@ -673,12 +735,20 @@ def _ensure_prefix(s3_client, bucket: str, dest_key: str) -> bool:
         return False
 
 
-def _move_key(s3_client, bucket: str, src: str, dest: str, *, sleep=None) -> bool:
+def _move_key(
+    s3_client,
+    bucket: str,
+    src: str,
+    dest: str,
+    *,
+    sleep=None,
+    errors: "Dict[str, int] | None" = None,
+) -> bool:
     """Copy-then-delete move (never loses the file on a failed copy). Validates dest prefix first.
     Returns True on success."""
     if not _ensure_prefix(s3_client, bucket, dest):
         return False
-    return _move_object(s3_client, bucket, src, dest, sleep=sleep)
+    return _move_object(s3_client, bucket, src, dest, sleep=sleep, errors=errors)
 
 
 INFECTED_MARKERS = "av-scan/infected/"
@@ -727,6 +797,8 @@ def _delete_infected(r, outcome, s3_client, bucket: str, prod: str) -> None:
             "the role's s3:DeleteObject on unscanned/",
         )
     outcome.quarantined_keys.append(r.key)
+    if not deleted:
+        outcome.infected_retry_keys.append(r.key)
     observe_error(
         "av",
         "verdict",
@@ -818,7 +890,7 @@ def _disposition_staged(r, outcome, s3_client, bucket: str, region: str) -> None
 
     prod = _prod_path(r.key)
     if r.verdict is Verdict.CLEAN:
-        if _move_key(s3_client, bucket, r.key, prod):
+        if _move_key(s3_client, bucket, r.key, prod, errors=outcome.move_errors):
             outcome.clean_keys.append(prod)
             observe(
                 "av",
@@ -884,6 +956,7 @@ def _move_infected(s3_client, bucket: str, src: str, dest: str, signature: str) 
         src,
         dest,
         reason=f"INFECTED ({signature}): still in unscanned/, never processed or promoted",
+        alert=True,  # a security event: alerted at once
         retry_hint="the next drain retries; until it succeeds the file stays blocked in "
         "unscanned/. Delete it by hand if the move keeps failing.",
     )
@@ -910,6 +983,7 @@ def _infected(r, outcome, s3_client, bucket: str, region: str, prod: str) -> Non
         # skips a key it already recorded) so a move that keeps failing cannot leave the sender
         # of an infected file unfrozen.
         outcome.quarantined_keys.append(r.key)
+        outcome.infected_retry_keys.append(r.key)
         freeze_submitter(
             s3_client,
             bucket,
@@ -982,7 +1056,7 @@ def scan_staged_binaries(
     outcome = AvOutcome(scanned=bool(keys))
     if not keys:
         return outcome
-    results = _scan_binaries_failclosed(scanner, bucket, keys)
+    results = _scan_binaries_failclosed(scanner, bucket, keys, alert=False)
     outcome.results = results
     for r in results:
         _disposition_staged(r, outcome, s3_client, bucket, region)
@@ -995,6 +1069,13 @@ _DRAIN_LOCK_KEY = UNSCANNED_PREFIX + ".scan-lock"
 _DRAIN_LOCK_TTL = 1800  # 30 min — a crashed drainer's lock is reclaimable after this
 
 
+def is_staged_key(key: str) -> bool:
+    """A key of the unscanned/ zone that is a staged file (not the drain lock, not a .keep marker):
+    what the drain scans and what the run's AV line counts as waiting (src/utils/av_totals).
+    """
+    return key != _DRAIN_LOCK_KEY and not key.endswith("/.keep")
+
+
 def _list_unscanned_keys(s3_client, bucket: str) -> list:
     """Paginated list of the unscanned/ staging zone (excludes the lock marker + .keep prefixes)."""
     keys = []
@@ -1004,9 +1085,8 @@ def _list_unscanned_keys(s3_client, bucket: str) -> list:
         ):
             for obj in page.get("Contents", []) or []:
                 k = obj["Key"]
-                if k == _DRAIN_LOCK_KEY or k.endswith("/.keep"):
-                    continue
-                keys.append(k)
+                if is_staged_key(k):
+                    keys.append(k)
     except Exception as e:  # noqa: BLE001 - a list failure yields an empty drain, loud
         observe(
             "av",
@@ -1051,6 +1131,7 @@ def _lock_error(e: BaseException, step: str) -> None:
     observe_error(
         "av",
         "drain_lock_failed",
+        escalate=False,  # the files wait in unscanned/: the stuck-files backstop alerts
         step=step,
         err=type(e).__name__,
         note="the drain lock could not be taken, so this drain was skipped (the staged files "
@@ -1185,6 +1266,7 @@ def _alert_no_verdict(chunk_keys: int, left: int) -> None:
     observe_error(
         "av",
         "drain_no_verdict",
+        escalate=False,  # counted (no verdict) in the run's AV totals; the stuck backstop alerts
         keys=chunk_keys,
         left=left,
         note="the ClamAV task returned no verdict (clean or infected) for a whole "
@@ -1248,11 +1330,7 @@ def drain_unscanned(
                 break
             chunk = keys[i : i + step]
             out = scan_staged_binaries(s3_client, bucket, chunk, scanner, region=region)
-            agg.results.extend(out.results)
-            agg.clean_keys.extend(out.clean_keys)
-            agg.quarantined_keys.extend(out.quarantined_keys)
-            agg.unscanned_keys.extend(out.unscanned_keys)
-            agg.promote_failed_keys.extend(out.promote_failed_keys)
+            agg.merge(out)
             if out.results and not _chunk_decided(out):
                 # (a chunk with NO results had every key refused by the traversal check before
                 # any scan ran: ClamAV was never asked, so it is not "no verdict": go on)
