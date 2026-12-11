@@ -600,7 +600,45 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   5. **Licence and citation.** US Government work; cite as the registry asks ("National Archives
      Catalog was accessed on DATE from https://registry.opendata.aws/nara-national-archives-catalog").
   Outcome: a decision (dataset-first search with the API for single reads, or API only), recorded
-  here, before the record-group cascade and the NARA counter are built.
+  here, before the record-group cascade and the NARA counter are built. **Owner direction
+  (2026-12-11): local search first, the NARA API as the last resort** - (1) the cascade runs over
+  the local index (free, no cap); (2) the API is searched only for a citation the local index
+  cannot find (a description newer than the snapshot), counted by the NARA counter; (3) one API
+  read of a local find when it is approved or shown, to confirm its current state. **Update
+  frequency (checked 2026-12-11):** the registry says "Biannual"; in practice irregular and per
+  record group - authority exports 2020-11, 2021-08, 2022-01, 2022-07, 2024-03, 2024-09, 2025-04
+  (a 20-month gap 2022-07 to 2024-03); current RG 407 files written 2026-04-09, RG 218 2026-09-28.
+  So: store each find's group snapshot date (the file's date) with its naId, and refresh the local
+  index per group only when that group's files change. **Size (checked 2026-12-11):** current
+  descriptions by record group 857.7 GiB + by collection 26.3 GiB + authority records 223 MiB
+  (~884 GiB uncompressed JSONL; NARA's "261 GB" is older); the 14 groups our citations map to are
+  ~78 GB (RG 242 41 GB, RG 59 17 GB, RG 407 12 GB, RG 38 4 GB, RG 165 1.7 GB, the rest under 1 GB
+  each). **Owner design (2026-12-11): Athena + DuckDB.** Athena (in us-east-1, reading NARA's
+  us-east-2 bucket cross-region - owner: "just eat the cross-region costs", ~$0.02/GB, ~$1.50 a
+  full rebuild + ~$0.40 of scan; possibly waived for a sponsored dataset) builds a slim Parquet
+  index of the WWII groups (naId, title, level, ancestors' titles, dates, record group, location,
+  digital-object count) into OUR bucket in us-east-1, per changed group; DuckDB queries it inside
+  the Phase 3 task (from S3 or a local copy; full-text search with BM25 ranking over title +
+  ancestors), deterministic, no Grok, no API call. Alternative to weigh: DuckDB alone for the
+  build too (`read_json` over httpfs -> Parquet on Fargate): one tool, slower single-node build.
+  Check: Athena cross-region reads, transfer cost, BM25 recall on green-book shorthand vs the API
+  on the same citations.
+- **TODO (owner 2026-12-11) [MED · RAG] Investigate S3 + DuckDB as the store for RAG / search.**
+  Owner: "investigate using S3 plus DuckDB as a RAG." The recorded architecture decision (steering
+  architecture-decisions: Storage) is PostgreSQL + pgvector on Aurora Serverless v2 (scale to zero,
+  ~15 s cold start), with live search in Phase 2 behind API Gateway. Investigate the alternative:
+  embeddings and the structured records as Parquet in S3, queried by DuckDB (its VSS extension:
+  HNSW vector index; FTS: BM25; plain SQL for the entity / date / unit filters, e.g. "what
+  happened on 24 October 1944") from a Lambda or Fargate task. Compare on: (1) cost at our scale
+  (no database to run or resume; S3 storage + Lambda time) against Aurora's storage + ACU-seconds;
+  (2) latency (DuckDB in a warm Lambda reading Parquet / a downloaded index, vs Aurora's resume);
+  (3) the incremental-ingest rule (new items only, re-embed only changed content: how a Parquet
+  index is appended and an HNSW index rebuilt); (4) concurrency and freshness for the paid API
+  tier; (5) one engine shared with the NARA local index (Athena + DuckDB, the TODO above) - DRY;
+  (6) provenance: every hit resolves to its EventID / Sub-eventID and citation, as today. Outcome:
+  keep the recorded decision or change it (a decision for the owner, recorded in the steering
+  file). Not blocking: the project's current focus is ingestion and data quality; RAG is built
+  against the complete, schema-stable corpus.
 - **TODO (owner 2026-12-11) [HIGH · cost/availability] Count NARA catalog requests per month,
   against a configured limit.** NARA allows 10,000 queries per month per API key (default tier;
   higher tiers 150,000 / 500,000 / 1,500,000 on request to Catalog_API@nara.gov); over it the key is
