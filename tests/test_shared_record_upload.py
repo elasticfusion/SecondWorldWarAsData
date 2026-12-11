@@ -712,3 +712,105 @@ def test_a_lock_without_an_expiry_is_taken_over_and_a_bad_wait_setting_is_ignore
             table.get_item(Key={"cache_key": f"reclock#{KEY}"})["Item"]["owner"]
             != "odd"
         )
+
+
+# --- list records (owner 2026-12-10: bibliography/review_queue.json was held, never merged) ---
+
+
+def test_rows_both_tasks_added_are_kept_in_order():
+    base = [{"q": 1}]
+    assert sru.merge_rows(base, [{"q": 1}, {"q": 2}], [{"q": 1}, {"q": 3}]) == [
+        {"q": 1},
+        {"q": 2},
+        {"q": 3},
+    ]
+
+
+def test_a_row_this_task_removed_goes_and_one_another_task_removed_stays_gone():
+    base = [{"q": 1}, {"q": 2}]
+    stored = [{"q": 1}]  # another task disposed of q2
+    ours = [{"q": 2}, {"q": 3}]  # this task disposed of q1 and added q3
+    assert sru.merge_rows(base, stored, ours) == [{"q": 3}]
+
+
+def test_with_no_base_the_rows_are_unioned_and_none_repeated():
+    assert sru.merge_rows(None, [{"q": 1}], [{"q": 1}, {"q": 2}, {"q": 2}]) == [
+        {"q": 1},
+        {"q": 2},
+    ]
+
+
+def test_a_list_record_two_tasks_appended_to_is_merged_not_held(aws, tmp_path, caplog):
+    s3, table = aws
+    key = "output/bibliography/review_queue.json"
+    s3.put_object(Bucket=BUCKET, Key=key, Body=json.dumps([{"q": 1}]).encode())
+    tasks = []
+    for name, row in (("a", {"q": 2}), ("b", {"q": 3})):
+        f = tmp_path / name / "review_queue.json"
+        f.parent.mkdir(parents=True)
+        raw = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+        sru.snapshot_base(tmp_path / name / ".bases", key, raw)
+        etags = {key: s3.head_object(Bucket=BUCKET, Key=key)["ETag"]}
+        f.write_text(json.dumps(json.loads(raw) + [row]))
+        tasks.append((f, etags, tmp_path / name / ".bases"))
+    results = [
+        sru.upload_record(s3, BUCKET, table, f, key, etags, base)
+        for f, etags, base in tasks
+    ]
+    assert results == ["uploaded", "merged"]
+    stored = json.loads(s3.get_object(Bucket=BUCKET, Key=key)["Body"].read())
+    assert stored == [{"q": 1}, {"q": 2}, {"q": 3}]
+    assert _held(s3) == [] and "not_mergeable" not in caplog.text
+    assert "record_lock.rows_merged status=ok" in caplog.text
+
+
+def _list_upload(s3, table, tmp_path, key, stored, ours, base=True):
+    s3.put_object(Bucket=BUCKET, Key=key, Body=json.dumps(stored).encode())
+    f = tmp_path / "t" / key.rsplit("/", 1)[1]
+    f.parent.mkdir(parents=True, exist_ok=True)
+    bases = tmp_path / "t" / ".bases"
+    if base:
+        sru.snapshot_base(bases, key, json.dumps(stored).encode())
+    f.write_text(json.dumps(ours) if not isinstance(ours, str) else ours)
+    # no ETag: as if another task wrote the stored copy since this one downloaded it
+    return sru.upload_record(s3, BUCKET, table, f, key, {}, bases)
+
+
+def test_a_list_this_task_did_not_change_stores_nothing(aws, tmp_path):
+    s3, table = aws
+    key = "output/bibliography/review_queue.json"
+    assert _list_upload(s3, table, tmp_path, key, [{"q": 1}], [{"q": 1}]) == "unchanged"
+
+
+def test_a_list_against_an_object_is_still_held(aws, tmp_path, caplog):
+    s3, table = aws
+    key = "output/bibliography/review_queue.json"
+    assert _list_upload(s3, table, tmp_path, key, {"q": 1}, [{"q": 2}]) == "quarantined"
+    assert "record_lock.not_mergeable status=error" in caplog.text
+
+
+def test_a_row_too_deep_to_compare_is_held_not_raised(
+    aws, tmp_path, monkeypatch, caplog
+):
+    s3, table = aws
+    key = "output/bibliography/review_queue.json"
+
+    def too_deep(*a, **k):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(sru, "merge_rows", too_deep)
+    assert (
+        _list_upload(s3, table, tmp_path, key, [{"q": 1}], [{"q": 2}]) == "quarantined"
+    )
+    assert "record_lock.not_mergeable status=error" in caplog.text
+
+
+def test_a_list_merged_with_no_base_says_so(aws, tmp_path, caplog):
+    s3, table = aws
+    key = "output/bibliography/review_queue.json"
+    out = _list_upload(s3, table, tmp_path, key, [{"q": 1}], [{"q": 2}], base=False)
+    assert out == "merged" and "record_lock.rows_no_base status=warn" in caplog.text
+    assert json.loads(s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()) == [
+        {"q": 1},
+        {"q": 2},
+    ]

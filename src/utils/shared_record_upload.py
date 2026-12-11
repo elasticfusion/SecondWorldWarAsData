@@ -161,8 +161,8 @@ def _load_pair(
     if ours is None or stored is None:
         raise NotMergeable(
             "not_mergeable",
-            "the stored or the local copy of a shared record is not a JSON object (or both are "
-            "too big to merge), so they were not merged; the stored copy was kept and the local "
+            "the stored or the local copy of a shared record is not a JSON object (and not both "
+            "lists), or both are too big to merge, so they were not merged; the stored copy was kept and the local "
             f"one is held under {QUARANTINE_PREFIX}. Check the held copy and merge it by hand",
         )
     return stored, ours
@@ -190,12 +190,92 @@ def _merge_or_refuse(
         ) from e
 
 
+def _rows_of(raw: bytes) -> Optional[list]:
+    """The JSON list in ``raw``, or None (not JSON, not a list, or nested too deep)."""
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, list) else None
+
+
+def _row_key(row: Any) -> str:
+    return json.dumps(row, sort_keys=True, ensure_ascii=False)
+
+
+def merge_rows(base: Optional[list], stored: list, ours: list) -> list:
+    """Three-way merge of a shared LIST record (an append-only sink such as
+    ``bibliography/review_queue.json``, owner 2026-12-10), a row being its whole JSON value: the
+    stored rows in their order, less those THIS task removed (in the base, not in ours), then the
+    rows this task added (in ours, not in the base) that are not already stored. A row another task
+    removed is not brought back. With no base, nothing counts as removed and every row of ours that
+    is not stored is added. Rows are compared by value: removing a row removes every stored row
+    equal to it (an identical row another task added since is removed too), and a row repeated
+    only in the base is not a removal (the base is compared as a set)."""
+    base_keys = {_row_key(r) for r in base} if base is not None else set()
+    ours_keys = {_row_key(r) for r in ours}
+    removed = base_keys - ours_keys
+    merged = [r for r in stored if _row_key(r) not in removed]
+    seen = {_row_key(r) for r in merged}
+    for r in ours:
+        k = _row_key(r)
+        if k not in seen and k not in base_keys:
+            merged.append(r)
+            seen.add(k)
+    return merged
+
+
+def _merged_rows_body(
+    stored_raw: bytes, ours_raw: bytes, base_file: Path
+) -> Optional[bytes]:
+    """``merge_rows`` as JSON bytes when BOTH copies are lists (b"" when the stored copy already
+    holds everything), else None (not a list record: the object merge decides)."""
+    base_size = base_file.stat().st_size if base_file.exists() else 0
+    if len(stored_raw) + len(ours_raw) + base_size > MAX_MERGE_BYTES:
+        return None  # the object path holds it (too big to merge), alerted
+    stored, ours = _rows_of(stored_raw), _rows_of(ours_raw)
+    if stored is None or ours is None:
+        return None
+    base = _rows_of(base_file.read_bytes()) if base_size else None
+    if base is None:
+        observe_warn_counted(
+            "record_lock",
+            "rows_no_base",
+            key=(base_file.name,),
+            note="a shared list record was merged with no base copy (the one this task "
+            "downloaded), so rows this task removed are kept: if they pile up, check that the "
+            "download snapshots a base for this key (ecs_entrypoint _note_download)",
+            record=base_file.name,
+        )
+    try:
+        merged = merge_rows(base, stored, ours)
+        body = json.dumps(merged, indent=2, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        return (
+            None  # a row that cannot be compared (too deep): the object path holds it
+        )
+    observe(
+        "record_lock",
+        "rows_merged",
+        status="ok",
+        stored=len(stored),
+        ours=len(ours),
+        merged=len(merged),
+        base=("none" if base is None else len(base)),
+    )
+    return b"" if merged == stored else body
+
+
 def _merged_body(
     s3: Any, bucket: str, key: str, ours_raw: bytes, base_root: Path
 ) -> bytes:
     """The three-way merge as JSON bytes: b"" when the stored copy already holds everything.
-    Raises ``NotMergeable`` when the copies must not be merged."""
+    A list record is merged row by row (``merge_rows``). Raises ``NotMergeable`` when the copies
+    must not be merged."""
     stored_raw = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    rows = _merged_rows_body(stored_raw, ours_raw, base_path(base_root, key))
+    if rows is not None:
+        return rows
     stored, ours = _load_pair(stored_raw, ours_raw)
     _check_same_entity(stored, ours)
     base_file = base_path(base_root, key)
