@@ -46,27 +46,33 @@ def test_at_most_the_configured_links_per_page():
     assert len(fl.candidates(PAGE, html, cfg)) == 3
 
 
-def _read_time(page: str) -> float:
+@pytest.mark.parametrize("unit", ["<a href='/x'>", "<a "])
+def test_a_hostile_page_is_read_in_bounded_time(unit):
+    """The work is bounded by the page cap (followed_links._MAX_HTML_CHARS), not by the page: a
+    hostile page far over the cap is read in about the time of one at the cap (~0.25 s locally;
+    the 5 s bound leaves 20x for parallel test workers - a fixed 3 s limit, then a timing ratio of
+    millisecond runs, failed under -n 4 / -n 8)."""
     import time
 
-    best = float("inf")
-    for _ in range(
-        5
-    ):  # best of five: parallel workers add noise (GC, CPU), never remove it
-        t = time.perf_counter()
-        fl.candidates(PAGE, page, {})
-        best = min(best, time.perf_counter() - t)
-    return best
+    page = unit * (3 * fl._MAX_HTML_CHARS // len(unit))  # 3x the cap
+    t = time.perf_counter()
+    fl.candidates(PAGE, page, {})
+    assert time.perf_counter() - t < 5
 
 
-@pytest.mark.parametrize("unit, n", [("<a href='/x'>", 200_000), ("<a ", 300_000)])
-def test_a_hostile_page_is_read_in_bounded_time(unit, n):
-    """Linear, not quadratic: 4x the page takes at most ~4x as long (quadratic would be 16x; the
-    8x bound leaves room for parallel test workers sharing the CPU - a fixed 3 s limit failed at
-    3.3 s on CI's 4 workers), and the full page stays far from a stall."""
-    t_quarter, t_full = _read_time(unit * (n // 4)), _read_time(unit * n)
-    assert t_full < 15
-    assert t_full < 8 * max(t_quarter, 0.01)
+def test_a_page_over_the_cap_is_cut_to_it(monkeypatch):
+    fed = []
+    import html.parser as hp
+
+    real_feed = hp.HTMLParser.feed
+
+    def feed(self, data):
+        fed.append(len(data))
+        return real_feed(self, data)
+
+    monkeypatch.setattr(hp.HTMLParser, "feed", feed)
+    fl.candidates(PAGE, "x" * (fl._MAX_HTML_CHARS + 10), {})
+    assert fed and max(fed) <= fl._MAX_HTML_CHARS
 
 
 @pytest.fixture
