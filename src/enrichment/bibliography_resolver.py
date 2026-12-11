@@ -36,7 +36,7 @@ from src.extraction.bibliography import citation_key
 from src.grok_client import BatchModeCollecting
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
-from src.utils import find_queue
+from src.utils import find_queue, openserp_client
 from src.utils.observe import (  # noqa: E402
     observe_error,
     observe_warn,
@@ -122,7 +122,28 @@ _STRUCT_PATTERNS = (
     r"\b(?:Ltr|Memo|Interv|Rpt|Jnl|Diary|Telecon|Telg|Msg|Cbl|Cable|Opns?|Per\s+Rpt|"
     r"AAR|FO|GO|SO|TWX|Ltr\s+of\s+Instrs?)\b",
     # unit + number designation (e.g. "VII Corps Opns Memo 101", "5th Armd Div G-2")
-    r"\b(?:Corps|Div|Army|Gp|Regt|Bn|Co)\b.*\b(?:G-?\d|S-?\d|Memo|Rpt|Order|file)\b",
+    # bounded gap: an unbounded .* backtracked quadratically on a long footnote (review 2026-12-11)
+    r"\b(?:Corps|Div|Army|Gp|Regt|Bn|Co)\b.{0,200}?\b(?:G-?\d|S-?\d|Memo|Rpt|Order|file)\b",
+    # strategic-planning document series with their number (owner 2026-12-11: 197 of the 472
+    # "not_citation" records of Cross-Channel Attack were these). Each form is tied to what a
+    # citation looks like, so the same letters in prose ("SHAEF 1944 planners", "the OPD 2
+    # officers", "Allied files were captured") are not citations (review 2026-12-11).
+    # CCS 151/2, JCS 438/1, COSSAC (44) 9, OPD 381 - not a 4-digit year
+    r"\b(?:CCS|JCS|COSSAC|JIC|JPS|JSP|CCAC|JWPC|WPD|OPD)[\s-]*\(?\d(?!\d{3}\b)"
+    r"(?=[\d/(),.;)\-]|(?:st|nd|rd|th|d)\b|\s*$|\s+[\d(A-Z])",
+    # British War Cabinet / Chiefs of Staff papers: COS (44) 273 (O), WP (43) 12
+    r"\b(?:COS|WP|JP|JB|CPS|SGS)\s*\(\d{2}\)\s*\d",
+    # short series that also occur in prose: only the ABC-1 / "JB 355," forms
+    r"\b(?:COS|WP|JB|ABC|CPS|SGS|SHAEF)-\d",
+    r"\b(?:JB|ABC|CPS|SGS)\s\d{1,3}(?:/\d+)?(?=\s*[,.;(]|\s*$)",  # 1-3 digits: never a year
+    # an archive's files: OPD files, Hist Div files, 12 A Gp files, Cabinet Office files.
+    r"\b(?:[A-Z][A-Z0-9-]{1,8}|Hist|Div|Gp|Corps|Army|Office|Opns|Sec)\s+files?"
+    r"(?=\s*[,.;]|\s+\w+\s+\d|\s*$)",
+    # minutes, meetings, conferences, directives, German war diaries (KTB)
+    r"\bMins?\b(?=\s*[,.]|\s+of\s+(?:the\s+)?(?:Mtg|Meeting|Conf)|\s+\d)",
+    r"\b(?:Mtg|KTB|KTB's)\b",
+    r"\b(?:Conf|Dirs?)\b(?=\s*[,.]|\s+\d)",
+    r"\bMinutes of (?:a |the )?(?:\w+ )?(?:Meeting|Mtg|Conference)\b",
 )
 # Weak = corroborating, not establishing. A military short date ("12 Sep 44") appears
 # PERVASIVELY in WWII narrative prose, so on its own it is NOT a citation (that caused
@@ -1967,6 +1988,13 @@ def _openserp_transport_failed(reason: str, entry: Optional[Dict]) -> None:
     service_outage.failed("openserp", "archive_search", reason)
     _mark_backend_down(entry)
     cooldown = _openserp_count_failure()
+    if (
+        cooldown is not None
+        and _openserp_url_in_use()
+        and openserp_client.rediscover(_openserp_url_in_use())
+    ):
+        _openserp_answered()  # the task was replaced: its new address answers, go on
+        return
     if cooldown is not None:
         observe_error(
             "bib",
@@ -2067,6 +2095,16 @@ def _search_openserp_archive(
     return None
 
 
+_openserp_sent_to: Dict[str, str] = (
+    {}
+)  # the address of this process's last OpenSERP request
+
+
+def _openserp_url_in_use() -> str:
+    """The address the resolver last sent an OpenSERP request to ("" before the first)."""
+    return _openserp_sent_to.get("url", "")
+
+
 def _openserp_fetch_results(session, openserp_url, query) -> Optional[list]:
     """One OpenSERP query: the result list on HTTP 200, [] (a genuine miss) on a permanent 4xx,
     None on 429 / 5xx / 401 / 403 (OpenSERP did not answer; 401/403 from OUR OpenSERP is a
@@ -2074,10 +2112,11 @@ def _openserp_fetch_results(session, openserp_url, query) -> Optional[list]:
     timeout / unreadable-body failure raises _OpenSerpTransportError (OpenSERP only)."""
     from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
 
+    _openserp_sent_to["url"] = openserp_url
     try:
         resp = recorded_fetch(
             "openserp",
-            f"{openserp_url}/mega/search",
+            f"{openserp_client.current_url(openserp_url)}/mega/search",
             kind=TEXTUAL,
             internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
             method="GET",

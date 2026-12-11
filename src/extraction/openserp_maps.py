@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 from src.extraction import map_licence
+from src.utils import openserp_client
 from src.extraction.map_common import base_map_record, external_map_fields
 from src.extraction.search_external_maps import (
     VerificationUnavailable,
@@ -643,7 +644,8 @@ def search_with_openserp(
         import urllib.parse
 
         encoded_query = urllib.parse.quote(query)
-        search_url = f"{openserp_url}/mega/search?text={encoded_query}&engines=google,bing,duckduckgo&limit={limit}"
+        base = openserp_client.current_url(openserp_url)
+        search_url = f"{base}/mega/search?text={encoded_query}&engines=google,bing,duckduckgo&limit={limit}"
         logger.info(f"   OpenSERP URL: {search_url}")
 
         # Run Go search tool
@@ -654,7 +656,7 @@ def search_with_openserp(
             "-limit",
             str(limit),
             "-openserp",
-            openserp_url,
+            base,  # the current address: a replaced task is followed (openserp_client)
         ]
 
         if date:

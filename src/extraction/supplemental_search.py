@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 
+from src.utils import openserp_client
 from src.utils.search_cache import cached_answer
 from src.grok_client import BatchModeCollecting
 from src.utils.observe import observe, observe_warn, observe_warn_counted
@@ -810,7 +811,7 @@ def _amazon_candidates(
         )  # the OpenSERP politeness gap the other searches keep (a real call only)
         response = recorded_fetch(
             "openserp",
-            f"{openserp_url}/mega/search",
+            f"{openserp_client.current_url(openserp_url)}/mega/search",
             kind=TEXTUAL,
             internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
             method="GET",

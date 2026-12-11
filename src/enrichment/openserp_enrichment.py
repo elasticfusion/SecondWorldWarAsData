@@ -26,6 +26,7 @@ from src.grok_client import BatchModeCollecting
 from src.utils import fetch_provenance as fp
 from src.utils import find_pages, find_queue
 from src.utils.batch_pending import Pending
+from src.utils import openserp_client
 from src.utils.clock import utc_now_iso, utc_today_iso
 from src.utils.record_delta import snapshot
 from src.utils.observe import (
@@ -72,8 +73,12 @@ def _breaker_record_failure() -> bool:
     if streak < _CIRCUIT_BREAKER_THRESHOLD:
         return _circuit_open
     # Failing searches are not proof OpenSERP is down: 5 bad queries (odd entity names from a
-    # book's text) must not stop the phase. Ask OpenSERP itself (security review, task 1.2f).
-    if _last_url and _openserp_reachable(_last_url):
+    # book's text) must not stop the phase. Ask OpenSERP itself (security review, task 1.2f),
+    # at its current address: a replaced task has a new one (openserp_client.rediscover)
+    if _last_url and (
+        _openserp_reachable(openserp_client.current_url(_last_url))
+        or openserp_client.rediscover(_last_url)
+    ):
         with _circuit_lock:
             _consecutive_failures = 0
         observe(
@@ -698,7 +703,7 @@ def _live_search(
         # without tripping the breaker on a slow-but-valid query.
         resp = recorded_fetch(
             "openserp",
-            f"{openserp_url}/mega/{'image' if images else 'search'}",
+            f"{openserp_client.current_url(openserp_url)}/mega/{'image' if images else 'search'}",
             kind=TEXTUAL,
             internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
             method="GET",
@@ -2764,8 +2769,12 @@ def _reset_and_check_reachable(openserp_url: str) -> bool:
     check OpenSERP reachability. Returns True to proceed, False (with a loud warning) to skip. Every
     enrich_*_with_openserp driver opens with this identical guard."""
     reset_circuit()  # H3: don't inherit breaker state from a prior book/run
-    if not _openserp_reachable(openserp_url):
-        _stop_openserp_down(f"health check failed at {openserp_url}")
+    if not _openserp_reachable(
+        openserp_client.current_url(openserp_url)
+    ) and not openserp_client.rediscover(openserp_url):
+        _stop_openserp_down(
+            f"health check failed at {openserp_client.current_url(openserp_url)}"
+        )
     return True
 
 

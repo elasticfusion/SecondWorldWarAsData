@@ -507,6 +507,17 @@ def _fresh_entrypoint_lock_state(monkeypatch):
     _clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_rediscovered_openserp_address():
+    """openserp_client remembers a rediscovered OpenSERP address for the process: no test starts
+    with another test's address."""
+    from src.utils import openserp_client
+
+    openserp_client._live.clear()
+    yield
+    openserp_client._live.clear()
+
+
 @pytest.fixture
 def no_rename_check(monkeypatch):
     """The trigger's slug-rename check fails CLOSED when it cannot read the upload (a missing or

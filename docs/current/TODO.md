@@ -543,6 +543,30 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
   ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
   ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
+- **TODO (owner 2026-12-11) [HIGH · cost/time] Archival citations are not web-searched and
+  Grok-verified.** Cross-Channel Attack's bibliography_resolve ran 11.3 h and resolved 0 of 1,479:
+  CCS/JCS/COSSAC/SHAEF papers are archival documents, not online, yet each was searched through
+  OpenSERP and every result sent to Grok to verify (about 2,776 yes/no calls, about $4, 2,723 NO,
+  e.g. "JCS 167/5, 10 January 1943" against a 1945-47 book). Route a citation that is an archival
+  document series (the `_STRUCT_PATTERNS` series of `bibliography_resolver`) to the NARA/archival
+  path only (record group identification, `nara_pull_list`), never to web search + verify; count
+  them as `archival` in the summary, not "not found". Also: (1) the search results carry
+  `https://www.google.com/goto?...` redirect URLs (url_hygiene should resolve or drop them before
+  verify); (2) `grok_client` logs "API returned very short response" as a WARNING for every
+  one-word verify answer (2,776 overnight) - a benign warning (owner rule): skip it when the
+  caller asked for a one-word verdict; (3) footnote cross-references ("See above, Ch. IX, n. 31",
+  "ROUNDUP Plan cited n. 18") are kept as narrative notes but should link to the note they point
+  to (provenance); (4) `ecs_entrypoint._get_openserp_alb_dns` repeats
+  `openserp_client._get_task_url` (DRY: use the client's).
+- **DONE (owner 2026-12-11) Archival citations are no longer moved out as narrative notes; a
+  replaced OpenSERP task is followed.** `bibliography_resolver._STRUCT_PATTERNS` recognises the
+  strategic-planning document series (CCS/JCS/COSSAC/JB/ABC/OPD..., meeting minutes, directives,
+  KTB). 197 of the 472 records Cross-Channel Attack's run had moved to `narrative_notes/` were
+  citations by the fixed rule and were moved back (`output/bibliography/` 1,206,
+  `narrative_notes/` 275; list in `backups/pre-phase3-20261210/restored_bibliography_20261211.txt`;
+  the originals also stay in `relocated/bibliography/`). OpenSERP: `openserp_client.rediscover` /
+  `current_url`; both breakers and every step's start check follow the service's new task before
+  stopping the phase. `review_queue.json` restored to 421 rows (stored + held copies).
 - **TODO (owner 2026-12-10) [HIGH · Phase 3 start-up] Retry the xAI balance read before
   deferring the book.** The first Phase 3 start on 2026-12-10 (task `a95e6694…`) read the balance
   about 6 s after the NAT default route became active and got one `ConnectionError` on the team
