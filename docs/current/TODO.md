@@ -543,6 +543,109 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
   ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
   ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
+- **TODO (owner 2026-12-11) [HIGH · NARA] Investigate searching NARA's Catalog dataset on the AWS
+  Registry of Open Data instead of (or before) the Catalog API.** Owner: "I wasn't aware of the
+  AWS dataset." What it is (checked 2026-12-11): the full National Archives Catalog - descriptions,
+  authority records, digital-object URLs (over 148 million), tags / transcriptions / comments - as
+  JSONL in `s3://nara-national-archives-catalog/` (us-east-2, public, `--no-sign-request`), a US
+  Government work, refreshed twice a year (the current one as of 1 March 2026), sponsored by the
+  AWS Open Data programme (https://registry.opendata.aws/nara-national-archives-catalog,
+  https://www.archives.gov/developer/national-archives-catalog-dataset). It is organised by record
+  group (`descriptions/record-groups/rg_<N>/rg_<N>-<k>.jsonl`): RG 218 ~27 MB, RG 331 ~580 MB,
+  RG 407 ~11.5 GB, RG 242 ~40 GB. Each line is one description (`record.naId`, `title`,
+  `levelOfDescription` - series / fileUnit / item - `ancestors`, `physicalOccurrences`, access /
+  use restrictions, digital objects). NARA's API terms point bulk users here. Why it matters: no
+  10,000-queries-a-month cap for search (the API only for a fresh read of one record), no rate
+  limit, no caching question (the data is published for download), and the record-group cascade
+  becomes cheap (search several groups locally). Investigate:
+  1. **Coverage for our citations.** Take this book's 759 NARA-only and 303 archival citations;
+     for the groups they map to (218, 242, 331, 407, 549, 165, 18...) check whether the cited
+     series / file units are described in the dataset (e.g. the 82d Airborne AAR, First Army G-3
+     Jnl, SHAEF SGS file 381, CCS 126th Mtg) and at what level (a file unit, or only the series).
+  2. **Search design.** Load only the groups we need (the WWII ones) into our own index: an Athena
+     table over a copy in our bucket, or a compact search index (title, ancestors, dates, naId,
+     digital-object count) built once per refresh; query it from Phase 3 deterministically.
+     Compare its finds with the API's on the same citations.
+  3. **Cost.** Storage of a copy (the WWII groups: tens of GB), the cross-region read (the dataset
+     is in us-east-2, we are in us-east-1: does the sponsorship cover transfer, or copy once), the
+     index build per refresh, query cost. Against the API's monthly cap and its higher tiers.
+  4. **Freshness and provenance.** Twice-yearly snapshots: a find carries the snapshot date and
+     the naId; the catalog URL is stable; re-read a find's current state with one API call when
+     it is approved or shown (the cache expiry rule of the NARA counter TODO).
+  5. **Licence and citation.** US Government work; cite as the registry asks ("National Archives
+     Catalog was accessed on DATE from https://registry.opendata.aws/nara-national-archives-catalog").
+  Outcome: a decision (dataset-first search with the API for single reads, or API only), recorded
+  here, before the record-group cascade and the NARA counter are built.
+- **TODO (owner 2026-12-11) [HIGH · cost/availability] Count NARA catalog requests per month,
+  against a configured limit.** NARA allows 10,000 queries per month per API key (default tier;
+  higher tiers 150,000 / 500,000 / 1,500,000 on request to Catalog_API@nara.gov); over it the key is
+  BLOCKED until the 1st of the next month (https://www.archives.gov/research/catalog/help/api).
+  Our only limit is a politeness throttle (`bibliography_resolver._nara_rate_limit`, 6 s between
+  calls, ~600/h: 10,000 calls in under a day), and nothing counts the month: a 429 is handled as an
+  outage, so we would learn of the cap only after the key is blocked. One book (USA-E-XChannel,
+  2026-12-11) can use ~2,100 calls (2 per searched citation); a record-group cascade would double
+  that. Build:
+  1. **The limit in configuration** (owner: soft-coded, so it follows a raised limit):
+     `nara.monthly_query_limit: 10000`, `nara.warn_at_pct: 80`, `nara.stop_at_pct: 95`.
+  2. **One counter for the cluster**, like `credit#spend`: DynamoDB `nara#queries#<YYYY-MM>`,
+     an atomic add per request, a new item each month (the month is in the key, so it never needs
+     a reset). Count EVERY request sent - 200, 4xx, 429, 5xx, and a timeout after the request left
+     (NARA does not say a failed call is free; counting it can only overstate). Only a request that
+     never left (connect refused, DNS) is not counted.
+  3. **Warn at `warn_at_pct`** (one alert per month: the count, the limit, the reset date, and
+     "ask NARA for the higher tier"); **at `stop_at_pct` stop asking NARA** - the citations are
+     `backend_down` (retried, never "not found") and the book is deferred `source_outage` until the
+     1st, so the key is never blocked.
+  4. **Every NARA call goes through it** (`_search_nara` and any other catalog request: the vision /
+     digital-object reads, `nara_pull_list`), checked before the call.
+  Also from NARA's terms (same page), for the owner: (a) "Please do not cache or store any content
+  returned by the API" - we cache search results (finds and misses, `search_cache` "nara") and
+  store a find's catalog URL and metadata on the record. Owner 2026-12-11: "why not good ones? a
+  cached response reduces load on them." The likely intent is staleness, not load: the same page
+  says the Catalog "is still under development and the content is always growing" (descriptions
+  corrected, digital objects added, restrictions changed, records re-described), and content may
+  not be modified or falsely represented as NARA's; for load they point to the full Catalog dataset
+  on the AWS Registry of Open Data. Proposal: keep the POINTER of a find (NAID + catalog URL: a
+  citation, stable); cache the CONTENT (title, description, digital objects) with a configurable
+  expiry (e.g. `nara.cache_days: 60`) and re-read it after; give a MISS an expiry too (today a
+  "not found" is kept forever, the riskiest entry, since NARA keeps adding records); ask NARA to
+  confirm this reading. (c) Evaluate searching NARA's Catalog dataset on the AWS Registry of Open
+  Data (S3; Athena or our own index) instead of the API: no monthly query cap for searches, the API
+  only for fresh single-record reads - weigh against the record-group cascade, which multiplies
+  API calls. (b) a service that uses the API
+  must display "This product uses the National Archives Catalog API but is not endorsed or
+  certified by the National Archives and Records Administration." - on the website when it
+  launches. Ask NARA in the same email whether failed calls count. Tests: a request is counted,
+  a never-sent one is not; the warn and the stop at the configured percentages; the stop defers
+  the book; a new month starts at 0.
+- **TODO (owner 2026-12-11) [HIGH · provenance] Strengthen the split of a footnote into its
+  citation and its prose.** Example: chapter 8 n. 53, "82d Div AAR. At noon, 8 June, the division
+  reported still only 2,100 effectives—or less than a third of its combat strength." Today the
+  deterministic pass (`bibliography._note_to_material`) stores every footnote whole as a
+  `document_reference`; the Grok overlay (`supplemental._route_one_material`) classes it `hybrid`
+  and writes the prose to the chapter's notes-event (`chapter8full-notes-event.json`, sub-event
+  `3YNMFC0034W33VPZMC3HPM699E`), but:
+  1. **Trim the stored citation.** The bibliography record (`bib_2b7a5648262a8bb1`) keeps the whole
+     note, prose included, so the NARA query (first 100 chars) carries "At noon, 8 June, the
+     division reported...". When a note is a hybrid, store the citation half ("82d Div AAR.") as
+     the record's search text, keeping the full note on the mention (`original_text`) for
+     provenance. Deterministic where possible (the citation ends at the first sentence that
+     carries the citation signals); the Grok class decides only when it is ambiguous.
+  2. **Link the prose to its source.** The notes sub-event has `BibliographyID: null` and
+     `source_label: "secondary_uncited"` although the note names its source: the overlay's
+     `_BibliographyID` is empty because the deterministic pass wrote the record. Fill it
+     deterministically from `note_identity` (book, chapter, note number - the same key both
+     share) and label it cited.
+  3. **Extract entities from notes sub-events.** Its `peoplegroups`, `dates`, `casualties` are
+     empty: "the division" is not the 82d Airborne, "8 June" is not a date, the 2,100 effectives are
+     not a strength. Run the same entity extraction as for main-text sub-events, resolving "the
+     division" through the citation's unit, so "what happened on 8 June 1944" finds it.
+  4. **Expand unit names from our own records.** Grok's `alt_title` says "82nd Division After
+     Action Report" (the 82d was the 82d Airborne Division in 1944). Map "82d Div" to the
+     people-group record's full name deterministically before (or instead of) asking Grok, and
+     use it in the NARA query.
+  Tests: the 82d note end to end (citation trimmed, prose linked and labelled cited, 82d Airborne
+  + 8 June 1944 + strength extracted, NARA query "82d Airborne Division after action report").
 - **TODO (owner 2026-12-11) [HIGH · review with the owner] Walk through the NARA search logic
   together.** Owner: "I want to walk through the NARA search logic again." Cover, with the code and
   this run's numbers in front of us (USA-E-XChannel Phase 3, 2026-12-11: 1,204 citations; 759 went
