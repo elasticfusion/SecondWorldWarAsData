@@ -261,3 +261,28 @@ def test_freeze_is_once_per_key(monkeypatch):
     av_scan.freeze_submitter(s3, "b", "who", key="k2", signature="E", region="r")
     assert s3.put_object.call_count == 2
     assert _json.loads(store["quarantine/frozen/who.json"])["trigger_key"] == "k2"
+
+
+def test_the_alert_names_the_s3_error_and_the_kind_of_move(alerts):
+    """2026-12-11: the alert said only "ClientError" for a 403 on the copy's read-back."""
+    from botocore.exceptions import ClientError
+
+    class Denied(FakeS3):
+        def head_object(self, Bucket, Key):
+            if Key.startswith("find-pages/"):
+                raise ClientError({"Error": {"Code": "403"}}, "HeadObject")
+            return super().head_object(Bucket=Bucket, Key=Key)
+
+    s3 = Denied()
+    s3.objs["unscanned/find-pages/pages/x.html"] = s3.objs.pop("up/book.pdf")
+    ok = av_scan._move_object(
+        s3,
+        "b",
+        "unscanned/find-pages/pages/x.html",
+        "find-pages/pages/x.html",
+        sleep=lambda s: None,
+    )
+    assert ok is False
+    kw = alerts.call_args.kwargs
+    assert kw["error"] == "403" and kw["move"] == "promote"
+    assert "s3:GetObject" in kw["note"] and "find-pages/" in kw["note"]

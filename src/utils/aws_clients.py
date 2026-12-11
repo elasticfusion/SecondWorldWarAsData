@@ -186,18 +186,24 @@ def s3_and_bucket() -> Tuple[Any, str]:
     return get_s3(), bucket
 
 
+def s3_error_code(e: BaseException) -> str:
+    """The AWS error code of a botocore ``ClientError`` (``AccessDenied``, ``403``, ``NoSuchKey``,
+    ...), or "" for anything else (a non-ClientError, a ``response`` of None): what an alert names so
+    it says WHICH failure, not just "ClientError"."""
+    response = getattr(e, "response", None)
+    if not isinstance(response, dict):
+        return ""
+    error = response.get("Error")
+    return str(error.get("Code", "") or "") if isinstance(error, dict) else ""
+
+
 def is_s3_not_found(e: BaseException) -> bool:
     """True for an S3 "no such key" (``NoSuchKey``, ``404``, ``NotFound``): an expected
     absence. Any other error, including a non-ClientError or a ``response`` of None, is False.
     """
     if type(e).__name__ == "NoSuchKey":  # s3.exceptions.NoSuchKey or a test double
         return True
-    response = getattr(e, "response", None)
-    if not isinstance(response, dict):
-        return False
-    error = response.get("Error")
-    code = error.get("Code", "") if isinstance(error, dict) else ""
-    return str(code) in _S3_NOT_FOUND_CODES
+    return s3_error_code(e) in _S3_NOT_FOUND_CODES
 
 
 def scan_any(table: Any, **kwargs: Any) -> bool:

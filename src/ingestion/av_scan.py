@@ -112,6 +112,9 @@ class AvOutcome:
     # No verdict (scanner error / promote failed): the file was NOT cleared. Staged keys stay in
     # unscanned/ and the next drain retries; never promoted (fail-closed).
     unscanned_keys: list[str] = field(default_factory=list)
+    # the part of unscanned_keys the scanner CLEARED but whose promotion failed (a role or S3
+    # problem, not a scanner one): said apart so the alert points at the right cause
+    promote_failed_keys: list[str] = field(default_factory=list)
     results: list[ScanResult] = field(default_factory=list)
 
     @property
@@ -314,20 +317,24 @@ def _move_object(
         # key's old S3 version. If ever approved, it goes HERE and nowhere else.
         return True
     except Exception as e:  # noqa: BLE001 - fail closed; the file stays where it is
+        from src.utils.aws_clients import s3_error_code
 
+        code = s3_error_code(e) or type(e).__name__
         observe_error(
             "av",
             "quarantine_move_failed",
             note=(
-                f"{step} of {src} to {dest} failed after {_MOVE_ATTEMPTS} attempts; the file is "
-                f"still at {src} and was NOT moved (reason: {reason or 'n/a'}). Check the AV task "
-                "role has s3:GetObject/PutObject/DeleteObject on the bucket; "
-                + retry_hint
+                f"{step} of {src} to {dest} failed after {_MOVE_ATTEMPTS} attempts ({code}); the "
+                f"file is still at {src} and was NOT moved (reason: {reason or 'n/a'}). Check the "
+                f"drainer's role has s3:GetObject and s3:PutObject on {dest.split('/', 1)[0]}/ "
+                f"(the copy is read back to verify it) and s3:DeleteObject on "
+                f"{src.split('/', 1)[0]}/; " + retry_hint
             ),
             key=src,
             dest=dest,
             step=step,
-            error=type(e).__name__,
+            move=("quarantine" if dest.startswith("quarantine/") else "promote"),
+            error=code,
         )
         return False
 
@@ -825,6 +832,7 @@ def _disposition_staged(r, outcome, s3_client, bucket: str, region: str) -> None
             # Scanner cleared it but promotion FAILED -> it must NOT vanish silently: it stays in
             # unscanned/ and is a loud, actionable anomaly (a clean file stuck un-promoted).
             outcome.unscanned_keys.append(r.key)
+            outcome.promote_failed_keys.append(r.key)
             observe_warn(
                 "av",
                 "promote_failed",
@@ -832,7 +840,9 @@ def _disposition_staged(r, outcome, s3_client, bucket: str, region: str) -> None
                 result="clean",
                 action="stay_unscanned",
                 note="scanner-clean but the move to prod failed; retried next cycle. If it "
-                "repeats, check the drainer role's s3:CopyObject/DeleteObject",
+                "repeats, check the drainer role's s3:GetObject and s3:PutObject on the "
+                "destination prefix (the copy is read back to verify it) and s3:DeleteObject "
+                "on unscanned/",
             )
         return
     if r.verdict is Verdict.INFECTED:
@@ -1242,6 +1252,7 @@ def drain_unscanned(
             agg.clean_keys.extend(out.clean_keys)
             agg.quarantined_keys.extend(out.quarantined_keys)
             agg.unscanned_keys.extend(out.unscanned_keys)
+            agg.promote_failed_keys.extend(out.promote_failed_keys)
             if out.results and not _chunk_decided(out):
                 # (a chunk with NO results had every key refused by the traversal check before
                 # any scan ran: ClamAV was never asked, so it is not "no verdict": go on)

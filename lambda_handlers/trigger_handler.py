@@ -2234,6 +2234,36 @@ def _start_av_drain(reason: str) -> None:
         )
 
 
+def _say_drain_left(out, where: str = "phase_drain", held: str = "") -> None:
+    """What an AV pass left unpromoted, by cause: clean files whose promotion FAILED (a role / S3
+    problem: the move alert names the error) apart from files the scanner gave NO verdict for (a
+    ClamAV problem). Both stay where they are and are retried (fail-closed). ``where`` names the
+    pass (``phase_drain``: the unscanned/ drain; ``gate``: the upload gate), ``held`` its own
+    no-verdict note."""
+    failed = len(getattr(out, "promote_failed_keys", None) or [])
+    no_verdict = len(out.unscanned_keys) - failed
+    if failed:
+        observe_error(
+            "av",
+            f"{where}_promote_failed",
+            count=failed,
+            note="the scanner CLEARED these binaries but moving them to their production key "
+            "failed, so they stay unpromoted and are rescanned every pass. The "
+            "av.quarantine_move_failed alert names the S3 error; check the trigger role's "
+            "s3:GetObject/PutObject on the destination prefix",
+        )
+    if no_verdict:
+        observe_error(
+            "av",
+            f"{where}_unscanned",
+            count=no_verdict,
+            note=held
+            or "the scanner gave no verdict for these staged binaries, so they were NOT "
+            "promoted and stay in unscanned/ for the next drain. If the count does not fall, "
+            "check the ClamAV task (AvScanTaskDef) logs",
+        )
+
+
 def _run_av_drain(context) -> dict:
     """One drain invocation: scan chunks while a whole chunk still fits in this invocation, then
     hand the rest to a fresh invocation. Another active drainer (the S3 lock) means nothing to do.
@@ -2265,15 +2295,7 @@ def _run_av_drain(context) -> dict:
         unscanned=len(out.unscanned_keys),
         more=out.more,
     )
-    if out.unscanned_keys:
-        observe_error(
-            "av",
-            "phase_drain_unscanned",
-            count=len(out.unscanned_keys),
-            note="the scanner gave no verdict for these staged binaries, so they were NOT "
-            "promoted and stay in unscanned/ for the next drain. If the count does not fall, "
-            "check the ClamAV task (AvScanTaskDef) logs",
-        )
+    _say_drain_left(out)
     if out.more and (out.clean_keys or out.quarantined_keys):
         _start_av_drain("continue")  # only while it progresses: never a loop of no-ops
     return {"action": "av_drain", "ok": True, "more": out.more}
@@ -2731,15 +2753,13 @@ def _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries):
             len(binaries),
             len(outcome.unscanned_keys),
         )
-    if outcome.unscanned_keys:
-        observe_error(
-            "av",
-            "gate_unscanned",
-            count=len(outcome.unscanned_keys),
-            note="the scanner gave no verdict for these binaries, so they were held back from "
-            "this batch (never advanced unscanned) and stay in S3 for a retry. If it repeats, "
-            "check the ClamAV task (AvScanTaskDef) logs",
-        )
+    _say_drain_left(
+        outcome,
+        where="gate",
+        held="the scanner gave no verdict for these binaries, so they were held back from "
+        "this batch (never advanced unscanned) and stay in S3 for a retry. If it repeats, "
+        "check the ClamAV task (AvScanTaskDef) logs",
+    )
     return (
         [k for k in ocr_keys if k in clean],
         [k for k in convert_keys if k in clean],

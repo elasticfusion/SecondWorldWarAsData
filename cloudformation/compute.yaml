@@ -699,11 +699,18 @@ Resources:
                   - !Sub arn:aws:s3:::${DataBucketName}/quarantine/*
                   - !Sub arn:aws:s3:::${DataBucketName}/av-scan/*
                   - !Sub arn:aws:s3:::${DataBucketName}/dedup/review_status.json
-                  # a clean scanned binary is promoted from unscanned/ to its production key
+                  # a clean scanned binary is promoted from unscanned/ to its production key, and
+                  # the copy is verified there (av_scan._copy_verified heads it): every promotion
+                  # destination, exactly av_scan.STAGED_PREFIXES (tests/unit/test_lambda_roles.py).
+                  # find-pages/, link-lists/, corpus-links/ were missing (2026-12-11): the copy
+                  # landed, its check got 403, and the original stayed in unscanned/ every drain
                   - !Sub arn:aws:s3:::${DataBucketName}/output/*
                   - !Sub arn:aws:s3:::${DataBucketName}/person_photos/*
                   - !Sub arn:aws:s3:::${DataBucketName}/award_sources/*
                   - !Sub arn:aws:s3:::${DataBucketName}/artifacts/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/find-pages/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/link-lists/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/corpus-links/*
               - Sid: S3List
                 Effect: Allow
                 Action: s3:ListBucket

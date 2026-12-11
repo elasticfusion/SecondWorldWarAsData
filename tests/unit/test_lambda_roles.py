@@ -770,3 +770,28 @@ def test_exceptions_do_not_publish_to_the_phase2_complete_topic():
             assert not any(
                 PHASE2_TOPIC in r for _a, r, _s in _allows(res[_role_of(fn)])
             ), logical
+
+
+def test_the_trigger_role_can_read_back_every_promotion_destination():
+    """The AV drain verifies a promoted copy by reading it (av_scan._copy_verified heads it):
+    without s3:GetObject on find-pages/ (2026-12-11) the copy landed, its check got 403, and the
+    original stayed in unscanned/, rescanned every 15 minutes."""
+    from src.ingestion.av_scan import STAGED_PREFIXES
+
+    gets = _trigger_s3_resources("s3:GetObject")
+    base = f"arn:aws:s3:::{BUCKET}/"
+    for prefix in STAGED_PREFIXES:
+        assert any(
+            fnmatch.fnmatch(f"{base}{prefix}x/y.png", r) for r in gets
+        ), f"the AV drain cannot verify a copy promoted into {prefix}"
+
+
+def test_s3_error_code_reads_a_client_error_and_nothing_else():
+    from botocore.exceptions import ClientError
+
+    from src.utils.aws_clients import s3_error_code
+
+    assert s3_error_code(ClientError({"Error": {"Code": "AccessDenied"}}, "Get")) == (
+        "AccessDenied"
+    )
+    assert s3_error_code(ValueError("x")) == ""
