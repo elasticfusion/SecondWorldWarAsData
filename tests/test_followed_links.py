@@ -46,13 +46,27 @@ def test_at_most_the_configured_links_per_page():
     assert len(fl.candidates(PAGE, html, cfg)) == 3
 
 
-def test_a_hostile_page_is_read_in_bounded_time():
+def _read_time(page: str) -> float:
     import time
 
-    t = time.monotonic()
-    fl.candidates(PAGE, "<a href='/x'>" * 200_000, {})
-    fl.candidates(PAGE, "<a " * 300_000, {})
-    assert time.monotonic() - t < 3
+    best = float("inf")
+    for _ in range(
+        5
+    ):  # best of five: parallel workers add noise (GC, CPU), never remove it
+        t = time.perf_counter()
+        fl.candidates(PAGE, page, {})
+        best = min(best, time.perf_counter() - t)
+    return best
+
+
+@pytest.mark.parametrize("unit, n", [("<a href='/x'>", 200_000), ("<a ", 300_000)])
+def test_a_hostile_page_is_read_in_bounded_time(unit, n):
+    """Linear, not quadratic: 4x the page takes at most ~4x as long (quadratic would be 16x; the
+    8x bound leaves room for parallel test workers sharing the CPU - a fixed 3 s limit failed at
+    3.3 s on CI's 4 workers), and the full page stays far from a stall."""
+    t_quarter, t_full = _read_time(unit * (n // 4)), _read_time(unit * n)
+    assert t_full < 15
+    assert t_full < 8 * max(t_quarter, 0.01)
 
 
 @pytest.fixture
