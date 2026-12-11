@@ -609,7 +609,15 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   record group - authority exports 2020-11, 2021-08, 2022-01, 2022-07, 2024-03, 2024-09, 2025-04
   (a 20-month gap 2022-07 to 2024-03); current RG 407 files written 2026-04-09, RG 218 2026-09-28.
   So: store each find's group snapshot date (the file's date) with its naId, and refresh the local
-  index per group only when that group's files change. **Size (checked 2026-12-11):** current
+  index per group only when that group's files change. **Owner (2026-12-11): a MONTHLY scheduled
+  check for updates.** An EventBridge rule (`cron(0 6 2 * ? *)`, the 2nd of each month, a
+  configurable schedule) runs a small job that lists `descriptions/record-groups/rg_<N>/` for the
+  groups we index and compares each file's ETag / LastModified with a manifest we keep (DynamoDB
+  `nara#dataset#rg_<N>` or a JSON in our bucket); for a changed group it runs that group's rebuild
+  (Athena CTAS -> our Parquet) and records the new snapshot date; an unchanged month does nothing
+  and sends nothing (a log line, no benign alert). It alerts only when a rebuild fails, or when a
+  group we index disappears or shrinks sharply (a NARA reorganisation to look at). New groups our
+  citations start to need are added by config, not code. **Size (checked 2026-12-11):** current
   descriptions by record group 857.7 GiB + by collection 26.3 GiB + authority records 223 MiB
   (~884 GiB uncompressed JSONL; NARA's "261 GB" is older); the 14 groups our citations map to are
   ~78 GB (RG 242 41 GB, RG 59 17 GB, RG 407 12 GB, RG 38 4 GB, RG 165 1.7 GB, the rest under 1 GB
@@ -681,6 +689,30 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   launches. Ask NARA in the same email whether failed calls count. Tests: a request is counted,
   a never-sent one is not; the warn and the stop at the configured percentages; the stop defers
   the book; a new month starts at 0.
+- **TODO (owner 2026-12-11) [EXPLORATION · TNA; priority not yet set] Explore resolving British
+  archival citations against The National Archives (TNA, Kew) instead of NARA.** Background: the
+  British Chiefs of Staff Committee papers ("COS (43) 416 (O)", minutes and memoranda: CAB 79 /
+  CAB 80) and the British copies of the COSSAC/SHAEF records (WO 219) are held at TNA; NARA holds
+  at most American copies (RG 218 combined chiefs, RG 331 COSSAC/SHAEF). This replaces the open
+  record-group decision "British COS papers" (route them to TNA, not a NARA record group).
+  What exists (checked 2026-12-11):
+  - **API: yes.** The Discovery API (https://discovery.nationalarchives.gov.uk/API, listed at
+    https://www.api.gov.uk/tna/discovery/) is open with a sandbox; it searches Discovery's 35M+
+    record descriptions with paged results. No published rate limit or key requirement was found:
+    ask discovery@nationalarchives.gov.uk before building on it.
+  - **Downloadable index: no.** There is no counterpart of NARA's AWS open dataset. Discovery can
+    export one search's results as CSV (one series at a time, e.g. CAB 80), and TNA's terms prohibit
+    bulk downloads and web crawlers (cited in TNA FOI response
+    https://www.nationalarchives.gov.uk/freedom-of-information/requests/cas-241528/). Reuse of their
+    data is under the TNA Developer Licence
+    (https://www.nationalarchives.gov.uk/documents/information-management/developer-licence.pdf):
+    read it before storing catalogue entries.
+  Proposed shape (to evaluate): British citations are usually exact (series/piece, e.g.
+  `CAB 79/56`), so one targeted API lookup per reference, cached per reference (pointer = TNA
+  reference + Discovery URL, stable; content with an expiry, as proposed for NARA), counted against
+  a soft-coded limit in config.yaml, with provenance of the lookup on the record. To explore: hit
+  rate on the book's COS/CAB/WO citations, the API's real limits, licence terms for a public site,
+  and whether the record-group cascade gains a "TNA" branch for British series.
 - **TODO (owner 2026-12-11) [HIGH · provenance] Strengthen the split of a footnote into its
   citation and its prose.** Example: chapter 8 n. 53, "82d Div AAR. At noon, 8 June, the division
   reported still only 2,100 effectives—or less than a third of its combat strength." Today the
