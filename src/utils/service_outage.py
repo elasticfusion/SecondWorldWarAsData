@@ -50,6 +50,8 @@ _CHECK = {
     "s3": "S3 service health and the task role's access to the data bucket",
     "grok": "the xAI status page (https://status.x.ai), the API key secret and remaining credit",
     "grokipedia": "https://grokipedia.com status and this task's network path (NAT)",
+    "google_redirect": "whether www.google.com answers this task's egress (NAT): OpenSERP's "
+    "Google results are google.com/goto redirects resolved from here (src/utils/search_redirect)",
 }
 
 

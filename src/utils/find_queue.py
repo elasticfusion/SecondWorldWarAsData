@@ -124,10 +124,13 @@ def _text(value: Any, limit: int) -> str:
 
 
 def is_queueable(url: str) -> bool:
-    """Whether ``enqueue_find`` could ever take this URL (a clean, SSRF-safe http(s) URL)."""
+    """Whether ``enqueue_find`` could ever take this URL (a clean, SSRF-safe http(s) URL that is a
+    page, not a search engine's redirect: ``search_redirect`` resolves those before this).
+    """
+    from src.utils.search_redirect import is_wrapper
     from src.utils.url_hygiene import clean_url
 
-    return bool(clean_url(url))
+    return bool(clean_url(url)) and not is_wrapper(url)
 
 
 def clean_for_log(value: Any, limit: int = 120) -> str:
@@ -243,9 +246,31 @@ def _refusal(provider: str, verdict: str, url: str) -> Optional[str]:
     from src.utils.url_hygiene import clean_url
 
     clean = clean_url(url) or None
+    if clean and _is_redirect(provider, url):
+        return None  # a Google redirect is never shown to a person (its target is)
     if clean and link_safety.is_flagged(clean, seen_in=f"find ({provider})"):
         return None  # nobody is shown a possibly malicious link (alerted when flagged)
     return clean
+
+
+def _is_redirect(provider: str, url: str) -> bool:
+    """Whether ``url`` is a Google redirect: one that reached the queue means its reader skipped
+    ``search_redirect`` (a code gap, said)."""
+    from src.utils.observe import observe_warn_counted
+    from src.utils.search_redirect import is_wrapper
+
+    if not is_wrapper(url):
+        return False
+    observe_warn_counted(
+        "find_queue",
+        "wrapper_refused",
+        key=(provider[:40],),
+        note="a Google redirect (google.com/goto) reached the review queue and was refused: "
+        "the code that read this search result does not resolve redirects. Route its "
+        "results through search_redirect.unwrap_results",
+        provider=provider[:40],
+    )
+    return True
 
 
 def _clean_value(v: Any, depth: int = 0) -> Any:

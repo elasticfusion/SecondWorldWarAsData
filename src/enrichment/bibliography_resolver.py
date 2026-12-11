@@ -2226,7 +2226,10 @@ def _openserp_fetch_results(session, openserp_url, query) -> Optional[list]:
                 "OpenSERP answered %d for %r: a miss for this query", code, query[:60]
             )
             return []
-        return resp.json().get("results", [])
+        from src.utils.search_redirect import unwrap_results
+
+        # an engine's redirect (google.com/goto) is replaced by its target, or dropped
+        return unwrap_results(resp.json().get("results", []))
     except (requests.RequestException, OSError, ValueError) as e:
         raise _OpenSerpTransportError(type(e).__name__) from e
 

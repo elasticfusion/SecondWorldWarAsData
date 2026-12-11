@@ -825,7 +825,9 @@ def _amazon_candidates(
             result_summary_fn=lambda r: f"status={r.status_code}",
         )
         if _answered("openserp", "amazon_search", response):
-            for r in response.json().get("results", []):
+            from src.utils.search_redirect import unwrap_results
+
+            for r in unwrap_results(response.json().get("results", [])):
                 listing = amazon_listing_url(str(r.get("url", "")))
                 if listing and listing not in {u for u, _ in out}:
                     out.append((listing, str(r.get("title", ""))[:500]))

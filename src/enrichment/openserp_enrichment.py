@@ -669,6 +669,8 @@ def prefetch_search(
         return []
     if not asked:
         _metric("queries_cached")
+        # an answer cached before redirects were resolved (2026-12-11) still holds them
+        mapped = _unwrapped(mapped)
     if not mapped:
         _metric("zero_result_queries")
         _trace_query(query, "empty")
@@ -754,7 +756,15 @@ def _mapped_results(data: Any, images: bool = False) -> List[Dict[str, str]]:
         raise ValueError(f"no results in the reply (keys: {sorted(data)[:5]})")
     results = data if isinstance(data, list) else data.get("results", [])
     row = _mapped_image_row if images else _mapped_row
-    return [row(r) for r in results or [] if r]
+    return _unwrapped([row(r) for r in results or [] if r])
+
+
+def _unwrapped(rows: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Google's redirects (google.com/goto) replaced by their targets; a row without one dropped
+    (``search_redirect``)."""
+    from src.utils.search_redirect import unwrap_results
+
+    return unwrap_results(rows, keys=("url", "page_url"))
 
 
 def _mapped_image_row(r: Dict[str, Any]) -> Dict[str, str]:
