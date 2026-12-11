@@ -543,6 +543,31 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   (`dedup.display_name_chosen`: rule, chosen, others). Tests: the 115th case; abbreviations
   ("115th Inf Regt"); a noisy longer name is not chosen; two names that do not contain each other
   ("115th Infantry Regiment" vs "115th Regimental Combat Team") are left to the reviewer.
+- **TODO (owner 2026-12-11) [HIGH · NARA] Cascade through candidate record groups, ordered by
+  stored success counts.** Today each citation gets ONE record group (the first matching pattern
+  of `config/nara_record_groups.yaml`, a hand order), the NARA search is scoped to it
+  (`recordGroupNumber=N`), tried twice (the footnote's first 100 characters, then `alt_title`), and
+  a miss is cached for good: a citation in the wrong group (e.g. "First Army G-3 Jnl" in RG 407
+  vs RG 338) can never be found. Owner: store the record groups that SUCCEEDED and use their counts
+  to prioritise. Build:
+  1. **Candidates:** the group written in the citation (truly cited), then EVERY matching pattern
+     (not only the first), then an unscoped search as the last resort; capped (e.g.
+     `nara.max_groups_per_citation: 3`, plus the unscoped try), every limit in config.
+  2. **Success counts:** each APPROVED NARA find records which group the item is in
+     (`record_group` of the catalog record, its `ancestors`), and a counter per (pattern, group)
+     is incremented - DynamoDB `nara#rg_success#<pattern id>` (or a table in the bucket),
+     deterministic, no Grok. A rejected find counts against the group for that pattern.
+  3. **Order:** try the candidate groups by their success rate for the patterns the citation
+     matched (Laplace-smoothed, so a new group is still tried; today's hand order breaks ties and
+     is the prior until there are counts). Stop at the first verified find.
+  4. **Misses per group:** a cached miss is per (query, group) with an expiry (the NARA counter
+     TODO), so the next run moves to the next untried group instead of repeating.
+  5. **Provenance:** the record stores every group tried, in order, which one found it, and why
+     that order (the counts at the time).
+  6. **Budget:** every try counts against the monthly NARA counter; with the AWS dataset (the TODO
+     below) the cascade can run locally and only the final read uses the API.
+  Tests: the order follows the counts; a new group is still tried; the cap; an approved find
+  increments its (pattern, group); a rejected one counts against; the record lists the tries.
 - **TODO (owner 2026-12-11) [HIGH · NARA] Investigate searching NARA's Catalog dataset on the AWS
   Registry of Open Data instead of (or before) the Catalog API.** Owner: "I wasn't aware of the
   AWS dataset." What it is (checked 2026-12-11): the full National Archives Catalog - descriptions,
