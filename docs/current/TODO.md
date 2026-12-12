@@ -727,6 +727,10 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   with the same image and the same query hash: Bing treats the AWS egress differently, not an
   OpenSERP bug. Yandex CAPTCHAs from all three egresses (OpenSERP's browser is detected). Both are
   disabled (`OPENSERP_{BING,YANDEX}_DISABLED` in both OpenSERP task definitions, compute.yaml).
+  Baidu is disabled too (owner, same day): from the NAT it answers mostly Chinese pages (Baidu
+  Baike, social posts) of little value for US personnel, and finds are not translated. Remaining
+  engines: Google, DuckDuckGo, Ecosia (DuckDuckGo and Ecosia both draw largely on Bing's index,
+  which is why DuckDuckGo's answers look like Bing's from a non-AWS egress).
 - **TODO (owner 2026-12-12) [EXPLORATION · OpenSERP egress] VPN to other regions and compare
   engine results.** Re-run the engine probe (Google, Bing, Yandex, Baidu, DuckDuckGo; the same
   three queries) through VPN exits in several regions (e.g. EU, UK, Asia) and from other AWS
