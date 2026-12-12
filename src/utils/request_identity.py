@@ -65,6 +65,8 @@ REQUEST_BOUND = frozenset(
         "license_check",
         "openserp_verify",
         "openserp_verify_batch",
+        # a found page judged on its own text + summarized (openserp_enrichment, owner 2026-12-11)
+        "openserp_page_verdict",
         "people_group_source_recheck",
         "equipment_source_recheck",
         "unit_patch_vision",

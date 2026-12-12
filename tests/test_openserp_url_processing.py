@@ -32,7 +32,10 @@ def backend():
 
 def test_positive_url_fetched_summarized_and_cached(backend):
     gc = MagicMock()
-    gc.chat_completion.return_value = "Summary of the page."
+    gc.extract_json.return_value = {
+        "relevant": "YES",
+        "summary": "Summary of the page.",
+    }
     from src.utils import url_fetch
 
     live = url_fetch.FetchResult(

@@ -372,7 +372,7 @@ Caches, in lookup order:
 | `search_cache` source `openserp_verify` | `context[:50]|title[:50]|url[:60]` | **30 days for YES and for NO** | `search_cache.py:17,77` |
 | Grok response cache, cache type `openserp_verify` | hash of prompt, temperature, model, system prompt | `aws.cache_ttl_days` (90) in DynamoDB | `grok_client.py:1531` |
 | `search_cache` source `openserp_url_verdict` | the URL | 90 days (`_URL_FETCH_RETENTION_DAYS`, `OE:650`) | `OE:763-790` |
-| `search_cache` source `openserp_url_summary` content | n/a | none; the summary is stored inside the URL verdict | n/a |
+| Grok response cache, cache type `openserp_page_verdict` | hash of prompt (page text), temperature, model | `aws.cache_ttl_days` (90) in DynamoDB | `grok_client` (the summary is also stored inside the URL verdict) |
 
 `cache_result` stores any truthy string with the positive TTL and only `None` or `""` with the 7-day
 negative TTL (`search_cache.py:77-80`). `_verify_result` stores the literal string `"NO"`, which is
@@ -395,9 +395,14 @@ Used for every textual result: people web hits, group `web_results` and `veteran
 3. `_summarize_url_page` (`OE:696`): `url_fetch.fetch` (shared URL registry go/no-go, SSRF-safe per-hop
    redirects, per-domain politeness, live then Wayback fallback). `SKIP` and `DEFERRED` return a
    sentinel that is not cached. `DEAD`, `BLOCKED_NO_ARCHIVE` and `RATE_LIMITED` return None. Otherwise
-   tag-stripped text, first 6000 characters, goes to Grok for a 1-2 sentence summary (cache type
-   `openserp_url_summary`, temperature 0.1), then `url_registry.finalize_searched(..., source="openserp")`.
-4. No summary: `REJECT` cached for 90 days. Summary: cached, `urls_fetched` counted, and the record is
+   the page text (`_page_text`: boilerplate stripped, tags removed, first 6000 characters, fenced as
+   data) goes to Grok in ONE JSON request (`openserp_page_verdict`, request-bound, temperature 0.0):
+   is the page about the entity, and a 1-2 sentence summary. Then
+   `url_registry.finalize_searched(..., source="openserp")`, relevant only on a YES.
+4. Page NO: not queued, `pages_not_about` counted, no `REJECT` cached (the page was fetched; the
+   registry already records it as looked at). No clear verdict after one re-ask: `summarize_failed`,
+   retried next run. Fetch gave no content: `REJECT` cached for 90 days. YES: summary cached,
+   `pages_about` and `urls_fetched` counted, and the record is
    `{url (always the original), title, summary, fetched_at (epoch), source:"openserp"}`. When Wayback
    supplied the content it adds `retrieved_from:"wayback"`, `archived_url`, `wayback_capture_timestamp`,
    `archive_capture_date` (ISO) and `retrieved_at`.
