@@ -23,6 +23,17 @@ PAGE = url_fetch.FetchResult(
 )
 
 
+@pytest.fixture(autouse=True)
+def _fresh_counted_warnings():
+    """A counted warning is logged on its first count only: another test file that hit the same
+    key earlier in this process would hide it (seen with test_openserp_drain under xdist).
+    """
+    from src.utils.observe import reset_counted_warnings
+
+    reset_counted_warnings()
+    yield
+
+
 def _grok(answer):
     gc = mock.MagicMock()
     gc.extract_json.return_value = answer

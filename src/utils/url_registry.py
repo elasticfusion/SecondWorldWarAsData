@@ -122,6 +122,12 @@ def _host_of(url_or_host: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+def site_of(url_or_host: str) -> str:
+    """The SITE a URL belongs to: the one definition shared by site bans (``exclude_domain``) and
+    site reliability statistics (``openserp_enrichment._record_grade``)."""
+    return _host_of(url_or_host)
+
+
 def _excludedomain_key(host: str) -> str:
     return f"{_EXCLUDE_DOMAIN_PREFIX}{_host_of(host)}"
 

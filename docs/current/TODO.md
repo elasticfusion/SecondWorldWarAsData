@@ -741,6 +741,23 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   For prod the owner wants to see before/after analytics first: per engine and per release, the
   probe verdicts plus pipeline metrics (rows per query, degraded answers, CAPTCHAs, finds queued,
   page verdict YES/NO rates, latency) for the old and the new image, side by side.
+- **TODO (owner 2026-12-12) [OpenSERP · site reliability] Weigh SITES by their reliability before
+  asking Grok.** Since 2026-12-12 the page check grades every judged page 1 (high) to 5 (low) as a
+  source (`openserp_enrichment._PAGE_VERDICT_SYSTEM`); a page at or past
+  `openserp.reliability_reject_grade` (default 5) is not queued; queued finds carry
+  `reliability_grade` / `reliability_reason`. Every grade is a row of
+  `output/review/site_reliability/<book>/<date>-<task>.jsonl` in S3 (site, url, grade, reason,
+  relevant, model, entity). Next: once enough rows exist, compute per-site statistics (count,
+  mean/median grade, spread) and use them BEFORE the Grok checks (e.g. skip sites with a
+  consistently poor grade, order results by site grade, lower the Grok spend on known-good
+  sites). Decide the minimum sample size per site and how a site's grade decays over time.
+  Caveats for the analysis (reviews 2026-12-12): grades start with pages judged after this
+  change (pages accepted earlier come from the URL-verdict cache and carry no grade); one URL
+  judged for several entities is several rows (dedupe by url per site); a grade is the model's
+  own report, which a page can try to steer - one signal, advisory, never a sole authority (a
+  deterministic domain allow/deny list is the stronger control); a page rejected as unreliable
+  is recorded in the URL registry as looked at and not relevant for its 90-day window, so
+  lowering `reliability_reject_grade` later does not reconsider it within that window.
 - **TODO (owner 2026-12-11) [EXPLORATION · TNA; priority not yet set] Explore resolving British
   archival citations against The National Archives (TNA, Kew) instead of NARA.** Background: the
   British Chiefs of Staff Committee papers ("COS (43) 416 (O)", minutes and memoranda: CAB 79 /

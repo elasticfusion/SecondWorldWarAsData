@@ -175,7 +175,7 @@ def test_a_worker_answer_is_a_cache_hit_for_phase3(monkeypatch):
     monkeypatch.setattr("src.utils.search_cache._get_backend", lambda: backend)
     live = []
 
-    def live_search(query, url, limit, start, cfg, images=False):
+    def live_search(query, url, limit, start, cfg, images=False, hold=None):
         live.append(query)
         return [{"url": "https://e.org/a", "title": "t", "description": "d"}]
 

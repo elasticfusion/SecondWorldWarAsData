@@ -147,6 +147,20 @@ def dynamodb_failed(op: str, e: BaseException) -> int:
     return failed("dynamodb", op, type(e).__name__, stop_after=DYNAMO_STOP_AFTER)
 
 
+def deferred(service: str, op: str) -> None:
+    """``service`` answered "not yet" (e.g. a fresh Google /goto: ``search_redirect.NOT_READY``):
+    the current ``watch()`` scope notes it like an outage - the work item's answer is not cached
+    and the item is not recorded as a miss - but it is NOT a failure: no streak, not reported as
+    down at the end of the run, no warning. The caller counts it (its own summary says how many);
+    ``op`` is kept for the record only."""
+    seen = _scope.get()
+    if seen is not None:
+        with _lock:
+            if service not in seen:
+                seen.append(service)
+    logger.debug("service_outage.deferred %s (%s)", service, op)
+
+
 def ok(service: str) -> None:
     """The service answered: its failure streak starts again."""
     with _lock:

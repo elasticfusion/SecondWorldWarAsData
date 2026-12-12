@@ -191,9 +191,14 @@ def test_results_are_rewritten_or_dropped_and_never_changed_in_place():
 # --- every OpenSERP reader goes through it -------------------------------------------------------
 
 
-def test_openserp_results_carry_the_target_not_the_wrapper():
-    from src.enrichment.openserp_enrichment import _mapped_results
+def _mapped_results(data, images=False):
+    """What ``openserp_enrichment._live_search`` does with OpenSERP's reply."""
+    from src.enrichment.openserp_enrichment import _mapped_rows, _unwrapped
 
+    return _unwrapped(_mapped_rows(data, images))
+
+
+def test_openserp_results_carry_the_target_not_the_wrapper():
     with mock.patch(_GET, return_value=_ok(_resp())):
         out = _mapped_results(
             {"results": [{"url": GOTO, "title": "t", "snippet": "s"}]}
@@ -202,8 +207,6 @@ def test_openserp_results_carry_the_target_not_the_wrapper():
 
 
 def test_an_image_result_with_a_wrapped_page_gets_the_page():
-    from src.enrichment.openserp_enrichment import _mapped_results
-
     img = {"image": {"url": "https://img.example/x.jpg"}, "source": {"page_url": GOTO}}
     with mock.patch(_GET, return_value=_ok(_resp())):
         [row] = _mapped_results({"results": [img]}, images=True)
