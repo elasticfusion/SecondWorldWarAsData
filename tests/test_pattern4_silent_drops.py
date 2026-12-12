@@ -7,34 +7,7 @@ drop and (b) emits an OBSERV count so the behavior is visible.
 import json
 
 
-# --- #1 dates year-veto: advisory, not a veto -----------------------------------------------
-def test_dates_keeps_out_of_window_year_drops_only_garbage():
-    from src.extraction.dates import _is_valid_date_mention
-
-    base = {"date_start": "1944-06-06", "original_text": "6 June 1944"}
-    assert _is_valid_date_mention(base) is True
-    # out-of-WWII-window but legit (WWI background / publication date) -> KEPT (was dropped)
-    assert (
-        _is_valid_date_mention(
-            {"date_start": "1918-11-11", "original_text": "Armistice"}
-        )
-        is True
-    )
-    assert (
-        _is_valid_date_mention(
-            {"date_start": "1956-09-12", "original_text": "interview, 12 Sep 1956"}
-        )
-        is True
-    )
-    # clearly-garbage year -> dropped
-    assert (
-        _is_valid_date_mention(
-            {"date_start": "0231-01-01", "original_text": "ocr noise"}
-        )
-        is False
-    )
-
-
+# --- #1 dates year-veto: advisory, not a veto ---
 def test_make_date_key_keeps_out_of_window():
     from src.extraction.batch_parallel import _make_date_key
 
@@ -115,33 +88,6 @@ def test_has_document_hybrid_keeps_citation():
     assert _has_document({"prose_content": "The corps advanced."}) is False
     # trivial verbatim fragment -> False (length floor)
     assert _has_document({"verbatim_reference": "ibid"}) is False
-
-
-# --- #6 supplemental_info_pipeline: temp event.json path is contained (no prefix traversal) -----
-def test_supplemental_info_tempfile_prefix_cannot_escape(tmp_path, monkeypatch):
-    from src.extraction import supplemental_info_pipeline as sip
-
-    seen = {}
-
-    def _fake_extract_dates(event_file, grok_client, dates_dir):
-        # the extractor receives a PATH (not the old dict) and it must live under the temp dir
-        seen["event_file"] = event_file
-        return None
-
-    monkeypatch.setattr(
-        "src.extraction.dates.extract_dates", _fake_extract_dates, raising=True
-    )
-    pseudo = {
-        "Event": {
-            "EventID": "01HZXAAAAAAAAAAAAAAAAAAAAA",
-            "Sub-events": [{"Sub-eventID": "../../../../etc/evil"}],  # hostile
-        }
-    }
-    sip._extract_entity_type("dates", pseudo, object(), tmp_path, {})
-    ef = seen["event_file"]
-    # the written temp file stays contained under tmp_path/_supplemental_tmp (prefix sanitized)
-    assert str(ef.resolve()).startswith(str((tmp_path / "_supplemental_tmp").resolve()))
-    assert not (tmp_path.parent / "etc" / "evil").exists()
 
 
 # --- #7 people_consolidation save is atomic + returns bool ---------------------------------

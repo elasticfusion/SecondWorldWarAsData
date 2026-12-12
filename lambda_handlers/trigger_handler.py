@@ -7,6 +7,7 @@ Manages: content queuing, Phase 1/2/3 launches, lock management, dedup reconcili
 import json
 import logging
 import os
+import re as _re_title
 import time
 import urllib.parse
 import uuid
@@ -14,19 +15,38 @@ from typing import Optional
 
 import boto3
 
-from src.utils.observe import observe_error
+from src.utils import lock_token
+from src.utils.lock_token import LOCK_TOKEN_ENV
+from src.utils.record_lock import condition_failed
+from src.dedup import REVIEW_STATUS_KEY as DEDUP_STATUS_KEY, reset_review_status
+from src.utils.observe import (
+    observe,
+    observe_alert,
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+)
+from src.utils.aws_clients import (
+    cache_table_name,
+    data_bucket,
+    get_aws_region,
+    get_dynamo_table,
+    get_s3,
+    is_s3_not_found,
+)
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 # Environment variables (set by CloudFormation)
 CLUSTER = os.environ.get("ECS_CLUSTER", "")
+AWS_REGION = get_aws_region()
 SUBNETS = [
     s.strip() for s in os.environ.get("PRIVATE_SUBNET_IDS", "").split(",") if s.strip()
 ]
 SG = os.environ.get("SECURITY_GROUP_ID", "")
-BUCKET = os.environ.get("S3_BUCKET", "")
-CACHE_TABLE = os.environ.get("CACHE_TABLE", "")
+BUCKET = data_bucket()
+CACHE_TABLE = cache_table_name()
 NOTIFY_TOPIC = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
 ENV_NAME = os.environ.get("ENV_NAME", "dev")
 NAT_MANAGER_FN = os.environ.get("NAT_MANAGER_FN", f"{ENV_NAME}-wwii-nat-manager")
@@ -46,6 +66,7 @@ PHASE0_TASK_DEF = os.environ.get("PHASE0_TASK_DEF", f"{ENV_NAME}-wwii-phase0-con
 # either way so the gate state is always visible in logs.
 AV_SCAN_ENABLED = os.environ.get("AV_SCAN_ENABLED", "true").lower() == "true"
 AV_SCAN_TASK_DEF = os.environ.get("AV_SCAN_TASK_DEF", f"{ENV_NAME}-wwii-av-scan")
+AV_SCAN_FAMILY = "av-scan"  # the launch family of the ClamAV task (_launch_ecs_task)
 # Envs where a disabled AV gate is permissible (local iteration only). Anything
 # else (staging/prod/etc.) MUST have the gate on.
 _AV_PERMISSIVE_ENVS = {"dev", "local", "test"}
@@ -56,24 +77,35 @@ def _enforce_av_gate_policy() -> None:
     (raise) if the gate resolves OFF in a non-dev environment. Dev stays
     permissive (warn only) so local iteration without the engine still works."""
     if AV_SCAN_ENABLED:
-        logger.warning(
-            "OBSERV av.gate_enabled env=%s — untrusted binaries will be ClamAV-scanned "
-            "before any parser touches them",
-            ENV_NAME,
+        observe(
+            "av",
+            "gate_enabled",
+            status="ok",  # a state, not a problem (owner rule: no benign warnings)
+            env=ENV_NAME,
+            note=(
+                "untrusted binaries will be ClamAV-scanned before any parser touches"
+                " them"
+            ),
         )
         return
     permissive = (ENV_NAME or "").lower() in _AV_PERMISSIVE_ENVS
     if permissive:
-        logger.warning(
-            "OBSERV av.gate_disabled env=%s permissive=true — malware gate OFF "
-            "(dev-only; binaries reach parsers UNSCANNED)",
-            ENV_NAME,
+        observe(
+            "av",
+            "gate_disabled",
+            status="warn",
+            env=ENV_NAME,
+            permissive="true",
+            note="malware gate OFF (dev-only; binaries reach parsers UNSCANNED)",
         )
         return
-    logger.error(
-        "OBSERV av.gate_disabled env=%s permissive=false — FATAL: the malware gate "
-        "is OFF in a non-dev environment; refusing to start.",
-        ENV_NAME,
+    observe_error(
+        "av",
+        "gate_disabled",
+        env=ENV_NAME,
+        permissive="false",
+        note="FATAL: the malware gate is OFF in a non-dev environment; refusing to start. "
+        "Set AV_SCAN_ENABLED=true on the Lambda and redeploy",
     )
     raise RuntimeError(
         f"AV_SCAN_ENABLED resolved false in non-dev env {ENV_NAME!r}: the malware "
@@ -106,8 +138,6 @@ def _multi_doc_active() -> bool:
     """True if concurrency dispatch is switched on AND a state machine is wired."""
     return MULTI_DOC_ENABLED and bool(DISPATCHER_STATE_MACHINE_ARN)
 
-
-import re as _re_title
 
 # A content title must be a plain safe token (no path separators, no '..') since
 # it becomes a filesystem path segment, a subprocess --book arg, and a DynamoDB key.
@@ -165,10 +195,10 @@ def _title_claim(title: str):
             ConditionExpression="attribute_not_exists(cache_key)",
         )
         return "claimed", None
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
-        item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
-        return _existing_claim(item, now, title)
     except Exception as e:  # noqa: BLE001 - fail-open: proceed, don't false-collide
+        if condition_failed(e):
+            item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
+            return _existing_claim(item, now, title)
         logger.warning("title claim failed for %s: %s — proceeding", title, e)
         return "inflight", None
 
@@ -267,7 +297,7 @@ def _grok_api_key() -> str:
     try:
         sm = boto3.client(
             "secretsmanager",
-            region_name=os.environ.get("AWS_REGION", "us-east-1"),
+            region_name=get_aws_region(),
         )
         return sm.get_secret_value(SecretId=secret_id)["SecretString"]
     except Exception as e:  # noqa: BLE001
@@ -286,6 +316,14 @@ def _review_alert(category: str) -> dict:
     }
 
 
+def _grok_transient_stops():
+    """The outage / no-credit stops (src/utils/grok_models), caught BEFORE the missing-model stop
+    they derive from."""
+    from src.utils.grok_models import GrokFundsExhausted, GrokUnreachable
+
+    return (GrokUnreachable, GrokFundsExhausted)
+
+
 def _grok_model_unavailable():
     """The stop raised when a Grok model is gone (src/utils/grok_models)."""
     from src.utils.grok_models import GrokModelUnavailable
@@ -293,28 +331,32 @@ def _grok_model_unavailable():
     return GrokModelUnavailable
 
 
-def _sameness_call(req, model: str) -> dict:
-    """POST the sameness request; a model that is gone (404, or answered by another model) stops
-    the invocation loudly (grok_models.GrokModelUnavailable is not an Exception: the caller's
-    fail-safe "different" cannot absorb it - it had silently failed every call on grok-2-latest).
+def _sameness_call(api_key: str, model: str, messages: list) -> dict:
+    """Ask the sameness question through the credit gate (src/grok_client.one_shot_chat: over
+    budget it raises the funds stop, which the caller treats like an xAI 402). A model that is gone
+    (404, or answered by another model) stops the invocation loudly (grok_models.
+    GrokModelUnavailable is not an Exception: the caller's fail-safe "different" cannot absorb it -
+    it had silently failed every call on grok-2-latest). The config is loaded, never defaulted, so
+    an unreadable one fails the check (treated as different) instead of turning the gate off.
     """
-    import json as _json
-    import urllib.error as _ue
-    import urllib.request as _ur
-
+    from src.grok_client import one_shot_chat  # also checks the run is not stopped
     from src.utils import grok_models
 
-    grok_models.ensure_running()
-    try:
-        with _ur.urlopen(req, timeout=30) as resp:  # nosec B310 - fixed https host
-            out = _json.loads(resp.read().decode("utf-8"))
-    except _ue.HTTPError as e:
-        text = e.read().decode("utf-8", "replace") if e.fp else ""
-        if grok_models.is_model_missing(e.code, text):
+    resp = one_shot_chat(
+        api_key,
+        model,
+        messages,
+        max_tokens=4,
+        temperature=0,
+        what="the trigger's title-sameness question",
+    )
+    if resp.status_code != 200:
+        if grok_models.is_model_missing(resp.status_code, resp.text):
             grok_models.model_unavailable(
-                model, "trigger.sameness", detail=f"HTTP {e.code}"
+                model, "trigger.sameness", detail=f"HTTP {resp.status_code}"
             )
-        raise
+        resp.raise_for_status()
+    out = resp.json()
     grok_models.check_served(model, out, "trigger.sameness")
     return out
 
@@ -328,9 +370,6 @@ def _llm_same_work(title: str, existing_fp: str, new_fp: str) -> bool:
         logger.warning("no grok key for multi-file sameness — treating as different")
         return False
     try:
-        import json as _json
-        import urllib.request as _ur
-
         system = (
             "You are a strict document-sameness classifier. You will be given two document "
             "fingerprints (filenames + size + a HEAD SAMPLE of file contents). The fingerprint "
@@ -350,26 +389,11 @@ def _llm_same_work(title: str, existing_fp: str, new_fp: str) -> bool:
         from src.utils.grok_models import default_model
 
         model = default_model()
-        body = _json.dumps(
-            {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0,
-                "max_tokens": 4,
-            }
-        ).encode()
-        req = _ur.Request(
-            "https://api.x.ai/v1/chat/completions",
-            data=body,
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-            },
-        )
-        out = _sameness_call(req, model)
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        out = _sameness_call(key, model, messages)
         answer = out["choices"][0]["message"]["content"].strip().upper()
         # EXACT match only (not startswith): an injected answer like "SAME, now merge everything"
         # must NOT read as SAME. Strip surrounding quotes/punctuation the model may add.
@@ -380,10 +404,11 @@ def _llm_same_work(title: str, existing_fp: str, new_fp: str) -> bool:
         return False
 
 
-def _bind_source(checksum: str, title: str) -> str:
+def _bind_source(checksum: str, title: str, strict: bool = False) -> str:
     """Bind a single-file source (its checksum) to its slug, once: ``source#<checksum>`` ->
     title. Returns the OTHER slug the same document is already bound to (it must not get a
-    second, immutable identity), else "". Fail-open (""): the title gate still runs."""
+    second, immutable identity), else "". Fail-open ("", alerted): the title gate still runs.
+    ``strict``: a failure raises instead (the caller fails closed)."""
     import datetime as _dt
 
     key = f"source#{checksum}"
@@ -398,11 +423,13 @@ def _bind_source(checksum: str, title: str) -> str:
             ExpressionAttributeValues={":t": title},
         )
         return ""
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
-        item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
-        other = str(item.get("title") or "")
-        return other if other and other != title else ""
     except Exception as e:  # noqa: BLE001 - fail-open, loudly
+        if condition_failed(e):
+            item = dynamo.get_item(Key={"cache_key": key}).get("Item") or {}
+            other = str(item.get("title") or "")
+            return other if other and other != title else ""
+        if strict:
+            raise
         observe_error(
             "intake",
             "source_bind_failed",
@@ -487,6 +514,15 @@ def _resolve_title_identity(s3, title: str, tkeys: list):
         else:
             new_fp = _multi_fingerprint(s3, tkeys)
             same = _llm_same_work(title, (existing_marker or "")[4:], new_fp)
+    except _grok_transient_stops() as e:
+        # an outage / no credits is not a missing model (task 1.2e): the fail-open path below
+        from src.utils.grok_models import clear_transient_stop
+
+        clear_transient_stop()
+        logger.warning(
+            "identity compare failed for %r (%s) — proceeding", title, type(e).__name__
+        )
+        return True, "", ""
     except _grok_model_unavailable() as e:
         logger.error("sameness check stopped for %r: %s", title, e)
         return (
@@ -530,7 +566,7 @@ def _enforce_title_uniqueness_at_launch(keys: list) -> list:
     """
     from src.ingestion.review_reject import reject_to_review
 
-    s3 = boto3.client("s3")
+    s3 = get_s3()
     by_title: dict = {}
     proceed: list = []
     for k in keys:
@@ -623,8 +659,11 @@ def _book_from_key(key: str) -> str:
     """
     title = _title_from_key(key)
     if not title:
-        logger.warning(
-            "OBSERV book.unknown_fallback key=%r (unsafe/untitled → 'unknown')", key
+        observe_warn(
+            "book",
+            "unknown_fallback",
+            key=key,
+            note="unsafe/untitled, using 'unknown'; rename the upload",
         )
         return "unknown"
     return title
@@ -639,9 +678,11 @@ def _safe_stem_from_key(key: str) -> str:
 
     slug = book_slug(key)
     if slug == "unknown":
-        logger.warning(
-            "OBSERV book.unknown_fallback key=%r (unsafe filename stem → 'unknown')",
-            key,
+        observe_warn(
+            "book",
+            "unknown_fallback",
+            key=key,
+            note="unsafe filename stem, using 'unknown'; rename the upload",
         )
     return slug
 
@@ -654,9 +695,9 @@ def _lock_key(family: str, book_name: str) -> str:
     `lock#{family}#{book}` so different books hold the same phase concurrently
     while the same book+phase still serializes (matches ecs_entrypoint._lock_key).
     """
-    if MULTI_DOC_ENABLED and book_name:
-        return f"lock#{family}#{book_name}"
-    return f"lock#{family}"
+    from src.utils.phase_lock import lock_key_for_family
+
+    return lock_key_for_family(family, book_name, MULTI_DOC_ENABLED)
 
 
 # Stale-lock reclaim grace window. The trigger no longer waits on NAT (the phase
@@ -668,14 +709,17 @@ NAT_WAIT_SECONDS = int(os.environ.get("NAT_WAIT_SECONDS", "180"))
 
 def _lock_age_seconds(lock_key: str, now: int):
     """Return (age_seconds, observed_ts) of an existing lock from its stored acquire timestamp
-    (`response`), or (None, None) if it can't be read. ``observed_ts`` lets a reclaimer delete ONLY
-    the exact stale lock it saw (conditional delete), closing the stale-reclaim double-launch race.
+    (`response`: ``<time>:<nonce>``, or the bare time of an older row), or (None, None) if it
+    can't be read. ``observed_ts`` is the row's whole ``response`` value; it lets a reclaimer delete
+    ONLY the exact stale lock it saw (conditional delete), closing the stale-reclaim double-launch race.
     Used to avoid reclaiming a just-acquired lock whose holder is still waiting on NAT.
     """
     try:
         item = dynamo.get_item(Key={"cache_key": lock_key}).get("Item", {})
-        ts = int(item.get("response", 0))
-        return (now - ts, ts) if ts else (None, None)
+        raw = item.get("response", 0)
+        ts = lock_token.acquired_at(raw)
+        # the raw value (the token) is what a reclaim's conditional delete must match
+        return (now - ts, str(raw)) if ts else (None, None)
     except Exception as e:  # noqa: BLE001
         logger.warning("lock-age read failed for %s: %s", lock_key, e)
         return (None, None)
@@ -739,7 +783,7 @@ def _validate_parse_keys(keys: list) -> list:
     """
     import re as _re
 
-    s3 = boto3.client("s3")
+    s3 = get_s3()
     min_chars = int(os.environ.get("PARSE_MIN_USABLE_CHARS", "20"))
     kept = []
     for k in keys:
@@ -850,7 +894,7 @@ def _content_keys(keys: list) -> list:
             logger.info("Ignoring compressed file (pre-stage expands these): %s", k)
             continue
         if _is_metadata_sidecar(k):
-            logger.info("OBSERV trigger.metadata_sidecar status=ok key=%r", k)
+            observe("trigger", "metadata_sidecar", status="ok", key=k)
             continue
         if low.endswith(_CONTENT_SUFFIXES):
             out.append(k)
@@ -865,7 +909,7 @@ def _content_keys(keys: list) -> list:
                     k
                 )  # observable SAFE_TITLE fallback (S3/review key)
                 reject_to_review(
-                    boto3.client("s3"),
+                    get_s3(),
                     BUCKET,
                     k,
                     book,
@@ -875,9 +919,12 @@ def _content_keys(keys: list) -> list:
             except Exception as e:  # noqa: BLE001 - never let a reject crash intake
                 logger.warning("Could not reject-to-review %s: %s", k, e)
     if figures:
-        logger.info(
-            "OBSERV trigger.derived_figures status=ok count=%d (book figures, not new content)",
-            figures,
+        observe(
+            "trigger",
+            "derived_figures",
+            status="ok",
+            count=figures,
+            note="book figures, not new content",
         )
     return out
 
@@ -948,14 +995,23 @@ def _ocr_job_in_flight(book: str) -> bool:
     queue. Used to distinguish a legitimate in-flight claim from a silent drop
     (claim written but no job launched). Fails SAFE: on error, assume in flight
     (do not reclaim on uncertain state)."""
-    queues = [OCR_JOB_QUEUE, f"{ENV_NAME}-wwii-chandra-gpu-ondemand"]
+    from src.utils import gpu_ladder
+
+    queues = [OCR_JOB_QUEUE] + [
+        q for q in gpu_ladder.all_queues(ENV_NAME) if q != OCR_JOB_QUEUE
+    ]  # every Spot rung + on-demand: a job moved up the ladder is still in flight
     try:
         batch = _batch_client()
         for q in queues:
             for status in ("SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING"):
-                jobs = batch.list_jobs(jobQueue=q, jobStatus=status).get(
-                    "jobSummaryList", []
-                )
+                try:
+                    jobs = batch.list_jobs(jobQueue=q, jobStatus=status).get(
+                        "jobSummaryList", []
+                    )
+                except Exception as qe:  # noqa: BLE001
+                    if "does not exist" in str(qe):
+                        break  # a ladder deployed without its upper rungs
+                    raise
                 if any(book in j.get("jobName", "") for j in jobs):
                     return True
         return False
@@ -1053,7 +1109,7 @@ def _ocr_media_mismatch(pdf_key: str, book: str) -> bool:
         from src.ingestion.media_detection import detect_media_mismatch
         from src.ingestion.review_reject import reject_to_review
 
-        s3 = boto3.client("s3")
+        s3 = get_s3()
         head = s3.get_object(Bucket=BUCKET, Key=pdf_key, Range="bytes=0-4095")[
             "Body"
         ].read()
@@ -1112,7 +1168,9 @@ def _claim_or_reclaim_ocr(claim_key: str, pdf_name: str) -> bool:
             Item=item, ConditionExpression="attribute_not_exists(cache_key)"
         )
         return True
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         pass
     if _ocr_job_in_flight(pdf_name):
         logger.info(
@@ -1134,9 +1192,7 @@ def _validation_url(key: str) -> str:
     optional URL field), cleaned (http(s), public host). "" when absent or unusable - the OCR is
     then sanitised but never cross-checked against nothing. Never raises."""
     try:
-        meta = (
-            boto3.client("s3").head_object(Bucket=BUCKET, Key=key).get("Metadata") or {}
-        )
+        meta = get_s3().head_object(Bucket=BUCKET, Key=key).get("Metadata") or {}
     except Exception as e:  # noqa: BLE001 - absent/transient: no validation
         logger.warning("validation-url lookup failed for %s: %s", key, e)
         return ""
@@ -1218,7 +1274,7 @@ def _submit_ocr(pdf_key: str) -> bool:
         # reliably, unlike the original upload's S3 tags).
         if _is_structured_reference(pdf_key):
             try:
-                boto3.client("s3").put_object(
+                get_s3().put_object(
                     Bucket=BUCKET,
                     Key=f"ocr-output/{pdf_name}/.structured",
                     Body=b"oob",
@@ -1239,7 +1295,7 @@ def _submit_ocr(pdf_key: str) -> bool:
             # The merge promotes only once EVERY chunk of this submission is in (one merge,
             # whole book): record the expected chunks BEFORE any job can finish.
             manifest.write_manifest(
-                boto3.client("s3"),
+                get_s3(),
                 BUCKET,
                 pdf_name,
                 manifest.build_manifest(
@@ -1292,15 +1348,18 @@ def _seed_docs(keys: list, next_phase: str) -> None:
     docs and exit. One doc per book (derived from contentrepository/{book}/...),
     status held_unprocessed, at the given next_phase. Idempotent upsert."""
     from src.ingestion import doc_lifecycle
+    from src.ingestion.book_slug import UNKNOWN, content_slug
 
     books: dict = {}
     for k in keys:
-        parts = k.split("/")
-        if len(parts) >= 2 and parts[0] == "contentrepository":
-            books[parts[1]] = k  # book -> a representative source key
+        if k.startswith("contentrepository/"):
+            # the SAME slug rule the phase tasks use for BOOK_NAME (skips a _system/user- segment)
+            slug = content_slug(k)
+            if slug != UNKNOWN:
+                books[slug] = k  # book -> a representative source key
     for book, src_key in books.items():
         try:
-            doc_lifecycle.upsert(
+            seeded = doc_lifecycle.upsert(
                 book,
                 status="held_unprocessed",
                 book=book,
@@ -1308,7 +1367,42 @@ def _seed_docs(keys: list, next_phase: str) -> None:
                 source_path=src_key,
             )
         except Exception as e:
-            logger.warning("Failed to seed doc# for %s: %s", book, e)
+            observe_error(
+                "doc_lifecycle",
+                "seed_failed",
+                doc_id=book,
+                reason=type(e).__name__,
+                note="the doc# seed write failed, so the dispatcher will not find this book; "
+                "check the Lambda's DynamoDB access, then re-upload or reconcile",
+            )
+            continue
+        if not seeded:
+            _note_refused_seed(doc_lifecycle, book)
+
+
+def _note_refused_seed(doc_lifecycle, book: str) -> None:
+    """A re-seed was refused. In progress = routine (new chapters of a running book): no alert.
+    Done = the upload reached us past the title gate (which rejects a same-work re-upload and a
+    different work under the same title), so the owner must reset the doc# on purpose: counted
+    alert with the action. (The doc row stores no content checksum; the gate holds it.)
+    """
+    try:
+        status = (doc_lifecycle.get(book) or {}).get("status", "")
+    except Exception:  # noqa: BLE001 - the refusal alert below still names the book
+        status = "unknown"
+    if status in doc_lifecycle.IN_FLIGHT or status == doc_lifecycle.CLAIMED:
+        logger.info("doc# %s is %s; re-seed skipped", book, status)
+        return
+    observe_warn_counted(
+        "doc_lifecycle",
+        "reseed_of_done_doc",
+        key=("done" if status == doc_lifecycle.DONE else status,),
+        book=book,
+        doc_status=status,
+        note="a re-upload reached a book that is already done, so it was NOT reprocessed. If "
+        "the content changed, reset its doc# record to held_unprocessed (and clear its title "
+        "marker) to reprocess it; otherwise ignore the upload",
+    )
 
 
 def _start_dispatcher(reason: str) -> bool:
@@ -1362,23 +1456,458 @@ TASK_FAMILIES = {
 }
 
 ecs = boto3.client("ecs")
-s3 = boto3.client("s3")
-dynamo = boto3.resource("dynamodb").Table(CACHE_TABLE)
+s3 = get_s3()
+dynamo = get_dynamo_table(CACHE_TABLE, region=AWS_REGION)
+
+
+# ECS stop codes for a stop from OUTSIDE the task: not the book's fault (owner 2026-11-18)
+OUTSIDE_STOPS = (
+    "SpotInterruption",
+    "UserInitiated",
+    "ServiceSchedulerInitiated",
+    "TerminationNotice",
+)
 
 
 def _handle_task_stopped_event(event):
-    """Spot-interruption recovery (dev-wwii-spot-recovery rule). A task STOPPED — recover NOW rather
-    than waiting up to 15 min for the scheduled sweep. Reuses the SAME safe reconciliation
-    (_handle_scheduled_check: clear a lock only when no RUNNING task remains, then drain pending#*),
-    so there is no new double-launch surface — the authoritative STOPPED event just runs it now.
+    """A pipeline task STOPPED (the dev-wwii-spot-recovery and dev-wwii-task-failure rules): report
+    it (_report_task_stop, task 1.1b), then recover NOW rather than waiting for the hourly sweep.
+    Reuses the SAME safe reconciliation (_handle_scheduled_check: clear a lock only when no RUNNING
+    task remains, then drain pending#*), so there is no new double-launch surface.
     """
-    reason = str(event.get("detail", {}).get("stoppedReason", ""))
-    logger.warning(
-        "OBSERV spot.task_stopped status=warn reason=%s — running immediate lock/pending "
-        "reconciliation (spot-interruption recovery)",
-        " ".join(reason.split())[:120] or "unknown",
+    detail = event.get("detail") or {}
+    undelivered = None
+    reason = str(detail.get("stoppedReason", ""))
+    observe(
+        "spot",
+        "task_stopped",
+        status="warn",
+        reason=(" ".join(reason.split())[:120] or "unknown"),
+        code=detail.get("stopCode", ""),
+        note="running immediate lock/pending reconciliation",
     )
-    return _handle_scheduled_check()
+    task_id = str(detail.get("taskArn", "")).rsplit("/", 1)[-1]
+    try:
+        _report_task_stop(detail)
+    except StopAlertUndelivered as e:
+        undelivered = e  # retried below, after the recovery
+    except Exception as e:  # noqa: BLE001 - recovery must still run
+        observe_alert(
+            "phase",
+            "stop_report_failed",
+            note="a stopped task could not be reported or its Spot ladder updated; the "
+            "recovery below still runs. Check the trigger Lambda logs",
+            dedup_key=task_id,
+            task=task_id,
+            error=type(e).__name__,
+        )
+    result = _handle_scheduled_check()
+    if undelivered:
+        # not raised: the report is stored and listed, and the next scheduled check (every
+        # ReconciliationIntervalMinutes) re-sends it - failing the invocation would only add a
+        # Lambda error alarm and a DLQ message for the same, already-handled stop
+        observe(
+            "stop",
+            "report_deferred",
+            status="ok",
+            task=task_id[:64],
+        )
+    return result
+
+
+class StopAlertUndelivered(RuntimeError):
+    """A stop alert could not be published (SNS): the invocation fails so it is retried."""
+
+
+def _override_env(detail: dict) -> dict:
+    """The container environment overrides of a task event, as a dict."""
+    env = {}
+    for c in (detail.get("overrides") or {}).get("containerOverrides") or []:
+        env.update(
+            {kv.get("name"): kv.get("value") for kv in c.get("environment") or []}
+        )
+    return env
+
+
+def _first_nonzero_exit(detail: dict):
+    exits = [c.get("exitCode") for c in detail.get("containers") or []]
+    return next((x for x in exits if x not in (None, 0)), exits[0] if exits else None)
+
+
+def _stop_facts(detail: dict) -> dict:
+    """The fields of an ECS Task State Change (STOPPED) event that the report uses."""
+    return {
+        "task_id": str(detail.get("taskArn", "")).rsplit("/", 1)[-1],
+        "family": str(detail.get("group", "")).removeprefix("family:"),
+        "book": _override_env(detail).get("BOOK_NAME", ""),
+        "base": _override_env(detail).get("SPOT_LADDER_BASE", ""),
+        "code": str(detail.get("stopCode", "")),
+        "reason": " ".join(str(detail.get("stoppedReason", "")).split())[:160],
+        "exit": _first_nonzero_exit(detail),
+        "cpu": int(detail.get("cpu") or 0),
+        "memory": int(detail.get("memory") or 0),
+    }
+
+
+STOP_REPORT_STALE_S = 960  # longer than this Lambda's 900 s timeout
+
+
+def _first_report(task_id: str) -> bool:
+    """True when this task's stop should be reported now: not seen yet, or a report that started
+    and never finished (the Lambda timed out or crashed) - EventBridge retries the event. Both
+    rules can deliver the same event; a finished or in-progress report is not repeated.
+    """
+    now = int(time.time())
+    try:
+        # an update, not a put: a failed report's stored facts survive the claim, so a sweep that
+        # dies mid-report leaves a stale "started" row the next sweep can still re-send
+        dynamo.update_item(
+            Key={"cache_key": f"stopevt#{task_id}"},
+            UpdateExpression="SET #s = :started, started_at = :now, #ttl = :ttl",
+            ConditionExpression=(
+                "attribute_not_exists(cache_key) OR #s = :failed OR "
+                "(#s = :started AND started_at < :stale)"
+            ),
+            ExpressionAttributeNames={"#s": "status", "#ttl": "ttl"},
+            ExpressionAttributeValues={
+                ":started": "started",
+                ":failed": "failed",
+                ":now": now,
+                ":ttl": now + 7 * 86400,
+                ":stale": now - STOP_REPORT_STALE_S,
+            },
+        )
+        return True
+    except Exception as e:  # noqa: BLE001 - only the guard means "already reported"
+        if condition_failed(e):
+            return False
+        raise
+
+
+FAILED_STOPS_KEY = "stopevt#failed"  # the ids of stops whose alert SNS did not take
+SWEEP_MAX = 20  # stops re-reported per scheduled check (each is one alert)
+
+
+def _report_done(facts: dict, delivered: bool = True) -> None:
+    """Mark the report done, or failed (its alert was not published): a failed report keeps its
+    facts and is listed under FAILED_STOPS_KEY, so the next scheduled check re-reports it (task
+    1.1b follow-up)."""
+    task_id = facts["task_id"]
+    if delivered:
+        dynamo.update_item(
+            Key={"cache_key": f"stopevt#{task_id}"},
+            UpdateExpression="SET #s = :s",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":s": "done"},
+        )
+        return
+    # listed FIRST: a listed id whose facts never got stored is still alerted (stop_report_lost)
+    dynamo.update_item(
+        Key={"cache_key": FAILED_STOPS_KEY},
+        UpdateExpression="ADD tasks :t",
+        ExpressionAttributeValues={":t": {task_id}},
+    )
+    dynamo.update_item(
+        Key={"cache_key": f"stopevt#{task_id}"},
+        UpdateExpression="SET #s = :s, facts = :f",
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":s": "failed", ":f": json.dumps(facts)},
+    )
+    # escalate=False: the alert channel (SNS) is what failed, so publishing again cannot help
+    observe_error(
+        "phase",
+        "stop_alert_undelivered",
+        task=task_id,
+        note="SNS did not take the alert; the next scheduled check re-sends it. Check SNS "
+        "(the phase2-complete topic) if this repeats",
+        escalate=False,
+    )
+    raise StopAlertUndelivered(task_id)
+
+
+def _report_task_stop(detail: dict) -> None:
+    """One alert per stopped pipeline task, with its cause and what happens next (task 1.1b):
+
+    * a Spot reclaim moves the book up its price ladder and ALWAYS alerts (never benign): the
+      reclaim count, whether the task's emergency upload worked, and the next launch;
+    * any other stop the task did not report itself (killed outright, out of memory, no network
+      for its alert) is alerted here;
+    * an outside stop of a Phase 3 task gives back the attempt the task claimed, if the task could
+      not (src/utils/task_marker).
+    """
+
+    facts = _stop_facts(detail)
+    if facts["family"] not in set(TASK_FAMILIES.values()) or not facts["task_id"]:
+        return  # services (OpenSERP) and tasks this Lambda does not launch
+    if not _first_report(facts["task_id"]):
+        return
+    _report_facts(facts)
+
+
+def _report_facts(facts: dict) -> None:
+    """Report one claimed stop (see _report_task_stop); raises StopAlertUndelivered if its alert
+    was not published (the facts are kept for the scheduled sweep, _sweep_failed_stop_reports).
+    """
+    from src.utils import task_marker
+
+    marker = task_marker.read(dynamo, facts["task_id"])
+    outside = facts["code"] in OUTSIDE_STOPS
+    gave_back = _give_back_for_task(facts, marker) if outside else False
+    delivered = True
+    if facts["code"] == "SpotInterruption":
+        # always alerted, even if the task alerted too: only this alert has the next launch
+        delivered = _alert_spot_reclaim(facts, marker, gave_back)
+    elif (
+        facts["exit"] not in (0, None)
+        or outside
+        or facts["code"] == "TaskFailedToStart"
+    ):
+        if not marker.get("alerted"):
+            delivered = _alert_unreported_stop(facts, marker, gave_back)
+    _report_done(facts, delivered)
+
+
+def _forget_failed_stop(task_id: str) -> None:
+    dynamo.update_item(
+        Key={"cache_key": FAILED_STOPS_KEY},
+        UpdateExpression="DELETE tasks :t",
+        ExpressionAttributeValues={":t": {task_id}},
+    )
+
+
+def _stored_facts(task_id: str, row: dict) -> Optional[dict]:
+    """The facts a failed report stored, or None if they are missing or not this task's."""
+    try:
+        facts = json.loads(str(row.get("facts", "")))
+    except ValueError:
+        return None
+    if (
+        not isinstance(facts, dict)
+        or facts.get("task_id") != task_id
+        or not isinstance(facts.get("family"), str)
+        or facts["family"] not in set(TASK_FAMILIES.values())
+    ):
+        return None
+    return facts
+
+
+def _resend_failed_stop(task_id: str) -> Optional[bool]:
+    """Re-report one listed stop: True sent, None nothing to send (dropped from the list or a
+    report in progress), False its alert still failed (SNS still down)."""
+    row = dynamo.get_item(Key={"cache_key": f"stopevt#{task_id}"}).get("Item")
+    status = (row or {}).get("status")
+    if status == "done":
+        _forget_failed_stop(task_id)  # reported meanwhile
+        return None
+    if status == "started" and not _stale_start(row or {}):
+        return None  # a report in progress: next check
+    facts = _stored_facts(task_id, row or {})
+    if facts is None:
+        _forget_failed_stop(task_id)
+        observe_error(
+            "phase",
+            "stop_report_lost",
+            note=(
+                "a stopped task's alert was never delivered and its stored report has "
+                "expired or is unreadable. Look up the task in the trigger Lambda logs "
+                "(OBSERV phase.stop_alert_undelivered) and check its book by hand"
+            ),
+            task=task_id[:64],
+        )
+        return None
+    if not _first_report(task_id):
+        return None
+    try:
+        _report_facts(facts)
+    except StopAlertUndelivered:
+        return False  # still failing: kept for the next hour
+    _forget_failed_stop(task_id)
+    return True
+
+
+def _stale_start(row: dict) -> bool:
+    """A "started" report older than the Lambda timeout: its reporter died (_first_report's
+    stale rule), so it may be re-sent."""
+    try:
+        return int(row.get("started_at", 0)) < int(time.time()) - STOP_REPORT_STALE_S
+    except (TypeError, ValueError):
+        return True
+
+
+def _sweep_failed_stop_reports() -> int:
+    """Hourly: re-report the stops whose alert SNS never took, after Lambda's own two async
+    retries were spent (else the alert is lost). One small item lists them (no table scan).
+    Stops at the first alert that still fails (SNS is still down). Returns how many it sent.
+    """
+    item = dynamo.get_item(Key={"cache_key": FAILED_STOPS_KEY}).get("Item") or {}
+    listed = sorted(str(t) for t in item.get("tasks") or ())
+    sent = 0
+    for task_id in listed[:SWEEP_MAX]:
+        try:
+            outcome = _resend_failed_stop(task_id)
+        except Exception as e:  # noqa: BLE001 - one bad id must not block the others
+            # escalate=False: this is the re-send of an undelivered alert (phase.stop_alert_
+            # undelivered already reported it); the alert channel may be what failed
+            observe_error(
+                "stop",
+                "resend_failed",
+                task=task_id[:64],
+                err=type(e).__name__,
+                note="kept for the next check; check the trigger Lambda's DynamoDB access and "
+                "this task's stopevt# row",
+                escalate=False,
+            )
+            continue
+        if outcome is False:
+            break
+        sent += 1 if outcome else 0
+    if listed:
+        observe(
+            "stop",
+            "sweep",
+            status="ok",
+            sent=sent,
+            listed=len(listed),
+        )
+    return sent
+
+
+def _sweep_stop_reports_safely() -> None:
+    """The scheduled sweep; never stops the lock check that follows (the list is kept)."""
+    try:
+        _sweep_failed_stop_reports()
+    except Exception as e:  # noqa: BLE001
+        observe(
+            "stop",
+            "sweep_failed",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "stop alerts SNS did not take are retried next hour; check the "
+                "trigger Lambda's DynamoDB access"
+            ),
+        )
+
+
+def _give_back_for_task(facts: dict, marker: dict) -> bool:
+    """Give back the Phase 3 attempt the stopped task claimed and could not give back itself."""
+    from src.utils import pending_queue, task_marker
+
+    if facts["family"] != TASK_FAMILIES.get(PHASE3_TASK_DEF) or not facts["book"]:
+        return False
+    if marker.get("given_back"):
+        return True
+    if not marker.get("claimed"):
+        return False  # the task never counted one: do not forgive an earlier run's
+    # bound to THIS task's claim (claimed_by): never twice, never another run's attempt
+    if pending_queue.give_back(dynamo, facts["book"], task_id=facts["task_id"]):
+        task_marker.mark(dynamo, facts["task_id"], given_back=True)
+        return True
+    return False
+
+
+def _sync_text(facts: dict, marker: dict) -> str:
+    if facts["code"] == "TaskFailedToStart":
+        return "it never started, so no work was lost"
+    if not marker.get("sigterm"):
+        return "it was killed before its emergency upload: up to 2 min of work lost"
+    if marker.get("synced"):
+        return "its emergency upload worked"
+    return "its emergency upload FAILED: up to 2 min of work lost"
+
+
+def _alert_spot_reclaim(facts: dict, marker: dict, gave_back: bool) -> bool:
+    from src.utils import spot_ladder
+
+    rates, frac = _ladder_inputs()
+    state = spot_ladder.record_reclaim(
+        dynamo,
+        facts["family"],
+        facts["book"],
+        facts["cpu"],
+        facts["memory"],
+        rates,
+        frac,
+        task_id=facts["task_id"],
+        base=spot_ladder.parse_base_env(facts["base"]),
+    )
+    nxt = spot_ladder.launch_for(
+        state["base_cpu"], state["base_mem"], state["rung"], rates, frac
+    )
+    limit = (
+        f"${rates.hourly(state['base_cpu'], state['base_mem'], spot=False) * frac:.4f}/h"
+        if rates
+        else "unknown (no fresh rates)"
+    )
+    return observe_alert(
+        "spot",
+        "task_reclaimed",
+        note=(
+            f"Spot reclaim {state['reclaims']} of this book; {_sync_text(facts, marker)}. "
+            f"Next launch: {nxt.describe()}, limit {limit}. Queued work relaunches now; "
+            "repeated reclaims mean Spot capacity is short"
+        ),
+        dedup_key=facts["task_id"],
+        family=facts["family"],
+        book=facts["book"] or "all",
+        reclaims=state["reclaims"],
+        rung=state["rung"],
+        attempt_given_back=gave_back,
+    )
+
+
+def _plain(text: object) -> str:
+    """Task-written text without Slack markup (<!channel>, <url|label>, @mentions)."""
+    return "".join(c for c in str(text) if c not in "<>@")
+
+
+def _relay_task_alert(facts: dict, marker: dict, gave_back: bool) -> bool:
+    """The task wrote its own stop alert but could not send it (no NAT = no route to SNS)."""
+    from src.utils import task_marker
+
+    return observe_alert(
+        "phase",
+        "task_alert_relayed",
+        note=(
+            "the task could not send this alert itself (no network path to SNS): "
+            + _plain(marker.get("unsent_note", ""))[: task_marker.UNSENT_NOTE_MAX]
+            + f". {_sync_text(facts, marker)}"
+        ),
+        dedup_key=facts["task_id"],
+        task_alert=_plain(marker["unsent_event"])[:60],
+        family=facts["family"],
+        book=facts["book"] or "all",
+        attempt_given_back=gave_back,
+    )
+
+
+def _alert_unreported_stop(facts: dict, marker: dict, gave_back: bool) -> bool:
+    """A stop with no alert from the task: an outside stop it recorded (it leaves the alert to
+    this Lambda, which knows the cause), or one it could not report at all."""
+    if marker.get("unsent_event"):
+        return _relay_task_alert(facts, marker, gave_back)
+    queued = facts["family"] == TASK_FAMILIES.get(PHASE3_TASK_DEF) and facts["book"]
+    how = "was stopped" if marker.get("sigterm") else "stopped unreported"
+    code = facts["code"] or "unknown"
+    if facts["exit"] is not None:
+        code += f", exit {facts['exit']}"
+    return observe_alert(
+        "phase",
+        "task_stopped" if marker.get("sigterm") else "task_stopped_unreported",
+        note=(
+            f"the task {how} ({code}: {facts['reason'][:60] or 'no reason'}); "
+            f"{_sync_text(facts, marker)}. "
+            + (
+                "The book stays queued and relaunches now"
+                if queued
+                else "Check its logs, then re-trigger the phase for this book"
+            )
+        ),
+        dedup_key=facts["task_id"],
+        family=facts["family"],
+        book=facts["book"] or "all",
+        attempt_given_back=gave_back,
+    )
 
 
 def _handle_manual_trigger(event):
@@ -1405,8 +1934,13 @@ def _handle_manual_trigger(event):
                 "(set the env to authorize a scope override).",
                 exp,
             )
-    _run_task(task_def, "manual", book_name=book, extra_env=extra_env)
-    return {"status": "launched", "book": book, "phase": phase}
+    launched = _run_task(task_def, "manual", book_name=book, extra_env=extra_env)
+    # not launched = queued (its lock is held, or held for low xAI credit): it runs later
+    return {
+        "status": "launched" if launched else "queued",
+        "book": book,
+        "phase": phase,
+    }
 
 
 def handler(event, _context):
@@ -1415,9 +1949,26 @@ def handler(event, _context):
     if event.get("source") == "manual":
         return _handle_manual_trigger(event)
 
-    # Scheduled stale lock check
+    # Scheduled stale lock check (and a drain of the AV staging area: catches anything a
+    # phase-complete drain left)
     if event.get("source") == "scheduled":
+        _sweep_stop_reports_safely()
+        _start_av_drain("scheduled")
         return _handle_scheduled_check()
+
+    # A drain of the AV staging area (started by phase completion, the schedule, or itself)
+    if event.get("source") == "av-drain":
+        return _run_av_drain(_context)
+
+    # A Phase 3 task finished its book: launch the next queued one that can run (each is tried
+    # until one launches - another may be running in its own task)
+    if event.get("source") == "enrich-next":
+        # True also when every queued book's lock is held (they run or wait their turn)
+        return {"queued_work": _reconcile_phase3("enrich-next")}
+
+    # D22: the OpenSERP workers drained a book's fill (the worker autoscaler): launch that book
+    if event.get("source") == "openserp-drained":
+        return {"launched": _launch_drained_book(str(event.get("book") or ""))}
 
     # ECS Task State Change (the dev-wwii-spot-recovery rule): a task STOPPED — recover immediately.
     if (
@@ -1434,20 +1985,109 @@ def handler(event, _context):
         logger.info("Phase-complete event: phase=%s -> driving next phase", completed)
         return _drive_next_phase(completed)
 
-    # Extract topics and S3 keys from SQS/SNS records
+    return _handle_records(event, _context)
+
+
+def _handle_records(event, context=None):
+    """SNS/SQS records: a trigger-queue batch reports its failing records (``_handle_sqs_batch``);
+    anything else is processed as one event."""
+    records = event.get("Records") or []
+    if records and all(r.get("eventSource") == "aws:sqs" for r in records):
+        return _handle_sqs_batch(records, context)
+    _process_records(event)
+    return None
+
+
+def _process_records(event) -> None:
+    """Extract topics and S3 keys from SQS/SNS records, keep the manifest, route each topic."""
     topics, s3_keys = _extract_records(event)
     logger.info("Trigger topics: %s, keys: %d", topics, len(s3_keys))
 
-    # Write manifest for incremental processing
+    # Write manifest for incremental processing. A manifest that cannot be updated (alerted where
+    # it fails) must not stop routing: the topics are still routed, then the error is re-raised so
+    # the record is retried and its keys are added on a later attempt.
+    manifest_error: Optional[BaseException] = None
     if s3_keys:
-        _update_manifest(s3_keys)
+        try:
+            _update_manifest(s3_keys)
+        except Exception as e:  # noqa: BLE001 - re-raised after routing
+            manifest_error = e
 
     _route_topics(topics, s3_keys)
+    if manifest_error is not None:
+        raise manifest_error
+
+
+SQS_FALLBACK_RESERVE_MS = (
+    60_000  # stop retrying records one by one this close to the timeout
+)
+
+
+def _handle_sqs_batch(records: list, context=None) -> dict:
+    """A batch from the trigger queue (task 1.2f): handled together (the S3 events of one upload
+    debounce into one launch); if that fails, each record is tried on its own and only the ones
+    that fail again go back to the queue (``ReportBatchItemFailures``: after 5 receives, to the
+    alarmed DLQ) - one bad record no longer returns the whole batch of up to 100. Launches are
+    lock- and claim-guarded, so re-processing a record that already launched starts nothing.
+    """
+    if not all(r.get("messageId") for r in records):
+        _process_records(
+            {"Records": records}
+        )  # cannot report per record: all or nothing
+        return {"batchItemFailures": []}
+    try:
+        _process_records({"Records": records})
+        return {"batchItemFailures": []}
+    except Exception as e:  # noqa: BLE001 - narrowed to the failing records below
+        if len(records) == 1:
+            _alert_record_failed(records[0], e)
+            return {"batchItemFailures": [{"itemIdentifier": records[0]["messageId"]}]}
+        observe(
+            "trigger",
+            "batch_failed",
+            status="warn",
+            records=len(records),
+            err=type(e).__name__,
+            note="retrying each record on its own",
+        )
+    failed = []
+    for i, record in enumerate(records):
+        if _near_timeout(context):
+            # out of time: the untried rest go back as they are (retried on their own later)
+            failed += [{"itemIdentifier": r["messageId"]} for r in records[i:]]
+            break
+        try:
+            _process_records({"Records": [record]})
+        except Exception as e:  # noqa: BLE001 - this record goes back to the queue
+            failed.append({"itemIdentifier": record["messageId"]})
+            _alert_record_failed(record, e)
+    return {"batchItemFailures": failed}
+
+
+def _near_timeout(context) -> bool:
+    try:
+        return context.get_remaining_time_in_millis() < SQS_FALLBACK_RESERVE_MS
+    except AttributeError:
+        return False  # no Lambda context (tests, local runs)
+
+
+def _alert_record_failed(record: dict, e: Exception) -> None:
+    observe_error(
+        "trigger",
+        "record_failed",
+        note=(
+            "a trigger-queue message failed and went back to the queue; it is retried, and after "
+            "5 receives moves to the alarmed trigger DLQ. Check the trigger Lambda logs for the "
+            "traceback"
+        ),
+        message=str(record.get("messageId", ""))[:64],
+        error=type(e).__name__,
+    )
 
 
 def _route_topics(topics, s3_keys) -> None:
     """Route each SNS/SQS topic to its handler: content uploads -> media routing; parsed chapters
-    -> Phase 2; dedup-complete -> Phase 3. (ENTITY_TOPIC is a dead path; unknown topics warn.)
+    -> Phase 2; dedup-complete -> releases the books held for the review (Phase 3 per book). (ENTITY_TOPIC is a dead path; unknown topics warn.)
     """
     for topic_name in topics:
         if topic_name == CONTENT_TOPIC:
@@ -1462,17 +2102,56 @@ def _route_topics(topics, s3_keys) -> None:
         elif topic_name == ENTITY_TOPIC:
             pass  # Dead path — Phase 3 triggered via dedup-complete or auto-trigger
         elif topic_name == DEDUP_COMPLETE_TOPIC:
-            logger.info("Dedup complete, launching phase3")
-            _stop_phase2_tasks()
-            # NOTE (fail-closed strand, dev-acceptable): this launches enrichment for
-            # ALL dedup-passed books (no single book_name), so there is no per-book
-            # pending#enrich# queue to seed for a retry. If _run_task fails closed here
-            # (NAT not routable at dedup-approval time — rare, NAT is usually warm by
-            # now), the lock is released but reconcile's per-book phase3 branch won't
-            # auto-retry; the operator simply re-triggers "dedup complete" in the UI.
-            _run_task(PHASE3_TASK_DEF, topic_name)
+            _release_dedup_review_books()
         else:
             logger.warning("Unknown topic: %s", topic_name)
+
+
+def _dedup_review_marked_complete() -> bool:
+    """True when ``dedup/review_status.json`` says the review is complete (the UI writes it before
+    it publishes). A message alone never releases held books; a stale or forged one finds the flag
+    unset (Phase 1 resets it). An unreadable file raises, so the message is redelivered.
+    """
+    try:
+        body = get_s3().get_object(Bucket=BUCKET, Key=DEDUP_STATUS_KEY)
+    except Exception as e:
+        if is_s3_not_found(e):
+            return False
+        raise
+    return bool(json.loads(body["Body"].read()).get("complete"))
+
+
+def _release_dedup_review_books() -> None:
+    """ "Mark complete" in the Dedup Review UI (D26-2): release every book the dedup gate held
+    (queue cause ``dedup_review``) and launch what can run. Each book is its own named Phase 3 run
+    through the normal queue; the others start as each run finishes (``enrich-next``). Nothing
+    runs over the whole corpus. A failure raises, so the message is redelivered."""
+    from src.utils import pending_queue
+
+    if not _dedup_review_marked_complete():
+        observe(
+            "dedup",
+            "release_ignored",
+            status="warn",
+            note="a dedup-complete message arrived but the review is not marked complete "
+            "(dedup/review_status.json), so no held book was released; press Mark complete in "
+            "the Dedup Review",
+        )
+        return
+    try:
+        books = pending_queue.resume_cause(dynamo, pending_queue.REVIEW_HOLD)
+    except Exception as e:
+        observe_error(
+            "dedup",
+            "release_failed",
+            note=f"the held books could not be released ({type(e).__name__}); press Mark "
+            "complete again in the Dedup Review",
+            error=type(e).__name__,
+        )
+        raise
+    observe("dedup", "released", books=len(books), names=",".join(books[:20]))
+    if books:
+        _reconcile_phase3("dedup-complete")
 
 
 def _handle_content_topic(s3_keys: list) -> None:
@@ -1492,10 +2171,10 @@ def _handle_content_topic(s3_keys: list) -> None:
     _submit_ocr_batch(ocr_keys)
     # EPUB/DOCX -> Phase-0 convert task (pandoc); its chapter-structure upload re-triggers parse.
     for k in convert_keys:
-        _submit_convert(k)
+        _submit_phase0(k, PHASE0_TASK_DEF, "content-uploaded-convert", "CONVERT_KEY")
     # Video -> Phase-0 video task (transcribe + speaker-id) -> chapter structure -> parse.
     for k in video_keys:
-        _submit_video(k)
+        _submit_phase0(k, PHASE0_VIDEO_TASK_DEF, "content-uploaded-video", "VIDEO_KEY")
     if not parse_keys:
         return
     parse_keys = _validate_parse_keys(parse_keys)
@@ -1525,6 +2204,144 @@ def _submit_ocr_batch(ocr_keys: list) -> None:
             logger.warning("OCR submit did not proceed for %s", k)
 
 
+# one ClamAV chunk: the task launch plus its result poll (av_scan._poll_av_result, 600 s), with
+# margin - a drain invocation starts a chunk only while this much time is left
+_AV_CHUNK_BUDGET_S = 700
+
+
+def _start_av_drain(reason: str) -> None:
+    """Drain unscanned/ in a separate, asynchronous invocation of this function (never blocks the
+    caller). Fail-safe: a failed request is said; the 15-minute scheduled check starts one too.
+    """
+    if not AV_SCAN_ENABLED:
+        return
+    try:
+        boto3.client("lambda").invoke(
+            FunctionName=os.environ.get("AWS_LAMBDA_FUNCTION_NAME", ""),
+            InvocationType="Event",
+            Payload=json.dumps({"source": "av-drain", "reason": reason}).encode(),
+        )
+    except Exception as e:  # noqa: BLE001 - the scheduled check starts a drain anyway
+        observe(
+            "av",
+            "drain_start_failed",
+            status="warn",
+            reason=reason,
+            err=type(e).__name__,
+            note=(
+                "the staged binaries wait for the next scheduled check (15 min). "
+                "Check this function's lambda:InvokeFunction"
+            ),
+        )
+
+
+def _add_av_totals(out, gate: bool = False) -> None:
+    """Add one AV pass's once-per-file counts (promoted, infected) to the run's AV totals (the
+    phase notice reports them, src/utils/av_totals). ``gate``: the upload gate moves nothing it
+    clears (and its clean list holds the batch's text files) and a retried batch is scanned
+    again, so only its infected files - moved to quarantine/, never seen twice - are added.
+    Never raises."""
+    from src.utils import av_totals
+
+    if hasattr(out, "totals"):
+        counts = out.totals()
+        if gate:
+            counts = {"infected": counts.get("infected", 0)}
+        av_totals.add(dynamo, counts)
+
+
+def _say_drain_left(out, where: str = "phase_drain", held: str = "") -> None:
+    """What an AV pass left unpromoted, by cause: clean files whose promotion FAILED (a role / S3
+    problem: the move alert names the error) apart from files the scanner gave NO verdict for (a
+    ClamAV problem). Both stay where they are and are retried (fail-closed). ``where`` names the
+    pass (``phase_drain``: the unscanned/ drain; ``gate``: the upload gate), ``held`` its own
+    no-verdict note."""
+    failed = len(getattr(out, "promote_failed_keys", None) or [])
+    no_verdict = len(out.unscanned_keys) - failed
+    # owner 2026-12-11: a drain's leftovers are logged, not alerted per pass - they stay in
+    # unscanned/, so the phase notice counts them and the stuck backstop alerts a lasting one. The
+    # GATE's leftovers sit at their own key, outside unscanned/, and are dropped from this batch:
+    # nothing else would ever say so, so the gate still alerts.
+    escalate = where == "gate"
+    if failed:
+        observe_error(
+            "av",
+            f"{where}_promote_failed",
+            escalate=escalate,
+            count=failed,
+            note="the scanner CLEARED these binaries but moving them to their production key "
+            "failed, so they stay unpromoted and are rescanned every pass. The "
+            "av.quarantine_move_failed alert names the S3 error; check the trigger role's "
+            "s3:GetObject/PutObject on the destination prefix",
+        )
+    if no_verdict:
+        observe_error(
+            "av",
+            f"{where}_unscanned",
+            escalate=escalate,
+            count=no_verdict,
+            note=held
+            or "the scanner gave no verdict for these staged binaries, so they were NOT "
+            "promoted and stay in unscanned/ for the next drain. If the count does not fall, "
+            "check the ClamAV task (AvScanTaskDef) logs",
+        )
+
+
+def _run_av_drain(context) -> dict:
+    """One drain invocation: scan chunks while a whole chunk still fits in this invocation, then
+    hand the rest to a fresh invocation. Another active drainer (the S3 lock) means nothing to do.
+    """
+    from src.ingestion.av_scan import drain_unscanned
+
+    remaining = context.get_remaining_time_in_millis() / 1000 if context else 900.0
+    deadline = time.monotonic() + max(0.0, remaining - _AV_CHUNK_BUDGET_S)
+    from src.utils import av_totals
+
+    try:
+        try:
+            out = drain_unscanned(s3, BUCKET, _make_av_scanner(), deadline=deadline)
+        except Exception as e:  # noqa: BLE001 - said; the scheduled check drains again
+            observe(
+                "av",
+                "phase_drain_failed",
+                status="warn",
+                reason=type(e).__name__,
+                note=(
+                    "the staged binaries wait for the next drain. Check the ClamAV task "
+                    "(AvScanTaskDef) logs"
+                ),
+            )
+            # an earlier drain's move errors are no longer what is true now
+            av_totals.set_last_errors(dynamo, {})
+            return {"action": "av_drain", "ok": False}
+        return _after_av_drain(out)
+    finally:
+        # the backstop runs whatever the drain did - a drain that fails every time is exactly
+        # when files pile up in unscanned/ (review 2026-12-11)
+        av_totals.alert_if_stuck(dynamo, s3, BUCKET)
+
+
+def _after_av_drain(out) -> dict:
+    """Log, count and continue one finished drain (``_run_av_drain``)."""
+    from src.utils import av_totals
+
+    observe(
+        "av",
+        "phase_drain",
+        status="ok",
+        promoted=len(out.clean_keys),
+        quarantined=len(out.quarantined_keys),
+        unscanned=len(out.unscanned_keys),
+        more=out.more,
+    )
+    _say_drain_left(out)
+    _add_av_totals(out)
+    av_totals.set_last_errors(dynamo, getattr(out, "move_errors", None) or {})
+    if out.more and (out.clean_keys or out.quarantined_keys):
+        _start_av_drain("continue")  # only while it progresses: never a loop of no-ops
+    return {"action": "av_drain", "ok": True, "more": out.more}
+
+
 def _drive_next_phase(completed_phase: str) -> dict:
     """Event-driven phase chaining: a completed phase invokes this to launch the
     NEXT phase immediately from parked pending#* queues (instead of relying on the
@@ -1536,24 +2353,15 @@ def _drive_next_phase(completed_phase: str) -> dict:
     just reconcile all pending queues. Delegates to _reconcile_pending so the
     event-driven path and the scheduled backstop share ONE drain implementation.
     """
-    # On Phase-3 completion, drain the unscanned/ AV queue: downloaded map/image binaries were
-    # staged to unscanned/ by the Phase-3 final sync (never prod un-scanned). Scan+promote them
-    # with the SAME ClamAV scanner (clean->prod, infected->quarantine/+alert, unscannable->stay).
+    # On Phase-2 or Phase-3 completion, drain the unscanned/ AV queue: every binary a task writes
+    # (maps, images, photos, portraits, patches) is staged to unscanned/ by its upload (never prod
+    # un-scanned; av_scan.staged_key). Scan+promote them with the SAME ClamAV scanner (clean->prod,
+    # infected->quarantine/+alert, unscannable->stay). An empty queue launches no scan task.
     # Fail-safe: a drain error never blocks phase chaining.
-    if completed_phase == "3" and AV_SCAN_ENABLED:
-        try:
-            from src.ingestion.av_scan import drain_unscanned
-
-            out = drain_unscanned(s3, BUCKET, _make_av_scanner())
-            logger.info(
-                "OBSERV av.phase3_drain promoted=%d quarantined=%d status=ok",
-                len(out.clean_keys),
-                len(out.quarantined_keys),
-            )
-        except Exception as e:  # noqa: BLE001 - AV drain must not block phase chaining
-            logger.warning(
-                "OBSERV av.phase3_drain_failed reason=%s status=warn", type(e).__name__
-            )
+    # The drain runs in its OWN invocation (``_start_av_drain``): a chunk can take ~10 min, so an
+    # inline drain could outlive this Lambda and strand both its lock and the phase chain.
+    if completed_phase in ("2", "3"):
+        _start_av_drain(f"phase-{completed_phase}")
 
     launched = _reconcile_pending(reason=f"phase-{completed_phase}-complete")
     return {
@@ -1652,36 +2460,83 @@ def _reconcile_phase3(reason: str) -> bool:
     pending_enrich = _get_pending_books_for_enrich()
     if not pending_enrich:
         return False
-    logger.info(
-        "Reconcile (%s): enrich queue for %s -> launching Phase 3",
-        reason,
-        pending_enrich[0],
-    )
-    _run_task(PHASE3_TASK_DEF, f"reconcile-{reason}", book_name=pending_enrich[0])
-    return True
+    # Queue rows now stay while their book runs (src/utils/pending_queue), so the first one may
+    # be running: try each until one actually launches, instead of re-queuing the first forever
+    # (per-book locks would otherwise starve every other queued book).
+    for book in pending_enrich:
+        logger.info(
+            "Reconcile (%s): enrich queue for %s -> launching Phase 3", reason, book
+        )
+        if _run_task(PHASE3_TASK_DEF, f"reconcile-{reason}", book_name=book):
+            return True
+    return True  # queued work exists; every book's lock is held (they run or wait)
+
+
+def _clear_lock_if_stale(family: str, now: Optional[int] = None) -> bool:
+    """Delete ``lock#<family>`` only when NO task of the family is running or pending AND the lock
+    is older than the launch grace (a fresh lock's holder may not have called run_task yet), and
+    only the exact row read (conditional on its token): a lock a new launch took in between is
+    never deleted. Returns True when it was cleared. A failed check is alerted, never fatal.
+    """
+    lock_key = f"lock#{family}"
+    now = int(time.time()) if now is None else now
+    try:
+        lock_age, observed = _lock_age_seconds(lock_key, now)
+        if lock_age is None:
+            return False  # no lock (or no readable acquire time: the TTL removes it)
+        grace = NAT_WAIT_SECONDS + 120  # the launch grace of _try_reclaim_if_gone
+        if lock_age <= grace:
+            return False
+        running = ecs.list_tasks(
+            cluster=CLUSTER, family=family, desiredStatus="RUNNING"
+        ).get("taskArns", [])
+        if running:
+            return False
+        dynamo.delete_item(
+            Key={"cache_key": lock_key},
+            ConditionExpression="#r = :observed",
+            ExpressionAttributeNames={"#r": "response"},
+            ExpressionAttributeValues={":observed": observed},
+        )
+        observe("lock", "stale_cleared", family=family, age_s=lock_age)
+        return True
+    except Exception as e:  # noqa: BLE001 - one family's check must not stop the others
+        if condition_failed(e):
+            return (
+                False  # a new launch took the lock after we read it: theirs, left alone
+            )
+        observe_warn(
+            "lock",
+            "scheduled_check_failed",
+            family=family,
+            err=type(e).__name__,
+            note="the hourly stale-lock check failed for this family; a stale lock now waits for "
+            "its TTL. Check the trigger role's dynamodb:GetItem/DeleteItem and ecs:ListTasks",
+        )
+        return False
 
 
 def _handle_scheduled_check():
     """Hourly lock check + dedup reconciliation."""
     logger.info("Scheduled lock check")
     for _task_def, family in TASK_FAMILIES.items():
-        lock_key = f"lock#{family}"
-        try:
-            existing = dynamo.get_item(Key={"cache_key": lock_key}).get("Item")
-            if existing:
-                running = ecs.list_tasks(
-                    cluster=CLUSTER, family=family, desiredStatus="RUNNING"
-                ).get("taskArns", [])
-                if not running:
-                    dynamo.delete_item(Key={"cache_key": lock_key})
-                    logger.info("Cleared stale lock: %s", family)
-        except Exception as e:
-            logger.warning("Lock check failed for %s: %s", family, e)
+        _clear_lock_if_stale(family)
 
     # Backstop reconciliation: the event-driven phase-complete chain is primary,
     # but if a phase-complete invoke was lost, this scheduled poll drains any
     # parked pending#* queue when the cluster is idle. Shared drain implementation
     # (WARNING-level errors) — this is the B460-strand fix (was a silent block).
+    try:
+        _release_credit_holds()  # task 1.1e: imports held while credit was low
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - the hold was put back; the reconcile still runs
+        observe(
+            "credit",
+            "release_failed",
+            status="warn",
+            err=type(e).__name__,
+        )
     _reconcile_pending(reason="scheduled-backstop")
 
     return {"action": "lock_check_complete"}
@@ -1725,10 +2580,12 @@ def _extract_records(event):
             # + _route_topics — defeating the _trusted_topic_name gate for the key path.
             s3_keys.extend(rec_keys)
         elif rec_keys:
-            logger.warning(
-                "OBSERV trigger.untrusted_keys_dropped topic=%s n=%d",
-                str(topic_arn)[:120],
-                len(rec_keys),
+            observe(
+                "trigger",
+                "untrusted_keys_dropped",
+                status="warn",
+                topic=str(topic_arn)[:120],
+                n=len(rec_keys),
             )
     return topics, s3_keys
 
@@ -1796,12 +2653,54 @@ def _update_manifest(s3_keys):
 
 
 def _read_manifest(manifest_key: str):
-    """Read the current pending manifest + its ETag. Missing/unreadable -> ([], None) (create)."""
+    """Read the current pending manifest + its ETag. Missing -> ([], None) (create). Any other
+    error is observed and re-raised: returning ([], None) would make the caller's create-write
+    replace the existing manifest with only the new keys (the old chapters would never parse).
+    """
     try:
         resp = s3.get_object(Bucket=BUCKET, Key=manifest_key)
-        return json.loads(resp["Body"].read()), resp["ETag"]
-    except Exception:  # noqa: BLE001 - no manifest yet
-        return [], None
+        body = resp["Body"].read()
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - missing is the create case; the rest is re-raised
+        if is_s3_not_found(e):
+            return [], None
+        observe_error(
+            "manifest",
+            "read_failed",
+            key=manifest_key,
+            err=type(e).__name__,
+            note="the pending manifest exists but could not be read, so it was NOT overwritten "
+            "(the S3 event is retried). Check the trigger Lambda's s3:GetObject on manifests/ "
+            "and that manifests/pending.json is valid JSON",
+        )
+        raise
+    try:
+        keys = json.loads(body)
+        if not isinstance(keys, list):
+            raise ValueError("not a list")
+    except ValueError:  # JSONDecodeError is a ValueError
+        return _quarantine_manifest(manifest_key, body), resp["ETag"]
+    return keys, resp["ETag"]
+
+
+def _quarantine_manifest(manifest_key: str, body: bytes) -> list:
+    """The manifest is not a JSON list: every invocation would fail on it forever. Keep a copy
+    beside it, alert, and let the caller replace it (IfMatch on its ETag) with the new keys.
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    copy_key = f"{manifest_key[:-5]}.corrupt-{stamp}.json"
+    s3.put_object(Bucket=BUCKET, Key=copy_key, Body=body)
+    observe_error(
+        "manifest",
+        "corrupt_replaced",
+        key=manifest_key,
+        copy=copy_key,
+        note=f"the pending manifest was not a JSON list; it was copied to {copy_key} and "
+        "replaced with the new keys only. Merge the chapter keys from the copy back into "
+        f"{manifest_key} (a JSON list of S3 keys), then delete the copy",
+    )
+    return []
 
 
 def _manifest_retry(e: Exception, attempt: int, s3_keys) -> bool:
@@ -1837,18 +2736,6 @@ def _observe_manifest_drop(s3_keys, reason: str) -> None:
         count=len(s3_keys),
         reason=reason,
     )
-
-
-def _stop_phase2_tasks():
-    """Stop running Phase 2 tasks before launching Phase 3."""
-    try:
-        family = f"{ENV_NAME}-wwii-phase2-extract"
-        tasks = ecs.list_tasks(cluster=CLUSTER, family=family, desiredStatus="RUNNING")
-        for arn in tasks.get("taskArns", []):
-            ecs.stop_task(cluster=CLUSTER, task=arn, reason="Phase 3 starting")
-            logger.info("Stopped phase2 task: %s", arn.split("/")[-1])
-    except Exception as e:
-        logger.warning("Failed to stop phase2 tasks: %s", e)
 
 
 def _cancel_delayed_teardown():
@@ -1897,15 +2784,24 @@ def _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries):
         BUCKET,
         binaries,
         _make_av_scanner(),
-        region=os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
+        region=get_aws_region(),
     )
     clean = set(outcome.clean_keys)
-    if outcome.quarantined_keys:
+    if outcome.quarantined_keys or outcome.unscanned_keys:
         logger.warning(
-            "AV gate quarantined %d of %d binaries",
+            "AV gate: %d of %d binaries quarantined, %d unscanned (held, not advanced)",
             len(outcome.quarantined_keys),
             len(binaries),
+            len(outcome.unscanned_keys),
         )
+    _add_av_totals(outcome, gate=True)
+    _say_drain_left(
+        outcome,
+        where="gate",
+        held="the scanner gave no verdict for these binaries, so they were held back from "
+        "this batch (never advanced unscanned) and stay in S3 for a retry. If it repeats, "
+        "check the ClamAV task (AvScanTaskDef) logs",
+    )
     return (
         [k for k in ocr_keys if k in clean],
         [k for k in convert_keys if k in clean],
@@ -1928,21 +2824,41 @@ def _source_renamed(key: str, slug: str) -> bool:
     """True (and the upload sent to review) when this source document is already ingested under
     ANOTHER slug: its slug is immutable, so the same document is not ingested twice under two
     names. Checksums the file (a file over SOURCE_BIND_MAX_BYTES is not checked, logged).
-    Fail-open: on an error the upload proceeds (alerted by _bind_source)."""
-    s3 = boto3.client("s3")
+
+    Fail-CLOSED (the owner rule: a document already ingested under one slug is never ingested
+    under another). An error reading the file or its binding means the check did not run, so the
+    upload is NOT processed: it is recorded in needs-review/source-check-failed/ (alerted, with
+    how to retry) rather than ingested unchecked."""
+    s3 = get_s3()
     try:
         size = int(s3.head_object(Bucket=BUCKET, Key=key).get("ContentLength", 0))
         if size > _SOURCE_BIND_MAX_BYTES:
-            logger.info(
-                "OBSERV intake.source_bind_skipped key=%s bytes=%d (over the limit)",
-                key,
-                size,
+            # a content hash cannot stop a deliberate re-name (any changed byte is a new hash);
+            # the check is against accidental re-uploads, and a file this large is not hashed
+            observe_warn(
+                "intake",
+                "source_bind_skipped",
+                note="this file is over the checksum limit, so it is not checked against the "
+                "documents already ingested under another slug; check by hand that it is new",
+                key=key,
+                bytes=size,
             )
             return False
-        other = _bind_source(_title_checksum(s3, [key]), slug)
-    except Exception as e:  # noqa: BLE001 - fail-open
-        logger.warning("source binding skipped for %s: %s", key, type(e).__name__)
-        return False
+        other = _bind_source(_title_checksum(s3, [key]), slug, strict=True)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - fail closed: parked, never ingested unchecked
+        if is_s3_not_found(e):
+            # the upload is gone (deleted, or moved by an earlier event): nothing to process
+            observe(
+                "intake",
+                "source_gone",
+                status="ok",
+                key=key,
+            )
+            return True
+        _park_unchecked_source(s3, key, slug, e)
+        return True
     if not other:
         return False
     from src.ingestion.review_reject import reject_to_review
@@ -1958,9 +2874,52 @@ def _source_renamed(key: str, slug: str) -> bool:
             f"re-process it)",
             category="source-renamed",
         )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("reject_to_review failed for %s: %s", key, e)
+    except Exception as e:  # noqa: BLE001 - the upload is still not processed
+        observe_error(
+            "intake",
+            "reject_to_review_failed",
+            note="a renamed re-upload was not processed but could not be moved to needs-review/; "
+            "move it by hand (or delete it) so it is not left in the upload folder",
+            key=key,
+            category="source-renamed",
+            reason=type(e).__name__,
+        )
     return True
+
+
+def _park_unchecked_source(s3, key: str, slug: str, e: BaseException) -> None:
+    """The rename check could not run: the upload is not processed (fail closed) and is recorded
+    in needs-review/source-check-failed/ with an alert saying how to retry."""
+    from src.ingestion.review_reject import reject_to_review
+
+    retry = (
+        "Check the trigger role's S3 read and DynamoDB access to the api-cache table, then "
+        f"re-upload s3://{BUCKET}/{key} (the file is left where it is) to run the check again"
+    )
+    try:
+        reject_to_review(
+            s3,
+            BUCKET,
+            key,
+            slug,
+            f"the check that this document is not already ingested under another slug could "
+            f"not run ({type(e).__name__}), so it was not processed",
+            category="source-check-failed",
+            alert_subject="WWII Pipeline: upload not processed (slug check could not run)",
+            alert_message=f"{key} was NOT processed: the check that it is not already "
+            f"ingested under another slug failed with {type(e).__name__}. {retry}.",
+        )
+    except Exception as review_error:  # noqa: BLE001 - still not processed; say so
+        observe_error(
+            "intake",
+            "source_check_failed",
+            note=f"{key} was NOT processed (its slug check could not run) and the needs-review "
+            f"record could not be written either. {retry}",
+            key=key,
+            slug=slug,
+            reason=type(e).__name__,
+            review_error=type(review_error).__name__,
+        )
 
 
 def _unnamed_upload(key: str, slug: str) -> bool:
@@ -1972,7 +2931,7 @@ def _unnamed_upload(key: str, slug: str) -> bool:
 
     try:
         reject_to_review(
-            boto3.client("s3"),
+            get_s3(),
             BUCKET,
             key,
             "unknown",
@@ -1981,36 +2940,31 @@ def _unnamed_upload(key: str, slug: str) -> bool:
             category="unnamed-upload",
         )
     except Exception as e:  # noqa: BLE001 - the upload is still not processed
-        logger.warning("reject_to_review failed for %s: %s", key, e)
+        observe_error(
+            "intake",
+            "reject_to_review_failed",
+            note="an unnamed upload was not processed but could not be moved to needs-review/; "
+            "rename it to a safe book name and re-upload",
+            key=key,
+            category="unnamed-upload",
+            reason=type(e).__name__,
+        )
     return True
 
 
-def _submit_video(key: str) -> None:
-    """Launch a demand-only Phase-0 VIDEO task for one video key (VIDEO_KEY
-    override). Transcribes + speaker-ids -> chapter structure -> parse fires.
-    Never a standing service — launched per upload, like _submit_ocr/_submit_convert."""
+def _submit_phase0(key: str, task_def: str, source: str, env_name: str) -> None:
+    """Launch a demand-only Phase-0 task (``task_def``) for one source key, passed as ``env_name``
+    (``CONVERT_KEY`` for an epub/docx, ``VIDEO_KEY`` for a video). The task writes the chapter
+    structure, which re-triggers parse. Never a standing service: launched per upload, like
+    _submit_ocr. An unnamed or renamed re-upload is sent to review instead."""
     book = _safe_stem_from_key(key)  # the book's slug (src/ingestion/book_slug)
     if _unnamed_upload(key, book) or _source_renamed(key, book):
         return
     _run_task(
-        PHASE0_VIDEO_TASK_DEF,
-        "content-uploaded-video",
+        task_def,
+        source,
         book_name=book,
-        extra_env=[{"name": "VIDEO_KEY", "value": key}],
-    )
-
-
-def _submit_convert(key: str) -> None:
-    """Launch a Phase-0 convert task for one epub/docx key (CONVERT_KEY override).
-    The task writes the chapter structure -> parse fires on that upload."""
-    book = _safe_stem_from_key(key)  # the book's slug (src/ingestion/book_slug)
-    if _unnamed_upload(key, book) or _source_renamed(key, book):
-        return
-    _run_task(
-        PHASE0_TASK_DEF,
-        "content-uploaded-convert",
-        book_name=book,
-        extra_env=[{"name": "CONVERT_KEY", "value": key}],
+        extra_env=[{"name": env_name, "value": key}],
     )
 
 
@@ -2031,7 +2985,9 @@ def _reclaim_stale_lock(lock_key, item, observed_ts, lock_age, grace_s) -> bool:
             ExpressionAttributeNames={"#r": "response"},
             ExpressionAttributeValues={":observed": str(observed_ts)},
         )
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         logger.info(
             "Stale-lock reclaim lost the race for %s (lock changed under us), skipping",
             lock_key,
@@ -2042,7 +2998,9 @@ def _reclaim_stale_lock(lock_key, item, observed_ts, lock_age, grace_s) -> bool:
             Item=item, ConditionExpression="attribute_not_exists(cache_key)"
         )
         return True
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         logger.info("Another invocation claimed lock for %s, skipping", lock_key)
         return False
 
@@ -2052,12 +3010,13 @@ def _warn_relaunch_skipped(lock_key, lock_age, book_name) -> None:
     Spot-interrupted phase queued-but-not-relaunched would otherwise be a silent stall). Fail-safe.
     """
     try:
-        logger.warning(
-            "OBSERV spot.relaunch_skipped status=warn lock=%s age=%ss book=%s "
-            "(no live task but lock within grace — relaunch deferred to the stale-lock sweep)",
-            lock_key,
-            lock_age,
-            book_name or "all",
+        observe_warn(
+            "spot",
+            "relaunch_skipped",
+            lock=lock_key,
+            age_s=lock_age,
+            book=book_name or "all",
+            note="no live task but lock within grace: relaunch deferred to the stale-lock sweep",
         )
     except Exception:  # noqa: BLE001 - observability must never break the trigger
         pass
@@ -2082,7 +3041,17 @@ def _try_reclaim_if_gone(family, lock_key, item, observed_ts, lock_age):
     return None
 
 
-def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
+def _queue_skipped_launch(task_def, book_name) -> None:
+    """Queue a per-book request whose launch found the lock held, for later processing."""
+    if not book_name:
+        return
+    if task_def == PHASE3_TASK_DEF:
+        _queue_pending_enrich(book_name)
+    elif task_def == PHASE2_TASK_DEF:
+        _queue_pending_parsed_book(book_name)
+
+
+def _acquire_task_lock(task_def, family, lock_key, book_name, now, token=None) -> bool:
     """Atomically claim the per-task (per-book under multi-doc) launch lock. Returns True if this
     invocation now HOLDS the lock and should launch; False if another live/recent invocation holds
     it (in which case a per-book request is queued for later). Reclaims a lock only if there is no
@@ -2095,7 +3064,9 @@ def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
     item = {
         "cache_key": lock_key,
         "book": book_name or "all",
-        "response": str(now),
+        # the launch's ownership token (src/utils/lock_token): the task gets it as LOCK_TOKEN and
+        # refreshes / frees only the row that carries it
+        "response": token or lock_token.new_token(now),
         "ttl": now + 7200,
     }
     try:
@@ -2103,7 +3074,9 @@ def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
             Item=item, ConditionExpression="attribute_not_exists(cache_key)"
         )
         return True
-    except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         pass
 
     live = ecs.list_tasks(cluster=CLUSTER, family=family, desiredStatus="RUNNING").get(
@@ -2123,17 +3096,15 @@ def _acquire_task_lock(task_def, family, lock_key, book_name, now) -> bool:
         bool(live),
         lock_age,
     )
-    # Queue per-book requests for later processing.
-    if book_name:
-        if task_def == PHASE3_TASK_DEF:
-            _queue_pending_enrich(book_name)
-        elif task_def == PHASE2_TASK_DEF:
-            _queue_pending_parsed_book(book_name)
+    _queue_skipped_launch(task_def, book_name)
     return False
 
 
-def _run_task(task_def, source, book_name="", extra_env=None):
-    """Create networking, acquire lock, launch ECS task.
+def _run_task(
+    task_def, source, book_name="", extra_env=None, credit_checked=False
+) -> bool:
+    """Create networking, acquire lock, launch ECS task. True when a launch was made (the lock
+    was taken); False when refused (unsafe name) or the lock is held (the request is queued).
 
     extra_env: optional list of {"name","value"} container env overrides (e.g.
     CONVERT_KEY for the Phase-0 convert task)."""
@@ -2155,9 +3126,12 @@ def _run_task(task_def, source, book_name="", extra_env=None):
             book_name=str(book_name)[:80],
             source=source,
         )
-        return
+        return False
     if _task_family(task_def) == _task_family(AV_SCAN_TASK_DEF):
-        return _run_av_scan(task_def, source, extra_env)
+        _run_av_scan(task_def, source, extra_env)
+        return True
+    if _launch_held(task_def, source, book_name, extra_env, credit_checked):
+        return False  # kept (queue row or credit hold) or waiting for its batch
     # Cancel any pending delayed teardown
     _cancel_delayed_teardown()
 
@@ -2166,8 +3140,11 @@ def _run_task(task_def, source, book_name="", extra_env=None):
     family = TASK_FAMILIES.get(task_def, "unknown")
     lock_key = _lock_key(family, book_name)
     now = int(time.time())
-    if not _acquire_task_lock(task_def, family, lock_key, book_name, now):
-        return  # lock held by a live/recent invocation (request queued if per-book)
+    token = lock_token.new_token(now)
+    if not _acquire_task_lock(task_def, family, lock_key, book_name, now, token=token):
+        return (
+            False  # lock held by a live/recent invocation (request queued if per-book)
+        )
 
     # Lock is HELD. Kick off an ASYNC NAT warm-up (fire-and-forget) and launch
     # immediately — do NOT block the launch on NAT readiness. Phase 1 needs no
@@ -2181,7 +3158,269 @@ def _run_task(task_def, source, book_name="", extra_env=None):
     # Task STARTUP (ECR/secrets/logs) rides the VPC interface endpoints, not NAT.
     _fire_nat_warmup(family)
 
-    _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family)
+    if family == TASK_FAMILIES.get(PHASE1_TASK_DEF):
+        # a new review starts before the task does (src/dedup: the task may not write it)
+        reset_review_status(s3, BUCKET, "trigger", book_name)
+    _launch_ecs_task(
+        task_def, source, book_name, extra_env, lock_key, family, launch_token=token
+    )
+    return True
+
+
+def _launch_held(task_def, source, book_name, extra_env, credit_checked) -> bool:
+    """True when this launch must not happen now: a Phase 3 book whose batch is being answered
+    (its retrieve task resumes it), or credit under the floor (the request is kept)."""
+    if task_def == PHASE3_TASK_DEF and (
+        _phase3_batch_live(book_name, source) or _phase3_waits_for_workers(book_name)
+    ):
+        return True
+    return not credit_checked and _held_for_credit(
+        task_def, source, book_name, extra_env
+    )
+
+
+def _phase3_batch_live(book_name: str, source: str = "") -> bool:
+    """True while a Phase 3 batch of ``book_name`` (any book for an unscoped launch) is waiting for
+    its answers or for its retrieve task. A second Phase 3 launch then would collect the same
+    requests and pay for a second batch; the retrieve task resumes the run. The book's queue row
+    stays, so nothing is lost. A MANUAL launch is the operator's override and goes ahead. A row
+    older than ``job_queue.LIVE_MAX_AGE_S`` is not trusted (a batch gone at xAI never settles) and
+    is said so. A lookup error launches (False): a double launch is only a cost, a stuck book is
+    a defect."""
+    from src.utils import job_queue
+
+    if source == "manual":
+        return False
+    try:
+        batch = job_queue.live_batch_for(dynamo, "phase3", book_name or None)
+    except Exception as e:  # noqa: BLE001 - launching is the safe side
+        observe(
+            "trigger",
+            "batch_check_failed",
+            status="warn",
+            book=book_name,
+            err=type(e).__name__,
+            note="launching anyway",
+        )
+        return False
+    if batch:
+        observe(
+            "trigger",
+            "phase3_waits_for_batch",
+            status="ok",
+            book=(book_name or "(all)"),
+            batch=batch,
+            note=(
+                "not launching: the retrieve task resumes the run when the batch is "
+                "answered"
+            ),
+        )
+    return bool(batch)
+
+
+def _phase3_waits_for_workers(book_name: str) -> bool:
+    """D22: True while the OpenSERP workers search ``book_name``'s fill (src/utils/openserp_drain):
+    the book's own run handed off and the workers' autoscaler launches it again when the queue is
+    empty (a launch now would only hand off again). A manual launch waits too: the run itself
+    would wait. A lookup error launches (False): the run decides for itself."""
+    from src.utils import openserp_drain
+
+    try:
+        row = openserp_drain.read(dynamo, book_name or "all")
+    except Exception as e:  # noqa: BLE001 - launching is the safe side
+        observe(
+            "trigger",
+            "drain_check_failed",
+            status="warn",
+            book=book_name,
+            err=type(e).__name__,
+            note="launching anyway",
+        )
+        return False
+    if not openserp_drain.waiting(row):
+        return False
+    observe(
+        "trigger",
+        "phase3_waits_for_workers",
+        status="ok",
+        book=(book_name or "(all)"),
+        note=(
+            "not launching: the OpenSERP workers' autoscaler launches it when the "
+            "queue is empty"
+        ),
+    )
+    return True
+
+
+def _launch_drained_book(book: str) -> bool:
+    """D22: launch the Phase 3 run of ``book`` ("all": an unscoped run) whose OpenSERP searches the
+    workers finished. ``_run_task`` refuses an unsafe name and applies the locks and the credit
+    gate; when it does not launch, the next queued book is tried (``enrich-next``) and the book's
+    own queue row stays for the reconcile. True when this call launched a task."""
+    name = "" if book == "all" else book
+    if _run_task(PHASE3_TASK_DEF, "openserp-drained", book_name=name):
+        return True
+    observe(
+        "trigger",
+        "drained_book_not_launched",
+        status="ok",
+        book=book[:80],
+        note=(
+            "its lock or the credit gate holds it; it stays queued, trying the next "
+            "queued book"
+        ),
+    )
+    _reconcile_phase3("openserp-drained")
+    return False
+
+
+def _spends_grok(task_def: str) -> bool:
+    """The launches that spend xAI credit: Phase 2/3, and a Phase 0 import whose title-page
+    request is on (ecs_entrypoint._uses_grok is the in-task twin)."""
+    if task_def in (PHASE2_TASK_DEF, PHASE3_TASK_DEF):
+        return True
+    if task_def in (PHASE0_TASK_DEF, PHASE0_VIDEO_TASK_DEF):
+        from src.ingestion import book_metadata
+
+        return book_metadata.enabled(_trigger_config())
+    return False
+
+
+def _held_for_credit(task_def, source, book_name, extra_env) -> bool:
+    """Task 1.1e (owner 2026-11-18): do not launch a Grok phase while xAI credit is under the
+    floor - the task would start (Fargate + NAT) only to stop at its preflight. The request is
+    kept, never dropped: a Phase 2/3 book stays on its queue; anything else (a Phase 0 import,
+    an unscoped manual or dedup-complete run) becomes a credit hold that the hourly check
+    replays (_release_credit_holds). True when held. The gate only saves cost: any error in it,
+    or a request that cannot be kept, launches (False) and the task's own preflight decides.
+    """
+    if not _spends_grok(task_def):
+        return False
+    from src.utils import credit_hold
+
+    family = TASK_FAMILIES.get(task_def, "unknown")
+    try:
+        allowed, usd, floor = credit_hold.launch_allowed(
+            dynamo, _credit_lambda(), _trigger_config()
+        )
+        if allowed or usd is None:
+            return False
+        if task_def == PHASE3_TASK_DEF and book_name:
+            _queue_pending_enrich(book_name, strict=True)
+        elif task_def == PHASE2_TASK_DEF and book_name:
+            _queue_pending_parsed_book(book_name, strict=True)
+        else:
+            credit_hold.hold_request(dynamo, task_def, source, book_name, extra_env)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - not kept: launch, the task's preflight decides
+        observe(
+            "credit",
+            "hold_failed",
+            status="warn",
+            family=family,
+            book=book_name,
+            err=type(e).__name__,
+            note=(
+                "launching instead; the task's own preflight stops it under the "
+                "floor. Check the trigger's DynamoDB access and the credit-check "
+                "Lambda if this repeats"
+            ),
+        )
+        return False
+    observe(
+        "credit",
+        "launch_held",
+        status="ok",
+        family=family,
+        book=book_name,
+        usd=round(usd, 2),
+        floor=round(floor, 2),
+    )
+    credit_hold.alert_held(dynamo, usd, floor, f"{family} {book_name}".strip())
+    return True
+
+
+_credit_client: dict = {}
+
+
+def _credit_lambda():
+    """The Lambda client for the credit-check invoke (one per container)."""
+    from src.utils import credit_hold
+
+    if "c" not in _credit_client:
+        _credit_client["c"] = credit_hold.lambda_client()
+    return _credit_client["c"]
+
+
+def _hold_env_rules() -> dict:
+    """What a stored hold may name: each Grok task definition with the only env it is ever held
+    with (its source key; a manual run's declared count, and that only while the operator allows
+    it, as _handle_manual_trigger does). Anything else in a hold is never replayed."""
+    from src.utils import credit_hold
+
+    count = {"EXPECTED_COUNT": credit_hold.COUNT} if ALLOW_MANUAL_EXPECTED_COUNT else {}
+    return {
+        PHASE0_TASK_DEF: {"CONVERT_KEY": credit_hold.IMPORT_KEY},
+        PHASE0_VIDEO_TASK_DEF: {"VIDEO_KEY": credit_hold.IMPORT_KEY},
+        PHASE2_TASK_DEF: count,
+        PHASE3_TASK_DEF: count,
+    }
+
+
+def _release_credit_holds() -> int:
+    """Hourly: once credit is back over the floor, launch every held request (the queues of
+    Phase 2/3 drain through _reconcile_pending as before). Returns how many were launched.
+    """
+    from src.utils import credit_hold
+
+    try:
+        held = credit_hold.held_requests(dynamo, _hold_env_rules())
+    except Exception as e:  # noqa: BLE001 - try again next hour
+        observe(
+            "credit",
+            "holds_unreadable",
+            status="warn",
+            err=type(e).__name__,
+            note=(
+                "held launches wait another hour; check the trigger's DynamoDB "
+                "access"
+            ),
+        )
+        return 0
+    if not held:
+        return 0
+    allowed, usd, _ = credit_hold.launch_allowed(
+        dynamo, _credit_lambda(), _trigger_config()
+    )
+    if not allowed:
+        observe(
+            "credit",
+            "holds_waiting",
+            status="ok",
+            n=len(held),
+            usd=round((usd or 0), 2),
+        )
+        return 0
+    n, failed = credit_hold.release_held(
+        dynamo,
+        lambda r: _run_task(
+            r["task_def"],
+            r.get("source") or "credit-release",
+            r.get("book") or "",
+            r.get("extra_env") or None,
+            credit_checked=True,  # just checked; a False now means its lock is held
+        ),
+        held,
+    )
+    observe(
+        "credit",
+        "holds_released",
+        status=("warn" if failed else "ok"),
+        n=n,
+        failed=failed,
+    )
+    return n
 
 
 def _run_av_scan(task_def, source, extra_env) -> None:
@@ -2195,7 +3434,7 @@ def _run_av_scan(task_def, source, extra_env) -> None:
     _fire_nat_warmup("av-scan")
     # nothing ever holds this key: only the launch-failure path deletes it
     lock_key = f"lock#av-scan#{uuid.uuid4().hex}"
-    _launch_ecs_task(task_def, source, "", extra_env, lock_key, "av-scan")
+    _launch_ecs_task(task_def, source, "", extra_env, lock_key, AV_SCAN_FAMILY)
 
 
 def _fire_nat_warmup(family: str) -> None:
@@ -2251,11 +3490,44 @@ def _override_container(task_def: str) -> str:
     return "pipeline"
 
 
-def _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family):
+def _release_launch_lock(lock_key, launch_token, book_name) -> None:
+    """Delete the lock a failed launch took: only the row it wrote (``launch_token``), never a
+    later owner's. A failed delete is alerted (the next launch waits for the TTL)."""
+    try:
+        if launch_token:
+            dynamo.delete_item(
+                Key={"cache_key": lock_key},
+                ConditionExpression="#r = :tok",
+                ExpressionAttributeNames={"#r": "response"},
+                ExpressionAttributeValues={":tok": launch_token},
+            )
+        else:
+            dynamo.delete_item(Key={"cache_key": lock_key})
+    except (
+        Exception
+    ) as del_err:  # noqa: BLE001 - the launch error is re-raised by the caller
+        if launch_token and condition_failed(del_err):
+            logger.info("Lock %s is no longer this launch's: left alone", lock_key)
+            return
+        observe_error(
+            "launch",
+            "lock_release_failed",
+            lock=lock_key,
+            book=book_name or "all",
+            err=type(del_err).__name__,
+            note="the launch failed and its lock could not be deleted, so the next launch is "
+            "blocked until the lock's TTL: delete the item cache_key="
+            f"{lock_key} from the cache table",
+        )
+
+
+def _launch_ecs_task(
+    task_def, source, book_name, extra_env, lock_key, family, launch_token=""
+):
     """Build container overrides and run the ECS task; on launch failure release
-    the (already-held) lock then re-raise. Extracted verbatim from _run_task — the
-    ecs.run_task args, the lock-release-on-failure path, and _notify_launch are
-    unchanged."""
+    the (already-held) lock then re-raise. The capacity and size come from the book's Spot price
+    ladder (_launch_plan, task 1.1b). ``launch_token``: the token of the lock row this launch holds,
+    passed to the pipeline task as LOCK_TOKEN so it adopts and frees only that row."""
     # Launch task
     logger.info(
         "Launching ECS task %s from %s (book=%s)", family, source, book_name or "all"
@@ -2265,48 +3537,202 @@ def _launch_ecs_task(task_def, source, book_name, extra_env, lock_key, family):
     env_over = _build_env_overrides(
         book_name, extra_env, batch_passthrough=container == "pipeline"
     )
+    if launch_token and container == "pipeline":
+        env_over.append({"name": LOCK_TOKEN_ENV, "value": launch_token})
     overrides = (
         {"containerOverrides": [{"name": container, "environment": env_over}]}
         if env_over
         else {}
     )
     try:
-        resp = ecs.run_task(
-            cluster=CLUSTER,
-            taskDefinition=task_def,
-            count=1,
-            capacityProviderStrategy=[
-                {"capacityProvider": "FARGATE_SPOT", "weight": 4, "base": 0},
-                {"capacityProvider": "FARGATE", "weight": 1, "base": 0},
-            ],
-            networkConfiguration={
-                "awsvpcConfiguration": {
-                    "subnets": SUBNETS,
-                    "securityGroups": [SG],
-                    "assignPublicIp": "DISABLED",
-                }
-            },
-            overrides=overrides,
-        )
-        # ECS run_task does NOT raise on a PLACEMENT failure (capacity/quota — common with
-        # FARGATE_SPOT): it returns {"tasks":[], "failures":[...]}. Treat an empty tasks list /
-        # any failure as a launch failure so we don't hold the lock with no task running
-        # (§1.0d H1).
-        if not resp.get("tasks") or resp.get("failures"):
-            raise RuntimeError(
-                f"ECS run_task placed no task (failures={resp.get('failures')})"
-            )
+        plan = _launch_plan(task_def, family, book_name)
+        _run_with_capacity_fallback(task_def, overrides, plan, family, book_name)
     except Exception as e:
         # Launch failed AFTER we took the lock — release it so the content isn't stuck
         # behind a held lock until the 2h TTL (that would need manual intervention).
         logger.error("run_task failed for %s (%s) — releasing lock", lock_key, e)
-        try:
-            dynamo.delete_item(Key={"cache_key": lock_key})
-        except Exception:  # noqa: BLE001
-            pass
+        _release_launch_lock(lock_key, launch_token, book_name)
         raise
-    # Notify operator that a task was launched
-    _notify_launch(family, book_name, source)
+    # Notify operator that a task was launched - not for an AV scan: it is launched every drain
+    # while files wait, and its outcome is a total in the run's notice (owner 2026-12-11)
+    if family != AV_SCAN_FAMILY:
+        _notify_launch(family, book_name, source)
+    else:
+        observe("av", "scan_launched", status="ok", family=family, source=source)
+
+
+class NoPlacement(RuntimeError):
+    """RunTask returned without placing the task (no capacity, quota): nothing was started."""
+
+
+def _ecs_run(task_def, capacity, overrides):
+    """One RunTask on ``capacity``. Raises on a placement failure too: ECS run_task does NOT raise
+    when it places nothing (capacity/quota, common with FARGATE_SPOT) - it returns
+    {"tasks":[], "failures":[...]} - and a held lock with no task would stall the book (§1.0d H1).
+    """
+    resp = ecs.run_task(
+        cluster=CLUSTER,
+        taskDefinition=task_def,
+        count=1,
+        capacityProviderStrategy=[
+            {"capacityProvider": capacity, "weight": 1, "base": 0}
+        ],
+        networkConfiguration={
+            "awsvpcConfiguration": {
+                "subnets": SUBNETS,
+                "securityGroups": [SG],
+                "assignPublicIp": "DISABLED",
+            }
+        },
+        overrides=overrides,
+    )
+    if not resp.get("tasks") or resp.get("failures"):
+        raise NoPlacement(
+            f"ECS run_task placed no task (failures={resp.get('failures')})"
+        )
+    return resp
+
+
+def _run_with_capacity_fallback(task_def, overrides, plan, family, book_name):
+    """Launch on the plan's capacity and size (Spot at the task-definition size when there is no
+    ladder row). Spot with no capacity right now: launch ON-DEMAND at the ORIGINAL size instead -
+    never a larger on-demand size, so the owner's price limit holds (task 1.1b)."""
+    from src.utils import spot_ladder
+
+    capacity = plan.capacity if plan else spot_ladder.SPOT
+    sized = dict(overrides)
+    if plan and plan.overridden:
+        sized = _sized_overrides(overrides, plan)
+    try:
+        resp = _ecs_run(task_def, capacity, sized)
+    except NoPlacement as e:
+        # only when NOTHING was started: a timeout or throttle may have started a task, and an
+        # on-demand retry would run the book twice
+        if capacity != spot_ladder.SPOT:
+            raise
+        observe(
+            "spot",
+            "no_capacity",
+            status="warn",
+            note="Fargate Spot placed no task; launching on-demand at the original size",
+            family=family,
+            book=book_name or "all",
+            error=str(e)[:160],
+        )
+        capacity = spot_ladder.FARGATE
+        resp = _ecs_run(task_def, capacity, overrides)
+    _log_launch(family, book_name, capacity, plan)
+    return resp
+
+
+def _sized_overrides(overrides, plan):
+    """``overrides`` with the plan's task size, and its ORIGINAL size in SPOT_LADDER_BASE so a
+    later reclaim keeps the right limit even if the ladder row is gone."""
+    from src.utils import spot_ladder
+
+    sized = json.loads(
+        json.dumps(overrides)
+    )  # deep copy: the fallback reuses the original
+    sized.update(cpu=str(plan.cpu), memory=str(plan.memory))
+    containers = sized.setdefault("containerOverrides", [{"name": "pipeline"}])
+    containers[0].setdefault("environment", []).append(
+        {
+            "name": spot_ladder.BASE_ENV,
+            "value": spot_ladder.base_env_value(*_plan_base(plan)),
+        }
+    )
+    return sized
+
+
+def _plan_base(plan):
+    """The original (rung 0) size of an upsized plan: its size halved once per rung."""
+    k = int(plan.rung)
+    return plan.cpu // 2**k, plan.memory // 2**k
+
+
+def _log_launch(family, book_name, capacity, plan) -> None:
+    size = (
+        plan.describe()
+        if plan is not None and capacity == plan.capacity
+        else "task definition"
+    )
+    observe(
+        "spot",
+        "launch",
+        status="ok",
+        family=family,
+        book=(book_name or "all"),
+        capacity=capacity,
+        rung=(plan.rung if plan else 0),
+        size=size,
+    )
+
+
+def _trigger_config() -> dict:
+    """config.yaml, or {} (callers' defaults apply) if it cannot be read."""
+    try:
+        from src.utils.config import load_config
+
+        return load_config() or {}
+    except Exception as e:  # noqa: BLE001 - defaults are safe
+        observe(
+            "config",
+            "unreadable",
+            status="warn",
+            err=type(e).__name__,
+        )
+        return {}
+
+
+def _ladder_inputs():
+    """(the stored Fargate rates or None, the configured max fraction of on-demand)."""
+    from src.utils import fargate_prices, spot_ladder
+
+    config = _trigger_config()
+    try:
+        age = int((config.get("spot_ladder") or {}).get("max_price_age_days", 3))
+    except (TypeError, ValueError):
+        age = fargate_prices.DEFAULT_MAX_AGE_DAYS
+    try:
+        rates = fargate_prices.load(dynamo, AWS_REGION, age)
+    except Exception as e:  # noqa: BLE001 - no rates: the ladder never upsizes
+        observe(
+            "spot",
+            "rates_unreadable",
+            status="warn",
+            err=type(e).__name__,
+        )
+        rates = None
+    return rates, spot_ladder.max_fraction(config)
+
+
+def _launch_plan(task_def, family, book_name):
+    """The book's next launch from its Spot price ladder (src/utils/spot_ladder), or None for
+    rung 0 (Spot at the task-definition size). Re-checked against today's rates. ``family`` is the
+    TASK_FAMILIES name, the same name the stop report keys the ladder on (the ECS event's group).
+    """
+    from src.utils import spot_ladder
+
+    if _override_container(task_def) != "pipeline":
+        return None
+    try:
+        state = spot_ladder.get_state(dynamo, family, book_name)
+    except Exception as e:  # noqa: BLE001 - rung 0 is always within the limit
+        observe(
+            "spot",
+            "ladder_unreadable",
+            status="warn",
+            family=family,
+            err=type(e).__name__,
+            note="launching rung 0",
+        )
+        return None
+    if not state:
+        return None
+    rates, frac = _ladder_inputs()
+    return spot_ladder.launch_for(
+        state["base_cpu"], state["base_mem"], state["rung"], rates, frac
+    )
 
 
 def _notify_launch(family: str, book_name: str, source: str) -> None:
@@ -2417,7 +3843,11 @@ def _resolve_pending_launch_book() -> Optional[str]:
                         len(proceed),
                         len(keys),
                     )
-                except dynamo.meta.client.exceptions.ConditionalCheckFailedException:
+                except (
+                    Exception
+                ) as e:  # noqa: BLE001 - only a failed condition is expected here
+                    if not condition_failed(e):
+                        raise
                     logger.info(
                         "pending#content changed concurrently — skipping rewrite "
                         "(dropped keys will be re-gated next cycle)"
@@ -2450,7 +3880,21 @@ def _queue_parsed(keys):
         try:
             s3.head_object(Bucket=BUCKET, Key=event_key)
             logger.info("Skipping %s (event file exists)", key.split("/")[-1])
-        except Exception:
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - not-found queues; any other error does not
+            if not is_s3_not_found(e):
+                # cannot tell whether the chapter was processed: queueing it could run it twice
+                observe_error(
+                    "queue",
+                    "event_check_failed",
+                    key=key,
+                    err=type(e).__name__,
+                    note="could not check whether this chapter's event file exists, so the "
+                    "chapter was NOT queued. Check the trigger Lambda's s3:GetObject/ListBucket "
+                    "on output/content/, then re-upload or re-trigger the chapter",
+                )
+                continue
             # Extract book name from key: output/content/{BookName}/chapter*-parsed.json
             parts = key.split("/")
             book = parts[2] if len(parts) >= 4 else "unknown"
@@ -2477,22 +3921,11 @@ def _queue_parsed(keys):
 
 
 def _get_pending_books() -> list:
-    """Return list of book names with pending parsed queues."""
+    """Books with pending parsed queues, all scan pages (src/utils/pending_queue)."""
+    from src.utils import pending_queue
+
     try:
-        resp = dynamo.scan(
-            FilterExpression="begins_with(cache_key, :prefix)",
-            ExpressionAttributeValues={":prefix": "pending#parsed#"},
-            ProjectionExpression="cache_key",
-            Limit=1000,  # Cap scan cost; pending queue will never exceed this
-        )
-        books = []
-        for item in resp.get("Items", []):
-            # pending#parsed#BookName → BookName
-            key = item["cache_key"]
-            book = key.split("#", 2)[2] if key.count("#") >= 2 else ""
-            if book:
-                books.append(book)
-        return sorted(books)
+        return pending_queue.pending_books(dynamo, "parsed")
     except Exception as e:
         logger.warning("Failed to scan pending books: %s", e)
         return []
@@ -2532,40 +3965,47 @@ def _launch_phase2_if_idle(book_name=""):
     _run_task(PHASE2_TASK_DEF, "pending-parsed", book_name=book_name)
 
 
-def _queue_pending_enrich(book_name: str) -> None:
-    """Queue a book for Phase 3 enrichment when the lock is held."""
+def _queue_pending_enrich(book_name: str, strict: bool = False) -> None:
+    """Queue a book for Phase 3 enrichment when the lock is held (keeps its attempt count).
+    ``strict``: raise if the row was not written (a caller that must not lose the request).
+    """
+    from src.utils import pending_queue
+
     try:
-        dynamo.put_item(
-            Item={"cache_key": f"pending#enrich#{book_name}", "book": book_name}
-        )
+        pending_queue.queue_enrich(dynamo, book_name)
         logger.info("Queued Phase 3 enrichment for %s", book_name)
     except Exception as e:
         logger.error("Failed to queue enrichment for %s: %s", book_name, e)
+        if strict:
+            raise
 
 
 def _get_pending_books_for_enrich() -> list:
-    """Return list of book names with pending enrichment queues."""
+    """Books queued for Phase 3 that may run now, all scan pages (src/utils/pending_queue): a
+    deferred book is held (task 1.2b), and a recent funding/connectivity deferral holds them all.
+    """
+    from src.utils import pending_queue
+
     try:
-        resp = dynamo.scan(
-            FilterExpression="begins_with(cache_key, :prefix)",
-            ExpressionAttributeValues={":prefix": "pending#enrich#"},
-            ProjectionExpression="cache_key",
-            Limit=100,
+        from src.utils.config import load_config
+
+        config = load_config()
+    except Exception as e:  # noqa: BLE001 - the default retry interval still applies
+        logger.warning("Config unreadable for the queue retry interval: %s", e)
+        config = {}
+    try:
+        return pending_queue.runnable_books(
+            dynamo, "enrich", pending_queue.defer_retry_minutes(config)
         )
-        books = []
-        for item in resp.get("Items", []):
-            key = item["cache_key"]
-            book = key.split("#", 2)[2] if key.count("#") >= 2 else ""
-            if book:
-                books.append(book)
-        return sorted(books)
     except Exception as e:
         logger.warning("Failed to scan pending enrich: %s", e)
         return []
 
 
-def _queue_pending_parsed_book(book_name: str) -> None:
-    """Queue a book for Phase 2 extraction when the lock is held (no file keys, just marks book as pending)."""
+def _queue_pending_parsed_book(book_name: str, strict: bool = False) -> None:
+    """Queue a book for Phase 2 extraction when the lock is held (no file keys, just marks book as pending).
+    ``strict``: raise if the row was not written (a caller that must not lose the request).
+    """
     try:
         dynamo.update_item(
             Key={"cache_key": f"pending#parsed#{book_name}"},
@@ -2575,3 +4015,5 @@ def _queue_pending_parsed_book(book_name: str) -> None:
         logger.info("Queued Phase 2 extraction for %s", book_name)
     except Exception as e:
         logger.error("Failed to queue extraction for %s: %s", book_name, e)
+        if strict:
+            raise

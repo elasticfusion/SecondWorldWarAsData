@@ -29,10 +29,12 @@ The handler table in STRUCTURED_DATA_ROUTING.md marks docx/epub/txt as
 
 from __future__ import annotations
 
+from typing import Any, Dict
 import logging
 import shutil
 import subprocess  # nosec B404 - subprocess used list-form, no shell
 from pathlib import Path
+from src.utils.observe import observe, observe_info, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -199,10 +201,14 @@ def _strip_html_boilerplate(html: str) -> str:
     except Exception as e:  # noqa: BLE001 - never let cleaning block conversion
         # DEGRADED FALLBACK: we convert the raw (chrome-laden) HTML instead of a
         # cleaned document. Session anti-swallow rule -> LOUD, never debug.
-        logger.warning(
-            "OBSERV convert.text kind=html status=degraded "
-            "action=raw_html_fallback reason=%s",
-            str(e)[:200],
+        observe(
+            "convert",
+            "text",
+            status="warn",
+            kind="html",
+            action="raw_html_fallback",
+            reason=str(e)[:200],
+            note="the raw HTML is converted without cleaning: check the source markup",
         )
         return html
 
@@ -245,27 +251,33 @@ def _normalise_hyperwar(raw: str, name: str) -> str:
     if report.labels and report.pages < report.labels:
         # Some page footers were NOT split into page breaks: those pages may still read as one
         # paragraph each. Never silent.
-        logger.warning(
-            "OBSERV convert.hyperwar_unsplit status=warn file=%s labels=%d pages=%d — some page "
-            "footers were not recognised (unusual markup); check this page's footers and extend "
-            "src/ingestion/hyperwar_html for it before parsing",
-            name,
-            report.labels,
-            report.pages,
+        observe(
+            "convert",
+            "hyperwar_unsplit",
+            status="warn",
+            file=name,
+            labels=report.labels,
+            pages=report.pages,
+            note=(
+                "some page footers were not recognised (unusual markup); check this "
+                "page's footers and extend src/ingestion/hyperwar_html for it before"
+                " parsing"
+            ),
         )
     if report.labels:
-        logger.info(
-            "OBSERV convert.hyperwar file=%s pages=%d paragraphs=%d joined=%d kept_apart=%d "
-            "figures_moved=%d quotes=%d captions=%d labels_without_anchor=%d",
-            name,
-            report.pages,
-            report.paragraphs,
-            report.joined,
-            report.kept_apart,
-            report.figures_moved,
-            report.quotes,
-            report.captions,
-            len(report.labels_without_anchor),
+        observe(
+            "convert",
+            "hyperwar",
+            status="ok",
+            file=name,
+            pages=report.pages,
+            paragraphs=report.paragraphs,
+            joined=report.joined,
+            kept_apart=report.kept_apart,
+            figures_moved=report.figures_moved,
+            quotes=report.quotes,
+            captions=report.captions,
+            labels_without_anchor=len(report.labels_without_anchor),
         )
     return html
 
@@ -325,18 +337,20 @@ def _observe_convert_text(
     ``error`` (converter unavailable/failed); info only on a genuine ``ok``.
     Fail-safe: observability never raises into the convert path.
     """
-    try:
-        base = "OBSERV convert.text kind=%s chars=%d status=%s" % (kind, chars, status)
-        if reason:
-            base += " reason=%s" % (str(reason)[:200],)
-        if status == "ok":
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks conversion  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    fields: Dict[str, Any] = {"kind": kind, "chars": chars, "outcome": status}
+    if reason:
+        fields["reason"] = str(reason)[:200]
+    if status == "ok":
+        observe_info("convert", "text", **fields)
+    else:
+        observe_warn_counted(
+            "convert",
+            "text",
+            key=(kind, status),
+            note="a text document converted to nothing or failed: check that the converter "
+            "(pandoc/python lib) is installed and the file is readable, then re-run Phase 0",
+            **fields,
+        )
 
 
 def _input_char_len(path: Path) -> int:

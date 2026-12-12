@@ -1,11 +1,28 @@
 """Batched Phase-1 submission of affirmed URL-review finds (one infra spin-up per batch)."""
 
 import json
+
+from tests.ui_events import post_event
 import os
 
 os.environ.setdefault("S3_BUCKET", "test-bucket")
 import src.enrichment.fetch_review as FR
 from src.utils import fetch_provenance as fp
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _every_find_has_a_kept_page(monkeypatch):
+    """A find is submitted only with a kept page (a stub is refused): give each one a page."""
+    from src.utils import find_pages
+
+    monkeypatch.setattr(
+        find_pages,
+        "load",
+        lambda params: b"<html>page of %s</html>" % repr(params).encode(),
+    )
 
 
 class _S3:
@@ -102,7 +119,7 @@ def test_handler_submit_route(monkeypatch):
         "src.enrichment.fetch_review.submit_affirmed_batch",
         lambda: {"submitted": 3, "source_ids": ["a", "b", "c"], "skipped": 0},
     )
-    r = H.handler({"httpMethod": "POST", "path": "/urlreview/api/submit"}, None)
+    r = H.handler(post_event("/urlreview/api/submit"), None)
     d = json.loads(r["body"])
     assert r["statusCode"] == 200 and d["submitted"] == 3
 
@@ -146,7 +163,7 @@ def test_duplicate_content_is_deduped_not_reuploaded(monkeypatch):
     s3 = _S3()
     monkeypatch.setattr(FR, "_s3_client_and_bucket", lambda: (s3, "b"))
     monkeypatch.setattr(
-        FR, "_register_content_hash_if_new", lambda digest, sid: False
+        FR, "_claim_content_hash", lambda digest, sid: FR.CLAIM_DUPLICATE
     )  # already seen
     marked = []
     monkeypatch.setattr(
@@ -169,7 +186,7 @@ def test_new_content_proceeds(monkeypatch):
     s3 = _S3()
     monkeypatch.setattr(FR, "_s3_client_and_bucket", lambda: (s3, "b"))
     monkeypatch.setattr(
-        FR, "_register_content_hash_if_new", lambda digest, sid: True
+        FR, "_claim_content_hash", lambda digest, sid: FR.CLAIM_WON
     )  # new
     monkeypatch.setattr(FR, "set_review_status", lambda fid, st: True)
     out = FR.submit_affirmed_batch()
@@ -179,7 +196,6 @@ def test_new_content_proceeds(monkeypatch):
 def test_content_hash_failopen_without_table(monkeypatch):
     """No table (local/test) -> _register_content_hash_if_new fail-OPENS (True) so dedup never
     blocks a real submit."""
-    from src.utils import fetch_provenance as fp
 
     monkeypatch.setattr(FR, "_resolve_table", lambda _fp: None)
     assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is True
@@ -188,12 +204,27 @@ def test_content_hash_failopen_without_table(monkeypatch):
 def test_content_hash_duplicate_on_conditional_failure(monkeypatch):
     """A ConditionalCheckFailed on the claim put -> content already registered -> returns False."""
 
+    class ConditionalCheckFailedException(Exception):
+        pass
+
+    class _T:
+        def put_item(self, **k):
+            raise ConditionalCheckFailedException("exists")
+
+    monkeypatch.setattr(FR, "_resolve_table", lambda _fp: _T())
+    assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is False
+
+
+def test_content_hash_message_alone_is_not_a_duplicate(monkeypatch):
+    """The condition check is exact (code or class name): an unrelated error whose MESSAGE names
+    ConditionalCheckFailedException is a transient error, so the claim fails open."""
+
     class _T:
         def put_item(self, **k):
             raise RuntimeError("ConditionalCheckFailedException: exists")
 
     monkeypatch.setattr(FR, "_resolve_table", lambda _fp: _T())
-    assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is False
+    assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is True
 
 
 def test_content_hash_new_on_successful_put(monkeypatch):
@@ -236,3 +267,13 @@ def test_content_hash_transient_error_failopen(monkeypatch):
 
     monkeypatch.setattr(FR, "_resolve_table", lambda _fp: _T())
     assert FR._register_content_hash_if_new("sha256:abc", "fetchfind-x") is True
+
+
+@pytest.fixture(autouse=True)
+def _finds_are_still_affirmed_at_upload(monkeypatch):
+    """batch_submit re-reads each find's status before its upload; these stub finds live in no
+    store, so the re-read says they are still affirmed (tests of the re-read: test_lwmXD_*).
+    """
+    from src.enrichment import fetch_review
+
+    monkeypatch.setattr(fetch_review, "_read_status", lambda fid: "affirmed")

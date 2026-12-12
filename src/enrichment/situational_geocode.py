@@ -29,21 +29,20 @@ from __future__ import annotations
 import logging
 from typing import Any, List, Optional
 
-from src.enrichment.places_grok_geocode import GeocodeResult, _parse_geocode_reply
+from src.enrichment.places_grok_geocode import GeocodeResult, ask_geocode
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.observe import observe
+from src.utils.wikimedia_client import HEADERS as WIKIMEDIA_HEADERS
+from src.utils.wikimedia_client import WIKIPEDIA_API
 
 logger = logging.getLogger(__name__)
 
-_WIKI_ENDPOINT = "https://en.wikipedia.org/w/api.php"
-_HEADERS = {"User-Agent": "SecondWorldWarAsData/1.0 (historical place geocoding)"}
+_WIKI_ENDPOINT = WIKIPEDIA_API  # the one constant lives in wikimedia_client
+_HEADERS = WIKIMEDIA_HEADERS  # the descriptive UA Wikimedia requires
 # Grokipedia is a web app (no public JSON API); we search then fetch a page,
 # mirroring the project's existing Grokipedia usage in enrich_biographies.
 _GROKIPEDIA_SEARCH = "https://grokipedia.com/search"
-_BROWSER_UA = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
-}
+_BROWSER_UA = {"User-Agent": BROWSER_USER_AGENT}
 
 _SYSTEM_PROMPT = (
     "You are a historical military geographer for World War II (any theater — "
@@ -111,17 +110,21 @@ def _grokipedia_fetch(term: str, session: Any):
             result_summary_fn=lambda r: f"status={r.status_code} term={term[:40]!r}",
         )
     except Exception as exc:  # noqa: BLE001 - best-effort lookup
-        logger.info(
-            "OBSERV situational.grokipedia_transient err=%s term=%r",
-            str(exc)[:80],
-            term[:60],
+        observe(
+            "situational",
+            "grokipedia_transient",
+            status="ok",
+            err=str(exc)[:80],
+            term=term[:60],
         )
         return TRANSIENT
     if resp.status_code != 200:
-        logger.info(
-            "OBSERV situational.grokipedia_transient status=%d term=%r",
-            resp.status_code,
-            term[:60],
+        observe(
+            "situational",
+            "grokipedia_transient",
+            status="ok",
+            http_status=resp.status_code,
+            term=term[:60],
         )
         return TRANSIENT
     page_url = first_page_url(response_text(resp))  # UTF-8: accented terms must match
@@ -130,10 +133,12 @@ def _grokipedia_fetch(term: str, session: Any):
     try:
         text = fetch_grokipedia_article_text(page_url, timeout=20, session=session)
     except Exception as exc:  # noqa: BLE001 - best-effort lookup (e.g. a parser error)
-        logger.info(
-            "OBSERV situational.grokipedia_transient err=%s term=%r",
-            str(exc)[:80],
-            term[:60],
+        observe(
+            "situational",
+            "grokipedia_transient",
+            status="ok",
+            err=str(exc)[:80],
+            term=term[:60],
         )
         return TRANSIENT
     if text is TRANSIENT:
@@ -268,19 +273,24 @@ def _wiki_extract(title: str, session: Any):
         )
         if resp is TRANSIENT:
             return TRANSIENT  # rate limit / block / 5xx / network (client logged it)
-        if resp.status_code != 200:
-            logger.info(
-                "OBSERV situational.wiki_transient status=%d title=%r",
-                resp.status_code,
-                title[:60],
+        http_status = getattr(resp, "status_code", None)
+        if http_status != 200:
+            observe(
+                "situational",
+                "wiki_transient",
+                status="ok",
+                http_status=http_status,
+                title=title[:60],
             )
             return TRANSIENT
         pages = resp.json().get("query", {}).get("pages", {})
     except Exception as exc:  # noqa: BLE001 - lookup is best-effort
-        logger.info(
-            "OBSERV situational.wiki_transient err=%s title=%r",
-            str(exc)[:80],
-            title[:60],
+        observe(
+            "situational",
+            "wiki_transient",
+            status="ok",
+            err=str(exc)[:80],
+            title=title[:60],
         )
         return TRANSIENT
     for page_id, page_data in pages.items():
@@ -334,20 +344,8 @@ def make_situational_geocoder(session: Any = None):
     def geocode(name: str, place: dict, grok_client: Any) -> GeocodeResult:
         context, ctx_source = encyclopedia_context(name, session)
         prompt = _prompt_for(name, context, _anchors(place))
-        try:
-            raw = grok_client.chat_completion(
-                prompt=prompt,
-                system_prompt=_SYSTEM_PROMPT,
-                temperature=0.1,
-                cache_type="places",
-            )
-        except Exception as exc:  # noqa: BLE001 - surface as miss, keep batch alive
-            logger.warning("Situational geocode failed for %s: %s", name, exc)
-            return GeocodeResult(
-                found=False, note=f"grok error: {exc}", source="situational"
-            )
-        result = _parse_geocode_reply(raw)
-        result.source = "situational"
+        # shared ask/read (task 1.2f): errors and unreadable replies are never a not-found
+        result = ask_geocode(grok_client, prompt, _SYSTEM_PROMPT, "situational")
         if result.found:
             # These are areas, not points — cap confidence and always flag.
             result.confidence = min(result.confidence, 0.5)

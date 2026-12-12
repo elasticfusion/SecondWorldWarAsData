@@ -2,7 +2,6 @@
 
 import json
 import os
-import time
 from unittest.mock import MagicMock, patch
 
 import boto3
@@ -28,10 +27,14 @@ os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "testing")
 
 @pytest.fixture
 def dynamodb_table():
+    from lambda_handlers import trigger_handler as th
+
     with mock_aws():
         client = boto3.client("dynamodb", region_name="us-east-1")
         client.create_table(
-            TableName="test-wwii-api-cache",
+            # the table the handler's module-level ``dynamo`` was bound to when it was first
+            # imported (any earlier test may have imported it first, with or without CACHE_TABLE)
+            TableName=th.CACHE_TABLE,
             KeySchema=[{"AttributeName": "cache_key", "KeyType": "HASH"}],
             AttributeDefinitions=[{"AttributeName": "cache_key", "AttributeType": "S"}],
             BillingMode="PAY_PER_REQUEST",
@@ -184,9 +187,9 @@ def test_queue_pending(dynamodb_table):
 
     _queue_pending(["content/Book/ch1.md", "content/Book/ch2.md"])
 
-    table = boto3.resource("dynamodb", region_name="us-east-1").Table(
-        "test-wwii-api-cache"
-    )
+    from lambda_handlers import trigger_handler as th
+
+    table = boto3.resource("dynamodb", region_name="us-east-1").Table(th.CACHE_TABLE)
     item = table.get_item(Key={"cache_key": "pending#content"})["Item"]
     assert len(item["keys"]) == 2
 
@@ -206,9 +209,7 @@ def test_reconcile_launches_phase1_when_content_parked_and_idle(dynamodb_table):
     """Parked content + idle cluster => launch Phase 1 (the B460-strand fix)."""
     from lambda_handlers import trigger_handler as th
 
-    table = boto3.resource("dynamodb", region_name="us-east-1").Table(
-        "test-wwii-api-cache"
-    )
+    table = boto3.resource("dynamodb", region_name="us-east-1").Table(th.CACHE_TABLE)
     table.put_item(
         Item={
             "cache_key": "pending#content",
@@ -232,9 +233,7 @@ def test_reconcile_defers_when_busy(dynamodb_table):
     """Cluster busy => do NOT launch, leave parked content for later."""
     from lambda_handlers import trigger_handler as th
 
-    table = boto3.resource("dynamodb", region_name="us-east-1").Table(
-        "test-wwii-api-cache"
-    )
+    table = boto3.resource("dynamodb", region_name="us-east-1").Table(th.CACHE_TABLE)
     table.put_item(
         Item={"cache_key": "pending#content", "keys": ["contentrepository/X/X.md"]}
     )
@@ -266,7 +265,7 @@ def test_reconcile_noop_when_nothing_parked(dynamodb_table):
 # --- G4: OCR intake idempotency (§8) — deny duplicate submissions at the front door ---
 
 
-def test_submit_ocr_first_claims_and_submits(dynamodb_table):
+def test_submit_ocr_first_claims_and_submits(dynamodb_table, no_rename_check):
     from lambda_handlers import trigger_handler as th
     from unittest.mock import MagicMock
     import boto3 as _b
@@ -280,7 +279,7 @@ def test_submit_ocr_first_claims_and_submits(dynamodb_table):
     assert ok is True
     batch.submit_job.assert_called_once()
     table = _b.resource("dynamodb", region_name="us-east-1").Table(
-        "test-wwii-api-cache"
+        __import__("lambda_handlers.trigger_handler", fromlist=["x"]).CACHE_TABLE
     )
     assert table.get_item(Key={"cache_key": "ocr#B460"}).get("Item")
     manifest = json.loads(
@@ -291,7 +290,7 @@ def test_submit_ocr_first_claims_and_submits(dynamodb_table):
     assert manifest["chunks"] == [""] and manifest["validation_url"] == ""
 
 
-def test_submit_ocr_duplicate_is_denied(dynamodb_table):
+def test_submit_ocr_duplicate_is_denied(dynamodb_table, no_rename_check):
     from lambda_handlers import trigger_handler as th
     from unittest.mock import MagicMock
 
@@ -325,7 +324,7 @@ def test_submit_ocr_releases_claim_on_submit_failure(dynamodb_table):
         ok = th._submit_ocr("contentrepository/B460/B460.pdf")
     assert ok is False
     table = _b.resource("dynamodb", region_name="us-east-1").Table(
-        "test-wwii-api-cache"
+        __import__("lambda_handlers.trigger_handler", fromlist=["x"]).CACHE_TABLE
     )
     assert table.get_item(Key={"cache_key": "ocr#B460"}).get("Item") is None
 
@@ -419,7 +418,7 @@ def test_run_task_genuinely_stale_lock_is_reclaimed(dynamodb_table):
     import time as _t
 
     table = _b.resource("dynamodb", region_name="us-east-1").Table(
-        "test-wwii-api-cache"
+        __import__("lambda_handlers.trigger_handler", fromlist=["x"]).CACHE_TABLE
     )
     old_ts = int(_t.time()) - (th.NAT_WAIT_SECONDS + 600)  # well past the grace window
     table.put_item(
@@ -457,7 +456,7 @@ def test_run_task_placement_failure_releases_lock(dynamodb_table):
     import pytest as _pytest
 
     table = _b.resource("dynamodb", region_name="us-east-1").Table(
-        "test-wwii-api-cache"
+        __import__("lambda_handlers.trigger_handler", fromlist=["x"]).CACHE_TABLE
     )
     placement_fail = {
         "tasks": [],

@@ -128,7 +128,9 @@ def test_weather_skips_already_processed(tmp_path):
     ev = tmp_path / "ch1-event.json"
     ev.write_text("{}", encoding="utf-8")
     # mark it processed
-    wc._save_weather_processed(wdir, {str(ev): True})
+    from src.extraction._entity_common import save_processed_registry
+
+    save_processed_registry(wdir, "weather", {str(ev): True})
     with mock.patch("src.utils.config.should_reprocess", return_value=False):
         out = wc.extract_weather_central(ev, wdir, object(), tmp_path / "places")
     assert out is None  # skipped, not re-extracted
@@ -157,7 +159,7 @@ def test_partial_failure_alerts_above_threshold(monkeypatch):
         def json():
             return {"state": {"num_requests": 100, "num_success": 80, "num_error": 20}}
 
-    monkeypatch.setattr(bp.requests, "get", lambda *a, **k: _R())
+    monkeypatch.setattr("src.utils.batch_api.requests.request", lambda *a, **k: _R())
     status = bp._check_batch_status("key", "batch123", submitted_at=0)
     assert status == "complete"  # proceeds on the successful fraction
     assert alerted["n"] == 1  # but ALERTED (20% > 10% threshold)
@@ -185,7 +187,7 @@ def test_partial_failure_no_alert_below_threshold(monkeypatch):
         def json():
             return {"state": {"num_requests": 100, "num_success": 98, "num_error": 2}}
 
-    monkeypatch.setattr(bp.requests, "get", lambda *a, **k: _R())
+    monkeypatch.setattr("src.utils.batch_api.requests.request", lambda *a, **k: _R())
     assert bp._check_batch_status("key", "batch123", submitted_at=0) == "complete"
     assert alerted["n"] == 0  # 2% < 10% -> no alert
 

@@ -56,7 +56,7 @@ def test_a_handed_off_round_enqueues_that_batch_and_ends(ep):
     with (
         mock.patch.object(ep, "_enqueue_or_alert") as enqueue,
         mock.patch.object(ep, "_notify_batch_submitted") as old_notice,
-        mock.patch.object(ep, "_alert_handed_off") as alert,
+        mock.patch.object(ep, "_log_handed_off") as alert,
         mock.patch("src.utils.job_queue.update_job_status") as status,
         mock.patch("src.utils.job_queue.get_active_jobs", return_value=[]),
         mock.patch("src.utils.job_queue._get_table"),
@@ -65,18 +65,20 @@ def test_a_handed_off_round_enqueues_that_batch_and_ends(ep):
     assert enqueue.call_args.args[0] == "new"
     assert enqueue.call_args.kwargs["status"] == "pending"
     assert enqueue.call_args.args[3] == "phase2-B-1files-r2-new"  # the round travels on
-    alert.assert_called_once_with("new", "phase2-B-1files-r2-new")  # standard topic
+    alert.assert_called_once_with(
+        "new", "phase2-B-1files-r2-new", "phase2_extract.py"
+    )  # a log line, not an alert
     old_notice.assert_not_called()  # not also the old "batch submitted" notice
     status.assert_called_once_with("prev", "retrieved")
     ep._post_process.assert_not_called()
 
 
-def test_a_failing_hand_off_alert_does_not_fail_the_settle(ep):
+def test_a_failing_hand_off_log_does_not_fail_the_settle(ep):
     _results(ep, pending_batch="new")
     _metrics(ep, "new", 1000)
     with (
         mock.patch.object(ep, "_enqueue_or_alert"),
-        mock.patch.object(ep, "_alert_handed_off", side_effect=RuntimeError("sns")),
+        mock.patch.object(ep, "_log_handed_off", side_effect=RuntimeError("sns")),
         mock.patch("src.utils.job_queue.get_active_jobs", return_value=[]),
         mock.patch("src.utils.job_queue._get_table"),
     ):
@@ -86,7 +88,7 @@ def test_a_failing_hand_off_alert_does_not_fail_the_settle(ep):
 def test_a_hand_off_with_nothing_to_enqueue_fails_loudly(ep):
     _results(ep)  # no pending_batch
     with (
-        mock.patch("src.utils.observe.observe_error") as err,
+        mock.patch.object(ep, "observe_error") as err,
         pytest.raises(SystemExit) as stop,
     ):
         ep._settle_phase2_task("phase2_extract.py", 75)
@@ -115,3 +117,9 @@ def test_a_failed_or_capped_run_enqueues_nothing_and_fails(ep):
     ep._post_process.assert_not_called()
     ep._final_sync_failed_phase.assert_called_once()
     status.assert_called_once_with("prev", "failed")
+
+
+def test_a_finished_phase3_is_post_processed_not_run_again(ep):
+    ep._settle_phase2_task("phase3_enrich_data.py", 0)
+    ep._post_process.assert_called_once()
+    ep._final_sync.assert_called_once()

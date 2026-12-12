@@ -15,19 +15,32 @@ This module is the retrieval MECHANISM only. It is intentionally not wired to
 run automatically in a phase; the human-disposition UI (tracked TODO) drives it.
 """
 
+import hashlib
 import logging
+import os
 import random
 import threading
 import time
+import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import yaml
 
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.fetch_provenance import ERROR, HIT, TEXTUAL, record_fetch_event
+from src.utils.observe import observe_error, observe_warn_counted
+from src.utils.text_utils import safe_path_segment
+from src.utils.url_hygiene import redact_url
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_BLACKLIST = Path("config/domain_blacklist.yaml")
+# Resolved from the repo root (this file is src/enrichment/), never the working directory.
+DEFAULT_BLACKLIST = (
+    Path(__file__).resolve().parents[2] / "config" / "domain_blacklist.yaml"
+)
 # Quarantine holding area — deliberately NOT under content/ or contentrepository/
 # so Phase 1 discovery can never auto-ingest a retrieved-but-unreviewed source.
 QUARANTINE_PREFIX = "bibliography/retrieved/pending_review"
@@ -36,10 +49,7 @@ QUARANTINE_PREFIX = "bibliography/retrieved/pending_review"
 # human-paced rate limiting below. We identify as a normal browser, but we do
 # NOT hammer: one request per domain every few seconds, honoring Retry-After.
 BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": BROWSER_USER_AGENT,
     "Accept": (
         "text/html,application/xhtml+xml,application/xml;q=0.9,"
         "application/pdf,*/*;q=0.8"
@@ -78,13 +88,30 @@ class _DomainPacer:
 _PACER = _DomainPacer()
 
 
+class BlacklistUnavailable(RuntimeError):
+    """The licence blacklist could not be read; nothing may be downloaded without it."""
+
+
 def load_blacklist(path: Path = DEFAULT_BLACKLIST) -> List[str]:
-    """Load blacklisted domains (license-rejected) from the shared config."""
+    """Load blacklisted domains (license-rejected) from the shared config.
+
+    Fails CLOSED: an unreadable or malformed file raises ``BlacklistUnavailable`` (after an
+    alert), because returning [] would switch the licence gate off and let rejected domains be
+    downloaded."""
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as e:
-        logger.warning("Could not load blacklist %s: %s", path, e)
-        return []
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a mapping")
+    except (OSError, yaml.YAMLError, ValueError) as e:
+        observe_error(
+            "source_retrieval",
+            "blacklist_unreadable",
+            path=str(path)[:200],
+            error=type(e).__name__,
+            note="the licence blacklist could not be read, so NO download is made (the gate "
+            "fails closed). Restore/fix config/domain_blacklist.yaml",
+        )
+        raise BlacklistUnavailable(f"{path}: {type(e).__name__}") from e
     return [str(d).strip().lower() for d in (data.get("blacklist") or []) if d]
 
 
@@ -113,7 +140,12 @@ def retrieve_source(
     Non-blocking: any failure returns a status, does not raise.
     """
     if blacklist is None:
-        blacklist = load_blacklist()
+        try:
+            blacklist = load_blacklist()
+        except (
+            BlacklistUnavailable
+        ) as e:  # alerted there; fail closed: download nothing
+            return {"status": "error", "reason": f"blacklist unavailable: {e}"[:200]}
 
     urls = entry.get("resource_urls") or []
     if not urls:
@@ -149,7 +181,7 @@ def _download_to_quarantine(
     # resolved_host_is_safe (resolve + reject non-public IPs, DNS-rebinding). We do NOT rewrite url
     # to the normalized form (clean_url strips query params for dedup; a resource URL's query can be
     # significant). Redirects refused on the GETs below (a redirect can bounce to an internal addr).
-    from src.utils.url_hygiene import vet_url_for_fetch, _pinned_get
+    from src.utils.url_hygiene import _pinned_get, vet_url_for_fetch
 
     vet = vet_url_for_fetch(url, scope="source.download")
     if vet is None:
@@ -160,48 +192,92 @@ def _download_to_quarantine(
     # DNS rebind between the resolved_host_is_safe check and connect cannot reach an internal
     # address (§1.0d). Pass the ORIGINAL url (not clean_url's normalized form) so a significant
     # query string is preserved — _pinned_get only rewrites the netloc to the vetted IP.
+    # a 429 / 5xx / network error is retried by _pinned_get's shared policy (Retry-After)
+    started = time.monotonic()
     resp = _pinned_get(url, host, vetted, timeout=60, headers=BROWSER_HEADERS)
-    if resp.status_code == 429:
-        # Rate-limited: wait the server-requested delay once, then retry.
-        retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-        logger.info("429 from %s — honoring Retry-After=%.0fs", host, retry_after)
-        time.sleep(retry_after)
-        resp = _pinned_get(url, host, vetted, timeout=60, headers=BROWSER_HEADERS)
-    if resp.status_code != 200:
-        return {"status": "error", "url": url, "reason": f"HTTP {resp.status_code}"}
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    name = Path(urlparse(url).path).name or "source"
-    out = dest_dir / name
-    written = 0
-    with open(out, "wb") as fh:
-        for chunk in resp.iter_content(chunk_size=65536):
-            if not chunk:
-                continue
-            written += len(chunk)
-            if written > max_bytes:
-                fh.close()
-                out.unlink(missing_ok=True)
-                return {
-                    "status": "too_large",
-                    "url": url,
-                    "reason": f"exceeded {max_bytes} bytes",
-                }
-            fh.write(chunk)
+    with closing(resp):  # streamed body: always release the connection
+        if resp.status_code != 200:
+            _record_download(url, resp.status_code, ERROR, started, error="non-200")
+            return {
+                "status": "error",
+                "url": url,
+                "reason": f"HTTP {resp.status_code}",
+            }
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        part = dest_dir / f".{uuid.uuid4().hex}.part"
+        digest, written = hashlib.sha256(), 0
+        try:
+            with open(part, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > max_bytes:
+                        _record_download(url, 200, ERROR, started, error="too_large")
+                        return {
+                            "status": "too_large",
+                            "url": url,
+                            "reason": f"exceeded {max_bytes} bytes",
+                        }
+                    digest.update(chunk)
+                    fh.write(chunk)
+            sha = digest.hexdigest()
+            out = dest_dir / _quarantine_name(url, sha)
+            part.replace(out)
+        finally:
+            part.unlink(missing_ok=True)
 
+    _record_download(url, 200, HIT, started, summary=f"sha256={sha} bytes={written}")
     # Mark quarantined; explicitly NOT processed.
     entry["retrieval_status"] = "retrieved_pending_review"
     entry["retrieved_path"] = str(out)
+    entry["retrieved_sha256"] = sha
     logger.info("Retrieved (pending review, not processed): %s -> %s", url, out)
-    return {"status": "retrieved_pending_review", "url": url, "path": str(out)}
+    return {
+        "status": "retrieved_pending_review",
+        "url": url,
+        "path": str(out),
+        "sha256": sha,
+    }
 
 
-def _parse_retry_after(
-    value: Optional[str], default: float = 10.0, cap: float = 120.0
-) -> float:
-    """Parse a Retry-After header (seconds form). Falls back to a sane default."""
-    if not value:
-        return default
+def _quarantine_name(url: str, sha: str) -> str:
+    """Collision-free, traversal-safe file name: the URL's last path segment reduced to
+    ``[A-Za-z0-9._-]`` (never ``..``/a separator) with the content sha256 prefix before the
+    extension, so two URLs ending in the same name never overwrite each other."""
+    raw = Path(urlparse(url).path).name
+    stem, ext = os.path.splitext(safe_path_segment(raw, fallback="source", limit=100))
+    return f"{stem or 'source'}-{sha[:16]}{ext}"
+
+
+def _record_download(
+    url: str,
+    status: int,
+    outcome: str,
+    started: float,
+    *,
+    summary: Optional[str] = None,
+    error: Optional[str] = None,
+) -> None:
+    """Fetch-provenance event for one quarantine download (URL, time, status, sha256/size).
+    A telemetry failure is alerted, never allowed to fail the download."""
     try:
-        return min(float(value), cap)
-    except (TypeError, ValueError):
-        return default
+        record_fetch_event(
+            provider="source_retrieval",
+            endpoint=redact_url(url),
+            kind=TEXTUAL,
+            http_status=status,
+            outcome=outcome,
+            result_summary=summary,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            error=error,
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry must not break the download
+        observe_warn_counted(
+            "source_retrieval",
+            "provenance_record_failed",
+            key=(type(exc).__name__,),
+            error=type(exc).__name__,
+            note="fetch-provenance recording failed; the file was still stored. Check the "
+            "fetch-event table/credentials.",
+        )

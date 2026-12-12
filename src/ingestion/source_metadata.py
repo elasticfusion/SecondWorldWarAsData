@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
+
+from src.utils.clock import utc_now_iso
 
 # Media types recognized by the front-end. "unsupported" is a recognized-but-
 # unhandled bucket (see media_detection). Kept in sync with MediaType there.
@@ -26,19 +27,14 @@ MediaType = Literal[
 # Acquisition provenance: how the original was obtained.
 # "web_archive_affirmed": a positive textual fetch-provenance find (e.g. a Wayback snapshot) that a
 # human reviewer AFFIRMED, promoted into ingestion like an uploaded book (src/enrichment/fetch_review).
-# "map_vision": a vision-verified map promoted into ingestion as a SOURCE DOCUMENT — its vision-derived
-# description becomes parsed text so Phase-2 derives an event from it (see
-# docs/current/design/MAP_AS_SOURCE_DOCUMENT.md + src/extraction/map_source_adapter.py).
+# "map_vision": a vision-verified map promoted into ingestion as a SOURCE DOCUMENT (the retired
+# map-as-source path; maps now keep their vision answer on the Map record, src/extraction/
+# map_depicted). Kept so records made by that path still validate.
 AcquisitionMethod = Literal[
     "download", "local", "unknown", "web_archive_affirmed", "map_vision"
 ]
 
 _CHECKSUM_CHUNK = 1 << 20  # 1 MiB
-
-
-def _utc_now_iso() -> str:
-    """Return the current UTC time as an ISO-8601 string."""
-    return datetime.now(timezone.utc).isoformat()
 
 
 def capture_now_iso() -> str:
@@ -48,7 +44,7 @@ def capture_now_iso() -> str:
     URL's bytes are retrieved, so a web-sourced fact remains reproducible even
     though the page is mutable.
     """
-    return _utc_now_iso()
+    return utc_now_iso()
 
 
 @dataclass
@@ -84,7 +80,7 @@ class SourceMetadata:  # pylint: disable=too-many-instance-attributes
     acquisition_url: Optional[str] = None
     capture_date: Optional[str] = None
     checksum: Optional[str] = None
-    detected_at: str = field(default_factory=_utc_now_iso)
+    detected_at: str = field(default_factory=utc_now_iso)
     notes: str = ""
 
     def __post_init__(self) -> None:

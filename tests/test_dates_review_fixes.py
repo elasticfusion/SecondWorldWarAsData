@@ -6,8 +6,28 @@ from src.extraction.date_resolution import resolve_date_interval as R
 from src.extraction.dates import (
     _normalize_date_key,
     _build_normalized_datetime,
-    _add_event_mention,
 )
+
+
+def _add_event_mention(date_file, mention, en, eid, sn, sid, book, author, series):
+    """The dates mention call as Phase 2 makes it (the shared helper, no mention id)."""
+    from src.utils.entity_records import add_event_mention
+
+    add_event_mention(
+        date_file,
+        {
+            "Event_Name": en,
+            "EventID": eid,
+            "Sub_event_Name": sn,
+            "Sub_eventID": sid,
+            "book": book,
+            "author": author,
+            "series": series,
+            "context": None,
+            "time_start": mention.get("time_start"),
+            "original_text": mention.get("original_text", ""),
+        },
+    )
 
 
 def test_early_mid_late_of_year_resolve():
@@ -50,7 +70,7 @@ def test_malformed_time_falls_back_to_day_bounds():
 
 def test_autumn_and_fall_share_dedup_key():
     assert _normalize_date_key("autumn-1944") == _normalize_date_key("fall-1944")
-    assert _normalize_date_key("fall-1944") == "1944-fall"
+    assert _normalize_date_key("fall-1944") == "1944-autumn"
 
 
 def test_normalized_datetime_only_for_exact_iso():
@@ -64,7 +84,7 @@ def test_normalized_datetime_only_for_exact_iso():
     assert _build_normalized_datetime({"date_start": "early-1944-06"}) is None
 
 
-def test_new_mentions_use_datementionid(tmp_path):
+def test_new_mentions_carry_no_mention_id(tmp_path):
     import json
 
     f = tmp_path / "d.json"
@@ -89,4 +109,4 @@ def test_new_mentions_use_datementionid(tmp_path):
         "S",
     )
     m = json.loads(f.read_text())["event_mentions"][0]
-    assert "DateMentionID" in m and "MentionID" not in m
+    assert not [k for k in m if k.endswith("MentionID")]

@@ -26,15 +26,17 @@ def _summary(caplog, counts):
 
 
 def test_summary_always_emitted_with_counts(caplog):
-    text = _summary(caplog, {"total": 5, "enriched": 4, "skipped": 1})
+    text = _summary(caplog, {"total": 5, "enriched": 4, "skipped": 1, "already": 1})
     assert "OBSERV enrich.summary" in text
-    assert "total=5 enriched=4 skipped_already=1 collecting=0 errors=0" in text
+    assert (
+        "total=5 enriched=4 skipped=1 already_enriched=1 collecting=0 errors=0" in text
+    )
 
 
 def test_anomaly_fires_on_zero_of_n(caplog):
     text = _summary(caplog, {"total": 7})
     assert "OBSERV enrich.anomaly" in text
-    assert "7 people extracted but 0 enriched" in text
+    assert "extracted=7 needed=7 enriched=0 collecting=0" in text
 
 
 def test_no_anomaly_when_enriched(caplog):

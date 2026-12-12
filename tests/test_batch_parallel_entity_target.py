@@ -4,21 +4,17 @@ was classified 'future schema' and SKIPPED -> its event_mention backlink was dro
 cross-references. The fix resolves the target PER-ENTITY from the record's directory."""
 
 from pathlib import Path
-import src.extraction.batch_parallel as B
+from src.utils.entity_records import entity_target_for
 from src.schemas import entity_version
 
 
 def test_entity_target_is_per_entity_not_events():
     # Each entity resolves to ITS OWN version (not the events 2.24 that wrongly gated them).
-    assert B._entity_target_for(Path("output/places/x.json")) == entity_version(
-        "places"
-    )
-    assert B._entity_target_for(Path("output/people_groups/g.json")) == entity_version(
+    assert entity_target_for(Path("output/places/x.json")) == entity_version("places")
+    assert entity_target_for(Path("output/people_groups/g.json")) == entity_version(
         "people_groups"
     )
-    assert B._entity_target_for(Path("output/people/p.json")) == entity_version(
-        "people"
-    )
+    assert entity_target_for(Path("output/people/p.json")) == entity_version("people")
     # places/groups are NEWER than events -> the old global target would have skipped them
     assert entity_version("places") > entity_version("events")
     assert entity_version("people_groups") > entity_version("events")
@@ -27,7 +23,7 @@ def test_entity_target_is_per_entity_not_events():
 def test_unknown_entity_falls_back_safely():
     # An unrecognized dir must not raise; explicitly falls back to the events version
     # (not the global MIN — see _entity_target_for's ENTITY_SCHEMA_VERSIONS membership check).
-    assert B._entity_target_for(Path("output/zzz_unknown/x.json")) == entity_version(
+    assert entity_target_for(Path("output/zzz_unknown/x.json")) == entity_version(
         "events"
     )
 
@@ -43,7 +39,7 @@ def test_places_record_not_classified_future():
         "name": "Aachen",
         "_schema_version": entity_version("places"),
     }
-    target = B._entity_target_for(Path("output/places/aachen.json"))
+    target = entity_target_for(Path("output/places/aachen.json"))
     _data, skip = read_for_update(rec, target, logging.getLogger("t"), "aachen.json")
     assert (
         skip is False

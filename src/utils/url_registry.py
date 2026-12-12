@@ -28,14 +28,17 @@ re-examination rather than silently skip.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from src.utils import service_outage
+from src.utils.hashing import sha256_hex
+from src.utils.record_lock import condition_failed
 from src.utils.url_hygiene import clean_url
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +80,23 @@ class UrlRecord:
     http_status: Optional[int] = None  # last live/terminal HTTP code (future filtering)
 
 
+def _obs(event: str, where: str, exc: Exception, note: str) -> None:
+    """One counted warning per (event, where, error type): the registry is a dedup/politeness
+    layer, so a failing call is repeated per URL and must not page per URL."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "url_registry",
+        event,
+        key=(where, type(exc).__name__),
+        where=where,
+        reason=type(exc).__name__,
+        note=note,
+    )
+
+
 def _url_key(clean: str) -> str:
-    return f"{_KEY_PREFIX}{hashlib.sha256(clean.encode('utf-8')).hexdigest()}"
+    return f"{_KEY_PREFIX}{sha256_hex(clean)}"
 
 
 def _domain_key(clean: str) -> str:
@@ -104,32 +122,14 @@ def _host_of(url_or_host: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+def site_of(url_or_host: str) -> str:
+    """The SITE a URL belongs to: the one definition shared by site bans (``exclude_domain``) and
+    site reliability statistics (``openserp_enrichment._record_grade``)."""
+    return _host_of(url_or_host)
+
+
 def _excludedomain_key(host: str) -> str:
     return f"{_EXCLUDE_DOMAIN_PREFIX}{_host_of(host)}"
-
-
-def _resolve_table():
-    """DynamoDB table handle for the CURRENT runtime, or None.
-
-    The exclusion WRITE path runs in the review Lambda, where config.aws.enabled is NOT set
-    (it is only flipped on inside ECS). When genuinely in Lambda (AWS reserved env
-    AWS_LAMBDA_FUNCTION_NAME) resolve from CACHE_TABLE; otherwise defer to the config-driven
-    _table() (ECS/CLI/tests, which returns None in local/test). Fail-safe: any error -> None.
-    """
-    import os
-
-    in_lambda = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
-    name = os.environ.get("CACHE_TABLE", "").strip()
-    if in_lambda and name:
-        try:
-            import boto3
-
-            region = os.environ.get("AWS_REGION", "us-east-1")
-            return boto3.resource("dynamodb", region_name=region).Table(name)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("url_registry CACHE_TABLE resolve failed: %s", e)
-            return None
-    return _table()
 
 
 def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> bool:
@@ -140,7 +140,7 @@ def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> b
     host = _host_of(url_or_host)
     if not host:
         return False
-    table = _resolve_table()
+    table = _table()
     if table is None:
         return False
     try:
@@ -155,8 +155,12 @@ def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> b
         table.put_item(
             Item={"cache_key": _excludedomain_key(host), "response": payload}
         )
-        logger.info(
-            "OBSERV url_registry.domain_excluded host=%s source=%s", host, source
+        observe(
+            "url_registry",
+            "domain_excluded",
+            status="ok",
+            host=host,
+            source=source,
         )
         return True
     except (
@@ -166,37 +170,46 @@ def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> b
         return False
 
 
+class DenylistUnreadable(RuntimeError):
+    """The site-level denylist could not be read: whether the domain is excluded is unknown."""
+
+
 def is_domain_excluded(url_or_host: str) -> bool:
-    """True iff the URL's host is on the persistent site-level denylist. Fail-safe (False on error
-    / no table / no host)."""
+    """True iff the URL's host is on the persistent site-level denylist. No table (local/test) or no
+    host -> False. A read ERROR raises ``DenylistUnreadable`` (counted as a DynamoDB failure, so a
+    lasting outage stops the run): an unknown answer is neither "excluded" (which records the URL
+    as searched) nor "allowed" (which fetches an excluded site). ``decide`` defers the URL.
+    """
     host = _host_of(url_or_host)
     if not host:
         return False
-    table = _resolve_table()
+    table = _table()
     if table is None:
         return False
     try:
         item = table.get_item(Key={"cache_key": _excludedomain_key(host)}).get("Item")
-        return bool(item)
     except Exception as e:  # noqa: BLE001
-        logger.debug("is_domain_excluded check failed for %s: %s", host, e)
-        return False
+        service_outage.dynamodb_failed("domain_denylist", e)
+        raise DenylistUnreadable(host) from e
+    service_outage.ok("dynamodb")
+    return bool(item)
 
 
 def _table():
-    """DynamoDB table handle (dev-wwii-api-cache), or None (local/test)."""
+    """The cache table in AWS mode (CACHE_TABLE set, aws.enabled, or a Lambda), else None
+    (local/test): ``aws_clients.cache_table_or_none``, the one predicate."""
     try:
-        from src.utils.config import load_config
-        from src.utils.aws_clients import get_dynamo_table
+        from src.utils.aws_clients import cache_table_or_none
 
-        aws = load_config().get("aws", {})
-        if not aws.get("enabled"):
-            return None
-        name = aws.get("cache_table", "dev-wwii-api-cache")
-        region = aws.get("region", "us-east-1")
-        return get_dynamo_table(name, region=region)
+        return cache_table_or_none()
     except Exception as e:  # noqa: BLE001
-        logger.debug("URL registry table unavailable: %s", e)
+        _obs(
+            "table_unavailable",
+            "table",
+            e,
+            "the URL registry is OFF for this run: fetches are not deduplicated or rate-limited "
+            "and repeat; check CACHE_TABLE / IAM and the aws config",
+        )
         return None
 
 
@@ -207,7 +220,13 @@ def _load_raw(table, clean: str) -> Tuple[Optional[UrlRecord], str]:
     try:
         item = table.get_item(Key={"cache_key": _url_key(clean)}).get("Item")
     except Exception as e:  # noqa: BLE001
-        logger.debug("URL registry read failed: %s", e)
+        _obs(
+            "read_failed",
+            "load",
+            e,
+            "a registry read failed, so the URL is treated as unseen and may be fetched again; "
+            "check CACHE_TABLE / IAM (dynamodb:GetItem)",
+        )
         return None, ""
     if not item:
         return None, ""
@@ -266,16 +285,18 @@ def decide(url: str) -> Tuple[str, Optional[UrlRecord]]:
       SKIP_KNOWN       -> already searched/dead; reuse record's verdict (record given).
       DEFER_INPROGRESS -> another task is fetching it now; caller retries later.
       DEFER_DOMAIN     -> domain in politeness cooldown; caller retries later.
-    Fail-safe: a non-clean URL is SKIP_KNOWN (never fetched); any error -> GO (allow).
+    Fail-safe: a non-clean URL is SKIP_KNOWN (never fetched); an unreadable denylist ->
+    DEFER_DOMAIN (asked again later, never recorded); a registry read error -> GO (allow).
     """
     clean = clean_url(url)
     if not clean:
         return SKIP_KNOWN, None
-    if is_domain_excluded(clean):
-        return (
-            SKIP_KNOWN,
-            None,
-        )  # site-level denylist: never search/re-search this domain
+    try:
+        if is_domain_excluded(clean):
+            # site-level denylist: never search/re-search this domain
+            return SKIP_KNOWN, None
+    except DenylistUnreadable:
+        return DEFER_DOMAIN, None
     table = _table()
     if table is None:
         return GO, None  # local/test: no coordination, just proceed
@@ -312,13 +333,16 @@ def claim(url: str) -> bool:
             Item={"cache_key": _url_key(clean), "response": claim_payload},
             ConditionExpression="attribute_not_exists(cache_key)",
         )
+        service_outage.ok("dynamodb")
         _stamp_domain(table, clean, now)
         return True
     except Exception as e:  # noqa: BLE001
-        if not _is_conditional_failure(e):
-            # transient (throttle/5xx/timeout) — NOT a lost claim; do not skip silently
-            logger.debug("claim put failed (transient) for %s: %s", clean, e)
+        if not condition_failed(e):
+            # transient (throttle/5xx/timeout) — NOT a lost claim: the URL is deferred to the next
+            # run, and a DynamoDB outage that lasts stops the run (task 1.2f, service_outage)
+            service_outage.dynamodb_failed("url_claim", e)
             return False
+        service_outage.ok("dynamodb")
         # ConditionalCheckFailed -> record exists -> fall through to stale-reclaim
     # Record exists — reclaim ONLY if it's a stale in_progress (crashed claimant).
     # B1: key the optimistic lock on the EXACT bytes we observed when judging staleness
@@ -339,26 +363,19 @@ def claim(url: str) -> bool:
             _stamp_domain(table, clean, now)
             logger.info("Reclaimed stale in_progress URL claim: %s", clean)
             return True
-        except (
-            Exception
-        ):  # noqa: BLE001 - another task reclaimed first (condition failed)
-            return False
+        except Exception as e:  # noqa: BLE001
+            if not condition_failed(e):
+                # not a lost race: a throttle/5xx/timeout. Deferred to the next run, counted.
+                service_outage.dynamodb_failed("url_claim", e)
+                _obs(
+                    "claim_failed",
+                    "reclaim",
+                    e,
+                    "a stale URL claim could not be reclaimed (DynamoDB error, not a lost "
+                    "race); the URL is retried next run; check CACHE_TABLE / IAM",
+                )
+            return False  # condition failed: another task reclaimed first
     return False
-
-
-def _is_conditional_failure(e: Exception) -> bool:
-    """True iff the exception is a DynamoDB ConditionalCheckFailed (record already
-    exists / optimistic-lock mismatch) — distinguished from a transient error so a
-    throttle/5xx is never misread as 'claim lost'. Typed-first (botocore ClientError
-    error Code), name-fallback for test doubles."""
-    code = ""
-    try:
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-    except Exception:  # noqa: BLE001
-        code = ""
-    return code == "ConditionalCheckFailedException" or (
-        "ConditionalCheckFailed" in type(e).__name__
-    )
 
 
 def _stamp_domain(table, clean: str, now: int) -> None:
@@ -413,8 +430,37 @@ def finalize_searched(
         )
     except Exception as e:  # noqa: BLE001
         logger.warning("finalize_searched failed for %s: %s", clean, e)
+        service_outage.dynamodb_failed("url_finalize", e)
         return None
+    service_outage.ok("dynamodb")
     return clean
+
+
+def release(url: str) -> bool:
+    """Give back a claim that produced no result (the work was QUEUED for a batch: not done, not
+    failed): delete the row ONLY while it is still ``in_progress``, so the next round is not
+    deferred for ``CLAIM_STALE_SECONDS``. A searched/dead record is never touched. Never raises.
+    Returns True if a claim was released."""
+    clean = clean_url(url)
+    table = _table() if clean else None
+    if clean is None or table is None:
+        return False
+    try:
+        table.delete_item(
+            Key={"cache_key": _url_key(clean)},
+            ConditionExpression="contains(#r, :ip)",
+            ExpressionAttributeNames={"#r": "response"},
+            ExpressionAttributeValues={":ip": '"status": "in_progress"'},
+        )
+        return True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - not in_progress (or a transient error): nothing to do
+        if not condition_failed(e):
+            logger.warning(
+                "url claim release failed for %s: %s", clean, type(e).__name__
+            )
+        return False
 
 
 def should_fetch_content(url: str) -> bool:
@@ -425,14 +471,25 @@ def should_fetch_content(url: str) -> bool:
     window (decide() -> SKIP_KNOWN) — so e.g. two UNMERGED "George Patton" person records
     don't each re-render the same Grokipedia page; the second is skipped. Returns True on
     GO or any DEFER/error (fail-safe: prefer a fetch over silently dropping enrichment —
-    DEFER politeness cooldown does not apply to these stable first-party endpoints).
+    DEFER politeness cooldown does not apply to these stable first-party endpoints, and an
+    unreadable denylist (DEFER_DOMAIN) does not stop them either: the denylist names third-party
+    sites, not Wikipedia/Grokipedia).
 
     Callers that fetch should call finalize_searched(url, ...) afterwards so the next
     duplicate is skipped."""
     try:
         action, _rec = decide(url)
         return action != SKIP_KNOWN
-    except Exception:  # noqa: BLE001 - never block enrichment
+    except Exception as e:  # noqa: BLE001 - never block enrichment
+        # Fail OPEN on purpose: dropping first-party enrichment costs data, a repeated fetch
+        # costs one request. Observed so a registry that is down is visible.
+        _obs(
+            "should_fetch_failed",
+            "should_fetch_content",
+            e,
+            "the dedup check failed, so the content is fetched again (duplicates possible); "
+            "check CACHE_TABLE / IAM",
+        )
         return True
 
 

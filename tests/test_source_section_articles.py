@@ -53,8 +53,8 @@ def test_grokipedia_rendered_text_captured():
     # resolver returns a clean URL; the article fetch returns its text -> extract populated
     with (
         patch(
-            "src.enrichment.grokipedia.resolve_grokipedia_url",
-            return_value="https://grokipedia.com/page/Battle_of_the_Bulge",
+            "src.enrichment.grokipedia.resolve_grokipedia_url_status",
+            return_value=("https://grokipedia.com/page/Battle_of_the_Bulge", False),
         ),
         patch(
             "src.enrichment.grokipedia.fetch_grokipedia_article_text",
@@ -68,30 +68,50 @@ def test_grokipedia_rendered_text_captured():
     assert art["license"] is None  # null-over-fake
 
 
-def test_grokipedia_graceful_url_only_when_render_unavailable():
-    # text unavailable (no article / transient) -> extract None, but URL+title still captured
+def test_grokipedia_graceful_url_only_when_no_article_text():
+    # a page with no article text (None) -> extract None, URL+title still captured
+    with (
+        patch(
+            "src.enrichment.grokipedia.resolve_grokipedia_url_status",
+            return_value=("https://grokipedia.com/page/Battle_of_the_Bulge", False),
+        ),
+        patch(
+            "src.enrichment.grokipedia.fetch_grokipedia_article_text",
+            return_value=None,
+        ),
+    ):
+        art = ssa.fetch_grokipedia_article("Battle of the Bulge")
+    assert art["url"] == "https://grokipedia.com/page/Battle_of_the_Bulge"
+    assert art["extract"] is None
+    assert art["license"] is None
+
+
+def test_grokipedia_transient_text_or_resolver_is_transient_not_url_only():
     from src.utils.search_cache import TRANSIENT
 
-    for unavailable in (None, TRANSIENT):
-        with (
-            patch(
-                "src.enrichment.grokipedia.resolve_grokipedia_url",
-                return_value="https://grokipedia.com/page/Battle_of_the_Bulge",
-            ),
-            patch(
-                "src.enrichment.grokipedia.fetch_grokipedia_article_text",
-                return_value=unavailable,
-            ),
-        ):
-            art = ssa.fetch_grokipedia_article("Battle of the Bulge")
-        assert art is not None
-        assert art["url"] == "https://grokipedia.com/page/Battle_of_the_Bulge"
-        assert art["extract"] is None  # graceful: URL-only, never the sentinel
-        assert art["license"] is None
+    with (
+        patch(
+            "src.enrichment.grokipedia.resolve_grokipedia_url_status",
+            return_value=("https://grokipedia.com/page/X", False),
+        ),
+        patch(
+            "src.enrichment.grokipedia.fetch_grokipedia_article_text",
+            return_value=TRANSIENT,
+        ),
+    ):
+        assert ssa.fetch_grokipedia_article("Battle of the Bulge") is TRANSIENT
+    with patch(
+        "src.enrichment.grokipedia.resolve_grokipedia_url_status",
+        return_value=(None, True),
+    ):
+        assert ssa.fetch_grokipedia_article("Battle of the Bulge") is TRANSIENT
 
 
 def test_grokipedia_no_resolution_returns_none():
-    with patch("src.enrichment.grokipedia.resolve_grokipedia_url", return_value=None):
+    with patch(
+        "src.enrichment.grokipedia.resolve_grokipedia_url_status",
+        return_value=(None, False),
+    ):
         assert ssa.fetch_grokipedia_article("Battle of the Bulge") is None
 
 

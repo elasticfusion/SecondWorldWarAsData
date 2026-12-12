@@ -10,6 +10,7 @@ from src.schemas import (
     ulid_field,
     url_field,
 )
+from src.schemas.photo_fields import WEB_PHOTO_PROPERTIES
 
 PEOPLE_OUTPUT_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
@@ -60,6 +61,10 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "award": {"type": "string"},
                             "class": make_nullable("string"),
                             "date_awarded": make_nullable("string"),
+                            # Provenance of the citation page: the date it was truly fetched and
+                            # the storage path of the preserved copy.
+                            "retrieved_date": make_nullable("string"),
+                            "preserved_path": make_nullable("string"),
                         },
                     },
                 },
@@ -76,6 +81,11 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "page": make_nullable("string"),
                             "confidence": {"type": ["number", "string", "null"]},
                             "fields_sourced": {"type": ["array", "null"]},
+                            # Provenance of an external (Wikipedia) bio: page title, retrieved
+                            # date, and the rule that produced `confidence`.
+                            "page_title": make_nullable("string"),
+                            "retrieved_at": make_nullable("string"),
+                            "confidence_basis": make_nullable("string"),
                             # Provenance: the sub-event this biographical fact was extracted from,
                             # so a bio claim traces into the event graph (filled at extraction).
                             "EventID": ulid_field(nullable=True),
@@ -119,6 +129,12 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "date_verified": {"type": ["boolean", "null"]},
                             "as_of_source_date": make_nullable("string"),
                             "source_title": make_nullable("string"),
+                            # 2.32: every title-membership answer (title_memberships): when it was
+                            # asked, the answer, and the Grok model + RequestID behind it
+                            "checked_at": make_nullable("string"),
+                            "check_answer": make_nullable("string"),
+                            "check_model": make_nullable("string"),
+                            "check_request_id": make_nullable("string"),
                         },
                     },
                 },
@@ -149,6 +165,8 @@ PEOPLE_OUTPUT_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    # a web photo's fields (src/enrichment/web_photos; 2.28)
+                    **WEB_PHOTO_PROPERTIES,
                     "url": {"type": "string"},
                     "title": make_nullable("string"),
                     "source": make_nullable("string"),

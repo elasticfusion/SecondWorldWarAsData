@@ -26,11 +26,12 @@ def _findings(ok):
     return SimpleNamespace(ok=ok, failed={"P2-Q1": 0 if ok else 3})
 
 
-def test_no_book_is_skipped_loudly(monkeypatch):
+def test_unscoped_run_with_no_corpus_fails_closed(monkeypatch):
     monkeypatch.delenv("BOOK_NAME", raising=False)
-    with mock.patch.object(ee, "observe_warn") as warn:
-        assert ee._provenance_gate("2") == (True, "no book to validate")
-    assert warn.call_args.args[:2] == ("provenance", "validation_skipped")
+    with mock.patch.object(ee, "observe_error") as err:
+        passed, reason = ee._provenance_gate("2")
+    assert not passed and "could not run" in reason
+    assert err.call_args.args[:2] == ("provenance", "validation_failed")
 
 
 def test_the_book_is_validated_on_the_refreshed_corpus_and_the_report_uploaded(
@@ -162,7 +163,9 @@ def test_an_unreadable_gate_mode_is_closed(monkeypatch):
 def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
     monkeypatch.setenv("PROVENANCE_GATE", mode)
     calls = []
-    monkeypatch.setattr(ee, "_phase3_durable_referential_fix", lambda: refreshed)
+    monkeypatch.setattr(
+        ee, "_phase3_durable_referential_fix", lambda: ee._PostSyncCheck(refreshed)
+    )
     for name in (
         "_remove_lock",
         "_notify_url_review_pending",
@@ -172,6 +175,7 @@ def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
         monkeypatch.setattr(ee, name, mock.Mock())
     monkeypatch.setattr(ee, "_get_next_pending_enrich", lambda: "")
     monkeypatch.setattr(ee, "_get_next_pending_book", lambda: "")
+    monkeypatch.setattr(ee, "_finish_own_enrich_row", lambda **k: None)
     monkeypatch.setattr(
         ee,
         "_provenance_gate",
@@ -186,7 +190,7 @@ def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
         ee, "_offramp_doc_needs_review", lambda r: calls.append(("held", r))
     )
     monkeypatch.setattr(ee, "publish_alert", mock.Mock())
-    ee._post_process("phase3_enrich_data.py", {})
+    ee._post_process("phase3_enrich_data.py")
     return calls
 
 

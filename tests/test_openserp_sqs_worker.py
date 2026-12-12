@@ -1,248 +1,550 @@
-"""Tests for the SQS OpenSERP worker + producer (step 3), fully offline (mocked boto3/storage)."""
+"""D22: the SQS OpenSERP worker (search only) and the Phase 3 fill, fully offline.
+
+The worker sends a message's searches so their answers land in the search cache; it asks Grok
+nothing, writes no record and moves no paging cursor. Phase 3 fills the queue (``decide``), waits
+while it drains, and its OpenSERP steps then read the answers from the cache.
+"""
 
 import json
 import time
 from unittest.mock import MagicMock
 
+import boto3
+import pytest
+from moto import mock_aws
+
 import openserp_worker as w
 import phase3_enqueue_openserp as p
+import src.enrichment.openserp_enrichment as oe
+from src.utils import grok_models
+from src.utils import openserp_drain as drain
+
+ULID = "01HX7YZABCDEFGHJKMNPQRSTVW"
 
 
-class FakeStorage:
-    def __init__(self, files=None):
-        self.data = dict(files or {})
-        self.written = {}
-
-    def list_files(self, prefix, pattern="*.json"):
-        return [k for k in self.data if k.startswith(prefix + "/")]
-
-    def read_json(self, path):
-        return json.loads(json.dumps(self.data[path]))  # deep copy
-
-    def write_json(self, path, data):
-        self.written[path] = data
-        self.data[path] = data
-
-
-# ---------------- worker: process_message ----------------
+def _body(searches=None, **kw):
+    return {
+        "schema": 2,
+        "entity_type": "people",
+        "entity_path": "people/x.json",
+        "book": "B",
+        "run": "r1",
+        "searches": (
+            [["q one", False, 0, 5], ["q two", True, 0, 5]]
+            if searches is None
+            else searches
+        ),
+        **kw,
+    }
 
 
-def _patch_enrich(monkeypatch, changed=True, raises=False):
-    import src.enrichment.openserp_enrichment as oe
-
-    def fake(data, url, grok):
-        if raises:
-            raise RuntimeError("boom")
-        data["_touched"] = True
-        return changed
-
-    monkeypatch.setattr(oe, "enrich_one_person", fake, raising=False)
-    monkeypatch.setattr(oe, "_validate_before_write", lambda d, e: True)
-    monkeypatch.setattr(oe, "_metric", lambda *a, **k: None)
+@pytest.fixture(autouse=True)
+def _deployment(monkeypatch):
+    """results_per_query 5, max_result_pages 3; no answer is in the search cache."""
+    monkeypatch.setattr(oe, "_paging_limits", lambda: (5, 3))
+    monkeypatch.setattr(oe, "search_is_cached", lambda *a: False)
 
 
-def test_process_done_marks_and_writes(monkeypatch):
-    _patch_enrich(monkeypatch, changed=True)
-    st = FakeStorage({"people/x.json": {"name": "X"}})
-    body = {"entity_type": "people", "entity_path": "people/x.json"}
-    verdict = w.process_message(body, st, "http://localhost:7001", grok_client=object())
-    assert verdict == "done"
-    assert st.written["people/x.json"]["openserp_searched"] is True
-    assert "openserp_searched_at" in st.written["people/x.json"]
+@pytest.fixture
+def searches(monkeypatch):
+    """oe.prefetch_search, recorded; each query answers with ``statuses[query]``."""
+    sent, statuses = [], {}
+
+    def search(q, url, limit=None, start=0, images=False):
+        sent.append((q, images, start, limit))
+        oe._trace_query(q, statuses.get(q, "results"), 1)
+        return []
+
+    monkeypatch.setattr(oe, "prefetch_search", search)
+    return sent, statuses
 
 
-def test_process_skips_already_searched(monkeypatch):
-    _patch_enrich(monkeypatch)
-    st = FakeStorage(
-        {
-            "people/x.json": {
-                "name": "X",
-                "openserp_searched": True,
-                "openserp_searched_at": int(time.time()),
-            }
-        }
+# ---------------- worker: the message ----------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not a dict",
+        _body(schema=1),
+        _body(entity_type="bibliography"),
+        _body(searches=[]),
+        _body(searches=[["q", False, 0, 5]] * (w.MAX_SEARCHES + 1)),
+        _body(searches=[["q", False, 0]]),
+        _body(searches=[["", False, 0, 5]]),
+        _body(searches=[["q" * (w.MAX_QUERY_CHARS + 1), False, 0, 5]]),
+        _body(searches=[["q", "yes", 0, 5]]),
+        _body(searches=[["q", False, -5, 5]]),
+        _body(searches=[["q", False, True, 5]]),
+        _body(searches=[["q", False, 0, 6]]),  # not the configured results per query
+        _body(searches=[["q", False, 3, 5]]),  # not a page boundary
+        _body(searches=[["q", False, 15, 5]]),  # beyond max_result_pages
+        _body(searches=[["q", False, 0, False]]),
+        _body(searches=[["ok", False, 0, 5], "bad"]),
+    ],
+)
+def test_a_message_that_is_not_a_search_message_is_deleted_unsearched(
+    searches, body, caplog
+):
+    from src.utils.observe import reset_counted_warnings
+
+    reset_counted_warnings()  # counted warns fire on the first occurrence of a key
+    sent, _ = searches
+    assert w.process_message(body, "http://serp") == "skip"
+    assert sent == []
+    assert "OBSERV openserp_worker.bad_message status=warn" in caplog.text
+
+
+def test_the_worker_sends_each_search_as_planned(searches, caplog):
+    sent, _ = searches
+    body = _body(
+        searches=[["q one", False, 0, 5], ["q two", True, 0, 5], ["q", False, 10, 5]]
     )
-    body = {"entity_type": "people", "entity_path": "people/x.json"}
-    verdict = w.process_message(body, st, "http://localhost:7001", grok_client=object())
-    assert verdict == "skip"
-    assert st.written == {}  # no write for an already-done entity
+    assert w.process_message(body, "http://serp") == "done"
+    assert sent == [("q one", False, 0, 5), ("q two", True, 0, 5), ("q", False, 10, 5)]
+    assert (
+        "OBSERV openserp_worker.searched status=ok type=people searches=3 failed=0"
+        in caplog.text
+    )
 
 
-def test_process_retry_on_enrich_error(monkeypatch):
-    _patch_enrich(monkeypatch, raises=True)
-    st = FakeStorage({"people/x.json": {"name": "X"}})
-    body = {"entity_type": "people", "entity_path": "people/x.json"}
-    verdict = w.process_message(body, st, "http://localhost:7001", grok_client=object())
-    assert verdict == "retry"
-    assert st.written == {}  # not marked/written -> message redelivers
+def test_some_failed_searches_still_finish_the_message(searches, caplog):
+    _, statuses = searches
+    statuses["q one"] = "error"
+    assert w.process_message(_body(), "http://serp") == "done"  # Phase 3 sends that one
+    assert "OBSERV openserp_worker.searched status=warn" in caplog.text
 
 
-def test_process_unknown_type_is_skip(monkeypatch):
-    st = FakeStorage({})
-    body = {"entity_type": "nope", "entity_path": "nope/x.json"}
-    assert w.process_message(body, st, "http://localhost:7001", object()) == "skip"
+def test_every_search_failing_with_openserp_down_defers_the_message(
+    searches, monkeypatch
+):
+    _, statuses = searches
+    statuses.update({"q one": "error", "q two": "error"})
+    monkeypatch.setattr(oe, "_openserp_reachable", lambda url: False)
+    assert w.process_message(_body(), "http://serp") == "defer"
 
 
-# ---------------- worker: run loop delete semantics ----------------
+def test_every_search_failing_with_openserp_up_is_left_to_phase3(searches, monkeypatch):
+    """A query that fails on a healthy OpenSERP would be deferred for a day and hold the book."""
+    _, statuses = searches
+    statuses.update({"q one": "error", "q two": "error"})
+    monkeypatch.setattr(oe, "_openserp_reachable", lambda url: True)
+    assert w.process_message(_body(), "http://serp") == "done"
+
+
+def test_openserp_down_pauses_and_looks_again(monkeypatch, caplog):
+    resets = []
+    monkeypatch.setattr(w._shutdown, "wait", lambda *_: False)
+    monkeypatch.setattr(oe, "reset_circuit", lambda: resets.append(1))
+    monkeypatch.setattr(
+        oe,
+        "prefetch_search",
+        MagicMock(side_effect=grok_models.ServiceUnreachable("down")),
+    )
+    assert w.process_message(_body(), "http://serp") == "defer"
+    assert resets == [1]
+    assert "OBSERV openserp_worker.openserp_down status=error" in caplog.text
+
+
+def test_the_worker_asks_no_grok_and_writes_no_record(monkeypatch, searches):
+    for name in (
+        "enrich_one_person",
+        "commit_paging",
+        "_verify_and_apply",
+        "find_page",
+    ):
+        monkeypatch.setattr(
+            oe, name, MagicMock(side_effect=AssertionError(f"{name} called"))
+        )
+    assert w.process_message(_body(), "http://serp") == "done"
+
+
+def test_a_worker_answer_is_a_cache_hit_for_phase3(monkeypatch):
+    """End to end on the real cache key: what the worker searched, Phase 3 does not send."""
+
+    class Backend:
+        store: dict = {}
+
+        def get(self, k):
+            return self.store.get(k)
+
+        def put(self, k, v, ttl_days=30):
+            self.store[k] = v
+
+    backend = Backend()
+    monkeypatch.setattr("src.utils.search_cache._get_backend", lambda: backend)
+    live = []
+
+    def live_search(query, url, limit, start, cfg, images=False, hold=None):
+        live.append(query)
+        return [{"url": "https://e.org/a", "title": "t", "description": "d"}]
+
+    monkeypatch.setattr(oe, "_live_search", live_search)
+    monkeypatch.setattr(oe, "_drop_excluded_domains", lambda r: r)
+    oe.reset_circuit()
+    assert w.process_message(_body(searches=[["q", False, 5, 5]]), "u") == "done"
+    assert oe._search_openserp("q", "u", limit=5, start=5) and live == ["q"]
+    monkeypatch.undo()  # the real search_is_cached: the producer sees the answer held
+    monkeypatch.setattr("src.utils.search_cache._get_backend", lambda: backend)
+    assert oe.search_is_cached("q", False, 5, 5)
+    assert not oe.search_is_cached("q", True, 5, 5)  # an image search is another answer
+
+
+# ---------------- worker: the loop ----------------
 
 
 def _msg(body):
     return {"ReceiptHandle": "r1", "Body": json.dumps(body)}
 
 
-def test_run_worker_deletes_only_on_done(monkeypatch):
-    _patch_enrich(monkeypatch, changed=True)
-    st = FakeStorage({"people/x.json": {"name": "X"}})
+def test_run_worker_deletes_a_finished_message(searches):
     sqs = MagicMock()
-    # one real message, then empty to trigger idle-exit
-    sqs.receive_message.side_effect = [
-        {"Messages": [_msg({"entity_type": "people", "entity_path": "people/x.json"})]},
-        {"Messages": []},
-    ]
-    completed = w.run_worker(
-        sqs,
-        "qurl",
-        st,
-        "http://localhost:7001",
-        object(),
-        visibility=10,
-        idle_exit_polls=1,
-    )
-    assert completed == 1
+    sqs.receive_message.side_effect = [{"Messages": [_msg(_body())]}, {"Messages": []}]
+    assert w.run_worker(sqs, "qurl", "http://s", visibility=10, idle_exit_polls=1) == 1
     sqs.delete_message.assert_called_once_with(QueueUrl="qurl", ReceiptHandle="r1")
 
 
-def test_run_worker_no_delete_on_retry(monkeypatch):
-    _patch_enrich(monkeypatch, raises=True)
-    st = FakeStorage({"people/x.json": {"name": "X"}})
+def test_sigterm_mid_message_leaves_it_for_redelivery(monkeypatch):
+    def deferred(*_a):
+        w._shutdown.set()  # Spot reclaim arrives while searching
+        return "defer"
+
+    monkeypatch.setattr(w, "process_message", deferred)
     sqs = MagicMock()
-    sqs.receive_message.side_effect = [
-        {"Messages": [_msg({"entity_type": "people", "entity_path": "people/x.json"})]},
-        {"Messages": []},
-    ]
-    completed = w.run_worker(
-        sqs,
-        "qurl",
-        st,
-        "http://localhost:7001",
-        object(),
-        visibility=10,
-        idle_exit_polls=1,
-    )
-    assert completed == 0
-    sqs.delete_message.assert_not_called()  # retry => redelivery, never deleted
-
-
-def test_sigterm_stops_without_delete(monkeypatch):
-    """A SIGTERM mid-run leaves the in-flight message for redelivery."""
-    import src.enrichment.openserp_enrichment as oe
-
-    monkeypatch.setattr(oe, "_validate_before_write", lambda d, e: True)
-    monkeypatch.setattr(oe, "_metric", lambda *a, **k: None)
-
-    def fake(data, url, grok):
-        w._shutdown.set()  # Spot reclaim arrives while enriching
-        return True
-
-    monkeypatch.setattr(oe, "enrich_one_person", fake, raising=False)
-    st = FakeStorage({"people/x.json": {"name": "X"}})
-    sqs = MagicMock()
-    sqs.receive_message.side_effect = [
-        {"Messages": [_msg({"entity_type": "people", "entity_path": "people/x.json"})]}
-    ]
+    sqs.receive_message.side_effect = [{"Messages": [_msg(_body())]}]
     w._shutdown.clear()
     try:
-        w.run_worker(sqs, "qurl", st, "http://localhost:7001", object(), visibility=10)
+        w.run_worker(sqs, "qurl", "http://s", visibility=10)
     finally:
         w._shutdown.clear()
-    # process returned "done" but shutdown set during it -> still deletes (write already done).
-    # The guard only blocks delete when verdict != done; here it's done so delete is allowed.
-    sqs.delete_message.assert_called_once()
+    sqs.delete_message.assert_not_called()
+    sqs.send_message.assert_not_called()
 
 
-# ---------------- producer ----------------
+def _defer_run(monkeypatch, send_fails=False, deferrals=None):
+    monkeypatch.setattr(w, "process_message", lambda *a: "defer")
+    sqs = MagicMock()
+    if send_fails:
+        sqs.send_message.side_effect = RuntimeError("AccessDenied")
+    body = json.dumps(_body())
+    msg = {"ReceiptHandle": "r1", "Body": body}
+    if deferrals is not None:
+        msg["MessageAttributes"] = {"deferrals": {"StringValue": str(deferrals)}}
+    sqs.receive_message.side_effect = [{"Messages": [msg]}, {"Messages": []}]
+    w.run_worker(sqs, "qurl", "http://s", idle_exit_polls=1)
+    return sqs, body
 
 
-def test_producer_only_enqueues_unsearched():
-    st = FakeStorage(
-        {
-            "people/a.json": {"name": "A"},  # needs search
-            "people/b.json": {
-                "name": "B",
-                "openserp_searched": True,
-                "openserp_searched_at": int(time.time()),
-            },  # done
-            "equipment/c.json": {"common_name": "C"},  # needs search
+def test_an_outage_requeues_the_message_fresh_so_it_never_reaches_the_dlq(monkeypatch):
+    sqs, body = _defer_run(monkeypatch)
+    sqs.send_message.assert_called_once_with(
+        QueueUrl="qurl",
+        MessageBody=body,
+        DelaySeconds=w.DEFER_DELAY_S,
+        MessageAttributes={"deferrals": {"DataType": "Number", "StringValue": "1"}},
+    )
+    sqs.delete_message.assert_called_once_with(QueueUrl="qurl", ReceiptHandle="r1")
+
+
+def test_deferrals_are_counted_and_capped(monkeypatch, caplog):
+    sqs, _ = _defer_run(monkeypatch, deferrals=4)
+    assert (
+        sqs.send_message.call_args.kwargs["MessageAttributes"]["deferrals"][
+            "StringValue"
+        ]
+        == "5"
+    )
+    sqs, _ = _defer_run(monkeypatch, deferrals=w.MAX_DEFERRALS)
+    sqs.send_message.assert_not_called()
+    sqs.delete_message.assert_not_called()  # an ordinary, counted retry now (-> DLQ)
+    assert "OBSERV openserp_worker.defer_cap" in caplog.text
+
+
+def test_a_failed_requeue_keeps_the_original_message(monkeypatch, caplog):
+    sqs, _ = _defer_run(monkeypatch, send_fails=True)
+    sqs.delete_message.assert_not_called()
+    assert "OBSERV openserp_worker.requeue_failed" in caplog.text
+
+
+# ---------------- the fill (Phase 3) ----------------
+
+PERSON = {"name": "Bruce C. Clarke", "PersonID": ULID}
+PLAN = [("q", False, 0, 5)]
+
+
+def _tree(tmp_path, n=1):
+    (tmp_path / "people").mkdir()
+    for i in range(n):
+        (tmp_path / "people" / f"p{i}.json").write_text(json.dumps(PERSON))
+    (tmp_path / "people" / "index.json").write_text("{}")
+    (tmp_path / "people" / "broken.json").write_text("{not json")
+    return tmp_path
+
+
+def test_build_messages_carries_each_entitys_plan(tmp_path, monkeypatch):
+    import src.enrichment.openserp_plan as plan_mod
+
+    seen = []
+    monkeypatch.setattr(
+        plan_mod, "plan", lambda kind, data, limit=None: seen.append(kind) or list(PLAN)
+    )
+    sec = tmp_path / "content" / "B" / "source_section"
+    sec.mkdir(parents=True)
+    (sec / "s.json").write_text(json.dumps({"SourceSectionID": ULID}))
+    msgs = p.build_messages(_tree(tmp_path, 2), "B", "r1")
+    assert [m["entity_path"] for m in msgs] == [
+        "people/p0.json",
+        "people/p1.json",
+        "content/B/source_section/s.json",
+    ]
+    assert msgs[0]["searches"] == [list(PLAN[0])] and msgs[0]["schema"] == 2
+    assert msgs[0]["run"] == "r1" and msgs[0]["book"] == "B"
+    assert (
+        w.parse_searches(msgs[0]) == PLAN
+    )  # what the producer writes, the worker reads
+    capped = p.build_messages(tmp_path, "B", "r1", max_items=1)
+    assert [m["entity_path"] for m in capped] == [
+        "people/p0.json",
+        msgs[2]["entity_path"],
+    ]
+
+
+def test_an_entity_with_nothing_to_search_sends_no_message(tmp_path, monkeypatch):
+    import src.enrichment.openserp_plan as plan_mod
+
+    monkeypatch.setattr(plan_mod, "plan", lambda kind, data, limit=None: [])
+    assert p.build_messages(_tree(tmp_path), "B", "r1") == []
+
+
+def test_an_entity_whose_answers_are_all_cached_sends_no_message(tmp_path, monkeypatch):
+    import src.enrichment.openserp_plan as plan_mod
+
+    two = [("a", False, 0, 5), ("b", True, 0, 5)]
+    monkeypatch.setattr(plan_mod, "plan", lambda kind, data, limit=None: list(two))
+    held = {two[0]}
+    monkeypatch.setattr(oe, "search_is_cached", lambda *s: tuple(s) in held)
+    [msg] = p.build_messages(_tree(tmp_path), "B", "r1")
+    assert msg["searches"] == [
+        list(s) for s in two
+    ]  # one missing: all sent (held ones free)
+    held.add(two[1])
+    assert p.build_messages(tmp_path, "B", "r1") == []
+
+
+def test_enqueue_sends_in_tens_and_counts_failures():
+    sqs = MagicMock()
+    sqs.send_message_batch.side_effect = [
+        {"Successful": [{}] * 10},
+        RuntimeError("throttled"),
+        {"Successful": [{}] * 2, "Failed": [{"Id": "2"}]},
+    ]
+    assert p.enqueue(sqs, "q", [{"n": i} for i in range(23)]) == 12
+    assert sqs.send_message_batch.call_count == 3
+
+
+@pytest.fixture
+def aws(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    with mock_aws():
+        table = boto3.resource("dynamodb", region_name="us-east-1").create_table(
+            TableName="t",
+            KeySchema=[{"AttributeName": "cache_key", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "cache_key", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        sqs = boto3.client("sqs", region_name="us-east-1")
+        url = sqs.create_queue(QueueName="work")["QueueUrl"]
+        monkeypatch.setenv("OPENSERP_WORK_QUEUE_URL", url)
+        yield table, sqs, url
+
+
+ON = {"openserp": {"workers_enabled": True}}
+
+
+def _decide(tmp_path, aws, config=ON, now=None):
+    table, sqs, _url = aws
+    return p.decide(tmp_path, "B", "r1", config, clients=(table, sqs), now=now)
+
+
+def _planned(monkeypatch, searches=PLAN):
+    import src.enrichment.openserp_plan as plan_mod
+
+    monkeypatch.setattr(plan_mod, "plan", lambda kind, data, limit=None: list(searches))
+
+
+def test_a_fill_sends_the_messages_and_waits(tmp_path, aws, monkeypatch, caplog):
+    table, sqs, url = aws
+    _planned(monkeypatch)
+    assert _decide(_tree(tmp_path, 3), aws) == p.WAIT
+    row = drain.read(table, "B")
+    assert row["status"] == drain.DRAINING and row["msg_count"] == 3
+    attrs = sqs.get_queue_attributes(
+        QueueUrl=url, AttributeNames=["ApproximateNumberOfMessages"]
+    )["Attributes"]
+    assert attrs["ApproximateNumberOfMessages"] == "3"
+    assert (
+        "OBSERV phase3.openserp_fill status=ok book=B entities=3 searches=3"
+        in caplog.text
+    )
+    assert _decide(tmp_path, aws) == p.WAIT  # a second look while draining: no new fill
+    assert drain.read(table, "B")["run"] == "r1"
+
+
+def test_workers_off_or_no_queue_runs_the_steps(tmp_path, aws, monkeypatch):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path)
+    assert _decide(tmp_path, aws, config={}) == p.RUN
+    monkeypatch.delenv("OPENSERP_WORK_QUEUE_URL")
+    assert _decide(tmp_path, aws) == p.RUN
+    assert drain.read(table, "B") is None
+
+
+def test_nothing_to_search_runs_the_steps_without_a_fill(tmp_path, aws, monkeypatch):
+    table, _sqs, _url = aws
+    _planned(monkeypatch, [])
+    assert _decide(_tree(tmp_path), aws) == p.RUN
+    assert drain.read(table, "B") is None
+
+
+def test_a_drained_fill_runs_the_steps_and_the_run_end_closes_it(
+    tmp_path, aws, monkeypatch
+):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path)
+    now = time.time()
+    table.put_item(
+        Item={
+            "cache_key": drain.key("B"),
+            "book": "B",
+            "status": drain.DRAINED,
+            "drained_at": int(now),
+            "updated_at": int(now),
         }
     )
-    msgs = p.build_messages(st, book="BookX")
-    paths = sorted(m["entity_path"] for m in msgs)
-    assert paths == ["equipment/c.json", "people/a.json"]
-    assert all(m["book"] == "BookX" and m["schema"] == 1 for m in msgs)
+    assert _decide(tmp_path, aws, now=now) == p.USED
+    monkeypatch.setattr(p, "_clients", lambda config: (table, None))
+    p.close("B", ON)
+    assert drain.read(table, "B")["status"] == drain.DONE
+    assert _decide(tmp_path, aws) == p.WAIT  # the next run fills again
 
 
-def test_producer_batches_sends_in_tens():
-    sqs = MagicMock()
-    # Realistic per-batch responses: 10, 10, then 3 successful.
-    sqs.send_message_batch.side_effect = [
-        {"Successful": [{}] * 10, "Failed": []},
-        {"Successful": [{}] * 10, "Failed": []},
-        {"Successful": [{}] * 3, "Failed": []},
-    ]
-    msgs = [
-        {"entity_path": f"people/{i}.json", "entity_type": "people"} for i in range(23)
-    ]
-    sent = p.enqueue(sqs, "qurl", msgs)
-    assert sqs.send_message_batch.call_count == 3  # 10 + 10 + 3
-    assert sent == 23
+def test_an_old_drained_fill_is_filled_again(tmp_path, aws, monkeypatch):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path)
+    old = time.time() - drain.DRAINED_USE_SECONDS - 60
+    table.put_item(
+        Item={
+            "cache_key": drain.key("B"),
+            "book": "B",
+            "status": drain.DRAINED,
+            "drained_at": int(old),
+            "updated_at": int(old),
+        }
+    )
+    assert _decide(tmp_path, aws) == p.WAIT
 
 
-def test_process_validation_failure_is_retry(monkeypatch):
-    """A schema-validation failure must NOT be silently dropped: return 'retry' (-> DLQ), no write."""
-    import src.enrichment.openserp_enrichment as oe
+def test_a_stale_drain_runs_the_steps_itself(tmp_path, aws, monkeypatch, caplog):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path)
+    old = int(time.time() - drain.STALE_SECONDS - 60)
+    table.put_item(
+        Item={
+            "cache_key": drain.key("B"),
+            "book": "B",
+            "status": drain.DRAINING,
+            "draining_at": old,
+            "updated_at": old,
+        }
+    )
+    assert _decide(tmp_path, aws) == p.USED  # taken over: closed at the run's end
+    assert "OBSERV phase3.openserp_fill_stale" in caplog.text
 
-    def fake(data, url, grok):
-        data["_touched"] = True
-        return True
 
-    monkeypatch.setattr(oe, "enrich_one_person", fake, raising=False)
+def test_a_fill_left_half_sent_is_filled_again_after_an_hour(
+    tmp_path, aws, monkeypatch
+):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path)
+    now = time.time()
+    table.put_item(
+        Item={
+            "cache_key": drain.key("B"),
+            "book": "B",
+            "status": drain.FILLING,
+            "run": "dead",
+            "updated_at": int(now - 60),
+        }
+    )
+    assert _decide(tmp_path, aws, now=now) == p.WAIT  # still being sent
+    assert drain.read(table, "B")["run"] == "dead"
+    later = now + drain.FILL_STALE_SECONDS
+    assert _decide(tmp_path, aws, now=later) == p.WAIT
+    assert drain.read(table, "B")["run"] == "r1"  # this run filled it
+
+
+def test_a_fill_that_cannot_be_sent_runs_the_steps_and_alerts(
+    tmp_path, aws, monkeypatch, caplog
+):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path)
+    monkeypatch.setattr(p, "enqueue", lambda *a: 0)
+    assert _decide(tmp_path, aws) == p.RUN
+    assert drain.read(table, "B")["status"] == drain.DONE  # never held for a day
+    assert "OBSERV phase3.openserp_fill_failed" in caplog.text
+    assert "sqs:SendMessage" in caplog.text
+
+
+def test_a_partly_sent_fill_waits_and_says_so(tmp_path, aws, monkeypatch, caplog):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path, 3)
+    monkeypatch.setattr(p, "enqueue", lambda *a: 2)
+    assert _decide(tmp_path, aws) == p.WAIT
+    assert drain.read(table, "B")["msg_count"] == 2
+    assert "OBSERV phase3.openserp_fill_partial" in caplog.text
+
+
+def test_close_never_raises(monkeypatch, caplog):
+    monkeypatch.setenv("OPENSERP_WORK_QUEUE_URL", "q")
     monkeypatch.setattr(
-        oe, "_validate_before_write", lambda d, e: False
-    )  # guard rejects
-    monkeypatch.setattr(oe, "_metric", lambda *a, **k: None)
-    st = FakeStorage({"people/x.json": {"name": "X"}})
-    body = {"entity_type": "people", "entity_path": "people/x.json"}
-    verdict = w.process_message(body, st, "http://localhost:7001", object())
-    assert verdict == "retry"
-    assert (
-        st.written == {}
-    )  # not persisted -> message redelivers -> DLQ, never silently lost
+        p, "_clients", MagicMock(side_effect=RuntimeError("no credentials"))
+    )
+    p.close("B", ON)
+    assert "OBSERV phase3.openserp_fill_close_failed" in caplog.text
 
 
-def test_process_rejects_path_traversal(monkeypatch):
-    """C1 security: an untrusted entity_path escaping output/<type>/ is rejected (skip), no I/O."""
-    import src.enrichment.openserp_enrichment as oe
-
-    monkeypatch.setattr(oe, "enrich_one_person", lambda *a, **k: True, raising=False)
-    st = FakeStorage({})
-    for bad in [
-        "../../etc/shadow",
-        "/etc/shadow",
-        "people/../../../etc/x.json",
-        "equipment/x.json",  # wrong subdir for 'people'
-        "people/x.txt",  # not .json
-        "people\\x.json",  # backslash
-    ]:
-        body = {"entity_type": "people", "entity_path": bad}
-        assert (
-            w.process_message(body, st, "http://localhost:7001", object()) == "skip"
-        ), bad
-    assert st.written == {}
+def test_the_worker_will_not_start_without_its_queue_and_table(monkeypatch, caplog):
+    monkeypatch.delenv("CACHE_TABLE", raising=False)
+    monkeypatch.setenv("OPENSERP_WORK_QUEUE_URL", "q")
+    monkeypatch.setattr(w, "_install_sigterm", lambda: None)
+    assert w.main() == 2
+    assert "OBSERV openserp_worker.misconfigured status=error" in caplog.text
 
 
-def test_safe_entity_path_accepts_valid():
-    assert w._safe_entity_path("people/bruce c clarke.json", "people") is True
-    assert w._safe_entity_path("source_section/01ABC.json", "source_section") is True
-    assert (
-        w._safe_entity_path("people/sub/../x.json", "people") is False
-    )  # normalization change
+def test_the_worker_caches_in_the_shared_table(monkeypatch, tmp_path):
+    """The worker has no entrypoint: it switches its own config to AWS mode, or every answer
+    would be cached in the container and lost."""
+    import shutil
+
+    from src.utils import config as cfg
+
+    path = tmp_path / "config.yaml"
+    shutil.copy(cfg._CONFIG_PATH, path)
+    monkeypatch.setattr(cfg, "_CONFIG_PATH", path)
+    monkeypatch.setenv("OPENSERP_WORK_QUEUE_URL", "q")
+    monkeypatch.setenv("CACHE_TABLE", "dev-wwii-api-cache")
+    monkeypatch.setattr(w, "_install_sigterm", lambda: None)
+    monkeypatch.setattr(w, "run_worker", lambda *a, **k: 0)
+    monkeypatch.setattr(boto3, "client", MagicMock())
+    assert w.main() == 0
+    aws_cfg = cfg.load_config(path)["aws"]
+    assert aws_cfg["enabled"] is True and aws_cfg["cache_table"] == "dev-wwii-api-cache"

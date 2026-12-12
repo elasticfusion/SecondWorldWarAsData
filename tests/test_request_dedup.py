@@ -84,7 +84,9 @@ def test_different_requests_are_not_held_up(grok):
             return grok.extract_json(p, cache_type="equipment_disambiguation")
 
         _together(ask, n=3)
-    assert sorted(calls) == ["A?", "B?", "C?"]
+    # equipment_disambiguation carries its RequestID (task 1.7): the prompt is asked with its block
+    assert sorted(c.split("\n\n")[0] for c in calls) == ["A?", "B?", "C?"]
+    assert all("RequestID" in c for c in calls)
 
 
 def test_if_the_first_request_fails_a_waiter_asks_itself(grok):
@@ -156,3 +158,13 @@ def test_case_and_spacing_do_not_make_a_new_designation(tmp_path, monkeypatch):
     assert (
         len(keys) == 2 and keys[0] == keys[1]
     )  # one cache entry: the second is a hit live
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.fixture(autouse=True)
+def _local_learned_store(monkeypatch):
+    """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
+    at import time); these tests exercise the local YAML store."""
+    monkeypatch.delenv("S3_BUCKET", raising=False)

@@ -142,7 +142,10 @@ def test_load_grok_key_from_secrets(monkeypatch):
     monkeypatch.delenv("GROK_API_KEY", raising=False)
     monkeypatch.setenv("SECRETS_ID", "dev-wwii-pipeline/grok-api-key")
     sm = MagicMock()
-    sm.get_secret_value.return_value = {"SecretString": "xai-secret-123"}
+    # a test fixture, not a secret
+    sm.get_secret_value.return_value = {
+        "SecretString": "xai-secret-123"  # gitleaks:allow
+    }
     with patch.object(pv.boto3, "client", return_value=sm):
         pv._load_grok_key()
     assert os.environ.get("GROK_API_KEY") == "xai-secret-123"

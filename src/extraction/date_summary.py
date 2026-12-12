@@ -22,8 +22,9 @@ staleness: regenerate only when the mention set materially grew since the last s
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+from src.utils.clock import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,7 @@ def generate_date_summary(date_data: Dict[str, Any], grok_client: Any) -> bool:
             return True  # mention_count stamped; no summary produced
         date_data["summary"] = str(summary).strip()
         date_data["summary_source"] = "synthesized"
-        date_data["summary_generated_at"] = datetime.now(timezone.utc).isoformat()
+        date_data["summary_generated_at"] = utc_now_iso()
         date_data["summary_mention_count"] = count
         date_data["summary_mentions_hash"] = _mentions_hash(date_data)
         return True
@@ -165,11 +166,12 @@ def summarize_dates(
     enrichment pattern); also batch-mode compatible — if the GrokClient is in batch mode,
     each extract_json call is collected for the xAI Batch API (50% discount). Returns the
     number of files updated."""
+    import copy
     import json
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from pathlib import Path
 
-    from src.utils.file_lock import write_json_with_lock
+    from src.utils.record_delta import persist_delta
 
     dates_dir = Path(dates_dir)
     files = [f for f in sorted(dates_dir.glob("*.json")) if f.name != "index.json"]
@@ -181,6 +183,7 @@ def summarize_dates(
             data = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
+        snapshot = copy.deepcopy(data)
         before = (
             data.get("summary"),
             data.get("summary_mention_count"),
@@ -193,15 +196,10 @@ def summarize_dates(
             data.get("mention_count"),
         )
         if after != before:
-            # Honor the write result: a schema-BLOCKED write returns False and must NOT be counted
-            # as 'updated' (PATTERN 4 — ignored return masked a silently-failed write).
-            ok = write_json_with_lock(f, data)
-            if not ok:
-                logger.warning(
-                    "OBSERV date_summary.write blocked file=%s (not counted as updated)",
-                    getattr(f, "name", f),
-                )
-            return bool(ok)
+            # The Grok summary took seconds: write only the fields it changed onto the record as it
+            # is NOW, under the file lock (a concurrent mention added meanwhile is kept). A refused
+            # or missing-record write is alerted there and must NOT be counted as 'updated'.
+            return persist_delta(f, snapshot, data, f.parent.name)
         return False
 
     updated = 0
@@ -212,8 +210,16 @@ def summarize_dates(
                 if future.result():
                     updated += 1
             except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    "Date summary failed for %s: %s", futures[future].name, e
+                from src.utils.observe import observe_warn_counted
+
+                observe_warn_counted(
+                    "date_summary",
+                    "failed",
+                    key=(type(e).__name__,),
+                    note="a date's summary could not be generated or saved; it is retried on "
+                    "the next summary pass, and if err repeats fix its cause",
+                    file=futures[future].name,
+                    err=type(e).__name__,
                 )
 
     logger.info("Date summary pass updated %d file(s)", updated)

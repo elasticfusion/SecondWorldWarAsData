@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,15 @@ def _is_public_domain(entry: Dict[str, Any]) -> bool:
     )
 
 
+def _downloadable(entry: Dict[str, Any]) -> bool:
+    """Resolved to a copy that can be downloaded: not held on paper only (NARA, no scans: that is
+    the NARA pull list, not a download)."""
+    return (
+        entry.get("search_status") == "resolved"
+        and entry.get("availability") != "archive"
+    )
+
+
 def plan_acquisition(
     entry: Dict[str, Any], config: Optional[Dict[str, Any]] = None
 ) -> Optional[AcquisitionPlan]:
@@ -170,7 +180,7 @@ def plan_acquisition(
     honouring ``decision.verdict`` (auto vs review) and the licensing gate already applied.
     """
     cfg = config or {}
-    if entry.get("search_status") != "resolved":
+    if not _downloadable(entry):
         return None
     source = str(entry.get("search_source") or "")
     fetcher = get_fetcher(source)
@@ -178,10 +188,13 @@ def plan_acquisition(
         # A RESOLVED entry with no registered fetcher is acquirable-in-principle but silently
         # never acquired. Raised DEBUG->WARNING + greppable so a whole source lacking a fetcher
         # (every resolved entry dropped from acquisition) is visible, not invisible.
-        logger.warning(
-            "OBSERV acquisition.no_target reason=no_fetcher source=%s bib_id=%s",
-            source,
-            str(entry.get("BibliographyID") or "unknown"),
+        observe(
+            "acquisition",
+            "no_target",
+            status="warn",
+            reason="no_fetcher",
+            source=source,
+            bib_id=str(entry.get("BibliographyID") or "unknown"),
         )
         return None
     try:
@@ -193,10 +206,13 @@ def plan_acquisition(
         # Fetcher ran but found nothing acquirable for a RESOLVED entry -> the resolution does
         # not translate into bytes. Keep returning None (unchanged), but make the dropped
         # acquisition loud + counted instead of a silent exit.
-        logger.warning(
-            "OBSERV acquisition.no_target reason=fetcher_empty source=%s bib_id=%s",
-            source,
-            str(entry.get("BibliographyID") or "unknown"),
+        observe(
+            "acquisition",
+            "no_target",
+            status="warn",
+            reason="fetcher_empty",
+            source=source,
+            bib_id=str(entry.get("BibliographyID") or "unknown"),
         )
         return None
     decision = acquisition_decision(

@@ -25,7 +25,10 @@ import time
 from pathlib import Path
 from urllib.parse import urljoin
 
-from src.utils.logger import setup_logging
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils.logger import setup_logging  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -426,6 +429,9 @@ def create_chapter_meta(meta: dict, chapter_num: int, chapter_title: str) -> str
         "license": meta["license"],
         "copyright_date": meta["copyright_date"],
         "source_url": meta["source_url"],
+        # what the text was made from: an ibiblio HyperWar transcription (corpus_links ranks a PDF
+        # of the same book above it - owner rule: the PDF is the defining document)
+        "source_format": "html",
     }
     # Filter out empty values
     data = {k: v for k, v in data.items() if v}

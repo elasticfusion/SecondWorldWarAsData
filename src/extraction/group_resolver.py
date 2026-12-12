@@ -13,13 +13,28 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
-from src.dedup.unit_key import UnitKey, derive_unit_key, unit_keys_match
+from src.dedup.unit_key import (
+    UnitKey,
+    derive_unit_key,
+    resolve_nickname,
+    unit_keys_match,
+)
+
+
+def require_nickname_table() -> None:
+    """Fail fast (NicknameTableError, alerted once by unit_key) when the nickname table is
+    unreadable. Index builders call it BEFORE any per-name work so the error surfaces at the
+    index build, outside the per-item ``except Exception`` handlers of the callers (casualties,
+    logistics), which would otherwise turn it into 'no match' -> wrong or missing links. The
+    table load is cached, so the check costs one dict lookup once it has loaded."""
+    resolve_nickname("unit")
 
 
 def build_group_unitkey_index(groups_dir: Path) -> List[Tuple[str, str, UnitKey]]:
     """[(GroupID, name, UnitKey)] over all people_groups records."""
+    require_nickname_table()
     idx: List[Tuple[str, str, UnitKey]] = []
     if not groups_dir.exists():
         return idx

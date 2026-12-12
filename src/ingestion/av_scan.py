@@ -31,15 +31,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time as _time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from typing import Any, Dict, Protocol
 
 import boto3
 
 from src.ingestion.review_reject import reject_to_review
+from src.utils.aws_clients import get_aws_region, is_s3_not_found
+from src.utils.observe import observe, observe_error, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -103,14 +106,49 @@ class AvOutcome:
     """Aggregate result the caller acts on."""
 
     scanned: bool = False  # was a scan actually attempted (binary present)?
+    more: bool = False  # a drain stopped at its deadline with keys left (drain again)
     clean_keys: list[str] = field(default_factory=list)
-    quarantined_keys: list[str] = field(default_factory=list)
+    quarantined_keys: list[str] = field(default_factory=list)  # INFECTED only
+    # the part of quarantined_keys still in unscanned/ (its move or delete failed): the next
+    # drain finds it again, so the run's totals count it only once it is really handled
+    infected_retry_keys: list[str] = field(default_factory=list)
+    # No verdict (scanner error / promote failed): the file was NOT cleared. Staged keys stay in
+    # unscanned/ and the next drain retries; never promoted (fail-closed).
+    unscanned_keys: list[str] = field(default_factory=list)
+    # the part of unscanned_keys the scanner CLEARED but whose promotion failed (a role or S3
+    # problem, not a scanner one): said apart so the alert points at the right cause
+    promote_failed_keys: list[str] = field(default_factory=list)
     results: list[ScanResult] = field(default_factory=list)
+
+    # S3 error code -> failed moves in this pass (the run's AV line names them)
+    move_errors: Dict[str, int] = field(default_factory=dict)
+
+    def merge(self, other: "AvOutcome") -> None:
+        """Add one chunk's outcome to this aggregate (the drain)."""
+        self.results.extend(other.results)
+        self.clean_keys.extend(other.clean_keys)
+        self.quarantined_keys.extend(other.quarantined_keys)
+        self.infected_retry_keys.extend(other.infected_retry_keys)
+        self.unscanned_keys.extend(other.unscanned_keys)
+        self.promote_failed_keys.extend(other.promote_failed_keys)
+        for code, n in other.move_errors.items():
+            self.move_errors[code] = self.move_errors.get(code, 0) + n
+
+    def totals(self) -> Dict[str, int]:
+        """This pass's counts for the run's AV totals (src/utils/av_totals.FIELDS): only what
+        happens ONCE per file - cleared and infected. A file that stays in unscanned/ is rescanned
+        every drain, so it is read from unscanned/ when the run ends, never summed per pass; an
+        infected file whose move or delete failed is counted on the pass that finally handles it.
+        """
+        return {
+            "promoted": len(self.clean_keys),
+            "infected": len(self.quarantined_keys) - len(self.infected_retry_keys),
+        }
 
     @property
     def all_clear(self) -> bool:
-        """True if nothing was quarantined (safe to proceed with every key)."""
-        return not self.quarantined_keys
+        """True if nothing was quarantined or left unscanned (safe to proceed with every key)."""
+        return not (self.quarantined_keys or self.unscanned_keys)
 
 
 class Scanner(Protocol):
@@ -154,6 +192,17 @@ def _submitter_identity(s3_client, bucket: str, key: str) -> str:
         return ""
 
 
+def _already_frozen_for(s3_client, bucket: str, marker: str, key: str) -> bool:
+    """True when ``marker`` already records ``key`` as its trigger (a repeated drain over the same
+    infected file must not re-write the marker or re-alert). Any read failure -> False: a repeated
+    freeze is better than a missed one."""
+    try:
+        body = s3_client.get_object(Bucket=bucket, Key=marker)["Body"].read()
+        return json.loads(body).get("trigger_key") == key
+    except Exception:  # noqa: BLE001 - no marker yet / unreadable: freeze (fail-safe)
+        return False
+
+
 def freeze_submitter(
     s3_client, bucket: str, identity: str, *, key: str, signature: str, region: str = ""
 ) -> None:
@@ -171,8 +220,10 @@ def freeze_submitter(
             key,
         )
         return
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     marker = f"quarantine/frozen/{identity}.json"
+    if _already_frozen_for(s3_client, bucket, marker, key):
+        return
     body = json.dumps(
         {
             "identity": identity,
@@ -211,19 +262,156 @@ def freeze_submitter(
             logger.warning("Could not alert on freeze for %s: %s", identity, e)
 
 
-def _quarantine(s3_client, bucket: str, key: str, *, reason: str, region: str) -> None:
-    """Move (copy + delete) an infected/unscannable file to quarantine/ and
-    reject-to-review + alert. Copy-then-delete so a failed copy never loses the
-    file. Never raises."""
-    dest = f"quarantine/{key}"
-    try:
-        s3_client.copy_object(
-            Bucket=bucket, CopySource={"Bucket": bucket, "Key": key}, Key=dest
+# copy_object cannot copy an object larger than 5 GiB; above it the managed (multipart) copy is used.
+_COPY_OBJECT_MAX_BYTES = 5 * 1024**3
+_MOVE_ATTEMPTS = 3
+_MOVE_BACKOFF_SECONDS = 1.0
+
+
+def _retry(step, *, attempts: int, sleep):
+    """Run ``step()`` up to ``attempts`` times with exponential backoff; re-raise the last error."""
+    for attempt in range(attempts):
+        try:
+            return step()
+        except Exception:  # noqa: BLE001 - bounded retry; the final error propagates
+            if attempt == attempts - 1:
+                raise
+            sleep(_MOVE_BACKOFF_SECONDS * (2**attempt))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _copy_verified(s3_client, bucket: str, src: str, dest: str) -> None:
+    """Copy ``src`` to ``dest`` (managed multipart copy above 5 GiB), only if ``src`` is still the
+    object that was inspected (``CopySourceIfMatch`` on the ETag seen before the copy: an upload
+    replaced in between is not moved as the verified one), then verify the copy's size (and, for a
+    single-part object, its ETag)."""
+    head = s3_client.head_object(Bucket=bucket, Key=src)
+    size = head["ContentLength"]
+    etag = head.get("ETag", "")
+    source = {"Bucket": bucket, "Key": src}
+    if size > _COPY_OBJECT_MAX_BYTES:
+        extra = {"CopySourceIfMatch": etag} if etag else None
+        s3_client.copy(source, bucket, dest, ExtraArgs=extra)
+    else:
+        extra = {"CopySourceIfMatch": etag} if etag else {}
+        s3_client.copy_object(Bucket=bucket, CopySource=source, Key=dest, **extra)
+    copied = s3_client.head_object(Bucket=bucket, Key=dest)
+    if copied["ContentLength"] != size:
+        raise OSError(
+            f"copy size mismatch: source {size} bytes, copy {copied['ContentLength']} bytes"
         )
-        s3_client.delete_object(Bucket=bucket, Key=key)
-        logger.warning("QUARANTINE %s -> s3://%s/%s (%s)", key, bucket, dest, reason)
-    except Exception as e:  # noqa: BLE001 - best-effort; still reject-to-review
-        logger.warning("Could not move %s to quarantine: %s", key, e)
+    copy_etag = copied.get("ETag", "")
+    if (
+        etag
+        and copy_etag
+        and "-" not in etag
+        and "-" not in copy_etag
+        and copy_etag != etag
+    ):
+        raise OSError(f"copy ETag mismatch: source {etag}, copy {copy_etag}")
+
+
+def _move_object(
+    s3_client,
+    bucket: str,
+    src: str,
+    dest: str,
+    *,
+    reason: str = "",
+    sleep=None,
+    retry_hint: str = "the next drain retries.",
+    alert: bool = False,
+    errors: "Dict[str, int] | None" = None,
+) -> bool:
+    """Move ``src`` to ``dest`` in the bucket: verified copy, THEN delete the original (a failed
+    copy never loses the file). Each step is retried (3 attempts, backoff). Returns True when the
+    original is gone and the verified copy exists; on a final failure alerts once (observe_error)
+    and returns False with the file still at ``src``. Never raises."""
+    from src.utils.observe import observe_error
+
+    sleep = sleep or _time.sleep
+    step = "copy"
+    try:
+        _retry(
+            lambda: _copy_verified(s3_client, bucket, src, dest),
+            attempts=_MOVE_ATTEMPTS,
+            sleep=sleep,
+        )
+        step = "delete"
+        _retry(
+            lambda: s3_client.delete_object(Bucket=bucket, Key=src),
+            attempts=_MOVE_ATTEMPTS,
+            sleep=sleep,
+        )
+        # NOT done here (owner has not decided; irreversible): permanently deleting the original
+        # key's old S3 version. If ever approved, it goes HERE and nowhere else.
+        return True
+    except Exception as e:  # noqa: BLE001 - fail closed; the file stays where it is
+        from src.utils.aws_clients import s3_error_code
+
+        code = s3_error_code(e) or type(e).__name__
+        if errors is not None:
+            errors[code] = errors.get(code, 0) + 1
+        quarantine = dest.startswith("quarantine/")
+        observe_error(
+            "av",
+            "quarantine_move_failed",
+            # owner 2026-12-11: AV notices are a total at the end of a run. ``alert`` (the
+            # caller's decision): an infected file's quarantine, or an upload the gate could not
+            # quarantine (it stays at its key, outside unscanned/, where no backstop sees it)
+            escalate=alert,
+            note=(
+                f"{step} of {src} to {dest} failed after {_MOVE_ATTEMPTS} attempts ({code}); the "
+                f"file is still at {src} and was NOT moved (reason: {reason or 'n/a'}). Check the "
+                f"drainer's role has s3:GetObject and s3:PutObject on {dest.split('/', 1)[0]}/ "
+                f"(the copy is read back to verify it) and s3:DeleteObject on "
+                f"{src.split('/', 1)[0]}/; " + retry_hint
+            ),
+            key=src,
+            dest=dest,
+            step=step,
+            move=("quarantine" if quarantine else "promote"),
+            error=code,
+        )
+        return False
+
+
+_LEGACY_RETRY_HINT = (
+    "nothing retries this move: the upload-time gate runs once per upload and no drain "
+    "scans this key. Fix the permission, then move the file to quarantine/ by hand (it is "
+    "infected or unscannable) or delete it"
+)
+
+
+def _quarantine(
+    s3_client,
+    bucket: str,
+    key: str,
+    *,
+    reason: str,
+    region: str,
+    sleep=None,
+    errors: "Dict[str, int] | None" = None,
+) -> bool:
+    """Move (copy + delete) an infected/unscannable file to quarantine/ and
+    reject-to-review + alert. Returns False when the move failed: the file is still at ``key``,
+    ``quarantine_move_failed`` alerted (once, with what to do), and NO review marker is written
+    (it would say the file was handled). Never raises."""
+    dest = f"quarantine/{key}"
+    moved = _move_object(
+        s3_client,
+        bucket,
+        key,
+        dest,
+        reason=reason,
+        sleep=sleep,
+        retry_hint=_LEGACY_RETRY_HINT,
+        alert=True,  # the upload stays at its key: nothing retries it, no backstop sees it
+        errors=errors,
+    )
+    if not moved:
+        return False
+    logger.warning("QUARANTINE %s -> s3://%s/%s (%s)", key, bucket, dest, reason)
     reject_to_review(
         s3_client,
         bucket,
@@ -233,6 +421,7 @@ def _quarantine(s3_client, bucket: str, key: str, *, reason: str, region: str) -
         category="av-infected",
         region=region,
     )
+    return True
 
 
 def scan_and_gate(
@@ -251,7 +440,7 @@ def scan_and_gate(
     Never raises — any internal failure fails closed (quarantine), so ingestion
     cannot be stalled by this gate but also cannot advance an unscanned binary.
     """
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     binaries = select_binary_keys(keys)
     non_binary = [k for k in keys if k not in set(binaries)]
     outcome = AvOutcome(scanned=bool(binaries), clean_keys=list(non_binary))
@@ -272,33 +461,53 @@ def _emit_av_summary(outcome: AvOutcome) -> None:
     count=0-as-ok); an all-clear batch is info. Fail-safe."""
     try:
         q = len(outcome.quarantined_keys)
-        line = "OBSERV av.summary scanned=%d clean=%d quarantined=%d" % (
-            len(outcome.results),
-            len(outcome.clean_keys),
-            q,
-        )
-        if q:
-            logger.warning(line + " status=anomaly")
+        u = len(outcome.unscanned_keys)
+        counts: Dict[str, Any] = {
+            "scanned": len(outcome.results),
+            "clean": len(outcome.clean_keys),
+            "quarantined": q,
+            "unscanned": u,
+        }
+        if q or u:
+            observe_warn(
+                "av",
+                "summary",
+                note="files were quarantined or left unscanned and none of them is promoted; "
+                "see the av.* lines above for each file, then re-upload or review them",
+                **counts,
+            )
         else:
-            logger.info(line + " status=ok")
+            observe_info("av", "summary", **counts)
     except (
         Exception
     ):  # noqa: BLE001 - observability never breaks the gate  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
         pass
 
 
-def _scan_binaries_failclosed(scanner: Scanner, bucket: str, binaries: list) -> list:
+def _scan_binaries_failclosed(
+    scanner: Scanner, bucket: str, binaries: list, *, alert: bool = True
+) -> list:
     """Scan the binaries; fail closed (Verdict.ERROR) if the scanner raises AND for any binary
     the scanner did not report on. Preserves the fail-closed security contract exactly.
     """
+    from src.utils.observe import observe_error
+
     try:
         results = scanner.scan(bucket, binaries)
     except Exception as e:  # noqa: BLE001 - scanner must not, but fail closed
         logger.error("AV scanner raised (failing closed): %s", e)
-        logger.error(
-            "OBSERV av.scanner_error binaries=%d detail=%s action=fail_closed_all",
-            len(binaries),
-            str(e)[:120],
+        observe_error(
+            "av",
+            "scanner_error",
+            # the upload gate alerts at once (its unscannable uploads are quarantined, outside
+            # unscanned/: no backstop sees them); the drain's files wait in unscanned/ (the
+            # stuck-files backstop and the run's AV line say it) - owner 2026-12-11
+            escalate=alert,
+            binaries=len(binaries),
+            detail=str(e)[:120],
+            action="fail_closed_all",
+            note="the scanner raised, so every binary in this batch stays quarantined "
+            "(fail-closed); check the ClamAV scanner and re-drain",
         )
         results = [
             ScanResult(k, Verdict.ERROR, detail="scanner raised") for k in binaries
@@ -315,24 +524,40 @@ def _scan_binaries_failclosed(scanner: Scanner, bucket: str, binaries: list) -> 
 def _gate_result(r, outcome, s3_client, bucket: str, region: str) -> None:
     """Gate one scan result: CLEAN -> clear; INFECTED or ERROR -> quarantine (fail-closed) and,
     for INFECTED, freeze the submitter. Mutates ``outcome`` in place."""
+    from src.utils.observe import observe_error
+
     if r.verdict is Verdict.CLEAN:
         outcome.clean_keys.append(r.key)
-        logger.info("OBSERV av.verdict key=%s result=clean", r.key)
+        observe(
+            "av",
+            "verdict",
+            status="ok",
+            key=r.key,
+            result="clean",
+        )
         return
     # INFECTED or ERROR -> quarantine (fail-closed), never advance. LOUD: a malware hit or a
     # scanner-unavailable fail-closed must NEVER be silent (session anti-swallow rule).
     if r.verdict is Verdict.INFECTED:
-        logger.error(
-            "OBSERV av.verdict key=%s result=infected signature=%s action=quarantine",
-            r.key,
-            r.signature or r.detail or "unknown",
+        observe_error(
+            "av",
+            "verdict",
+            escalate=False,  # freeze_submitter below raises the operator alert
+            key=r.key,
+            result="infected",
+            signature=r.signature or r.detail or "unknown",
+            action="quarantine",
+            note="malware found; the submitter is frozen and alerted separately",
         )
     else:
-        logger.warning(
-            "OBSERV av.verdict key=%s result=scanner_unavailable detail=%s "
-            "action=quarantine_fail_closed",
-            r.key,
-            r.detail or "unknown",
+        observe(
+            "av",
+            "verdict",
+            status="warn",
+            key=r.key,
+            result="scanner_unavailable",
+            detail=(r.detail or "unknown"),
+            action="quarantine_fail_closed",
         )
     _quarantine_and_freeze(r, outcome, s3_client, bucket, region)
 
@@ -342,7 +567,11 @@ def _quarantine_and_freeze(r, outcome, s3_client, bucket: str, region: str) -> N
 
     Submitter identity is read BEFORE _quarantine copy-DELETES the source key — a head_object on
     the deleted key would always return "" and permanently blind freeze_submitter."""
-    outcome.quarantined_keys.append(r.key)
+    (
+        outcome.quarantined_keys
+        if r.verdict is Verdict.INFECTED
+        else outcome.unscanned_keys
+    ).append(r.key)
     reason = (
         f"av-infected: {r.signature or r.detail}"
         if r.verdict is Verdict.INFECTED
@@ -353,7 +582,17 @@ def _quarantine_and_freeze(r, outcome, s3_client, bucket: str, region: str) -> N
         if r.verdict is Verdict.INFECTED
         else ""
     )
-    _quarantine(s3_client, bucket, r.key, reason=reason, region=region)
+    moved = _quarantine(
+        s3_client,
+        bucket,
+        r.key,
+        reason=reason,
+        region=region,
+        errors=outcome.move_errors,
+    )
+    if r.verdict is Verdict.INFECTED and not moved:
+        # still at its key: a retried batch finds it again, so the totals wait for the move
+        outcome.infected_retry_keys.append(r.key)
     if r.verdict is Verdict.INFECTED:
         freeze_submitter(
             s3_client,
@@ -376,6 +615,94 @@ def _quarantine_and_freeze(r, outcome, s3_client, bucket: str, region: str) -> N
 # reject_to_review. Folder-exists is validated before placing/moving.
 UNSCANNED_PREFIX = "unscanned/"
 QUARANTINE_PREFIX = "quarantine/"
+# every production prefix code stages binaries for (unscanned/<prefix>...): the drain promotes a
+# clean one back there, so the drain's role needs s3:PutObject on exactly these (the IAM test
+# tests/unit/test_lambda_roles.py checks the trigger role against this tuple, and this tuple
+# against the modules' own prefix constants). output/ + artifacts/: ecs_entrypoint.s3_sync_up;
+# the rest: S3Storage.write_bytes callers (find_pages, open_blocklists, corpus_links,
+# award_source_pages, enrich_biographies)
+STAGED_PREFIXES = (
+    "output/",
+    "artifacts/",
+    "person_photos/",
+    "award_sources/",
+    "find-pages/",
+    "link-lists/",
+    "corpus-links/",
+)
+
+
+# what a task may upload straight to its key: text the pipeline writes itself. DENY BY DEFAULT -
+# anything else (an image, a PDF, an unknown or missing suffix, a .svg, an .img) is staged
+_TEXT_SUFFIXES = (
+    ".json",
+    ".jsonl",
+    ".md",
+    ".txt",
+    ".csv",
+    ".tsv",
+    ".html",
+    ".htm",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".log",
+)
+# the pipeline's own state, never served or ingested (the diagnostics copy of the Grok cache,
+# written only by ecs_entrypoint from /app/cache/api)
+_INTERNAL_PREFIXES = ("diagnostics/cache/",)
+
+
+# C0 control bytes (and DEL) that text never holds - tab, newline, form feed and carriage return
+# are text; a file signature like ZIP's "PK\x03\x04" is caught here
+_CONTROL = re.compile(rb"[\x00-\x08\x0b\x0e-\x1f\x7f]")
+
+
+# file signatures that are never text, whatever bytes follow
+_BINARY_MAGIC = (
+    b"%PDF-",
+    b"PK\x03\x04",
+    b"MZ",
+    b"\x7fELF",
+    b"GIF8",
+    b"\x89PNG",
+    b"\xff\xd8\xff",
+    b"\xd0\xcf\x11\xe0",
+    b"#!",
+)
+
+
+def _looks_like_text(body: bytes) -> bool:
+    """The WHOLE body is UTF-8 text with no control bytes but tab/newline/form feed/carriage
+    return, and does not open with a binary file signature."""
+    data = bytes(body)
+    if data.startswith(_BINARY_MAGIC) or _CONTROL.search(data):
+        return False
+    try:
+        data.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def needs_scan(key: str, body: "bytes | None" = None) -> bool:
+    """Whether an object written to ``key`` must pass ClamAV first (owner 2026-11-23: ClamAV on
+    for every binary). Everything does, except a text-suffix key (``_TEXT_SUFFIXES``) whose
+    ``body`` - when the caller has it - really is text: a server's bytes saved under a
+    Content-Type-derived ``.html`` are staged too. Already-staged and internal keys never.
+    """
+    if key.startswith(UNSCANNED_PREFIX) or key.startswith(_INTERNAL_PREFIXES):
+        return False
+    if not key.lower().endswith(_TEXT_SUFFIXES):
+        return True
+    return body is not None and not _looks_like_text(body)
+
+
+def staged_key(key: str, body: "bytes | None" = None) -> str:
+    """Where an upload to ``key`` must go: under ``unscanned/`` when it needs a scan
+    (``needs_scan``) - the drain promotes it to ``key`` only after a clean scan and quarantines an
+    infected one - else ``key`` itself."""
+    return UNSCANNED_PREFIX + key if needs_scan(key, body) else key
 
 
 def _prod_path(key: str) -> str:
@@ -397,90 +724,303 @@ def _ensure_prefix(s3_client, bucket: str, dest_key: str) -> bool:
     except (
         Exception
     ) as e:  # noqa: BLE001 - unreachable dest -> fail closed (do not move)
-        logger.warning(
-            "OBSERV av.prefix_unavailable bucket=%s prefix=%s reason=%s status=warn",
-            bucket,
-            prefix,
-            type(e).__name__,
+        observe(
+            "av",
+            "prefix_unavailable",
+            status="warn",
+            bucket=bucket,
+            prefix=prefix,
+            reason=type(e).__name__,
         )
         return False
 
 
-def _move_key(s3_client, bucket: str, src: str, dest: str) -> bool:
+def _move_key(
+    s3_client,
+    bucket: str,
+    src: str,
+    dest: str,
+    *,
+    sleep=None,
+    errors: "Dict[str, int] | None" = None,
+) -> bool:
     """Copy-then-delete move (never loses the file on a failed copy). Validates dest prefix first.
     Returns True on success."""
     if not _ensure_prefix(s3_client, bucket, dest):
         return False
+    return _move_object(s3_client, bucket, src, dest, sleep=sleep, errors=errors)
+
+
+INFECTED_MARKERS = "av-scan/infected/"
+# where the pipeline stores what it FETCHED from the web (photos, map and page images, portraits,
+# award files, downloaded originals): an infected one is deleted. Anything else - an upload, or a
+# binary derived from one - keeps the quarantine + review + submitter-freeze path (when unsure,
+# quarantine: the safe direction)
+FETCHED_PREFIXES = (
+    "output/photos/",
+    "output/maps/",
+    "output/images/",
+    "person_photos/",
+    "award_sources/",
+    "artifacts/",
+)
+
+
+def infected_marker(prod_key: str) -> str:
+    """Where the drain notes that the binary at ``prod_key`` was infected and deleted."""
+    return f"{INFECTED_MARKERS}{prod_key}.json"
+
+
+def _delete_infected(r, outcome, s3_client, bucket: str, prod: str) -> None:
+    """An infected binary the PIPELINE fetched is deleted outright, not kept in quarantine/
+    (owner 2026-11-23). The marker is written FIRST (it names the file, so the record that points
+    at it drops the entry on its next pass, ``web_photos.drop_infected``); a failed delete leaves
+    the file in unscanned/ - never promoted - and is retried by the next drain."""
+    from src.utils.observe import observe_error
+
+    signature = r.signature or r.detail or "unknown"
+    marked = _mark_infected(s3_client, bucket, prod, signature)
     try:
-        s3_client.copy_object(
-            Bucket=bucket, CopySource={"Bucket": bucket, "Key": src}, Key=dest
+        s3_client.delete_object(Bucket=bucket, Key=r.key)
+        deleted = True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said; it stays in unscanned/, never promoted
+        deleted = False
+
+        observe_error(
+            "av",
+            "infected_delete_failed",
+            key=r.key,
+            err=type(e).__name__,
+            note="it stays in unscanned/ (never promoted); the next drain tries again. Check "
+            "the role's s3:DeleteObject on unscanned/",
         )
-        s3_client.delete_object(Bucket=bucket, Key=src)
+    outcome.quarantined_keys.append(r.key)
+    if not deleted:
+        outcome.infected_retry_keys.append(r.key)
+    observe_error(
+        "av",
+        "verdict",
+        escalate=False,  # _alert_infected below raises the operator alert
+        key=prod,
+        result="infected",
+        signature=signature,
+        action="delete",
+        deleted=deleted,
+        marked=marked,
+        note="malware found; the infected-file alert follows",
+    )
+    _alert_infected(prod, signature, deleted, marked)
+
+
+def _mark_infected(s3_client, bucket: str, prod: str, signature: str) -> bool:
+    from src.utils.observe import observe_error
+
+    try:
+        body = json.dumps({"key": prod, "signature": signature, "at": _time.time()})
+        s3_client.put_object(Bucket=bucket, Key=infected_marker(prod), Body=body)
         return True
-    except Exception as e:  # noqa: BLE001 - best-effort; leave src in place on failure
-        logger.warning(
-            "OBSERV av.move_failed src=%s dest=%s reason=%s status=warn",
-            src,
-            dest,
-            type(e).__name__,
+    except Exception as e:  # noqa: BLE001 - said; the record keeps a dangling entry
+
+        observe_error(
+            "av",
+            "infected_marker_failed",
+            key=prod,
+            err=type(e).__name__,
+            note="the record that names this file is not cleaned up. Remove its entry by hand "
+            "(scripts/retract_photo.py for a photo)",
         )
+        return False
+
+
+def _alert_infected(prod: str, signature: str, deleted: bool, marked: bool) -> None:
+    from src.utils.observe import publish_alert
+
+    if deleted:
+        what = "It was deleted from the unscanned/ staging area; it never reached production."
+    else:
+        what = (
+            "The DELETE FAILED: it stays in unscanned/ (never promoted) and the next drain "
+            "tries again. Check the trigger role's s3:DeleteObject on unscanned/."
+        )
+    if not marked:
+        cleanup = "The marker could not be written: remove the record's entry by hand."
+    elif prod.startswith("output/photos/"):
+        cleanup = (
+            "The photo's record drops it on the next Phase 3 pass (URL ruled out)."
+        )
+    else:
+        cleanup = (
+            "Records naming this file are NOT cleaned up automatically (only web photos are): "
+            "check them."
+        )
+    publish_alert(
+        "ClamAV: an infected file the pipeline fetched was deleted",
+        f"key: {prod}\nsignature: {signature}\n{what}\n{cleanup}\n"
+        "Several from one site: exclude the domain in the URL review UI.",
+    )
+
+
+def was_infected(s3_client, bucket: str, prod_key: str) -> bool:
+    """Whether the drain deleted the binary at ``prod_key`` as infected. A marker that cannot be
+    read (not a plain "not found") is said: the check must not go dead silently."""
+    try:
+        s3_client.head_object(Bucket=bucket, Key=infected_marker(prod_key))
+        return True
+    except Exception as e:  # noqa: BLE001 - classified below
+        if not is_s3_not_found(e):
+            from src.utils.observe import observe_warn_counted
+
+            observe_warn_counted(
+                "av",
+                "infected_check_failed",
+                key=("check",),
+                every=100,
+                note="the infected-file marker could not be read: infected photos may stay on "
+                "their records. Check the task role's s3:GetObject/ListBucket on av-scan/",
+                err=type(e).__name__,
+            )
         return False
 
 
 def _disposition_staged(r, outcome, s3_client, bucket: str, region: str) -> None:
     """Three-zone disposition for ONE staged (unscanned/) scan result (prefix-swap moves)."""
+    from src.utils.observe import observe_warn
+
     prod = _prod_path(r.key)
     if r.verdict is Verdict.CLEAN:
-        if _move_key(s3_client, bucket, r.key, prod):
+        if _move_key(s3_client, bucket, r.key, prod, errors=outcome.move_errors):
             outcome.clean_keys.append(prod)
-            logger.info("OBSERV av.verdict key=%s result=clean action=promote", prod)
+            observe(
+                "av",
+                "verdict",
+                status="ok",
+                key=prod,
+                result="clean",
+                action="promote",
+            )
         else:
             # Scanner cleared it but promotion FAILED -> it must NOT vanish silently: it stays in
             # unscanned/ and is a loud, actionable anomaly (a clean file stuck un-promoted).
-            outcome.quarantined_keys.append(r.key)
-            logger.warning(
-                "OBSERV av.promote_failed key=%s result=clean action=stay_unscanned status=warn "
-                "(scanner-clean but move to prod failed; retried next cycle)",
-                prod,
+            outcome.unscanned_keys.append(r.key)
+            outcome.promote_failed_keys.append(r.key)
+            observe_warn(
+                "av",
+                "promote_failed",
+                key=prod,
+                result="clean",
+                action="stay_unscanned",
+                note="scanner-clean but the move to prod failed; retried next cycle. If it "
+                "repeats, check the drainer role's s3:GetObject and s3:PutObject on the "
+                "destination prefix (the copy is read back to verify it) and s3:DeleteObject "
+                "on unscanned/",
             )
         return
     if r.verdict is Verdict.INFECTED:
-        dest = QUARANTINE_PREFIX + prod
-        # Capture submitter identity BEFORE _move_key copy-DELETES the source key (a head_object on
-        # the deleted key would always return "" and permanently blind freeze_submitter).
-        identity = _submitter_identity(s3_client, bucket, r.key)
-        _move_key(s3_client, bucket, r.key, dest)
-        outcome.quarantined_keys.append(dest)
-        logger.error(
-            "OBSERV av.verdict key=%s result=infected signature=%s action=quarantine dest=%s",
-            prod,
-            r.signature or r.detail or "unknown",
-            dest,
+        _infected(r, outcome, s3_client, bucket, region, prod)
+        return
+    # UNSCANNABLE (ERROR) -> stays in unscanned/ (fail-closed, retried next cycle).
+    outcome.unscanned_keys.append(r.key)
+    observe(
+        "av",
+        "verdict",
+        status="warn",
+        key=r.key,
+        result="scanner_unavailable",
+        detail=(r.detail or "unknown"),
+        action="stay_unscanned",
+    )
+
+
+def _move_infected(s3_client, bucket: str, src: str, dest: str, signature: str) -> bool:
+    """Move an infected upload to quarantine/. On failure ONE observe_error (from
+    ``_move_object``) says the file is INFECTED and still in unscanned/, and what to do.
+    """
+    if not _ensure_prefix(s3_client, bucket, dest):
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "av",
+            "quarantine_move_failed",
+            key=src,
+            dest=dest,
+            note=f"INFECTED file ({signature}) is still in unscanned/ (never processed, never "
+            f"promoted): the quarantine/ folder is not writable. Check the AV task role's "
+            f"s3:PutObject on {dest.rsplit('/', 1)[0]}/; the next drain retries.",
         )
-        reject_to_review(
-            s3_client,
-            bucket,
-            r.key,
-            _book_from_key(r.key),
-            f"av-infected: {r.signature or r.detail}",
-            category="av-infected",
-            region=region,
-        )
+        return False
+    return _move_object(
+        s3_client,
+        bucket,
+        src,
+        dest,
+        reason=f"INFECTED ({signature}): still in unscanned/, never processed or promoted",
+        alert=True,  # a security event: alerted at once
+        retry_hint="the next drain retries; until it succeeds the file stays blocked in "
+        "unscanned/. Delete it by hand if the move keeps failing.",
+    )
+
+
+def _infected(r, outcome, s3_client, bucket: str, region: str, prod: str) -> None:
+    """A binary the pipeline fetched from the web (``FETCHED_PREFIXES``) is deleted; anything
+    else (an upload, or derived from one) is quarantined, rejected to review and its submitter
+    frozen."""
+    from src.utils.observe import observe_error
+
+    if prod.startswith(FETCHED_PREFIXES):
+        _delete_infected(r, outcome, s3_client, bucket, prod)
+        return
+    dest = QUARANTINE_PREFIX + prod
+    # Capture submitter identity BEFORE _move_key copy-DELETES the source key (a head_object on
+    # the deleted key would always return "" and permanently blind freeze_submitter).
+    identity = _submitter_identity(s3_client, bucket, r.key)
+    signature = r.signature or r.detail or "unknown"
+    if not _move_infected(s3_client, bucket, r.key, dest, signature):
+        # The file is still in unscanned/ (never promoted, never processed): the one alert said
+        # it is infected and what to do; the next drain retries the move. No quarantine claim
+        # and no review marker. The submitter is frozen NOW (once per key: freeze_submitter
+        # skips a key it already recorded) so a move that keeps failing cannot leave the sender
+        # of an infected file unfrozen.
+        outcome.quarantined_keys.append(r.key)
+        outcome.infected_retry_keys.append(r.key)
         freeze_submitter(
             s3_client,
             bucket,
             identity,
             key=r.key,
-            signature=r.signature or "unknown",
+            signature=signature,
             region=region,
         )
         return
-    # UNSCANNABLE (ERROR) -> stays in unscanned/ (fail-closed, retried next cycle).
-    outcome.quarantined_keys.append(r.key)
-    logger.warning(
-        "OBSERV av.verdict key=%s result=scanner_unavailable detail=%s action=stay_unscanned",
+    outcome.quarantined_keys.append(dest)
+    observe_error(
+        "av",
+        "verdict",
+        escalate=False,  # reject_to_review below raises the operator alert
+        key=prod,
+        result="infected",
+        signature=r.signature or r.detail or "unknown",
+        action="quarantine",
+        dest=dest,
+        note="malware found; the file is moved to the review area and alerted separately",
+    )
+    reject_to_review(
+        s3_client,
+        bucket,
         r.key,
-        r.detail or "unknown",
+        _book_from_key(r.key),
+        f"av-infected: {r.signature or r.detail}",
+        category="av-infected",
+        region=region,
+    )
+    freeze_submitter(
+        s3_client,
+        bucket,
+        identity,
+        key=r.key,
+        signature=r.signature or "unknown",
+        region=region,
     )
 
 
@@ -495,7 +1035,7 @@ def scan_staged_binaries(
     """Drain-and-disposition a batch of staged (unscanned/) binaries through the SAME scanner, then
     three-zone disposition each (clean->prod / infected->quarantine/ / unscannable->stay). Never
     raises (fail-closed). Caller handles chunking + the single-drainer lock."""
-    region = region or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = region or get_aws_region()
     # Defense-in-depth: only staged keys, and reject any traversal-ish segment. Keys come from our
     # own download stager today (trusted), but a crafted "unscanned/../x" could produce an odd prod
     # key on promotion — refuse it loudly rather than disposition it.
@@ -504,15 +1044,19 @@ def scan_staged_binaries(
         if not k.startswith(UNSCANNED_PREFIX):
             continue
         if "/../" in k or k.endswith("/..") or ".." in k.split("/"):
-            logger.warning(
-                "OBSERV av.staged_key_rejected key=%s reason=traversal status=warn", k
+            observe(
+                "av",
+                "staged_key_rejected",
+                status="warn",
+                key=k,
+                reason="traversal",
             )
             continue
         keys.append(k)
     outcome = AvOutcome(scanned=bool(keys))
     if not keys:
         return outcome
-    results = _scan_binaries_failclosed(scanner, bucket, keys)
+    results = _scan_binaries_failclosed(scanner, bucket, keys, alert=False)
     outcome.results = results
     for r in results:
         _disposition_staged(r, outcome, s3_client, bucket, region)
@@ -525,6 +1069,13 @@ _DRAIN_LOCK_KEY = UNSCANNED_PREFIX + ".scan-lock"
 _DRAIN_LOCK_TTL = 1800  # 30 min — a crashed drainer's lock is reclaimable after this
 
 
+def is_staged_key(key: str) -> bool:
+    """A key of the unscanned/ zone that is a staged file (not the drain lock, not a .keep marker):
+    what the drain scans and what the run's AV line counts as waiting (src/utils/av_totals).
+    """
+    return key != _DRAIN_LOCK_KEY and not key.endswith("/.keep")
+
+
 def _list_unscanned_keys(s3_client, bucket: str) -> list:
     """Paginated list of the unscanned/ staging zone (excludes the lock marker + .keep prefixes)."""
     keys = []
@@ -534,99 +1085,270 @@ def _list_unscanned_keys(s3_client, bucket: str) -> list:
         ):
             for obj in page.get("Contents", []) or []:
                 k = obj["Key"]
-                if k == _DRAIN_LOCK_KEY or k.endswith("/.keep"):
-                    continue
-                keys.append(k)
+                if is_staged_key(k):
+                    keys.append(k)
     except Exception as e:  # noqa: BLE001 - a list failure yields an empty drain, loud
-        logger.warning(
-            "OBSERV av.drain_list_failed bucket=%s reason=%s status=warn",
-            bucket,
-            type(e).__name__,
+        observe(
+            "av",
+            "drain_list_failed",
+            status="warn",
+            bucket=bucket,
+            reason=type(e).__name__,
         )
     return keys
 
 
-def _acquire_drain_lock(s3_client, bucket: str) -> bool:
-    """Single-drainer S3 lock: conditional-ish put of a lock marker. If a FRESH marker exists,
-    another drainer holds it -> skip (return False, loud). A marker older than the TTL is stale and
-    reclaimed. Best-effort; a lock error fails OPEN to not starve scanning (the disposition itself is
-    idempotent + fail-closed, so an overlap at worst double-moves which copy/delete tolerates).
+@dataclass(frozen=True)
+class _DrainLock:
+    """A held drain lock: the token written in its body and the ETag S3 returned for that write
+    (the ``IfMatch`` value that proves the lock is still ours)."""
+
+    token: str
+    etag: str
+
+
+# S3 conditional-write refusals: 412 = the precondition (If-None-Match / If-Match) failed;
+# 409 ConditionalRequestConflict = a concurrent conditional write on the key won. Both mean
+# "another drainer holds the lock", never an error.
+_LOCK_HELD_CODES = frozenset(
+    {"PreconditionFailed", "412", "ConditionalRequestConflict", "409"}
+)
+
+
+def _lock_held_by_other(e: BaseException) -> bool:
+    error = (getattr(e, "response", None) or {}).get("Error") or {}
+    return str(error.get("Code", "")) in _LOCK_HELD_CODES
+
+
+def _lock_body(token: str) -> bytes:
+    return json.dumps({"token": token, "acquired_at": _time.time()}).encode()
+
+
+def _lock_error(e: BaseException, step: str) -> None:
+    """An unexpected lock failure (not a 412/409): loud, and the drain is SKIPPED, not run
+    unlocked. Nothing is lost: the staged files stay in unscanned/ and the next drain retries.
     """
+    observe_error(
+        "av",
+        "drain_lock_failed",
+        escalate=False,  # the files wait in unscanned/: the stuck-files backstop alerts
+        step=step,
+        err=type(e).__name__,
+        note="the drain lock could not be taken, so this drain was skipped (the staged files "
+        "stay in unscanned/ and the next drain retries). Check the drainer role's "
+        "s3:GetObject/PutObject on unscanned/* and that the bucket accepts conditional "
+        f"writes (If-None-Match / If-Match); key {_DRAIN_LOCK_KEY}",
+    )
+
+
+def _skip_held(**fields: Any) -> None:
+    observe_info(
+        "av", "drain_locked", note="another drainer holds the lock; skipping", **fields
+    )
+
+
+def _take_over_stale(s3_client, bucket: str, token: str) -> "_DrainLock | None":
+    """The lock exists: skip when it is fresh; when older than the TTL replace it ONLY if it is
+    still the object we read (``IfMatch`` its ETag), so two takers cannot both win. The held lock's
+    ETag comes from the takeover put's response.
+
+    The lock lives under unscanned/, so any principal with PutObject on unscanned/* can hold it
+    (fails closed and loud: the drain is skipped with an alert, never run unlocked)."""
     try:
-        head = s3_client.head_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
-        age = _time.time() - head.get("LastModified").timestamp()
-        if age < _DRAIN_LOCK_TTL:
-            logger.info(
-                "OBSERV av.drain_locked held_age_s=%d status=ok (another drainer active; skipping)",
-                int(age),
+        cur = s3_client.get_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
+        etag = cur["ETag"]
+        age = _time.time() - cur["LastModified"].timestamp()
+    except Exception as e:  # noqa: BLE001
+        if is_s3_not_found(
+            e
+        ):  # released between our put and read: the next drain takes it
+            _skip_held(reason="released_during_acquire")
+        else:
+            _lock_error(e, "read")
+        return None
+    if age < _DRAIN_LOCK_TTL:
+        _skip_held(held_age_s=int(age))
+        return None
+    try:
+        resp = s3_client.put_object(
+            Bucket=bucket, Key=_DRAIN_LOCK_KEY, Body=_lock_body(token), IfMatch=etag
+        )
+        new_etag = resp[
+            "ETag"
+        ]  # the put's own ETag: a separate head could see a third taker's
+    except Exception as e:  # noqa: BLE001
+        if _lock_held_by_other(e) or is_s3_not_found(e):
+            _skip_held(reason="lost_takeover_race")
+        else:
+            _lock_error(e, "takeover")
+        return None
+    observe_warn(
+        "av",
+        "drain_lock_stale",
+        age_s=int(age),
+        note="took over a drain lock older than its TTL; the previous drainer died or "
+        "hung, so check its logs",
+    )
+    return _DrainLock(token, new_etag)
+
+
+def _acquire_drain_lock(s3_client, bucket: str) -> "_DrainLock | None":
+    """Single-drainer S3 lock. ``put_object(IfNoneMatch="*")`` creates the lock atomically; a
+    412/409 means another drainer holds it. An existing lock older than the TTL is taken over
+    with ``IfMatch=<etag read>``. Returns the held lock, or None (skip this drain): either someone
+    else holds it (info, no alert) or the lock failed unexpectedly (observe_error; never runs
+    unlocked, since a double drain costs Fargate money and the staged files simply wait).
+    """
+    token = uuid.uuid4().hex
+    try:
+        resp = s3_client.put_object(
+            Bucket=bucket, Key=_DRAIN_LOCK_KEY, Body=_lock_body(token), IfNoneMatch="*"
+        )
+        return _DrainLock(token, resp["ETag"])
+    except Exception as e:  # noqa: BLE001
+        if not _lock_held_by_other(e):
+            _lock_error(e, "create")
+            return None
+    return _take_over_stale(s3_client, bucket, token)
+
+
+def _release_drain_lock(s3_client, bucket: str, lock: "_DrainLock") -> None:
+    """Delete the lock only if it is still ours: ``DeleteObject(IfMatch=<our etag>)`` (S3
+    supports a conditional delete on general-purpose buckets since Nov 2024). A 412 means
+    another drainer took the lock over after our TTL: leave it alone."""
+    try:
+        s3_client.delete_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY, IfMatch=lock.etag)
+    except Exception as e:  # noqa: BLE001 - best effort; the TTL reclaims it, but said
+        if _lock_held_by_other(e):
+            observe_warn(
+                "av",
+                "drain_lock_lost",
+                token=lock.token,
+                note=f"this drain ran past the {_DRAIN_LOCK_TTL // 60} min lock TTL and another "
+                "drainer took the lock over (it was left in place). Lower chunk_size or the "
+                "drain deadline so a drain finishes inside the TTL",
             )
-            return False
-        logger.warning(
-            "OBSERV av.drain_lock_stale age_s=%d status=warn (reclaiming)", int(age)
-        )
-    except (
-        Exception
-    ):  # noqa: BLE001 - no marker (expected) -> acquire  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
-    try:
-        s3_client.put_object(
-            Bucket=bucket, Key=_DRAIN_LOCK_KEY, Body=str(_time.time()).encode()
-        )
-        return True
-    except Exception as e:  # noqa: BLE001 - fail OPEN (don't starve scanning)
-        logger.warning(
-            "OBSERV av.drain_lock_failed reason=%s status=warn", type(e).__name__
-        )
-        return True
+        elif not is_s3_not_found(e):
+            observe_warn(
+                "av",
+                "drain_lock_release_failed",
+                err=type(e).__name__,
+                note=f"the drain lock was not released: the next drains skip until it is "
+                f"{_DRAIN_LOCK_TTL // 60} min old. Delete {_DRAIN_LOCK_KEY} in the bucket, and "
+                "check the role's s3:DeleteObject on unscanned/*",
+            )
 
 
-def _release_drain_lock(s3_client, bucket: str) -> None:
-    try:
-        s3_client.delete_object(Bucket=bucket, Key=_DRAIN_LOCK_KEY)
-    except (
-        Exception
-    ):  # noqa: BLE001 - best effort; TTL reclaims it otherwise  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+def _rotated(keys: list) -> list:
+    """The keys from a random starting point (each drain begins somewhere new)."""
+    import random
+
+    if not keys:
+        return keys
+    start = random.randrange(len(keys))  # nosec B311 - load spreading, not security
+    return keys[start:] + keys[:start]
+
+
+def _chunk_decided(out: AvOutcome) -> bool:
+    """True if ClamAV gave a real verdict (clean or infected) for at least one key of the chunk."""
+    return bool(
+        out.clean_keys
+        or out.quarantined_keys
+        or any(r.verdict is not Verdict.ERROR for r in out.results)
+    )
+
+
+def _alert_no_verdict(chunk_keys: int, left: int) -> None:
+    """One actionable alert when a whole chunk got no verdict (the drain then stops)."""
+
+    from src.utils.observe import observe_error
+
+    observe_error(
+        "av",
+        "drain_no_verdict",
+        escalate=False,  # counted (no verdict) in the run's AV totals; the stuck backstop alerts
+        keys=chunk_keys,
+        left=left,
+        note="the ClamAV task returned no verdict (clean or infected) for a whole "
+        "chunk; the drain stops so no further Fargate task is launched. The files "
+        "stay in unscanned/ and the next 15-minute drain retries. Check the "
+        "AvScanTaskDef task's logs and its signature DB (freshclam)",
+    )
 
 
 def drain_unscanned(
-    s3_client, bucket: str, scanner: Scanner, *, chunk_size: int = 25, region: str = ""
+    s3_client,
+    bucket: str,
+    scanner: Scanner,
+    *,
+    chunk_size: int = 25,
+    region: str = "",
+    deadline: "float | None" = None,
 ) -> AvOutcome:
     """Model-A drain: list the unscanned/ queue and scan it in bounded SEQUENTIAL chunks (one ClamAV
     task per chunk so no single sequential scan outruns the poll window), dispositioning each chunk
     via the three-zone scan_staged_binaries. Single-drainer (S3 lock) so overlapping runs don't
     race. Keys arriving AFTER the snapshot wait for the next drain. Never raises.
 
+    ``deadline`` (a ``time.monotonic()`` value): no chunk after the first is STARTED after it;
+    the outcome's ``more`` says keys were left for the next drain (a Lambda must stop before its
+    timeout). A chunk ClamAV decides nothing about ends the drain (``more`` False): the 15-minute
+    schedule tries again, never a tight loop. Each drain starts at a random key.
+
     Returns an aggregate AvOutcome (clean/quarantined across all chunks)."""
     agg = AvOutcome()
-    if not _acquire_drain_lock(s3_client, bucket):
-        return agg  # another drainer is active
+    lock = _acquire_drain_lock(s3_client, bucket)
+    if lock is None:
+        return agg  # another drainer is active, or the lock failed (said)
     try:
         keys = _list_unscanned_keys(s3_client, bucket)
         step = max(
             1, chunk_size
         )  # clamp once: a 0/negative chunk_size must NOT yield empty chunks
-        logger.info(
-            "OBSERV av.drain_start queued=%d chunk_size=%d status=ok",
-            len(keys),
-            step,
+        observe(
+            "av",
+            "drain_start",
+            status="ok",
+            queued=len(keys),
+            chunk_size=step,
         )
+        keys = _rotated(
+            keys
+        )  # no fixed first chunk: undecidable keys cannot starve the rest
         for i in range(0, len(keys), step):
+            if i and deadline is not None and _time.monotonic() > deadline:
+                agg.more = (
+                    True  # the first chunk always runs: an invocation always progresses
+                )
+                observe(
+                    "av",
+                    "drain_deadline",
+                    status="ok",
+                    left=(len(keys) - i),
+                    note="the rest is drained next",
+                )
+                break
             chunk = keys[i : i + step]
             out = scan_staged_binaries(s3_client, bucket, chunk, scanner, region=region)
-            agg.results.extend(out.results)
-            agg.clean_keys.extend(out.clean_keys)
-            agg.quarantined_keys.extend(out.quarantined_keys)
+            agg.merge(out)
+            if out.results and not _chunk_decided(out):
+                # (a chunk with NO results had every key refused by the traversal check before
+                # any scan ran: ClamAV was never asked, so it is not "no verdict": go on)
+                agg.more = False  # ClamAV decided nothing: do not keep launching scans
+                _alert_no_verdict(len(chunk), len(keys) - i - len(chunk))
+                break
         agg.scanned = bool(agg.results)
-        logger.info(
-            "OBSERV av.drain_summary chunks=%d promoted=%d quarantined=%d status=%s",
-            (len(keys) + step - 1) // step,
-            len(agg.clean_keys),
-            len(agg.quarantined_keys),
-            "anomaly" if agg.quarantined_keys else "ok",
+        observe(
+            "av",
+            "drain_summary",
+            status=("warn" if agg.quarantined_keys or agg.unscanned_keys else "ok"),
+            chunks=((len(keys) + step - 1) // step),
+            promoted=len(agg.clean_keys),
+            quarantined=len(agg.quarantined_keys),
+            unscanned=len(agg.unscanned_keys),
         )
     finally:
-        _release_drain_lock(s3_client, bucket)
+        _release_drain_lock(s3_client, bucket, lock)
     return agg
 
 

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from src.extraction.bibliography import (
-    _is_stub_citation,
+    is_stub_citation,
     extract_bibliography_deterministic,
 )
 
@@ -32,12 +32,12 @@ def test_stub_citations_detected():
         "cited in n. 24",
         "3",
     ]:
-        assert _is_stub_citation(stub), stub
+        assert is_stub_citation(stub), stub
     for real in [
         "V Corps Operations in the ETO, p. 256.",
         "Ltr, Hodges to Gerow, 11 Sep 44, FUSA G-3 file.",
     ]:
-        assert not _is_stub_citation(real), real
+        assert not is_stub_citation(real), real
 
 
 def test_emits_record_per_citation_and_skips_stubs(tmp_path):
@@ -140,9 +140,10 @@ def test_materialize_local_mode_noop(tmp_path, monkeypatch):
     assert bib.materialize_bibliography_to_local(tmp_path / "out") == 0
 
 
-def test_ibiblio_source_is_public_domain(tmp_path):
-    """Owner rule: anything derived from ibiblio/hyperwar (US Army CMH green books) is a
-    US Government work -> public domain, set deterministically at parse time."""
+def test_a_cited_work_does_not_inherit_the_hyperwar_pages_licence(tmp_path):
+    """Owner 2026-12-03: a bibliography licence is not inherited from the citing page. A HyperWar
+    volume is public domain; a commercial book its footnote cites is not. Each item is judged on
+    its own facts in Phase 3 (copyright_calculator), so the parse leaves it unknown."""
     out = tmp_path / "out"
     pf = _write_parsed(
         out,
@@ -163,8 +164,9 @@ def test_ibiblio_source_is_public_domain(tmp_path):
         src = ((d.get("mentions") or [{}])[0]).get("source_url", "")
         by_url[src] = d
     pub = next(d for u, d in by_url.items() if "ibiblio" in u)
-    assert pub["license"] == "public_domain"
-    assert (pub.get("copyright_status") or {}).get("status") == "public_domain"
+    assert pub["license"] == "unknown"
+    assert not pub.get("copyright_status")
+    assert pub.get("license_origin") is None
     assert pub.get("resource_urls") == []  # left empty for Phase 3 resolution
     other = next(d for u, d in by_url.items() if "example.com" in u)
     assert other["license"] == "unknown"  # left for Phase 3 resolution
@@ -200,7 +202,11 @@ def test_grok_enrich_alt_title_expands_and_syncs_both_levels():
     data = {
         "alt_title": None,
         "citation": {"title": "Unknown", "alt_title": None},
-        "mentions": [{"verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56."}],
+        "mentions": [
+            {
+                "verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56.",
+            }
+        ],
     }
     assert _enrich_alt_title(data, data["citation"], {}, _G()) is True
     assert data["alt_title"] == data["citation"]["alt_title"]
@@ -218,10 +224,10 @@ def test_grok_enrich_alt_title_expands_and_syncs_both_levels():
 
 def test_new_bare_stub_forms_skipped():
     """idem/id./supra/passim/q.v./ante are bare back-references -> skipped like ibid."""
-    from src.extraction.bibliography import _is_stub_citation
+    from src.extraction.bibliography import is_stub_citation
 
     for s in ["Idem.", "Id.", "Supra.", "Passim.", "q.v.", "Ante."]:
-        assert _is_stub_citation(s) is True, s
+        assert is_stub_citation(s) is True, s
 
 
 def test_chapter_backref_merges_short_title_repeat(tmp_path):
@@ -368,7 +374,11 @@ def test_enrich_bib_file_wires_alt_title_expansion(tmp_path):
         "title": "Unknown",
         "alt_title": None,
         "citation": {"title": "Unknown", "alt_title": None},
-        "mentions": [{"verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56."}],
+        "mentions": [
+            {
+                "verbatim_reference": "See Ltr, Craig to OCMH, 20 Apr 56.",
+            }
+        ],
     }
     f = bib / "rec.json"
     f.write_text(json.dumps(rec))
@@ -425,13 +435,12 @@ def test_reconcile_merges_duplicate_records(tmp_path):
     (bib / canon).write_text(
         json.dumps(
             {
-                "BibliographyID": "01AAA",
+                "BibliographyID": "01JQKV6Z9F00000000000000AA",
                 "title": "Unknown",
                 "alt_title": None,
                 "resource_urls": [],
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000001",
                         "book": "R",
                         "chapter": "c2",
                         "reference_number": "3",
@@ -444,13 +453,12 @@ def test_reconcile_merges_duplicate_records(tmp_path):
     (bib / "interv_01LEGACY.json").write_text(
         json.dumps(
             {
-                "BibliographyID": "01BBB",
+                "BibliographyID": "01JQKV6Z9F00000000000000BB",
                 "title": "Unknown",
                 "alt_title": "Interview with Collins",
                 "resource_urls": ["https://catalog.archives.gov/id/1"],
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000002",
                         "book": "R",
                         "chapter": "c9",
                         "reference_number": "99",
@@ -549,8 +557,10 @@ def test_reconcile_collapses_shards_from_two_writers(tmp_path, monkeypatch):
     assert len(rec["mentions"]) == 2  # mentions unioned across writers
 
 
-def test_reconcile_fuzzy_collapses_near_titles(tmp_path):
-    """reconcile folds near-title duplicates (>=0.85) that exact-hash grouping misses."""
+def test_reconcile_lists_near_titles_for_review_never_merges_them(tmp_path):
+    """Owner 2026-11-25 (D3): exact matches only. A near title (a typo here) is NOT merged; the pair
+    is listed for a person to approve or deny (output/review/bibliography_merge_review.json).
+    """
     import glob
     from src.extraction.bibliography import reconcile_bibliography_dir
 
@@ -563,11 +573,10 @@ def test_reconcile_fuzzy_collapses_near_titles(tmp_path):
         json.dumps(
             {
                 **base,
-                "BibliographyID": "01A",
+                "BibliographyID": "01JQKV6Z9F00000000000000A1",
                 "title": "The Siegfried Line Campaign",
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000001",
                         "book": "B",
                         "reference_number": "1",
                     }
@@ -579,11 +588,10 @@ def test_reconcile_fuzzy_collapses_near_titles(tmp_path):
         json.dumps(
             {
                 **base,
-                "BibliographyID": "01B",
+                "BibliographyID": "01JQKV6Z9F00000000000000B1",
                 "title": "The Siegfried Line Campain",  # typo -> fuzzy match
                 "mentions": [
                     {
-                        "MentionID": "01JQKV6Z9F0000000000000002",
                         "book": "B",
                         "reference_number": "2",
                     }
@@ -591,9 +599,14 @@ def test_reconcile_fuzzy_collapses_near_titles(tmp_path):
             }
         )
     )
-    merged_away = reconcile_bibliography_dir(bib_dir)
+    from src.extraction.bibliography import merge_review_path
+
+    reconcile_bibliography_dir(bib_dir)
     files = [f for f in glob.glob(str(bib_dir / "*.json")) if "index" not in f]
-    # canonical bib_<hash>.json differs from both p1_/p2_ names -> both unlinked
-    assert merged_away == 2 and len(files) == 1
-    rec = json.loads(open(files[0]).read())
-    assert len(rec["mentions"]) == 2  # unioned across the near-title duplicate
+    assert len(files) == 2  # both records kept
+    pairs = json.loads(merge_review_path(bib_dir).read_text())["pairs"]
+    assert len(pairs) == 1
+    assert {pairs[0]["a"]["title"], pairs[0]["b"]["title"]} == {
+        "the siegfried line campaign",
+        "the siegfried line campain",
+    }

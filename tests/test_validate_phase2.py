@@ -134,6 +134,26 @@ def test_enriched_but_unlinked_fails(tmp_path):
     assert _run(root) == 1
 
 
+def test_enriched_with_its_sources_in_biography_sources_passes(tmp_path):
+    """2026-12-09: a biography built from Grokipedia/Wikipedia names its pages in
+    biography_sources (a revision-pinned URL), not as a top-level wikipedia_url - that is a
+    source link (entity_records.has_source_link, the Phase 3 rule too)."""
+    root = _clean_tree(tmp_path)
+    rec = _valid_person(enriched=True)
+    rec["enrichment_status"] = "enriched"
+    rec.pop("wikipedia_url", None)
+    rec["biographical_profile"] = {
+        "biography_sources": [
+            {
+                "source": "Wikipedia",
+                "page": "https://en.wikipedia.org/w/index.php?title=Courtney_Hodges&oldid=1",
+            }
+        ]
+    }
+    _write(root, "people", "hodges.json", rec)
+    assert _run(root) == 0
+
+
 def test_zero_enriched_warns_not_strict_but_fails_strict(tmp_path):
     root = tmp_path / "output"
     _write(root, "people", "p.json", _valid_person(enriched=False))

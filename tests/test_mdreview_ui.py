@@ -12,6 +12,7 @@ import json
 import pytest
 
 from lambda_handlers import mdreview_ui_handler as h
+from lambda_handlers._ui_common import UiError
 
 
 class FakeS3:
@@ -26,13 +27,13 @@ class FakeS3:
 
     def get_object(self, Bucket, Key):  # noqa: N803
         if Key not in self.store:
-            raise RuntimeError("NoSuchKey")
+            raise KeyError(Key)
         data = self.store[Key]
         return {"Body": _Body(data)}
 
     def head_object(self, Bucket, Key):  # noqa: N803
         if Key not in self.store:
-            raise RuntimeError("404")
+            raise KeyError(Key)
         return {}
 
     def put_object(self, Bucket, Key, Body):  # noqa: N803
@@ -86,6 +87,14 @@ def _event(method, path, params=None, body=None):
         "queryStringParameters": params,
         "body": body,
     }
+
+
+def _status(fn, *args):
+    """The HTTP status ``fn`` answers with: a response's, or the UiError the handler turns into one."""
+    try:
+        return fn(*args)["statusCode"]
+    except UiError as e:
+        return e.status
 
 
 def _s3_with_two_pages():
@@ -157,8 +166,8 @@ def test_get_page_returns_image_and_snippet(monkeypatch):
 
 def test_get_page_validates_params():
     s3 = _s3_with_two_pages()
-    resp = h._get_page(_event("GET", "/mdreview/api/page", {"book": "bookX"}), s3, "b")
-    assert resp["statusCode"] == 400
+    ev = _event("GET", "/mdreview/api/page", {"book": "bookX"})
+    assert _status(h._get_page, ev, s3, "b") == 400
 
 
 def test_save_writes_reviewed_key():
@@ -172,15 +181,15 @@ def test_save_writes_reviewed_key():
 def test_save_rejects_missing_fields():
     s3 = _s3_with_two_pages()
     body = json.dumps({"book": "bookX"})
-    resp = h._save_snippet(_event("POST", "/mdreview/api/save", body=body), s3, "b")
-    assert resp["statusCode"] == 400
+    ev = _event("POST", "/mdreview/api/save", body=body)
+    assert _status(h._save_snippet, ev, s3, "b") == 400
 
 
 def test_handler_serves_html(monkeypatch):
     monkeypatch.setenv("S3_BUCKET", "b")
     resp = h.handler(_event("GET", "/mdreview"), None)
     assert resp["statusCode"] == 200
-    assert resp["headers"]["Content-Type"] == "text/html"
+    assert resp["headers"]["Content-Type"] == "text/html; charset=utf-8"
     assert "OCR Markdown Review" in resp["body"]
 
 
@@ -192,7 +201,7 @@ def test_handler_unknown_route_404(monkeypatch):
 
 def test_handler_no_bucket_500(monkeypatch):
     monkeypatch.delenv("S3_BUCKET", raising=False)
-    resp = h.handler(_event("GET", "/mdreview"), None)
+    resp = h.handler(_event("GET", "/mdreview/api/pages"), None)
     assert resp["statusCode"] == 500
 
 
@@ -207,8 +216,8 @@ def test_save_rejects_path_traversal_book():
     before = set(s3.store)
     evil = "../contentrepository/Book/chapter1/chapter1-content"
     body = json.dumps({"book": evil, "page": 1, "markdown": "<injected>"})
-    resp = h._save_snippet(_event("POST", "/mdreview/api/save", body=body), s3, "b")
-    assert resp["statusCode"] == 400
+    ev = _event("POST", "/mdreview/api/save", body=body)
+    assert _status(h._save_snippet, ev, s3, "b") == 400
     assert set(s3.store) == before  # nothing written anywhere
 
 
@@ -228,18 +237,16 @@ def test_save_rejects_unsafe_book_variants(bad):
     s3 = _s3_with_two_pages()
     before = set(s3.store)
     body = json.dumps({"book": bad, "page": 1, "markdown": "x"})
-    resp = h._save_snippet(_event("POST", "/mdreview/api/save", body=body), s3, "b")
-    assert resp["statusCode"] == 400
+    ev = _event("POST", "/mdreview/api/save", body=body)
+    assert _status(h._save_snippet, ev, s3, "b") == 400
     assert set(s3.store) == before
 
 
 def test_get_page_rejects_path_traversal_book():
     s3 = _s3_with_two_pages()
     evil = "../../etc/some"
-    resp = h._get_page(
-        _event("GET", "/mdreview/api/page", {"book": evil, "page": "1"}), s3, "b"
-    )
-    assert resp["statusCode"] == 400
+    ev = _event("GET", "/mdreview/api/page", {"book": evil, "page": "1"})
+    assert _status(h._get_page, ev, s3, "b") == 400
 
 
 def test_save_still_accepts_valid_book():

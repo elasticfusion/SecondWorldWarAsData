@@ -2,19 +2,19 @@
 
 import json
 import logging
-import re
-import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from jsonschema import ValidationError, validate
+from jsonschema import ValidationError
+from jsonschema.exceptions import best_match
 
-from src.utils.file_lock import write_json_with_lock
+from src.utils.text_utils import strip_control_chars
+from src.utils.ids import (
+    new_ulid as mint_ulid,  # (this module has a local named new_ulid)
+)
+from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
-
-# Performance tracking
-_validation_stats = {"total": 0, "failures": 0, "total_time": 0.0}
 
 # Validation hooks
 _pre_validation_hooks: list[Callable] = []
@@ -25,59 +25,45 @@ _custom_validators_enabled = True
 
 # Compiled regex patterns for performance
 # ULID pattern: single source of truth (src.schemas.ULID_REGEX) — do NOT re-compile the literal.
-from src.schemas import ULID_REGEX as _ULID_PATTERN
-
-_CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f]")
+from src.schemas import is_ulid
 
 
 def sanitize_json_string(json_str: str) -> str:
+    """Strip null bytes / control characters (keeping tab, CR, LF) and surrounding whitespace.
+
+    It does NOT close quotes, braces or brackets: a truncated or unbalanced answer closed here
+    parses as valid-looking JSON that says something else (a cut-off list becomes a shorter list).
+    Such an answer is unparseable, and ``parse_json_safe`` reports it as such. The one truncation
+    case that is recoverable (a cut-off tail of a Grok response) is handled by the Grok client
+    (``GrokClient._sanitize_json_response``), not here.
     """
-    Sanitize malformed JSON string before parsing.
+    return strip_control_chars(json_str).strip()
 
-    Fixes common LLM JSON generation issues:
-    - Unterminated strings
-    - Missing commas
-    - Trailing commas
+
+def parse_json_safe(json_str: str) -> Optional[Dict[str, Any]]:
+    """Parse a JSON string; None (after an actionable alert) when it is not valid JSON.
+
+    One retry after stripping control characters. The caller must treat None as an ERROR, never as
+    an empty answer.
     """
-    # Remove null bytes and control characters
-    json_str = _CONTROL_CHARS_PATTERN.sub("", json_str)
-
-    # Fix unterminated strings at end of input
-    if json_str.count('"') % 2 != 0:
-        json_str += '"'
-
-    # Fix missing closing braces/brackets
-    open_braces = json_str.count("{") - json_str.count("}")
-    open_brackets = json_str.count("[") - json_str.count("]")
-    json_str += "}" * open_braces + "]" * open_brackets
-
-    return json_str.strip()
-
-
-def parse_json_safe(json_str: str, max_retries: int = 3) -> Optional[Dict[str, Any]]:
-    """
-    Safely parse JSON with automatic error recovery.
-
-    Args:
-        json_str: JSON string to parse
-        max_retries: Number of sanitization attempts
-
-    Returns:
-        Parsed JSON dict or None if parsing fails
-    """
-    for attempt in range(max_retries):
-        try:
-            return json.loads(json_str)
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON parse error (attempt {attempt + 1}): {e}")
-
-            if attempt < max_retries - 1:
-                json_str = sanitize_json_string(json_str)
-            else:
-                logger.error(f"Failed to parse JSON after {max_retries} attempts")
-                return None
-
-    return None
+    try:
+        # strict=False: a raw newline/tab inside a string value (kept by strip_control_chars)
+        # still parses
+        return json.loads(json_str, strict=False)
+    except json.JSONDecodeError:
+        pass
+    try:
+        return json.loads(sanitize_json_string(json_str), strict=False)
+    except json.JSONDecodeError as e:
+        observe_error(
+            "json_validator",
+            "unparseable_json",
+            note="a JSON answer is truncated or malformed and was NOT repaired (a repair would "
+            "change its meaning); re-ask the source (cache bypass) or fix the writer",
+            err=str(e)[:120],
+            length=len(json_str),
+        )
+        return None
 
 
 def _is_ulid_field(key: str, value: Any) -> bool:
@@ -86,66 +72,153 @@ def _is_ulid_field(key: str, value: Any) -> bool:
         return False
     if not (key.endswith("ID") or key.endswith("_id")):
         return False
-    return not _ULID_PATTERN.match(value)
+    return not is_ulid(value)
 
 
-def _fix_invalid_ulids(data: Any, skip_keys=None) -> Any:
-    """
-    Fix invalid ULIDs in data recursively.
-
-    Replaces any ID field with invalid ULID format with a valid ULID.
-    Same invalid value gets the same replacement (preserves internal cross-references).
-    Returns a new structure; does not mutate the input.
-
-    ``skip_keys``: extra field names to LEAVE AS-IS rather than mint a fresh ULID.
-
-    IDENTITY-ID INVARIANT (HIGH#1/#448): ``EventID`` and ``Sub-eventID`` are NEVER the LLM's to mint
-    — they are content-derived through the single source of truth
-    (:mod:`src.utils.deterministic_ids`) or are REFERENCES to such ids. Randomizing one here does not
-    "fix" a missing id, it fabricates a wrong identity / destroys a cross-reference. So these are
-    skipped UNCONDITIONALLY (all spellings: EventID, Sub-eventID, Sub_eventID, sub_event_id),
-    regardless of ``skip_keys``. Mention-level ids (PersonID, DateMentionID, …) are still fixed.
-    """
-    import copy
-
-    skip = _ALWAYS_SKIP_ULID_KEYS | frozenset(skip_keys or ())
-    replacement_map: dict = {}
-    return _fix_ulids_recursive(copy.deepcopy(data), replacement_map, skip)
-
+# Reference fields whose schema type is a ULID (``ulid_field`` / ULID_PATTERN). An invalid value in
+# one of these points at no record: it is dropped (None), never replaced with a random id (that
+# would be a valid-looking pointer to nothing). Ids NOT listed here are left untouched, because
+# they are legitimately not ULIDs or are not references to a record: archive/NARA numbers,
+# ``rg12-<ULID>`` style ids, external ids (section_id, note_id, tile_id, station_id, request_id,
+# propertyID, review_event_id) and the identity ids in ``_ALWAYS_SKIP_ULID_KEYS``.
+_ULID_REFERENCE_KEYS = frozenset(
+    {
+        "PersonID",
+        "PlaceID",
+        "DateID",
+        "GroupID",
+        "PeopleGroupID",
+        "SourceSectionID",
+        "MapID",
+        "MapFeatureID",
+        "FeatureID",
+        "EquipmentID",
+        "WeatherID",
+        "LogisticsID",
+        "BibliographyID",
+        "ImageID",
+        "CasualtyID",
+        "BookID",
+        "MaterialID",
+        "primary_group_id",
+        "superseded_by_map_id",
+    }
+)
 
 # EventID / Sub-eventID in every spelling: identity ids that must come from deterministic_ids or be
-# a reference — never randomized by the ULID-fixer. (See the IDENTITY-ID INVARIANT above.)
+# a reference - never touched by the ULID-fixer. (See the IDENTITY-ID INVARIANT below.)
 _ALWAYS_SKIP_ULID_KEYS = frozenset(
     {"EventID", "Sub-eventID", "Sub_eventID", "sub_event_id", "sub-event_id"}
 )
 
 
-def _fix_ulids_recursive(
-    data: Any, replacement_map: dict, skip_keys=frozenset()
+# No mention carries an id of its own (owner D38), so none is minted or repaired here (an old
+# ``MentionID`` in a stored record is left as it is). A caller whose records own another id key
+# passes it as ``extra_own_keys``.
+_OWN_MENTION_KEYS: frozenset = frozenset()
+
+
+def fix_invalid_ulids(
+    data: Any,
+    own_key: Optional[str] = None,
+    skip_keys: Optional[Any] = None,
+    extra_own_keys: Optional[Any] = None,
 ) -> Any:
-    """Recursively fix ULIDs in place on an already-copied structure."""
+    """Repair invalid ids in an LLM answer. Returns a new structure; does not mutate the input.
+
+    * ``own_key`` (the entity's primary key, e.g. ``PersonID``): an invalid value is the record's
+      OWN identity, so it is replaced by a fresh ULID (the same invalid value maps to the same
+      replacement). It applies ONLY to the top-level record (``data`` itself, or the dicts directly
+      in a top-level list): a same-named key deeper down (``related_places[].PlaceID``,
+      ``containedInPlace[].PlaceID``, a nested GroupID) is a reference to another record.
+      Aligned with ``file_lock._repair_primary_key``, which does the same at write time.
+    * ``extra_own_keys`` (none by default; no mention has an id of its own) are minted at any depth.
+    * any other invalid value in a ULID reference field (``_ULID_REFERENCE_KEYS``) becomes None and
+      is counted (``json_validator.invalid_reference_dropped``): a random ULID there would point at
+      nothing. Never mint a reference. The caller must handle a None where its schema requires an id.
+    * ids that are not ULID-typed (NARA / ``rg12-...`` / external ids) are left untouched.
+    * IDENTITY-ID INVARIANT (HIGH#1/#448): ``EventID`` and ``Sub-eventID`` (every spelling) and
+      ``skip_keys`` are never touched (content-derived via :mod:`src.utils.deterministic_ids`, or
+      references the resolver recovers later).
+    """
+    import copy
+
+    skip = _ALWAYS_SKIP_ULID_KEYS | frozenset(skip_keys or ())
+    own_mention = _OWN_MENTION_KEYS | frozenset(extra_own_keys or ())
+    return _fix_ulids_recursive(
+        copy.deepcopy(data), {}, skip, own_key, own_mention, True
+    )
+
+
+def _fix_invalid_ulids(data: Any, skip_keys: Optional[Any] = None) -> Any:
+    """Deprecated alias of :func:`fix_invalid_ulids` without an ``own_key`` (kept so
+    ``weather_central`` and other callers keep importing it). Use the public name and pass the
+    entity's own key."""
+    return fix_invalid_ulids(data, None, skip_keys)
+
+
+def _fix_one_id(
+    data: dict,
+    key: str,
+    value: Any,
+    replacement_map: dict,
+    own: bool,
+) -> None:
+    """Apply the id policy to one invalid ``key``/``value`` pair, in place. ``own``: the key is
+    this dict's own identity (mint a replacement); otherwise a reference (None + counted).
+    """
+    if own:
+        if value not in replacement_map:
+            replacement_map[value] = mint_ulid()
+        data[key] = replacement_map[value]
+        logger.debug("Replaced invalid own id %s=%.20r", key, value)
+    elif key in _ULID_REFERENCE_KEYS:
+        data[key] = None
+        _report_dropped_reference(key, value)
+
+
+def _report_dropped_reference(key: str, value: Any) -> None:
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "json_validator",
+        "invalid_reference_dropped",
+        key=(key,),
+        field=key,
+        example=str(value)[:40],
+        note="an invalid reference was dropped (set to null): check the Grok answer / source for "
+        "this field; the link to the other record is lost until the record is re-extracted",
+    )
+
+
+def _fix_ulids_recursive(
+    data: Any,
+    replacement_map: dict,
+    skip_keys=frozenset(),
+    own_key=None,
+    own_mention=_OWN_MENTION_KEYS,
+    at_record: bool = False,
+) -> Any:
+    """Recursively apply the id policy in place on an already-copied structure. ``at_record``:
+    ``data`` is a top-level record (own-key repair allowed); it is False for everything deeper.
+    """
     if isinstance(data, dict):
         for key, value in data.items():
-            if key in skip_keys:
-                # Reference/identity id: never randomize (would break the cross-reference or
-                # fabricate a wrong identity). Still descend into nested structures.
-                if isinstance(value, (dict, list)):
-                    data[key] = _fix_ulids_recursive(value, replacement_map, skip_keys)
-                continue
-            if _is_ulid_field(key, value):
-                if value not in replacement_map:
-                    import ulid
-
-                    replacement_map[value] = str(ulid.new())
-                new_ulid = replacement_map[value]
-                data[key] = new_ulid
-                logger.debug(
-                    f"Fixed invalid ULID in {key}: {value[:20]}... → {new_ulid}"
+            if isinstance(value, (dict, list)):
+                data[key] = _fix_ulids_recursive(
+                    value, replacement_map, skip_keys, own_key, own_mention, False
                 )
-            elif isinstance(value, (dict, list)):
-                data[key] = _fix_ulids_recursive(value, replacement_map, skip_keys)
+            elif key not in skip_keys and _is_ulid_field(key, value):
+                own = (at_record and key == own_key) or key in own_mention
+                _fix_one_id(data, key, value, replacement_map, own)
     elif isinstance(data, list):
-        return [_fix_ulids_recursive(item, replacement_map, skip_keys) for item in data]
+        # dicts directly in a top-level list are top-level records
+        return [
+            _fix_ulids_recursive(
+                item, replacement_map, skip_keys, own_key, own_mention, at_record
+            )
+            for item in data
+        ]
 
     return data
 
@@ -160,81 +233,6 @@ def disable_custom_validators():
     """Disable custom validators."""
     global _custom_validators_enabled
     _custom_validators_enabled = False
-
-
-def _format_validation_error(error: ValidationError, filepath: Path) -> str:
-    """Format validation error with helpful context."""
-    path = (
-        " -> ".join(str(p) for p in error.absolute_path)
-        if error.absolute_path
-        else "root"
-    )
-    return (
-        f"Validation failed for {filepath.name}\n"
-        f"  Location: {path}\n"
-        f"  Error: {error.message}\n"
-        f"  Schema path: {' -> '.join(str(p) for p in error.absolute_schema_path)}"
-    )
-
-
-def validate_and_write_json(
-    filepath: Path,
-    data: Dict[str, Any],
-    schema: Optional[Dict[str, Any]] = None,
-    use_lock: bool = True,
-) -> None:
-    """
-    Validate JSON data against schema and write to file.
-
-    Args:
-        filepath: Path to write JSON file
-        data: JSON data to validate and write
-        schema: JSON schema for validation (optional)
-        use_lock: Use file locking for concurrent access (default: True)
-
-    Raises:
-        ValidationError: If data doesn't match schema
-    """
-    # Parse if string input
-    if isinstance(data, str):
-        data = parse_json_safe(data)
-        if data is None:
-            raise ValueError("Failed to parse JSON string")
-
-    # Fix invalid ULIDs before validation
-    data = _fix_invalid_ulids(data)
-
-    # Validate if schema provided
-    if schema:
-        start_time = time.perf_counter()
-        try:
-            validate(instance=data, schema=schema)
-            elapsed = time.perf_counter() - start_time
-            _validation_stats["total"] += 1
-            _validation_stats["total_time"] += elapsed
-            if elapsed > 0.1:  # Log slow validations
-                logger.warning("Slow validation for %s: %.3fs", filepath.name, elapsed)
-        except ValidationError as e:
-            _validation_stats["total"] += 1
-            _validation_stats["failures"] += 1
-            error_msg = _format_validation_error(e, filepath)
-            logger.error(error_msg)
-            raise
-
-    # Write to file
-    if use_lock:
-        write_json_with_lock(filepath, data)
-    else:
-        from src.schemas import inject_metadata
-
-        inject_metadata(data)
-        try:
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        except (OSError, IOError) as e:
-            logger.error("Error writing file %s: %s", filepath, e)
-            raise
 
 
 def _parse_data_if_string(data: Any, context: str) -> Optional[Dict[str, Any]]:
@@ -281,12 +279,21 @@ def _run_custom_validators(data: Dict[str, Any], context: str) -> bool:
         return True  # Custom validators not available
 
 
+def _validate_instance(data: Any, schema: Dict[str, Any]) -> None:
+    """``jsonschema.validate`` through the cached validator: raises the same (best-match) error."""
+    from src.schemas.schema_contract import get_validator
+
+    error = best_match(get_validator(schema).iter_errors(data))
+    if error is not None:
+        raise error
+
+
 def _validate_against_schema(
     data: Dict[str, Any], schema: Dict[str, Any], context: str
 ) -> bool:
     """Validate data against JSON schema."""
     try:
-        validate(instance=data, schema=schema)
+        _validate_instance(data, schema)
         return True
     except ValidationError as e:
         path = (
@@ -314,9 +321,7 @@ def validate_json(data: Any, schema: Dict[str, Any], context: str = "") -> bool:
     if data is None:
         return False
 
-    # Fix invalid ULIDs before validation
-    data = _fix_invalid_ulids(data)
-
+    # Validate what was given: an invalid id is a validation FAILURE, not silently rewritten
     # Run custom validators
     if not _run_custom_validators(data, context):
         return False
@@ -331,20 +336,6 @@ def validate_json(data: Any, schema: Dict[str, Any], context: str = "") -> bool:
     _run_hooks(_post_validation_hooks, data, is_valid)
 
     return is_valid
-
-
-def get_validation_stats() -> Dict[str, Any]:
-    """
-    Get validation performance statistics.
-
-    Returns:
-        Dictionary with validation metrics
-    """
-    stats = _validation_stats.copy()
-    if stats["total"] > 0:
-        stats["avg_time"] = stats["total_time"] / stats["total"]
-        stats["failure_rate"] = stats["failures"] / stats["total"]
-    return stats
 
 
 def validate_directory(
@@ -380,7 +371,7 @@ def validate_directory(
         results["total"] += 1
         try:
             data = json.loads(filepath.read_text(encoding="utf-8"))
-            validate(instance=data, schema=schema)
+            _validate_instance(data, schema)
             results["valid"] += 1
         except (json.JSONDecodeError, ValidationError) as e:
             results["invalid"] += 1

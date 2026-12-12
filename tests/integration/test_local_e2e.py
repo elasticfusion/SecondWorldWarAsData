@@ -174,7 +174,6 @@ class TestLocalE2E:
         # --- Phase 2: Extract entities with mocked Grok ---
         from src.extraction.people import extract_people
         from src.extraction.places import extract_places
-        from src.extraction.dates import extract_dates
 
         mock_client = Mock()
 
@@ -216,14 +215,6 @@ class TestLocalE2E:
             parsed_file=parsed_file,
         )
 
-        # Extract dates
-        extract_dates(
-            event_file=event_file,
-            grok_client=mock_client,
-            dates_dir=output_dir / "dates",
-            parsed_file=parsed_file,
-        )
-
         # --- Verify output ---
         people_files = [
             f
@@ -234,9 +225,6 @@ class TestLocalE2E:
         ]
         places_files = [
             f for f in (output_dir / "places").glob("*.json") if f.name != "index.json"
-        ]
-        dates_files = [
-            f for f in (output_dir / "dates").glob("*.json") if f.name != "index.json"
         ]
 
         assert len(people_files) >= 1, "Should extract at least 1 person"

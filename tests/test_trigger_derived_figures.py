@@ -43,7 +43,7 @@ def test_figures_are_skipped_not_queued_nor_rejected(caplog):
         r.getMessage() for r in caplog.records if "derived_figures" in r.getMessage()
     ]
     assert lines == [
-        "OBSERV trigger.derived_figures status=ok count=4 (book figures, not new content)"
+        "OBSERV trigger.derived_figures status=ok count=4 — book figures, not new content"
     ]  # one line per batch, not one per image
 
 

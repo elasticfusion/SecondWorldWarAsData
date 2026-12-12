@@ -19,6 +19,7 @@ STANDARD (a cost nit), never a pipeline failure.
 from __future__ import annotations
 
 import logging
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,11 @@ def tag_source_cold(s3_client, bucket: str, key: str) -> None:
     except Exception as e:  # noqa: BLE001 - cost optimization, never block ingestion
         # Degraded-fallback (object stays on STANDARD): make it LOUD, not silent.
         logger.warning("Could not tag %s for cold archive: %s", key, e)
-        logger.warning(
-            "OBSERV archive_tag.degraded reason=tag_failed key=%s detail=%s",
-            key,
-            str(e)[:120],
+        observe(
+            "archive_tag",
+            "degraded",
+            status="warn",
+            reason="tag_failed",
+            key=key,
+            detail=str(e)[:120],
         )

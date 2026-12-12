@@ -55,8 +55,11 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, Optional
+
+from src.utils.text_controls import INVISIBLE, LINE_CONTROLS, mask_secrets
 
 logger = logging.getLogger("observe")
 
@@ -88,13 +91,98 @@ def _slack_enabled() -> bool:
     )
 
 
-def _should_escalate(key: str, now: float) -> bool:
-    """True at most once per dedup window per (scope.event) key — fail-safe, O(1)."""
+# After a publish that FAILED, the same key may try again this soon (not the whole window): the
+# alert reached nobody, so suppressing it for 300 s loses it, while retrying on every call during
+# an SNS outage would make each observe_error wait on a publish.
+_RETRY_AFTER_FAILED_PUBLISH_S = 30.0
+# Repeats suppressed per key since its last delivered alert: the next alert carries the count, so
+# the operator sees "this happened N more times", not one occurrence.
+_slack_suppressed: dict[str, int] = {}
+
+
+# A process sends at most this many alerts per dedup window, whatever their keys (a book= field
+# makes keys per book, and book names come from uploads): the rest are counted and the next alert
+# after the window says how many were held back.
+_MAX_ALERTS_PER_WINDOW = int(os.getenv("OBSERVE_SLACK_MAX_PER_WINDOW", "30"))
+_window = {"start": 0.0, "sent": 0, "held": 0}
+# After a failed publish no other observe_error alert is tried for this long (SNS is down or
+# denied): each attempt can block for seconds.
+_publish_down_until = [0.0]
+# RLock: the SIGTERM handler runs on the main thread and calls observe_error; a plain Lock
+# held by the interrupted code would deadlock it.
+_slack_lock = threading.RLock()
+
+
+def reset_alert_state() -> None:
+    """Forget the alert rate-limit, cap and publish-failure state (tests / a new run)."""
+    with _slack_lock:
+        _slack_last_sent.clear()
+        _slack_suppressed.clear()
+        _window.update(start=0.0, sent=0, held=0)
+        _publish_down_until[0] = 0.0
+
+
+def _should_escalate(key: str, now: float, per_occurrence: bool = False) -> bool:
+    """True at most once per dedup window per key, and at most ``_MAX_ALERTS_PER_WINDOW`` per
+    window in all (a per-occurrence alert, e.g. a task's stop, is never held by that cap: its
+    caller acts on the answer). A suppressed call is counted. Fail-safe, O(1). Caller holds
+    ``_slack_lock``."""
     last = _slack_last_sent.get(key, 0.0)
-    if now - last >= _SLACK_DEDUP_WINDOW_S:
-        _slack_last_sent[key] = now
-        return True
-    return False
+    if now - last < _SLACK_DEDUP_WINDOW_S:
+        _slack_suppressed[key] = _slack_suppressed.get(key, 0) + 1
+        return False
+    if now - _window["start"] >= _SLACK_DEDUP_WINDOW_S:
+        _window["start"], _window["sent"] = now, 0
+    if not per_occurrence:
+        if _window["sent"] >= _MAX_ALERTS_PER_WINDOW:
+            _window["held"] += 1
+            return False
+        _window["sent"] += 1
+    _slack_last_sent[key] = now
+    return True
+
+
+def _publish_failed(key: str, now: float, per_occurrence: bool) -> None:
+    """The alert for ``key`` was not delivered: let a per-occurrence alert retry at once, any other
+    key after ``_RETRY_AFTER_FAILED_PUBLISH_S``. Caller holds ``_slack_lock``."""
+    _publish_down_until[0] = now + _RETRY_AFTER_FAILED_PUBLISH_S
+    if per_occurrence:
+        _slack_last_sent.pop(key, None)
+    else:
+        _slack_last_sent[key] = (
+            now - _SLACK_DEDUP_WINDOW_S + _RETRY_AFTER_FAILED_PUBLISH_S
+        )
+
+
+def _held_back_suffix(key: str) -> tuple:
+    """(text to append to the alert, repeats of ``key``, alerts held by the cap) and reset both
+    counts. Caller holds ``_slack_lock``."""
+    repeats = _slack_suppressed.pop(key, 0)
+    held, _window["held"] = _window["held"], 0
+    text = ""
+    if repeats:
+        text += f" (+{repeats} more like this since the last alert; see the log)"
+    if held:
+        text += (
+            f" (+{held} other alert(s) held back by the per-process cap of "
+            f"{_MAX_ALERTS_PER_WINDOW} per {int(_SLACK_DEDUP_WINDOW_S)} s; search the log for "
+            "status=error)"
+        )
+    return text, repeats, held
+
+
+def _sns_client(region: str, attempts: int):
+    """An SNS client with short timeouts: an alert must never hold up the pipeline (e.g. a
+    spot-termination handler with a 30 s window)."""
+    import boto3  # lazy: keep boto3 out of the hot path / local imports
+    from botocore.config import Config
+
+    quick = Config(
+        connect_timeout=3,
+        read_timeout=5,
+        retries={"max_attempts": max(1, int(attempts))},
+    )
+    return boto3.client("sns", region_name=region, config=quick)
 
 
 def publish_alert(
@@ -102,50 +190,95 @@ def publish_alert(
     message: str,
     topic_arn: str = "",
     region: str = "",
+    attempts: int = 1,
 ) -> bool:
     """Publish an operator alert to the notify topic (``NOTIFICATION_TOPIC_ARN``, the
     ``{env}-wwii-phase2-complete`` topic: email + Slack via the formatter). The ONE publisher for
     pipeline alerts. True when published. Best-effort: no topic -> False; never raises. Put counts
-    and ids in ``message``, never record values."""
+    and ids in ``message``, never record values. ``attempts``: 1 (the default) on paths with a
+    deadline (the SIGTERM window); a notice with time to spare passes 3, so one SNS blip does not
+    drop it."""
     topic = topic_arn or os.environ.get("NOTIFICATION_TOPIC_ARN", "")
     if not topic:
         logger.debug("No NOTIFICATION_TOPIC_ARN - alert not sent: %s", subject)
         return False
     try:
-        import boto3  # lazy: keep boto3 out of the hot path / local imports
-        from botocore.config import Config
+        from src.utils.config import get_aws_region
 
-        region = (
-            region
-            or os.getenv("AWS_REGION")
-            or os.getenv("AWS_DEFAULT_REGION", "us-east-1")
-        )
-        # short timeouts, one attempt: an alert must never hold up the pipeline (e.g. a
-        # spot-termination handler with a 30 s window)
-        quick = Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 1})
-        boto3.client("sns", region_name=region, config=quick).publish(
-            TopicArn=topic, Subject=subject[:100], Message=message
+        region = region or get_aws_region()
+        # the ONE choke point: direct callers bypass observe's own masking
+        _sns_client(region, attempts).publish(
+            TopicArn=topic,
+            Subject=mask_secrets(" ".join(_one_line(subject)))[:100],
+            Message=mask_secrets(
+                INVISIBLE.sub("", message)
+            ),  # keep newlines: multi-line body
         )
         return True
     except Exception as e:  # noqa: BLE001 - alerting must NEVER stop the pipeline
-        logger.warning("Failed to send alert %r: %s", subject, type(e).__name__)
+        logger.warning(
+            "OBSERV alert.publish_failed subject=%r err=%s status=warn - this alert reached "
+            "nobody (its text is in this log). Check sns:Publish on the task role and "
+            "NOTIFICATION_TOPIC_ARN",
+            subject[:100],
+            type(e).__name__,
+        )
         return False
 
 
-def _escalate_to_slack(scope: str, event: str, line: str) -> None:
+def _escalate_to_slack(
+    scope: str, event: str, line: str, dedup_key: str = "", per_occurrence: bool = False
+) -> bool:
     """Publish a status=error OBSERV line to the notify SNS topic (-> formatter -> Slack).
 
     Fail-safe and best-effort: unset topic => no-op; any boto3/publish error is swallowed. Never
     raises. Rate-limited per (scope.event) so a failure loop pings Slack once, not thousands of times.
+    ``dedup_key`` narrows the rate limit (e.g. a task id: every task's stop is its own alert; a
+    ``book=`` field adds the book, so two books' failures are two alerts). A publish that failed
+    is retried by the next call after ``_RETRY_AFTER_FAILED_PUBLISH_S`` (at once for a
+    per-occurrence alert). Returns True only when the alert was published now (suppressed is not
+    delivered).
     """
     try:
         if not _slack_enabled():
-            return
-        if not _should_escalate(f"{scope}.{event}", time.time()):
-            return
-        publish_alert(f"WWII Pipeline: OBSERV error — {scope}.{event}", line)
+            return False
+        key = f"{scope}.{event}" + (f".{dedup_key}" if dedup_key else "")
+        now = time.time()
+        with _slack_lock:
+            if now < _publish_down_until[0] and not per_occurrence:
+                # SNS failed moments ago: do not block on it again for another key (counted, so
+                # the next delivered alert says so). A per-occurrence alert is still tried: its
+                # caller acts on the answer and stops after one failure (the stop sweep).
+                _slack_suppressed[key] = _slack_suppressed.get(key, 0) + 1
+                return False
+            if not _should_escalate(key, now, per_occurrence):
+                return False
+            suffix, repeats, held = _held_back_suffix(key)
+        sent = publish_alert(
+            f"WWII Pipeline: OBSERV error — {_safe(scope, 40)}.{_safe(event, 40)}",
+            mask_secrets(line + suffix),  # nothing credential-like leaves the platform
+        )
+        if not sent:
+            with _slack_lock:
+                _publish_failed(key, now, per_occurrence)
+                if not per_occurrence:  # an undelivered alert does not use up the cap
+                    _window["sent"] = max(0, _window["sent"] - 1)
+                # this occurrence and the repeats it carried still reached nobody
+                _slack_suppressed[key] = _slack_suppressed.get(key, 0) + repeats + 1
+                _window["held"] += held
+        return sent
     except Exception:  # noqa: BLE001 - Slack escalation must NEVER stop the pipeline
         logger.debug("observe slack-escalation failed (swallowed)", exc_info=True)
+        return False
+
+
+# Controls become a space, invisible/bidi/zero-width/tag characters are deleted (text_controls),
+# BEFORE the whitespace collapse: none can reorder, hide or smuggle text into Slack/email.
+
+
+def _one_line(value: Any) -> list:
+    """``value``'s words with every control, bidi override and line separator removed."""
+    return INVISIBLE.sub("", LINE_CONTROLS.sub(" ", str(value))).split()
 
 
 def _safe(value: Any, limit: int = 200) -> str:
@@ -158,14 +291,44 @@ def _safe(value: Any, limit: int = 200) -> str:
     exact PATTERN-8 masking the sink exists to prevent). Applied to scope, event, note, and every
     field value — nothing caller-controlled reaches the line un-sanitized.
     """
-    token = str(value)
-    # str.split() already handles \t\n\r\f\v and ASCII spaces; add the Unicode line separators.
-    for sep in ("\u2028", "\u2029", "\u0085"):
-        token = token.replace(sep, " ")
-    token = "_".join(token.split())
+    token = "_".join(_one_line(value))
     if len(token) > limit:
         token = token[: limit - 3] + "..."
     return token
+
+
+NOTE_LIMIT = (
+    500  # room for a pasteable command (e.g. the OCR re-drive, ~250 characters)
+)
+
+
+def _safe_note(value: Any, limit: int = NOTE_LIMIT) -> str:
+    """The note: like ``_safe`` (one line - no newline or Unicode line separator can forge a
+    second OBSERV line - and bounded), but word spaces are KEPT as single spaces, so a command
+    or an S3 key in it can be pasted as written (task 1.2f: ``_`` for every space broke them).
+    The note is the line's last part, so spaces cannot break the key=value grammar."""
+    token = " ".join(_one_line(value))
+    # caller text cannot pose as another OBSERV record to a viewer that greps for "OBSERV x.y"
+    token = token.replace("OBSERV ", "OBSERV_")
+    if len(token) > limit:
+        token = token[: limit - 3] + "..."
+    return token
+
+
+def url_for_alert(url: Any) -> str:
+    """A URL for an alert field: scheme, host, port and path only. Its query, fragment and any
+    credentials can carry search text, ids or secrets and stay out of the email/Slack copy.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(url))
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return "(unparseable url)"
+    # hostname, not netloc: a user:password@ prefix never reaches the alert
+    return f"{parts.scheme}://{host}{port}{parts.path}" if host else parts.path
 
 
 def _format_kv(fields: dict[str, Any]) -> str:
@@ -180,12 +343,35 @@ def _format_kv(fields: dict[str, Any]) -> str:
     return (" " + " ".join(parts)) if parts else ""
 
 
+def observe_alert(
+    scope: str, event: str, *, note: str = "", dedup_key: str = "", **fields: Any
+) -> bool:
+    """observe_error for ONE occurrence that must reach the operator: rate-limited only per
+    ``dedup_key`` (e.g. a task id), so two tasks' stops are two alerts, and returning whether the
+    alert was PUBLISHED. For a task recording that its own stop was reported
+    (src/utils/task_marker) and for the trigger's per-stop alerts. Never raises."""
+    delivered: list = []
+    observe(
+        scope,
+        event,
+        status="error",
+        note=note,
+        _delivered=delivered,
+        _dedup_key=dedup_key or "-",
+        **fields,
+    )
+    return bool(delivered and delivered[0])
+
+
 def observe(
     scope: str,
     event: str,
     *,
     status: str = "ok",
     note: str = "",
+    escalate: bool = True,
+    _delivered: Optional[list] = None,
+    _dedup_key: str = "",
     **fields: Any,
 ) -> str:
     """The generic observability sink. Emit one stable `OBSERV <scope>.<event> status=...` line.
@@ -203,6 +389,9 @@ def observe(
         scope:  subsystem/entity (e.g. "groups", "grok", "dedup", "phase2").
         event:  the specific observation (e.g. "batch_error", "json_failed", "extract").
         status: "ok" | "warn" | "error" (anything else is coerced to "error" — fail loud).
+        escalate: False only when ANOTHER alert already reports this failure to the operator
+                  (e.g. a step error that the run's failure alert names): the line stays
+                  status=error in the log but is not sent a second time.
         note:   optional human-readable trailing clause (appended after " — "). Sanitized.
         **fields: extra key=value context (e.g. produced=0, reason="Extra_data", event_id=...).
                   `None`-valued fields are omitted. Put `produced=` on extraction paths so a
@@ -218,10 +407,15 @@ def observe(
         level = _STATUS_LEVEL[canon]
         line = f"OBSERV {_safe(scope, 80)}.{_safe(event, 80)} status={canon}{_format_kv(fields)}"
         if note:
-            line += f" — {_safe(note, 300)}"
+            line += f" — {_safe_note(note)}"
+        line = mask_secrets(line)  # exception text can embed a presigned URL / token
         logger.log(level, line)
-        if canon == "error":
-            _escalate_to_slack(scope, event, line)  # fail-safe; no-op unless configured
+        if canon == "error" and escalate:
+            # fail-safe; no-op unless configured. A book's failure is its own alert.
+            dedup = _dedup_key or _auto_dedup_key(event, fields)
+            sent = _escalate_to_slack(scope, event, line, dedup, bool(_dedup_key))
+            if _delivered is not None:
+                _delivered.append(sent)
         return canon
     except Exception:  # noqa: BLE001 - the sink must NEVER raise into the phase
         # best-effort: don't lose a data-affecting signal just because logging broke
@@ -235,13 +429,57 @@ def observe(
         return "error"
 
 
-def observe_error(scope: str, event: str, *, note: str = "", **fields: Any) -> str:
+def _auto_dedup_key(event: str, fields: dict) -> str:
+    """The escalation dedup key when the caller gave none: per book (a book's failure is its own
+    alert) and, for an anomaly, per kind (two kinds of one scope are two problems)."""
+    book = fields.get("book")
+    dedup = f"book={_safe(book, 80)}" if book else ""
+    kind = fields.get("kind")
+    if event == "anomaly" and kind:
+        dedup += (",kind=" if dedup else "kind=") + _safe(kind, 80)
+    return dedup
+
+
+def observe_error(
+    scope: str, event: str, *, note: str = "", escalate: bool = True, **fields: Any
+) -> str:
     """Convenience: a data-affecting FAILURE at the point of loss (status=error). Never raises.
 
     Use this in `except` handlers and parse/validation-failed branches that return an empty/None
     sentinel — so the drop is a loud, greppable anomaly instead of a silent zero (PATTERN-8).
     """
-    return observe(scope, event, status="error", note=note, **fields)
+    return observe(scope, event, status="error", note=note, escalate=escalate, **fields)
+
+
+def observe_anomaly(scope: str, kind: str, *, note: str, **counts: Any) -> str:
+    """A data-affecting ANOMALY (0-of-N enriched, dropped sub-events, mass starvation): status=error,
+    escalated. Emits ``OBSERV <scope>.anomaly status=error kind=<kind> <counts> — <note>``: the
+    ``<scope>.anomaly`` token is the same greppable one the hand-built lines used. ``note`` is
+    REQUIRED and must say what to do. Call it once per run/phase (a rollup), never per item: use
+    observe_warn_counted for per-item signals. Never raises."""
+    return observe_error(scope, "anomaly", note=note, kind=kind, **counts)
+
+
+def observe_info(scope: str, event: str, *, note: str = "", **fields: Any) -> str:
+    """Convenience: a routine, sanitised record (status=ok). Never raises."""
+    return observe(scope, event, status="ok", note=note, **fields)
+
+
+def error_site(e: BaseException) -> str:
+    """Where ``e`` was raised and what it said - ``file.py:line func: message`` (bounded): a counted
+    warning that names only the exception's type cannot be traced (2026-12-11: map vision answered,
+    then ``TypeError`` with no clue where). Never raises."""
+    try:
+        tb = e.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        if tb is None:
+            return str(e)[:120]
+        code = tb.tb_frame.f_code
+        place = f"{os.path.basename(code.co_filename)}:{tb.tb_lineno} {code.co_name}"
+        return f"{place}: {str(e)[:120]}"[:200]
+    except Exception:  # noqa: BLE001 - diagnostics must never fail the caller
+        return type(e).__name__
 
 
 def observe_warn(scope: str, event: str, *, note: str = "", **fields: Any) -> str:
@@ -255,7 +493,12 @@ def observe_warn(scope: str, event: str, *, note: str = "", **fields: Any) -> st
 # ones. observe_warn_counted() warns on the FIRST occurrence of a key and every `every`-th after,
 # with the running count, and logs the rest at DEBUG. Pair every call with an actionable `note`.
 _counts: dict = {}
-_counts_lock = __import__("threading").Lock()
+_COUNTS_MAX = (
+    10_000  # distinct keys held; beyond it everything counts in one overflow bucket
+)
+_KEY_PART_MAX = 60  # untrusted key parts are truncated to this
+_OVERFLOW_KEY = ("__overflow__",)
+_counts_lock = threading.RLock()  # re-entrant: see _slack_lock
 
 
 def observe_warn_counted(
@@ -270,9 +513,12 @@ def observe_warn_counted(
     """Count ``key``; emit observe_warn on count 1 and every ``every``-th. Returns the new count.
     ``note`` is REQUIRED: it must say what to do. Never raises."""
     try:
+        full = (scope, event) + tuple(str(k)[:_KEY_PART_MAX] for k in key)
         with _counts_lock:
-            n = _counts.get((scope, event) + tuple(key), 0) + 1
-            _counts[(scope, event) + tuple(key)] = n
+            if full not in _counts and len(_counts) >= _COUNTS_MAX:
+                full = (scope, event) + _OVERFLOW_KEY
+            n = _counts.get(full, 0) + 1
+            _counts[full] = n
         if n == 1 or n % every == 0:
             observe_warn(scope, event, note=note, count=n, **fields)
         else:

@@ -1,8 +1,8 @@
 """Strict output schema for weather files (output/weather/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
     METADATA_PROPERTIES,
-    ULID_PATTERN,
     date_field,
     entity_version,
     enum_field,
@@ -14,6 +14,17 @@ WIND_SPEED_UNITS = ["knots", "mph", "kmh", "ms", "beaufort"]
 
 # Text-as-written condition fields (+ stated wind numbers), shared by extracted_data and each
 # event mention so every mention keeps its OWN evidence.
+# 2.x: an observation the source gives no verbatim quote for keeps original_text null and says so;
+# ``window`` = the paragraph range it was found in (asked about), not a paragraph that states it.
+_QUOTE_PROVENANCE = {
+    "quote_status": enum_field(["unquoted"], nullable=True),
+    "window": {
+        "type": ["object", "null"],
+        "additionalProperties": False,
+        "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}},
+    },
+}
+
 _CONDITION_FIELDS = {
     "wind_text": make_nullable("string"),
     "wind_speed_low": make_nullable("number"),
@@ -91,6 +102,7 @@ WEATHER_OUTPUT_SCHEMA = {
                 # narratives describe weather mostly as wind, sea state and tide). Numbers only
                 # when the text gives them.
                 **_CONDITION_FIELDS,
+                **_QUOTE_PROVENANCE,
             },
         },
         "api_data": {
@@ -132,29 +144,42 @@ WEATHER_OUTPUT_SCHEMA = {
                 "station_latitude": make_nullable("number"),
                 "station_longitude": make_nullable("number"),
                 "station_distance_km": make_nullable("number"),
-                "source": enum_field(["noaa_cdo"]),
+                # 2.26 (D25-N): from the pinned GHCN-Daily copy, each element comes from the
+                # CLOSEST station that recorded it that day. The station fields above are the
+                # nearest of those; ``element_stations`` names the station of every element
+                # (id, name, coordinates, distance, bearing and 16-point direction FROM the
+                # place TO the station: the reader judges validity); ``ghcnd_version`` is the
+                # data's version (part of every value's provenance).
+                "station_bearing_deg": make_nullable("number"),
+                "station_direction": make_nullable("string"),
+                "ghcnd_version": make_nullable("string"),
+                "element_stations": {"type": ["object", "null"]},
+                "source": enum_field(["noaa_cdo", "noaa_ghcnd_pinned"]),
                 "source_url": {"type": "string"},
+                "pinned_key": make_nullable("string"),
                 "data_type": enum_field(["observed"]),
             },
         },
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "EventID": ulid_field(),
-                    "Sub-eventID": ulid_field(),
-                    # 2.25: each mention keeps its own statement (the record's extracted_data
-                    # holds the first one; later mentions' text was lost before).
-                    "weather_description": make_nullable("string"),
-                    "original_text": make_nullable("string"),
-                    "observation_type": enum_field(
-                        ["observed", "forecast", "planning_requirement"], nullable=True
-                    ),
-                    **_CONDITION_FIELDS,
-                },
-            },
-        },
+        "event_mentions": event_mentions_field(
+            "EventID",
+            # ONE spelling across entities (weather 2.29; was ``Sub-eventID``, which the
+            # writer never used, so the written key went unvalidated).
+            "Sub_eventID",
+            "Event_Name",
+            "Sub_event_Name",
+            "book",
+            "author",
+            "series",
+            "original_text",
+            # 2.25: each mention keeps its own statement (the record's extracted_data
+            # holds the first one; later mentions' text was lost before).
+            weather_description=make_nullable("string"),
+            observation_type=enum_field(
+                ["observed", "forecast", "planning_requirement"], nullable=True
+            ),
+            **_CONDITION_FIELDS,
+            **_QUOTE_PROVENANCE,
+        ),
         "enrichment_status": enum_field(["enriched", "not_found"], nullable=True),
         "last_enrichment_search": date_field(nullable=True),
     },

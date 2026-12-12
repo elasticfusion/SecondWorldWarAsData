@@ -3,8 +3,10 @@
 # Run this as a matter of course before every commit. Runs ALL linters over the
 # correct scopes (src/ AND lambda_handlers/), then the test suite.
 #
-#   bash scripts/gate.sh            # full gate
-#   bash scripts/gate.sh --no-tests # linters only (faster)
+#   bash scripts/gate.sh              # full gate
+#   bash scripts/gate.sh --no-tests   # linters only (faster)
+#   bash scripts/gate.sh --tests-only # the test suite only, against config.yaml.example
+#                                     # (deploy_all.sh's QA step: the same swap, one definition)
 #
 # Companion (NON-deterministic, opt-in): scripts/ai_review.sh runs the independent
 # code-review + security sub-agents on the diff. Run it on significant changes / in CI on PRs;
@@ -29,6 +31,7 @@ run() {  # run <name> <cmd...>
   fi
 }
 
+if [ "${1:-}" != "--tests-only" ]; then  # the linters (skipped by --tests-only)
 echo "=== Quality gate (CI-equivalent) ==="
 # shellcheck disable=SC2086
 run "black"    python -m black --check $BLACK_SCOPE
@@ -41,8 +44,39 @@ run "mypy"     python -m mypy $SCOPE --ignore-missing-imports --no-strict-option
 # .basedpyright/baseline.json so only NEW errors fail (a ratchet, like radon / raw-writes). Fix
 # findings and re-run `python -m basedpyright --writebaseline` to shrink the baseline — never to
 # silence a regression.
-run "basedpyright" python -m basedpyright
+# --baselinemode=lock, as in CI: a fixed finding must also be removed from the baseline (the
+# local default "auto" rewrote it silently, so the gate passed and CI failed, 2026-11-18)
+run "basedpyright" python -m basedpyright --baselinemode=lock
 run "bandit"   python -m bandit -r src/ lambda_handlers/ -ll -q
+# gitleaks: what is about to be committed, against .gitleaks.toml (default rules; reviewed false
+# positives by fingerprint in .gitleaksignore). gitleaks reads the diffs itself (added lines only):
+# the unstaged changes (intent-to-add files included) and the staged ones, then each new
+# untracked, non-ignored file by its path. Required: a scan that cannot run is a failure, never a
+# skip (2026-12-12: a live NARA key sat in history for months; CI also scans the full history).
+gate_secrets() {
+  command -v gitleaks >/dev/null || {
+    echo "gitleaks is not installed: install the release pinned in .github/workflows/lint.yml"
+    echo "(verify its checksum) into ~/.local/bin"; return 1; }
+  local args=(--config .gitleaks.toml --redact --no-banner --max-target-megabytes 10) rc=0 f
+  # a .env is skipped by the working-tree scan (it holds the local keys): it must never be
+  # tracked, staged or about to be added (security review 2026-12-12)
+  if { git ls-files; git ls-files --others --exclude-standard; } | grep -Eq '(^|/)\.env$'; then
+    echo "  a .env file is tracked or about to be added: remove it from git (it holds secrets)"
+    rc=1
+  fi
+  gitleaks git --pre-commit "${args[@]}" . || rc=1
+  gitleaks git --pre-commit --staged "${args[@]}" . || rc=1
+  while IFS= read -r -d '' f; do
+    # gitleaks skips a file over the cap and says nothing: a new file that big is refused here
+    if [ -f "$f" ] && [ "$(stat -c %s -- "$f")" -gt $((10 * 1024 * 1024)) ]; then
+      echo "  untracked $f is over 10 MB (not secret-scanned): ignore it or commit it with LFS"
+      rc=1; continue
+    fi
+    gitleaks dir "${args[@]}" "$f" >/dev/null 2>&1 || { echo "  secret in untracked $f"; rc=1; }
+  done < <(git ls-files --others --exclude-standard -z)
+  return $rc
+}
+run "gitleaks" gate_secrets
 # Ruff: high-value bug-pattern rules (flake8-bugbear 'B') only — e.g. raise-without-from,
 # loop-var-closure, mutable-default. Deliberately NOT the logging/style groups (the project uses
 # f-string logging by design; pylint W1203 is disabled for the same reason), so this adds real
@@ -182,16 +216,80 @@ else
   cat /tmp/gate_rawwrites; fail=1
 fi
 
+fi  # --tests-only
+
 if [ "${1:-}" != "--no-tests" ]; then
   echo "--- tests (CI-equivalent: example config) ---"
-  cp config.yaml /tmp/gate_config.mine 2>/dev/null || true
-  cp config.yaml.example config.yaml
-  if python -m pytest tests/ -m "not slow and not requires_api" -q --tb=short >/tmp/gate_tests 2>&1; then
+  # The tests run against config.yaml.example (as CI does), but config.yaml is the gitignored, LOCAL
+  # deployed config: it is swapped out for the run and must always come back. Task 0.4 (2026-11-18):
+  # the old swap copied it to a shared, world-readable /tmp file and restored it only when pytest
+  # returned, so an interrupted gate (Ctrl-C, OOM kill, timeout) left the example in place for the
+  # next deploy, and two gates at once could restore each other's copy. Now: one gate at a time
+  # (flock), a private backup, restore on every exit path, and a loud failure if it did not restore.
+  # >>> gate-config-swap (tests/test_gate_config_swap.py runs this block as-is)
+  gate_swap_config() {
+    command -v flock >/dev/null || { echo "  ✗ flock is not installed - cannot run the gate safely"; exit 1; }
+    mkdir -p tmp && chmod 700 tmp  # the backup and lock live here: owner only
+    exec 9>tmp/.gate_config.lock
+    flock -n 9 || { echo "  ✗ another gate is running (tmp/.gate_config.lock) - wait for it"; exit 1; }
+    # a backup left behind means a gate was killed (SIGKILL, e.g. OOM) before it could restore:
+    # config.yaml is the example now, so put the real one back first - only from a regular file
+    # this user owns (anything else under tmp/ is not trusted as the deployed config)
+    local left
+    left=$(find tmp -maxdepth 1 -name '.gate_config.??????' -type f -size +0 -user "$(id -u)" \
+             -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+    if [ -n "$left" ]; then
+      echo "  ⚠ restoring config.yaml from $left (an earlier gate was killed before restoring it)"
+      if cp --preserve=timestamps "$left" config.yaml && cmp -s "$left" config.yaml; then
+        rm -f "$left"
+      else
+        echo "  ✗ could not restore config.yaml from $left - copy it back by hand, then rerun"; exit 1
+      fi
+    fi
+    GATE_CFG_BACKUP=""
+    if [ -f config.yaml ]; then
+      GATE_CFG_BACKUP=$(umask 077 && mktemp tmp/.gate_config.XXXXXX)
+      # contents and mtime travel; the backup keeps its own 0600 mode (cp onto an existing file)
+      cp --preserve=timestamps config.yaml "$GATE_CFG_BACKUP"
+    fi
+    trap gate_restore_config EXIT
+    trap 'gate_restore_config; exit 130' INT TERM HUP
+    cp config.yaml.example config.yaml
+  }
+  gate_restore_config() {
+    trap - EXIT INT TERM HUP
+    if [ -n "${GATE_CFG_BACKUP:-}" ]; then
+      if cp --preserve=timestamps "$GATE_CFG_BACKUP" config.yaml && cmp -s "$GATE_CFG_BACKUP" config.yaml; then
+        rm -f "$GATE_CFG_BACKUP"
+      else
+        echo "  ✗ config.yaml was NOT restored - your config is in $GATE_CFG_BACKUP; copy it back"
+        fail=1
+      fi
+    else
+      rm -f config.yaml  # there was none before the swap
+    fi
+    GATE_CFG_BACKUP=""
+  }
+  # <<< gate-config-swap
+  # pytest-xdist: a FIXED worker count, never -n auto (auto starts one worker per CPU; 24 workers
+  # ran this machine out of memory). 8 workers peak at ~7 GB. GATE_TEST_WORKERS overrides; 0 runs
+  # serially (no xdist).
+  workers="${GATE_TEST_WORKERS:-8}"
+  case "$workers" in ''|*[!0-9]*) echo "  ✗ GATE_TEST_WORKERS='$workers' is not a whole number; set e.g. 8 (0 = serial)"; exit 1 ;; esac
+  if [ "$workers" != "0" ] && ! python -c "import xdist" 2>/dev/null; then
+    echo "  ✗ pytest-xdist is not installed: pip install -r requirements-test.txt (or GATE_TEST_WORKERS=0 to run serially)"; exit 1
+  fi
+  xdist_args=""
+  [ "$workers" != "0" ] && xdist_args="-n $workers"
+  echo "  pytest workers: $workers"
+  gate_swap_config
+  # shellcheck disable=SC2086  # xdist_args is empty or two words
+  if python -m pytest tests/ -m "not slow and not requires_api" -q --tb=short $xdist_args >/tmp/gate_tests 2>&1; then
     grep -E "[0-9]+ passed" /tmp/gate_tests | tail -1 | sed 's/^/  ✓ pytest: /'
   else
     echo "  ✗ pytest"; grep -E "FAILED|ERROR" /tmp/gate_tests | head -10 | sed 's/^/      /'; fail=1
   fi
-  cp /tmp/gate_config.mine config.yaml 2>/dev/null || true
+  gate_restore_config
 fi
 
 echo "==================================="

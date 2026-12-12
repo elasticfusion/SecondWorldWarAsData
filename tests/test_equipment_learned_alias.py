@@ -65,3 +65,13 @@ def test_curated_yaml_never_modified(tmp_path, monkeypatch):
     before = dict(_equipment_aliases())
     d.resolve_designation("T-34", CountingGrok())
     assert dict(_equipment_aliases()) == before  # curated table unchanged
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.fixture(autouse=True)
+def _local_learned_store(monkeypatch):
+    """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
+    at import time); these tests exercise the local YAML store."""
+    monkeypatch.delenv("S3_BUCKET", raising=False)

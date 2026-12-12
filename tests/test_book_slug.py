@@ -80,8 +80,13 @@ def test_every_content_path_derives_the_same_slug(key, _slug):
 def test_the_ids_are_pinned():
     # golden values: these must never change for an existing book
     assert book_id("USA-E-XChannel") == "57SJMAQBZYEWDEHACZVT8EZ7AP"
-    # chapter 8's EventID as it is in S3 (output/content/USA-E-XChannel/)
+    # chapter 8's v1 EventID as it is in S3 (output/content/USA-E-XChannel/), kept for the
+    # id_aliases pointers, and its v2 EventID (owner Q2 re-key, 2026-12-06)
+    from src.utils.deterministic_ids import event_id_v1
+
     assert (
-        event_id("USA-E-XChannel", "The Sixth of June") == "761S0P9QED2Q16K3PJ2QGAHC5E"
+        event_id_v1("USA-E-XChannel", "The Sixth of June")
+        == "761S0P9QED2Q16K3PJ2QGAHC5E"
     )
+    assert event_id("USA-E-XChannel", "chapter8") == "51VBX1MM2G6YSTG633BDQVVHRY"
     assert book_id("USA-E-XChannel") != book_id("USA-E-XChannel-8")

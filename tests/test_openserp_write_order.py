@@ -23,7 +23,7 @@ def test_equipment_write_failure_not_counted(monkeypatch, tmp_path):
     monkeypatch.setattr(oe, "enrich_one_equipment", lambda *a, **k: True)
     monkeypatch.setattr(oe, "_openserp_recently_searched", lambda d: False)
     monkeypatch.setattr(oe, "_usable_entity_name", lambda n: True)
-    monkeypatch.setattr(oe, "write_json_with_lock", lambda *a, **k: False)
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", lambda *a, **k: False)
 
     result = oe._process_equipment_file(Path(f), "http://x", None)
     assert result is False  # a failed persist is NOT a counted enrichment
@@ -39,7 +39,7 @@ def test_equipment_write_success_counted(monkeypatch, tmp_path):
     monkeypatch.setattr(oe, "enrich_one_equipment", lambda *a, **k: True)
     monkeypatch.setattr(oe, "_openserp_recently_searched", lambda d: False)
     monkeypatch.setattr(oe, "_usable_entity_name", lambda n: True)
-    monkeypatch.setattr(oe, "write_json_with_lock", lambda *a, **k: True)
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", lambda *a, **k: True)
 
     result = oe._process_equipment_file(Path(f), "http://x", None)
     assert result is True
@@ -48,7 +48,11 @@ def test_equipment_write_success_counted(monkeypatch, tmp_path):
 
 def test_source_section_write_failure_not_counted(monkeypatch, tmp_path):
     _reset()
-    data = {"operation": {"name": "Cobra"}, "primary_sources": []}
+    data = {
+        "SourceSectionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
+        "operation": {"name": "Cobra"},
+        "primary_sources": [],
+    }
     f = tmp_path / "ss1.json"
     f.write_text("{}", encoding="utf-8")
 
@@ -58,7 +62,7 @@ def test_source_section_write_failure_not_counted(monkeypatch, tmp_path):
 
     monkeypatch.setattr(oe, "enrich_one_source_section", _enrich)
     monkeypatch.setattr(oe, "_openserp_recently_searched", lambda d: False)
-    monkeypatch.setattr(oe, "write_json_with_lock", lambda *a, **k: False)
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", lambda *a, **k: False)
 
     result = oe._process_one_source_section(Path(f), data, "http://x", None)
     assert result is False  # failed persist not counted as enriched
@@ -69,7 +73,11 @@ def test_source_section_write_failure_not_counted(monkeypatch, tmp_path):
 
 def test_source_section_write_success_counted(monkeypatch, tmp_path):
     _reset()
-    data = {"operation": {"name": "Market Garden"}, "primary_sources": []}
+    data = {
+        "SourceSectionID": "01HX7YZABCDEFGHJKMNPQRSTVW",
+        "operation": {"name": "Market Garden"},
+        "primary_sources": [],
+    }
     f = tmp_path / "ss2.json"
     f.write_text("{}", encoding="utf-8")
 
@@ -79,7 +87,7 @@ def test_source_section_write_success_counted(monkeypatch, tmp_path):
 
     monkeypatch.setattr(oe, "enrich_one_source_section", _enrich)
     monkeypatch.setattr(oe, "_openserp_recently_searched", lambda d: False)
-    monkeypatch.setattr(oe, "write_json_with_lock", lambda *a, **k: True)
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", lambda *a, **k: True)
 
     result = oe._process_one_source_section(Path(f), data, "http://x", None)
     assert result is True

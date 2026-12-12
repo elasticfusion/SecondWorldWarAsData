@@ -24,7 +24,6 @@ on:
   #     - "requirements-lambda.txt"
   #     - "ecs_entrypoint.py"
   #     - "phase*.py"
-  #     - "import_to_dynamodb.py"
   workflow_dispatch:
     inputs:
       deploy_target:
@@ -65,23 +64,22 @@ jobs:
       image_uri: ${{ steps.push.outputs.image_uri }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a  # v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
         id: ecr-login
-        uses: aws-actions/amazon-ecr-login@v2
-
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47  # v2
       - name: Build image
         run: docker build --no-cache --build-arg GIT_SHA=${{ github.sha }} -t ${{ env.ECR_REPO }}:${{ github.sha }} .
 
       - name: Scan image (Trivy)
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0 (was @master: a moving branch in the credentialed deploy job)
         with:
           image-ref: ${{ env.ECR_REPO }}:${{ github.sha }}
           severity: HIGH,CRITICAL
@@ -93,11 +91,18 @@ jobs:
         env:
           REGISTRY: ${{ steps.ecr-login.outputs.registry }}
         run: |
-          IMAGE_URI="$REGISTRY/${{ env.ECR_REPO }}:${{ github.sha }}"
-          docker tag ${{ env.ECR_REPO }}:${{ github.sha }} "$IMAGE_URI"
+          # the stack gets the image by digest, pinned through the run's unique deploy- tag
+          # (scripts/image_pin.sh, shared with scripts/deploy_all.sh). PREREQUISITE: this role cannot
+          # set the repos' lifecycle policy; scripts/deploy_all.sh must have run once to set it.
+          DEPLOY_TAG="deploy-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA:0:12}"
+          docker tag ${{ env.ECR_REPO }}:${{ github.sha }} "$REGISTRY/${{ env.ECR_REPO }}:$DEPLOY_TAG"
           docker tag ${{ env.ECR_REPO }}:${{ github.sha }} "$REGISTRY/${{ env.ECR_REPO }}:latest"
-          docker push "$IMAGE_URI"
+          docker push "$REGISTRY/${{ env.ECR_REPO }}:$DEPLOY_TAG"
           docker push "$REGISTRY/${{ env.ECR_REPO }}:latest"
+          REGION="$AWS_REGION" ECR_REPO="$REGISTRY"
+          source scripts/image_pin.sh
+          note_built "${{ env.ECR_REPO }}"
+          IMAGE_URI=$(pin_image "${{ env.ECR_REPO }}")
           echo "image_uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
 
   # ─── Build and deploy Lambda code ───
@@ -110,15 +115,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: "3.12"
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a  # v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -154,10 +159,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a  # v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -171,7 +176,15 @@ jobs:
         run: aws s3 sync cloudformation/ "s3://${{ env.TEMPLATE_BUCKET }}/cloudformation/"
 
       - name: Deploy stack
+        env:
+          PIPE: ${{ needs.build-container.outputs.image_uri }}
         run: |
+          # ClamAV is mandatory (AvImageUri has no default): the scanner image in this account's ECR
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          REGION="$AWS_REGION" ECR_REPO="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          DEPLOY_TAG="deploy-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA:0:12}"
+          source scripts/image_pin.sh
+          AV_IMAGE_URI=$(pin_image wwii-clamav)
           aws cloudformation deploy \
             --stack-name "wwii-pipeline-${{ env.ENV_NAME }}" \
             --template-file cloudformation/main.yaml \
@@ -181,5 +194,11 @@ jobs:
               LambdaCodeBucket=${{ env.TEMPLATE_BUCKET }} \
               LambdaCodeKey=lambda/code.zip \
               PipelineImageUri=${{ needs.build-container.outputs.image_uri || '' }} \
+              AvImageUri="$AV_IMAGE_URI" \
             --capabilities CAPABILITY_NAMED_IAM \
             --no-fail-on-empty-changeset
+          # the stack must run the pins; only then are they live-<env> (no lifecycle rule selects it)
+          PINS=("AvImageUri=$AV_IMAGE_URI")
+          [ -n "$PIPE" ] && PINS+=("PipelineImageUri=$PIPE")
+          verify_stack_images "wwii-pipeline-${{ env.ENV_NAME }}" "${PINS[@]}"
+          mark_live "${{ env.ENV_NAME }}" "${PINS[@]#*=}"

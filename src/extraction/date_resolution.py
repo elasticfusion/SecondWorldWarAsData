@@ -27,6 +27,18 @@ import calendar
 import re
 from typing import Optional, Tuple
 
+from src.utils.observe import observe_warn_counted
+
+
+class ImpossibleDate(ValueError):
+    """A stated date that cannot exist (month 0/13, Feb 30). ``reason`` keys the alert."""
+
+    def __init__(self, reason: str, text: str):
+        super().__init__(f"{reason}: {text}")
+        self.reason = reason
+        self.text = text
+
+
 # Northern-hemisphere / European meteorological-ish season bounds (month-day start/end).
 _SEASON_BOUNDS = {
     "spring": ((3, 1), (5, 31)),
@@ -63,6 +75,17 @@ def _last_day(year: int, month: int) -> int:
     return calendar.monthrange(year, month)[1]
 
 
+def _check_month(month: int, text: str) -> None:
+    if not 1 <= month <= 12:
+        raise ImpossibleDate("month_out_of_range", text)
+
+
+def _check_day(year: int, month: int, day: int, text: str) -> None:
+    _check_month(month, text)
+    if not 1 <= day <= _last_day(year, month):
+        raise ImpossibleDate("day_out_of_range", text)
+
+
 def _iso(year: int, month: int, day: int) -> str:
     return f"{year:04d}-{month:02d}-{day:02d}"
 
@@ -72,10 +95,12 @@ def _resolve_exact(date_start: str) -> Optional[Tuple[str, str]]:
     whole year. Returns None if not a plain ISO form."""
     m = _ISO_DAY.match(date_start)
     if m:
+        _check_day(int(m.group(1)), int(m.group(2)), int(m.group(3)), date_start)
         return date_start, date_start
     m = _ISO_MONTH.match(date_start)
     if m:
         y, mo = int(m.group(1)), int(m.group(2))
+        _check_month(mo, date_start)
         return _iso(y, mo, 1), _iso(y, mo, _last_day(y, mo))
     m = _ISO_YEAR.match(date_start)
     if m:
@@ -101,6 +126,7 @@ def _resolve_month_third(prefix: str, rest: str) -> Optional[Tuple[str, str]]:
     m = _ISO_MONTH.match(rest)
     if m:
         y, mo = int(m.group(1)), int(m.group(2))
+        _check_month(mo, rest)
         lo, hi = _MONTH_THIRD[prefix]
         hi = hi or _last_day(y, mo)
         return _iso(y, mo, lo), _iso(y, mo, hi)
@@ -182,13 +208,27 @@ def resolve_date_interval(
         return None, None, "unresolved"
     ds = date_start.strip().lower()
 
-    bounds, method = _resolve_bounds(ds, date_end)
+    try:
+        bounds, method = _resolve_bounds(ds, date_end)
+    except ImpossibleDate as exc:
+        observe_warn_counted(
+            "dates",
+            "impossible_date",
+            key=(exc.reason,),
+            note="the source states a date that cannot exist; the record is kept with its "
+            "original text and no resolved interval. Check the source/OCR for this date",
+            reason=exc.reason,
+            date=exc.text[:40],
+        )
+        return None, None, "unresolved"
 
     if bounds is None:
         return None, None, "unresolved"
 
     earliest = _apply_time(bounds[0], time_start, is_start=True)
-    latest = _apply_time(bounds[1], time_end or time_start, is_start=False)
+    # the end of a range takes ONLY time_end; time_start belongs to the start of the range
+    end_time = time_end or (None if method == "range" else time_start)
+    latest = _apply_time(bounds[1], end_time, is_start=False)
     return earliest, latest, method
 
 

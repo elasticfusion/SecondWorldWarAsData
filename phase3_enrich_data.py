@@ -7,27 +7,35 @@ by searching external sources and merging additional data.
 """
 
 import argparse
-import json
+import logging
 import os
-import re
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from src.extraction.enrich_groups import enrich_all_groups
 from src.extraction.enrich_places import enrich_all_places
 from src.extraction.places import link_parent_place_ids
 from src.extraction.supplemental_advanced import enrich_bibliography
-from src.grok_client import GrokClient
+from src.grok_client import BatchModeCollecting, GrokClient, book_scope
+from src.schemas.entity_registry import PHASE3_COUNTED_ENTITY_DIRS
+from src.utils.batch_pending import Pending
 from src.utils.config import load_config
 from src.utils.logger import setup_logging
-
-import logging
+from src.utils.observe import (
+    observe,
+    observe_anomaly,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
+from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
 
 # Strip C0 controls (\n, \r, etc.) from exception text before it enters a log line or the
 # operator-facing source_stats error — prevents OBSERV log-line forging (repo convention).
-_CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _notify_enrichment_started() -> None:
@@ -40,7 +48,9 @@ def _notify_enrichment_started() -> None:
         topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
         if not topic_arn:
             return
-        region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+        from src.utils.config import get_aws_region
+
+        region = get_aws_region()
         book = os.environ.get("BOOK_NAME", "all")
         boto3.client("sns", region_name=region).publish(
             TopicArn=topic_arn,
@@ -55,21 +65,34 @@ def _update_lock_status(status: str) -> None:
     """Update the Phase 3 lock with current enrichment status (best-effort)."""
     if not os.environ.get("ECS_CONTAINER_METADATA_URI"):
         return  # Local mode — no lock
-    try:
-        import boto3
+    from src.utils.aws_clients import get_dynamo_table
+    from src.utils.phase_lock import PHASE3_SUFFIX, lock_key
+    from src.utils.record_lock import condition_failed
 
-        region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-        table_name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
-        env_name = os.environ.get("ENV_NAME", "dev")
-        table = boto3.resource("dynamodb", region_name=region).Table(table_name)
-        table.update_item(
-            Key={"cache_key": f"lock#{env_name}-wwii-phase3-enrich"},
+    key = lock_key(PHASE3_SUFFIX, os.environ.get("BOOK_NAME", ""))
+    try:
+        # only the lock that exists: an update_item would otherwise CREATE a lock row (with no
+        # ttl) that nobody holds, blocking every later Phase 3 launch
+        get_dynamo_table().update_item(
+            Key={"cache_key": key},
             UpdateExpression="SET #s = :s",
+            ConditionExpression="attribute_exists(cache_key)",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={":s": status},
         )
     except Exception as e:  # noqa: BLE001 - best-effort status, but DON'T go silent
-        logger.warning("Could not update Phase 3 lock status '%s': %s", status, e)
+        if condition_failed(e):
+            logger.info(
+                "Phase 3 lock %s is not held: status '%s' not recorded", key, status
+            )
+            return
+        observe(
+            "phase3",
+            "lock_status_failed",
+            status="warn",
+            err=type(e).__name__,
+            note="the lock row shows a stale step; check DynamoDB access",
+        )
 
 
 # NOTE: people Grokipedia/Wikipedia enrichment MOVED TO PHASE 2 (people.py
@@ -160,6 +183,37 @@ def _enrich_places_and_geocode(
 
     logger.info("[phase3 step 3/6] Geocoding places (coordinates)")
     _update_lock_status("step 3/6: geocoding places")
+    return enriched + _geocode_places(args, grok_client, source_stats, "geocode")
+
+
+def _geocode_late_places(args, grok_client, source_stats) -> int:
+    """Geocode the places created after step 3 (image_place_link creates them), not on the next
+    run. Only places never attempted are sent, so it costs nothing when none were created. Skipped
+    when step 3 had errors or is waiting on a batch: an errored place has no status, so this pass
+    would only retry it (twice the geocoder and Grok calls in an outage); the next run does.
+    """
+    first = source_stats.get("geocode") or {}
+    if first.get("status") != "ok" or first.get("errors"):
+        observe(
+            "geocode",
+            "late_pass_skipped",
+            status="ok",
+            step3_status=first.get("status"),
+            step3_errors=first.get("errors", 0),
+            note="places created after step 3 are geocoded on the next run",
+        )
+        return 0
+    logger.info("[phase3] Geocoding places created after step 3")
+    _update_lock_status("geocoding places created after step 3")
+    return _geocode_places(args, grok_client, source_stats, "geocode_new_places")
+
+
+def _geocode_places(args, grok_client, source_stats, stat: str) -> int:
+    """Geocode the places not yet attempted (Nominatim -> hill -> Grok cascade), stats under
+    ``source_stats[stat]``. Wrapped so it never aborts Phase 3. Returns the count geocoded. A
+    place already geocoded or attempted is skipped (``_already_attempted``), so a later pass
+    costs only the places created since (TODO Group 6: places created after step 2)."""
+    places_dir = args.output_dir / "places"
     try:
         from src.enrichment.hill_geocode import make_hill_geocoder
         from src.enrichment.nominatim_geocode import make_nominatim_geocoder
@@ -199,46 +253,60 @@ def _enrich_places_and_geocode(
         )
         # Q2 coverage observability: canonical machine-parseable rollup + anomalies (geocoder
         # service down = 0-of-N; a high error rate signals a degraded cascade).
-        logger.info(
-            "OBSERV geocode.summary attempted=%d geocoded=%d not_found=%d low_conf=%d errors=%d",
-            geo_report.attempted,
-            geo_report.geocoded,
-            geo_report.not_found,
-            geo_report.low_confidence,
-            geo_report.errors,
+        observe(
+            "geocode",
+            "summary",
+            status="ok",
+            pass_=stat,
+            attempted=geo_report.attempted,
+            geocoded=geo_report.geocoded,
+            not_found=geo_report.not_found,
+            low_conf=geo_report.low_confidence,
+            errors=geo_report.errors,
         )
         if geo_report.attempted > 0 and geo_report.geocoded == 0:
-            logger.warning(
-                "OBSERV geocode.anomaly 0-of-%d geocoded (geocoder cascade unreachable?)",
-                geo_report.attempted,
+            observe_anomaly(
+                "geocode",
+                "zero_geocoded",
+                attempted=geo_report.attempted,
+                geocoded=0,
+                note="every place failed to geocode; the geocoder cascade is likely unreachable. "
+                "Check the geocoder logs, then re-run phase 3 (the places stay un-geocoded)",
             )
         elif geo_report.errors and geo_report.errors >= max(
             1, geo_report.attempted // 2
         ):
-            logger.warning(
-                "OBSERV geocode.anomaly high-error-rate errors=%d of attempted=%d",
-                geo_report.errors,
-                geo_report.attempted,
+            observe_anomaly(
+                "geocode",
+                "high_error_rate",
+                errors=geo_report.errors,
+                attempted=geo_report.attempted,
+                note="at least half the geocoding attempts errored; check the geocoder logs, "
+                "then re-run phase 3 (errored places are retried)",
             )
-        source_stats["geocode"] = {
-            "enriched": geo_report.geocoded,
-            "status": "error" if geo_report.errors else "ok",
+        source_stats[stat] = {
+            "enriched": _stat_enriched(source_stats, stat) + geo_report.geocoded,
+            # per-place errors are RECORD failures: those places stay un-geocoded and are
+            # retried next run, so they do not fail the step (only a raise does, owner
+            # 2026-11-18); the count is shown in the completion summary
+            "status": "ok",
             "attempted": geo_report.attempted,
             "not_found": geo_report.not_found,
             "low_confidence": geo_report.low_confidence,
             "errors": geo_report.errors,
         }
-        return enriched + geo_report.geocoded
+        return geo_report.geocoded
+    except BatchModeCollecting as e:
+        # places were queued for the batch: the step is pending; what WAS geocoded counts
+        done = _stat_enriched(source_stats, stat) + getattr(e, "geocoded", 0)
+        source_stats[stat] = {"enriched": done, "status": "pending"}
+        return getattr(e, "geocoded", 0)
     except Exception as e:  # noqa: BLE001 - geocoding must not abort Phase 3
         logger.error(
             "Geocoding step FAILED (places left un-geocoded): %s", e, exc_info=True
         )
-        source_stats["geocode"] = {
-            "enriched": 0,
-            "status": "error",
-            "error": str(e)[:300],
-        }
-        return enriched
+        source_stats[stat] = _raised_step_stats(e)
+        return 0
 
 
 def _run_document_media_steps(args, config, grok_client, run_step) -> int:
@@ -251,8 +319,8 @@ def _run_document_media_steps(args, config, grok_client, run_step) -> int:
     produced = 0
     # M1: IN-DOCUMENT map links (author-curated maps linked from the narrative, e.g.
     # [Map VIII](maps/*.jpg)) -> Map entities ALWAYS (Phase 2 skips these as images, so not
-    # persisting them would lose them); the paid map-as-source recycle stays behind
-    # external_maps.recycle_in_doc_maps (+ follow_in_doc_links). Fail-safe.
+    # persisting them would lose them); the paid vision read of what each shows (stored on the Map
+    # record) stays behind external_maps.recycle_in_doc_maps. Fail-safe.
     produced += run_step(
         "in_doc_map_links",
         lambda: _ingest_in_doc_map_links(out, grok_client, ext_config),
@@ -263,41 +331,103 @@ def _run_document_media_steps(args, config, grok_client, run_step) -> int:
         "image_map_vision",
         lambda: _resolve_pending_image_map_vision(out, grok_client, config),
     )
+    # D23: what is DRAWN on each relevant, legible map (places, units, lines, areas) as GeoJSON,
+    # linked to places / people_groups / dates. One read per map, never repeated.
+    produced += run_step(
+        "map_features", lambda: _read_map_features(out, grok_client, config)
+    )
     return produced
 
 
-def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
-    """Run the OpenSERP enrichment step-group (people/equipment/groups/places/
-    source-sections + optional external maps + metrics). Returns total enriched."""
-    logger.info("[phase3 step 5/6] OpenSERP enrichment (people + equipment)")
-    _update_lock_status("step 5/6: enriching openserp")
-    try:
-        from src.enrichment.openserp_enrichment import (
-            enrich_equipment_with_openserp,
-            enrich_groups_with_openserp,
-            enrich_people_with_openserp,
-            enrich_places_with_openserp,
-            enrich_source_sections_with_openserp,
-            reset_metrics as _reset_openserp_metrics,
-            write_metrics as _write_openserp_metrics,
-        )
+# D22: this process's OpenSERP fill decision (phase3_enqueue_openserp.decide). Made once per run:
+# the batch rounds of one run repeat the pass and must not fill the queue again.
+_OPENSERP_FILL: dict = {}
 
-        _reset_openserp_metrics()
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - a scaffolding failure must not abort the phase
-        logger.warning(
-            "OBSERV phase3.openserp_skipped reason=%s status=warn "
-            "(import/reset failed — OpenSERP enrichment group skipped)",
-            type(e).__name__,
-        )
-        return 0
-    openserp_url = config.get("external_maps", {}).get(
-        "openserp_url", "http://localhost:7001"
+
+def _fill_book() -> str:
+    """The book this run fills for ("all" for an unscoped run, as the batch rounds name it)."""
+    return os.environ.get("BOOK_NAME") or "all"
+
+
+def _openserp_fill_decision(args, config) -> str:
+    """WAIT while the SQS workers search this book (the OpenSERP entity steps are skipped and
+    the run hands off), else RUN. Only a batch run hands its searches to the workers."""
+    from phase3_enqueue_openserp import RUN, decide
+
+    if "decision" not in _OPENSERP_FILL:
+        decision = RUN
+        if getattr(args, "batch", False):
+            book = _fill_book()
+            run = os.environ.get("ECS_TASK_ID") or f"local-{os.getpid()}"
+            try:
+                decision = decide(args.output_dir, book, run, config, args.max_items)
+            except Exception as e:  # noqa: BLE001 - the steps search by themselves
+                observe(
+                    "phase3",
+                    "openserp_fill_unavailable",
+                    status="warn",
+                    err=type(e).__name__,
+                    note=(
+                        "Phase 3 sends its OpenSERP searches itself (slower). Check "
+                        "the task's DynamoDB/SQS access"
+                    ),
+                )
+        _OPENSERP_FILL["decision"] = decision
+    return _OPENSERP_FILL["decision"]
+
+
+def _openserp_waits_for_workers() -> bool:
+    from phase3_enqueue_openserp import WAIT
+
+    return _OPENSERP_FILL.get("decision") == WAIT
+
+
+def _close_openserp_fill(config) -> None:
+    """The run finished on a drained (or taken-over stale) fill: it is used up (the next run fills
+    again). Any other run leaves the fill alone."""
+    from phase3_enqueue_openserp import USED, close
+
+    if _OPENSERP_FILL.get("decision") == USED:
+        close(_fill_book(), config)
+
+
+def _hand_off_to_workers(args, config, enriched: int, source_stats: dict):
+    """At the end of a run's rounds: ``HANDED_OFF_EXIT`` with ``pending_drain`` in the results
+    while the SQS workers search this book (the autoscaler launches it again when the queue is
+    empty, and that run's OpenSERP steps read the answers from the cache); else None, and the
+    book's used fill is closed."""
+    if not _openserp_waits_for_workers():
+        _close_openserp_fill(config)
+        return None
+    from src.utils.batch_rounds import HANDED_OFF_EXIT
+
+    observe(
+        "phase3",
+        "handed_to_openserp_workers",
+        status="ok",
+        book=_fill_book(),
+        errored=(",".join(_sources_with(source_stats, "error")) or "-"),
+        pending=(",".join(_sources_with(source_stats, "pending")) or "-"),
+        note=(
+            "the run resumes when the workers have searched; these steps run again "
+            "then"
+        ),
     )
+    _results_note(args, enriched, source_stats, pending_drain=_fill_book())
+    return HANDED_OFF_EXIT
+
+
+def _run_openserp_entity_steps(args, grok_client, run_step, openserp_url) -> int:
+    from src.enrichment.openserp_enrichment import (
+        enrich_equipment_with_openserp,
+        enrich_groups_with_openserp,
+        enrich_people_with_openserp,
+        enrich_places_with_openserp,
+        enrich_source_sections_with_openserp,
+    )
+
     out = args.output_dir
-    enriched = 0
-    enriched += run_step(
+    enriched = run_step(
         "openserp_people",
         lambda: enrich_people_with_openserp(
             out / "people", openserp_url, grok_client, args.max_items
@@ -327,27 +457,103 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
             out, openserp_url, grok_client, args.max_items
         ),
     )
-    # External maps via live web search — MOVED FROM PHASE 2 so OpenSERP/NAT come up
-    # exactly once (here). Imports map images for places via OpenSERP; the LOCAL
-    # external_maps.yaml corpus import stays in Phase 2.
-    ext_config = config.get("external_maps", {})
-    if ext_config.get("enabled", False):
-        from src.extraction.openserp_maps import import_openserp_maps
+    return enriched
 
-        enriched += run_step(
-            "openserp_external_maps",
-            lambda: import_openserp_maps(
-                places_dir=out / "places",
-                output_dir=out / "external_maps",
-                grok_client=grok_client,
-                max_places=ext_config.get("max_places") or args.max_items,
-                search_limit=ext_config.get("search_limit", 50),
-                openserp_url=openserp_url,
-                page_timeout=ext_config.get("page_download_timeout", 10),
-                image_timeout=ext_config.get("image_download_timeout", 30),
-                image_storage_path=ext_config.get("image_storage_path"),
-            ),
+
+def _run_openserp_map_steps(args, config, grok_client, run_step, openserp_url) -> int:
+    """External maps via live web search - MOVED FROM PHASE 2 so OpenSERP/NAT come up exactly
+    once (here). Imports map images for places via OpenSERP; the LOCAL external_maps.yaml corpus
+    import stays in Phase 2."""
+    ext_config = config.get("external_maps", {})
+    if not ext_config.get("enabled", False):
+        return 0
+    from src.extraction import map_finds
+    from src.extraction.openserp_maps import import_openserp_maps
+
+    out = args.output_dir
+    # D17: the map finds a person approved become map records (before new ones are searched)
+    enriched = run_step(
+        "approved_external_maps",
+        lambda: map_finds.apply_approved(out / "external_maps", ext_config),
+    )
+    enriched += run_step(
+        "openserp_external_maps",
+        lambda: import_openserp_maps(
+            places_dir=out / "places",
+            output_dir=out / "external_maps",
+            grok_client=grok_client,
+            max_places=ext_config.get("max_places") or args.max_items,
+            search_limit=ext_config.get("search_limit", 50),
+            openserp_url=openserp_url,
+            page_timeout=ext_config.get("page_download_timeout", 10),
+            image_timeout=ext_config.get("image_download_timeout", 30),
+            image_storage_path=ext_config.get("image_storage_path"),
+            trusted_hosts=map_finds.trusted_hosts(ext_config),
+        ),
+    )
+    return enriched
+
+
+def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
+    """Run the OpenSERP enrichment step-group (people/equipment/groups/places/
+    source-sections + optional external maps + metrics): web search only. Returns total
+    enriched. While the SQS workers search this book (D22) the entity steps wait for them.
+    """
+    logger.info("[phase3 step 5/6] OpenSERP enrichment (people + equipment)")
+    _update_lock_status("step 5/6: enriching openserp")
+    try:
+        from src.enrichment.openserp_enrichment import (
+            reset_metrics as _reset_openserp_metrics,
         )
+        from src.enrichment.openserp_enrichment import (
+            write_metrics as _write_openserp_metrics,
+        )
+
+        _reset_openserp_metrics()
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - a scaffolding failure must not abort the phase
+        observe_warn(
+            "phase3",
+            "openserp_skipped",
+            reason=type(e).__name__,
+            note="import/reset failed, OpenSERP enrichment group skipped; fix the import error",
+        )
+        return 0
+    openserp_url = config.get("external_maps", {}).get(
+        "openserp_url", "http://localhost:7001"
+    )
+    _openserp_fill_decision(args, config)
+    if _openserp_waits_for_workers():
+        # the whole group runs in the resumed run (the map steps too: one OpenSERP pass); the
+        # metrics are written by the run that searches
+        logger.info("[phase3] OpenSERP steps wait for the SQS workers")
+        return 0
+    enriched = _run_openserp_entity_steps(args, grok_client, run_step, openserp_url)
+    enriched += _run_openserp_map_steps(
+        args, config, grok_client, run_step, openserp_url
+    )
+    # Durable OpenSERP effectiveness/health metrics -> output/metrics/openserp_metrics.json
+    try:
+        _write_openserp_metrics(args.output_dir)
+    except Exception as e:  # noqa: BLE001 - metrics write must not abort the phase
+        observe(
+            "phase3",
+            "openserp_metrics_write_failed",
+            status="warn",
+            reason=type(e).__name__,
+        )
+    return enriched
+
+
+def _run_document_link_steps(args, config, grok_client, run_step) -> int:
+    """Steps that work on the book's own documents and records, NOT web search: they run whether
+    or not OpenSERP is on or reachable (task 1.4; they used to sit inside the OpenSERP group, so
+    `use_openserp: false` or a failed OpenSERP import silently skipped them and the
+    SourceSectionID stamp). Each keeps its own config gate. Returns the count produced.
+    """
+    out = args.output_dir
+    enriched = 0
     # M3: link document photos to the PersonIDs they depict (caption-driven). Independent of the
     # maps feature; runs after people are written. Gated by images.link_people (default on).
     if config.get("images", {}).get("link_people", True):
@@ -369,9 +575,8 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
             "image_place_link",
             lambda: _link_images_to_places(out, grok_client),
         )
-    # M8: recognize links to OTHER in-corpus ibiblio volumes -> mark internal corpus-graph edges
-    # (ULID-attributed) + QUEUE a not-yet-ingested cited document as another batch. Gated by
-    # links.intra_corpus (default on).
+    # M8: index the links to OTHER ibiblio volumes (ULID-attributed citations + the list of cited
+    # volumes to ingest; nothing fetched or uploaded). Gated by links.intra_corpus (default on).
     if config.get("links", {}).get("intra_corpus", True):
         enriched += run_step(
             "intra_corpus_links",
@@ -384,15 +589,26 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
         "event_provenance_stamp",
         lambda: _stamp_event_provenance(out),
     )
-    # Durable OpenSERP effectiveness/health metrics -> output/metrics/openserp_metrics.json
-    try:
-        _write_openserp_metrics(out)
-    except Exception as e:  # noqa: BLE001 - metrics write must not abort the phase
-        logger.warning(
-            "OBSERV phase3.openserp_metrics_write_failed reason=%s status=warn",
-            type(e).__name__,
-        )
     return enriched
+
+
+def _label_sources(out) -> int:
+    """D8/D9 sourcing labels on the bibliography records (src/extraction/source_label_step).
+    Returns 0: labelling is not enrichment (its OBSERV line counts what changed)."""
+    from src.extraction.source_label_step import label_bibliography
+    from src.extraction.sub_event_links import scope_book
+
+    label_bibliography(out, scope_book())
+    return 0
+
+
+def _link_sub_events(out) -> int:
+    """D38 sub-event entity links (src/extraction/sub_event_links). Returns 0: re-linking is not
+    enrichment (the step's own OBSERV line counts the event files changed)."""
+    from src.extraction.sub_event_links import link_sub_events, scope_book
+
+    link_sub_events(out, scope_book())
+    return 0
 
 
 def _stamp_event_provenance(out) -> int:
@@ -402,39 +618,49 @@ def _stamp_event_provenance(out) -> int:
     return stamp_event_source_sections(out)
 
 
-def _load_parsed_docs(out) -> list:
+def _load_parsed_docs(out, unreadable_books=None) -> list:
     """Load all parsed.json docs under out/content (shared by the M1 map-link + M3 image-person
-    steps). Fail-safe: returns [] on any error."""
-    import json
+    steps). ``unreadable_books``: a set that receives the book (``content/<book>/``) of each parsed
+    file that could not be read. Fail-safe: returns [] on any error."""
     import logging
 
     log = logging.getLogger(__name__)
     docs = []
     unreadable = 0
     try:
+        from src.utils.entity_records import load_record
+
         for pf in (out / "content").rglob("*-parsed.json"):
-            try:
-                docs.append(json.loads(pf.read_text(encoding="utf-8")))
-            except (
-                Exception
-            ) as exc:  # noqa: BLE001 - a corrupt parsed doc is a loss, not silent
+            # a corrupt parsed doc is alerted and holds the book (entity_records.load_record)
+            doc = load_record(pf, "parsed_docs")
+            if isinstance(doc, dict):
+                # the parsed file's chapter key and book folder, as Phase 2 names bibliography
+                # mentions by them (phase2_extract: pf.name / pf.parent.name)
+                doc["_parsed_chapter"] = pf.name[: -len("-parsed.json")]
+                doc["_parsed_book"] = pf.parent.name
+            if doc is None:
                 unreadable += 1
-                log.warning(
-                    "OBSERV phase3.parsed_doc_unreadable file=%s err=%s status=warn",
-                    pf.name,
-                    type(exc).__name__,
-                )
+                if unreadable_books is not None:
+                    rel = pf.relative_to(out / "content").parts
+                    unreadable_books.add(rel[0] if len(rel) > 1 else "")
+            else:
+                docs.append(doc)
     except Exception as exc:  # noqa: BLE001
-        log.warning(
-            "OBSERV phase3.parsed_docs_scan_failed err=%s status=error",
-            type(exc).__name__,
+        observe_error(
+            "phase3",
+            "parsed_docs_scan_failed",
+            err=type(exc).__name__,
+            note="the parsed-docs scan raised, so the map-link and image-person steps run on no "
+            "documents; fix the error named in err and re-run phase 3",
         )
         return []
     if unreadable:
-        log.warning(
-            "OBSERV phase3.parsed_docs_load loaded=%d unreadable=%d status=warn",
-            len(docs),
-            unreadable,
+        observe(
+            "phase3",
+            "parsed_docs_load",
+            status="warn",
+            loaded=len(docs),
+            unreadable=unreadable,
         )
     if not docs:
         _warn_no_parsed_docs(out)
@@ -470,11 +696,14 @@ def _link_images_to_people(out, grok_client) -> int:
     if not docs:
         return 0
     summary = link_images_to_people(docs, out / "people", grok_client=grok_client)
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=image_person_link images=%d linked=%d skipped=%d status=ok",
-        summary.get("images", 0),
-        summary.get("linked", 0),
-        summary.get("skipped", 0),
+    observe(
+        "phase3",
+        "step",
+        status="ok",
+        name="image_person_link",
+        images=summary.get("images", 0),
+        linked=summary.get("linked", 0),
+        skipped=summary.get("skipped", 0),
     )
     return int(summary.get("linked", 0))
 
@@ -502,13 +731,25 @@ def _review_external_links(out, grok_client) -> int:
     if not docs:
         return 0
     book_to_section = _book_section_index(out)  # CRITICAL: ULID attribution per doc
-    totals = {"links": 0, "enqueued": 0, "dropped": 0, "anchors": 0}
+    totals = {
+        "links": 0,
+        "enqueued": 0,
+        "dropped": 0,
+        "undecided": 0,
+        "failed": 0,
+        "anchors": 0,
+        "in_corpus": 0,
+    }
+    pending = (
+        Pending()
+    )  # batch rounds: every doc queues its links' requests, one raise at the end
     for doc in docs:
         if not isinstance(doc, dict):
             continue
         base = doc.get("_source_url", "") or ""
         book = str(doc.get("book", ""))
-        s = enqueue_doc_links(
+        s = pending.call(
+            enqueue_doc_links,
             _doc_link_content(doc),
             base,
             book,
@@ -516,15 +757,21 @@ def _review_external_links(out, grok_client) -> int:
             source_section_id=book_to_section.get(book.strip().lower(), ""),
         )
         for k in totals:
-            totals[k] += int(s.get(k, 0))
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=link_asset_review links=%d enqueued=%d dropped=%d anchors=%d "
-        "status=ok",
-        totals["links"],
-        totals["enqueued"],
-        totals["dropped"],
-        totals["anchors"],
+            totals[k] += int((s or {}).get(k, 0))
+    observe(
+        "phase3",
+        "step",
+        status=("warn" if totals["failed"] else "ok"),
+        name="link_asset_review",
+        links=totals["links"],
+        enqueued=totals["enqueued"],
+        dropped=totals["dropped"],
+        undecided=totals["undecided"],
+        failed=totals["failed"],
+        anchors=totals["anchors"],
+        in_corpus=totals["in_corpus"],
     )
+    pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return totals["enqueued"]
 
 
@@ -537,58 +784,187 @@ def _link_images_to_places(out, grok_client) -> int:
     if not docs:
         return 0
     summary = link_images_to_places(docs, out / "places", grok_client=grok_client)
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=image_place_link terrain=%d linked=%d created=%d skipped=%d "
-        "status=ok",
-        summary.get("terrain", 0),
-        summary.get("linked", 0),
-        summary.get("created", 0),
-        summary.get("skipped", 0),
+    observe(
+        "phase3",
+        "step",
+        status="ok",
+        name="image_place_link",
+        terrain=summary.get("terrain", 0),
+        linked=summary.get("linked", 0),
+        created=summary.get("created", 0),
+        skipped=summary.get("skipped", 0),
     )
     return int(summary.get("linked", 0))
 
 
 def _process_intra_corpus_links(out) -> int:
-    """M8: recognize links to OTHER in-corpus ibiblio volumes, record internal corpus-graph edges
-    (ULID-attributed), and queue a not-yet-ingested cited document as another batch. Returns the
-    count of documents queued. Fail-safe."""
-    from src.extraction.intra_corpus import (
-        _corpus_volumes_present,
-        process_doc_links,
-    )
+    """M8: index the links to OTHER ibiblio volumes (src/extraction/corpus_links): per book, the
+    volume it is and every volume it cites (ULID-attributed, with chapter and page), then the
+    ingestion list of cited volumes not yet in the corpus. Nothing is fetched or uploaded (owner
+    2026-11-24). Returns the number of books indexed. Fail-safe."""
+    from src.extraction import corpus_links
+    from src.extraction.intra_corpus import _corpus_volumes_present
 
-    docs = _load_parsed_docs(out)
+    unreadable: set = set()
+    docs = _load_parsed_docs(out, unreadable)
     if not docs:
         return 0
-    book_to_section = _book_section_index(out)
-    corpus_volumes = _corpus_volumes_present(out)
-    queued: set = set()
-    totals = {"edges": 0, "anchors": 0, "queued": 0, "skipped": 0}
+    books, totals = _citations_by_book(docs, _book_section_index(out))
+    for book in unreadable & set(books):
+        books[book][
+            "error"
+        ] = True  # a chapter is missing: do not rewrite from the rest
+    indexed = sum(
+        _index_book(corpus_links, book, entry) for book, entry in books.items()
+    )
+    present = _corpus_volumes_present(out)
+    pending = None
+    if present is not None:
+        links: list = []
+        listing = corpus_links.build_ingest_list(present, links)
+        from src.extraction.bibliography_corpus import mark_held
+
+        # the cited records whose work we hold say so; a stale mark is cleared only after a full
+        # read
+        mark_held(out, links, clear_stale=not listing.get("partial"))
+        pending = listing["pending"]
+    # present None: the volume scan failed (intra_corpus.volumes_scan_failed already alerted);
+    # held volumes are unknown, so no ingest list or held mark is written this run
+    observe(
+        "phase3",
+        "step",
+        status="ok" if present is not None else "warn",
+        name="intra_corpus_links",
+        books=indexed,
+        edges=totals["edges"],
+        anchors=totals["anchors"],
+        cited=totals["cited"],
+        volumes_pending=pending,
+        note=(
+            ""
+            if present is not None
+            else "volume scan failed (see intra_corpus.volumes_scan_failed): the ingest list "
+            "and held marks were skipped; they are rebuilt on the next Phase 3 run"
+        ),
+    )
+    return indexed
+
+
+def _citations_by_book(docs, book_to_section) -> tuple:
+    """Each parsed document's cross-volume edges, grouped by book: (books, totals)."""
+    books: dict = {}  # book -> {"source_url", "chapters", "error"}
+    totals = {"edges": 0, "anchors": 0, "cited": 0}
     for doc in docs:
         if not isinstance(doc, dict):
             continue
-        s = process_doc_links(
-            _doc_link_content(doc),
-            doc.get("_source_url", "") or "",
-            str(doc.get("book", "")),
-            out=out,
-            book_to_section=book_to_section,
-            corpus_volumes=corpus_volumes,
-            queued=queued,
+        book = str(doc.get("book", ""))
+        source_url = doc.get("_source_url", "") or ""
+        s = _doc_citation_edges(doc, source_url, book, book_to_section)
+        entry = books.setdefault(
+            book, {"source_url": source_url, "chapters": [], "error": False, "info": {}}
         )
-        totals["edges"] += len(s.get("edges", []))
+        entry["source_url"] = entry["source_url"] or source_url
+        for key in ("edition", "copyright_date", "source_key", "source_format"):
+            entry["info"][key] = entry["info"].get(key) or doc.get(
+                key
+            )  # the book's own meta
+        entry["chapters"].append(
+            {
+                "chapter": doc.get("chapter_number"),  # Phase 1's id (chapterN[a-z])
+                "chapter_title": doc.get("chapter_title"),
+                **_page_range(doc),
+                "edges": s["edges"],
+            }
+        )
+        entry["error"] = entry["error"] or bool(s.get("error"))
+        totals["edges"] += len(s["edges"])
         totals["anchors"] += int(s.get("anchors", 0))
-        totals["queued"] += int(s.get("queued", 0))
-        totals["skipped"] += int(s.get("skipped", 0))
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=intra_corpus_links edges=%d anchors=%d queued=%d skipped=%d "
-        "status=ok",
-        totals["edges"],
-        totals["anchors"],
-        totals["queued"],
-        totals["skipped"],
+        totals["cited"] += int(s.get("cited", 0))
+    return books, totals
+
+
+def _page_range(doc) -> dict:
+    """The printed pages a parsed document spans (its paragraphs' page numbers)."""
+    pages = [
+        n
+        for p in doc.get("paragraphs") or []
+        if isinstance(p, dict)
+        for n in (p.get("page_number"), p.get("page_end"))
+        if isinstance(n, int) and not isinstance(n, bool)
+    ]
+    return {"first_page": min(pages), "last_page": max(pages)} if pages else {}
+
+
+def _doc_citation_edges(doc, source_url: str, book: str, book_to_section) -> dict:
+    """The document's corpus-graph edges: from its paragraphs, and from each note's own text
+    tagged with the note's number (``reference_number``) and the parsed chapter, so a citation
+    can be matched to the bibliography record Phase 2 made from that note."""
+    from src.extraction.intra_corpus import process_doc_links
+
+    body = "\n".join(
+        p.get("text", "") for p in doc.get("paragraphs") or [] if isinstance(p, dict)
     )
-    return totals["queued"]
+    out = process_doc_links(body, source_url, book, book_to_section=book_to_section)
+    # Phase 1 keeps every note of a narrative chapter in ``footnotes`` (with its ``kind``); a
+    # chapter that is ONLY notes is written to its own *-endnotes.json, not read here (TODO)
+    for fn in doc.get("footnotes") or []:
+        if isinstance(fn, dict) and fn.get("text"):
+            s = _note_edges(fn, doc, source_url, book, book_to_section)
+            out["edges"] += s["edges"]
+            for k in ("anchors", "cited"):
+                out[k] += s[k]
+            out["error"] = out["error"] or s["error"]
+    return out
+
+
+def _note_edges(fn, doc, source_url: str, book: str, book_to_section) -> dict:
+    """One note's edges. A note citing several works is split exactly as Phase 2 splits it into
+    bibliography records (``bibliography._expand_multidoc_notes``: ``3``, ``3b`` ...), and each
+    part's links carry that part's number, so a link is matched to the record of the work it is
+    in. Each edge also carries the parsed chapter and book folder Phase 2 names mentions by.
+    """
+    from src.extraction.bibliography import _expand_multidoc_notes
+    from src.extraction.intra_corpus import process_doc_links
+
+    out = {"edges": [], "anchors": 0, "cited": 0, "error": False}
+    for part in _expand_multidoc_notes(
+        [{"number": fn.get("number"), "text": fn["text"]}]
+    ):
+        s = process_doc_links(
+            part["text"], source_url, book, book_to_section=book_to_section, quiet=True
+        )
+        for e in s["edges"]:
+            e["reference_number"] = str(part.get("number", "")) or None
+            e["parsed_chapter"] = doc.get("_parsed_chapter")
+            e["parsed_book"] = doc.get("_parsed_book")
+        out["edges"] += s["edges"]
+        out["anchors"] += s["anchors"]
+        out["cited"] += s["cited"]
+        out["error"] = out["error"] or s["error"]
+    return out
+
+
+def _index_book(corpus_links, book: str, entry: dict) -> int:
+    """Record one book's citations (1), or skip it (0): no name, or a document whose links could
+    not be read - rewriting now would drop them, so its last complete index stays."""
+    if not book:
+        return 0
+    if entry["error"]:
+        observe_warn(
+            "corpus_links",
+            "book_skipped",
+            book=book[:80],
+            note=(
+                "a document's links could not be read, so this book's citation index is not "
+                "rewritten this run; see the OBSERV intra_corpus.error line and fix the "
+                "parsed document"
+            ),
+        )
+        return 0
+    corpus_links.record_book(
+        book, entry["source_url"], entry["chapters"], entry["info"]
+    )
+    return 1
 
 
 def _book_section_index(out):
@@ -597,7 +973,15 @@ def _book_section_index(out):
         from src.extraction.image_place_link import _build_book_section_index
 
         return _build_book_section_index(out)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        observe_warn_counted(
+            "phase3",
+            "book_section_index_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="the book's SourceSectionID index could not be built, so images/maps linked "
+            "this run carry no origin_SourceSectionID; fix the error and re-run the step",
+        )
         return {}
 
 
@@ -612,47 +996,72 @@ def _recycle_in_doc_maps(ext_config) -> bool:
 
 
 def _ingest_in_doc_map_links(out, grok_client, ext_config) -> int:
-    """Persist parsed docs' maps[] (in-document map links) as Map entities — ALWAYS — and, only when
-    external_maps.recycle_in_doc_maps, also recycle each as a map-as-source (a paid Grok place-relevance vision
-    call + re-ingestion per map; unchanged cost gate). Returns the count recycled. Fail-safe.
+    """Persist parsed docs' maps[] (in-document map links) as Map entities - ALWAYS - and, only when
+    external_maps.recycle_in_doc_maps, read each map not read yet with Grok vision and store what it
+    shows on its Map record (src/extraction/map_link_source.read_in_doc_maps; one paid vision call
+    per map, never repeated). Returns the number of maps read. Fail-safe.
     """
-    from src.extraction.map_link_source import ingest_in_doc_map_links
+    from src.extraction.map_link_source import persist_map_entities, read_in_doc_maps
 
     docs = _load_parsed_docs(out)
     if not docs:
         return 0
     summary: dict = {}
-    recycle = _recycle_in_doc_maps(ext_config)
-    if recycle:
-        summary = ingest_in_doc_map_links(
-            docs,
-            grok_client,
-            image_timeout=ext_config.get("image_download_timeout", 30),
-            allowed_hosts=tuple(ext_config.get("allowed_hosts") or ()),
-            max_per_doc=int(ext_config.get("max_recycled_per_doc", 50)),
-        )
-    # Step 5a: persist Map ENTITIES (URL-keyed, cross-chapter footprint accumulation) alongside the
-    # map-as-source recycle above. Reuses find_or_create_map_by_url (dedup + append across chapters).
-    from src.extraction.map_link_source import persist_map_entities
-
-    persist_map_entities(
+    read = _recycle_in_doc_maps(ext_config)
+    pending = Pending()  # batch rounds: both calls queue their own requests
+    # Step 5a FIRST: the Map records (URL-keyed, cross-chapter footprint), so vision has a record
+    # to store its answer on
+    pending.call(
+        persist_map_entities,
         docs,
         out / "maps",
         download=ext_config.get("download", True),
         output_root=out,
         grok_client=grok_client,
     )
-    logging.getLogger("root").info(
-        "OBSERV phase3.step name=in_doc_map_links docs=%d recycle=%s links=%d recycled=%d "
-        "deduped=%d skipped=%d status=ok",
-        len(docs),
-        ("on" if recycle else "off(external_maps.recycle_in_doc_maps=false)"),
-        summary.get("links", 0),
-        summary.get("recycled", 0),
-        summary.get("deduped", 0),
-        summary.get("skipped", 0),
+    if read:
+        summary = (
+            pending.call(
+                read_in_doc_maps,
+                docs,
+                grok_client,
+                out / "maps",
+                image_timeout=ext_config.get("image_download_timeout", 30),
+                allowed_hosts=tuple(ext_config.get("allowed_hosts") or ()),
+                max_per_doc=int(ext_config.get("max_recycled_per_doc", 50)),
+            )
+            or {}
+        )
+    observe(
+        "phase3",
+        "step",
+        status="ok",
+        name="in_doc_map_links",
+        docs=len(docs),
+        vision=("on" if read else "off(external_maps.recycle_in_doc_maps=false)"),
+        links=summary.get("links", 0),
+        read=summary.get("read", 0),
+        depicted=summary.get("depicted", 0),
+        already=summary.get("already", 0),
+        skipped=summary.get("skipped", 0),
     )
-    return int(summary.get("recycled", 0))
+    pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
+    return int(summary.get("read", 0))
+
+
+def _recheck_finds(config) -> int:
+    """Re-check approved finds by checksum (src/enrichment/find_recheck). Returns finds checked."""
+    from src.enrichment.find_recheck import run
+
+    return run(config)
+
+
+def _drop_infected_photos(out) -> int:
+    """Photos ClamAV found infected (the drain deleted the file) leave their records
+    (src/enrichment/web_photos.drop_infected_photos). Returns photos removed."""
+    from src.enrichment.web_photos import drop_infected_photos
+
+    return drop_infected_photos(out)
 
 
 def _resolve_equipment_images(out, grok_client, config) -> int:
@@ -665,6 +1074,21 @@ def _resolve_equipment_images(out, grok_client, config) -> int:
         images_per_record=int(config.get("equipment", {}).get("images_per_record", 3)),
     )
     return int(counts.get("verified", 0))
+
+
+def _read_map_features(out, grok_client, config) -> int:
+    """Read the interior of the maps that need it (src/extraction/map_features). Returns the maps
+    read."""
+    from src.extraction.map_features import read_pending_maps
+
+    return int(read_pending_maps(out, grok_client, config).get("read", 0))
+
+
+def _fill_map_feature_coordinates(out) -> int:
+    """Rebuild each map's geometry from the places' coordinates (after the geocoder has run)."""
+    from src.extraction.map_feature_links import fill_coordinates
+
+    return fill_coordinates(out)
 
 
 def _resolve_pending_image_map_vision(out, grok_client, config) -> int:
@@ -687,6 +1111,7 @@ def _bibliography_resolve_config(config: dict) -> dict:
         "search_gutenberg": supplemental.get("search_gutenberg", True),
         "search_archive_org": supplemental.get("search_archive_org", True),
         "llm_search": supplemental.get("llm_search", True),
+        "search_open_library": supplemental.get("search_open_library", True),
         "use_openserp": supplemental.get("use_openserp", False),
         "openserp_url": config.get("external_maps", {}).get(
             "openserp_url", "http://localhost:7001"
@@ -694,166 +1119,25 @@ def _bibliography_resolve_config(config: dict) -> dict:
     }
 
 
-def _run_batch_rerun(args, config, grok_client) -> int:
-    """Re-run the batch-cached enrichers after a batch submission completes. Each enricher is
-    wrapped per-source fail-safe (mirroring main()'s _run_step) so one raising enricher can neither
-    abort the re-run nor the phase teardown. People enrichment moved to Phase 2 (not re-run here).
-    Returns the count enriched in this re-run pass."""
-    if args.people_only:
-        return 0
+def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) -> int:
+    """One pass over every Phase 3 step, in order. Returns the items enriched in this pass.
 
-    def _step(name: str, fn) -> int:
-        try:
-            n = fn()
-            logger.info(
-                "OBSERV phase3.batch_step name=%s enriched=%d status=ok", name, n
-            )
-            return n
-        except (
-            Exception
-        ) as e:  # noqa: BLE001 - a failing batch step must not abort the re-run
-            logger.error(
-                "OBSERV phase3.batch_step name=%s enriched=0 status=error error=%s",
-                name,
-                str(e)[:120],
-            )
-            return 0
-
-    groups_dir = args.output_dir / "people_groups"
-    places_dir = args.output_dir / "places"
-    bib_dir = args.output_dir / "bibliography"
-    supplemental_config = config.get("supplemental_material", {})
-    total = 0
-    total += _step(
-        "people_groups",
-        lambda: enrich_groups_data(groups_dir, grok_client, max_items=args.max_items),
-    )
-    total += _step(
-        "places",
-        lambda: enrich_all_places(places_dir, grok_client, max_places=args.max_items),
-    )
-    _step("link_parent_place_ids", lambda: link_parent_place_ids(places_dir) or 0)
-    total += _step(
-        "bibliography",
-        lambda: enrich_bibliography(bib_dir, supplemental_config, grok_client),
-    )
-
-    from src.enrichment.bibliography_resolver import resolve_bibliography_dir
-
-    resolve_config = _bibliography_resolve_config(config)
-    total += _step(
-        "bibliography_resolve",
-        lambda: resolve_bibliography_dir(
-            bib_dir, grok_client, resolve_config, max_items=args.max_items
-        ).get("resolved", 0),
-    )
-    # Equipment scope decisions queued on the collect pass (legacy records with no identity_scope)
-    # are now cached: decide them and vision-check their images.
-    total += _step(
-        "equipment_images",
-        lambda: _resolve_equipment_images(args.output_dir, grok_client, config),
-    )
-    return total
-
-
-def main():
-    """Main entry point."""
-    args = _parse_phase3_args()
-
-    # Load config for logging settings
-    base_dir = Path(__file__).parent
-    config = load_config(base_dir / "config.yaml")
-    log_config = config.get("logging", {})
-
-    # Setup logging with file output
-    logger = setup_logging(
-        level=args.log_level,
-        log_file=log_config.get("file"),
-        console=log_config.get("console", True),
-    )
-
-    if not args.output_dir.exists():
-        logger.error(f"Output directory not found: {args.output_dir}")
-        return 1
-
-    logger.info("Phase 3: starting enrichment (%s)", args.output_dir)
-
-    # NOTE: Phase 3 is intentionally a WHOLE-CORPUS, run-until-done job — it
-    # geocodes every place, fetches weather for every event, resolves every
-    # citation/archive reference, etc. Unlike Phase 2 (which is scoped to one book
-    # and must not silently fan out to the whole corpus), Phase 3 enriching the
-    # entire corpus is the entire point, so there is NO scoped-intent to protect and
-    # NO corpus-size ceiling here. Its safety against runaway cost is structural:
-    # it processes per entity type with an optional --max-items cap and SKIPS
-    # already-enriched records (idempotent + resumable), so re-runs converge and a
-    # partial run simply resumes. (A size tripwire here aborted every legitimate
-    # single-book run, since one book easily exceeds 50 total entity records.)
-
-    from src.utils.validation_stats import reset_stats as _reset_val_stats
-
-    _reset_val_stats()
-
-    # Notify: enrichment is starting (downloads complete, real work beginning)
-    _notify_enrichment_started()
-
-    if args.max_items:
-        logger.info(f"Limiting to {args.max_items} items per entity type")
-    if args.no_references:
-        logger.info("Reference following disabled")
-
-    # Initialize Grok client
-    grok_client = GrokClient(args.cache_dir, batch_mode=args.batch)
-    if args.batch:
-        logger.info(
-            "Batch mode enabled — collecting requests for xAI Batch API (50%% off)"
-        )
-
+    Under ``--batch`` a pass QUEUES what it cannot answer from the cache (``BatchModeCollecting``,
+    a step then leaves that record unstamped) and the rounds loop (``_run_batch_rounds``) repeats
+    the pass until nothing is queued: every step is stamp-driven, so a repeat only does what is
+    left."""
     total_enriched = 0
-    max_workers = config.get("concurrency", {}).get("max_enrichment_workers", 6)
-
-    # C3: per-source enrichment stats so "complete" reflects partial success +
-    # previously-swallowed failures surface to the operator (via .phase_results.json
-    # -> completion notification -> email + Slack). C2: a source that throws is
-    # LOGGED + recorded as errored, never silently swallowed and never aborts the
-    # rest of Phase 3.
-    source_stats: dict = {}
 
     def _run_step(name: str, fn) -> int:
-        """Run one enrichment source; record enriched/status/error. Returns the
-        enriched count (0 on error). Never raises — a failed source is captured,
-        logged, and surfaced, not swallowed. Emits OBSERV phase3.step per source so the
-        whole Phase-3 hand-off (N enriched / status / error) is visible in one query."""
-        try:
-            result = fn()
-            count = (
-                result
-                if isinstance(result, int)
-                else getattr(result, "geocoded", 0) or 0
-            )
-            source_stats[name] = {"enriched": count, "status": "ok"}
-            try:
-                logger.info(
-                    "OBSERV phase3.step name=%s enriched=%d status=ok", name, count
-                )
-            except Exception:  # noqa: BLE001 - observability never breaks the step
-                pass
-            return count
-        except Exception as e:  # noqa: BLE001 - capture + surface, don't abort Phase 3
-            logger.error("Enrichment source '%s' FAILED: %s", name, e, exc_info=True)
-            source_stats[name] = {
-                "enriched": 0,
-                "status": "error",
-                "error": _CTRL.sub(" ", str(e))[:300],
-            }
-            try:
-                logger.info(
-                    "OBSERV phase3.step name=%s enriched=0 status=error error=%s",
-                    name,
-                    _CTRL.sub(" ", str(e))[:120],
-                )
-            except Exception:  # noqa: BLE001
-                pass
-            return 0
+        return run_enrichment_step(source_stats, name, fn)
+
+    # D29: the open-source blocklists the link check reads first (downloaded at most once a day,
+    # before any step fetches a URL; a failure keeps the last index and is said)
+    from src.utils import open_blocklists
+
+    _run_step(
+        "link_lists", open_blocklists.refresh
+    )  # lists fetched: not records enriched
 
     # Enrich people — MOVED TO PHASE 2. All Grokipedia/Wikipedia people enrichment
     # (bio text + Wikipedia portrait images + award citations) is now committed
@@ -900,14 +1184,28 @@ def main():
         )
 
         # Resolve bibliography sources (NARA, Archive.org, LOC)
-        from src.enrichment.bibliography_resolver import resolve_bibliography_dir
-
         resolve_config = _bibliography_resolve_config(config)
+        resolve_stats: dict = {}
+
+        def _resolve_bib() -> int:
+            # imported inside the step: an import failure is this step's failure (run_step
+            # records it), not a crash of the whole phase
+            from src.enrichment.bibliography_resolver import resolve_bibliography_dir
+
+            resolve_stats.update(
+                resolve_bibliography_dir(
+                    bib_dir, grok_client, resolve_config, max_items=args.max_items
+                )
+            )
+            return resolve_stats.get("resolved", 0)
+
+        total_enriched += _run_step("bibliography_resolve", _resolve_bib)
+        _note_resolve_stats(source_stats, "bibliography_resolve", resolve_stats)
+        # D37-4: exact matches are downloaded and kept; a small one is ingested at once
+        from src.enrichment import exact_download
+
         total_enriched += _run_step(
-            "bibliography_resolve",
-            lambda: resolve_bibliography_dir(
-                bib_dir, grok_client, resolve_config, max_items=args.max_items
-            ).get("resolved", 0),
+            "exact_downloads", lambda: exact_download.run(bib_dir, resolve_config)
         )
 
     # Equipment Wikipedia enrichment (text + images) now runs in PHASE 2, committed
@@ -932,6 +1230,24 @@ def main():
     ):
         total_enriched += _run_openserp_enrichment(args, config, grok_client, _run_step)
 
+    # Document links, photos and the provenance stamp - not web search, never gated by OpenSERP
+    if not args.people_only:
+        total_enriched += _run_document_link_steps(args, config, grok_client, _run_step)
+        total_enriched += _geocode_late_places(args, grok_client, source_stats)
+        # the places a map shows are geocoded by now: their features get their geometry (D23)
+        total_enriched += _run_step(
+            "map_feature_coordinates",
+            lambda: _fill_map_feature_coordinates(args.output_dir),
+        )
+
+    # Photos whose file ClamAV deleted leave their records (every run, every record: not gated)
+    _run_step("infected_photos", lambda: _drop_infected_photos(args.output_dir))
+
+    # Approved finds whose re-check is due: unchanged -> recorded, changed -> queued for review
+    # (no Grok request). Not a web search, so not gated by use_openserp; capped per run.
+    if not args.people_only:
+        _run_step("find_recheck", lambda: _recheck_finds(config))
+
     # Equipment images: candidates for SPECIFIC equipment only (qualified Wikipedia article +
     # any OpenSERP candidates above), each confirmed by Grok vision; generic records are cleaned.
     # NOT gated by use_openserp (it is not a web search). Never skipped; leftovers alert.
@@ -941,112 +1257,323 @@ def main():
             lambda: _resolve_equipment_images(args.output_dir, grok_client, config),
         )
 
-    # NOAA weather enrichment (observed data to supplement Open-Meteo)
-    noaa_token = config.get("api", {}).get("noaa_api_token", "")
-    if not args.people_only and noaa_token:
-        logger.info("[phase3 step 6/6] NOAA weather enrichment")
+    # Observed weather (supplements Open-Meteo): the pinned GHCN-Daily copy first (D25-N), then the
+    # NOAA API for years that are not pinned (needs a key). With neither, the step logs and skips.
+    if not args.people_only:
+        noaa_token = config.get("api", {}).get("noaa_api_token", "")
+        logger.info("[phase3 step 6/6] observed weather (pinned GHCN-Daily / NOAA)")
         _update_lock_status("step 6/6: enriching weather (NOAA)")
-        from src.enrichment.noaa_weather import enrich_weather_with_noaa
-
         weather_dir = args.output_dir / "weather"
+
+        def _observed_weather() -> int:
+            from src.enrichment.ghcnd import enrich_weather_observed
+
+            return enrich_weather_observed(weather_dir, noaa_token, args.max_items or 0)
+
         if weather_dir.exists():
-            total_enriched += _run_step(
-                "noaa_weather",
-                lambda: enrich_weather_with_noaa(
-                    weather_dir, noaa_token, args.max_items or 0
-                ),
+            total_enriched += _run_step("noaa_weather", _observed_weather)
+        else:
+            observe_info(
+                "phase3",
+                "noaa_weather_skipped",
+                note="no weather records in this book's output (no output/weather directory), "
+                "so the observed-weather step did nothing; expected only for a book with no "
+                "dated weather",
+                weather_dir=str(weather_dir),
             )
 
+    # D38: every sub-event lists the ids of every entity it mentions. LAST, so it sees the final
+    # records (geocoding, images, merges, dropped photos). No Grok call; not an enrichment count.
+    # D8/D9: each cited source's sourcing label first, so the link pass can list it on the
+    # sub-events that cite it (and label each sub-event). Deterministic; no Grok call.
+    _run_step("source_labels", lambda: _label_sources(args.output_dir))
+    _run_step("sub_event_links", lambda: _link_sub_events(args.output_dir))
+
+    return total_enriched
+
+
+def _service_outages() -> dict:
+    from src.utils import service_outage
+
+    return service_outage.this_run()
+
+
+def _write_phase_results(output_dir: Path, payload: dict) -> None:
+    """The one writer of ``.phase_results.json`` (the entrypoint reads it: notification, and for a
+    run that stops early ``pending_batch`` / ``incomplete``)."""
+    from src.utils.file_lock import write_json_with_lock
+
+    # crash-atomic (temp + fsync + os.replace): a SIGTERM mid-write must not lose the run's
+    # errored_sources / corrupt_records / service_outages. A dotfile is a control file, not an
+    # entity record: the schema guard does not apply and nothing is stamped into it.
+    if not write_json_with_lock(output_dir / ".phase_results.json", payload):
+        observe_error(
+            "phase3",
+            "phase_results_not_written",
+            note=".phase_results.json was refused by the write guard; the entrypoint will not see "
+            "this run's results - check the guard alert above and re-run the phase",
+            output_dir=str(output_dir),
+        )
+
+
+def _stat_enriched(source_stats: dict, name: str) -> int:
+    """What a step enriched in the earlier passes of this run (rounds repeat the pass)."""
+    return int(source_stats.get(name, {}).get("enriched", 0) or 0)
+
+
+def _sources_with(source_stats: dict, status: str) -> list:
+    """The steps whose status is ``status`` ("error": raised; "pending": requests set aside)."""
+    return sorted(n for n, st in source_stats.items() if st.get("status") == status)
+
+
+def _results_note(args, enriched: int, source_stats: dict, **fields) -> None:
+    """The results file of a run that stops before its end (hand-off, round cap): what the
+    entrypoint reads, plus the steps' stats so a failed step is not lost."""
+    _write_phase_results(
+        args.output_dir,
+        {
+            "enriched": enriched,
+            "source_stats": source_stats,
+            "errored_sources": _sources_with(source_stats, "error"),
+            "pending_sources": _sources_with(source_stats, "pending"),
+            "corrupt_records": _corrupt_record_names(),
+            **fields,
+        },
+    )
+
+
+def _run_batch_rounds(
+    args, config, grok_client, source_stats, max_workers, enriched: int
+) -> Tuple[int, Optional[int]]:
+    """Submit the queued requests, repeat the whole pass on the answers, until a pass queues
+    nothing. Returns ``(enriched, stop_code)``. ``stop_code`` is None when no round is left to run;
+    a step that still has requests set aside is then ``pending`` and ``_exit_for_steps`` keeps its
+    book queued. Otherwise it is the exit code of a run that ends early:
+
+    - a round not answered within the in-task wait: ``HANDED_OFF_EXIT`` (75), ``pending_batch`` in
+      the results file; the poller retrieves the batch and a new task resumes the run;
+    - over the round cap (alerted; a human can approve more): exit 1, ``incomplete`` in the results.
+
+    Requests submitted ``batch.max_request_attempts`` times without an answer are set aside.
+    """
+    import time as _time
+
+    from src.utils.batch_api import BatchCollector, BatchPending, in_task_wait_minutes
+    from src.utils.batch_rounds import (
+        DEFAULT_MAX_ROUNDS,
+        HANDED_OFF_EXIT,
+        BatchRounds,
+        first_round_from_env,
+    )
+
+    book = os.environ.get("BOOK_NAME", "all")
+    batch_cfg = config.get("batch", {}) or {}
+    rounds = BatchRounds(
+        scope=book,
+        phase="phase3",
+        cap=int(batch_cfg.get("max_rounds", DEFAULT_MAX_ROUNDS)),
+        first=first_round_from_env(),
+        max_attempts=int(batch_cfg.get("max_request_attempts", 3)),
+    )
+    # The task waits for each round up to batch.in_task_wait_minutes (as Phase 2 does); a round not
+    # answered by then is handed to the poller and a retrieve task resumes the run (exit 75).
+    wait_minutes = in_task_wait_minutes(config)
+    started = _time.monotonic()
+    while True:
+        rounds.drop_stuck(grok_client._batch_collector)
+        queued = list(getattr(grok_client._batch_collector, "requests", None) or [])
+        if not queued:
+            break
+        if not rounds.admit(queued, grok_client):  # alerted: no more spend
+            logger.error("[phase3] over the batch round cap: stopped incomplete")
+            _results_note(
+                args,
+                enriched,
+                source_stats,
+                incomplete=f"batch rounds over cap ({rounds.cap})",
+            )
+            return enriched, 1
+        logger.info(
+            "[phase3] Batch round %d: submitting %d requests (waiting up to %.0f min)",
+            rounds.count,
+            len(queued),
+            wait_minutes,
+        )
+        suffix = f"-r{rounds.count}-{len(queued)}reqs"
+        try:
+            # in the book's scope: answers of requests queued outside it are cached where the
+            # re-run reads them (each request also records its own book at queue time)
+            with book_scope(os.environ.get("BOOK_NAME")):
+                batch_id = grok_client.submit_batch(
+                    batch_name=f"phase3-{book}"[: 128 - len(suffix)] + suffix,
+                    max_wait_minutes=wait_minutes,
+                )
+        except BatchPending as e:
+            logger.info("[phase3] %s: handed to the poller", e)
+            _results_note(
+                args,
+                enriched,
+                source_stats,
+                pending_batch=e.batch_id,
+                pending_batch_name=e.batch_name,
+            )
+            return enriched, HANDED_OFF_EXIT
+        if not batch_id:
+            raise RuntimeError(
+                f"batch round {rounds.count}: {len(queued)} requests queued but not submitted"
+            )
+        grok_client.batch_mode = True  # the next pass queues what these answers unlock
+        grok_client._batch_collector = BatchCollector()
+        enriched += _run_enrichment_steps(
+            args, config, grok_client, source_stats, max_workers
+        )
+    rounds.complete(_time.monotonic() - started)
+    grok_client.batch_mode = False
+    grok_client._batch_collector = None
+    waiting = _sources_with(source_stats, "pending")
+    if waiting:
+        observe_error(
+            "phase3",
+            "steps_pending",
+            steps=",".join(waiting),
+            note="these steps still had requests set aside after the last round (see the "
+            "set-aside alert); their records are not stamped and the next run asks again",
+        )
+    return enriched, None
+
+
+def main():
+    """Main entry point."""
+    args = _parse_phase3_args()
+
+    # Load config for logging settings
+    base_dir = Path(__file__).parent
+    config = load_config(base_dir / "config.yaml")
+    log_config = config.get("logging", {})
+
+    # Setup logging with file output
+    logger = setup_logging(
+        level=args.log_level,
+        log_file=log_config.get("file"),
+        console=log_config.get("console", True),
+    )
+
+    if not args.output_dir.exists():
+        logger.error(f"Output directory not found: {args.output_dir}")
+        return 1
+
+    logger.info("Phase 3: starting enrichment (%s)", args.output_dir)
+
+    # NOTE: Phase 3 is intentionally a WHOLE-CORPUS, run-until-done job — it
+    # geocodes every place, fetches weather for every event, resolves every
+    # citation/archive reference, etc. Unlike Phase 2 (which is scoped to one book
+    # and must not silently fan out to the whole corpus), Phase 3 enriching the
+    # entire corpus is the entire point, so there is NO scoped-intent to protect and
+    # NO corpus-size ceiling here. Its safety against runaway cost is structural:
+    # it processes per entity type with an optional --max-items cap and SKIPS
+    # already-enriched records (idempotent + resumable), so re-runs converge and a
+    # partial run simply resumes. (A size tripwire here aborted every legitimate
+    # single-book run, since one book easily exceeds 50 total entity records.)
+
+    from src.utils.validation_stats import reset_stats as _reset_val_stats
+
+    _reset_val_stats()
+    from src.utils import service_outage
+
+    service_outage.reset()  # this run's outages only (D37-5)
+    from src.utils.entity_records import reset_corrupt_records
+
+    reset_corrupt_records()  # task 1.2f PART 2: corrupt records found this run hold the book
+    from src.utils.link_policy import log_policy
+
+    log_policy()  # task 1.9: what this run trusts and how far links are followed
+
+    # Notify: enrichment is starting (downloads complete, real work beginning)
+    _notify_enrichment_started()
+
+    if args.max_items:
+        logger.info(f"Limiting to {args.max_items} items per entity type")
+    if args.no_references:
+        logger.info("Reference following disabled")
+
+    # Initialize Grok client
+    grok_client = GrokClient(args.cache_dir, batch_mode=args.batch)
+    if args.batch:
+        logger.info(
+            "Batch mode enabled — collecting requests for xAI Batch API (50%% off)"
+        )
+
+    max_workers = config.get("concurrency", {}).get("max_enrichment_workers", 6)
+
+    # C3: per-source enrichment stats so "complete" reflects partial success +
+    # previously-swallowed failures surface to the operator (via .phase_results.json
+    # -> completion notification -> email + Slack). C2: a source that throws is
+    # LOGGED + recorded as errored, never silently swallowed and never aborts the
+    # rest of Phase 3.
+    source_stats: dict = {}
+
+    total_enriched = _run_enrichment_steps(
+        args, config, grok_client, source_stats, max_workers
+    )
     logger.info("Phase 3 complete: %d total items enriched", total_enriched)
     grok_client.log_cache_stats()
 
-    # If batch mode, submit collected requests, wait, then re-run
-    if (
-        args.batch
-        and grok_client._batch_collector
-        and len(grok_client._batch_collector) > 0
-    ):
-        logger.info(
-            "Submitting %d requests to xAI Batch API (50%% off)...",
-            len(grok_client._batch_collector),
+    # Batch mode: submit what the pass queued, repeat the pass on the answers, until a pass queues
+    # nothing (rounds: a later question can depend on an earlier answer).
+    if args.batch:
+        total_enriched, stop_code = _run_batch_rounds(
+            args, config, grok_client, source_stats, max_workers, total_enriched
         )
-        book = os.environ.get("BOOK_NAME", "all")
-        batch_id = grok_client.submit_batch(
-            batch_name=f"phase3-{book}-{len(grok_client._batch_collector)}reqs"[:128]
-        )
-        if batch_id:
-            logger.info("Batch complete! Re-running enrichment with cached results...")
-            grok_client.batch_mode = False
-            # Accumulate the re-run into a SEPARATE counter (do NOT reset total_enriched — that
-            # discarded the first-pass tally and misreported completion). Wrap the whole re-run in
-            # a fail-safe so a raised enricher can never skip close_session / results-write /
-            # validation / referential-integrity below (the H3 fail-safety gap).
-            batch_enriched = 0
-            try:
-                batch_enriched = _run_batch_rerun(args, config, grok_client)
-            except (
-                Exception
-            ) as e:  # noqa: BLE001 - batch re-run must never abort the phase teardown
-                logger.error(
-                    "Batch re-run FAILED (continuing to teardown): %s", e, exc_info=True
-                )
-            total_enriched += batch_enriched
-            logger.info(
-                "[phase3] Batch re-run complete: %d items enriched (phase total %d)",
-                batch_enriched,
-                total_enriched,
-            )
+        if stop_code is not None:  # handed to the poller, or over the round cap
+            return stop_code
+    handed_off = _hand_off_to_workers(args, config, total_enriched, source_stats)
+    if handed_off is not None:
+        return handed_off
 
     from src.utils.http_pool import close_session
 
     close_session()
 
     # Write results for entrypoint notification
-    results_file = args.output_dir / ".phase_results.json"
     entity_counts = {}
-    for subdir in [
-        "people",
-        "people_groups",
-        "places",
-        "dates",
-        "equipment",
-        "weather",
-        "logistics",
-        "casualties",
-        "maps",
-        "supplemental",
-    ]:
+    for subdir in PHASE3_COUNTED_ENTITY_DIRS:
         d = args.output_dir / subdir
         if d.exists():
             entity_counts[subdir] = len(
                 [f for f in d.glob("*.json") if f.name != "index.json"]
             )
-    errored_sources = sorted(
-        n for n, s in source_stats.items() if s.get("status") == "error"
-    )
+    errored_sources = _sources_with(source_stats, "error")
     if errored_sources:
         logger.error(
             "Phase 3: %d enrichment source(s) FAILED: %s",
             len(errored_sources),
             ", ".join(errored_sources),
         )
-    results_file.write_text(
-        json.dumps(
-            {
-                "enriched": total_enriched,
-                "entity_counts": entity_counts,
-                # C3: per-source stats + explicit failure list so "complete"
-                # reflects partial success and previously-swallowed failures reach
-                # the operator via the completion notification (email + Slack).
-                "source_stats": source_stats,
-                "errored_sources": errored_sources,
-            }
-        ),
-        encoding="utf-8",
+    _write_phase_results(
+        args.output_dir,
+        {
+            "enriched": total_enriched,
+            "entity_counts": entity_counts,
+            # C3: per-source stats + explicit failure list so "complete"
+            # reflects partial success and previously-swallowed failures reach
+            # the operator via the completion notification (email + Slack).
+            "source_stats": source_stats,
+            "errored_sources": errored_sources,
+            # steps that still had requests set aside after the last batch round
+            "pending_sources": _sources_with(source_stats, "pending"),
+            # stored records found corrupt this run (entity_records.load_record): the
+            # book is held for the operator (EXIT_DATA_CORRUPT)
+            "corrupt_records": _corrupt_record_names(),
+            # D37-5: the services that failed / answered this run (the wrapper re-queues a book
+            # whose sources were down: src/utils/source_outages)
+            "service_outages": _service_outages(),
+        },
     )
 
     from src.utils.validation_stats import write_validation_stats as _write_val_stats
 
+    # no deferred_flags on purpose: semantic_flags.RESOLVED_IN_PHASE3 (geo_missing_coords) is
+    # resolved BY this phase, so after it the flag is a real signal and must alert (Phase 2 passes it)
     _write_val_stats(args.output_dir)
     # Referential-integrity repair + validate_phase3:
     #   • ECS/S3 run (S3_BUCKET set): do NOT run here. The local tree is synced to S3 AFTER this
@@ -1059,27 +1586,237 @@ def main():
     import os as _os
 
     if not _os.environ.get("S3_BUCKET"):
-        try:
-            from src.utils.referential_integrity import run_for_phase as _ref_enforce
+        _run_local_end_checks(args.output_dir)
+    return _exit_for_steps(source_stats)
 
-            _ref_enforce(args.output_dir, phase="Phase 3 (local)")
-        except Exception as _e:  # noqa: BLE001 - enforcement must never crash a phase
-            logger.warning("referential-integrity enforcement skipped: %s", _e)
-        try:
-            from src.utils.provenance_integrity import run_for_phase as _prov_enforce
 
-            _prov_enforce(args.output_dir, phase="Phase 3 (local)")
-        except Exception as _e:  # noqa: BLE001 - enforcement must never crash a phase
-            logger.warning("provenance-completeness enforcement skipped: %s", _e)
-        try:
-            from scripts.validate_phase3 import run as _validate_phase3
+def _raised_step_stats(e: BaseException) -> dict:
+    """The stats of a step that RAISED (a step failure: the book stays queued, owner
+    2026-11-18). ``corrupt`` marks one stopped by the book's own bad data
+    (``stop_cause.RecordCorrupt``), which holds the book instead."""
+    from src.utils.stop_cause import is_data_corruption
 
-            rc = _validate_phase3(str(args.output_dir), strict_coverage=False)
-            logger.info("Post-Phase-3 validation exit=%d (0=pass, 1=fail)", rc)
-        except Exception as _e:  # noqa: BLE001 - validation must not crash a phase
-            logger.warning("Post-Phase-3 validation skipped: %s", _e)
+    return {
+        "enriched": 0,
+        "status": "error",
+        "error": collapse_text(e, 300),
+        # data corruption cannot be fixed by a retry: the book is held (owner 2026-11-18)
+        "corrupt": is_data_corruption(e),
+    }
+
+
+def _run_local_end_checks(output_dir) -> None:
+    """The end-of-phase checks for a run with no S3 (the ECS task runs them on the post-sync
+    corpus instead). A check that cannot run, or a validation that fails, is said loudly: the
+    output is otherwise unchecked."""
+    from src.utils.observe import observe_error
+
+    def _not_run(check: str, e: Exception) -> None:
+        observe_error(
+            "phase3",
+            "local_check_not_run",
+            note=f"the {check} check could not run, so this output is unchecked. Run it by hand "
+            "(python -m scripts.validate_phase3 --output-root <dir>, scripts/validate_provenance.py)",
+            check=check,
+            error=type(e).__name__,
+        )
+
+    try:
+        from src.utils.referential_integrity import run_for_phase as _ref_enforce
+
+        _ref_enforce(output_dir, phase="Phase 3 (local)")
+    except Exception as e:  # noqa: BLE001 - enforcement must never crash a phase
+        _not_run("referential_integrity", e)
+    try:
+        from src.utils.provenance_integrity import run_for_phase as _prov_enforce
+
+        _prov_enforce(output_dir, phase="Phase 3 (local)")
+    except Exception as e:  # noqa: BLE001 - enforcement must never crash a phase
+        _not_run("provenance", e)
+    try:
+        from scripts.validate_phase3 import run as _validate_phase3
+
+        rc = _validate_phase3(str(output_dir), strict_coverage=False)
+        logger.info("Post-Phase-3 validation exit=%d (0=pass, 1=fail)", rc)
+    except Exception as e:  # noqa: BLE001 - validation must not crash a phase
+        _not_run("validate_phase3", e)
+        return
+    if rc != 0:
+        observe_error(
+            "phase3",
+            "validation_failed",
+            note="the Phase 3 validation found hard failures (the FAIL lines above '=== PHASE3 "
+            "VALIDATION FAIL' in this log). Fix the records or the step that wrote them, then "
+            "re-run Phase 3",
+            exit_code=rc,
+        )
+
+
+class _StepLogTally(logging.Handler):
+    """Counts WARNING and ERROR lines logged while one step runs, so the step's summary can tell
+    "enriched=0, nothing to do" from "enriched=0, every item failed in a handler that only logs".
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.warnings = 0
+        self.errors = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno >= logging.ERROR:
+            self.errors += 1
+        else:
+            self.warnings += 1
+
+
+RESOLVE_STAT_KEYS = ("errors", "backend_down", "not_found", "queued", "pending")
+
+
+def _note_resolve_stats(source_stats: dict, name: str, stats: dict) -> None:
+    """Keep the bibliography resolver's failure counts next to the step's resolved count (a count
+    alone hides a run that lost citations) and alert, from the step, when any citation errored:
+    its record is retried next run, so the step stays ok (record failures do not fail a step,
+    owner 2026-11-18), but the run's results name the loss. Nothing to note if the step raised
+    (its error is already the step's status) or queued for the batch."""
+    entry = source_stats.get(name)
+    if not stats or not isinstance(entry, dict) or entry.get("status") != "ok":
+        return
+    entry.update({k: int(stats.get(k, 0)) for k in RESOLVE_STAT_KEYS})
+    if entry["errors"] > 0:
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "phase3",
+            "bibliography_resolve_errors",
+            escalate=False,  # bibliography.resolve_anomaly already alerted the operator
+            errors=entry["errors"],
+            resolved=entry.get("enriched", 0),
+            note="citations were lost in this step (see the bib.resolve_failed lines); they "
+            "are retried next run, fix the cause if they repeat",
+        )
+
+
+def _step_count(result) -> Tuple[int, str]:
+    """(enriched count, the result's type name when it is not a count)."""
+    if isinstance(result, bool) or not isinstance(result, int):
+        geocoded = getattr(result, "geocoded", None)
+        if isinstance(geocoded, int):
+            return geocoded, ""
+        return 0, type(result).__name__
+    return result, ""
+
+
+def run_enrichment_step(source_stats: dict, name: str, fn) -> int:
+    """Run one enrichment source; record enriched/status/error in ``source_stats``. Returns the
+    enriched count (0 on error). Never raises - a failed source is captured, logged, and
+    surfaced, not swallowed. ``corrupt`` marks a step stopped by the book's own bad data
+    (``stop_cause.RecordCorrupt``), which holds the book. Emits ``OBSERV phase3.step_start`` and
+    one ``OBSERV phase3.step`` per source with the warnings/errors logged while it ran and its
+    duration, so the whole Phase-3 hand-off is visible in one query. A step that returns something
+    other than a count is said (``result=<type>``). A failed step is logged status=error but not
+    sent on its own: the run's failure alert (exit code 82, ``_notify_failure``) names it.
+    """
+    from src.utils.observe import observe, observe_error
+
+    tally = _StepLogTally()
+    root = logging.getLogger()
+    observe("phase3", "step_start", name=name)
+    started = time.monotonic()
+    root.addHandler(tally)
+    try:
+        count, odd = _step_count(fn())
+        status = "ok"
+    except BatchModeCollecting:
+        # requests were queued for the batch: not an answer and not a failure (the next round
+        # asks again; a step that is still pending when the rounds end is reported)
+        count, odd, status = 0, "", "pending"
+    except Exception as e:  # noqa: BLE001 - capture + surface, don't abort Phase 3
+        logger.error("Enrichment source '%s' FAILED: %s", name, e, exc_info=True)
+        source_stats[name] = _raised_step_stats(e)
+        observe_error(
+            "phase3",
+            "step",
+            escalate=False,
+            note="the step stopped part-way; this run's failure alert names it and the book is "
+            "retried (or held when corrupt=True)",
+            name=name,
+            enriched=0,
+            corrupt=source_stats[name]["corrupt"],
+            error=collapse_text(e, 120),
+            warnings=tally.warnings,
+            errors=tally.errors,
+            seconds=round(time.monotonic() - started, 1),
+        )
+        return 0
+    finally:
+        root.removeHandler(tally)
+    # rounds repeat the pass: the step's total is every pass's count
+    source_stats[name] = {
+        "enriched": count + _stat_enriched(source_stats, name),
+        "status": status,
+    }
+    observe(
+        "phase3",
+        "step",
+        status=(
+            "warn" if odd or (status == "ok" and not count and tally.errors) else "ok"
+        ),
+        note=(
+            f"the step returned a {odd}, not a count: its enriched number is unknown"
+            if odd
+            else (
+                "nothing was enriched and the step logged errors: read them above"
+                if status == "ok" and not count and tally.errors
+                else ""
+            )
+        ),
+        name=name,
+        enriched=count,
+        outcome=status,
+        result=odd or None,
+        warnings=tally.warnings,
+        errors=tally.errors,
+        seconds=round(time.monotonic() - started, 1),
+    )
+    return count
+
+
+def _corrupt_record_names(limit: int = 50) -> list:
+    """The corrupt records found this run, as ``<entity>/<file>`` (at most ``limit``; then an
+    "... and N more" entry so the list never looks complete when it is not)."""
+    from src.utils.entity_records import corrupt_records
+
+    found = corrupt_records()
+    names = ["/".join(Path(p).parts[-2:]) for p in found[:limit]]
+    if len(found) > limit:
+        names.append(f"... and {len(found) - limit} more")
+    return names
+
+
+def _exit_for_steps(source_stats: dict) -> int:
+    """0 when every step finished. A step that raised means part of its work was never
+    attempted, so the book must not be marked finished (owner 2026-11-18): EXIT_STEP_FAILED (the
+    book stays queued and is retried), or EXIT_DATA_CORRUPT when the cause was bad data (held
+    for the operator: a retry cannot fix it)."""
+    from src.utils import stop_cause
+    from src.utils.entity_records import corrupt_records
+
+    failed = [s for s in source_stats.values() if s.get("status") == "error"]
+    # a step that skipped a corrupt record went on with the rest, but the book is not done: a
+    # retry cannot repair the record (task 1.2f PART 2)
+    if corrupt_records() or any(s.get("corrupt") for s in failed):
+        return stop_cause.EXIT_DATA_CORRUPT
+    # a step still ``pending`` at the END of the run had requests set aside by the rounds loop
+    # (nothing else leaves one pending): its records are unstamped, so the book is not finished
+    pending = [s for s in source_stats.values() if s.get("status") == "pending"]
+    if failed or pending:
+        return stop_cause.EXIT_STEP_FAILED
     return 0
 
 
 if __name__ == "__main__":
-    exit(main())
+    from src.utils.stop_cause import run_main
+
+    # a Grok outage or no credits stops the run with its own exit code (task 1.2e): the ECS
+    # wrapper defers the book and it resumes when Grok is back
+    exit(run_main(main))

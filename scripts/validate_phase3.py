@@ -17,6 +17,12 @@ Phase-3-SPECIFIC checks layered on top:
   • P3-A5 enriched-record source linkage: a record whose ``enrichment_status == "enriched"`` MUST
     carry a resolvable source LINK — otherwise the enrichment is un-attributable (the standalone
     analogue of the Q3 write-guard). HARD.
+  • P3-G1/W1/N1/S1/M1 per-entity source fields (checkers shared with validate_provenance's
+    ``record_gaps``, driven by the entity registry): a geocoded place has ``geocode_source``; an
+    ``images`` / ``web_results`` entry has url + capture date + licence; ``noaa_observed`` names its
+    station and pinned dataset version; a resolved bibliography entry has ``search_source``; a map's
+    feature file has its MapID and provenance. Hard gaps FAIL (per record, with the fix); soft ones
+    (older records predating a field) are one WARN per check with a count.
   • P3-B4 coverage floors (WARN, never hard — external services may be down in dev):
       - places: 0-of-N geocoded when places exist (geocoder cascade down).
       - bibliography / weather: 0-of-N enriched when records exist.
@@ -33,13 +39,14 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-# Reuse the Phase-2 validator wholesale (same repo, same semantics).
-import jsonschema
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.validate_phase2 import (  # type: ignore[import-not-found]
-    Report,
+from scripts._validate_common import Report, run_checks  # noqa: E402
+from src.schemas.schema_contract import get_validator  # noqa: E402
+from scripts.validate_phase2 import (  # noqa: E402
     _entity_files,
     _iter_mentions,
     _load,
@@ -48,10 +55,11 @@ from scripts.validate_phase2 import (  # type: ignore[import-not-found]
     check_schema_and_version,
     check_source_traceback,
 )
-from src.schemas import ENTITY_SCHEMA_VERSIONS
-from src.utils.entity_records import ENRICHED_ENTITIES, is_enriched
-from src.utils.entity_records import has_source_link as _has_link
-from src.schemas import entity_registry as _er
+from src.schemas import ENTITY_SCHEMA_VERSIONS  # noqa: E402
+from src.utils.entity_records import ENRICHED_ENTITIES, is_enriched  # noqa: E402
+from src.utils.entity_records import has_source_link as _has_link  # noqa: E402
+from src.schemas import entity_registry as _er  # noqa: E402
+from scripts.validate_provenance import HARD, record_gaps  # noqa: E402
 
 
 # entity name -> (schema dict, target version) for the P3-A5 full-compliance check. Built lazily
@@ -96,17 +104,19 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
             "P3-A5",
             f"{entity}/{f.name}: enrichment_status=enriched but no source link "
             f"(top-level/biographical_profile/external_data) — un-attributable enrichment",
+            record=f,
         )
     # (b) schema + mandatory-field validity of the enriched record.
     if schema is not None:
         for err in sorted(
-            jsonschema.Draft7Validator(schema).iter_errors(rec),
+            get_validator(schema).iter_errors(rec),
             key=lambda x: list(x.path),
         )[:3]:
             loc = "/".join(map(str, err.path)) or "(root)"
             rep.fail(
                 "P3-A5",
                 f"{entity}/{f.name} @ {loc}: enriched record schema-invalid: {err.message[:110]}",
+                record=f,
             )
     # (c) schema-version match.
     sv = str(rec.get("_schema_version", "")).strip()
@@ -114,6 +124,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
         rep.fail(
             "P3-A5",
             f"{entity}/{f.name}: enriched record _schema_version={sv!r} != target {target_ver!r}",
+            record=f,
         )
     # (d) traceability back to the original source event(s): >=1 event_mention with an EventID.
     mentions = _iter_mentions(rec)
@@ -121,6 +132,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
         rep.fail(
             "P3-A5",
             f"{entity}/{f.name}: enriched but no event_mentions — enrichment not traceable to source",
+            record=f,
         )
     elif not any(
         isinstance(m, dict) and str(m.get("EventID", "")).strip() for m in mentions
@@ -128,6 +140,7 @@ def _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep) -
         rep.fail(
             "P3-A5",
             f"{entity}/{f.name}: enriched but no event_mention carries an EventID (untraceable)",
+            record=f,
         )
 
 
@@ -148,6 +161,51 @@ def check_enriched_source_linkage(root: Path, rep: Report) -> None:
             if not is_enriched(rec):
                 continue
             _check_enriched_record_compliance(entity, f, rec, schema, target_ver, rep)
+
+
+# --- P3-G1/W1/N1/S1/M1: per-entity source fields ----------------------------------------------
+def _source_field_entities() -> list:
+    """The registry entities with a Phase-3 source-field check (``validate_provenance``)."""
+    from scripts.validate_provenance import ENTITY_GAP_CHECKS, web_entities
+
+    wanted = set(ENTITY_GAP_CHECKS) | set(web_entities())
+    return [e for e in _er.ENTITY_REGISTRY if e.name in wanted and e.output_glob]
+
+
+def check_source_fields(root: Path, rep: Report) -> None:
+    """Hard gaps fail, naming the record, the missing field and the fix; soft gaps (a record
+    that predates the field) are one warning per check, with the count and a sample record.
+    """
+    soft: Dict[str, list] = {}
+    for spec in _source_field_entities():
+        for f in _entity_files(root, spec.output_glob):
+            rec = _load(f)
+            if not isinstance(rec, dict):
+                continue
+            try:
+                gaps = record_gaps(spec.name, rec)
+            except Exception as exc:  # noqa: BLE001 - name the record, keep scanning
+                rep.fail(
+                    "P3-CHK",
+                    f"{spec.name}/{f.name}: source-field check crashed: "
+                    f"{type(exc).__name__}: {str(exc)[:120]} - fix: repair the record",
+                    record=f,
+                )
+                continue
+            for g in gaps:
+                if g.level == HARD:
+                    rep.fail(
+                        g.check,
+                        f"{spec.name}/{f.name}: {g.reason} {g.detail} - fix: {g.fix}",
+                        record=f,
+                    )
+                else:
+                    soft.setdefault(g.check, []).append(
+                        (f"{spec.name}/{f.name}", g.reason, g.fix)
+                    )
+    for check, where in sorted(soft.items()):
+        first, reason, fix = where[0]
+        rep.warn(check, f"{len(where)} records: {reason}, e.g. {first} - fix: {fix}")
 
 
 # --- P3-B4: coverage floors (WARN unless --strict-coverage) ------------------------------------
@@ -205,44 +263,20 @@ def check_coverage_floors(root: Path, rep: Report, strict: bool) -> None:
             )
 
 
-def run(output_root: str, strict_coverage: bool) -> int:
-    root = Path(output_root)
-    rep = Report()
-    if not root.exists():
-        print(
-            f"OBSERV phase3.validation result=FAIL — output root {root} does not exist"
-        )
-        return 1
-
+def run(
+    output_root: str, strict_coverage: bool, report: Optional[Report] = None
+) -> int:
+    """Exit 0 (pass) / 1 (hard failures); ``report`` (a ``_validate_common.Report``) is filled in
+    when given."""
     checks = [
-        ("A1/A2", lambda: check_schema_and_version(root, rep)),
-        ("A3", lambda: check_source_traceback(root, rep)),
-        ("A3/B1", lambda: check_referential_integrity(root, rep)),
-        ("P3-A5", lambda: check_enriched_source_linkage(root, rep)),
-        ("P3-B4", lambda: check_coverage_floors(root, rep, strict_coverage)),
+        ("A1/A2", check_schema_and_version),
+        ("A3", check_source_traceback),
+        ("A3/B1", check_referential_integrity),
+        ("P3-A5", check_enriched_source_linkage),
+        ("P3-G1/W1/N1/S1/M1", check_source_fields),
+        ("P3-B4", lambda root, rep: check_coverage_floors(root, rep, strict_coverage)),
     ]
-    for label, fn in checks:
-        try:
-            fn()
-        except (
-            Exception
-        ) as ex:  # noqa: BLE001 - a crashing check is itself a hard failure
-            rep.fail(label, f"check crashed: {type(ex).__name__}: {ex}")
-
-    result = "FAIL" if rep.failures else "PASS"
-    print(
-        f"OBSERV phase3.validation result={result} files_checked={rep.checks_run} "
-        f"failures={len(rep.failures)} warnings={len(rep.warnings)}"
-    )
-    for w in rep.warnings:
-        print(f"  WARN  {w}")
-    for fail in rep.failures:
-        print(f"  FAIL  {fail}")
-    if rep.failures:
-        print(f"=== PHASE3 VALIDATION FAIL: {len(rep.failures)} hard failure(s) ===")
-        return 1
-    print("=== PHASE3 VALIDATION PASS ===")
-    return 0
+    return run_checks("phase3", output_root, checks, report)
 
 
 def main() -> int:

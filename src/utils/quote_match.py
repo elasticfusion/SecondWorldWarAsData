@@ -166,6 +166,26 @@ def too_short(quote: Any) -> bool:
     return len(normalize(quote).split()) < MIN_VERIFY_WORDS
 
 
+def quotes_note(quote: str, note: str) -> bool:
+    """The (normalised) quote is (part of) the (normalised) note, or the whole note is in the
+    quote - a note of fewer than ``MIN_VERIFY_WORDS`` ("Ibid.") is never proof of the latter.
+    The ONE rule the provenance check (P2-Q2) and the bibliography placement both use.
+    """
+    return contains(note, quote) or (not too_short(note) and contains(quote, note))
+
+
+_LETTERED_NOTE = re.compile(r"(\d+)([a-z])")
+
+
+def base_note(number: Any) -> Tuple[str, str]:
+    """``("20", "b")`` for a lettered note number "20b" - one citation of several in note 20 (the
+    supplemental pass numbers a note's citations 20a, 20b, ...); ``(number, "")`` otherwise.
+    """
+    text = str(number if number is not None else "").strip()
+    m = _LETTERED_NOTE.fullmatch(text.lower())
+    return (str(int(m.group(1))), m.group(2)) if m else (text, "")
+
+
 # A quote whose first part is NOT at the end of its paragraph (the parser set a note's text after
 # it) bridges into the next one only with this many words on each side: a one-word "head" would
 # let a spliced "Marshall | Patton said he would go" pass as verbatim
@@ -208,17 +228,43 @@ def fragments(quote: Any) -> List[str]:
     return [p for p in parts if p]
 
 
-def _find_part(part: str, index: Index, fuzzy: bool) -> Tuple[List[int], str]:
+def _find_part(
+    part: str,
+    index: Index,
+    fuzzy: bool,
+    whole: Optional[Index] = None,
+    wanted: Optional[set] = None,
+) -> Tuple[List[int], str]:
     """One part of a quote: (its paragraphs, how) - exact in a paragraph, else exact across two
-    consecutive ones (``_across``: both paragraphs), else (``fuzzy``) near."""
+    consecutive ones (``_across``: both paragraphs), else (``fuzzy``) near.
+
+    Within a scope (``wanted``, the cited sub-event's paragraphs, with the chapter's ``whole``
+    index) a quote that runs across a page break INTO a paragraph outside the scope still belongs
+    to it when one of its two paragraphs is in it (2026-12-09: "The Combined Chiefs of Staff in
+    September made him ..." starts in paragraph 77, the last of its sub-event, and ends in 78).
+    """
     num, how = find_quote(part, index, fuzzy=False)
     if how:
         return [num], how  # type: ignore[list-item]
     a = _across(part, index)
+    if a is None:
+        a = _across_scope_edge(part, index, whole, wanted)
     if a is not None:
         return [a, a + 1], EXACT
     num, how = find_quote(part, index, fuzzy=True) if fuzzy else (None, "")
     return ([num] if how else []), how  # type: ignore[list-item]
+
+
+def _across_scope_edge(
+    part: str, index: Index, whole: Optional[Index], wanted: Optional[set]
+) -> Optional[int]:
+    """The first of two paragraphs a quote runs across when one of them is in the scope and the
+    other just outside it (a page break at a sub-event's edge); None otherwise. Skipped when there
+    is no scope or the scope is the whole index."""
+    if whole is None or wanted is None or len(whole) == len(index):
+        return None
+    a = _across(part, whole)
+    return a if a is not None and (a in wanted or a + 1 in wanted) else None
 
 
 def locate(
@@ -231,7 +277,11 @@ def locate(
     A near match is looked for only within ``numbers``: across a whole chapter it is neither
     cheap nor meaningful."""
     scoped = _within(index, numbers)
-    found = [_find_part(p, scoped, numbers is not None) for p in fragments(quote)]
+    wanted = set(numbers) if numbers is not None else None
+    found = [
+        _find_part(p, scoped, numbers is not None, index, wanted)
+        for p in fragments(quote)
+    ]
     if not found or not all(how for _, how in found):
         return [], ""
     nums = sorted({n for ns, _ in found for n in ns})

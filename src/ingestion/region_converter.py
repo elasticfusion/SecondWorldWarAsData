@@ -45,6 +45,7 @@ except ImportError:  # pragma: no cover - exercised only without the dep
 
 from src.ingestion.disposition import Disposition
 from src.ingestion.routing_manifest import RoutingManifest, RoutingRegion
+from src.utils.observe import observe  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -421,12 +422,14 @@ def convert_manifest(
                     # loss (pymupdf4llm found nothing on real text pages) — surface it loudly so
                     # it is reviewable, not invisibly dropped (anti-swallow; provenance). image/map
                     # regions legitimately carry no text and are excluded above.
-                    logger.warning(
-                        "OBSERV convert.region file=%s disposition=%s pages=%s chars=0 "
-                        "status=warn",
-                        pdf_path.name,
-                        region.disposition,
-                        _pages_of(region),
+                    observe(
+                        "convert",
+                        "region",
+                        status="warn",
+                        file=pdf_path.name,
+                        disposition=region.disposition,
+                        pages=_pages_of(region),
+                        chars="0",
                     )
             if text:
                 markdown_parts.append(text)

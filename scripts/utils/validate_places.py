@@ -28,7 +28,7 @@ def validate_place_structure(data, filename):
         if "Place_Mentions" in item:
             for pidx, place in enumerate(item["Place_Mentions"]):
                 # Required fields for all places
-                place_required = ["PlaceMentionID", "source_language", "original_text"]
+                place_required = ["source_language", "original_text"]
                 for field in place_required:
                     if field not in place:
                         issues.append(f"Item {idx}, Place {pidx}: Missing '{field}'")

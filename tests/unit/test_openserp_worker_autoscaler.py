@@ -6,7 +6,15 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 os.environ.setdefault("ENV_NAME", "dev")
 
+import pytest
+
 from lambda_handlers import openserp_worker_autoscaler as a
+
+
+@pytest.fixture(autouse=True)
+def _no_fill_watch(monkeypatch):
+    """The fill watch (D22) is tested in tests/test_openserp_drain.py; here only the scaling."""
+    monkeypatch.setattr(a, "_watch_fills", lambda *args: None)
 
 
 def test_desired_sizing():

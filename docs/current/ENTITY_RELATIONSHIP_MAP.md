@@ -126,7 +126,12 @@ graph TD
 
 ## Notes for Data Scientists
 
+0. **Target model (decided 2026-12-06, PHASE3_DECISIONS D38, being built):** `MentionID` and the
+   other mention-id fields are removed. Entities are linked when they are mentioned in the same
+   sub-event (`EventID` + `Sub_eventID`), and each sub-event lists the ids of every entity linked to
+   it. Cross-record links hold entity ids (`PlaceID`, `DateID`). The notes below describe the current
+   data.
 1. **MentionID** is per-appearance tracking — the same person in different sub-events gets different MentionIDs but the same PersonID.
 2. **PlaceMentionID** (from Phase 2 extraction) ≠ **PlaceID** (from consolidated place file). Weather files should reference PlaceID but some have stale PlaceMentionIDs.
-3. **EventIDs are stable across re-extractions** — `event_id(book, chapter, section)` is a pure function of the source location. **Sub-eventIDs are not guaranteed stable**: they come from the paragraph range of each sub-event, and Grok's grouping into sub-events varies per run. A re-extracted chapter mints new Sub-eventIDs; purge it first (`scripts/purge_chapter_event.py`, see `entity_records.mention_identity`).
+3. **EventIDs are stable across re-extractions** — `event_id(book, chapter, section)` is a pure function of the source location: since the v2 re-key (owner Q2, 2026-12-06) the book's exact slug, the chapter's structural key (`chapter<N>`, `deterministic_ids.chapter_key`) and the section, normalised Unicode-aware. Old v1 EventIDs point at the new ones through `id_aliases` (`scripts/rekey_event_ids.py`). **Sub-eventIDs are not guaranteed stable**: they come from the paragraph range of each sub-event, and Grok's grouping into sub-events varies per run. A re-extracted chapter mints new Sub-eventIDs; purge it first (`scripts/purge_chapter_event.py`, see `entity_records.mention_identity`).
 4. **Casualties and Logistics are keyed by Sub-eventID** in their original extraction format but stored as individual files with a CasualtyID/LogisticsID as primary key.

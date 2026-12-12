@@ -10,6 +10,7 @@ Coordinates come from the resolved PlaceID (geocode cascade), NEVER map pixels; 
 """
 
 from src.schemas import (
+    MAP_FEATURE_KINDS,
     METADATA_PROPERTIES,
     entity_version,
     enum_field,
@@ -44,20 +45,22 @@ _FEATURE_PROPERTIES = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "feature_kind": enum_field(
-            [
-                "place",
-                "unit_position",
-                "unit_boundary",
-                "route",
-                "fortification",
-                "river",
-                "road",
-                "railroad",
-                "elevation",
-                "front_line",
-            ]
-        ),
+        # One id per feature: places, units and dates link back to it (``map_mentions``).
+        "FeatureID": ulid_field(),
+        "feature_kind": enum_field(MAP_FEATURE_KINDS),
+        # A line, arrow or area is anchored on named places, in order (its geometry is built from
+        # their coordinates, never from pixels); ``PlaceID`` is null until the label is resolved.
+        "anchors": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "label": make_nullable("string"),
+                    "PlaceID": ulid_field(nullable=True),
+                },
+            },
+        },
         # Provenance (source is authority; verbatim label always kept)
         "original_label": make_nullable("string"),
         "source": enum_field(["map"]),
@@ -72,6 +75,8 @@ _FEATURE_PROPERTIES = {
         "GroupID": ulid_field(nullable=True),
         "PersonID": ulid_field(nullable=True),
         "DateID": ulid_field(nullable=True),
+        # every day the feature is dated to (a "19-23 DEC" position is five date records)
+        "DateIDs": {"type": ["array", "null"], "items": ulid_field()},
         # 2525/APP-6 modifiers + tactical semantics (symbology-derived)
         "sidc": make_nullable("string"),
         "uniqueDesignation": make_nullable("string"),
@@ -85,7 +90,7 @@ _FEATURE_PROPERTIES = {
         "branch": make_nullable("string"),
         "posture": enum_field(["attack", "defend", "axis"], nullable=True),
     },
-    "required": ["feature_kind", "source"],
+    "required": ["FeatureID", "feature_kind", "source"],
 }
 
 _FEATURE = {
@@ -130,6 +135,24 @@ MAP_FEATURES_OUTPUT_SCHEMA = {
             },
         },
         "features": {"type": "array", "items": _FEATURE},
+        # Where the answers came from (D23): the vision model and the RequestIDs of every call
+        "provenance": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "model": make_nullable("string"),
+                "request_ids": {"type": ["array", "null"], "items": {"type": "string"}},
+                "image_url": make_nullable("string"),
+                "found_in": make_nullable("string"),
+                "read_at": make_nullable("string"),
+                "tiles": {"type": ["integer", "null"]},
+                # the MAX_FEATURES cap cut the answer: how many features were dropped
+                "features_truncated": {"type": ["boolean", "null"]},
+                "features_dropped": {"type": ["integer", "null"]},
+            },
+        },
+        # When the geometry was last filled from the places' coordinates
+        "coordinates_filled_at": make_nullable("string"),
         # Prototype diagnostics (optional; not persisted in production records)
         "resolution_report": {"type": ["object", "null"]},
     },

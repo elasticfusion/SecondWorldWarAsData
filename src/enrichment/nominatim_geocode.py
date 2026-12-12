@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from src.enrichment.places_grok_geocode import GeocodeResult
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +103,8 @@ def _country_hint(place: dict) -> Optional[str]:
             hierarchy if isinstance(hierarchy, str) else " ".join(map(str, hierarchy))
         )
         for known in _COUNTRY_TO_ISO:
-            if known in text.lower():
+            # whole words only: "india" must not match "Indiana"
+            if re.search(rf"(?<!\w){re.escape(known)}(?!\w)", text.lower()):
                 cand = known
                 break
     cand = str(cand).strip().lower()
@@ -118,9 +121,8 @@ def _normalize_country(country: Optional[str]) -> Optional[str]:
     (Tunisia, Japan, ...) are never mangled."""
     if not country:
         return country
-    import re
-
-    for part in re.split(r"[/;,]", country):
+    # "," is NOT a separator: "Korea, Republic of" is one name
+    for part in re.split(r"[/;]", country):
         part = part.strip()
         if part:
             return part
@@ -148,17 +150,12 @@ def _cache_path(cache_dir: Path, name: str) -> Path:
     return cache_dir / f"{digest}.json"
 
 
-def _query_nominatim(
-    name: str, session: Any, country_code: Optional[str] = None
-) -> Optional[dict]:
-    """Call Nominatim for ``name``; return the top raw result dict or None.
-
-    When ``country_code`` is given (from the place record's country/hierarchy
-    context), the search is scoped to that country via ``countrycodes`` — this
-    disambiguates names that collide across ETO countries without a second call.
-    """
-    _throttle()
-    params = {
+def _nominatim_params(
+    name: str, country_code: Optional[str] = None, viewbox: Optional[str] = None
+) -> Dict[str, Any]:
+    """The search parameters: scoped to a country when one is known, biased to an expected area
+    (a map's, ``geocode_context``) when one is given."""
+    params: Dict[str, Any] = {
         "q": name,
         "format": "jsonv2",
         "limit": 1,
@@ -172,6 +169,27 @@ def _query_nominatim(
     }
     if country_code:
         params["countrycodes"] = country_code
+    if viewbox:
+        # prefer results inside the expected area (bounded=0: a bias, never a restriction)
+        params["viewbox"] = viewbox
+        params["bounded"] = 0
+    return params
+
+
+def _query_nominatim(
+    name: str,
+    session: Any,
+    country_code: Optional[str] = None,
+    viewbox: Optional[str] = None,
+) -> Optional[dict]:
+    """Call Nominatim for ``name``; return the top raw result dict or None.
+
+    When ``country_code`` is given (from the place record's country/hierarchy
+    context), the search is scoped to that country via ``countrycodes`` — this
+    disambiguates names that collide across ETO countries without a second call.
+    """
+    _throttle()
+    params = _nominatim_params(name, country_code, viewbox)
 
     def _summ(r):
         try:
@@ -279,6 +297,74 @@ def _alias_names(place: dict, primary: str) -> list:
     return out
 
 
+SHARED_TTL_DAYS = (
+    365  # Nominatim answers for a name hardly change; a miss is retried sooner
+)
+SHARED_MISS_TTL_DAYS = 30
+
+
+def _shared_key(ident: str) -> str:
+    from src.utils.search_cache import _make_key
+
+    return _make_key("nominatim", ident)
+
+
+def _shared_get(ident: str) -> Optional[GeocodeResult]:
+    """The answer stored in the shared search cache (DynamoDB in AWS) by any earlier task, or
+    None. The local disk cache alone was lost with the task (task 1.2f)."""
+    try:
+        from src.utils.search_cache import _get_backend
+
+        raw = _get_backend().get(_shared_key(ident))
+        if not raw:
+            return None
+        result = GeocodeResult.model_validate(json.loads(raw))
+        result.transient = result.unparsed = False  # never cached as an outage
+        if result.found and not _plausible(result):
+            return None  # not trusted as coordinates: ask Nominatim again
+        return result
+    except (
+        Exception
+    ):  # noqa: BLE001 - unknown: ask Nominatim (the cache counts its outage)
+        return None
+
+
+def _plausible(result: GeocodeResult) -> bool:
+    """A found answer from the shared cache has real WGS84 coordinates."""
+    lat, lon = result.latitude, result.longitude
+    return (
+        isinstance(lat, (int, float))
+        and isinstance(lon, (int, float))
+        and not isinstance(lat, bool)
+        and not isinstance(lon, bool)
+        and -90 <= lat <= 90
+        and -180 <= lon <= 180
+    )
+
+
+def _shared_put(ident: str, result: GeocodeResult) -> None:
+    """Keep a real answer (found or not) for later tasks; an outage is never stored."""
+    if result.transient or result.unparsed:
+        return
+    try:
+        from src.utils.search_cache import _get_backend
+
+        _get_backend().put(
+            _shared_key(ident),
+            result.model_dump_json(),
+            ttl_days=SHARED_TTL_DAYS if result.found else SHARED_MISS_TTL_DAYS,
+        )
+    except Exception as e:  # noqa: BLE001 - kept on local disk; a later task asks again
+        observe_warn_counted(
+            "geocode",
+            "shared_cache_write_failed",
+            key=(type(e).__name__,),
+            note="a geocode answer could not be shared through the api-cache table, so other "
+            "tasks repeat the Nominatim query (rate-limited); check the table access",
+            err=type(e).__name__,
+        )
+
+
 def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
     """Return a ``geocode_place(name, place, _client)`` callable using Nominatim.
 
@@ -293,35 +379,55 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
 
         session = get_session()
 
-    def _lookup(query: str, country_code: Optional[str]) -> GeocodeResult:
+    def _lookup(
+        query: str, country_code: Optional[str], viewbox: Optional[str] = None
+    ) -> GeocodeResult:
         """One cached Nominatim lookup for a single query string + optional scope."""
-        cache_file = _cache_path(cache_dir, f"{query}|{country_code or ''}")
+        ident = f"{query}|{country_code or ''}" + (f"|vb={viewbox}" if viewbox else "")
+        cache_file = _cache_path(cache_dir, ident)
         if cache_file.exists():
             try:
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
                 return GeocodeResult.model_validate(cached)
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
+        shared = _shared_get(
+            ident
+        )  # an earlier task's answer (survives a Spot reclaim)
+        if shared is not None:
+            return shared
         try:
-            raw = _query_nominatim(query, session, country_code)
+            raw = _query_nominatim(query, session, country_code, viewbox)
         except (
             Exception
         ) as exc:  # noqa: BLE001 - TRANSIENT (outage/timeout), not a genuine miss
             logger.warning("Nominatim query failed for %s: %s", query, exc)
+            from src.utils.url_hygiene import scrub
+
+            note_text = " ".join(scrub(str(exc)).split())[:200]
             # transient=True -> caller records a NON-terminal geocode_error (retried next run), and
             # we do NOT cache it (a cached transient would suppress retries).
             return GeocodeResult(
                 found=False,
                 confidence=0.0,
-                note=f"error: {exc}",
+                note=f"error: {note_text}",
                 source="osm",
                 transient=True,
             )
         result = _to_result(raw)
         try:
             cache_file.write_text(result.model_dump_json(), encoding="utf-8")
-        except OSError:
-            pass
+        except OSError as e:
+            observe_warn_counted(
+                "geocode",
+                "local_cache_write_failed",
+                key=(type(e).__name__,),
+                note="a geocode answer could not be cached on disk, so the place is queried "
+                "again next run (rate-limited); check disk space and permissions on the "
+                "geocode cache directory",
+                err=type(e).__name__,
+            )
+        _shared_put(ident, result)
         return result
 
     def geocode_place(name: str, _place: dict, _client: Any = None) -> GeocodeResult:
@@ -331,14 +437,20 @@ def make_nominatim_geocoder(cache_dir: Path, session: Any = None):
         place = _place if isinstance(_place, dict) else {}
         hint = _country_hint(place)
         country_code = _COUNTRY_TO_ISO.get(hint) if hint else None
+        from src.utils import geocode_context
+
+        area = geocode_context.from_record(place)
+        box = geocode_context.viewbox(area) if area else None
 
         # Try the primary name first; on a miss, try translated/historical/alias
         # variants (source docs may use a translated or period place name).
-        result = _lookup(name, country_code)
-        if result.found:
+        result = _lookup(name, country_code, box)
+        if result.found or result.transient:
+            # an outage is not a miss: the aliases would fail the same way (1.1 s each) and
+            # the place is retried next run
             return result
         for alias in _alias_names(place, name):
-            alt = _lookup(alias, country_code)
+            alt = _lookup(alias, country_code, box)
             if alt.found:
                 if alt.note:
                     alt.note = f"matched via variant '{alias}'; {alt.note}"

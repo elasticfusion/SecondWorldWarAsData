@@ -15,7 +15,7 @@ Match rule (owner-confirmed):
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Set
 
 # Echelon lexicon (size tier). Order independent; matched as whole words.
@@ -176,6 +176,10 @@ class UnitKey:
     service: str  # armed service (ARMY default); absolute-veto on mismatch
     arm: Optional[str]  # combat arm within the service (infantry default under ARMY)
     echelon: Optional[str]  # None = unknown/permissive
+    # Nationality of the formation (german/british/...), None = not stated. Outside equality and
+    # the hash (compare=False) so key grouping and the numbers/service/arm/echelon identity are
+    # exactly as before; it is read only by the shared veto in unit_keys_match.
+    nation: Optional[str] = field(default=None, compare=False)
 
 
 def _expand(name: str) -> str:
@@ -185,6 +189,66 @@ def _expand(name: str) -> str:
     return s
 
 
+# Single-letter roman tokens ("c", "i", "l") are also company/battery letters. They count as a
+# number only when the next echelon noun is not a company-level one ("I Armored Corps").
+_LETTER_UNITS = {"company", "co", "troop", "trp", "battery", "btry", "bty"}
+_ROMAN_ECHELON_NOUNS = frozenset(_ECHELON_TERMS) | {"squadrons", "regiments"}
+
+
+def _roman_value(tok: str) -> Optional[str]:
+    value = _ROMAN.get(tok)
+    if value is not None:
+        return value
+    parsed = _parse_roman(tok)
+    return None if parsed is None else str(parsed)
+
+
+def _echelon_follows(tokens: list) -> bool:
+    """True when the first echelon noun within three words is not a company-level one."""
+    for nxt in tokens[:3]:
+        if nxt in _LETTER_UNITS or any(c.isdigit() for c in nxt):
+            return False
+        if nxt in _ROMAN_ECHELON_NOUNS:
+            return True
+    return False
+
+
+# Echelons where a single-letter Roman numeral is a real designation ("I Corps", "V Armored
+# Corps"); before squadron/battalion/flight/company the letter is a sub-unit letter.
+_SINGLE_LETTER_ROMAN_NOUNS = frozenset({"corps", "army", "armies", "fleet"})
+_SINGLE_LETTER_ROMAN_MODIFIERS = frozenset(
+    {"armored", "armoured", "airborne", "amphibious", "air"}
+)
+
+
+def _single_letter_numeral_ok(following: list) -> bool:
+    """True when a corps/army-level noun follows, optionally after one modifier ("armored")."""
+    if following[0] in _SINGLE_LETTER_ROMAN_MODIFIERS:
+        following = following[1:2]
+    return bool(following) and following[0] in _SINGLE_LETTER_ROMAN_NOUNS
+
+
+def _roman_number(tokens: list, i: int) -> Optional[str]:
+    """The arabic number of the roman-numeral token at ``i``, or None when it is not a number.
+
+    Numerals of 2+ letters without c/d/m (VII, XXXIV, LXVI) are accepted as before. A SINGLE
+    letter (I, V, X, L, C, D, M) is a company/battery letter ("Company C", "Battery L"), and a
+    word that happens to be a numeral over 99 ("civ" = 104) is a word: both count only when an
+    echelon noun other than company/troop/battery follows within three words ("I Corps",
+    "V Armored Corps", "CII Corps")."""
+    tok = tokens[i]
+    value = _roman_value(tok)
+    if value is None or (len(tok) > 1 and not set(tok) & set("cdm")):
+        return value
+    if i > 0 and tokens[i - 1] in _LETTER_UNITS:
+        return None
+    if len(tok) == 1 and not (
+        i + 1 < len(tokens) and _single_letter_numeral_ok(tokens[i + 1 :])
+    ):
+        return None
+    return value if _echelon_follows(tokens[i + 1 :]) else None
+
+
 def _numbers(name: str) -> Set[str]:
     low = name.lower()
     nums: Set[str] = set()
@@ -192,20 +256,17 @@ def _numbers(name: str) -> Set[str]:
         nums.add(m.group(1))
     for m in re.finditer(r"\b(\d+)\b", low):
         nums.add(m.group(1))
-    for w in re.split(r"[^a-z]+", low):
+    tokens = [t for t in re.split(r"[^a-z0-9]+", low) if t]
+    for i, w in enumerate(tokens):
         if w in _ORDINAL_WORDS:
             nums.add(_ORDINAL_WORDS[w])
-        elif w in _ROMAN:
-            # Roman numerals (used for corps) unify with arabic: 'VII Corps' == '7th
-            # Corps' (a bare arabic corps is a typo for the roman). Owner-confirmed.
-            nums.add(_ROMAN[w])
         else:
-            # Fallback for higher corps numerals (LXVI, LVIII, XLVII) not in the small
-            # table. Only fires on a token that is a VALID canonical roman numeral, so
-            # real words ("div", "mix") are never misread as numbers.
-            roman = _parse_roman(w)
+            # Roman numerals (used for corps) unify with arabic: 'VII Corps' == '7th Corps'
+            # (owner-confirmed), including the higher numerals (LXVI, LVIII, XLVII) from the
+            # canonical-numeral parser, so real words ("div", "mix") are never misread.
+            roman = _roman_number(tokens, i)
             if roman is not None:
-                nums.add(str(roman))
+                nums.add(roman)
     return nums
 
 
@@ -282,6 +343,34 @@ _NON_US_SIGNAL = re.compile(
 )
 
 
+_NATION_MARKERS = {
+    "german": r"panzer|volksgrenadier|volks\s*grenadier|waffen|wehrmacht|ss|german|germany|luftwaffe",
+    "british": r"british|britain|english",
+    "soviet": r"soviet|russian|russia",
+    "japanese": r"japanese|japan",
+    "italian": r"italian|italy",
+    "french": r"french|france",
+    "polish": r"polish|poland",
+    "canadian": r"canadian|canada",
+    "us": r"us|u\.s\.?|american|united\s+states",
+}
+_NATION_RES = {
+    n: re.compile(rf"(?<![\w.])(?:{p})(?![\w])") for n, p in _NATION_MARKERS.items()
+}
+
+
+def detect_nation(expanded: str) -> Optional[str]:
+    """The ONE nationality a (lower-cased, abbreviation-expanded) unit name states, else None
+    (no marker, or markers of several nations: ambiguous is never a veto)."""
+    found = {n for n, rx in _NATION_RES.items() if rx.search(expanded)}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def group_name_nation(name: str) -> Optional[str]:
+    """Nationality stated by a raw unit/group name (see ``detect_nation``)."""
+    return detect_nation(_expand(name or ""))
+
+
 def _non_us_signal(expanded: str) -> bool:
     """True if the name carries a non-US nationality/formation marker (so the US-only
     infantry default must NOT fire)."""
@@ -323,26 +412,81 @@ def _first_term(expanded: str, lexicon: dict) -> Optional[str]:
 
 
 import os
+import threading
 from functools import lru_cache
+from pathlib import Path
+
+#: The curated table, anchored to the repo (not the CWD): a required runtime table
+#: (src/utils/runtime_tables).
+NICKNAMES_PATH = Path(__file__).resolve().parents[2] / "data" / "unit_nicknames.yaml"
+
+
+class NicknameTableError(RuntimeError):
+    """The unit nickname table is missing or unreadable. Dedup must not run without it (it would
+    silently stop merging nicknamed units), so this holds the step instead of returning {}.
+    """
+
+
+_alerted_paths: set = (
+    set()
+)  # tables whose failure was already alerted (once per process)
+_alert_lock = threading.Lock()
+
+
+def reset_nickname_state() -> None:
+    """Forget the loaded tables and the alert latch (a new run, or tests)."""
+    _load_nicknames.cache_clear()
+    with _alert_lock:
+        _alerted_paths.clear()
+
+
+def _alert_unreadable_once(path: str, e: Exception) -> None:
+    """The one actionable alert for an unreadable table: lru_cache never caches an exception, so
+    every call re-reads the file and raises again, but only the first failure per path alerts.
+    """
+    from src.utils.observe import observe_error
+
+    with _alert_lock:
+        if path in _alerted_paths:
+            return
+        _alerted_paths.add(path)
+    observe_error(
+        "unit_key",
+        "nicknames_unreadable",
+        path=path,
+        err=f"{type(e).__name__}: {str(e)[:80]}",
+        note="data/unit_nicknames.yaml is missing or corrupt, so unit dedup is held (it would "
+        "otherwise run without nickname merging). Restore the file (git checkout "
+        "data/unit_nicknames.yaml) or fix UNIT_NICKNAMES_PATH, then re-run",
+    )
 
 
 @lru_cache(maxsize=2)
 def _load_nicknames(path: str) -> dict:
-    """Load the curated nickname -> canonical-name map. {} on any error (graceful)."""
+    """Load the curated nickname -> canonical-name map. A missing/corrupt table raises
+    NicknameTableError on EVERY call (the step holds) but alerts once per process and path;
+    lru_cache never caches an exception, so a fixed file is picked up on the next call.
+    """
+
     try:
         import yaml
-        from pathlib import Path as _P
 
-        p = _P(path)
+        p = Path(path)
         if not p.is_file():
-            return {}
+            raise FileNotFoundError(path)
         data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        return {
+        table = {
             str(k).strip().lower(): str(v)
             for k, v in (data.get("nicknames", {}) or {}).items()
         }
-    except Exception:
-        return {}
+        with _alert_lock:
+            _alerted_paths.discard(
+                path
+            )  # readable again: a later failure alerts afresh
+        return table
+    except Exception as e:
+        _alert_unreadable_once(path, e)
+        raise NicknameTableError(f"unit nickname table unreadable: {path}") from e
 
 
 def resolve_nickname(name: str) -> Optional[str]:
@@ -350,7 +494,7 @@ def resolve_nickname(name: str) -> Optional[str]:
     unit name; else None. Tolerates a leading 'the' and surrounding punctuation."""
     if not name:
         return None
-    path = os.getenv("UNIT_NICKNAMES_PATH", "data/unit_nicknames.yaml")
+    path = os.getenv("UNIT_NICKNAMES_PATH") or str(NICKNAMES_PATH)
     table = _load_nicknames(path)
     key = name.strip().lower().strip("\"'.,")
     if key in table:
@@ -403,7 +547,11 @@ def derive_unit_key(name: str, *, infantry_default: bool = True) -> UnitKey:
 
     arm = _resolve_arm(arm, expanded, service, echelon, bool(cc), infantry_default)
     return UnitKey(
-        numbers=frozenset(numbers), service=service, arm=arm, echelon=echelon
+        numbers=frozenset(numbers),
+        service=service,
+        arm=arm,
+        echelon=echelon,
+        nation=detect_nation(expanded),
     )
 
 
@@ -430,6 +578,24 @@ def _resolve_arm(arm, expanded, service, echelon, is_cc, infantry_default):
     return None
 
 
+# Echelons where an unmarked bare number ("5th Army") is an Allied formation: a German record
+# always names its nationality or arm ("5th Panzer Army"), so one-sided German there is a veto.
+_UNMARKED_ALLIED_ECHELONS = ("army", "corps")
+
+
+def _nation_mismatch(k1: UnitKey, k2: UnitKey) -> Optional[str]:
+    """Nationality veto: two stated nations that differ, or a German-marked side against an
+    unmarked army/corps (bare "5th Army" is not "5th Panzer Army")."""
+    n1, n2 = k1.nation, k2.nation
+    if n1 and n2:
+        return f"nationality mismatch ({n1} vs {n2})" if n1 != n2 else None
+    stated = n1 or n2
+    other = k2 if n1 else k1
+    if stated == "german" and other.echelon in _UNMARKED_ALLIED_ECHELONS:
+        return f"nationality mismatch ({stated} vs unstated {other.echelon})"
+    return None
+
+
 def _unit_key_attr_mismatch(k1: UnitKey, k2: UnitKey) -> Optional[str]:
     """Return an arm/echelon mismatch reason (both sides specified + differing), else None."""
     if k1.arm and k2.arm and k1.arm != k2.arm:
@@ -453,7 +619,7 @@ def _unit_key_mismatch_reason(k1: UnitKey, k2: UnitKey) -> Optional[str]:
         return "combat command without parent division (underspecified)"
     if k1.service != k2.service:
         return f"service mismatch ({k1.service} vs {k2.service})"
-    return _unit_key_attr_mismatch(k1, k2)
+    return _nation_mismatch(k1, k2) or _unit_key_attr_mismatch(k1, k2)
 
 
 def unit_keys_match(k1: UnitKey, k2: UnitKey) -> tuple[bool, str]:
@@ -490,6 +656,13 @@ def defaulted_arm_review_reason(name1: str, name2: str) -> Optional[str]:
         return None
     explicit = raw1.arm or raw2.arm
     return f"arm unstated on one side (defaulted infantry) vs {explicit} — review"
+
+
+def is_bare_combat_command(name: str) -> bool:
+    """True for a unit name that is a Combat Command with no parent division ("Combat Command B",
+    "CCR"): it names a different formation in every armored division (public: dedup rules use it).
+    """
+    return _is_bare_combat_command(derive_unit_key(name).numbers)
 
 
 def _is_bare_combat_command(numbers) -> bool:

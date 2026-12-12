@@ -1,6 +1,8 @@
 """Strict output schema for places files (output/places/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
+    MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
     QUALITY_FLAGS_PROPERTY,
     entity_version,
@@ -8,6 +10,37 @@ from src.schemas import (
     make_nullable,
     ulid_field,
     url_field,
+)
+from src.schemas.photo_fields import WEB_PHOTO_PROPERTIES
+
+# The place types the extraction prompt offers and the extractor accepts (one tuple: the prompt text,
+# batch_parallel's validity check and the PlaceMention model derive from it). The stored
+# ``geography_type`` below stays a FREE string on purpose: stored records and later enrichment
+# (e.g. the situational/relative types in extraction/places.py) carry values outside this tuple,
+# and narrowing the schema would be a schema-version change.
+GEOGRAPHY_TYPES = (
+    "city",
+    "town",
+    "village",
+    "country",
+    "region",
+    "province",
+    "state",
+    "sea",
+    "ocean",
+    "river",
+    "lake",
+    "mountain",
+    "island",
+    "peninsula",
+    "continent",
+    "military_base",
+    "battlefield",
+    "fortification",
+    "bridge",
+    "port",
+    "airfield",
+    "other",
 )
 
 PLACES_OUTPUT_SCHEMA = {
@@ -19,6 +52,8 @@ PLACES_OUTPUT_SCHEMA = {
     "additionalProperties": False,
     "properties": {
         **METADATA_PROPERTIES,
+        # Maps whose vision-read features show this record (D23; unioned by MapID + MapFeatureID).
+        "map_mentions": MAP_MENTIONS_FIELD,
         **QUALITY_FLAGS_PROPERTY,
         "PlaceID": ulid_field(),
         "current_name": make_nullable("string"),
@@ -37,6 +72,15 @@ PLACES_OUTPUT_SCHEMA = {
         # Geocoding-enrichment outputs (places_grok_geocode cascade) + identity fields.
         "country": make_nullable("string"),
         "geocode_source": make_nullable("string"),
+        # Provenance of a stored geocode (optional; only real values are written).
+        "geocoded_at": make_nullable("string"),
+        "geocode_query": make_nullable("string"),
+        "geocode_model": make_nullable("string"),
+        "geocode_request_id": make_nullable("string"),
+        "geocode_osm_type": make_nullable("string"),
+        "geocode_osm_id": {"type": ["integer", "null"]},
+        "geocode_license": make_nullable("string"),
+        "geocode_attribution": make_nullable("string"),
         "geo_review": make_nullable("string"),
         "place_name": make_nullable("string"),
         "identified_as": make_nullable("string"),
@@ -50,7 +94,11 @@ PLACES_OUTPUT_SCHEMA = {
         # wikipedia_checked_at is stamped even on a miss so it is not re-fetched.
         "wikipedia_url": make_nullable("string"),
         "wikipedia_checked_at": make_nullable("string"),
-        "images": {"type": ["array", "null"], "items": {"type": ["object", "string"]}},
+        # an entry is a web photo (src/enrichment/web_photos, its fields named) or a legacy URL
+        "images": {
+            "type": ["array", "null"],
+            "items": {"type": ["object", "string"], "properties": WEB_PHOTO_PROPERTIES},
+        },
         # OpenSERP (Phase 3) web/source results for the place + gate.
         "web_results": {
             "type": ["array", "null"],
@@ -98,6 +146,22 @@ PLACES_OUTPUT_SCHEMA = {
             },
         },
         "hierarchy": {"type": ["array", "object", "null"]},
+        # 2.33 (D23): where a place read off a map is expected to be (src/utils/geocode_context):
+        # the map's area, from the places its citing passages and its own geocoded places name.
+        # A hint for matching and geocoding, never a coordinate of this place.
+        "geocode_context": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "latitude": {"type": "number"},
+                "longitude": {"type": "number"},
+                "radius_km": {"type": "number"},
+                "country": make_nullable("string"),
+                "text": make_nullable("string"),
+                "MapID": ulid_field(nullable=True),
+                "source": enum_field(["map_context"]),
+            },
+        },
         # --- schema.org-aligned additive fields (adopted 2026-10-27; see
         # docs/current/design/SCHEMA_ORG_REVIEW.md). All nullable + closed; our own strict idiom,
         # not schema.org's loose shapes. ---
@@ -180,28 +244,21 @@ PLACES_OUTPUT_SCHEMA = {
         # attribute (Hill 400, the Hürtgen heights). schema.org names `elevation` on GeoCoordinates;
         # we give it a named field rather than burying it in additionalProperty. null-over-guess.
         "elevation_m": {"type": ["number", "null"]},
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "MentionID": ulid_field(),
-                    "EventID": ulid_field(),
-                    "Event_Name": make_nullable("string"),
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "Sub_event_Name": make_nullable("string"),
-                    "book": make_nullable("string"),
-                    "author": make_nullable("string"),
-                    "series": make_nullable("string"),
-                    "context": make_nullable("string"),
-                    "original_text": make_nullable("string"),
-                    "role_in_event": make_nullable("string"),
-                    "date_context": make_nullable("string"),
-                    "DateMentionID": ulid_field(nullable=True),
-                    "nationality": make_nullable("string"),
-                },
-            },
-        },
+        "event_mentions": event_mentions_field(
+            "EventID",
+            "Event_Name",
+            "Sub_eventID",
+            "Sub_event_Name",
+            "book",
+            "author",
+            "series",
+            "context",
+            "original_text",
+            "role_in_event",
+            "date_context",
+            "DateID",
+            "nationality",
+        ),
         "enrichment_status": enum_field(
             [
                 "enriched",

@@ -167,9 +167,8 @@ def test_short_retry_after_is_honored_once(wire):
     assert 1.0 <= time.monotonic() - t0 < 4 and wire.calls == 2
 
 
-@pytest.mark.parametrize("status", [403, 503])
-def test_block_and_server_errors_are_transient(wire, status):
-    wire.status, wire.retry_after = status, None
+def test_server_error_is_transient(wire):
+    wire.status, wire.retry_after = 503, None
     assert _get() is WC.TRANSIENT
 
 
@@ -214,7 +213,7 @@ def test_one_actionable_warning_per_cause_not_per_lookup(wire, caplog):
     assert len(lines) == 1, lines
     assert "reason=rate_limited" in lines[0] and "count=1" in lines[0]
     assert (
-        "rate_limiting" in lines[0]
+        "rate limiting" in lines[0]
     )  # carries the action note (observe joins words with _)
     assert not any("backoff_active" in m for m in lines)
     assert WC._transient_counts[("wikipedia", "backoff_active")] == 30
@@ -226,14 +225,14 @@ def test_new_cause_warns_afresh_same_cause_stays_quiet(wire, caplog):
     caplog.set_level(logging.WARNING)
     _get("A")  # 429 rate_limited
     WC._backoff_until.clear()
-    wire.status, wire.retry_after = 403, None
+    wire.status, wire.retry_after = 500, None
     _get("B")  # a different cause is a different problem
     WC._backoff_until.clear()
     wire.status, wire.retry_after = 429, "60"
     _get("C")  # rate_limited again, same episode: quiet
     lines = _wm_lines(caplog, "transient")
     assert len(lines) == 2
-    assert "reason=rate_limited" in lines[0] and "reason=blocked" in lines[1]
+    assert "reason=rate_limited" in lines[0] and "reason=fetch_error" in lines[1]
 
 
 def test_new_outage_after_recovery_warns_again(wire, caplog):
@@ -243,12 +242,11 @@ def test_new_outage_after_recovery_warns_again(wire, caplog):
 
     observe.reset_counted_warnings()
     caplog.set_level(logging.WARNING)
-    wire.status, wire.retry_after = 403, None
+    wire.status, wire.retry_after = 500, None
     _get("A")
-    WC._backoff_until.clear()  # block back-off over (host free again)
     wire.status, wire.body = 200, b'{"query": {}}'
     assert _get("ok").status_code == 200  # recovery -> next failure is a new episode
-    wire.status = 403
+    wire.status = 500
     _get("B")
     assert len(_wm_lines(caplog, "transient")) == 2
 
@@ -362,13 +360,6 @@ def test_stored_backoff_is_capped(wire):
     assert WC._backoff_remaining("en.wikipedia.org") <= WC.MAX_BACKOFF_SECONDS
 
 
-def test_403_backs_the_host_off(wire):
-    wire.status, wire.retry_after = 403, None
-    assert _get() is WC.TRANSIENT
-    assert _get() is WC.TRANSIENT
-    assert wire.calls == 1  # second call held back by the block back-off
-
-
 def test_threads_wait_out_a_short_backoff_instead_of_deferring(wire):
     """Bounded-parallel Phase 2: one short 429 must not defer every other worker."""
     import threading
@@ -402,7 +393,7 @@ def variant(monkeypatch):
     from src.enrichment._wikipedia_common import cached_variant_search
 
     mem = _MemCache()
-    monkeypatch.setattr(SC, "_cache_backend", mem)
+    monkeypatch.setitem(SC._backend, "b", mem)
     monkeypatch.delenv("NOTIFICATION_TOPIC_ARN", raising=False)
     WC.reset_state()
     images: dict = {}
@@ -456,7 +447,7 @@ class _Grok:
 def test_people_not_found_stamp(wire, monkeypatch, transient):
     import src.extraction.enrich_biographies as EB
 
-    def fake_steps(name, bio, grok, search_references_flag):
+    def fake_steps(name, bio, grok, search_references_flag, person_data):
         if transient:
             WC.mark_transient(WC.PEOPLE, name, "lookup")
         return False
@@ -591,7 +582,7 @@ def real_cache(monkeypatch):
     import src.utils.search_cache as SC
 
     mem = _MemCache()
-    monkeypatch.setattr(SC, "_cache_backend", mem)
+    monkeypatch.setitem(SC._backend, "b", mem)
     # undo the wire fixture's no-op stubs so the real cache logic runs
     monkeypatch.setattr(SC, "get_cached", _REAL_GET)
     monkeypatch.setattr(SC, "cache_result", _REAL_PUT)

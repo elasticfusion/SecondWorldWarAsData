@@ -12,6 +12,7 @@ fails loudly.
 """
 
 import logging
+from botocore.exceptions import ClientError
 import os
 from unittest.mock import MagicMock, patch
 
@@ -135,8 +136,10 @@ def test_12_status_check_error_emits_canonical_observ(caplog):
     """A status-check exception returns the 'pending' skip sentinel (so a transient fault
     doesn't mark a batch failed) — but it MUST be a loud canonical anomaly so a persistent
     broken check is distinguishable from a still-running batch."""
-    with patch.object(bp, "requests") as req:
-        req.get.side_effect = RuntimeError("connection reset")
+    with patch("src.utils.batch_api.requests.request") as req:
+        req.side_effect = RuntimeError(
+            "connection reset"
+        )  # not a network error: no retry
         with caplog.at_level(logging.ERROR):
             status = bp._check_batch_status("fake-key", "batch-123", 0)
     assert status == "pending"  # behavioral contract preserved
@@ -149,7 +152,7 @@ def test_12_status_check_error_emits_canonical_observ(caplog):
 # --- #13: trigger_handler `_submit_ocr` except -> False ------------------------------------------
 
 
-def test_13_submit_ocr_error_emits_canonical_observ(caplog):
+def test_13_submit_ocr_error_emits_canonical_observ(caplog, no_rename_check):
     """An OCR submit exception must emit a canonical OBSERV (key=..) at the point of loss and
     still return False — the raw doc is dropped from intake with nothing to re-drive it.
     """
@@ -190,7 +193,9 @@ def test_14_manifest_keys_dropped_retries_exhausted(caplog):
     point of loss BEFORE the exception propagates to the caller."""
     s3 = MagicMock()
     # Always read an empty manifest (etag None -> create path) ...
-    s3.get_object.side_effect = Exception("no manifest yet")
+    s3.get_object.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchKey"}}, "GetObject"
+    )
     # ... and always fail the conditional PUT with a RETRYABLE conflict so the loop exhausts
     # all 8 attempts and raises at the exhaustion point (keys dropped).
     err = Exception("conflict")
@@ -216,7 +221,9 @@ def test_14_manifest_keys_dropped_non_retryable(caplog):
     """A non-retryable write error (e.g. AccessDenied) also drops the keys — it too must emit the
     canonical OBSERV at the point of loss before surfacing."""
     s3 = MagicMock()
-    s3.get_object.side_effect = Exception("no manifest yet")
+    s3.get_object.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchKey"}}, "GetObject"
+    )
     err = Exception("denied")
     err.response = {"Error": {"Code": "AccessDenied"}}
     s3.put_object.side_effect = err

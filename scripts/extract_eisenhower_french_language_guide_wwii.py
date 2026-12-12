@@ -10,6 +10,11 @@ from pathlib import Path
 
 import fitz
 
+import sys
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_URL = "https://www.eisenhowerlibrary.gov/sites/default/files/file/French_Language_Guide.pdf"
 PDF_CACHE = (

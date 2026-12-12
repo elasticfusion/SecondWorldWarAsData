@@ -7,18 +7,17 @@
 """
 
 
-def test_normalize_name_single_lru_cache():
-    from src.extraction.people import _normalize_name
+def test_normalize_name_is_the_shared_cached_owner():
+    # people's private alias is gone: it uses text_utils.normalize_name (itself lru-cached)
+    import src.extraction.people as P
+    from src.utils.text_utils import normalize_name
 
-    # A single lru_cache exposes cache_info with the OUTER maxsize; a double-wrap would have nested
-    # the real function one level down (the inner cache unreachable).
-    info = _normalize_name.cache_info()
-    assert info.maxsize == 5000
-    # directly callable + actually caches (second call is a hit)
-    _normalize_name.cache_clear()
-    _normalize_name("Gen. Patton")
-    _normalize_name("Gen. Patton")
-    assert _normalize_name.cache_info().hits >= 1
+    assert not hasattr(P, "_normalize_name")
+    assert P.normalize_name is normalize_name
+    normalize_name.cache_clear()
+    normalize_name("Gen. Patton")
+    normalize_name("Gen. Patton")
+    assert normalize_name.cache_info().hits >= 1
 
 
 def test_add_event_mention_dedup_tolerates_legacy_mention():

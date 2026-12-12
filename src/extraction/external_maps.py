@@ -8,13 +8,14 @@ Import external maps from YAML file and link to events/places/dates.
 
 import json
 import logging
-from src.extraction.map_common import base_map_record, external_map_fields
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ulid
 import yaml
+
+from src.extraction.map_common import base_map_record, external_map_fields
+from src.utils.entity_records import mention_sub_event
+from src.utils.ids import new_ulid
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -75,7 +76,7 @@ def _get_first_event_mention(
             return (
                 mention.get("EventID"),
                 mention.get("Event_Name"),
-                mention.get("Sub_eventID"),
+                mention_sub_event(mention),
                 mention.get("Sub_event_Name"),
             )
     return None
@@ -124,10 +125,10 @@ def find_event_from_place(
     return None
 
 
-def find_place_mention_id(
+def find_place_id(
     place_keywords: List[str], sub_event_id: str, places_dir: Path
 ) -> Optional[str]:
-    """Find PlaceMentionID from keywords within event context."""
+    """Find PlaceID from keywords within event context."""
     for place_file in places_dir.glob("*.json"):
         try:
             with open(place_file, encoding="utf-8") as f:
@@ -135,7 +136,7 @@ def find_place_mention_id(
 
             # Check if place is mentioned in this sub-event
             event_mentions = place_data.get("event_mentions", [])
-            if not any(m.get("Sub_eventID") == sub_event_id for m in event_mentions):
+            if not any(mention_sub_event(m) == sub_event_id for m in event_mentions):
                 continue
 
             # Match keywords
@@ -154,7 +155,7 @@ def find_place_mention_id(
 
 
 def find_date_match(date_str: str, sub_event_id: str, dates_dir: Path) -> Optional[str]:
-    """Find DateMentionID from date within event context."""
+    """Find DateID from date within event context."""
     for date_file in dates_dir.glob("*.json"):
         try:
             with open(date_file, encoding="utf-8") as f:
@@ -168,7 +169,7 @@ def find_date_match(date_str: str, sub_event_id: str, dates_dir: Path) -> Option
             # Check if date is mentioned in this sub-event
             event_mentions = date_data.get("event_mentions", [])
             for mention in event_mentions:
-                if mention.get("Sub_eventID") == sub_event_id:
+                if mention_sub_event(mention) == sub_event_id:
                     return date_data.get("DateID")
 
         except (json.JSONDecodeError, KeyError) as e:
@@ -184,13 +185,13 @@ def find_date_match(date_str: str, sub_event_id: str, dates_dir: Path) -> Option
 def create_map_record(
     map_data: Dict[str, Any],
     event_match: tuple[str, str, str, str],
-    place_mention_id: Optional[str],
-    date_mention_id: Optional[str],
+    place_id: Optional[str],
+    date_id: Optional[str],
     storage_backend: str,
 ) -> Dict[str, Any]:
     """Create map record with all metadata."""
     event_id, event_name, sub_event_id, sub_event_name = event_match
-    map_id = str(ulid.new())
+    map_id = new_ulid()
 
     record = {
         **base_map_record(
@@ -208,9 +209,9 @@ def create_map_record(
             sub_event_id=sub_event_id,
             sub_event_name=sub_event_name,
             place_name=map_data.get("place_keywords", [None])[0],
-            place_mention_id=place_mention_id,
+            place_id=place_id,
             date=map_data.get("date"),
-            date_mention_id=date_mention_id,
+            date_id=date_id,
         ),
         **external_map_fields(
             external_source=map_data["external_source"],
@@ -224,7 +225,12 @@ def create_map_record(
             found_date=map_data.get("found_date"),
         ),
     }
+    from src.extraction import map_finds
 
+    # D17: the curated list is a person's: trusted as it is
+    record["found_trust"] = map_finds.trust(
+        map_finds.HUMAN_SUBMITTED, map_finds.CURATED
+    )
     return record
 
 
@@ -266,7 +272,7 @@ def _check_duplicate(
             with open(existing_file, encoding="utf-8") as f:
                 existing = json.load(f)
 
-            if existing.get("Sub_eventID") == sub_event_id:
+            if mention_sub_event(existing) == sub_event_id:
                 # Check if same external source
                 if existing.get("external_source_url") == external_source_url:
                     return True
@@ -275,6 +281,18 @@ def _check_duplicate(
             continue
 
     return False
+
+
+def _save_record(output_path: Path, record: Dict[str, Any]) -> tuple[bool, str]:
+    """Write a map record through the schema guard; (False, why) when it is refused."""
+    from src.utils.file_lock import write_json_with_lock
+
+    if not write_json_with_lock(output_path, record, entity="maps"):
+        return (
+            False,
+            f"✗ Schema guard refused {output_path.name} (see the BLOCKED line)",
+        )
+    return True, f"✓ Saved: {output_path.name}"
 
 
 def _process_single_map(
@@ -310,9 +328,9 @@ def _process_single_map(
 
     logger.info(f"  ✓ Event: {event_match[1]} / {event_match[3]}")
 
-    # Get place mention ID
-    place_mention_id = find_place_mention_id(place_keywords, event_match[2], places_dir)
-    if place_mention_id:
+    # Get the PlaceID
+    place_id = find_place_id(place_keywords, event_match[2], places_dir)
+    if place_id:
         logger.info(f"  ✓ Place: {place_keywords[0]}")
 
     # Check for duplicate
@@ -322,28 +340,24 @@ def _process_single_map(
         return False, "⚠ Map already exists for this sub-event"
 
     # Optional: Find date match
-    date_mention_id = None
+    date_id = None
     date_str = map_data.get("date")
     if date_str and dates_dir.exists():
-        date_mention_id = find_date_match(date_str, event_match[2], dates_dir)
-        if date_mention_id:
+        date_id = find_date_match(date_str, event_match[2], dates_dir)
+        if date_id:
             logger.info(f"  ✓ Date: {date_str}")
 
     # Create and save record
     record = create_map_record(
         map_data,
         event_match,
-        place_mention_id,
-        date_mention_id,
+        place_id,
+        date_id,
         storage_backend,
     )
 
     output_path = output_dir / f"{record['MapID']}.json"
-    from src.utils.file_lock import write_json_with_lock
-
-    write_json_with_lock(output_path, record)
-
-    return True, f"✓ Saved: {output_path.name}"
+    return _save_record(output_path, record)
 
 
 def import_maps(
@@ -419,20 +433,30 @@ def import_maps(
 
 
 def _rebuild_index(output_dir: Path) -> None:
-    """Rebuild index.json from all map files in output_dir."""
+    """Add every map file of output_dir to index.json (``persist_index``: merged under the lock,
+    read back and validated, never a full overwrite)."""
+    from src.extraction._entity_common import persist_index
+    from src.utils.observe import observe_warn_counted
+
     index = {}
     for f in output_dir.glob("*.json"):
         if f.name == "index.json":
             continue
         try:
-            data = json.load(f.open(encoding="utf-8"))
+            with f.open(encoding="utf-8") as fh:
+                data = json.load(fh)
             map_id = data.get("MapID", f.stem)
             index[map_id] = f.name
-        except (json.JSONDecodeError, OSError):
-            continue
-    index_file = output_dir / "index.json"
-    with open(index_file, "w", encoding="utf-8") as fh:
-        json.dump(index, fh, indent=2, ensure_ascii=False)
+        except (json.JSONDecodeError, OSError, AttributeError) as e:
+            observe_warn_counted(
+                "external_maps",
+                "index_skipped_unreadable",
+                key=(type(e).__name__,),
+                file=f.name,
+                note="a map file could not be read, so it is missing from index.json; repair "
+                "or delete the file, then re-run the import",
+            )
+    persist_index(output_dir / "index.json", index)
     logger.info(f"  Updated index.json ({len(index)} maps)")
 
 

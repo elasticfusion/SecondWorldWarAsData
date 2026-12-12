@@ -20,12 +20,13 @@ Outcomes:
 
 from __future__ import annotations
 
-import hashlib
 import re
 import secrets
 import unicodedata
 from dataclasses import dataclass
 from typing import Callable, List, Optional
+
+from src.utils.hashing import sha256_tagged
 
 _LEADING_ARTICLES = ("the", "a", "an")
 
@@ -53,7 +54,7 @@ class IdentityDecision:
 
 
 def content_checksum(data: bytes) -> str:
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+    return sha256_tagged(data)
 
 
 def _rand_suffix(n: int = 6) -> str:

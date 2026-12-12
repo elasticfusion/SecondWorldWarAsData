@@ -60,13 +60,13 @@ def test_post_process_phase2_audits_before_dedup(monkeypatch):
         ecs_entrypoint, "_post_sync_referential_enforce", lambda lbl: order.append(lbl)
     )
 
-    def _dedup(env):
+    def _dedup():
         order.append("dedup")
         raise _Stop
 
     monkeypatch.setattr(ecs_entrypoint, "_run_dedup_detection", _dedup)
     with pytest.raises(_Stop):
-        ecs_entrypoint._post_process("phase2_extract.py", {})
+        ecs_entrypoint._post_process("phase2_extract.py")
     assert order[:2] == ["Phase 2 (post-sync)", "dedup"]
 
 

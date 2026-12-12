@@ -29,24 +29,24 @@ def test_a_phase2_batch_is_recorded_in_task_at_submit(ecs):
     )
 
 
-def test_nothing_is_recorded_outside_ecs_or_phase2(monkeypatch):
+def test_nothing_is_recorded_outside_ecs_or_the_rounds_phases(monkeypatch):
     monkeypatch.delenv("ECS_TASK_ID", raising=False)
     monkeypatch.delenv("ECS_CONTAINER_METADATA_URI_V4", raising=False)
     monkeypatch.setenv("PIPELINE_PHASE", "phase2_extract")
     with mock.patch.object(jq, "enqueue_job") as put:
         jq.record_in_task("b-1", "n", 1)
         monkeypatch.setenv("ECS_TASK_ID", "t-1")
-        monkeypatch.setenv("PIPELINE_PHASE", "phase3_enrich_data")
+        monkeypatch.setenv("PIPELINE_PHASE", "phase1_parse")  # no batch rounds
         jq.record_in_task("b-1", "n", 1)
     put.assert_not_called()
 
 
 def test_the_retrieved_mark_never_creates_a_row_for_other_phases(monkeypatch):
     monkeypatch.setenv("ECS_TASK_ID", "t-1")
-    monkeypatch.setenv("PIPELINE_PHASE", "phase3_enrich_data")
-    with mock.patch.object(jq, "update_job_status") as upd:
+    monkeypatch.setenv("PIPELINE_PHASE", "phase1_parse")
+    with mock.patch.object(jq, "_get_table") as table:
         jq.mark_retrieved_in_task("b-1")
-    upd.assert_not_called()
+    table.assert_not_called()
 
 
 @pytest.fixture
@@ -178,7 +178,7 @@ def test_a_resumed_run_stopped_mid_run_goes_back_to_the_poller(ep, monkeypatch):
     monkeypatch.setattr(ep, "_current_resume_batch", "b-3")
     with (
         mock.patch("src.utils.job_queue.update_job_status") as status,
-        mock.patch("src.utils.observe.observe_error") as warn,
+        mock.patch.object(ep, "observe_error") as warn,
     ):
         ep._requeue_interrupted_resume()
     status.assert_called_once_with("b-3", "ready")
@@ -214,14 +214,19 @@ def test_the_submitted_ids_fall_back_to_the_dynamo_metrics_copy(ep):
 # --- observability --------------------------------------------------------------------------
 
 
-def test_a_hand_off_alerts_the_book_and_round_on_the_standard_topic(ep, monkeypatch):
+def test_a_hand_off_is_logged_not_alerted(ep, monkeypatch, caplog):
+    """Owner 2026-12-09: a round handed to the poller is normal progress - a log line with the
+    book and round, never an email/Slack alert."""
+    import logging
+
     monkeypatch.setenv("BOOK_NAME", "USA-E-XChannel")
     monkeypatch.delenv("BATCH_IN_TASK_WAIT_MINUTES", raising=False)
-    with mock.patch("src.utils.observe.publish_alert") as alert:
-        ep._alert_handed_off("b-5", "phase2-USA-E-XChannel-15files-r3-812reqs")
-    subject, text = alert.call_args.args
-    assert "round 3 handed to the poller" in subject and "USA-E-XChannel" in subject
-    assert "b-5" in text and "Nothing was retried live" in text
+    with mock.patch.object(ep, "publish_alert") as alert, caplog.at_level(logging.INFO):
+        ep._log_handed_off("b-5", "phase2-USA-E-XChannel-15files-r3-812reqs")
+    alert.assert_not_called()
+    assert "OBSERV batch.handed_off_task status=ok" in caplog.text
+    assert "book=USA-E-XChannel" in caplog.text and "round=3" in caplog.text
+    assert "batch=b-5" in caplog.text
 
 
 def test_the_hand_off_does_not_also_send_the_old_submitted_notice(
@@ -299,7 +304,9 @@ def test_shared_requests_are_counted_and_logged(tmp_path, monkeypatch, caplog):
         assert client._flight_shared == 2
         with caplog.at_level("INFO"):
             client.log_cache_stats()
-        assert "OBSERV grok.single_flight shared=2 asked_itself=0" in caplog.text
+        assert (
+            "OBSERV grok.single_flight status=ok shared=2 asked_itself=0" in caplog.text
+        )
     finally:
         gc.current_book.reset(token)
 
@@ -312,7 +319,7 @@ def test_the_spot_handler_requeues_last_after_the_lock_and_lease(ep, monkeypatch
         "_release_nat_lease",
         "_requeue_interrupted_resume",
     ):
-        monkeypatch.setattr(ep, name, lambda *a, _n=name: order.append(_n))
+        monkeypatch.setattr(ep, name, lambda *a, _n=name, **kw: order.append(_n))
     with pytest.raises(SystemExit):
         ep._handle_sigterm(15, None)
     assert order[-1] == "_requeue_interrupted_resume"

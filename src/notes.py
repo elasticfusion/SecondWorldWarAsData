@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from src.utils.observe import observe_warn_counted
+
 # A notes section heading (optionally block-quoted / emphasised): "### Footnotes", "> ## Notes".
 _HEADING = re.compile(
     r"^[ \t]{0,3}(?:>[ \t]?){0,3}#{1,6}[ \t]*\*{0,2}(Footnotes|Endnotes|Notes)\*{0,2}[ \t]*$",
@@ -123,7 +125,7 @@ def _match_definition(line: str, base_url: str) -> Optional[Tuple[int, str, str]
 
 def _parse_section(
     lines: List[str], kind: str, base_url: str
-) -> Tuple[Dict[int, Note], List[int]]:
+) -> Tuple[Dict[int, Note], List[int], int]:
     """Parse definition lines (with continuation lines) into notes keyed by number, plus the
     numbers defined more than once. A repeated number keeps its FIRST definition: merging two
     texts under one number would be false provenance.
@@ -131,12 +133,15 @@ def _parse_section(
     A note runs to the NEXT definition (or the section end), across blank lines: a note can hold
     several paragraphs or a quoted list (CBI-Mission note 23: "The six points of General Brett's
     plan were:" + six quoted points + "Memo cited n. 21(1)."), and ending it at the first blank
-    line dropped all of that text. Its paragraphs are kept apart by a newline."""
+    line dropped all of that text. Its paragraphs are kept apart by a newline.
+
+    The third result is how many of ``lines`` belong to the notes: ``len(lines)`` when the notes
+    ran to the end, else the index of the heading / navigation line that ended them."""
     notes: Dict[int, Note] = {}
     duplicates: List[int] = []
     current: Optional[Note] = None
     gap = False
-    for raw in lines:
+    for index, raw in enumerate(lines):
         line = _QUOTE_PREFIX.sub("", raw).strip()
         if not line:
             gap = current is not None  # a blank (or bare '>') line separates paragraphs
@@ -153,11 +158,15 @@ def _parse_section(
             continue
         if current is not None:  # continuation of a multi-line / multi-paragraph note
             if _ends_notes(line):
-                break  # a heading or the page navigation: the notes are over
+                return (
+                    notes,
+                    duplicates,
+                    index,
+                )  # a heading / the navigation: notes are over
             cont = _MD_ESCAPE.sub(r"\1", line)
             current.text = f"{current.text}{chr(10) if gap else ' '}{cont}".strip()
             gap = False
-    return notes, duplicates
+    return notes, duplicates, len(lines)
 
 
 _MD_HEADING = re.compile(r"^#{1,6}\s")
@@ -191,6 +200,58 @@ def _section_end(content: str, start: int) -> int:
     return len(content)
 
 
+def _warn_notes_after_rule(content: str, rule_end: int, ended_by: str) -> None:
+    """A horizontal rule ended the notes: when note definitions follow it, those notes stay in the
+    body. Name the rule as the cause so the source markdown can be fixed."""
+    if rule_end >= len(content) or ended_by:
+        return
+    rest = content[rule_end:]
+    later = [
+        n
+        for n in (definition_number(line) for line in rest.splitlines())
+        if n is not None
+    ]
+    if later:
+        observe_warn_counted(
+            "notes",
+            "rule_ended_notes",
+            key=(str(later[0]),),
+            note="a horizontal rule inside the notes section ended it early; the notes after it "
+            "stay in the body - remove the rule from the source markdown",
+            first_stranded_note=later[0],
+            stranded=len(later),
+        )
+
+
+def _ended_by(lines: List[str], used: int) -> str:
+    """The first line the parser did not read as a note (``""`` when it read them all)."""
+    return _QUOTE_PREFIX.sub("", lines[used]).strip() if used < len(lines) else ""
+
+
+def _section_notes_end(
+    head_start: int, rule_end: int, raw: List[str], lines: List[str], used: int
+) -> int:
+    """End offset of the notes section: only what the parser read, unless a nav line (or the
+    footer text up to the rule) follows, which goes with the notes."""
+    # A heading after the notes starts a section (an appendix, a "Bibliographical Note")
+    # that stays in the body: cut only what the parser read. A site-navigation line is
+    # page chrome: it and the footer text up to the rule go with the notes, as before.
+    end = head_start + sum(len(r) for r in raw[: 1 + used])
+    ended_by = _ended_by(lines, used)
+    if end < rule_end and is_nav_line(ended_by):
+        end = rule_end
+    elif end < rule_end and _MD_HEADING.match(ended_by):
+        observe_warn_counted(
+            "notes",
+            "heading_ended_notes",
+            key=(ended_by[:60],),
+            note="a section follows the notes with no rule between; it was kept in the "
+            "body. Check it is narrative and not more notes",
+            heading=ended_by[:120],
+        )
+    return end
+
+
 def _find_section(
     content: str, base_url: str
 ) -> Optional[Tuple[int, int, Dict[int, Note], List[int]]]:
@@ -198,23 +259,42 @@ def _find_section(
     holds note definitions. Later headings without definitions (a narrative "Notes on Sources", an
     appendix) are skipped instead of hiding the real section."""
     for head in reversed(list(_HEADING.finditer(content))):
-        end = _section_end(content, head.end())
-        lines = content[head.start() : end].splitlines()[1:]
-        notes, duplicates = _parse_section(lines, _kind_for(head.group(1)), base_url)
-        if notes:
-            return head.start(), end, notes, duplicates
+        rule_end = _section_end(content, head.end())
+        raw = content[head.start() : rule_end].splitlines(keepends=True)
+        lines = [line.rstrip("\r\n") for line in raw[1:]]
+        notes, duplicates, used = _parse_section(
+            lines, _kind_for(head.group(1)), base_url
+        )
+        if not notes:
+            continue
+        end = _section_notes_end(head.start(), rule_end, raw, lines, used)
+        ended_by = _ended_by(lines, used)
+        _warn_notes_after_rule(content, rule_end, ended_by or "")
+        return head.start(), end, notes, duplicates
     return None
 
 
+_NAV_ANCHOR = re.compile(
+    r"\[(?:Table of Contents|Previous Chapter|Next Chapter)\]\([^)\s]{0,300}\)",
+    re.IGNORECASE,
+)
+
+
 def _strip_nav(text: str) -> Tuple[str, int]:
+    """Remove the navigation LINKS of each navigation line (and the separators between them). Words
+    on the same line that are not navigation are narrative and stay."""
     removed = 0
 
     def _sub(m: "re.Match[str]") -> str:
         nonlocal removed
-        if len(_NAV_LINK.findall(m.group(0))) < _NAV_MIN_LINKS:
-            return m.group(0)
+        line = m.group(0)
+        if len(_NAV_LINK.findall(line)) < _NAV_MIN_LINKS:
+            return line
         removed += 1
-        return ""
+        rest = _NAV_ANCHOR.sub(" ", _QUOTE_PREFIX.sub("", line))
+        if not re.search(r"\w", rest):
+            return ""
+        return re.sub(r"\s{2,}", " ", rest).strip(" \t*|-")
 
     return _NAV.sub(_sub, text), removed
 

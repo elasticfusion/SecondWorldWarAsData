@@ -58,12 +58,13 @@ _ULID_PAD = "0" * 26
 
 
 def _id(prefix: str, n: int) -> str:
-    """A schema-shaped (26-char Crockford) stable id: deterministic across runs."""
+    """A schema-shaped stable id, deterministic across runs: 26 Crockford characters with a
+    leading "0" (a ULID's first character is 0-7)."""
     body = (
         f"{prefix}{n:04d}".upper().replace("I", "J").replace("L", "K").replace("O", "P")
     )
     body = body.replace("U", "V")
-    return (body + _ULID_PAD)[:26]
+    return ("0" + body + _ULID_PAD)[:26]
 
 
 _SUB_EVENTS = {
@@ -111,7 +112,6 @@ def _stable_n(*parts: Any) -> int:
 def _mentions(seids: List[str], **fields: Any) -> List[Dict[str, Any]]:
     return [
         {
-            "MentionID": _id("MN", _stable_n(k, sorted(fields.items()))),
             "Event_Name": "Test Event",
             "EventID": _EVENT_ID,
             "Sub_event_Name": f"Sub-event {k}",

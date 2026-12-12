@@ -26,11 +26,19 @@ def test_caption_capped_300():
     assert len(e["title"]) == 300
 
 
-def test_both_linkers_delegate_and_agree():
-    from src.extraction.image_person_link import _build_person_image_entry
-    from src.extraction.image_place_link import _build_place_image_entry
+def test_both_linkers_append_through_the_one_owner(tmp_path):
+    import json
+    from unittest import mock
+
+    from src.extraction import image_person_link, image_place_link
 
     args = ("http://x/i.jpg", "Omaha Beach", "Cross-Channel", "01ABC")
-    assert _build_person_image_entry(*args) == build_image_entry(*args)
-    assert _build_place_image_entry(*args) == build_image_entry(*args)
-    assert _build_person_image_entry(*args) == _build_place_image_entry(*args)
+    with mock.patch(
+        "src.extraction._entity_common.append_entity_image", return_value=True
+    ) as owner:
+        assert image_person_link._append_person_image(tmp_path / "p.json", *args)
+        assert image_place_link._append_place_image(tmp_path / "q.json", *args)
+    assert [c.args[1] for c in owner.call_args_list] == ["image_person", "image_place"]
+    assert not hasattr(image_person_link, "_build_person_image_entry")
+    assert not hasattr(image_place_link, "_build_place_image_entry")
+    json.dumps(build_image_entry(*args))  # the entry is plain JSON

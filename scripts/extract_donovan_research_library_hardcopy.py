@@ -10,6 +10,11 @@ import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
+import sys
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WAYBACK_TIMESTAMP = "20250615140925"
 ORIGINAL_LANDING_URL = (

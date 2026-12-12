@@ -9,7 +9,6 @@ import logging
 
 from src.extraction import starvation_signal as S
 from src.extraction.places import create_place_prompt
-from src.extraction.dates import create_date_prompt
 from src.extraction.people import create_people_prompt
 from src.extraction.weather_central import create_weather_prompt
 
@@ -33,7 +32,7 @@ def test_warn_all_subevents_empty_fires_when_all_empty(caplog):
     with caplog.at_level(logging.WARNING, logger=S.__name__):
         S.warn_all_subevents_empty("people", "E9", sub_events=5, empty=5)
     assert "OBSERV people.all_subevents_empty" in caplog.text
-    assert "event=E9" in caplog.text
+    assert "event_=E9" in caplog.text
 
 
 def test_warn_all_subevents_empty_silent_when_partial(caplog):
@@ -73,15 +72,6 @@ def test_people_prompt_empty_warns_and_counts(caplog):
         out = create_people_prompt(_EMPTY_SE, "E1", "Chapter", empty_counter=counter)
     assert out == ""
     assert "OBSERV people.empty_fulltext_skip" in caplog.text
-    assert counter["empty"] == 1
-
-
-def test_dates_prompt_empty_warns_and_counts(caplog):
-    counter = {"empty": 0}
-    with caplog.at_level(logging.WARNING, logger=S.__name__):
-        out = create_date_prompt(_EMPTY_SE, "E1", "Chapter", empty_counter=counter)
-    assert out == ""
-    assert "OBSERV dates.empty_fulltext_skip" in caplog.text
     assert counter["empty"] == 1
 
 

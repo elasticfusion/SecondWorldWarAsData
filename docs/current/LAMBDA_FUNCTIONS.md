@@ -13,7 +13,7 @@
 | nat-manager | Lambda invoke (SNS records are a no-op) | — | Creates NAT gateway + VPC endpoints; delete primitive (called by nat-teardown, idle-backstop-reaper, openserp-manager) |
 | nat-teardown | EventBridge | 4 hours (+ 10-min self-rescheduled re-check while work runs) | Scheduled NAT/endpoint teardown decider (the `nat_teardown.py` docstring names it the sole owner; `openserp_manager` and the reaper still carry their own guardrails) |
 | openserp-manager | EventBridge | 10 minutes | Idle monitoring, scales OpenSERP to 0, force-tears-down NAT up >2 h with no pipeline tasks |
-| openserp-worker-autoscaler | EventBridge | `WorkerAutoscalerIntervalMinutes` | Scales the OpenSERP SQS worker service on queue depth |
+| openserp-worker-autoscaler | EventBridge | `WorkerAutoscalerIntervalMinutes` | Scales the OpenSERP SQS worker service on queue depth; claims a book's fill drained after 10 min of empty queue and invokes the trigger (`{"source": "openserp-drained", "book": ...}`) to launch it; alerts on a fill whose queue made no progress for 6 h (D22) |
 | idle-backstop-reaper | EventBridge | 1 hour | Force-teardown of NAT/Fargate on a confirmed no-progress stall |
 | ocr-merge | EventBridge (Batch job SUCCEEDED on a Chandra queue) + ECS task state change | — | Merges OCR chunks, promotes chapters to `contentrepository/` |
 | ocr-spot-controller | EventBridge | 1 hour | Routes spot-starved OCR jobs to the on-demand queue (48 h cap) |

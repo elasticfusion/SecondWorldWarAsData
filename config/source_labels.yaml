@@ -1,0 +1,29 @@
+# Sourcing classification (owner decisions D8/D9, 2026-12-06; docs/current/PHASE3_DECISIONS.md).
+# A label says WHERE a fact came from, not whether it is accurate (the consumer judges that).
+# Read by src/utils/source_labels.py. Deterministic: Grok is never asked.
+
+# "Contemporary": made within this many years of the events it describes.
+contemporary_years: 3
+
+# Accounts by participants: primary at ANY date (late memoirs count, owner 2026-12-06).
+participant_types: [letter, interview, diary, memoir, manuscript]
+
+# Records made in the course of operations: primary, unless dated more than
+# contemporary_years before or after the events (then a person decides). ("journal" is left
+# out: it is also an academic journal; a unit journal is a war_diary.)
+record_types: [government_document, memo, report, order, message, war_diary]
+
+# Published works: primary only when published within contemporary_years of the events (either side);
+# otherwise secondary, and whether the work cites its sources is decided by a person.
+published_types: [book, article]
+
+# The narrative books the pipeline extracts from (by slug). Each needs an entry
+# (document_type, published, and events_through = the latest year its story covers; without it
+# the median year of the book's dated events is used). A book
+# without one gets no label and is alerted. Within a secondary book, each sub-event is
+# "secondary_cited" when it carries a footnote/endnote or a citation, else "secondary_uncited".
+books:
+  USA-E-XChannel:
+    document_type: book
+    published: 1951  # Harrison, Cross-Channel Attack (US Army in WWII, ETO), first published 1951
+    events_through: 1944  # the latest year its narrative covers (the 3-year window is measured from it)

@@ -41,7 +41,7 @@ flowchart TD
   PL --> GEO["geocode: Nominatim -> hill -> Grok; not a _run_step<br/>(see §4.2)"]
   GEO --> BIB["3 bibliography: alt titles, ISBN/copyright if on<br/>(see §4.3)"]
   BIB --> BRES["4 bibliography_resolve: NARA, OpenSERP, Archive.org, Gutenberg, Grok LLM<br/>(see §4.3)"]
-  BRES --> MEDIA["5 in_doc_map_links, image_map_vision: always run, not gated by OpenSERP<br/>(see §4.4)"]
+  BRES --> MEDIA["5 in_doc_map_links, image_map_vision, map_features: always run, not gated by OpenSERP<br/>(see §4.4)"]
   MEDIA --> OS{"supplemental_material.use_openserp?<br/>(see §3)"}
   OS -- yes --> OSG["6 OpenSERP group: people, equipment, groups, places, source_sections, external_maps if enabled<br/>(see §3.2-§3.11)"]
   OSG --> NS["same function, not searches: image_person_link, link_asset_review, image_place_link, intra_corpus_links, event_provenance_stamp<br/>(see §1 step table; TODO.md, was gap 3)"]
@@ -70,14 +70,17 @@ group; equipment_images; noaa_weather.
 | 2 | `places`, `link_parent_places`, then `geocode` | Grok hierarchy and names, parent linking, geocoding cascade. `geocode` is recorded in `source_stats` directly (`P3:223`, `:236`), not through `_run_step` | not `--people-only` |
 | 3 | `bibliography` | `enrich_bibliography`: alt-title expansion; ISBN, copyright and archive-URL checks are off in `config.yaml` | not `--people-only` |
 | 4 | `bibliography_resolve` | `resolve_bibliography_dir` | not `--people-only` |
-| 5 | `in_doc_map_links`, `image_map_vision` | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
+| 5 | `in_doc_map_links`, `image_map_vision`, `map_features` (D23) | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
 | 6 | `openserp_people`, `openserp_equipment`, `openserp_groups`, `openserp_places`, `openserp_source_sections`, `openserp_external_maps`, `image_person_link`, `link_asset_review`, `image_place_link`, `intra_corpus_links`, `event_provenance_stamp` | `_run_openserp_enrichment` (`P3:269`) | not `--people-only` and `supplemental_material.use_openserp` (true in `config.yaml`). The last five are not searches (section 6, gap 3) |
 | 7 | `equipment_images` | `_resolve_equipment_images`: candidates confirmed by Grok vision | not `--people-only`; not gated by `use_openserp` |
 | 8 | `noaa_weather` | NOAA GHCND observations | `api.noaa_api_token` non-empty and `output/weather` exists (`P3:945`) |
 
 `_run_step` (`P3:821`) wraps every step except geocode. It records `{enriched, status[, error]}` in
-`source_stats`, logs `OBSERV phase3.step name=<n> enriched=<c> status=ok|error`, and never lets one
-step abort the phase. A raising step is logged with `exc_info`.
+`source_stats`, logs `OBSERV phase3.step_start name=<n>` and then `OBSERV phase3.step name=<n>
+enriched=<c> outcome=ok|pending warnings=<w> errors=<e> seconds=<s>` (status=warn when nothing was
+enriched but errors were logged, or the step returned something other than a count), and never lets
+one step abort the phase. A raising step is logged with `exc_info` and a status=error step line that
+is not sent on its own: the run's failure alert names the step.
 
 After the steps: `log_cache_stats`, the optional batch submit and re-run (section 5), `close_session`,
 then `output/.phase_results.json` (`enriched`, `entity_counts` for people, people_groups, places, dates,
@@ -112,9 +115,8 @@ it starts, `_download_inputs` fills that tree from the S3 bucket, and the backgr
 sync copy the enriched files back afterwards. One function serves every phase: it picks the download
 by the phase script name (`EP:1298-1315`). For Phase 3 the steps are:
 
-1. **DynamoDB shortcut (does nothing).** It calls `_materialize_from_dynamo()` unless
-   `processing.force_reprocess` is true. That function is a deprecated stub that always returns
-   False (`EP:1290-1295`): S3 is the only entity store, so the S3 download below always runs.
+1. (The DynamoDB "shortcut" stub `_materialize_from_dynamo()` was removed 2026-11-21: S3 is the only
+   entity store, so the S3 download below always runs.)
 2. **Wait for the bibliography reconcile barrier.** `_download_phase3_from_s3` (`EP:1548`) first
    calls `_wait_for_reconcile_barrier` (`EP:1407`). The dedup step's full-corpus bibliography
    reconcile (`_reconcile_bibliography_full_corpus`, `EP:2883`) collapses the per-task bibliography
@@ -234,14 +236,14 @@ scaled to 0 only if no other book is pending in either queue (`EP:2537`) and `_o
 | people_groups | `enrich_all_groups` (facts); `openserp_groups` (images, web, veterans associations, unit patch) | Grok; OpenSERP | facts: skip when `enrichment_data` exists; `not_found` is retried after `enrichment.re_search_after_days` (180 in `config.yaml`, code default 90); `ambiguous` has no skip rule and is retried every run. OpenSERP: 90-day marker; name length at least 3 | `enrichment_data` with `_source:{type:"grok",query,retrieved_at}`, `enrichment_status` (`enriched`/`not_found`/`ambiguous`), `enrichment_ambiguity_reason`, `last_enrichment_search`; `images[]`, `web_results[]`, `veterans_associations[]` (max 3 per category per run), `unit_patch`; marker |
 | places | `enrich_all_places`; `link_parent_place_ids`; geocode cascade; `openserp_places`; `image_place_link` | Grok; Nominatim; elevation (DEM); OpenSERP | hierarchy: only if `hierarchy.continent` or `hierarchy.country` is missing (`enrich_places.py:447`); `not_found` retried after 180 days. Geocode: skipped if it has coordinates, was already attempted, or has a non-geocodable name. OpenSERP: 90-day marker | `hierarchy`, `historical_names`, `enrichment_status`, `last_enrichment_search` (no `_source` stamp); coordinates with geocode provenance, `geocode_low_confidence`, optional `elevation_m`; `images[]`, `web_results[]`; marker |
 | bibliography | `enrich_bibliography`; `resolve_bibliography_dir` | NARA, OpenSERP, Archive.org, Gutenberg, Grok | entry with `resource_urls` is `resolved` and short-circuited (`bibliography_resolver.py:180`) | `citation.alt_title`, `search_status`, `resource_urls`, `source_metadata.findings`, `archive_reference_number`; review queue `bibliography/review_queue.json` |
-| maps | `in_doc_map_links`; `image_map_vision`; `openserp_external_maps` (off) | Grok vision; OpenSERP | Map entities URL-keyed; `map_vision_checked_at` stamped once decided; external maps only if `external_maps.enabled` (false) | Map entities (`is_map`, footprints, links); `output/external_maps/` |
+| maps | `in_doc_map_links`; `image_map_vision`; `map_features` + `map_feature_coordinates` (D23); `openserp_external_maps` (off) | Grok vision; OpenSERP | Map entities URL-keyed; `map_vision_checked_at` stamped once decided; `features_provenance` once the interior is read; external maps only if `external_maps.enabled` (false) | Map entities (`is_map`, footprints, links); `output/map_features/<MapID>.json` (GeoJSON) + `map_mentions` on places, people_groups, dates; `output/external_maps/` |
 | images | `image_map_vision`; `image_person_link`; `image_place_link` | Grok vision; captions | `map_check=pending_vision` images; undecided images stay pending | `map_check`, `is_map`, links to people and places |
 | equipment | `openserp_equipment`; `equipment_images` | OpenSERP; Grok vision | OpenSERP: `record_scope == SPECIFIC` only, no existing `images`, 90-day marker (generic records are never searched and never stamped). `equipment_images`: stamped records skipped | `images[]` (up to 3 candidates per search call); after vision, verified images with `vision_check`, `needs_review` |
 | source_section | `openserp_source_sections` | OpenSERP | needs `operation.name`; 90-day marker | `primary_sources[]` (max 5 per run) with `type`; marker |
 | events, sub-events | `event_provenance_stamp` | none | already stamped | `SourceSectionID` |
 | weather | `noaa_weather` | NOAA CDO | `noaa_observed` present, zero coordinates or pre-1940 date are skipped | `noaa_observed` |
 | dates, logistics, casualties, supplemental | none (counted and integrity-checked only) | none | n/a | none |
-| map_features | not written by Phase 3 (`src/extraction/map_registration.py` is not wired in) | n/a | n/a | none |
+| map_features | `map_features` (Grok vision: legend + 1 or 4 tile calls per map, once) then `map_feature_coordinates` (after the late geocode) | Grok vision; the places' coordinates | maps with a `depicted` verdict, legible, no `features_provenance` | `output/map_features/<MapID>.json`; `map_mentions` on the places, units and dates it names |
 
 Moved to Phase 2 and not Phase 3 steps: people Grokipedia/Wikipedia biography, portrait and award
 citations; equipment Wikipedia extract and images; people_groups Wikipedia text and images; places
@@ -326,7 +328,6 @@ Other callers use different parameters:
 | Caller | Request | Timeout | Notes |
 |---|---|---|---|
 | `bibliography_resolver._run_openserp_queries` (`:977`) | `GET /mega/search` with `engines=google,bing,duckduckgo`, `limit=5`, `mode=any` | 15 s | fixed 5 s sleep, at most 5 verifications per citation |
-| `supplemental_search.search_openserp`, `search_gutenberg_openserp` | `POST /search` | 30 s | endpoint does not exist (gap 12) |
 | `openserp_maps.search_with_openserp` (`:276`) | `./tools/search_maps` subprocess; the `/mega/search` URL is only logged | 120 s | `tools/` is not copied into the image (gap 13) |
 | health probe | `GET /health` | 3 s, single try | before every driver |
 
@@ -340,7 +341,7 @@ Other callers use different parameters:
   `OpenSERP circuit breaker SKIP` and no request, and it increments `breaker_opened` on opening.
   Five legitimately empty queries in a row open it.
 - `reset_circuit()` runs at the start of every inline driver (`_reset_and_check_reachable`, `OE:1428`),
-  so the breaker lasts at most one entity type. The SQS worker never resets it (section 3.12).
+  so the breaker lasts at most one entity type. The SQS worker resets it after its outage pause (section 3.12).
 - `_reset_and_check_reachable` also probes `/health`. If it fails, the driver logs
   `OpenSERP not reachable at ... - skipping` and returns 0. This sets no metric and raises no alert.
 
@@ -371,14 +372,15 @@ Caches, in lookup order:
 | `search_cache` source `openserp_verify` | `context[:50]|title[:50]|url[:60]` | **30 days for YES and for NO** | `search_cache.py:17,77` |
 | Grok response cache, cache type `openserp_verify` | hash of prompt, temperature, model, system prompt | `aws.cache_ttl_days` (90) in DynamoDB | `grok_client.py:1531` |
 | `search_cache` source `openserp_url_verdict` | the URL | 90 days (`_URL_FETCH_RETENTION_DAYS`, `OE:650`) | `OE:763-790` |
-| `search_cache` source `openserp_url_summary` content | n/a | none; the summary is stored inside the URL verdict | n/a |
+| Grok response cache, cache type `openserp_page_verdict` | hash of prompt (page text), temperature, model | `aws.cache_ttl_days` (90) in DynamoDB | `grok_client` (the summary is also stored inside the URL verdict) |
 
 `cache_result` stores any truthy string with the positive TTL and only `None` or `""` with the 7-day
 negative TTL (`search_cache.py:77-80`). `_verify_result` stores the literal string `"NO"`, which is
 truthy, so a NO verdict lives 30 days, not 7. The Grok response cache then keeps the same answer for
 the same prompt for up to 90 days, so a repeat costs no API call.
 
-Weakened keys: `_apply_verified_images` for people (`OE:1235`) passes no snippet or URL, so people
+Weakened keys (2026-11-24: `_apply_verified_images` is gone; people photos are now vision-checked
+by `find_entity_photos`): `_apply_verified_images` for people (`OE:1235`) passed no snippet or URL, so people
 image verdicts are keyed and judged on title and context only. The truncation to 50, 50 and 60
 characters can collide.
 
@@ -393,9 +395,14 @@ Used for every textual result: people web hits, group `web_results` and `veteran
 3. `_summarize_url_page` (`OE:696`): `url_fetch.fetch` (shared URL registry go/no-go, SSRF-safe per-hop
    redirects, per-domain politeness, live then Wayback fallback). `SKIP` and `DEFERRED` return a
    sentinel that is not cached. `DEAD`, `BLOCKED_NO_ARCHIVE` and `RATE_LIMITED` return None. Otherwise
-   tag-stripped text, first 6000 characters, goes to Grok for a 1-2 sentence summary (cache type
-   `openserp_url_summary`, temperature 0.1), then `url_registry.finalize_searched(..., source="openserp")`.
-4. No summary: `REJECT` cached for 90 days. Summary: cached, `urls_fetched` counted, and the record is
+   the page text (`_page_text`: boilerplate stripped, tags removed, first 6000 characters, fenced as
+   data) goes to Grok in ONE JSON request (`openserp_page_verdict`, request-bound, temperature 0.0):
+   is the page about the entity, and a 1-2 sentence summary. Then
+   `url_registry.finalize_searched(..., source="openserp")`, relevant only on a YES.
+4. Page NO: not queued, `pages_not_about` counted, no `REJECT` cached (the page was fetched; the
+   registry already records it as looked at). No clear verdict after one re-ask: `summarize_failed`,
+   retried next run. Fetch gave no content: `REJECT` cached for 90 days. YES: summary cached,
+   `pages_about` and `urls_fetched` counted, and the record is
    `{url (always the original), title, summary, fetched_at (epoch), source:"openserp"}`. When Wayback
    supplied the content it adds `retrieved_from:"wayback"`, `archived_url`, `wayback_capture_timestamp`,
    `archive_capture_date` (ISO) and `retrieved_at`.
@@ -477,32 +484,40 @@ nothing do not count against it.
 | places | `enrich_places_with_openserp` (2004) | at least one name variant |
 | source_section | `enrich_source_sections_with_openserp` (1641), takes the output root and reads `content/*/source_section/*.json` and legacy `source_section/*.json` (`source_sections.SECTION_GLOBS`) | `operation.name` present |
 
-### 3.12 SQS path (deployed, dormant)
+### 3.12 SQS path (D22, 2026-11-29: search-only workers)
 
 Components: queue `{env}-wwii-openserp-work` (visibility 900 s, 14-day retention, long poll 20 s, DLQ after 5
-receives, alarm on the DLQ in `events.yaml:635`), `phase3_enqueue_openserp.py` (producer),
-`openserp_worker.py` (consumer), ECS service `{env}-wwii-openserp-worker` (`OpenSerpWorkerPoolSize`, default 0;
-1024 CPU, 2048 MiB; the worker plus its own OpenSERP sidecar at `localhost:7001`), and the
-`openserp-worker-autoscaler` Lambda. Copied into the image at `Dockerfile:49-50`.
+receives, alarm on the DLQ in `events.yaml`), `phase3_enqueue_openserp.py` (the fill), `openserp_worker.py`
+(consumer), ECS service `{env}-wwii-openserp-worker` (`OpenSerpWorkerPoolSize`, default 0; 1024 CPU, 2048 MiB; the
+worker plus its own OpenSERP sidecar at `localhost:7001`), the `openserp-worker-autoscaler` Lambda and one row per
+book in the api-cache table (`src/utils/openserp_drain.py`: filling -> draining -> drained -> done).
 
-- Producer: scans `people`, `equipment`, `people_groups`, `places`, `source_section` through the storage
-  backend and sends `{entity_path, entity_type, book, enqueued_at, schema: 1}` per entity not searched in
-  90 days. **Nothing invokes it** (no script, entrypoint, workflow or template references it). `source_section`
-  is listed at the legacy path, which finds nothing in production (`TODO.md:163`).
-- Autoscaler (every `WorkerAutoscalerIntervalMinutes`, 3): `backlog = visible + in-flight`; `desired = 0` if
-  empty, else `clamp(ceil(backlog / MessagesPerWorker (25)), 1, WorkerMaxPool (4))`. Scaling up from zero
-  first confirms NAT through the nat-manager (up to 45 s) and defers to the next tick if it is not ready.
-  Any message starts workers even though the pool-size parameter is 0.
-- Worker: long-polls one message at a time, extends visibility every VT/3 with a heartbeat (stops after 45 min
-  per entity), validates `entity_path` against traversal, skips entities searched in the last 90 days, calls
-  `enrich_one_<type>`, sets the marker, schema-validates, writes, and only then deletes the message. Errors
-  and failed validation leave the message for redelivery and the DLQ. It exits after 5 empty polls.
-- Defects: the worker never calls `reset_circuit`, `_reset_and_check_reachable` or the health probe
-  (`openserp_worker.py:123-195`), so once the breaker opens every later entity is marked searched without a
-  search (gap 2). `enrich_one_equipment` has no `record_scope` gate, so generic equipment is searched. Its
-  `output/metrics/openserp_metrics.json` is written to the container's disk and lost at exit.
-  `lambda_handlers/phase3_handler.py` and `phase2_handler.py` (S3-event per-entity enrichment) are not
-  referenced by any template or script.
+- Fill (`_run_openserp_enrichment` -> `phase3_enqueue_openserp.decide`, once per run, batch runs with
+  `openserp.workers_enabled` and `OPENSERP_WORK_QUEUE_URL`): for every record of `people`, `equipment`,
+  `people_groups`, `places` and the source sections (`iter_section_files`), `openserp_plan.plan` lists the
+  searches its OpenSERP step will send (same query builders and gates: recently searched, ULID, usable name,
+  photo room, equipment scope, unit patch, paging cursor). One message per entity (`schema: 2`, at most 100
+  searches). The run skips its five OpenSERP entity steps (the map steps still run) and exits 75 with
+  `pending_drain`; `ecs_entrypoint._leave_phase3_for_workers` syncs, gives the attempt back, frees the lock and
+  the NAT lease. While it waits the whole group is skipped (the map steps run with the entity steps in the
+  resumed run). Nothing to search, workers off or a failed send: the steps run now.
+- Worker (own task role `OpenSerpWorkerTaskRole`; switches its config to the api-cache table at start):
+  long-polls one message at a time (heartbeat every VT/3, 45 min cap), validates every search (types, lengths,
+  the configured results per query and page offsets), sends each through `prefetch_search` (the cached answer,
+  unfiltered; Phase 3 applies link safety and the site exclusions), and deletes the message. No Grok request, no
+  record write, no paging commit. All searches failed with OpenSERP down, or the breaker opened: the message is
+  re-queued delayed (`_requeue`, capped at 24 h of deferrals); failed searches with OpenSERP up are left to Phase 3. Exits after 5 empty polls.
+- Autoscaler (every `WorkerAutoscalerIntervalMinutes`): scales on `visible + in-flight` as before; for each book
+  on the `openserp_drain_active` list with a draining fill it records the queue length (`visible + in-flight +
+  delayed`; shorter = progress), claims the fill drained after 10 minutes empty and invokes the trigger
+  (`openserp-drained`, the book) to launch it. The trigger holds a book while its fill is filling (15 min) or
+  draining with progress in the last 6 h (`_phase3_waits_for_workers`). Without progress for 6 h: one alert a day
+  (at most 3 books a tick), and the book's next run sends the searches itself.
+- Resumed run: the OpenSERP steps find the planned searches in the cache, Grok judges the results in the batched
+  rounds, and the run's clean end closes the fill (`phase3_enqueue_openserp.close`). A drained fill serves the
+  resumed run and its batch rounds for up to 3 days; a later run fills again with only what the cache lacks.
+- `lambda_handlers/phase2_handler.py` (S3-event per-entity enrichment) is not referenced by any
+  template or script; `phase3_handler.py` was deleted (task 1.2f, 2026-11-20).
 
 ---
 
@@ -549,26 +564,23 @@ is moved to `output/narrative_notes/` and its bibliography file and S3 object ar
 (`_relocate_narrative_note`). Phase 2 does not consult `narrative_notes`, so a Phase 2 re-run recreates
 it and the next Phase 3 moves it again.
 
-- Archive types first identify the NARA Record Group from the alias table (`_identify_record_group`,
-  `:586`; no Grok despite its docstring) and set `archive_reference_number` plus
-  `archive_physical_address` = NARA College Park for every group. When no online copy is then found,
-  `_apply_result` applies that with `entry.update`, replacing a holding the bibliographical note set.
-- Archive types and generic entries: `_search_online_sources` (`:606`) in this order: NARA catalog (needs
-  `nara_api_key`, scoped by the deterministic Record Group from `_lookup_record_group`, which is an alias
-  table, not Grok; a verified match is stored as its catalog page `/id/<naId>` and marks the record
-  `availability: online` / `resolved` even when NARA holds no scans, the scan count is only logged),
-  OpenSERP (`_find_in_openserp`, `use_openserp`; one verified URL per entry), Archive.org
-  (advancedsearch API), Gutenberg (Gutendex API), then, only if nothing was found, the Grok "LLM search"
-  (`search_llm`, skipped in a batch collect pass, content-verified before acceptance). NARA, OpenSERP,
-  Archive.org and Gutenberg all run for every entry (no short-circuit); every verified hit goes into
-  `resource_urls` and `source_metadata.findings` (`{url, source}`; NARA and OpenSERP keep their first
-  verified hit, Archive.org and Gutenberg up to 3), and the first is the primary URL.
-- Book types (`book`, `monograph`, `unit history`): `_resolve_book` searches Archive.org, then
-  `search_gutenberg_openserp`, then `search_openserp` (both `POST /search`, which the OpenSERP server
-  does not have, so both always miss), then the LLM search. Title first, then `alt_title`. NARA is not
-  searched.
-- Article types (`journal article`, `periodical`, `newspaper article`): Archive.org only
-  (`_resolve_article_search`).
+- One search order per kind of citation (owner 2026-11-25, D13; `bibliography_resolver._SEARCH_ORDER`,
+  `_search_in_order`). A copy we hold wins first (`_apply_local_holding`). Each source is asked once (the
+  best title: `alt_title`, else the title, else the verbatim) and every verified copy is kept for review:
+  - archival records (archive types, or untyped but NARA-searchable): the record group first
+    (`_identify_record_group`, deterministic, `config/nara_record_groups.yaml`: `record_group`, the
+    reference, and the address NARA's own index gives), then NARA catalog, Archive.org, OpenSERP;
+  - books (book types, and untyped citations that are not archival: mostly published works):
+    Archive.org, Gutenberg (skipped when the copyright rule says in copyright), OpenSERP;
+  - articles: Archive.org, OpenSERP;
+  - then, only if none found a copy, the Grok "LLM search" (content-verified).
+- Every Archive.org / Gutenberg / OpenSERP find is checked against its page (D14, `_content_checked` ->
+  `_page_verdict`: an SSRF-safe fetch; Grok reads the page's title and description first, then its
+  body text, fenced as untrusted data). A mismatch drops the find; a fetch or Grok failure drops it
+  and marks the record `backend_down` (searched again, never a not-found). NARA finds are their catalog
+  record (title + series check, scan vision check). An Archive.org find carries its item metadata
+  (PDF link, page count) onto the review item.
+- A bookseller (Amazon) listing is searched only when no source found a copy (D13-Q3).
 - No book data (ISBN, edition) is taken from bookseller pages, and a bookseller listing that passes
   verification is stored like any other finding. `amazon.com` was removed from
   `config/domain_blacklist.yaml` on 2026-11-17 (owner: Amazon wanted for affiliate links); the resolver
@@ -630,21 +642,48 @@ exist and none has `noaa_observed` (`validate_phase3.py:172-208`), on every run.
 
 ## 5. Batch mode
 
-`config.yaml` has `batch.phase3: false`, so Phase 3 makes live calls by default. With `--batch`:
+`config.yaml` has `batch.phase3: false`, so Phase 3 makes live calls by default. With `--batch`
+(Group 2 step 2, 2026-11-20; design: [PHASE3_BATCHING_DESIGN.md](PHASE3_BATCHING_DESIGN.md)):
 
-1. `GrokClient(batch_mode=True)`: a cache miss queues the request and raises `BatchModeCollecting`
-   (`grok_client.py:1710-1744`). It derives from `Exception`.
-2. At the end of `main()`, if requests were collected, `submit_batch(batch_name="phase3-<book>-<n>reqs")`. Fewer
-   than `batch.min_requests` (50, env `BATCH_MIN_REQUESTS`) are answered live (`_answer_small_batch_live`).
-3. `_run_batch_rerun` (`P3:697`) repeats six enrichers against the cache: people_groups, places,
-   `link_parent_place_ids`, bibliography, bibliography_resolve, equipment_images. A failed re-run is logged and does
-   not stop teardown. It does **not** re-run geocoding, OpenSERP, the document-media steps or NOAA.
-
-Effect on OpenSERP (latent, because batch is off): the collect pass still runs the OpenSERP group. `_verify_result`
-catches `BatchModeCollecting` as an ordinary exception and returns False, so `process_positive_url` caches
-`REJECT` for 90 days and the entity is stamped searched. The queued verifies are answered but the group is
-not re-run (gap 5). The multi-round poller hand-off in
-[batch_processing](../features/batch_processing/README.md) is Phase 2 only.
+1. `GrokClient(batch_mode=True)`: a cache miss (text or vision) queues the request and raises
+   `BatchModeCollecting` (`grok_client._queue_messages`). It derives from `Exception`.
+   `run_enrichment_step` records a step that raised it as `pending`, not `error`.
+2. `main()` runs every step once (`_run_enrichment_steps`), then `_run_batch_rounds`: submit what the pass
+   queued (`submit_batch`; fewer than `batch.min_requests` (50, env `BATCH_MIN_REQUESTS`) are answered
+   live, `_answer_small_batch_live`), run the WHOLE pass again on the answers, repeat until a pass queues
+   nothing. Every step is stamp-driven, so a repeat only does what is left. A later question that depends
+   on an earlier answer (the bibliography cascade) is simply the next round.
+3. Rounds use `src/utils/batch_rounds.BatchRounds` (shared with Phase 2): each round logs
+   `OBSERV batch.round`, repeats are flagged, and the round cap `batch.max_rounds` (default 8) is SOFT: at the
+   cap the run stops (exit 1, `incomplete` in `.phase_results.json`) with an alert that names the command
+   to allow more: `python3 scripts/approve_batch_rounds.py --phase phase3 --scope <book> --extra N`
+   (`src/utils/round_approval`; the next run of that phase and book gets `cap + N`; the approval expires after 7
+   days).
+4. A request submitted `batch.max_request_attempts` (default 3) times without an answer is SET ASIDE
+   (`BatchRounds.drop_stuck`): it leaves the batch, one alert names it, its step stays `pending` and its
+   record unstamped (`OBSERV phase3.steps_pending`), and the run ends without it. The next run asks again.
+5. Each round waits in the task up to `batch.in_task_wait_minutes` (default 5, shared with Phase 2). A round not
+   answered by then exits `HANDED_OFF_EXIT` (75) with `pending_batch` in the results file; `_settle_phase2_task`
+   enqueues the batch for the poller, gives back the task's attempt (a round trip is progress, not a failure),
+   frees the lock and drops the NAT lease, and the task ends (log line `OBSERV batch.handed_off_task`, not an alert: owner 2026-12-09).
+   While the batch is live (`batch_job#` pending / ready / in_task) the trigger does not launch the book
+   again (`trigger_handler._phase3_batch_live`): a second run would submit and pay for the same requests.
+   When the poller sees the batch answered it starts `--retrieve-only`: the answers are cached, the job is
+   `retrieved`, and `_begin_phase3_resume` does what the start of a run does (claim an attempt, take the lock,
+   waiting up to 30 min for another book's Phase 3 in serial mode, credit floor, NAT lease, OpenSERP), then
+   phase 3 runs again with `--batch` and `BATCH_ROUND_START` set to the next round. A resume that cannot
+   start (attempt cap, lock) leaves the book queued; its answers are cached, so the reconcile resumes it.
+   A failed Phase 3 run, in the task or after a resume, takes the one failure path `ecs_entrypoint._fail_run`.
+6. "Queued is not a verdict" (Group 2 step 2b, 2026-11-20). Every handler on a Phase 3 path to a Grok call
+   re-raises `BatchModeCollecting` before its broad `except Exception`; before this, a queued request was
+   read as an answer or a failure. The worst: OpenSERP's URL summary stamped the page "searched" and cached
+   `REJECT` for 90 days (gap 5), a queued death-date lookup wrote an "unknown" copyright status, a queued
+   NARA verify was cached as a genuine not-found, a queued link-relevancy check sent the link to human review,
+   a queued license check marked the place searched, and queued geocodes counted as errors and tripped the
+   "geocoder is down" streak. A loop over many items visits every item (so every request is queued in one
+   round) and raises once after it (`src/utils/batch_pending.Pending`); a queued URL claim is given back
+   (`url_registry.release`). `tests/test_batch_queued_is_not_a_verdict.py` pins each. `batch.phase3`
+   can be switched on.
 
 ---
 

@@ -1,37 +1,41 @@
-"""In-document map-link ingestion (multimodal gap M1).
+"""In-document map links (multimodal gap M1): read each map with Grok vision, keep the answer.
 
-HyperWar chapters link author-curated, high-quality maps directly from the narrative, e.g.
-``[Map VIII](maps/USA-E-XChannel-VIII.jpg)``. The parser now resolves those links to absolute URLs
-into ``parsed.json -> maps[]`` (see parser.extract_maps base_url). This module FOLLOWS each such
-link and feeds it into the EXISTING map-as-source machinery:
+HyperWar chapters link author-curated maps from the narrative, e.g.
+``[Map VIII](maps/USA-E-XChannel-VIII.jpg)``. The parser resolves those links into
+``parsed.json -> maps[]``; ``persist_map_entities`` makes each one a Map record (URL-keyed, with the
+chapters that cite it). ``read_in_doc_maps`` then asks Grok vision what each map shows and stores the
+answer ON that Map record (``map_depicted``: ``depicted`` + ``depicted_provenance``):
 
-    link -> SSRF-safe fetch gate (+ same-host/ibiblio allowlist) -> Grok vision verify + `depicted`
-         -> global content-hash dedup -> recycle as a map-as-source (contentrepository/ source pair)
+    link -> SSRF-safe image gate (+ ibiblio / configured host allowlist) -> Map record already read?
+         -> Grok vision (map_vision prompt) -> depicted + provenance on the Map record
 
-It reuses the map_vision prompt (search_external_maps._build_verification_prompt), the vision call
-(grok_client.extract_json_with_image), the content-hash dedup (fetch_review._register_content_hash_if_new),
-and the map_source_adapter render/recycle — only the DISCOVERY front-end (an in-document link vs an
-OpenSERP web search) is new (map spec §3.1 + the OpenSERP map path). Pure of pipeline side effects
-beyond writing the source pair; fail-safe (never raises into the phase).
+A map already read is never sent to vision again. Maps are no longer recycled as prose sources under
+``contentrepository/map-<id>/`` (owner decision 2026-11-17: on ECS those files were never uploaded,
+so every answer was lost, and Phase 2 paid to read the prose again). Fail-safe: never raises into the
+phase.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe_warn  # noqa: E402
+from src.utils.observe import error_site, observe, observe_warn  # noqa: E402
+from src.grok_client import BatchModeCollecting, book_scope
+from src.utils.batch_pending import Pending
 
 # Hosts whose in-document map links we will follow. HyperWar/ibiblio is the curated corpus source;
 # same-host-as-the-document is also allowed. Everything else is skipped (defense-in-depth beyond the
 # SSRF IP gate — an in-doc link should point at the document's own asset host, not arbitrary sites).
 _ALLOWED_MAP_HOSTS = ("ibiblio.org",)
-# Per-document ceiling on recycled map links (cost: one vision call + one new source each).
+# Per-document ceiling on maps read (cost: one Grok vision call each).
 DEFAULT_MAX_LINKS_PER_DOC = 50
+VISION_KIND = "in_doc_map_vision"
 
 
 def _ssrf_safe_image_url(url: str):
@@ -58,19 +62,11 @@ def _host_allowed(url: str, extra_hosts: "tuple[str, ...]" = ()) -> bool:
     )
 
 
-def _vision_depicted(
-    grok_client: Any,
-    img_url: str,
-    map_title: str,
-    context: Dict[str, str],
-    image_timeout: int,
-) -> Optional[Dict[str, Any]]:
-    """Run the map_vision verify+extract on a direct image URL. Returns the `depicted` dict for an
-    approved map, or None (rejected / error / not a map). Reuses the shared verification prompt.
-    """
+def _vision_prompt(map_title: str, context: Dict[str, str]) -> str:
+    """The shared verification prompt for one in-document map (its RequestID is derived from it)."""
     from src.extraction.search_external_maps import _build_verification_prompt
 
-    prompt = _build_verification_prompt(
+    return _build_verification_prompt(
         context.get("place_name", ""),
         context.get("date"),
         context.get("event_context", ""),
@@ -78,100 +74,165 @@ def _vision_depicted(
         context.get("alt_text", ""),
         context.get("caption", ""),
     )
+
+
+def _vision_depicted(
+    grok_client: Any,
+    img_url: str,
+    map_title: str,
+    context: Dict[str, str],
+    image_timeout: int,
+) -> Optional[Dict[str, Any]]:
+    """Run the map_vision verify+extract on a direct image URL. Returns Grok's answer (a dict) or
+    None when there is no usable answer (an error: nothing is recorded, so it is asked again).
+    Reuses the shared verification prompt."""
+    prompt = _vision_prompt(map_title, context)
     try:
         result = grok_client.extract_json_with_image(
             prompt=prompt,
             image_url=img_url,
-            cache_type="in_doc_map_vision",
+            cache_type=VISION_KIND,
             image_timeout=image_timeout,
         )
+    except BatchModeCollecting:
+        raise  # queued for the batch, not an answer: the caller must not stamp or cache a verdict
     except Exception as e:  # noqa: BLE001 - a vision error must not crash the ingest
-        logger.debug("in-doc map vision errored for %s: %s", img_url[:120], e)
-        return None
-    if not isinstance(result, dict) or not result.get("is_relevant"):
-        return None
-    depicted = result.get("depicted")
-    return depicted if isinstance(depicted, dict) and depicted else None
-
-
-def _recycle_as_source(
-    map_id: str, map_title: str, img_url: str, depicted: Dict[str, Any]
-) -> bool:
-    """Write the vision `depicted` as a map-as-source pair via the SHARED adapter recycle (the same
-    single writer used by the OpenSERP map path — reuse, one write location). Fail-safe.
-    """
-    try:
-        from src.extraction.map_source_adapter import recycle_map_as_source
-
-        return recycle_map_as_source(
-            map_id=map_id, map_title=map_title, source_url=img_url, depicted=depicted
+        observe_warn(
+            "map_link",
+            "vision_error",
+            url=img_url[:120],
+            err=type(e).__name__,
+            at=error_site(e),
+            note="no answer: nothing is recorded, so the map is asked about again next run",
         )
-    except Exception as e:  # noqa: BLE001
-        observe_warn("map_link", "error", map=map_id, reason=str(e)[:120])
-        return False
+        return None
+    if not isinstance(result, dict):
+        from src.extraction import map_depicted
+
+        map_depicted.warn_non_dict_answer(
+            "map_link",
+            VISION_KIND,
+            result,
+            lambda: map_depicted.evict_vision(
+                grok_client, prompt, VISION_KIND, image_url=img_url
+            ),
+        )
+        return None
+    return result
 
 
-def ingest_in_doc_map_links(
+def read_in_doc_maps(
     parsed_docs: List[Dict[str, Any]],
     grok_client: Any,
+    maps_dir: Path,
     *,
     image_timeout: int = 30,
     allowed_hosts: "tuple[str, ...]" = (),
     max_per_doc: int = DEFAULT_MAX_LINKS_PER_DOC,
 ) -> Dict[str, int]:
-    """For each parsed doc's ``maps[]`` (in-document map links), follow the link and recycle an
-    approved map as a source. Returns a summary dict. Fail-safe; emits OBSERV map_link.* lines.
+    """For each parsed doc's ``maps[]`` (in-document map links) whose Map record exists
+    (``persist_map_entities`` runs first) and has not been read, ask Grok vision what it shows and
+    store the answer on the record. Returns a summary dict. Fail-safe; emits OBSERV map_link.*.
 
-    LOOP GUARD: a map-derived source (book=map-*) is skipped so an ingested map can't re-trigger this.
+    LOOP GUARD: a document of a map-derived source (book=map-*, made before maps stopped being
+    recycled) is skipped.
     """
+    pending = Pending()
     summary = {
         "links": 0,
-        "fetched": 0,
-        "verified": 0,
-        "recycled": 0,
+        "read": 0,
+        "depicted": 0,
+        "already": 0,
         "skipped": 0,
-        "deduped": 0,
+        "deferred": 0,
     }
+    url_index = _load_url_index(maps_dir / "index.json")
     for doc in parsed_docs:
         if not isinstance(doc, dict):
             continue
         book = str(doc.get("book", ""))
         if book.startswith("map-"):
-            continue  # loop guard: do not follow a map-source's own map links
+            continue  # loop guard
         maps = [m for m in (doc.get("maps") or []) if isinstance(m, dict)]
+        maps = _capped(maps, max_per_doc, book, summary)
         context = _doc_context(doc)
-        if len(maps) > max_per_doc:
-            # Cost cap: each link is a paid vision call + a new source document. Never silent.
-            observe_warn(
-                "map_link",
-                "cap_hit",
-                note=(
-                    f"this document has {len(maps)} map links; only the first {max_per_doc} are "
-                    "recycled (each costs a Grok vision call and a new source). Raise "
-                    "external_maps.max_recycled_per_doc if that many maps are expected, else "
-                    "check the document for junk links"
-                ),
-                book=book,
-                links=len(maps),
-                cap=max_per_doc,
-            )
-            summary["skipped"] += len(maps) - max_per_doc
-            maps = maps[:max_per_doc]
-        for m in maps:
-            summary["links"] += 1
-            _ingest_one_link(
-                m, grok_client, context, tuple(allowed_hosts), image_timeout, summary
-            )
-    logger.info(
-        "OBSERV map_link.summary links=%d fetched=%d verified=%d recycled=%d deduped=%d skipped=%d",
-        summary["links"],
-        summary["fetched"],
-        summary["verified"],
-        summary["recycled"],
-        summary["deduped"],
-        summary["skipped"],
+        with book_scope(book):  # the vision answer must echo THIS document's BookID
+            for m in maps:
+                summary["links"] += 1
+                pending.call(  # a queued vision request: every link queues its own, raise once at the end
+                    _read_one_link,
+                    m,
+                    _MapRead(grok_client, context, tuple(allowed_hosts), image_timeout),
+                    _map_file(maps_dir, url_index, m),
+                    book,
+                    summary,
+                )
+    observe(
+        "map_link",
+        "summary",
+        status="ok",
+        links=summary["links"],
+        read=summary["read"],
+        depicted=summary["depicted"],
+        already=summary["already"],
+        skipped=summary["skipped"],
+        deferred=summary["deferred"],
     )
+    pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return summary
+
+
+@dataclass(frozen=True)
+class _MapRead:
+    """What reading a map needs: the client, the document's context, the allowed hosts, timeout."""
+
+    grok_client: Any
+    context: Dict[str, str]
+    allowed_hosts: "tuple[str, ...]"
+    image_timeout: int
+
+
+def _capped(
+    maps: List[Dict[str, Any]], max_per_doc: int, book: str, summary: Dict[str, int]
+) -> List[Dict[str, Any]]:
+    if len(maps) <= max_per_doc:
+        return maps
+    # Cost cap: each map read is a paid vision call. Never silent.
+    observe_warn(
+        "map_link",
+        "cap_hit",
+        note=(
+            f"this document has {len(maps)} map links; only the first {max_per_doc} are read "
+            "(each costs a Grok vision call). Raise external_maps.max_recycled_per_doc if that "
+            "many maps are expected, else check the document for junk links"
+        ),
+        book=book,
+        links=len(maps),
+        cap=max_per_doc,
+    )
+    summary["skipped"] += len(maps) - max_per_doc
+    return maps[:max_per_doc]
+
+
+def _map_file(
+    maps_dir: Path, url_index: Dict[str, str], m: Dict[str, Any]
+) -> Optional[Path]:
+    """The Map record of an in-document map (by its URL), or None when there is none."""
+    name = (
+        url_index.get(str(m.get("url", "") or "").strip())
+        if isinstance(url_index, dict)
+        else None
+    )
+    if (
+        not isinstance(name, str)
+        or not name.endswith(".json")
+        or name == "index.json"
+        or "/" in name
+        or "\\" in name
+    ):
+        return None
+    f = maps_dir / name
+    return f if f.is_file() else None
 
 
 def _doc_context(doc: Dict[str, Any]) -> Dict[str, str]:
@@ -186,66 +247,209 @@ def _doc_context(doc: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
-def _ingest_one_link(
+def _read_one_link(
     m: Dict[str, Any],
-    grok_client: Any,
-    context: Dict[str, str],
-    allowed_hosts: "tuple[str, ...]",
-    image_timeout: int,
+    how: _MapRead,
+    map_file: Optional[Path],
+    book: str,
     summary: Dict[str, int],
 ) -> None:
-    """Fetch+verify+recycle one in-document map link (mutates ``summary``). Fail-safe."""
+    """Read one in-document map with vision and store the answer on its Map record (mutates
+    ``summary``). Fail-safe."""
     url = str(m.get("url", ""))
-    map_id = str(m.get("map_id", "") or "").strip() or "maplink"
-    map_title = str(m.get("description", "") or f"Map {map_id}")
+    map_title = str(m.get("description", "") or f"Map {m.get('map_id') or ''}".strip())
+    figure = _is_figure(
+        url, book
+    )  # the book's own figure: read from our copy, never fetched
     try:
-        cleaned = _ssrf_safe_image_url(url)
-        if not cleaned or not _host_allowed(cleaned, allowed_hosts):
-            logger.info("OBSERV map_link.skipped url=%s reason=ssrf_or_host", url[:120])
-            summary["skipped"] += 1
+        cleaned = _readable(url, figure, how, summary)
+        if not cleaned or not _unread(map_file, cleaned, summary) or map_file is None:
             return
-        summary["fetched"] += 1
-        depicted = _vision_depicted(
-            grok_client, cleaned, map_title, context, image_timeout
-        )
-        if not depicted:
-            logger.info(
-                "OBSERV map_link.skipped url=%s reason=not_relevant_map", cleaned[:120]
-            )
-            summary["skipped"] += 1
-            return
-        summary["verified"] += 1
-        # Global exact-content dedup (reuse the fetch_review registry) keyed by the map URL.
-        if not _content_is_new(cleaned):
-            logger.info("OBSERV map_link.deduped url=%s", cleaned[:120])
-            summary["deduped"] += 1
-            return
-        if _recycle_as_source(map_id, map_title, cleaned, depicted):
-            logger.info(
-                "OBSERV map_link.recycled map=%s url=%s -> contentrepository/ "
-                "(re-enters pipeline for event derivation)",
-                map_id,
-                cleaned[:120],
-            )
-            summary["recycled"] += 1
-        else:
-            summary["skipped"] += 1
+        read = _read_figure_vision if figure else _read_url_vision
+        read(cleaned, map_title, how, map_file, book, summary)
+    except BatchModeCollecting:
+        raise  # queued for the batch: not an answer, not a failure
     except Exception as e:  # noqa: BLE001 - one bad link must not crash the ingest
-        observe_warn("map_link", "error", map=map_id, reason=str(e)[:120])
+        observe_warn("map_link", "error", url=url[:120], reason=str(e)[:120])
         summary["skipped"] += 1
 
 
-def _content_is_new(url: str) -> bool:
-    """Dedup an in-doc map by URL via the global content-hash registry (fail-OPEN -> True)."""
+def _readable(url: str, figure: bool, how: "_MapRead", summary: Dict[str, int]) -> str:
+    """The address to read the map from: a figure's own key, or a web URL that passed the SSRF
+    gate and the host allowlist; '' (counted, said) when it may not be read."""
+    cleaned = url if figure else (_ssrf_safe_image_url(url) or "")
+    if cleaned and (figure or _host_allowed(cleaned, how.allowed_hosts)):
+        return cleaned
+    observe(
+        "map_link",
+        "skipped",
+        status="ok",
+        url=url[:120],
+        reason="ssrf_or_host",
+    )
+    summary["skipped"] += 1
+    return ""
+
+
+def _read_url_vision(
+    url: str,
+    map_title: str,
+    how: "_MapRead",
+    map_file: Path,
+    book: str,
+    summary: Dict[str, int],
+) -> None:
+    """The web map: Grok fetches it by URL (after the SSRF gate)."""
+    from src.extraction import map_depicted
+
+    answer = _vision_depicted(
+        how.grok_client, url, map_title, how.context, how.image_timeout
+    )
+    if answer is None:
+        summary["skipped"] += 1
+        return
+    rid = map_depicted.request_id_for(
+        how.grok_client, _vision_prompt(map_title, how.context), url, VISION_KIND
+    )
+    _store_answer(map_file, answer, url, book, how.grok_client, summary, rid)
+
+
+def _unread(map_file: Optional[Path], url: str, summary: Dict[str, int]) -> bool:
+    """Whether the map has a record that vision has not answered for yet (else counted, said)."""
+    from src.extraction import map_depicted
+
+    if map_file is None:
+        observe_warn(
+            "map_link",
+            "no_map_record",
+            url=url[:120],
+            note="the map has no Map record (persist_map_entities did not make one), so it is "
+            "not read; see the maps.persist_summary line",
+        )
+        summary["skipped"] += 1
+        return False
+    if map_depicted.was_read(_read_record(map_file)):
+        summary["already"] += 1  # never sent to vision twice
+        return False
+    return True
+
+
+def _is_figure(url: str, book: str) -> bool:
+    """A figure of THIS book (another book's figure key is not read for it)."""
+    from src.ingestion import book_figures
+
+    return bool(book) and book_figures.figure_book(url) == book
+
+
+def _read_figure_vision(
+    key: str,
+    map_title: str,
+    how: "_MapRead",
+    map_file: Path,
+    book: str,
+    summary: Dict[str, int],
+) -> None:
+    """The book's own figure (a scanned or EPUB map): its bytes, sent base64, same prompt."""
+    from src.extraction import map_features
+    from src.ingestion import book_figures
+
+    from src.utils.search_cache import TRANSIENT
+
+    body, _ext = book_figures.read_figure_tri_state(key)
+    if body is TRANSIENT:
+        # an S3 outage, not an unreadable figure: skipped uncounted as "unreadable", asked again
+        # next run (read_figure_tri_state raised the counted figures.read_deferred alert)
+        summary["deferred"] += 1
+        return
+    img = map_features.image_from_bytes(body, key) if body else None
+    if img is None:
+        summary["skipped"] += 1  # said by read_figure / image_from_bytes
+        return
+    prompt = _vision_prompt(map_title, how.context)
+    data = map_features.to_base64(img)
     try:
-        import hashlib
+        answer = how.grok_client.extract_json_with_image_base64(
+            prompt=prompt, image_base64=data, cache_type=VISION_KIND
+        )
+    except BatchModeCollecting:
+        raise
+    except Exception as e:  # noqa: BLE001 - one figure must not stop the others
+        observe_warn(
+            "map_link",
+            "vision_error",
+            url=key[:120],
+            err=type(e).__name__,
+            at=error_site(e),
+            note="no answer: nothing is recorded, so the map is asked about again next run",
+        )
+        summary["skipped"] += 1
+        return
+    if not isinstance(answer, dict):
+        from src.extraction import map_depicted
 
-        from src.enrichment.fetch_review import _register_content_hash_if_new
+        map_depicted.warn_non_dict_answer(
+            "map_link",
+            VISION_KIND,
+            answer,
+            lambda: map_depicted.evict_vision(
+                how.grok_client, prompt, VISION_KIND, image_base64=data
+            ),
+        )
+        summary["skipped"] += 1
+        return
+    try:
+        rid = how.grok_client.vision_base64_request_id(prompt, data, VISION_KIND)
+    except Exception:  # noqa: BLE001 - provenance field: unknown is recorded as null
+        rid = None
+    _store_answer(map_file, answer, key, book, how.grok_client, summary, rid)
 
-        digest = "sha256:" + hashlib.sha256(url.encode("utf-8")).hexdigest()
-        return _register_content_hash_if_new(digest, f"maplink-{digest[:16]}")
-    except Exception:  # noqa: BLE001
-        return True
+
+def _read_record(map_file: Path) -> Any:
+    import json as _json
+
+    try:
+        return _json.loads(map_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _store_answer(
+    map_file: Path,
+    answer: Dict[str, Any],
+    image_url: str,
+    book: str,
+    grok_client: Any,
+    summary: Dict[str, int],
+    request_id: Optional[str] = None,
+) -> None:
+    from src.extraction import map_depicted
+
+    verdict = map_depicted.verdict_for(answer)
+    depicted = answer.get("depicted")
+    model = map_depicted.model_for(grok_client, VISION_KIND)
+    map_depicted.warn_provenance_unknown("map_link", VISION_KIND, request_id, model)
+    prov = map_depicted.provenance(
+        verdict,
+        kind=VISION_KIND,
+        model=model,
+        request_id=request_id,
+        image_url=image_url,
+        found_in=book,
+    )
+    if not map_depicted.store(map_file, depicted, prov):
+        summary["skipped"] += 1  # map_depicted said why
+        return
+    summary["read"] += 1
+    if verdict == map_depicted.DEPICTED:
+        summary["depicted"] += 1
+    observe(
+        "map_link",
+        "read",
+        status="ok",
+        map=map_file.stem,
+        verdict=verdict,
+        url=image_url[:120],
+    )
 
 
 def persist_map_entities(
@@ -258,7 +462,7 @@ def persist_map_entities(
     """Step 5a — persist a Map ENTITY per in-document map, keyed by URL, ACCUMULATING each chapter's
     reference footprint (roman-numeral campaign foldouts are shared across chapters/books). Reuses
     map_common.find_or_create_map_by_url (URL find-or-create + append) + base_map_record. Distinct
-    from ingest_in_doc_map_links (which recycles a map as a SOURCE document): this writes the Map
+    from read_in_doc_maps (which stores what a map shows on this record): this writes the Map
     entity record + its cross-chapter references[]. Fail-safe; emits OBSERV maps.persist_summary.
     The url_index persists in maps_dir/index.json so accumulation survives across docs AND runs.
     """
@@ -266,15 +470,18 @@ def persist_map_entities(
     index_path = maps_dir / "index.json"
     url_index = _load_url_index(index_path)
     counts = {"created": 0, "existing": 0, "skipped": 0}
+    pending = Pending()
+    saved = dict(url_index)
     for doc in parsed_docs:
         if not isinstance(doc, dict):
             continue
         book = str(doc.get("book", ""))
         if book.startswith("map-"):
-            continue  # loop guard (mirror ingest_in_doc_map_links)
+            continue  # loop guard (mirror read_in_doc_maps)
         for m in doc.get("maps") or []:
             if isinstance(m, dict):
-                _persist_one_map(
+                pending.call(  # a queued vision request must not skip the index save below
+                    _persist_one_map,
                     m,
                     book,
                     maps_dir,
@@ -284,41 +491,142 @@ def persist_map_entities(
                     output_root,
                     grok_client,
                 )
-    _save_url_index(index_path, url_index)
-    logger.info(
-        "OBSERV maps.persist_summary created=%d existing=%d skipped=%d status=%s",
-        counts["created"],
-        counts["existing"],
-        counts["skipped"],
-        "warn" if counts["skipped"] else "ok",
+        if url_index != saved:
+            # after a document that added maps (not only at the end): a task stopped midway keeps
+            # the URLs it already mapped, so the next run does not create the same Map again
+            _save_url_index(index_path, url_index, saved)
+            saved = dict(url_index)
+    _save_url_index(index_path, url_index, saved)
+    observe(
+        "maps",
+        "persist_summary",
+        status=("warn" if counts["skipped"] else "ok"),
+        created=counts["created"],
+        existing=counts["existing"],
+        skipped=counts["skipped"],
     )
+    pending.raise_if_queued()  # batch rounds: the step is pending, the next pass has the answers
     return counts
 
 
 def _load_url_index(index_path: Path) -> Dict[str, str]:
-    import json as _json
+    """The URL -> Map file index. An unreadable or non-object ``index.json`` is NEVER read as
+    ``{}`` (every map would be recreated with a new MapID and its paid vision repeated): it is
+    set aside and rebuilt from the Map records (each holds its ``source_url``), see
+    ``_rebuild_url_index``."""
+    from src.utils.json_io import RAISE, read_json
 
     if not index_path.exists():
-        return {}
+        # a missing index with Map records on disk is a lost index (e.g. a run died mid-rebuild),
+        # not a fresh start: reading it as {} would recreate every map with a new MapID
+        if not any(
+            f.name not in ("index.json", "not_duplicates.json")
+            for f in index_path.parent.glob("*.json")
+        ):
+            return {}
+        return _rebuild_url_index(index_path, FileNotFoundError(index_path.name))
     try:
-        return _json.loads(index_path.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001 - a corrupt index is loud, rebuilt empty
-        logger.warning(
-            "OBSERV maps.index_read_failed reason=%s status=warn", type(e).__name__
+        index = read_json(index_path, default={}, on_corrupt=RAISE)
+        if not isinstance(index, dict):
+            raise ValueError(
+                f"the index is a {type(index).__name__}, not a JSON object"
+            )
+        return index
+    except (OSError, ValueError) as e:  # JSON and UTF-8 decode errors are ValueErrors
+        return _rebuild_url_index(index_path, e)
+
+
+def _record_urls(maps_dir: Path) -> "tuple[Dict[str, str], int]":
+    """({source_url: file name}, unreadable record count) over the Map records of ``maps_dir``.
+    Several records with one URL: the lowest file name (the oldest ULID) wins, deterministically.
+    """
+    from src.utils.json_io import RAISE, read_json
+
+    urls: Dict[str, str] = {}
+    unreadable = 0
+    for f in sorted(maps_dir.glob("*.json")):
+        if f.name in ("index.json", "not_duplicates.json"):
+            continue
+        try:
+            rec = read_json(f, default=None, on_corrupt=RAISE)
+        except (OSError, ValueError):
+            unreadable += 1
+            continue
+        url = str(rec.get("source_url") or "").strip() if isinstance(rec, dict) else ""
+        if url:
+            urls.setdefault(url, f.name)
+    return urls, unreadable
+
+
+def _rebuild_url_index(index_path: Path, error: BaseException) -> Dict[str, str]:
+    """Rebuild the unreadable or missing URL index from the Map records, alert, and write it. The
+    bad file is COPIED aside (never moved: a crash before the rebuilt index is written must still
+    leave an index.json) and the rebuilt index replaces it atomically under the lock. Raises ``EntityFileCorrupt`` (the step is held) when a
+    record cannot be read: a rebuilt index missing its URL would create that map again.
+    """
+    from src.extraction._entity_common import (
+        _index_write_failed,
+        _unreadable,
+        _verify_index_on_disk,
+    )
+    from src.utils.file_lock import _atomic_write_json, _exclusive
+    from src.utils.observe import observe_error
+
+    urls, unreadable = _record_urls(index_path.parent)
+    if unreadable:
+        raise _unreadable(
+            index_path,
+            "maps_index",
+            error,
+            f"the maps URL index is unreadable and {unreadable} Map records cannot be read, so "
+            "it cannot be rebuilt and the step is held (an empty index would create every map "
+            "again and repeat the paid vision); repair the unreadable files in output/maps or "
+            "restore maps/index.json from its S3 old version, then resume the book",
         )
-        return {}
+    kept = _copy_aside(index_path)
+    with _exclusive(index_path):
+        _atomic_write_json(index_path, urls)
+        why = _verify_index_on_disk(index_path, urls)
+    if why:
+        raise _index_write_failed(index_path, why)
+    observe_error(
+        "maps",
+        "index_rebuilt",
+        file=index_path.name,
+        records=len(urls),
+        kept=kept,
+        reason=type(error).__name__,
+        note=f"maps/index.json was unreadable or missing ({type(error).__name__}); it was rebuilt from "
+        f"{len(urls)} Map records. A bad file was copied next to it (.index.json.corrupt-*) and "
+        "the previous index is an S3 old version. Find what wrote it (a raw write or a bad "
+        "copy), and check that no map was recreated",
+    )
+    return urls
 
 
-def _save_url_index(index_path: Path, url_index: Dict[str, str]) -> None:
-    # Sanctioned index write (matches places/dates/batch_parallel) — NOT a raw write_text.
-    from src.utils.file_lock import write_json_with_lock
+def _copy_aside(index_path: Path) -> str:
+    """Keep a copy of the unreadable index as ``.index.json.corrupt-<UTC>`` (``""`` when there is
+    no file); the original stays in place until the rebuilt index replaces it."""
+    import shutil
+    from datetime import datetime, timezone
 
-    try:
-        write_json_with_lock(index_path, url_index)
-    except Exception as e:  # noqa: BLE001 - index write failure is loud, not fatal
-        logger.warning(
-            "OBSERV maps.index_write_failed reason=%s status=warn", type(e).__name__
-        )
+    if not index_path.exists():
+        return ""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    kept = index_path.with_name(f".{index_path.name}.corrupt-{stamp}")
+    shutil.copy2(index_path, kept)
+    return kept.name
+
+
+def _save_url_index(
+    index_path: Path, url_index: Dict[str, str], base: Optional[Dict[str, str]] = None
+) -> None:
+    """Merge the URLs added since ``base`` into the on-disk index (``persist_index``: under the
+    lock, read back and validated; raises ``IndexWriteVerifyFailed`` if it does not verify).
+    """
+    from src.extraction._entity_common import persist_index
+
+    persist_index(index_path, url_index, base=base)
 
 
 def _persist_one_map(
@@ -402,23 +710,27 @@ def _link_persisted_map(
 ) -> None:
     """Read the persisted map, stamp Place/Date/Org links from its footprint, write back if changed.
     Fail-safe."""
+    import copy
     import json as _json
 
+    from src.utils.record_delta import persist_delta
     from src.extraction.map_common import link_map_entities, maybe_vision_classify_map
-    from src.utils.file_lock import write_json_with_lock
 
     try:
         rec = _json.loads(map_file.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001 - never block the phase on a link read
-        logger.warning(
-            "OBSERV maps.link_read_failed file=%s reason=%s status=warn",
-            map_file.name,
-            type(e).__name__,
+        observe(
+            "maps",
+            "link_read_failed",
+            status="warn",
+            file=map_file.name,
+            reason=type(e).__name__,
         )
         return
+    snapshot = copy.deepcopy(rec)
     before = (
-        rec.get("PlaceMentionID"),
-        rec.get("DateMentionID"),
+        rec.get("PlaceID"),
+        rec.get("DateID"),
         rec.get("PeopleGroupID"),
         rec.get("is_map"),
         rec.get("map_vision_checked_at"),
@@ -439,14 +751,16 @@ def _link_persisted_map(
         rec, _load_image, grok_client or _grok_client_for_vision()
     )
     after = (
-        rec.get("PlaceMentionID"),
-        rec.get("DateMentionID"),
+        rec.get("PlaceID"),
+        rec.get("DateID"),
         rec.get("PeopleGroupID"),
         rec.get("is_map"),
         rec.get("map_vision_checked_at"),
     )
     if after != before:
-        write_json_with_lock(map_file, rec)
+        # only the fields this step set, onto the CURRENT record (the vision call above may have
+        # taken long enough for another chapter to append its footprint); False is alerted centrally
+        persist_delta(map_file, snapshot, rec, map_file.parent.name)
 
 
 def _grok_client_for_vision():

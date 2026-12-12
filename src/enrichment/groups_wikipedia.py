@@ -3,18 +3,16 @@
 Searches Wikipedia for military unit articles, extracts images + metadata.
 """
 
-import json
 import logging
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Tuple
+
+from src.grok_client import BatchModeCollecting
+from src.utils.clock import utc_today_iso
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
-
-_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-}
 
 _groups_wiki_images: dict = {}
 # H3: guarded — written during the threaded Wikipedia enrich + read later.
@@ -55,57 +53,12 @@ def _in_wwii(extract: Optional[str]) -> bool:
 
 
 def _lookup_group(title: str):  # -> dict | None | search_cache.TRANSIENT sentinel
-    """Direct Wikipedia lookup for a military unit page."""
-    # URL-keyed dedup (not entity-keyed): skip if this article URL was fetched <90d ago.
-    _canon = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
-    try:
-        from src.utils import url_registry
+    """Direct Wikipedia lookup for a military unit page (shared HTTP lookup, group rules)."""
+    from src.enrichment._wikipedia_common import lookup_wikipedia_page
 
-        if not url_registry.should_fetch_content(_canon):
-            return None
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
-
-        resp = wikimedia_get(
-            "wikipedia",
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "format": "json",
-                "titles": title,
-                "prop": "extracts|pageimages",
-                "exintro": "True",
-                "explaintext": "True",
-                "redirects": "1",
-                "piprop": "original",
-            },
-            headers=_HEADERS,
-            timeout=15,
-            subject=title,
-            result_summary_fn=lambda r: f"status={r.status_code} title={title[:40]!r}",
-        )
-        if resp is TRANSIENT:
-            return TRANSIENT  # rate limit / block / 5xx / network: not a genuine miss
-        if resp.status_code != 200:
-            return (
-                TRANSIENT  # other non-200: not a genuine miss either (prior behaviour)
-            )
-
-        pages = resp.json().get("query", {}).get("pages", {})
-        for page_id, page_data in pages.items():
-            if page_id == "-1":
-                continue
-            result = _extract_group_page(page_data, title)
-            if result is not None:
-                return result
-    except Exception as e:
-        logger.debug("Wikipedia group lookup failed for %s: %s", title, e)
-        from src.utils.search_cache import TRANSIENT
-
-        return TRANSIENT  # network/transient failure -> don't negative-cache
-    return None
+    return lookup_wikipedia_page(
+        title, subject="group", accept_page=_extract_group_page
+    )
 
 
 # Keywords that mark a Wikipedia extract as a military UNIT/organization.
@@ -139,33 +92,18 @@ def _extract_group_page(page_data: dict, title: str) -> Optional[dict]:
     if not any(kw in lower for kw in _GROUP_KEYWORDS):
         return None  # not a military unit/organization
     if not _in_wwii(extract):
-        logger.info(
-            "OBSERV groups_wikipedia.not_wwii title=%s: page does not place the unit in WWII",
-            title[:80],
+        observe(
+            "groups_wikipedia",
+            "not_wwii",
+            status="ok",
+            title=title[:80],
+            note="page does not place the unit in WWII; the next title variant is tried",
         )
         return None  # a same-named modern / other-war unit (the next title variant is tried)
 
-    img_url = page_data.get("original", {}).get("source", "")
-    license_info = None
-    if img_url:
-        license_info = _fetch_license(img_url.rsplit("/", 1)[-1])
+    from src.enrichment._wikipedia_common import page_result
 
-    page_title = page_data.get("title", title)
-    _resolved = f"https://en.wikipedia.org/wiki/{page_title.replace(' ', '_')}"
-    try:
-        from src.utils import url_registry as _reg
-
-        _reg.finalize_searched(
-            _resolved, relevant=True, context="wikipedia", source="wikipedia"
-        )
-    except Exception:  # noqa: BLE001
-        pass
-    return {
-        "extract": extract,
-        "wikipedia_url": _resolved,
-        "image": img_url,
-        "license": license_info or "unknown",
-    }
+    return page_result(page_data, title, _fetch_license)  # late-bound (tests patch it)
 
 
 def _fetch_license(filename: str) -> Optional[str]:
@@ -175,24 +113,99 @@ def _fetch_license(filename: str) -> Optional[str]:
     return fetch_commons_license(filename)
 
 
-def enrich_group_from_wikipedia(group: dict) -> bool:
+def _vetted_result(
+    rec: dict,
+    name: str,
+    result: dict,
+    grok_client: Any = None,
+    years: Any = None,
+    vetted: Optional[dict] = None,
+) -> Tuple[dict, Any]:
+    """``(result, verdict)``: the article's lead image checked ONCE (Q14, src/enrichment/
+    portrait_check) against this unit and the years of its event mentions. A NO returns a copy of
+    ``result`` without the image (thrown away: not stored); YES / UNKNOWN keep it. An image the
+    record already lists is not asked about again. ``vetted`` is ``{image url: Verdict}`` from
+    ``prevet_group_image`` (the check done before any file lock); an image in it is not fetched or
+    asked about here. Without it, this fetches and asks (so never call it under a file lock).
+    May raise ``BatchModeCollecting`` (queued).
+    """
+    image = result.get("image")
+    if not image or image in _listed_images(rec):
+        return result, None
+    from src.enrichment import portrait_check as pc
+
+    verdict = (vetted or {}).get(image) or pc.vet_url(
+        image, name, pc.UNIT, rec, grok_client, years
+    )
+    if verdict.verdict == pc.NO:
+        return {k: v for k, v in result.items() if k != "image"}, verdict
+    return result, verdict
+
+
+def _listed_images(rec: dict) -> set:
+    return {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
+
+
+def prevet_group_image(
+    group: dict,
+    grok_client: Any = None,
+    years: Any = None,
+    result: Optional[dict] = None,
+) -> dict:
+    """The lead-image check for ``group``'s article, done BEFORE the record's file lock is taken
+    (the download and the Grok vision call must not run under it): ``{image url: Verdict}``, empty
+    when there is nothing to check. ``result`` is the article (``search_group_wikipedia`` when not
+    given: it is search-cached). Raises ``BatchModeCollecting`` when the check was queued.
+    """
+    name = str(group.get("group_name") or "")
+    if group.get("wikipedia_checked_at") or len(name) < 3:
+        return {}
+    if result is None:
+        result = search_group_wikipedia(name)
+    if not isinstance(result, dict) or not result.get("image"):
+        return {}  # no article, or a transient-lookup sentinel, or no image
+    _, verdict = _vetted_result(group, name, result, grok_client, years)
+    return {} if verdict is None else {result["image"]: verdict}
+
+
+def _add_vetted_image(rec: dict, result: dict, verdict: Any) -> None:
+    """Add the article's image (once) and carry the check's verdict on its record."""
+    from src.enrichment import portrait_check as pc
+    from src.enrichment._wikipedia_common import add_wikipedia_image
+
+    add_wikipedia_image(rec, result)
+    if verdict is None:
+        return
+    for entry in rec.get("images") or []:
+        if isinstance(entry, dict) and entry.get("url") == result.get("image"):
+            entry.update(pc.image_fields(verdict))
+            return
+
+
+def enrich_group_from_wikipedia(
+    group: dict,
+    grok_client: Any = None,
+    years: Any = None,
+    vetted: Optional[dict] = None,
+) -> bool:
     """Phase-2 in-place Wikipedia enrichment for a single group record.
 
     Reuses search_group_wikipedia (the single source of the Wikipedia HTTP code — we do
     NOT duplicate it) to set wikipedia_url + wikipedia_extract + images on the group
     record. wikipedia_checked_at is stamped even on a MISS so we never re-fetch, and the
     whole step is GATED on wikipedia_checked_at (idempotent across runs). Performs NO
-    file I/O — the caller (extractor) owns the native save path.
+    file I/O — the caller (extractor) owns the native save path. The lead image is checked by
+    Grok vision (``grok_client``; none: kept, flagged pending); a caller that holds a file lock
+    passes ``vetted`` (``prevet_group_image``, run before the lock) so nothing slow runs under it.
 
     Returns True if a Wikipedia hit was applied, else False.
     """
-    from datetime import date
 
     # Gate: already checked (hit or miss) -> never re-fetch.
     if group.get("wikipedia_checked_at"):
         return False
 
-    group["wikipedia_checked_at"] = date.today().isoformat()
+    group["wikipedia_checked_at"] = utc_today_iso()
 
     name = group.get("group_name", "")
     if not name or len(name) < 3:
@@ -213,9 +226,18 @@ def enrich_group_from_wikipedia(group: dict) -> bool:
         logger.debug("No Wikipedia extract for group %s", name)
         return changed
 
+    try:
+        result, verdict = _vetted_result(
+            group, name, result, grok_client, years, vetted
+        )
+    except BatchModeCollecting:
+        group.pop(
+            "wikipedia_checked_at", None
+        )  # the image check is queued: look again next run
+        return changed
     group["wikipedia_url"] = result["wikipedia_url"]
     group["wikipedia_extract"] = result["extract"][:500]
-    _add_wikipedia_image(group, result)
+    _add_vetted_image(group, result, verdict)
     logger.debug("Wikipedia enriched group %s → %s", name, result["wikipedia_url"])
     return True
 
@@ -239,91 +261,61 @@ def _apply_group_grokipedia(group: dict, name: str) -> bool:
     return False
 
 
-def _add_wikipedia_image(rec: dict, result: dict) -> None:
-    """Put the article's image first in ``images`` - once (a retry adds no second copy)."""
-    image = result.get("image")
-    known = {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
-    if image and image not in known:
-        rec.setdefault("images", []).insert(
-            0,
-            {
-                "url": image,
-                "license": result.get("license", "unknown"),
-                "source": "wikipedia",
-            },
-        )
+def _apply_group_wikipedia(rec, result, vetted: Optional[dict] = None):
+    """Stamp wikipedia_checked_at always; fold in result fields when present (the lead image only
+    when the portrait check keeps it). Runs under the record's file lock: the image check was done
+    before it (``vetted``, from ``prevet_group_image``)."""
 
-
-def _apply_group_wikipedia(rec, result):
-    """Stamp wikipedia_checked_at always; fold in result fields when present."""
-    from datetime import date
-
-    rec["wikipedia_checked_at"] = date.today().isoformat()
+    verdict = None
+    if result:
+        try:
+            result, verdict = _vetted_result(
+                rec, str(rec.get("group_name") or ""), result, vetted=vetted
+            )
+        except BatchModeCollecting:
+            return rec  # the image check is queued: nothing stamped, looked at again next run
+    rec["wikipedia_checked_at"] = utc_today_iso()
     if result:
         rec["wikipedia_url"] = result["wikipedia_url"]
         rec["wikipedia_extract"] = result["extract"][:500]
-        _add_wikipedia_image(rec, result)
+        _add_vetted_image(rec, result, verdict)
         rec["enrichment_status"] = "enriched"
     return rec
 
 
-def _enrich_one_group_file(f: Path) -> tuple[bool, bool]:
-    """Process one group file. Returns (did_lookup, enriched).
-
-    `did_lookup` is True only when the file passed all gates and a Wikipedia lookup ran
-    (the point at which the original code applies its 1s rate-limit sleep). `enriched` is
-    True iff a result was found. Preserves skip conditions (parse-fail, already-checked,
-    missing/short name) and always stamps via update_enriched (negative-cache) on lookup.
+def _enrich_one_group_file(f: Path, grok_client: Any = None) -> tuple[bool, bool]:
+    """Process one group file. Returns (did_lookup, enriched): see ``enrich_file``. The lead image
+    is checked before the file lock is taken (``grok_client`` None: kept, flagged pending).
     """
-    try:
-        data = json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
-        return False, False
+    from src.enrichment._wikipedia_common import enrich_file
+    from src.utils.wikimedia_client import GROUPS
 
-    if data.get("wikipedia_url") or data.get("wikipedia_checked_at"):
-        return False, False
-
-    name = data.get("group_name", "")
-    if not name or len(name) < 3:
-        return False, False
-
-    result = search_group_wikipedia(name)
-    from src.utils.wikimedia_client import GROUPS, lookup_was_transient
-
-    if lookup_was_transient(GROUPS, name, result):
-        return True, False  # unknown, not a miss: do NOT stamp wikipedia_checked_at
-
-    def _apply(rec, _result=result):
-        return _apply_group_wikipedia(rec, _result)
-
-    from src.enrichment.enrich_write import update_enriched
-
-    update_enriched(f, "people_groups", _apply)
-    if result:
-        logger.info(
-            "  ✓ Wikipedia enriched group: %s → %s", name, result["wikipedia_url"]
-        )
-        return True, True
-    return True, False
+    return enrich_file(
+        f,
+        scope="groups_wikipedia",
+        name_field="group_name",
+        entity="people_groups",
+        namespace=GROUPS,
+        search=search_group_wikipedia,  # resolved at call time (tests patch it)
+        apply=_apply_group_wikipedia,
+        label="group",
+        prepare=lambda data, result: prevet_group_image(
+            data, grok_client, result=result
+        ),
+    )
 
 
 def enrich_all_groups_wikipedia(
-    groups_dir: Path, max_items: Optional[int] = None
+    groups_dir: Path, max_items: Optional[int] = None, grok_client: Any = None
 ) -> int:
-    """Enrich people_groups entities with Wikipedia data. Returns count enriched."""
-    import time
+    """Enrich people_groups entities with Wikipedia data. Returns count enriched. Pass the
+    pipeline's ``grok_client`` for the lead-image check (none: images kept, flagged pending).
+    """
+    from src.enrichment._wikipedia_common import enrich_files
 
-    enriched = 0
-    for f in sorted(groups_dir.glob("*.json")):
-        if f.name == "index.json":
-            continue
-        if max_items and enriched >= max_items:
-            break
-        did_lookup, was_enriched = _enrich_one_group_file(f)
-        if was_enriched:
-            enriched += 1
-        if did_lookup:
-            time.sleep(1)
-
-    logger.info("Groups Wikipedia enrichment: %d enriched", enriched)
-    return enriched
+    return enrich_files(
+        groups_dir,
+        lambda f: _enrich_one_group_file(f, grok_client),
+        label="Groups",
+        max_items=max_items,
+    )

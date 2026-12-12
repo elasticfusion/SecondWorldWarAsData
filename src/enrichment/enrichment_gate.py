@@ -18,8 +18,10 @@ Implements three rules (owner-specified):
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
 from typing import Any, Dict, List
+
+from src.utils.clock import utc_now, utc_today_iso
+from src.utils.observe import observe_warn_counted
 
 #: default re-check window — matches the OpenSERP gate (90 days)
 DEFAULT_RECHECK_SECONDS = 90 * 86400
@@ -43,8 +45,19 @@ def should_re_search(data: Dict[str, Any]) -> bool:
     if not last_search:
         return True
     try:
-        return (_dt.now() - _dt.strptime(last_search, "%Y-%m-%d")).days >= days
+        return (
+            utc_now().replace(tzinfo=None)
+            - _dt.strptime(str(last_search)[:10], "%Y-%m-%d")
+        ).days >= days
     except (ValueError, TypeError):
+        observe_warn_counted(
+            "enrichment_gate",
+            "last_search_unparseable",
+            key=(type(last_search).__name__,),
+            value=str(last_search)[:40],
+            note="A record's last_enrichment_search is not a YYYY-MM-DD date, so the record is "
+            "searched again now (a paid search). Fix the writer of that field",
+        )
         return True
 
 
@@ -59,13 +72,27 @@ def should_check_enrichment(
     checked_at = record.get(_CHECKED_AT, 0)
     if not checked_at:
         return True
+    try:
+        checked_at = float(
+            checked_at
+        )  # a string stamp (older writers) is read, not a TypeError
+    except (TypeError, ValueError):
+        observe_warn_counted(
+            "enrichment_gate",
+            "checked_at_unparseable",
+            key=(type(checked_at).__name__,),
+            value=str(checked_at)[:40],
+            note="A record's enrichment_checked_at is not a number, so the record is checked "
+            "again now (a paid check). Fix the writer of that field (it must be epoch seconds)",
+        )
+        return True
     return (time.time() - checked_at) >= recheck_seconds
 
 
 def stamp_checked(record: Dict[str, Any]) -> None:
     """Record that a Grokipedia/Wikipedia check happened now (applies to ALL checks)."""
     record[_CHECKED_AT] = int(time.time())
-    record["_last_updated"] = datetime.now(timezone.utc).date().isoformat()
+    record["_last_updated"] = utc_today_iso()
 
 
 def diff_enrichment(existing: Dict[str, Any], incoming: Dict[str, Any]) -> List[str]:

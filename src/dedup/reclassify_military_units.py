@@ -113,7 +113,7 @@ def _move_to_groups(
     blocks is not written, and in both cases the place file is kept and the skip is loud.
     """
     from src.utils.file_lock import write_json_with_lock
-    from src.utils.observe import observe_error, observe_warn
+    from src.utils.observe import observe_warn
 
     dest = groups_dir / f.name
     if dest.exists():
@@ -135,11 +135,9 @@ def _move_to_groups(
     if not write_json_with_lock(
         dest, transform_place_to_group(data), entity="people_groups"
     ):
-        observe_error(
-            "dedup",
-            "reclassify_blocked",
-            file=f.name,
-            note="write guard blocked the transformed group; place kept",
+        # the guard alerted (write_json.update_refused); the place file is kept untouched
+        logger.info(
+            "%s kept in places/: the write guard refused the transformed group", name
         )
         return False
     _finish_move(f, name)

@@ -1,6 +1,12 @@
 # OpenSERP Enrichment at Scale — SQS + Sidecar Worker Design
 
-**Status:** IMPLEMENTED BUT NOT IN USE (design 2026-10-08; checked against the code 2026-11-17). The infrastructure and code exist, but NOTHING runs `phase3_enqueue_openserp.py`, so the queue is never filled and the worker service stays at 0. The live path is the inline one: `phase3_enrich_data._run_openserp_enrichment` -> `openserp_enrichment.enrich_*_with_openserp` against the single `{env}-wwii-openserp` service (see `docs/current/core/PHASE3_MAP.md`). · **Author:** pipeline team · **Date:** 2026-10-08
+**Status (2026-11-29, D22): IN USE, REDESIGNED.** The workers now only SEARCH (no Grok, no record writes):
+Phase 3 sends each entity's planned searches (`src/enrichment/openserp_plan.py`), hands off while the queue drains,
+and is relaunched by the autoscaler; Grok judges the cached results in Phase 3's batched rounds. See
+`docs/current/PHASE3_DECISIONS.md` D22 and `docs/current/core/PHASE3_MAP.md` 3.12. The text below is the original
+design and the 2026-11-17 check, kept for history.
+
+**Former status:** IMPLEMENTED BUT NOT IN USE (design 2026-10-08; checked against the code 2026-11-17). The infrastructure and code exist, but NOTHING runs `phase3_enqueue_openserp.py`, so the queue is never filled and the worker service stays at 0. The live path is the inline one: `phase3_enrich_data._run_openserp_enrichment` -> `openserp_enrichment.enrich_*_with_openserp` against the single `{env}-wwii-openserp` service (see `docs/current/core/PHASE3_MAP.md`). · **Author:** pipeline team · **Date:** 2026-10-08
 
 **What exists (verified):**
 - `phase3_enqueue_openserp.py` (copied into the image by `Dockerfile:50`): CLI `--output-dir`, `--queue-url` / env `OPENSERP_WORK_QUEUE_URL`, `--book` / env `BOOK_NAME`, `--dry-run`. Scans `people, equipment, people_groups, places, source_section` via the storage backend, skips entities with `openserp_searched` within 90 days, sends `SendMessageBatch` (10 per call). Message `entity_path` is relative to `output/` (e.g. `people/x.json`), not `output/people/x.json` as in section 3.2. It has no kill-switch and no caller (no script, entrypoint or workflow references it).

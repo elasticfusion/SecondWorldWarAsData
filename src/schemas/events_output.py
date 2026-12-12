@@ -1,11 +1,30 @@
 """Strict output schema for event files (output/content/{Book}/*-event.json)."""
 
+from src.schemas._common import BOOK_LABEL_OBJECT, SOURCE_LABEL_VALUE
 from src.schemas import (
     METADATA_PROPERTIES,
     entity_version,
     make_nullable,
     ulid_field,
 )
+
+# The sub-event entity-link keys (D38). tests/test_sub_event_links.py pins this to
+# sub_event_links.sub_event_keys() (the registry-derived list the writer uses).
+SUB_EVENT_ENTITY_KEYS = (
+    "dates",
+    "places",
+    "people",
+    "peoplegroups",
+    "equipment",
+    "weather",
+    "logistics",
+    "casualties",
+    "maps",
+    "bibliography",
+    "images",
+    "narrative_notes",
+)
+_ID_LIST = {"type": ["array", "null"], "items": {"type": "string"}}
 
 EVENTS_OUTPUT_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
@@ -24,6 +43,8 @@ EVENTS_OUTPUT_SCHEMA = {
                 "EventID": ulid_field(),
                 "SourceSectionID": make_nullable("string"),
                 "Event_Name": make_nullable("string"),
+                # 2.28 (D8/D9): the book's sourcing label (src/extraction/source_label_step)
+                "source_label": BOOK_LABEL_OBJECT,
                 "Sub-events": {
                     "type": "array",
                     "items": {
@@ -38,25 +59,24 @@ EVENTS_OUTPUT_SCHEMA = {
                             },
                             "Endnote_References": {"type": ["array", "null"]},
                             "Footnote_References": {"type": ["array", "null"]},
-                            "dates": {
+                            # D38 (2026-12-06): the ids of every entity the sub-event mentions,
+                            # one list per entity type (src/extraction/sub_event_links); "groups"
+                            # is the old, never-written spelling of "peoplegroups"
+                            **{key: _ID_LIST for key in SUB_EVENT_ENTITY_KEYS},
+                            "groups": _ID_LIST,
+                            # 2.28 (D8/D9): where the sub-event's facts come from, and the
+                            # sources it cites with their own labels
+                            "source_label": SOURCE_LABEL_VALUE,
+                            "cited_sources": {
                                 "type": ["array", "null"],
-                                "items": {"type": "string"},
-                            },
-                            "places": {
-                                "type": ["array", "null"],
-                                "items": {"type": "string"},
-                            },
-                            "people": {
-                                "type": ["array", "null"],
-                                "items": {"type": "string"},
-                            },
-                            "groups": {
-                                "type": ["array", "null"],
-                                "items": {"type": "string"},
-                            },
-                            "equipment": {
-                                "type": ["array", "null"],
-                                "items": {"type": "string"},
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "BibliographyID": ulid_field(),
+                                        "source_label": SOURCE_LABEL_VALUE,
+                                    },
+                                },
                             },
                         },
                     },

@@ -1,17 +1,31 @@
 """Shared merge logic for dedup — used by both ECS scripts and Lambda.
 
 Handles people merge, generic entity merge, event ref updates, and index updates.
+
+Undo material of every merge (written before the loser is deleted; the ECS final sync uploads
+the directory to S3 as ``dedup/backups/<entity>/<file>``, where old versions are kept forever):
+
+  dedup/backups/<entity>/<loser_file>                          the loser, as it was
+  dedup/backups/<entity>/<winner_file>.pre-merge.<loser_file>  the winner just before this merge
+  dedup/backups/<entity>/<loser_file>.merge.json               {entity, loser_file, loser_id,
+      winner_file, winner_id, winner_pre_merge_file, merged_at (UTC ISO), source:
+      "pipeline-dedup", book (BOOK_NAME or "")}
+
+A same-name re-backup is a new S3 version. A winner that took several losers has one
+``.pre-merge.<loser_file>`` per loser (each is the winner before THAT merge).
 """
 
 import copy
 import json
 import logging
+import os
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
-from src.utils.entity_records import merge_mentions
-from src.utils.observe import observe_error
+from src.utils.entity_records import merge_map_mentions, merge_mentions
+from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -20,20 +34,33 @@ logger = logging.getLogger(__name__)
 # sub-events actually store the ref list under. These are the keys the extractor
 # (batch_parallel.py:952 key_map + the sub_event_key args) writes into each sub-event:
 # dates / places / peoplegroups / people. NOTE the group ref array is "peoplegroups" (one
-# word) ON DISK — the events_output schema's "groups" property is NOT what the extractor
-# writes. update_event_refs reads se.get(ref_key), so ref_key MUST match the on-disk key
+# word) ON DISK (``sub_event_links._KEY_OVERRIDE``); the events_output schema must declare that
+# same key (a "groups" property there is schema/disk drift: REPORTED, schema not changed here).
+# update_event_refs reads se.get(ref_key), so ref_key MUST match the on-disk key
 # exactly — passing the PK field-name ("PlaceID"/"GroupID") or the wrong spelling ("groups")
 # silently matched nothing and left every sub-event ref array dangling on a generic
 # auto-merge (§1.0d CRITICAL). Both the PK and the referrer alias map to the same key.
-# (Equipment is deliberately absent: equipment is not written into a sub-event ref array by
-# the extractor — it links via its own mention records — so an equipment merge has no
-# sub-event refs to repoint.)
-_ID_FIELD_TO_REF_KEY = {
-    "PersonID": "people",
-    "PlaceID": "places",
-    "PeopleGroupID": "peoplegroups",
-    "GroupID": "peoplegroups",
-    "DateID": "dates",
+# D38 (2026-12-06): every linked entity type has its sub-event list (src/extraction/
+# sub_event_links), so the map is derived from that ONE list; GroupID's referrer alias
+# PeopleGroupID maps to the same key.
+def _id_field_to_ref_key() -> Dict[str, str]:
+    from src.extraction.sub_event_links import linked_entities
+
+    keys = {pk: key for _, pk, key in linked_entities()}
+    keys["PeopleGroupID"] = keys["GroupID"]
+    return keys
+
+
+_ID_FIELD_TO_REF_KEY = _id_field_to_ref_key()
+
+# Every field a merged-away id can sit in on another record: the primary key of each linked entity
+# type (Person/Place/Group/Equipment/Date/Weather/Logistics/Casualty/Map/Bibliography/Image/
+# NarrativeNote ... derived from the registry, so a new entity type is rebased too), the
+# PeopleGroupID alias, and the event / sub-event ids.
+_REBASED_ID_FIELDS = frozenset(_ID_FIELD_TO_REF_KEY) | {
+    "EventID",
+    "Sub-eventID",
+    "Sub_eventID",
 }
 
 # An entity record's own PRIMARY-KEY field, per entity-dir name. people_groups records are
@@ -47,10 +74,92 @@ _ENTITY_DIR_PK = {
     "dates": "DateID",
 }
 
-# Entity dirs that the extractor does NOT write into any event sub-event ref array (they link
-# via their own mention records instead). A merge of one of these has no sub-event refs to
-# repoint — cross-entity mention refs are still handled by update_event_refs' entity-dir scan.
-_NO_SUBEVENT_REFS = {"equipment"}
+# Entity dirs with no event sub-event ref array. Empty since D38 (2026-12-06): every linked
+# entity type, equipment included, is listed on its sub-events (src/extraction/sub_event_links).
+_NO_SUBEVENT_REFS: frozenset = frozenset()
+
+
+def load_for_merge(path: Path, entity: str) -> Optional[Dict]:
+    """The record in ``path`` brought to the current schema (``schema_contract.bring_forward``),
+    or None: unreadable JSON or a record that cannot be used (wrong shape, needs the upgrade
+    release, newer code) is said and left unchanged, so it is never merged into or deleted and
+    one bad record never stops a merge (owner 2026-11-25, D2-7)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        observe_error(
+            "dedup",
+            "merge_load_error",
+            entity=entity,
+            file=Path(path).name[:120],
+            error=type(e).__name__,
+            produced=0,
+            note="the record is not readable JSON, so it was not merged and was left as it is: "
+            "restore its previous S3 version (the bucket is versioned) or remove it, then "
+            "re-run the merge",
+        )
+        return None
+    return usable_for_merge(data, entity, Path(path).name)
+
+
+def member_file_name(member: Any) -> str:
+    """A duplicate-report member's file name, or "" when it has none or it is not a plain file name
+    (a path, "..": the report is built from record names, so a name is never trusted as a path).
+    """
+    name = str(member.get("filename") or "").strip() if isinstance(member, dict) else ""
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return ""
+    return name
+
+
+def usable_for_merge(data: Any, entity: str, name: str) -> Optional[Dict]:
+    """``data`` brought to the current schema, or None (said: ``schema.not_usable``). The one check
+    every merge path makes on a record it has read (the ECS dedup and the Review UI)."""
+    from src.schemas.schema_contract import bring_forward, say_unusable
+
+    out = bring_forward(data, entity)
+    if not out.usable:
+        say_unusable(logger, entity, name, out)
+        return None
+    return out.record
+
+
+_OWN_NAME_FIELDS = (
+    "name",
+    "group_name",
+    "current_name",
+    "common_name",
+    "canonical_name",
+)
+
+
+def extend_aliases(aliases: List, names: List, own: Any = ()) -> None:
+    """Append (in place) each non-empty name of ``names`` to ``aliases`` unless it is already there
+    or one of ``own`` (the record's own names), case-insensitively. The ONE alias union of every
+    merge (the ECS dedup, the Review UI): a merged-away record's names stay findable on the
+    survivor (owner 2026-11-25, D3 R2)."""
+    seen = {str(n).strip().lower() for n in own if n} | {
+        str(a).strip().lower() for a in aliases
+    }
+    for name in names:
+        text = name.strip() if isinstance(name, str) else ""
+        if text and text.lower() not in seen:
+            aliases.append(text)
+            seen.add(text.lower())
+
+
+def own_names(record: Dict) -> List:
+    """The record's own names (never added to its aliases)."""
+    return [record.get(f) for f in _OWN_NAME_FIELDS]
+
+
+def add_aliases(record: Dict, names: List) -> None:
+    """``extend_aliases`` on ``record['aliases']`` (created when absent)."""
+    aliases = record.get("aliases")
+    if not isinstance(aliases, list):
+        aliases = []
+    extend_aliases(aliases, names, own_names(record))
+    record["aliases"] = aliases
 
 
 def _ref_key_for(id_field: str) -> Optional[str]:
@@ -83,21 +192,14 @@ def _write_entity_guarded(filepath: Path, data: Dict) -> bool:
     """
     from src.utils.file_lock import write_json_with_lock
 
-    before = filepath.exists()
-    before_mtime = filepath.stat().st_mtime if before else None
-    write_json_with_lock(filepath, data, entity=filepath.parent.name)
-    # Detect a block: file unchanged (not created, or mtime unchanged).
-    if not filepath.exists():
-        logger.error(
-            "Merge write BLOCKED (schema-invalid) — not persisted: %s", filepath.name
-        )
-        return False
-    if before and filepath.stat().st_mtime == before_mtime:
-        logger.error(
-            "Merge write BLOCKED (schema-invalid) — kept prior: %s", filepath.name
-        )
-        return False
-    return True
+    # False = the schema guard refused (it alerts once, centrally: observe_error
+    # write_json/update_refused); the prior file, if any, is untouched
+    if write_json_with_lock(filepath, data, entity=filepath.parent.name):
+        return True
+    logger.error(
+        "Merge write refused by the schema guard - kept prior: %s", filepath.name
+    )
+    return False
 
 
 def _backup_before_delete(filepath: Path) -> bool:
@@ -122,9 +224,187 @@ def _backup_before_delete(filepath: Path) -> bool:
             reason=type(e).__name__,
             file=filepath.name,
             entity=filepath.parent.name,
-            note="backup failed — NOT deleting (delete would be undo-impossible)",
+            note="the loser's backup under dedup/backups/ failed, so this merge was NOT done "
+            "(no repoint, no delete; the merge would be undo-impossible); check the task's "
+            "disk space and permissions, the next dedup run retries",
         )
         return False
+
+
+def read_pre_merge(path: Path) -> Optional[bytes]:
+    """The winner's bytes as they are NOW (call before the merged write), None if unreadable. Read
+    under the file's lock, so a writer that is mid-update is waited for, not read half-way.
+    """
+    from src.utils.file_lock import _exclusive
+    from src.utils.observe import observe_warn_counted
+
+    try:
+        with _exclusive(path):
+            return path.read_bytes()
+    except OSError as e:
+        observe_warn_counted(
+            "dedup",
+            "pre_merge_unreadable",
+            key=(path.parent.name, type(e).__name__),
+            note="the winner could not be read before the merge, so this merge has no pre-merge "
+            "copy and an undo can only strip the loser's contribution; check the disk",
+            entity=path.parent.name,
+            file=path.name,
+        )
+        return None
+
+
+def _record_merge(
+    loser: Path,
+    winner: Path,
+    winner_pre: Optional[bytes],
+    loser_id: str,
+    winner_id: str,
+) -> bool:
+    """Write the undo material of one merge next to the loser's backup (see the module docstring
+    for the scheme). True when written; False (alerted) means the caller must NOT delete the loser.
+    """
+    from src.utils.file_lock import _atomic_write_json, atomic_write_bytes
+
+    entity = loser.parent.name
+    try:
+        backup_dir = loser.parent.parent.parent / "dedup" / "backups" / entity
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        if winner_pre is not None:
+            atomic_write_bytes(
+                backup_dir / f"{winner.name}.pre-merge.{loser.name}", winner_pre
+            )
+        record = {
+            "entity": entity,
+            "loser_file": loser.name,
+            "loser_id": loser_id,
+            "winner_file": winner.name,
+            "winner_id": winner_id,
+            "winner_pre_merge_file": (
+                f"{winner.name}.pre-merge.{loser.name}"
+                if winner_pre is not None
+                else None
+            ),
+            "merged_at": datetime.now(timezone.utc).isoformat(),
+            "source": "pipeline-dedup",
+            "book": os.environ.get("BOOK_NAME", ""),
+        }
+        _atomic_write_json(backup_dir / f"{loser.name}.merge.json", record)
+        return True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - loud + fail-safe (do-not-delete) by the caller
+        observe_error(
+            "dedup",
+            "merge_record_failed",
+            reason=type(e).__name__,
+            file=loser.name,
+            entity=entity,
+            note="the undo record of a merge could not be written, so this merge was NOT "
+            "done (no repoint, no delete); check the task's disk space and permissions, "
+            "the next dedup run retries",
+        )
+        return False
+
+
+def _backup_and_record(
+    loser: Path,
+    winner: Path,
+    winner_pre: Optional[bytes],
+    loser_id: str,
+    winner_id: str,
+) -> bool:
+    """Back up the loser and write the merge's undo record: True when the loser may be deleted."""
+    return _backup_before_delete(loser) and _record_merge(
+        loser, winner, winner_pre, loser_id, winner_id
+    )
+
+
+def _backup_gate(
+    loser: Path,
+    winner: Path,
+    winner_pre: Optional[bytes],
+    loser_id: str,
+    winner_id: str,
+) -> bool:
+    """The ONE backup-failure rule of both merges: back the loser up and write its undo record
+    BEFORE anything is changed. False (alerted by the failing step with its fix) means the caller
+    does nothing for this secondary: no write, no repoint, no delete, and reports it not merged.
+    """
+    if _backup_and_record(loser, winner, winner_pre, loser_id, winner_id):
+        return True
+    logger.error(
+        "Backup FAILED for %s - merge into %s not done (nothing changed)",
+        loser.name,
+        winner.name,
+    )
+    return False
+
+
+def _discard_merge_record(loser: Path, winner: Path) -> None:
+    """Remove the undo record and the ``.pre-merge.`` copy written by ``_backup_gate`` when the merge
+    then did NOT complete (write blocked, index or pointer failed): the loser stays, and a stale
+    ``winner_pre`` must never be restorable by scripts/undo_merge.py over a winner that later
+    absorbed other merges. The loser's own backup copy is kept: it is a byte copy of a file that
+    still exists, nothing reads it without a merge record, and the retry overwrites it.
+    """
+    backup_dir = loser.parent.parent.parent / "dedup" / "backups" / loser.parent.name
+    for path in (
+        backup_dir / f"{loser.name}.merge.json",
+        backup_dir / f"{winner.name}.pre-merge.{loser.name}",
+    ):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            observe_warn_counted(
+                "dedup",
+                "merge_record_discard_failed",
+                key=(loser.parent.name, type(e).__name__),
+                note=f"the merge did not complete but its undo file {path} could not be "
+                "removed; delete it by hand, or undo_merge.py may restore a stale winner",
+                entity=loser.parent.name,
+                file=path.name,
+            )
+
+
+def _refs_resolvable(entity: str, old_id: str, new_id: str, id_field: str) -> bool:
+    """True when both ids exist so refs can be repointed. A secondary that has an id but whose
+    survivor has none leaves refs to the deleted record dangling (error); a secondary without an
+    id has no refs to repoint (counted warning, the record itself lacks its key)."""
+    if old_id and new_id:
+        return True
+    if old_id:
+        observe_error(
+            "dedup",
+            "rebase.noid",
+            entity=entity,
+            id_field=id_field,
+            old=old_id,
+            new=new_id,
+            note="the surviving record has no id, so refs to the merged-away record are NOT "
+            "repointed and now dangle; give the survivor its id, then re-run the repoint",
+        )
+    else:
+        observe_warn_counted(
+            "dedup",
+            "rebase.noid",
+            key=(entity, id_field),
+            entity=entity,
+            id_field=id_field,
+            new=new_id,
+            note="a merged-away record has no id, so no refs could be repointed; backfill the "
+            "id on that entity's records (provenance of its mentions stays on the survivor)",
+        )
+    return False
+
+
+def _note_manifest_move(entity: str, old_name: str, new_name: str) -> None:
+    """Tell the book manifests the merged-away file is now the survivor (applied at the end of the
+    phase: ``book_manifest.flush_moves``), so a book's scoped Phase 3 gets the survivor.
+    """
+    from src.utils.book_manifest import note_move
+
+    note_move(entity, old_name, new_name)
 
 
 def _notify_deletion(path: Path) -> None:
@@ -155,18 +435,45 @@ def notify_deletion(path: Path) -> None:
 from src.extraction.people import _merge_person
 
 
-def _dynamo_merge_sync(
-    entity_type: str, primary_id: str, primary_data: Dict, secondary_id: str
-) -> None:
-    """Mirror a dedup merge into DynamoEntityStore (#9): delete the merged-away
-    secondary and put the merged primary, so the store doesn't drift from the
-    files (a stale secondary lingering + a stale primary). Best-effort — a Dynamo
-    failure must not block the (already-completed) file merge; the Phase-3 start
-    reconciliation / next incremental dedup will re-sync. No-op when no store
-    (local/file mode)."""
-    # DynamoDB entity store removed — merges are applied to the S3-authoritative JSON files;
-    # there is no Dynamo copy to sync. No-op (kept so the call site is undisturbed).
-    return
+def store_merge_pointer(
+    entity: str, old_id: str, survivor_id: str, source: str = "dedup"
+) -> bool:
+    """Store the pointer from the merged-away id to the survivor BEFORE the secondary is deleted
+    (``src/utils/id_aliases``): anything holding the old id still reaches the record. True when the
+    secondary may be deleted: the pointer is stored, or there is nothing to point from (the same
+    record twice, or an old id that is not a ULID: no reference can hold it). A valid old id with
+    no valid survivor is refused (False): it would be deleted with nowhere to point. False: keep
+    the secondary (retried next run). ``source`` names the writer on the pointer row."""
+    from src.schemas import is_ulid
+    from src.utils import id_aliases
+
+    if old_id == survivor_id:
+        return True
+    if not is_ulid(old_id):
+        if old_id:  # an empty id is reported by the rebase (rebase.noid)
+            observe_warn_counted(
+                "dedup",
+                "merge_pointer_skipped",
+                key=(entity,),
+                entity=entity,
+                old=str(old_id)[:40],
+                note="the merged-away record's id is not a ULID, so no merge pointer was stored "
+                "and refs holding it are not redirected; fix that record's id (the write "
+                "guard re-mints it) and re-run dedup",
+            )
+        return True
+    if not is_ulid(survivor_id):
+        observe_error(
+            "dedup",
+            "merge_pointer_refused",
+            entity=entity,
+            old=old_id,
+            note="the survivor has no valid id, so the merged-away record is kept (it would "
+            "have nowhere to point). Give the survivor a ULID (the central write guard does) "
+            "and re-run",
+        )
+        return False
+    return id_aliases.record(entity, old_id, survivor_id, source)
 
 
 def load_person(people_dir: Path, filename: str) -> Dict:
@@ -181,14 +488,43 @@ def merge_people(primary: Dict, secondary: Dict) -> Dict:
 
 
 def update_index(index_path: Path, old_name: str, new_filename: str) -> None:
-    """Update index.json to point old name to new file."""
+    """Update index.json to point old name to new file, under the file lock with a read-back check
+    (``persist_index``). Raises ``EntityFileCorrupt`` (the index is unreadable; alerted once) or
+    ``IndexWriteVerifyFailed`` (the write was refused or did not read back; alerted): the caller
+    must then keep the merged-away record."""
+    from src.extraction._entity_common import load_json_index, persist_index
+
     if not index_path.exists():
         return
-    with open(index_path, "r", encoding="utf-8") as f:
-        index = json.load(f)
-    index[old_name.lower().strip()] = new_filename
-    with open(index_path, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False)
+    load_json_index(
+        index_path
+    )  # an unreadable index raises here, not set aside by the lock
+    persist_index(index_path, {old_name.lower().strip(): new_filename})
+
+
+def index_updated(index_path: Path, name: Optional[str], filename: str) -> bool:
+    """``update_index``; False (alerted) when the index could not be updated or verified. True
+    when there is no name to index."""
+    if not name:
+        return True
+    from src.extraction._entity_common import EntityFileCorrupt
+    from src.utils.stop_cause import RecordCorrupt
+
+    try:
+        update_index(index_path, name, filename)
+        return True
+    except (EntityFileCorrupt, RecordCorrupt, OSError) as e:
+        observe_error(
+            "dedup",
+            "index_update_failed",
+            reason=type(e).__name__,
+            entity=index_path.parent.name,
+            file=index_path.name,
+            note="the merge was written into the survivor but the name index could not be "
+            "updated, so the merged-away record is KEPT; restore the index from its last S3 "
+            "version, then re-run dedup",
+        )
+        return False
 
 
 def _rebase_event_file(f: Path, old_id: str, new_id: str, ref_key: str) -> int:
@@ -212,7 +548,36 @@ def _rebase_event_file(f: Path, old_id: str, new_id: str, ref_key: str) -> int:
             note="event file unreadable — refs may dangle",
         )
         return 0
-    event = d.get("Event", d)
+    if not _repoint_refs(d, old_id, new_id, ref_key):
+        return 0  # the common case: no lock, no lock sidecar, no write
+    # something to change: redo it under the file's lock on a FRESH read, so a concurrent writer's
+    # update is not overwritten by this read-modify-write (crash-atomic, schema-guarded save)
+    from src.utils.file_lock import locked_json
+    from src.utils.stop_cause import RecordCorrupt
+
+    try:
+        with locked_json(f) as (fresh, save):
+            changed = _repoint_refs(fresh, old_id, new_id, ref_key)
+            if changed and not save(fresh):
+                return 0  # the guard refused (it said why): the refs are not repointed
+            return changed
+    except (OSError, RecordCorrupt) as e:
+        observe_error(
+            "dedup",
+            "ref_rebase_error",
+            reason=type(e).__name__,
+            file=f.name,
+            ref_key=ref_key,
+            old_id=old_id,
+            new_id=new_id,
+            note="event file unreadable under lock — refs may dangle",
+        )
+        return 0
+
+
+def _repoint_refs(d: Any, old_id: str, new_id: str, ref_key: str) -> int:
+    """Repoint every old_id->new_id in ``d``'s sub-event ``ref_key`` arrays, in place; the count."""
+    event = d.get("Event", d) if isinstance(d, dict) else {}
     changed = 0
     sub_events = event.get("Sub-events", []) if isinstance(event, dict) else []
     for se in sub_events if isinstance(sub_events, list) else []:
@@ -226,9 +591,6 @@ def _rebase_event_file(f: Path, old_id: str, new_id: str, ref_key: str) -> int:
             if val == old_id:
                 refs[idx] = new_id
                 changed += 1
-    if changed:
-        with open(f, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, indent=2, ensure_ascii=False)
     return changed
 
 
@@ -243,23 +605,7 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
         event_refs_changed += _rebase_event_file(f, old_id, new_id, ref_key)
 
     # Update entity files that reference the old ID (targeted field replacement)
-    id_fields = {
-        "PersonID",
-        "PlaceID",
-        "PeopleGroupID",
-        "GroupID",
-        "EquipmentID",
-        "DateID",
-        "DateMentionID",
-        "PlaceMentionID",
-        "WeatherMentionID",
-        "WeatherID",
-        "EventID",
-        "Sub-eventID",
-        "Sub_eventID",
-        "CasualtyID",
-        "LogisticsID",
-    }
+    id_fields = _REBASED_ID_FIELDS
     # Scan ALL entity dirs that can hold cross-references (not just logistics/casualties/
     # weather) — e.g. equipment mentions carry PlaceID/PeopleGroupID/PersonID/EquipmentID,
     # so a place/person/group merge must rebase those too or they dangle.
@@ -272,6 +618,11 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
         "people_groups",
         "dates",
         "maps",
+        # D23: a map's features and the places' map_mentions name units, places and dates
+        "places",
+        "map_features",
+        # an image's contentLocation.PlaceID: a merged-away place must not stay on the image
+        "images",
     ):
         entity_dir = output_root / subdir
         if not entity_dir.exists():
@@ -300,7 +651,9 @@ def update_event_refs(output_root: Path, old_id: str, new_id: str, ref_key: str)
     return event_refs_changed
 
 
-def _replace_id_in_dict(obj: dict, old_id: str, new_id: str, id_fields: set) -> bool:
+def _replace_id_in_dict(
+    obj: dict, old_id: str, new_id: str, id_fields: AbstractSet[str]
+) -> bool:
     """Dict branch of _replace_id_in_obj. Returns True if changed."""
     changed = False
     for key, val in obj.items():
@@ -313,7 +666,9 @@ def _replace_id_in_dict(obj: dict, old_id: str, new_id: str, id_fields: set) -> 
     return changed
 
 
-def _replace_id_in_list(obj: list, old_id: str, new_id: str, id_fields: set) -> bool:
+def _replace_id_in_list(
+    obj: list, old_id: str, new_id: str, id_fields: AbstractSet[str]
+) -> bool:
     """List branch of _replace_id_in_obj. Returns True if changed."""
     changed = False
     for i, item in enumerate(obj):
@@ -326,13 +681,58 @@ def _replace_id_in_list(obj: list, old_id: str, new_id: str, id_fields: set) -> 
     return changed
 
 
-def _replace_id_in_obj(obj, old_id: str, new_id: str, id_fields: set) -> bool:
+def _replace_id_in_obj(
+    obj, old_id: str, new_id: str, id_fields: AbstractSet[str]
+) -> bool:
     """Recursively replace old_id with new_id only in known ID fields. Returns True if changed."""
     if isinstance(obj, dict):
         return _replace_id_in_dict(obj, old_id, new_id, id_fields)
     elif isinstance(obj, list):
         return _replace_id_in_list(obj, old_id, new_id, id_fields)
     return False
+
+
+def _reread_primary(path: Path, current: Dict) -> Dict:
+    """The primary as it is on disk now (``update_event_refs`` may have rebased ids inside it).
+    ``current`` is kept, with an alert, when the file cannot be read back."""
+    from src.utils.json_io import ALERT, read_json
+
+    fresh = read_json(
+        path,
+        default=None,
+        on_corrupt=ALERT,
+        scope="dedup",
+        note="the primary was just written and cannot be read back; restore it from its "
+        "last S3 version and re-run dedup",
+    )
+    if isinstance(fresh, dict):
+        return fresh
+    observe_error(
+        "dedup",
+        "primary_reread_failed",
+        file=path.name,
+        entity=path.parent.name,
+        note="the merged primary could not be re-read after the ref rebase, so the next "
+        "secondary merges into the in-memory copy and may revert rebased ids; re-run dedup "
+        "after checking the file",
+    )
+    return current
+
+
+def _refresh_generic_primary(
+    path: Path, primary_data: Dict, primary_mentions: List, aliases: List
+) -> None:
+    """Reload ``primary_data`` / ``primary_mentions`` / ``aliases`` IN PLACE (callers share
+    them) from the primary on disk after the ref rebase."""
+    fresh = _reread_primary(path, primary_data)
+    if fresh is primary_data:
+        return
+    primary_data.clear()
+    primary_data.update(fresh)
+    primary_mentions[:] = primary_data.get("event_mentions") or []
+    aliases[:] = primary_data.get("aliases") or []
+    primary_data["event_mentions"] = primary_mentions
+    primary_data["aliases"] = aliases
 
 
 def _merge_one_person_secondary(
@@ -354,64 +754,78 @@ def _merge_one_person_secondary(
     """
     secondary_file = people_dir / person["filename"]
     if not secondary_file.exists():
-        logger.info("Skipping %s: file already merged/deleted", person["name"])
+        logger.info(
+            "Skipping %s: file already merged/deleted",
+            person.get("name", person.get("filename")),
+        )
         return primary_data, False
-    try:
-        secondary_data = load_person(people_dir, person["filename"])
-    except (OSError, json.JSONDecodeError):
-        logger.warning("Failed to load %s, skipping", person["filename"])
-        return primary_data, False
+    secondary_data = load_for_merge(secondary_file, "people")
+    if secondary_data is None:
+        return primary_data, False  # said by load_for_merge; left as it is
 
     secondary_id = secondary_data.get("PersonID", "")
+    winner_file = people_dir / primary_person["filename"]
+    winner_pre = read_pre_merge(winner_file)
+    # the backup comes FIRST: a merge whose backup fails does nothing (same rule as merge_generic)
+    if not _backup_gate(
+        secondary_file, winner_file, winner_pre, secondary_id, primary_id
+    ):
+        return primary_data, False
     # Merge into a COPY: merge_people/_merge_person mutate the primary IN PLACE, so a blocked write
     # would otherwise leave this secondary's data in primary_data and a LATER secondary's successful
     # write would persist it while this secondary's file still exists (a double-count). Only adopt
     # the merged copy as the new primary_data on a CONFIRMED write.
     candidate = merge_people(copy.deepcopy(primary_data), secondary_data)
+    # the merged-away names stay findable on the survivor (they were lost: 2026-11-16 Montgomery)
+    add_aliases(
+        candidate,
+        [secondary_data.get("name"), *(secondary_data.get("aliases") or [])],
+    )
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it actually lands do we
     # destroy the secondary / repoint refs — so a blocked/crashed write never loses the secondary.
-    if not _write_entity_guarded(people_dir / primary_person["filename"], candidate):
+    if not _write_entity_guarded(winner_file, candidate):
         logger.error(
             "Merge write BLOCKED for primary %s — keeping secondary %s intact (not merged)",
             primary_person["filename"],
             person["filename"],
         )
+        _discard_merge_record(secondary_file, winner_file)
         return primary_data, False
 
     index_path = people_dir / "index.json"
-    update_index(index_path, person["name"], primary_person["filename"])
-
-    # #30: only destroy the secondary if its backup succeeded — otherwise the delete is
-    # undo-impossible. On a backup failure the primary is already persisted (the merge data is
-    # safe), so we keep the secondary file intact and report merged=False; the next dedup run
-    # re-attempts cleanly rather than losing the secondary's original copy.
-    if not _backup_before_delete(secondary_file):
-        logger.error(
-            "Backup FAILED for secondary %s — not deleting (merge data already persisted "
-            "in primary %s); leaving secondary for retry",
-            person["filename"],
-            primary_person["filename"],
-        )
+    if not index_updated(index_path, person.get("name"), primary_person["filename"]):
+        # the merged primary is persisted; the secondary stays (its name would otherwise resolve
+        # to the primary with no way back) and the next dedup run retries
+        _discard_merge_record(secondary_file, winner_file)
         return candidate, False
+
+    if not store_merge_pointer("people", secondary_id, primary_id):
+        _discard_merge_record(secondary_file, winner_file)
+        return (
+            candidate,
+            False,
+        )  # merge data is in the primary; the secondary waits for its pointer
     secondary_file.unlink()
     _notify_deletion(secondary_file)
+    _note_manifest_move("people", secondary_file.name, primary_person["filename"])
 
-    if secondary_id and primary_id:
+    if _refs_resolvable("people", secondary_id, primary_id, "PersonID"):
         update_event_refs(output_root, secondary_id, primary_id, "people")
-    # #9: remove the merged-away secondary from DynamoDB too.
-    if secondary_id:
-        _dynamo_merge_sync("people", "", {}, secondary_id)
+        # update_event_refs scans the people dir, so it may have rewritten the primary on disk
+        # (rebased ids); the next secondary must merge into THAT, not the stale in-memory copy
+        candidate = _reread_primary(winner_file, candidate)
     return candidate, True
 
 
 def do_merge(people_dir: Path, people: List[Dict], primary_idx: int) -> Optional[str]:
-    """Merge secondary people into primary. Returns primary name or None on failure."""
+    """Merge secondary people into primary. Returns the primary's name when EVERY secondary merged;
+    None when the primary could not be used (said by ``load_for_merge``; nothing merged) or a
+    secondary was left out (missing, unusable, or its write blocked; each said), as merge_generic.
+    """
     primary_person = people[primary_idx]
-    try:
-        primary_data = load_person(people_dir, primary_person["filename"])
-    except (OSError, json.JSONDecodeError) as e:
-        logger.error("Failed to load primary %s: %s", primary_person["filename"], e)
+    primary_data = load_for_merge(people_dir / primary_person["filename"], "people")
+    if primary_data is None:
         return None
 
     primary_id = primary_data.get("PersonID", "")
@@ -431,14 +845,12 @@ def do_merge(people_dir: Path, people: List[Dict], primary_idx: int) -> Optional
     # secondary is deleted), so no end-of-loop write is needed. If merged_count==0 the primary was
     # never modified. This ordering is what makes the merge safe against a mid-loop crash.
 
-    # #9: mirror the merged primary into DynamoDB (put, not delete).
-    if primary_id and merged_count:
-        _dynamo_merge_sync("people", primary_id, primary_data, "")
-
     logger.info(
-        "✓ Merged %d duplicate(s) into %s", merged_count, primary_person["name"]
+        "✓ Merged %d duplicate(s) into %s", merged_count, primary_person.get("name", "")
     )
-    return primary_person["name"]
+    if merged_count < len(people) - 1:
+        return None  # each left-out secondary was said; the caller keeps the group
+    return primary_person.get("name") or primary_person.get("filename", "")
 
 
 def merge_generic(
@@ -448,31 +860,19 @@ def merge_generic(
     id_field: str = "PersonID",
     name_fields: tuple = ("name", "current_name", "group_name", "common_name"),
 ) -> Optional[str]:
-    """Merge generic entity files (places, groups, equipment). Returns primary name."""
+    """Merge generic entity files (places, groups, equipment). Returns the primary's name when
+    EVERY secondary merged; None when the primary could not be used (said by
+    ``load_for_merge``) or a secondary was left out, so the caller keeps the group for review.
+    """
     primary = people[primary_idx]
-    try:
-        primary_data = json.loads(
-            (entity_dir / primary["filename"]).read_text(encoding="utf-8")
-        )
-    except (OSError, json.JSONDecodeError) as e:
-        # #10: a primary that can't be loaded silently returned None — the whole merge group
-        # (every secondary that would have folded into this primary) is dropped with no signal,
-        # indistinguishable from "nothing to merge". Make the loss loud at the point of loss.
-        observe_error(
-            "dedup",
-            "merge_load_error",
-            reason=type(e).__name__,
-            entity=entity_dir.name,
-            file=primary.get("filename", ""),
-            produced=0,
-            note="primary unreadable — merge group dropped",
-        )
+    primary_data = load_for_merge(entity_dir / primary["filename"], entity_dir.name)
+    if primary_data is None:
         return None
 
     primary_mentions = primary_data.get("event_mentions", [])
     aliases = primary_data.get("aliases", []) or []
     primary_file = entity_dir / primary["filename"]
-    merged_any = False
+    merged = 0
 
     for i, p in enumerate(people):
         if i == primary_idx:
@@ -487,19 +887,14 @@ def merge_generic(
             id_field,
             name_fields,
         ):
-            merged_any = True
+            merged += 1
 
     # The merged primary is persisted crash-atomically INSIDE the loop (before each secondary is
-    # deleted), so no end-of-loop write is needed. If merged_any is False the primary was unchanged.
-
-    # #9: mirror the merged primary into DynamoDB (put, not delete).
-    primary_id = primary_data.get(id_field, "")
-    if primary_id and merged_any:
-        _dynamo_merge_sync(entity_dir.name, primary_id, primary_data, "")
+    # deleted), so no end-of-loop write is needed. If nothing merged the primary was unchanged.
 
     primary_name = primary.get("name", primary.get("filename", ""))
-    logger.info("✓ Merged %d into %s", len(people) - 1, primary_name)
-    return primary_name
+    logger.info("✓ Merged %d of %d into %s", merged, len(people) - 1, primary_name)
+    return primary_name if merged == len(people) - 1 else None
 
 
 def _merge_one_secondary(
@@ -522,11 +917,17 @@ def _merge_one_secondary(
     f = entity_dir / p["filename"]
     if not f.exists():
         return False
-    try:
-        secondary = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
+    secondary = load_for_merge(f, entity_dir.name)
+    if secondary is None:
+        return False  # said by load_for_merge; left as it is
 
+    # ids from the record's REAL primary key (people_groups -> GroupID, not the PeopleGroupID alias)
+    old_id = _record_id(secondary, entity_dir.name, id_field)
+    new_id = _record_id(primary_data, entity_dir.name, id_field)
+    winner_pre = read_pre_merge(primary_file)
+    # the backup comes FIRST: a merge whose backup fails does nothing (same rule as do_merge)
+    if not _backup_gate(f, primary_file, winner_pre, old_id, new_id):
+        return False
     # Union mentions (entity_records.merge_mentions) + record the secondary name as an alias. Snapshot the
     # shared accumulation state FIRST so a blocked write can roll back — otherwise this secondary's
     # mentions would linger in primary_mentions and get persisted by a LATER secondary's successful
@@ -534,7 +935,13 @@ def _merge_one_secondary(
     # in place by callers, so snapshot/restore CONTENTS (not rebind).
     _mentions_snapshot = list(primary_mentions)
     _aliases_snapshot = list(aliases)
-    _absorb_secondary_fields(secondary, primary_mentions, aliases, name_fields)
+    _map_mentions_snapshot = copy.deepcopy(primary_data.get("map_mentions"))
+    _absorb_secondary_fields(
+        secondary, primary_mentions, aliases, name_fields, own_names(primary_data)
+    )
+    merge_map_mentions(
+        primary_data, secondary
+    )  # maps that show the secondary show the primary
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it lands do we repoint
     # refs / delete the secondary — a blocked or crashed write must never lose the secondary.
@@ -552,35 +959,42 @@ def _merge_one_secondary(
         aliases[:] = _aliases_snapshot
         primary_data["event_mentions"] = primary_mentions
         primary_data["aliases"] = aliases
+        if _map_mentions_snapshot is None:
+            primary_data.pop("map_mentions", None)
+        else:
+            primary_data["map_mentions"] = _map_mentions_snapshot
+        _discard_merge_record(f, primary_file)
         return False
 
     # Update event files: replace old ID with primary ID. Derive both ids from the record's
     # REAL primary key (people_groups -> GroupID, not the PeopleGroupID alias), and rebase the
     # sub-event arrays under the on-disk ref key — the two §1.0d CRITICAL bugs lived here.
-    old_id = _record_id(secondary, entity_dir.name, id_field)
-    new_id = _record_id(primary_data, entity_dir.name, id_field)
+    # the secondary's name must resolve to the survivor (people already did this; generic never)
+    if not _index_secondary_name(entity_dir, p, secondary, primary_file, name_fields):
+        _discard_merge_record(f, primary_file)
+        return False  # alerted; the secondary stays and the next dedup run retries
     _rebase_refs_for_merge(entity_dir, old_id, new_id, id_field)
+    _refresh_generic_primary(primary_file, primary_data, primary_mentions, aliases)
 
-    # #30: only destroy the secondary if its backup succeeded — otherwise the delete is
-    # undo-impossible. The merged primary is already persisted, so on backup failure we keep the
-    # secondary intact and report merged=True (data is safe in the primary + refs are repointed);
-    # a stale secondary file lingering is self-healing on the next dedup pass, data loss is not.
-    if not _backup_before_delete(f):
-        logger.error(
-            "Backup FAILED for secondary %s — not deleting (merge already persisted into "
-            "primary %s); leaving secondary file on disk",
-            p["filename"],
-            primary_file.name,
+    if not store_merge_pointer(entity_dir.name, old_id, new_id):
+        _discard_merge_record(f, primary_file)
+        return (
+            True  # merged into the primary; the file stays until its pointer is stored
         )
-        if old_id:
-            _dynamo_merge_sync(entity_dir.name, "", {}, old_id)
-        return True
     f.unlink()
     _notify_deletion(f)
-    # #9: remove the merged-away secondary from DynamoDB too.
-    if old_id:
-        _dynamo_merge_sync(entity_dir.name, "", {}, old_id)
+    _note_manifest_move(entity_dir.name, f.name, primary_file.name)
     return True
+
+
+def _index_secondary_name(
+    entity_dir: Path, p: Dict, secondary: Dict, primary_file: Path, name_fields: tuple
+) -> bool:
+    """Point the secondary's name at the survivor in the entity index (False when alerted)."""
+    name = p.get("name") or next(
+        (secondary.get(n) for n in name_fields if secondary.get(n)), None
+    )
+    return index_updated(entity_dir / "index.json", name, primary_file.name)
 
 
 def _absorb_secondary_fields(
@@ -588,15 +1002,16 @@ def _absorb_secondary_fields(
     primary_mentions: List,
     aliases: List,
     name_fields: tuple,
+    own: List,
 ) -> None:
     """Union the secondary's event_mentions into primary_mentions (entity_records
-    .merge_mentions) and append its first available name field to aliases."""
+    .merge_mentions) and append its first available name field to aliases (not the primary's
+    ``own`` names)."""
     merge_mentions(primary_mentions, secondary.get("event_mentions", []))
-    for field in name_fields:
-        sec_name = secondary.get(field, "")
-        if sec_name and sec_name not in aliases:
-            aliases.append(sec_name)
-            break
+    sec_name = next(
+        (secondary.get(f) for f in name_fields if secondary.get(f)), ""
+    )  # its first name field, as before
+    extend_aliases(aliases, [sec_name, *(secondary.get("aliases") or [])], own)
 
 
 def _rebase_refs_for_merge(
@@ -604,22 +1019,12 @@ def _rebase_refs_for_merge(
 ) -> None:
     """Repoint event sub-event refs old_id->new_id for a generic merge, resolving the on-disk
     ref_key from the PK field and OBSERV-logging an unknown-ref-key or 0-ref rebase."""
-    if not (old_id and new_id):
-        logger.info(
-            "OBSERV dedup.rebase.noid entity=%s id_field=%s old=%r new=%r — could not "
-            "resolve both ids, sub-event refs NOT repointed",
-            entity_dir.name,
-            id_field,
-            old_id,
-            new_id,
-        )
+    if not _refs_resolvable(entity_dir.name, old_id, new_id, id_field):
         return
     if old_id == new_id:
         return
-    # Equipment has NO sub-event ref array (it links via its own mention records), but a merge
-    # still must rebase EquipmentID cross-refs held inside OTHER entity records. Run the rebase
-    # with an empty ref_key (the sub-event loop matches nothing; the entity-dir scan still runs)
-    # and do NOT warn on zero sub-event refs — that's expected for equipment.
+    # An entity type with no sub-event ref array (none since D38) still must rebase its id in
+    # OTHER entity records: run with an empty ref_key (the entity-dir scan still runs).
     if entity_dir.name in _NO_SUBEVENT_REFS:
         update_event_refs(entity_dir.parent, old_id, new_id, "")
         return
@@ -627,22 +1032,29 @@ def _rebase_refs_for_merge(
         _ENTITY_DIR_PK.get(entity_dir.name, "")
     )
     if not ref_key:
-        logger.warning(
-            "OBSERV dedup.rebase.skip reason=unknown_ref_key entity=%s id_field=%s "
-            "old=%s — sub-event refs NOT repointed",
-            entity_dir.name,
-            id_field,
-            old_id,
+        observe(
+            "dedup",
+            "rebase.skip",
+            status="warn",
+            reason="unknown_ref_key",
+            entity=entity_dir.name,
+            id_field=id_field,
+            old=old_id,
+            note="sub-event refs NOT repointed",
         )
         return
     n = update_event_refs(entity_dir.parent, old_id, new_id, ref_key)
     if n == 0:
-        logger.warning(
-            "OBSERV dedup.rebase.zero entity=%s ref_key=%s old=%s new=%s — merged a "
-            "secondary but repointed 0 event sub-event refs (possible ref_key/PK "
-            "mismatch or no referencing events)",
-            entity_dir.name,
-            ref_key,
-            old_id,
-            new_id,
+        observe(
+            "dedup",
+            "rebase.zero",
+            status="warn",
+            entity=entity_dir.name,
+            ref_key=ref_key,
+            old=old_id,
+            new=new_id,
+            note=(
+                "merged a secondary but repointed 0 event sub-event refs (possible "
+                "ref_key/PK mismatch or no referencing events)"
+            ),
         )

@@ -1,5 +1,6 @@
 """Strict output schema for equipment files (output/equipment/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
     METADATA_PROPERTIES,
     entity_version,
@@ -7,6 +8,7 @@ from src.schemas import (
     make_nullable,
     ulid_field,
 )
+from src.schemas.photo_fields import WEB_PHOTO_PROPERTIES
 
 # Structured specifications (Grokipedia/Wikipedia). Common fields named; tolerant of extra
 # keys (no additionalProperties:false) so sources can add specs without a schema change.
@@ -32,34 +34,15 @@ _IMAGES_SCHEMA = {
     "items": {
         "type": "object",
         "properties": {
-            "url": make_nullable("string"),
-            "local_path": make_nullable("string"),
-            "source": make_nullable("string"),
+            **WEB_PHOTO_PROPERTIES,
             "license": make_nullable("string"),
-            "caption": make_nullable("string"),
             # representative (default — generic/stock, illustrates the TYPE) vs
             # documentary (source explicitly asserts it depicts this event).
             "image_scope": enum_field(["representative", "documentary"], nullable=True),
-            # whether Grok vision confirmed the image depicts this equipment TYPE.
-            "vision_verified": {"type": ["boolean", "null"]},
-            # Phase 3 vision state (src/enrichment/equipment_images): pending until vision
-            # decides; undecided attempts are counted and capped -> needs_review.
-            "vision_check": enum_field(
-                ["pending", "verified", "rejected"], nullable=True
-            ),
-            "vision_reason": make_nullable("string"),
-            "vision_checked_at": make_nullable("string"),
             "vision_attempts": {"type": ["integer", "null"], "minimum": 0},
             # image download failures (own budget; a 429 is not a vision verdict)
             "fetch_failures": {"type": ["integer", "null"], "minimum": 0},
-            # perceptual hash of a verified image (duplicate rejection across runs)
-            "phash": make_nullable("string"),
             "needs_review": {"type": ["boolean", "null"]},
-            # where the candidate came from: wikipedia (qualified article) | openserp | legacy
-            "candidate_source": make_nullable("string"),
-            # provenance: the article page the candidate was taken from, and when
-            "source_page_url": make_nullable("string"),
-            "candidate_added_at": make_nullable("string"),
         },
     },
 }
@@ -297,62 +280,54 @@ EQUIPMENT_OUTPUT_SCHEMA = {
         "technical_evolution": _TECHNICAL_EVOLUTION_SCHEMA,  # enrichment-sourced
         "logistics": _LOGISTICS_SCHEMA,  # enrichment-sourced
         "extracted_date": make_nullable("string"),
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "MentionID": ulid_field(),
-                    "EventID": ulid_field(),
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "book": make_nullable("string"),
-                    "context": make_nullable("string"),
-                    # Retained verbatim source text — REQUIRED so the reusable
-                    # SourceRechecker can gap-fill critical equipment fields
-                    # (e.g. country_of_origin, a dedup veto) from the source
-                    # rather than guessing externally. The extractor already
-                    # captures this (equipment.py), but it must be declared here
-                    # so retention is contractual (survives strict validation /
-                    # any future additionalProperties tightening).
-                    "original_text": make_nullable("string"),
-                    # Per-mention operator — WHO used it here (may differ from the
-                    # record's country_of_origin = design/manufacture origin).
-                    # British-used US Shermans: operating_country=GBR, origin=USA.
-                    # German-captured US gear: operating_country=DEU, captured=true,
-                    # origin=USA. The dedup veto keys on ORIGIN only, never operator.
-                    "operating_country": make_nullable("string"),
-                    "captured": {"type": ["boolean", "null"]},
-                    # Per-mention quantity: exact int + verbatim phrase. "10 Shermans"
-                    # -> quantity 10, quantity_text "10". "several Shermans" ->
-                    # quantity null, quantity_text "several" (vague counts preserved,
-                    # never fabricated). Both null if no count stated.
-                    "quantity": {"type": ["integer", "null"]},
-                    "quantity_text": make_nullable("string"),
-                    # Per-mention place (strongly preferred, not required). PlaceID is
-                    # denormalized from the event's place link (like DateID).
-                    "PlaceID": ulid_field(nullable=True),
-                    "place_name": make_nullable("string"),
-                    # How the source asserts presence. A mention exists ONLY when the
-                    # source asserts the equipment was there: narrative text, or a
-                    # video/audio narration that explicitly says so. Ambient/stock
-                    # footage that does not assert presence is NOT extracted.
-                    "assertion_source": enum_field(
-                        ["narrative", "media_narration"], nullable=True
-                    ),
-                    "Event_Name": make_nullable("string"),
-                    "Sub_event_Name": make_nullable("string"),
-                    "DateID": ulid_field(nullable=True),
-                    "DateMentionID": ulid_field(nullable=True),
-                    "paragraph_numbers": {
-                        "type": ["array", "null"],
-                        "items": {"type": "integer"},
-                    },
-                    "variant_mentioned": make_nullable("string"),
-                    "using_unit": {"type": ["object", "null"]},
-                    "using_person": {"type": ["object", "null"]},
-                },
+        "event_mentions": event_mentions_field(
+            "EventID",
+            "Sub_eventID",
+            "book",
+            "context",
+            # Retained verbatim source text — REQUIRED so the reusable
+            # SourceRechecker can gap-fill critical equipment fields
+            # (e.g. country_of_origin, a dedup veto) from the source
+            # rather than guessing externally. The extractor already
+            # captures this (equipment.py), but it must be declared here
+            # so retention is contractual (survives strict validation /
+            # any future additionalProperties tightening).
+            "original_text",
+            # Per-mention operator — WHO used it here (may differ from the
+            # record's country_of_origin = design/manufacture origin).
+            # British-used US Shermans: operating_country=GBR, origin=USA.
+            # German-captured US gear: operating_country=DEU, captured=true,
+            # origin=USA. The dedup veto keys on ORIGIN only, never operator.
+            operating_country=make_nullable("string"),
+            captured={"type": ["boolean", "null"]},
+            # Per-mention quantity: exact int + verbatim phrase. "10 Shermans"
+            # -> quantity 10, quantity_text "10". "several Shermans" ->
+            # quantity null, quantity_text "several" (vague counts preserved,
+            # never fabricated). Both null if no count stated.
+            quantity={"type": ["integer", "null"]},
+            quantity_text=make_nullable("string"),
+            # Per-mention place (strongly preferred, not required). PlaceID is
+            # denormalized from the event's place link (like DateID).
+            PlaceID=ulid_field(nullable=True),
+            place_name=make_nullable("string"),
+            # How the source asserts presence. A mention exists ONLY when the
+            # source asserts the equipment was there: narrative text, or a
+            # video/audio narration that explicitly says so. Ambient/stock
+            # footage that does not assert presence is NOT extracted.
+            assertion_source=enum_field(
+                ["narrative", "media_narration"], nullable=True
+            ),
+            Event_Name=make_nullable("string"),
+            Sub_event_Name=make_nullable("string"),
+            DateID=ulid_field(nullable=True),
+            paragraph_numbers={
+                "type": ["array", "null"],
+                "items": {"type": "integer"},
             },
-        },
+            variant_mentioned=make_nullable("string"),
+            using_unit={"type": ["object", "null"]},
+            using_person={"type": ["object", "null"]},
+        ),
         "enrichment_status": enum_field(["enriched", "not_found"], nullable=True),
         # Epoch of the last Grokipedia/Wikipedia enrichment CHECK (staleness gate +
         # diff). Stamped on every check (success, no-op, or failure) to limit re-checks.

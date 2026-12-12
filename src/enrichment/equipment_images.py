@@ -32,7 +32,8 @@ from src.extraction.equipment_identity import (
     deterministic_scope,
     mentions_wwii,
 )
-from src.utils.observe import observe_warn
+from src.utils.clock import utc_today_iso
+from src.utils.observe import observe, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -102,9 +103,41 @@ def record_scope(rec: Dict[str, Any], grok_client=None) -> Optional[str]:
 _TABLE_SOURCES = ("exact", "alias", "learned_alias", "fuzzy", "vessel_disambiguation")
 
 
+def _record_dropped_images(rec: Dict[str, Any]) -> None:
+    """Leave a trace of the images a GENERIC scope is about to delete: log the EquipmentID and the
+    URLs; alert when any carries a vision verdict (VERIFIED), since that vision work (paid Grok
+    calls) is lost and a wrong scope flip would otherwise go unnoticed."""
+    from src.utils.observe import observe_warn_counted
+
+    images = [i for i in rec.get("images") or [] if isinstance(i, dict)]
+    if not images:
+        return
+    equipment_id = rec.get("EquipmentID")
+    urls = [str(i.get("url")) for i in images]
+    logger.info(
+        "equipment %s is GENERIC: dropping %d image(s): %s",
+        equipment_id,
+        len(urls),
+        urls,
+    )
+    verified = [str(i.get("url")) for i in images if i.get("vision_check") == VERIFIED]
+    if verified:
+        observe_warn_counted(
+            "equipment",
+            "generic_scope_dropped_verified_images",
+            key=("vision_verified",),
+            equipment_id=equipment_id,
+            dropped_urls=verified[:5],
+            note="a record's scope turned GENERIC and its vision-verified images were deleted. If "
+            "the scope is wrong, fix identity_scope on the record and re-run Phase 3 (the URLs "
+            "are in this alert and the equipment log line); otherwise nothing to do",
+        )
+
+
 def _strip_enrichment(rec: Dict[str, Any]) -> bool:
     """Remove enrichment from a GENERIC record. Returns True if anything was removed."""
     removed = False
+    _record_dropped_images(rec)
     for key in _ENRICHMENT_FIELDS:
         if key in rec:
             rec.pop(key)
@@ -140,35 +173,6 @@ def _qualified_article_title(rec: Dict[str, Any]) -> Optional[str]:
     return unquote(url.split("/wiki/", 1)[1]).replace("_", " ")
 
 
-def _wiki_json(
-    endpoint: str, provider: str, params: Dict[str, Any], subject: str
-) -> Optional[Dict[str, Any]]:
-    """One Wikimedia API call via the shared client (back-off, provenance). The JSON dict, or
-    None when unreachable / not JSON (transient: the caller retries next run)."""
-    from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
-
-    resp = wikimedia_get(
-        provider,
-        endpoint,
-        params={"format": "json", **params},
-        headers={"User-Agent": "SecondWorldWarAsData/1.0 (equipment images)"},
-        timeout=15,
-        subject=subject,
-        result_summary_fn=lambda r: f"equip-images status={r.status_code}",
-    )
-    if resp is TRANSIENT or getattr(resp, "status_code", 0) != 200:
-        return None
-    try:
-        data = resp.json()  # type: ignore[union-attr]
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or "error" in data:
-        return (
-            None  # not JSON, or MediaWiki's maxlag / rate-limit error body: transient
-        )
-    return data
-
-
 def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
     """Image candidates (url/title/license...) from a Wikipedia article and Commons; None when
     Wikipedia/Commons was unreachable (transient).
@@ -177,10 +181,11 @@ def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
         _build_wikipedia_media_list,
         _filter_wikipedia_image_titles,
     )
+    from src.utils.wikimedia_client import COMMONS_API, WIKIPEDIA_API, wikimedia_json
 
-    data = _wiki_json(
-        "https://en.wikipedia.org/w/api.php",
+    data = wikimedia_json(
         "wikipedia",
+        WIKIPEDIA_API,
         {
             "action": "query",
             "titles": title,
@@ -195,9 +200,9 @@ def article_image_candidates(title: str) -> Optional[List[Dict[str, Any]]]:
     files = _filter_wikipedia_image_titles((data.get("query") or {}).get("pages") or {})
     media: List[Dict[str, Any]] = []
     for i in range(0, min(len(files), MAX_CANDIDATES), _COMMONS_BATCH):
-        info = _wiki_json(
-            "https://commons.wikimedia.org/w/api.php",
+        info = wikimedia_json(
             "wikimedia-commons",
+            COMMONS_API,
             {
                 "action": "query",
                 "titles": "|".join(files[i : i + _COMMONS_BATCH]),
@@ -268,7 +273,7 @@ def _add_article_candidates(rec: Dict[str, Any], counts: Dict[str, int]) -> None
     if found is None:
         counts["candidates_transient"] += 1
         return  # unknown: retried next run (not stamped)
-    rec["image_candidates_checked_at"] = _dt.date.today().isoformat()
+    rec["image_candidates_checked_at"] = utc_today_iso()
     page_url = (rec.get("external_data") or {}).get("wikipedia_url")
     images = rec.setdefault("images", [])
     known = {img.get("url") for img in images if isinstance(img, dict)}
@@ -285,14 +290,24 @@ def _add_article_candidates(rec: Dict[str, Any], counts: Dict[str, int]) -> None
 _SAFE_FETCH_MAX_BYTES = 10 * 1024 * 1024  # url_hygiene.safe_get's body cap
 
 
-def _fetch_bytes(url: str) -> Optional[bytes]:
-    """SSRF-safe image download (the URL comes from Wikipedia/OpenSERP), held in memory."""
-    from src.utils.url_hygiene import safe_get
+#: User-Agent for image hosts that are not Wikimedia (the Wikimedia UA carries WIKIMEDIA_CONTACT,
+#: which must not be sent to arbitrary third parties).
+_GENERIC_UA = "SecondWorldWarAsData/1.0 (equipment image check)"
 
+
+def _fetch_bytes(url: str) -> Optional[bytes]:
+    """SSRF-safe image download (the URL comes from Wikipedia/OpenSERP), held in memory. The
+    Wikimedia User-Agent (with its contact) goes only to Wikimedia hosts."""
+    from urllib.parse import urlparse
+
+    from src.utils.url_hygiene import safe_get
+    from src.utils.wikimedia_client import USER_AGENT, is_wikimedia_host
+
+    ua = USER_AGENT if is_wikimedia_host(urlparse(url).hostname) else _GENERIC_UA
     resp = safe_get(
         url,
         timeout=30,
-        headers={"User-Agent": "SecondWorldWarAsData/1.0 (equipment image check)"},
+        headers={"User-Agent": ua},
     )
     if resp is None or getattr(resp, "status_code", 0) != 200:
         return None
@@ -475,22 +490,21 @@ _ALERTS = {
 
 def _report(counts: Dict[str, int]) -> None:
     bad = any(counts[k] for k in _ALERTS)
-    logger.info(
-        "OBSERV equipment.image_vision records=%d generic_cleaned=%d candidates=%d verified=%d "
-        "rejected=%d duplicate=%d undecided=%d fetch_failed=%d needs_human=%d deferred=%d "
-        "scope_deferred=%d status=%s",
-        counts["records"],
-        counts["generic_cleaned"],
-        counts["candidates_added"],
-        counts[VERIFIED],
-        counts[REJECTED],
-        counts["duplicate"],
-        counts["undecided"],
-        counts["fetch_failed"],
-        counts["needs_human"],
-        counts["candidates_transient"],
-        counts["scope_deferred"],
-        "warn" if bad else "ok",
+    observe(
+        "equipment",
+        "image_vision",
+        status=("warn" if bad else "ok"),
+        records=counts["records"],
+        generic_cleaned=counts["generic_cleaned"],
+        candidates=counts["candidates_added"],
+        verified=counts[VERIFIED],
+        rejected=counts[REJECTED],
+        duplicate=counts["duplicate"],
+        undecided=counts["undecided"],
+        fetch_failed=counts["fetch_failed"],
+        needs_human=counts["needs_human"],
+        deferred=counts["candidates_transient"],
+        scope_deferred=counts["scope_deferred"],
     )
     for key, (event, note) in _ALERTS.items():
         if counts[key]:
@@ -517,29 +531,91 @@ def resolve_equipment_images(
 
 
 def _load_record(f: Path, counts: Dict[str, int]) -> Optional[Dict[str, Any]]:
-    """The equipment record in ``f``, or None (unreadable -> counted + logged; non-record skipped)."""
-    try:
-        rec = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        logger.warning(
-            "OBSERV equipment.image_record_unreadable file=%s err=%s status=warn",
-            f.name,
-            type(e).__name__,
-        )
+    """The equipment record in ``f``, or None (a corrupt one is counted, alerted and holds the
+    book: entity_records.load_record; a non-equipment record is skipped)."""
+    from src.utils.entity_records import load_record
+
+    rec = load_record(f, "equipment_images")
+    if rec is None:
         counts["unreadable"] += 1
         return None
-    return rec if isinstance(rec, dict) and "EquipmentID" in rec else None
+    return rec if "EquipmentID" in rec else None
+
+
+def _image_key(img: Any) -> str:
+    """What names an image across copies of a record: its URL (else its whole content)."""
+    if isinstance(img, dict) and img.get("url"):
+        return str(img["url"])
+    return json.dumps(img, sort_keys=True, default=str)
+
+
+def _merged_images(stored: list, old: Dict[str, Any], new: Dict[str, Any]) -> list:
+    """``stored`` with the step's changes (``old`` -> ``new``, both keyed by _image_key) applied."""
+    kept = []
+    for img in stored:
+        k = _image_key(img)
+        if k in old and k not in new:
+            continue  # this step removed it
+        changed = k in new and new[k] != old.get(k)
+        kept.append(new[k] if changed else img)
+    seen = {_image_key(i) for i in kept}
+    return kept + [i for k, i in new.items() if k not in old and k not in seen]
+
+
+def _apply_image_changes(
+    fresh: Dict[str, Any], before: Dict[str, Any], after: Dict[str, Any]
+) -> None:
+    """Put this step's changes to ``images`` onto the stored list: an image it changed or added is
+    set, one it removed is removed, every other image (e.g. one another writer attached while the
+    vision calls ran) is left as stored."""
+    old = {_image_key(i): i for i in before.get("images") or []}
+    new = {_image_key(i): i for i in after.get("images") or []}
+    kept = _merged_images(list(fresh.get("images") or []), old, new)
+    if kept or "images" in after:
+        fresh["images"] = kept
+    else:
+        fresh.pop("images", None)
+
+
+def _apply_changes(
+    fresh: Dict[str, Any], before: Dict[str, Any], after: Dict[str, Any]
+) -> None:
+    """Set on ``fresh`` only what this step changed between ``before`` and ``after``."""
+    for key in set(before) | set(after):
+        if before.get(key) == after.get(key) and (key in before) == (key in after):
+            continue
+        if key == "images":
+            _apply_image_changes(fresh, before, after)
+        elif key in after:
+            fresh[key] = after[key]
+        else:
+            fresh.pop(key, None)
+
+
+def _store_changes(f: Path, before: Dict[str, Any], after: Dict[str, Any]) -> bool:
+    """Write this step's changes into the stored record under its lock (re-read: the vision calls
+    took minutes, and another writer may have changed the record since it was loaded). False when
+    the record is gone or the write guard refused it (that one alerted)."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(f) as (fresh, save):
+        if not fresh or fresh.get("EquipmentID") != after.get("EquipmentID"):
+            return False  # removed or replaced (a dedup merge) while we worked
+        _apply_changes(fresh, before, after)
+        return bool(save(fresh))
 
 
 def _process_file(
     f: Path, grok_client, images_per_record: int, counts: Dict[str, int]
 ) -> None:
+    import copy
+
     from src.grok_client import BatchModeCollecting
-    from src.utils.file_lock import write_json_with_lock
 
     rec = _load_record(f, counts)
     if rec is None:
         return
+    before = copy.deepcopy(rec)
     counts["records"] += 1
     try:
         changed = _process(rec, grok_client, images_per_record, counts)
@@ -547,12 +623,14 @@ def _process_file(
         counts["scope_deferred"] += 1  # queued; decided on the batch re-run
         return
     except Exception as e:  # noqa: BLE001 - one record must not abort the step
-        logger.warning(
-            "OBSERV equipment.image_vision_error file=%s err=%s status=warn",
-            f.name,
-            type(e).__name__,
+        observe(
+            "equipment",
+            "image_vision_error",
+            status="warn",
+            file=f.name,
+            err=type(e).__name__,
         )
         counts["undecided"] += 1
         return
-    if changed and not write_json_with_lock(f, rec, entity="equipment"):
+    if changed and not _store_changes(f, before, rec):
         counts["write_failed"] += 1

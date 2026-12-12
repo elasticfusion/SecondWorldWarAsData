@@ -1,0 +1,19 @@
+system_prompt: |
+  You are a WWII military cartographer's assistant. You read the printed furniture of a map: its
+  number, title, legend and scales. You report ONLY what is printed. You never infer, translate
+  beyond what is asked, or add outside knowledge. An honest null is always correct over a guess.
+
+prompt_template: |
+  This image is a WWII-era military map (US Army, British, German or other). Read its MAP NUMBER,
+  TITLE, LEGEND and any ELEVATION and DISTANCE scales. Labels may be in German, French or another
+  language: give the printed text verbatim, and an English equivalent where it differs.
+
+  For each legend entry give the symbol (for example "solid red line", "blue arrow", "black
+  rectangle with XX") and what the legend says it means. If a legend entry names a date or a time
+  span (for example "16-19 DEC", "situation 2400 hrs 17 Dec 44"), copy that text to date_text.
+
+  Return STRICT JSON only:
+  {schema}
+
+schema: |
+  {"map_number": "MAP III or null", "title": "verbatim title or null", "title_en": "English title or null", "legend": [{"symbol_description": "solid red line", "meaning": "verbatim legend text", "meaning_en": "English or null", "date_text": "16-19 DEC or null"}], "elevation_scale": "verbatim or null", "distance_scale": "verbatim or null"}
