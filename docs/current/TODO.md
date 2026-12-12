@@ -721,6 +721,22 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
      newsletter, related) and iframes - ONE definition of "the page's content" for the verdict and
      the checksum. Existing approved finds are re-baselined silently on their first check under the
      new checksum (never queued as changed for that alone).
+  Update 2026-12-12: items 1-4 done; OpenSERP is v0.8.22 (fork `elasticfusion/openserp`, branch
+  `wwii/v0.8.22`). Google and DuckDuckGo now answer from the NAT. Bing still answers first-word
+  junk from the NAT but correct results via Proton VPN (New York) and a residential Verizon line,
+  with the same image and the same query hash: Bing treats the AWS egress differently, not an
+  OpenSERP bug. Yandex CAPTCHAs from all three egresses (OpenSERP's browser is detected). Both are
+  disabled (`OPENSERP_{BING,YANDEX}_DISABLED` in both OpenSERP task definitions, compute.yaml).
+- **TODO (owner 2026-12-12) [EXPLORATION · OpenSERP egress] VPN to other regions and compare
+  engine results.** Re-run the engine probe (Google, Bing, Yandex, Baidu, DuckDuckGo; the same
+  three queries) through VPN exits in several regions (e.g. EU, UK, Asia) and from other AWS
+  regions, to learn whether Bing/Yandex recover from some egress and whether Baidu turns on-topic.
+  Outcome decides whether a different egress (region, Elastic IP, proxy) is worth its cost.
+- **TODO (owner 2026-12-12) [PROD · OpenSERP updater] Before/after analytics before auto-promoting
+  OpenSERP in prod.** Dev promotes a passing weekly OpenSERP build straight to the live service.
+  For prod the owner wants to see before/after analytics first: per engine and per release, the
+  probe verdicts plus pipeline metrics (rows per query, degraded answers, CAPTCHAs, finds queued,
+  page verdict YES/NO rates, latency) for the old and the new image, side by side.
 - **TODO (owner 2026-12-11) [EXPLORATION · TNA; priority not yet set] Explore resolving British
   archival citations against The National Archives (TNA, Kew) instead of NARA.** Background: the
   British Chiefs of Staff Committee papers ("COS (43) 416 (O)", minutes and memoranda: CAB 79 /

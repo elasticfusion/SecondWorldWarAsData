@@ -1,3 +1,5 @@
 [submodule "openserp"]
 	path = openserp
-	url = https://github.com/karust/openserp.git
+	url = https://github.com/elasticfusion/openserp.git
+	branch = wwii/v0.8.22
+	upstream = https://github.com/karust/openserp.git

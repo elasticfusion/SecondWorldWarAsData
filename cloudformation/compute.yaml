@@ -2835,6 +2835,15 @@ Resources:
         - Name: openserp
           Image: !Ref OpenSerpImageUri
           Command: ['serve', '--host', '0.0.0.0', '--port', '7001']
+          # Engines left out of serve and /mega (owner decision 2026-12-12; keep identical in
+          # OpenSerpWorkerTaskDef). From the ECS NAT, Bing returns first-word-only junk for a
+          # query that works from other egresses; Yandex CAPTCHAs from every egress tried
+          # (NAT, Proton VPN, residential). The weekly OpenSERP updater re-probes both.
+          Environment:
+            - Name: OPENSERP_BING_DISABLED
+              Value: 'true'
+            - Name: OPENSERP_YANDEX_DISABLED
+              Value: 'true'
           PortMappings:
             - ContainerPort: 7001
               Protocol: tcp
@@ -2917,6 +2926,11 @@ Resources:
           Image: !Ref OpenSerpImageUri
           Essential: true
           Command: ['serve', '--host', '0.0.0.0', '--port', '7001']
+          Environment:  # same disabled engines as OpenSerpTaskDef (see the note there)
+            - Name: OPENSERP_BING_DISABLED
+              Value: 'true'
+            - Name: OPENSERP_YANDEX_DISABLED
+              Value: 'true'
           PortMappings:
             - ContainerPort: 7001
               Protocol: tcp
