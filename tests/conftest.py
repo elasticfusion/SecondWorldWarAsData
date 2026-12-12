@@ -207,6 +207,17 @@ def _fresh_corrupt_ledger():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_found_before_memo():
+    """openserp_enrichment remembers found-before answers per run (process): each test starts
+    clean, so one test's queued page is not "queued" in the next."""
+    from src.enrichment import openserp_enrichment
+
+    openserp_enrichment.reset_known()
+    yield
+    openserp_enrichment.reset_known()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_quarantine_alerts():
     """shared_record_upload alerts a quarantined copy once per process: each test starts clean."""
     from src.utils import shared_record_upload

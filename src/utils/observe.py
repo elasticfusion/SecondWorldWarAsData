@@ -465,6 +465,23 @@ def observe_info(scope: str, event: str, *, note: str = "", **fields: Any) -> st
     return observe(scope, event, status="ok", note=note, **fields)
 
 
+def error_site(e: BaseException) -> str:
+    """Where ``e`` was raised and what it said - ``file.py:line func: message`` (bounded): a counted
+    warning that names only the exception's type cannot be traced (2026-12-11: map vision answered,
+    then ``TypeError`` with no clue where). Never raises."""
+    try:
+        tb = e.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        if tb is None:
+            return str(e)[:120]
+        code = tb.tb_frame.f_code
+        place = f"{os.path.basename(code.co_filename)}:{tb.tb_lineno} {code.co_name}"
+        return f"{place}: {str(e)[:120]}"[:200]
+    except Exception:  # noqa: BLE001 - diagnostics must never fail the caller
+        return type(e).__name__
+
+
 def observe_warn(scope: str, event: str, *, note: str = "", **fields: Any) -> str:
     """Convenience: a degraded-but-recovered path (status=warn). Never raises."""
     return observe(scope, event, status="warn", note=note, **fields)

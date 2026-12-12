@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe, observe_warn  # noqa: E402
+from src.utils.observe import error_site, observe, observe_warn  # noqa: E402
 from src.grok_client import BatchModeCollecting, book_scope
 from src.utils.batch_pending import Pending
 
@@ -102,6 +102,7 @@ def _vision_depicted(
             "vision_error",
             url=img_url[:120],
             err=type(e).__name__,
+            at=error_site(e),
             note="no answer: nothing is recorded, so the map is asked about again next run",
         )
         return None
@@ -378,6 +379,7 @@ def _read_figure_vision(
             "vision_error",
             url=key[:120],
             err=type(e).__name__,
+            at=error_site(e),
             note="no answer: nothing is recorded, so the map is asked about again next run",
         )
         summary["skipped"] += 1

@@ -129,9 +129,10 @@ def test_link_known_raises_on_unknown(monkeypatch):
     with pytest.raises(find_queue.FindStateUnknown):
         oe._find_known(URL, ORIGIN)
     _state(monkeypatch, fp.RECORDED)
-    assert oe._find_known(URL, ORIGIN) is True
+    assert oe._find_known(URL, ORIGIN) == "queued"  # the reason (owner 2026-12-11)
     _state(monkeypatch, fp.NOT_RECORDED)
-    assert oe._find_known(URL, ORIGIN) is False
+    oe.reset_known()  # the answer is remembered for a run: a new state is a new run here
+    assert oe._find_known(URL, ORIGIN) == ""
 
 
 # --- bibliography_finds -------------------------------------------------------------------

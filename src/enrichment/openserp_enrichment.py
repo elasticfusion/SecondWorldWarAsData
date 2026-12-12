@@ -18,13 +18,13 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 import requests
 
 from src.grok_client import BatchModeCollecting
 from src.utils import fetch_provenance as fp
-from src.utils import find_pages, find_queue
+from src.utils import find_pages, find_queue, page_identity
 from src.utils.batch_pending import Pending
 from src.utils import openserp_client
 from src.utils.clock import utc_now_iso, utc_today_iso
@@ -169,6 +169,10 @@ _METRIC_KEYS = (
     # and not stored (the queue write failed: asked again next run)
     "finds_queued",
     "finds_already_queued",
+    # found before (owner 2026-12-11, ``_find_known``): the record cites the page / the URL
+    # registry looked at it within 90 days - skipped before any fetch or Grok request
+    "finds_on_record",
+    "finds_looked_at",
     "finds_failed",
     "finds_unknown",  # the queue could not be read: the entity is left unsearched (retried)
     "finds_no_origin",  # an entity with no ULID: its finds are not queued
@@ -277,6 +281,13 @@ def reset_metrics() -> None:
     with _metrics_lock:
         _metrics.clear()
         _metrics.update({k: 0 for k in _METRIC_KEYS})
+    reset_known()  # a new run asks the registry and the queue afresh
+
+
+def reset_known() -> None:
+    """Forget the run's remembered found-before answers (``_find_known``)."""
+    with _known_lock:
+        _known_memo.clear()
 
 
 def get_metrics() -> Dict[str, Any]:
@@ -363,6 +374,8 @@ def _emit_openserp_summary(snap: Dict[str, Any]) -> None:
         items_added=snap["items_added"],
         finds_queued=snap["finds_queued"],
         finds_already_queued=snap["finds_already_queued"],
+        finds_on_record=snap.get("finds_on_record", 0),
+        finds_looked_at=snap.get("finds_looked_at", 0),
         finds_failed=snap["finds_failed"],
         finds_unknown=snap.get("finds_unknown", 0),
         pages_not_kept=snap.get("pages_not_kept", 0),
@@ -1909,7 +1922,13 @@ def _entity_key(origin: Any) -> str:
 _PREFETCH_MAX = 10  # the most results asked about in one batched relevance request
 
 
-def _would_ask(r: Dict[str, Any], origin: Any, keep: Any, context: str) -> bool:
+def _would_ask(
+    r: Dict[str, Any],
+    origin: Any,
+    keep: Any,
+    context: str,
+    known: FrozenSet[str] = frozenset(),
+) -> bool:
     """Whether ``find_page`` would send Grok a question about this result (the same checks, in
     its order, and no verdict cached for this entity yet)."""
     from src.utils.search_cache import get_cached
@@ -1919,8 +1938,11 @@ def _would_ask(r: Dict[str, Any], origin: Any, keep: Any, context: str) -> bool:
         return False
     if not find_queue.is_queueable(url):
         return False
-    if find_queue.already_queued(FIND_PROVIDER, url, origin):
-        return False
+    try:
+        if _find_known(url, origin, known):
+            return False
+    except find_queue.FindStateUnknown:
+        return False  # find_page meets the same and leaves the entity unsearched
     if _url_verdict_cached(url) in ("REJECT", _RETRY_VERDICT):
         return False
     key = _verify_key(context, "", url, _entity_key(origin))
@@ -1933,6 +1955,7 @@ def prefetch_relevance(
     grok_client: Any,
     origin: Any,
     keep: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    known: FrozenSet[str] = frozenset(),
 ) -> int:
     """Ask Grok about a query's results in ONE request (``_verify_results_batch``) before
     ``find_page`` looks at them one by one: each verdict is cached under the key ``find_page``
@@ -1950,7 +1973,7 @@ def prefetch_relevance(
     todo: List[Dict[str, Any]] = []
     for r in results:
         if r.get("url") not in {t["url"] for t in todo} and _would_ask(
-            r, origin, keep, context
+            r, origin, keep, context, known
         ):
             todo.append(r)  # once per URL
         if len(todo) >= _PREFETCH_MAX:
@@ -1976,9 +1999,11 @@ def find_page(
     grok_client: Any,
     origin: Any,
     extra: Optional[Dict[str, Any]] = None,
+    known: FrozenSet[str] = frozenset(),
 ) -> Optional[Dict[str, Any]]:
     """Verify + fetch + summarize one discovered page (``process_positive_url``) and queue it for
-    human review. Returns the processed page when it was NEWLY queued, else None (already queued by
+    human review, unless it was found before (``_find_known``; ``known``: the pages the entity's
+    record already cites). Returns the processed page when it was NEWLY queued, else None (already queued by
     an earlier run, rejected by Grok, unfetchable). Raises ``FindNotStored`` when the queue write
     failed, so the entity is not marked searched.
     A URL already in the queue costs no Grok request and no fetch."""
@@ -1990,8 +2015,9 @@ def find_page(
     ):  # before any fetch or Grok request is spent on it
         _metric("finds_refused")
         return None
-    if _find_known(url, origin):
-        _metric("finds_already_queued")
+    why = _find_known(url, origin, known)
+    if why:
+        _metric(_FOUND_BEFORE_METRIC[why])
         _page_note("known")
         return None
     processed = process_positive_url(
@@ -2021,6 +2047,7 @@ def find_page(
     if status == find_queue.ENQUEUED:
         _metric("finds_queued")
         _page_note("new")
+        _remember_queued(url, origin)
         return processed
     if status == find_queue.FAILED:
         _metric("finds_failed")  # find_queue logged the error
@@ -2060,19 +2087,101 @@ def _follow_links(
         {**(extra or {}), "followed_from": url},
         ),  # fmt: skip
         # the page's own document (D37-1) goes with the page, not as a find of its own
-        skip=lambda u: u in own or _find_known(u, origin),
+        skip=lambda u: u in own or bool(_find_known(u, origin)),
     )
 
 
-def _find_known(url: str, origin: Any) -> bool:
-    """Whether an earlier run already queued this URL for the entity. Raises ``FindStateUnknown``
-    when the queue cannot be read: not "known" (no paging credit), and the entity must NOT be
-    marked searched, so the find is asked again next run (alerted at end of run)."""
-    state = find_queue.queued_state(FIND_PROVIDER, url, origin)
-    if state == fp.UNKNOWN:
-        _metric("finds_unknown")
-        raise find_queue.FindStateUnknown(find_queue.clean_for_log(url))
-    return state == fp.RECORDED
+_FOUND_BEFORE_METRIC = {
+    "on_record": "finds_on_record",
+    "looked_at": "finds_looked_at",
+    "queued": "finds_already_queued",
+}
+
+
+def _find_known(url: str, origin: Any, known: FrozenSet[str] = frozenset()) -> str:
+    """Why this page is not looked at again ("" = it is new), owner 2026-12-11: "we wouldn't want
+    to duplicate any of those findings if we found them before" / "reject if we've looked at that
+    page in the last 90 days":
+
+    * ``on_record`` - the entity's record already cites the page (``known``:
+      ``page_identity.record_pages``; a Wikipedia article in any URL form is one page);
+    * ``looked_at`` - the URL registry looked at the page within its window
+      (``url_registry.RETENTION_DAYS``, 90 days: the same rule as Wikipedia), for any entity;
+    * ``queued`` - a finder (any ``FIND_PROVIDERS``) already queued it for this entity.
+
+    Checked before any fetch or Grok request. The stored answer (registry + queue: up to one read
+    per provider) is remembered for the run per (entity, page), so the batched relevance check
+    and ``find_page`` share it (``_remember_queued`` updates it). Raises ``FindStateUnknown`` when
+    the queue cannot be read: not "known" (no paging credit), and the entity must NOT be marked
+    searched, so the find is asked again next run (alerted at end of run)."""
+    from src.utils import page_identity
+
+    if known and page_identity.on_record(url, known):
+        return "on_record"
+    memo_key = _known_memo_key(url, origin)
+    with _known_lock:
+        if memo_key in _known_memo:
+            return _known_memo[memo_key]
+    why, reliable = _stored_state(url, origin)
+    if (
+        reliable and memo_key[0]
+    ):  # no entity key: not remembered (never shared between origins)
+        with _known_lock:
+            if len(_known_memo) >= _KNOWN_MEMO_MAX:
+                _known_memo.clear()  # bounded: a long run asks DynamoDB again, never grows
+            _known_memo[memo_key] = why
+    return why
+
+
+_known_memo: Dict[Tuple[str, str], str] = {}
+_known_lock = threading.Lock()
+_KNOWN_MEMO_MAX = 50_000
+
+
+def _known_memo_key(url: str, origin: Any) -> Tuple[str, str]:
+    from src.utils.url_hygiene import clean_url
+
+    return (str(getattr(origin, "key", "")), clean_url(url) or url)
+
+
+def _remember_queued(url: str, origin: Any) -> None:
+    """This run just queued the page for the entity: a later look at it is "queued"."""
+    key = _known_memo_key(url, origin)
+    if key[0]:
+        with _known_lock:
+            _known_memo[key] = "queued"
+
+
+def _stored_state(url: str, origin: Any) -> Tuple[str, bool]:
+    """(the stored reason - "looked_at" / "queued" / "", whether it may be remembered: not when
+    the registry could not be read)."""
+    from src.utils import url_registry
+
+    reliable = True
+    try:
+        if url_registry.lookup(url) is not None:
+            return "looked_at", True
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said; fail open: the queue check still applies
+        reliable = False
+        observe_warn_counted(
+            "openserp",
+            "registry_unreadable",
+            key=(type(e).__name__,),
+            note="the URL registry could not be read, so a page looked at in the last 90 days "
+            "may be judged again (a Grok request). Check the task role's DynamoDB access to "
+            "the api-cache table",
+            err=type(e).__name__,
+        )
+    for provider in sorted(fp.FIND_PROVIDERS):
+        state = find_queue.queued_state(provider, url, origin)
+        if state == fp.UNKNOWN:
+            _metric("finds_unknown")
+            raise find_queue.FindStateUnknown(find_queue.clean_for_log(url))
+        if state == fp.RECORDED:
+            return "queued", reliable
+    return "", reliable
 
 
 # --- Image Search ---
@@ -2429,6 +2538,8 @@ def search_event_content(
     sources = []
     seen_urls = set()
     context = f"Content about {event_name}"
+    # no ``known``: a source section / event has no entity record of cited pages (the registry and
+    # the queue still apply)
     for query in queries:
         results = _search_openserp(query, openserp_url, start=_page_start(origin))
         prefetch_relevance(
@@ -2521,12 +2632,16 @@ def _apply_verified_web(
     origin = find_queue.entity_origin("person", data, query=name)
     context = f"Military service of {name} in WWII"
     results = candidate.get("web_results", [])
+    known = page_identity.record_pages(
+        data
+    )  # pages the record cites: never found again
     prefetch_relevance(
         results,
         context,
         grok_client,
         origin,
         keep=lambda r: _name_initial_matches(name, r.get("title", "")),
+        known=known,
     )
     queued = 0
     for r in results:
@@ -2541,6 +2656,7 @@ def _apply_verified_web(
             context,
             grok_client,
             origin,
+            known=known,
         ):
             queued += 1
             if queued >= max_web:
@@ -3158,16 +3274,18 @@ def _prefetch_group_pages(
     origin: Any,
     group_name: str,
     seen: set,
+    known: FrozenSet[str] = frozenset(),
 ) -> None:
     """One batched relevance request for a group query's results (the category loop's own
-    filter: not seen yet, and the group's name in the title)."""
+    filter: not seen yet, and the group's name in the title; never a page found before).
+    """
 
     def keep(r: Dict[str, Any]) -> bool:
         return r["url"] not in seen and _group_name_matches(
             group_name, r.get("title", "")
         )
 
-    prefetch_relevance(results, context, grok_client, origin, keep=keep)
+    prefetch_relevance(results, context, grok_client, origin, keep=keep, known=known)
 
 
 def _group_openserp_category(
@@ -3179,6 +3297,7 @@ def _group_openserp_category(
     max_results: int,
     *,
     origin: Any,
+    known: FrozenSet[str] = frozenset(),
 ) -> List[Dict[str, Any]]:
     """Run one people_groups.yaml page category (web_results|veterans_association): each page is
     queued for human review under ``origin`` and the pages newly queued are returned. The
@@ -3189,7 +3308,9 @@ def _group_openserp_category(
     context = f"{group_name} ({nationality}) in WWII"
     for query in queries:
         results = _search_openserp(query, openserp_url, start=_page_start(origin))
-        _prefetch_group_pages(results, context, grok_client, origin, group_name, seen)
+        _prefetch_group_pages(
+            results, context, grok_client, origin, group_name, seen, known
+        )
         for r in results:
             url = r.get("url", "")
             title = r.get("title", "")
@@ -3206,6 +3327,7 @@ def _group_openserp_category(
                 grok_client,
                 origin,
                 extra={"category": category},
+                known=known,
             )
             if processed:
                 out.append(processed)
@@ -3364,6 +3486,7 @@ def _apply_group_categories(
             grok_client,
             max_results=3,
             origin=origin,
+            known=page_identity.record_pages(data),
         )
         if results:  # queued pages: held in the queue, not written here
             changed = True
@@ -3660,8 +3783,11 @@ def _enrich_place_sources(
     context = f"{primary} in World War II"
     queued = 0
     start = _page_start(origin)
+    known = page_identity.record_pages(
+        data
+    )  # pages the record cites: never found again
     for results in _place_results(variants, "sources", openserp_url, start):
-        prefetch_relevance(results, context, grok_client, origin)
+        prefetch_relevance(results, context, grok_client, origin, known=known)
         for r in results:
             url = r.get("url", "")
             if not url:
@@ -3673,6 +3799,7 @@ def _enrich_place_sources(
                 context,
                 grok_client,
                 origin,
+                known=known,
             ):
                 queued += 1
                 if queued >= max_web:

@@ -102,7 +102,9 @@ def test_enrich_one_group_delegates_per_category():
     }
     calls = []
 
-    def fake_cat(name, nat, category, url, grok, max_results, *, origin):
+    def fake_cat(
+        name, nat, category, url, grok, max_results, *, origin, known=frozenset()
+    ):
         calls.append(category)
         return [{"url": f"http://{category}", "title": name, "source": "openserp"}]
 

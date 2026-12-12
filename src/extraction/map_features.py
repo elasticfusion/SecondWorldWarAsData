@@ -34,7 +34,7 @@ from src.schemas import is_ulid
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
 from src.utils.entity_records import load_json
-from src.utils.observe import observe, observe_warn, observe_warn_counted
+from src.utils.observe import error_site, observe, observe_warn, observe_warn_counted
 from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
@@ -226,6 +226,7 @@ def _ask(
             "vision_error",
             kind=kind,
             error=type(e).__name__,
+            at=error_site(e),
             note="no answer: nothing is recorded, so the map is read again next run",
         )
         return None, None

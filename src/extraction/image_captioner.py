@@ -25,7 +25,7 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 from src.grok_client import BatchModeCollecting
-from src.utils.observe import observe_warn_counted
+from src.utils.observe import error_site, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -208,5 +208,6 @@ class ImageCaptioner:  # pylint: disable=too-few-public-methods
                 image_id=str(context.get("image_id") or "")[:40],
                 url=str(context.get("url") or "")[:120],
                 err=type(e).__name__,
+                at=error_site(e),
             )
             return _context_caption(context, "unknown", "error")

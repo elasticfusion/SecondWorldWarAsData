@@ -2107,16 +2107,40 @@ def _mark_backend_down(entry: Optional[Dict]) -> None:
         pass
 
 
+def _cached_archive_copy(ref: str) -> "Tuple[bool, Optional[str]]":
+    """(True, the cached copy or None for a cached miss), or (False, None): not answered yet."""
+    from src.utils.search_cache import get_cached
+
+    cached = get_cached("openserp_archive", ref)
+    if cached == "NOT_FOUND":
+        return True, None
+    copy = _unwrapped_cached(ref, cached) if cached else ""
+    return (True, copy) if copy else (False, None)
+
+
+def _unwrapped_cached(ref: str, cached: str) -> str:
+    """A copy cached before Google's redirects were resolved (2026-12-11) is the redirect: its
+    target is cached in its place and returned (content-checked like any find), or "" - none, so
+    the citation is searched again instead of checking an empty redirect page."""
+    from src.utils import search_redirect
+    from src.utils.search_cache import cache_result
+
+    if not search_redirect.is_wrapper(cached):
+        return cached
+    target = search_redirect.unwrap(cached)
+    if target:
+        cache_result("openserp_archive", ref, target)
+    return target
+
+
 def _search_openserp_archive(
     ref: str, openserp_url: str, grok_client: Any = None, entry: Dict = None
 ) -> Optional[str]:
     """Search OpenSERP for digitized copies of archive documents."""
-    from src.utils.search_cache import cache_result, get_cached, scraped_ttl_days
+    from src.utils.search_cache import cache_result, scraped_ttl_days
 
-    cached = get_cached("openserp_archive", ref)  # a cached answer needs no OpenSERP
-    if cached == "NOT_FOUND":
-        return None
-    if cached:
+    answered, cached = _cached_archive_copy(ref)  # a cached answer needs no OpenSERP
+    if answered:
         return cached
 
     if _openserp_breaker_open():
@@ -3521,6 +3545,73 @@ def _fully_resolved(data: Dict[str, Any], config: Dict) -> bool:
     )
 
 
+# when the citation was last searched to an answer (found / not found / identified): a run that
+# resumes after a stop does not search it again inside the window (owner 2026-12-11: "if it
+# doesn't pick up where it left off, that would be a bug"). An outage (backend_down) is no answer:
+# it is not stamped, so the next run tries again.
+RESOLVE_SEARCHED_AT = "resolve_searched_at"
+# which sources that search could use: a source switched on (or a NARA key added) since then
+# makes the stamp stale, so the citation is searched with it
+RESOLVE_SEARCHED_WITH = "resolve_searched_with"
+_SEARCH_SWITCHES = (
+    "search_gutenberg",
+    "search_archive_org",
+    "llm_search",
+    "search_open_library",
+    "use_openserp",
+)
+
+
+def _search_fingerprint(config: Optional[Dict]) -> str:
+    """The sources a resolve run searches (``_SEARCH_SWITCHES`` + whether NARA has a key)."""
+    from src.utils.hashing import sha256_hex
+
+    cfg = config or {}
+    on = [k for k in _SEARCH_SWITCHES if cfg.get(k, True)]
+    if cfg.get("nara_api_key"):
+        on.append("nara_key")
+    return sha256_hex(",".join(on))[:12]
+
+
+def _resolve_searched_recently(data: Dict[str, Any], config: Optional[Dict]) -> bool:
+    """Searched to an answer within ``search_cache_days`` (90), with the sources this run has:
+    nothing new to ask yet."""
+    import time
+
+    from src.utils.search_cache import answer_ttl_days
+
+    meta = data.get("source_metadata") or {}
+    if meta.get(RESOLVE_SEARCHED_WITH) != _search_fingerprint(config):
+        return False
+    stamp = meta.get(RESOLVE_SEARCHED_AT)
+    if not isinstance(stamp, (int, float, str)):
+        return False
+    try:
+        age = time.time() - float(stamp)
+    except ValueError:
+        return False
+    # the full config's supplemental_material.search_cache_days (the run config is flattened)
+    return (
+        0 <= age < answer_ttl_days() * 86400
+    )  # a future stamp (clock skew): search again
+
+
+def _stamp_searched(
+    data: Dict[str, Any], account_status: str, config: Optional[Dict]
+) -> None:
+    """Note that the citation was searched to an answer now, and with which sources (not after an
+    outage: then it is retried next run)."""
+    import time
+
+    if account_status == "backend_down":
+        return
+    meta = data.get("source_metadata")
+    if not isinstance(meta, dict):
+        meta = data["source_metadata"] = {}
+    meta[RESOLVE_SEARCHED_AT] = int(time.time())
+    meta[RESOLVE_SEARCHED_WITH] = _search_fingerprint(config)
+
+
 def _needs_editions(data: Dict[str, Any], config: Dict) -> bool:
     """A published work whose editions were not looked up within the window (D13-Q4)."""
     doc_type = ((data.get("citation") or {}).get("document_type") or "").lower()
@@ -3544,6 +3635,23 @@ def _waiting_for_review(data: Dict[str, Any], index: Any) -> bool:
     return index is None or bibliography_finds.still_waiting(mine)
 
 
+def _idle_reason(
+    data: Dict[str, Any], index: Any, config: Dict, decided: bool
+) -> Optional[str]:
+    """Why the record needs no search this run (see ``_nothing_to_search``), or None."""
+    if nara_pull_list.bound_to_scan(data):
+        return "held_unprocessed"  # held: no search (every run)
+    if _waiting_for_review(data, index):
+        return "waiting"
+    if _fully_resolved(data, config):
+        return "skipped"
+    # searched to an answer inside the window: skipped - unless a review decision is new (a pending
+    # citation no longer waiting had its finds decided; all rejected: searched again, the rejected
+    # URLs never shown twice)
+    fresh = not decided and data.get("search_status") != "pending"
+    return "skipped" if fresh and _resolve_searched_recently(data, config) else None
+
+
 def _nothing_to_search(f: Path, data: Dict[str, Any], config: Dict) -> Optional[str]:
     """Apply the scans a person added and the review decisions on the record's finds, then say why
     it needs no search this run: ``"held_unprocessed"`` (held on an added scan), ``"waiting"`` (its
@@ -3554,18 +3662,13 @@ def _nothing_to_search(f: Path, data: Dict[str, Any], config: Dict) -> Optional[
     index = config.get("bib_finds")
     # the review decisions first, then the scans: a visit scan of a paper-only record must not be
     # undone by its approved catalog entry re-applied after it (D11)
-    changed = _reconcile_finds(data, bibliography_finds.finds_for(index, data))
-    changed = nara_pull_list.apply_scan(data, config.get("bib_scans")) or changed
+    decided = _reconcile_finds(data, bibliography_finds.finds_for(index, data))
+    changed = nara_pull_list.apply_scan(data, config.get("bib_scans")) or decided
     # a copy we came to hold since the record was resolved online is its copy now (D7)
     changed = _adopt_if_changed(data, config) or changed
     changed = _apply_copy_notes(data, config) or changed
-    if nara_pull_list.bound_to_scan(data):
-        idle = "held_unprocessed"  # held: no search (every run)
-    elif _waiting_for_review(data, index):
-        idle = "waiting"
-    elif _fully_resolved(data, config):
-        idle = "skipped"
-    else:
+    idle = _idle_reason(data, index, config, decided)
+    if idle is None:
         return None
     if changed:
         _write_bib(f, data)
@@ -3610,6 +3713,7 @@ def _process_bib_record(
         _relocate_narrative_note(f, data)
         return (status, cached is not None, sample)
 
+    _stamp_searched(data, account_status, config)
     _write_bib(f, data, status)
     # OBSERV (bibliography chain): attribute each resolution to its source so the
     # NARA vs archive_org vs local-holding breakdown (and NARA success rate) is visible.
