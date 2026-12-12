@@ -1,11 +1,68 @@
 """Cache backend abstraction for diskcache and DynamoDB."""
 
 import logging
+import math
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
+
+
+# DynamoDB's number range (outside it boto3 refuses the item, as it refuses a float)
+_DYNAMO_MAX = 1e126
+_DYNAMO_MIN = 1e-130
+
+
+def _storable(value: float) -> bool:
+    return math.isfinite(value) and (
+        value == 0 or _DYNAMO_MIN <= abs(value) < _DYNAMO_MAX
+    )
+
+
+def _to_dynamo(value: Any) -> Any:
+    """``value`` as DynamoDB stores it: every float (at any depth) as a ``Decimal``. boto3 refuses
+    Python floats ("Float types are not supported"), so a cached Grok answer with a number in it -
+    every map / image vision answer (confidence, coordinates) - was never stored, and was paid
+    for again every run (2026-12-12). A number DynamoDB cannot hold (NaN, infinity, outside
+    1e-130..1e126) is stored as null and said. Tuples become lists."""
+    if isinstance(value, float):
+        if _storable(value):
+            return Decimal(str(value))
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "cache",
+            "unstorable_number",
+            key=(str(value)[:30],),
+            note="a cached answer held a number DynamoDB cannot store (NaN, infinity or out of "
+            "range); it was stored as null. Check the prompt / parser of the kind that answered",
+            value=str(value)[:30],
+        )
+        return None
+    if isinstance(value, dict):
+        return {k: _to_dynamo(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_dynamo(v) for v in value]
+    return value
+
+
+def _from_dynamo(value: Any) -> Any:
+    """``value`` with each ``Decimal`` DynamoDB returns as a Python number: an ``int`` when it has
+    no fraction digits (``Decimal("3")``, ``Decimal("1E+2")``), else a ``float``. DynamoDB keeps no
+    int/float distinction, so a float with no fraction (1.0) may read back as the int 1 (equal in
+    value; JSON makes the same choice)."""
+    if isinstance(value, Decimal):
+        exponent = value.as_tuple().exponent  # "n" / "N" / "F": a NaN or infinity
+        return (
+            int(value) if isinstance(exponent, int) and exponent >= 0 else float(value)
+        )
+    if isinstance(value, dict):
+        return {k: _from_dynamo(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_from_dynamo(v) for v in value]
+    return value
 
 
 @runtime_checkable
@@ -98,7 +155,7 @@ class DynamoCacheBackend:
             resp = self._table.scan(**kwargs)
             for item in resp.get("Items", []):
                 pk = item.get("cache_key", "")
-                self._local[pk] = item.get("response", "")
+                self._local[pk] = _from_dynamo(item.get("response", ""))
             if "LastEvaluatedKey" not in resp:
                 break
             kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
@@ -116,21 +173,23 @@ class DynamoCacheBackend:
         item = resp.get("Item")
         if not item:
             raise KeyError(key)
-        value = item["response"]
+        value = _from_dynamo(item["response"])
         self._local[pk] = value  # Cache for future reads
         return value
 
-    def __setitem__(self, key: str, value: str) -> None:
+    def __setitem__(self, key: str, value: Any) -> None:
         pk = self._pk(key)
+        stored = _to_dynamo(value)
         self._table.put_item(
             Item={
                 "cache_key": pk,
-                "response": value,
+                "response": stored,
                 "created_at": int(time.time()),
                 "ttl": int(time.time()) + (self.ttl_days * 86400),
             }
         )
-        self._local[pk] = value
+        # what any process reads back (never the caller's own object): one shape everywhere
+        self._local[pk] = _from_dynamo(stored)
 
     def __contains__(self, key: str) -> bool:
         pk = self._pk(key)
@@ -151,7 +210,7 @@ class DynamoCacheBackend:
         resp = self._table.get_item(Key={"cache_key": pk})
         item = resp.get("Item")
         if item and "response" in item:
-            self._local[pk] = item["response"]
+            self._local[pk] = _from_dynamo(item["response"])
             return True
         return False
 
