@@ -2127,7 +2127,9 @@ def _unwrapped_cached(ref: str, cached: str) -> str:
 
     if not search_redirect.is_wrapper(cached):
         return cached
-    target = search_redirect.unwrap(cached)
+    target = search_redirect.unwrap(
+        cached, report_outage=False
+    )  # an old token may be expired
     if target:
         cache_result("openserp_archive", ref, target)
     return target
@@ -2250,10 +2252,14 @@ def _openserp_fetch_results(session, openserp_url, query) -> Optional[list]:
                 "OpenSERP answered %d for %r: a miss for this query", code, query[:60]
             )
             return []
+        from src.utils import search_answer
         from src.utils.search_redirect import unwrap_results
 
         # an engine's redirect (google.com/goto) is replaced by its target, or dropped
-        return unwrap_results(resp.json().get("results", []))
+        rows = unwrap_results(resp.json().get("results", []))
+        if search_answer.check(query, rows, "bibliography"):
+            return None  # degraded engines: not an answer (retried), like a 5xx
+        return rows
     except (requests.RequestException, OSError, ValueError) as e:
         raise _OpenSerpTransportError(type(e).__name__) from e
 
@@ -4255,6 +4261,9 @@ def resolve_bibliography_dir(
     # short-circuited to a source we already hold (MS # B-405 -> B405.pdf).
     config = _run_config(config)
     reset_nara_run_state()  # a new run: NARA's key gets a fresh chance (breaker + alert re-armed)
+    from src.utils import search_answer
+
+    search_answer.reset()  # and OpenSERP's engines a fresh degraded-answer count
 
     worked = 0  # records actually resolved this run: max_items counts these, not skipped ones
     pending = Pending()

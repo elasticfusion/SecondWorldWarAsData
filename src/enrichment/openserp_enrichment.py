@@ -24,7 +24,7 @@ import requests
 
 from src.grok_client import BatchModeCollecting
 from src.utils import fetch_provenance as fp
-from src.utils import find_pages, find_queue, page_identity
+from src.utils import find_pages, find_queue, page_identity, search_answer
 from src.utils.batch_pending import Pending
 from src.utils import openserp_client
 from src.utils.clock import utc_now_iso, utc_today_iso
@@ -57,6 +57,7 @@ def reset_circuit() -> None:
         _consecutive_failures = 0
         _circuit_open = False
         _last_url = ""
+    search_answer.reset()  # and the degraded-answer streak (a worker resumes after its pause)
 
 
 def _breaker_is_open() -> bool:
@@ -163,6 +164,9 @@ _METRIC_KEYS = (
     # verify_reasked counts answers of the wrong shape that were evicted and asked once more
     "verify_reasked",
     "breaker_opened",
+    # answers whose results match nothing of the query but its first word (degraded engines,
+    # owner 2026-12-12): not cached, counted toward the degraded stop
+    "queries_degraded",
     "urls_fetched",
     "items_added",
     # finds: pages queued for human review (Group 3), skipped because an earlier run queued them,
@@ -285,6 +289,7 @@ def reset_metrics() -> None:
         _metrics.clear()
         _metrics.update({k: 0 for k in _METRIC_KEYS})
     reset_known()  # a new run asks the registry and the queue afresh
+    search_answer.reset()  # and has no degraded streak
 
 
 def reset_known() -> None:
@@ -598,6 +603,25 @@ class _SearchFailed(Exception):
     """OpenSERP gave no answer (an HTTP error or an exception): never cached."""
 
 
+def _degraded(query: str, mapped: List[Dict[str, str]]) -> bool:
+    """``search_answer.check``, counted as ``queries_degraded`` - the answer that stops the run
+    too (it raises from inside the check)."""
+    from src.utils.grok_models import SearchDegraded
+
+    try:
+        bad = search_answer.check(query, mapped, "openserp_search")
+    except SearchDegraded:
+        _metric("queries_degraded")
+        raise
+    if bad:
+        _metric("queries_degraded")
+    return bad
+
+
+class _DegradedAnswer(Exception):
+    """OpenSERP answered, but its engines did not (``search_answer.degraded``): never cached."""
+
+
 _SEARCH_CACHE_SOURCE = "openserp_search_v1"
 _IMAGE_CACHE_SOURCE = "openserp_image_v1"
 
@@ -685,8 +709,9 @@ def prefetch_search(
         return []
     if not asked:
         _metric("queries_cached")
-        # an answer cached before redirects were resolved (2026-12-11) still holds them
-        mapped = _unwrapped(mapped)
+        # an answer cached before redirects were resolved (2026-12-11) still holds them; their
+        # tokens may have expired, so a failure there is no outage
+        mapped = _unwrapped(mapped, report_outage=False)
     if not mapped:
         _metric("zero_result_queries")
         _trace_query(query, "empty")
@@ -734,7 +759,9 @@ def _live_search(
             # captcha page, a cut-off reply) counts toward the breaker like any failure. A
             # genuine "nothing found" is an answer and must not open it (1.2d)
             mapped = _mapped_results(resp.json(), images)
-            _breaker_record_success()
+            _breaker_record_success()  # OpenSERP answered (its engines may not have)
+            if _degraded(query, mapped):
+                raise _DegradedAnswer(query[:60])
             return mapped
         logger.warning(
             "OpenSERP [%s]: HTTP %d - no results for this query (counted toward the circuit "
@@ -742,6 +769,10 @@ def _live_search(
             find_queue.clean_for_log(query, 60),
             resp.status_code,
         )
+    except _DegradedAnswer:
+        # no answer, never cached; counted toward the degraded stop (search_answer.check), not
+        # the breaker: OpenSERP itself answered
+        raise _SearchFailed(query[:60]) from None
     except Exception as e:  # noqa: BLE001 - any failure: no answer, counted
         logger.warning(
             "OpenSERP [%s]: %s - no results for this query (counted toward the circuit "
@@ -775,12 +806,14 @@ def _mapped_results(data: Any, images: bool = False) -> List[Dict[str, str]]:
     return _unwrapped([row(r) for r in results or [] if r])
 
 
-def _unwrapped(rows: List[Dict[str, str]]) -> List[Dict[str, str]]:
+def _unwrapped(
+    rows: List[Dict[str, str]], report_outage: bool = True
+) -> List[Dict[str, str]]:
     """Google's redirects (google.com/goto) replaced by their targets; a row without one dropped
     (``search_redirect``)."""
     from src.utils.search_redirect import unwrap_results
 
-    return unwrap_results(rows, keys=("url", "page_url"))
+    return unwrap_results(rows, keys=("url", "page_url"), report_outage=report_outage)
 
 
 def _mapped_image_row(r: Dict[str, Any]) -> Dict[str, str]:

@@ -83,10 +83,11 @@ def test_a_page_is_left_alone_and_never_fetched():
 @pytest.mark.parametrize(
     "resp",
     [
-        _resp(200),  # an interstitial, not a redirect
         _resp(302, ""),  # no Location
         _resp(302, "http://[bad"),  # a malformed Location (urljoin raises)
         _resp(302, "http://169.254.169.254/latest/meta-data/"),  # an unsafe target
+        _resp(404, ""),  # one dead or expired link: a refusal, never an outage
+        _resp(410, ""),
     ],
 )
 def test_a_wrapper_without_a_usable_target_is_dropped_and_said(resp, caplog):
@@ -112,6 +113,9 @@ def test_our_own_guard_refusing_the_redirect_is_not_an_outage():
         {"side_effect": RuntimeError("reset")},
         {"return_value": _ok(_resp(429, ""))},
         {"return_value": _ok(_resp(503, ""))},
+        # seen 2026-12-12 from the ECS egress: ~1,200 /goto answered 200 (CAPTCHA / consent)
+        {"return_value": _ok(_resp(200, ""))},
+        {"return_value": _ok(_resp(403, ""))},
         # Google throttles a bot with a 302 to its /sorry page, not a 429 (review 2026-12-11)
         {
             "return_value": _ok(
@@ -263,3 +267,17 @@ def test_the_amazon_search_reads_the_target():
         assert ss._amazon_candidates("Book", None, "http://10.0.0.5:7001", 5) == [
             (amazon, "Book")
         ]
+
+
+def test_a_wrapper_from_an_old_cached_answer_never_marks_google_down(caplog):
+    """Its token may have expired: a failure is counted, never an outage (else every read of an
+    old cache entry would defer the book)."""
+    with mock.patch(_GET, return_value=_ok(_resp(200, ""))):
+        with service_outage.watch() as outages:
+            assert sr.unwrap(GOTO, report_outage=False) == ""
+            assert sr.unwrap_results([{"url": GOTO}], report_outage=False) == []
+    assert outages == []
+    assert (
+        "reason=no_redirect_200" in caplog.text
+        or "cached:no_redirect_200" in caplog.text
+    )

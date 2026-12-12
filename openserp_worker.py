@@ -188,6 +188,39 @@ from src.utils.grok_models import (  # noqa: E402
 )
 
 
+def _pause_on_outage(e: BaseException) -> str:
+    """The breaker opened (OpenSERP down) or its engines are degraded (``search_answer``): say
+    which, pause, then look again - an open breaker would stop every later message too.
+    """
+    import src.enrichment.openserp_enrichment as oe
+    from src.utils.grok_models import SearchDegraded
+
+    degraded = isinstance(e, SearchDegraded)
+    observe_error(
+        "openserp_worker",
+        "engines_degraded" if degraded else "openserp_down",
+        note=f"pausing {OUTAGE_PAUSE_S}s; the message is sent again later. "
+        + (
+            "OpenSERP answers but its engines do not: look for 'CAPTCHA detected' in the "
+            "OpenSERP task's log and which engines still answer"
+            if degraded
+            else "Check the openserp sidecar's health and logs"
+        ),
+        pause_s=OUTAGE_PAUSE_S,
+    )
+    _shutdown.wait(OUTAGE_PAUSE_S)  # a SIGTERM ends the pause at once
+    oe.reset_circuit()  # the breaker and the degraded streak start again
+    if degraded:
+        # stop_run also stopped every Grok call in this process for its window: the worker
+        # searches again after its pause, so THAT stop is over too (only that one: a funding or
+        # outage stop from another caller is never cleared here)
+        from src.utils import grok_models
+
+        if grok_models.transient_stop_class() is SearchDegraded:
+            grok_models.clear_transient_stop()
+    return "defer"
+
+
 def process_message(body: dict, openserp_url: str) -> str:
     """Send one message's searches. Returns 'done' (delete: answered, or partly - Phase 3 sends
     the failed ones itself), 'skip' (delete: not a search message) or 'defer' (OpenSERP is down:
@@ -217,19 +250,8 @@ def process_message(body: dict, openserp_url: str) -> str:
             for query, images, start, limit in searches:
                 # the answer only (no link-safety or site filter: Phase 3 applies them)
                 oe.prefetch_search(query, openserp_url, limit, start, images)
-    except ServiceUnreachable:
-        # the breaker opened (OpenSERP down): pause, then look again (an open breaker would
-        # stop every later message too)
-        observe_error(
-            "openserp_worker",
-            "openserp_down",
-            note=f"pausing {OUTAGE_PAUSE_S}s; the message is sent again later. "
-            "Check the openserp sidecar's health and logs",
-            pause_s=OUTAGE_PAUSE_S,
-        )
-        _shutdown.wait(OUTAGE_PAUSE_S)  # a SIGTERM ends the pause at once
-        oe.reset_circuit()
-        return "defer"
+    except ServiceUnreachable as e:
+        return _pause_on_outage(e)
     statuses = [q["status"] for q in trace["queries"]]
     failed = statuses.count("error")
     if failed == len(statuses) and not oe._openserp_reachable(openserp_url):

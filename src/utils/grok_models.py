@@ -61,6 +61,12 @@ class ServiceUnreachable(GrokUnreachable):
     stamp nothing, alert). Same exit and deferral as a Grok outage (connectivity)."""
 
 
+class SearchDegraded(ServiceUnreachable):
+    """OpenSERP answers, but its search engines do not (CAPTCHAs, an engine searching one word:
+    ``search_answer``, owner 2026-12-12). Stops and defers like an OpenSERP outage; a caller that
+    pauses and retries (the SQS worker) tells the two apart by this class."""
+
+
 class GrokFundsExhausted(GrokModelUnavailable):
     """xAI refused for lack of credit (HTTP 402, or 403 naming credit), or the credit gate held a
     call over ``cost.budget_usd``. The phase exits ``stop_cause.EXIT_FUNDING``; the book is
@@ -78,6 +84,13 @@ class GrokGateMisconfigured(GrokFundsExhausted):
 TRANSIENT_STOP_SECONDS = 300
 
 
+def transient_stop_class() -> Optional[type]:
+    """The class of the transient stop in force (``stop_run``), or None."""
+    with _alert_lock:
+        rec = _stopped.get("transient")
+    return rec.get("cls") if isinstance(rec, dict) else None
+
+
 def clear_transient_stop() -> None:
     """Forget an outage or funding stop (a caller for which that Grok request was optional and
     that goes on without it). A missing model's stop is kept (it is recorded separately).
@@ -86,13 +99,15 @@ def clear_transient_stop() -> None:
         _stopped.pop("transient", None)
 
 
-def stop_run(cls: type, where: str, detail: str) -> None:
+def stop_run(cls: type, where: str, detail: str, note: str = "") -> None:
     """Raise ``cls`` (an outage or funding stop) and make every later Grok call in this process
     raise it too, before touching the network (``ensure_running``), for TRANSIENT_STOP_SECONDS:
     queued work in a thread pool must not keep calling an unreachable or unfunded API, while a
     long-lived process (a warm Lambda, the OpenSERP worker) may call again later. Recorded apart
     from a missing model's stop, which is permanent and always wins. Logged once; the operator
-    alert comes from the ECS wrapper's failure notice for the phase's exit code."""
+    alert comes from the ECS wrapper's failure notice for the phase's exit code. ``note``: what
+    the operator should check, when it is not the default funding / connectivity advice.
+    """
     import time as _time
 
     with _alert_lock:
@@ -114,7 +129,8 @@ def stop_run(cls: type, where: str, detail: str) -> None:
             kind=cls.__name__,
             where=where,
             detail=detail[:200],
-            note=(
+            note=note
+            or (
                 "Grok calls are stopped for this process: set cost.budget_usd (credit gating "
                 "is on without a usable budget), then resume the book"
                 if cls is GrokGateMisconfigured

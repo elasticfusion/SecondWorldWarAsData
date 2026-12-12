@@ -689,6 +689,38 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   launches. Ask NARA in the same email whether failed calls count. Tests: a request is counted,
   a never-sent one is not; the warn and the stop at the configured percentages; the stop defers
   the book; a new month starts at 0.
+- **TODO (owner 2026-12-12) [HIGH · OpenSERP] Degraded search engines must never become answers.**
+  Found 2026-12-12 (probes from the ECS NAT egress + OpenSERP's own logs, USA-E-XChannel Phase 3
+  step 5): Google and Yandex answer CAPTCHAs, Baidu fails, DuckDuckGo is absent; only Bing answers,
+  and OpenSERP's Bing engine searches the FIRST WORD only ("John W. Merrill Lt. Col. USA World War
+  II military service" -> Bible Gateway "John 1"; "Carl Spaatz WWII general biography" -> Carl's
+  Jr.). Our request is encoded correctly (`text=Carl+Spaatz+WWII+general+biography`); forcing
+  `engines=` changes nothing. ~1,200 Google /goto links answered HTTP 200 (a CAPTCHA/consent page,
+  not a redirect) and were dropped; the junk answers were cached for 14 days. Agreed with the owner:
+  1. **Not cached when degraded:** a /goto that answers 200 is "Google did not answer"
+     (service_outage: not cached, retried); an answer whose results all miss the query's distinctive
+     words (e.g. the surname) is "engine degraded", not "nothing found" - not cached, retried.
+     Healthy answers keep the 14-day window (owner: "I agree on the healthy").
+  2. **Stop step 5 while degraded:** OpenSERP reporting CAPTCHA / degraded answers trips our breaker
+     (as an OpenSERP outage does): the step ends and the book is deferred, no Grok spent on junk.
+  3. **Upgrade OpenSERP** (v0.8.12, 22 commits behind v0.8.22) and re-probe the Bing first-word cut.
+  4. **Clear the damaged cache:** OpenSERP answers cached during the degraded window are deleted, so
+     those searches run again.
+  5. **Permanent rejections (owner: "a permanent cache of banned, non-relevant URLs"):** a page
+     rejected for an entity stays rejected for that (entity, page) permanently (today 30 / 90
+     days); a SITE whose pages are rejected for N different entities and never accepted joins the
+     existing permanent site denylist (`url_registry.exclude_domain`) with an actionable notice
+     (N soft-coded in config.yaml; suggested 5 - owner to confirm). A page rejected for one person
+     is never banned for everyone (it may be about someone else).
+  6. **Change detection without ads (owner: "is the page updated, exclusive of advertising"):**
+     `find_recheck` compares `find_pages.text_sha256`, which drops scripts and markup but keeps all
+     visible text (ad copy, menus, related/trending boxes, cookie banners, counters, "updated
+     today"), so those changes queue a false new find. Compute the checksum on the same content
+     text Grok judges (`openserp_enrichment._page_text`: `_strip_html_boilerplate`), plus removal
+     of elements whose class/id marks ads or promotions (ad, advert, sponsor, promo, cookie,
+     newsletter, related) and iframes - ONE definition of "the page's content" for the verdict and
+     the checksum. Existing approved finds are re-baselined silently on their first check under the
+     new checksum (never queued as changed for that alone).
 - **TODO (owner 2026-12-11) [EXPLORATION · TNA; priority not yet set] Explore resolving British
   archival citations against The National Archives (TNA, Kew) instead of NARA.** Background: the
   British Chiefs of Staff Committee papers ("COS (43) 416 (O)", minutes and memoranda: CAB 79 /

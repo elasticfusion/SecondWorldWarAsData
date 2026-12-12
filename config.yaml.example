@@ -295,6 +295,10 @@ openserp:
   max_images_per_entity: 3
   max_web_results_per_entity: 3
   rate_limit_seconds: 5                # Polite spacing between OpenSERP queries (serial)
+  # search answers in a row whose results match nothing of the query but its first word (CAPTCHA'd
+  # engines, or a broken engine searching one word: src/utils/search_answer) before the run stops
+  # and the book is deferred; such an answer is never cached
+  degraded_stop_after: 10
   request_timeout_seconds: 60          # Per-query HTTP timeout; raised for headless-browser latency
                                        #   (Chromium across multiple engines can exceed 30s under load)
   # D22: a batch Phase 3 run hands its OpenSERP searches to the SQS workers (search only, no Grok;

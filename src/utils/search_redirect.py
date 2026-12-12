@@ -45,6 +45,8 @@ _TIMEOUT_S = 5.0
 _WORKERS = 4
 _MAX_BODY = 4096  # a redirect's body is not read
 
+# a /goto answered with Google's own page (CAPTCHA, consent, blocked): an outage, not a refusal
+_BLOCKED_STATUSES = (200, 401, 403)
 # why a wrapper has no target: a refusal (the answer is what it is) or an outage (ask again).
 # "google_page": the wrapper led to Google itself - its /sorry rate-limit page (how Google
 # throttles a bot: a 302, not a 429), a consent page, a relative Location - never a result.
@@ -83,10 +85,16 @@ def _from_param(url: str) -> Tuple[str, str]:
 
 
 def _status_reason(code: int) -> str:
+    """Why a /goto gave no redirect. Google not answering us - an outage like a 429 or a 5xx - is
+    a 200 (seen 2026-12-12 from the ECS egress: ~1,200 CAPTCHA / consent pages) or a 401 / 403
+    (blocked): ``no_redirect_<code>``. Any other 4xx (404, 410: one dead or expired link) is a
+    refusal for that result alone, never an outage (it must not defer a book)."""
     if code == 429:
         return "http_429"
     if code >= 500:
         return "http_5xx"
+    if code in _BLOCKED_STATUSES:
+        return f"no_redirect_{code}"
     return f"http_{code}"
 
 
@@ -132,10 +140,16 @@ def _resolve(url: str) -> Tuple[str, str]:
     return target, ""
 
 
-def _say(reason: str) -> None:
+def _is_outage(reason: str) -> bool:
+    return reason in _OUTAGE_REASONS or reason.startswith("no_redirect_")
+
+
+def _say(reason: str, report_outage: bool = True) -> None:
     """A wrapper without a target: an outage (``service_outage``: the answer is not cached) or a
-    refusal (counted)."""
-    if reason in _OUTAGE_REASONS:
+    refusal (counted). ``report_outage`` False (a wrapper read back from an answer cached before
+    redirects were resolved: its token may have expired): never an outage, only counted - else
+    an old cache entry would mark Google down on every read and defer the book."""
+    if report_outage and _is_outage(reason):
         from src.utils import service_outage
 
         service_outage.failed(SERVICE, "goto", reason)
@@ -143,7 +157,7 @@ def _say(reason: str) -> None:
     observe_warn_counted(
         "search_redirect",
         "unresolved",
-        key=(reason,),
+        key=(reason if report_outage else f"cached:{reason}",),
         note="a search result was Google's redirect and it gave no usable target, so the result "
         "was dropped (never fetched, judged or queued as the redirect). Many of these mean "
         "Google changed its redirect form: compare the reason with a fresh OpenSERP Google "
@@ -152,13 +166,14 @@ def _say(reason: str) -> None:
     )
 
 
-def unwrap(url: str) -> str:
-    """``url`` itself when it is not a wrapper; else its cleaned target, or "" (said)."""
+def unwrap(url: str, report_outage: bool = True) -> str:
+    """``url`` itself when it is not a wrapper; else its cleaned target, or "" (said; see
+    ``_say`` for ``report_outage``)."""
     if not url or not is_wrapper(url):
         return url
     target, why = _resolve(url)
     if why:
-        _say(why)
+        _say(why, report_outage)
     else:
         from src.utils import service_outage
 
@@ -166,14 +181,17 @@ def unwrap(url: str) -> str:
     return target
 
 
-def _targets(wrappers: Sequence[str]) -> Dict[str, str]:
+def _targets(wrappers: Sequence[str], report_outage: bool = True) -> Dict[str, str]:
     """Each wrapper's target ("" = none), resolved in parallel within the caller's outage scope."""
+    import functools
+
+    one = functools.partial(unwrap, report_outage=report_outage)
     if len(wrappers) == 1:
-        return {wrappers[0]: unwrap(wrappers[0])}
+        return {wrappers[0]: one(wrappers[0])}
     from src.utils.service_outage import OutagePool
 
     with OutagePool(max_workers=min(_WORKERS, len(wrappers))) as pool:
-        return dict(zip(wrappers, pool.map(unwrap, wrappers)))
+        return dict(zip(wrappers, pool.map(one, wrappers)))
 
 
 def _wrappers_in(rows: List[Dict[str, Any]], keys: Sequence[str]) -> List[str]:
@@ -194,7 +212,9 @@ def _rewrite(row: Dict[str, Any], keys: Sequence[str], found: Dict[str, str]) ->
 
 
 def unwrap_results(
-    results: List[Dict[str, Any]], keys: Sequence[str] = ("url",)
+    results: List[Dict[str, Any]],
+    keys: Sequence[str] = ("url",),
+    report_outage: bool = True,
 ) -> List[Dict[str, Any]]:
     """The results with every wrapper in ``keys`` replaced by its target. A row with a wrapper
     that has no target is dropped - an image row too: its ``page_url`` is the image's source, and
@@ -206,11 +226,11 @@ def unwrap_results(
         return rows
     started = time.monotonic()
     try:
-        found = _targets(wrappers)
+        found = _targets(wrappers, report_outage)
     except (
         Exception
     ) as e:  # noqa: BLE001 - a pool failure: every wrapper row is dropped (said)
-        _say("error")
+        _say("error", report_outage)
         logger.warning("search_redirect: resolving failed (%s)", type(e).__name__)
         found = {}
     out = [row for row in rows if _rewrite(row, keys, found)]
