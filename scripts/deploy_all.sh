@@ -492,15 +492,40 @@ python3 scripts/schema_upgrade.py check --env "$ENV" --region "$REGION" || { ech
 
 echo ""
 echo "=== 3b. Security checks ==="
-# Dockerfile linting
+# Dockerfile linting. "Installed but cannot run" is its own failure, never "warnings": until
+# 2026-12-12 a non-executable /usr/local/bin/hadolint printed "warnings (non-blocking)" on every
+# deploy and nothing was ever linted. Findings stay non-blocking (counted).
 if command -v hadolint &>/dev/null; then
-  hadolint Dockerfile && echo "  Hadolint: OK" || echo "  Hadolint: warnings (non-blocking)"
+  if ! hadolint --version >/dev/null 2>&1; then
+    echo "  ✗ Hadolint is installed ($(command -v hadolint)) but cannot run - fix its permissions"
+    echo "    (chmod +x) or install the release pinned in .github/workflows/lint.yml into ~/.local/bin"
+  else
+    # `|| true` and if/fi: under `set -e` a finding (hadolint exits non-zero) or a missing glob
+    # match must not end the deploy silently - findings are reported, never fatal
+    hl_out=$(for f in Dockerfile Dockerfile.*; do
+      if [ -f "$f" ]; then hadolint --no-color "$f" || true; fi
+    done 2>&1) || true
+    hl_n=$(printf '%s\n' "$hl_out" | grep -c ' DL[0-9]' || true)
+    if [ "$hl_n" = 0 ]; then echo "  Hadolint: OK"; else
+      echo "  Hadolint: $hl_n finding(s) (non-blocking):"; printf '%s\n' "$hl_out" | head -10 | sed 's/^/    /'
+    fi
+  fi
 else
-  echo "  Hadolint: not installed (skipping)"
+  echo "  Hadolint: not installed (skipping) - install the release pinned in .github/workflows/lint.yml"
 fi
-# CloudFormation linting
+# CloudFormation linting (non-blocking). "Cannot run" is said, never "OK": until 2026-12-12 a
+# broken cfn-lint (ModuleNotFoundError) printed its traceback, then "cfn-lint: OK" (| head ate the
+# exit status).
 if command -v cfn-lint &>/dev/null; then
-  cfn-lint cloudformation/*.yaml 2>&1 | head -10 && echo "  cfn-lint: OK"
+  if ! cfn-lint --version >/dev/null 2>&1; then
+    echo "  ✗ cfn-lint is installed ($(command -v cfn-lint)) but cannot run - reinstall it"
+    echo "    (pipx install cfn-lint, or pip install --user cfn-lint)"
+  else
+    cfn_out=$(cfn-lint cloudformation/*.yaml 2>&1) && cfn_rc=0 || cfn_rc=$?  # set -e safe
+    if [ "$cfn_rc" = 0 ]; then echo "  cfn-lint: OK"; else
+      echo "  cfn-lint: findings (non-blocking, exit $cfn_rc):"; printf '%s\n' "$cfn_out" | head -10 | sed 's/^/    /'
+    fi
+  fi
 else
   echo "  cfn-lint: not installed (skipping)"
 fi
@@ -511,14 +536,16 @@ if command -v cfn_nag_scan &>/dev/null; then
 else
   echo "  cfn-nag: not installed (skipping)"
 fi
-# Secrets scanning
+# Secrets scanning: the working tree against .gitleaks.toml (default rules + allowlisted data
+# paths; known false positives by fingerprint in .gitleaksignore). Required: until 2026-12-12 the
+# config had no rules, so "no secrets found" was printed whatever the tree held.
 if command -v gitleaks &>/dev/null; then
-  gitleaks detect --source . --no-git --no-banner 2>&1 && echo "  Gitleaks: OK (no secrets found)" || { echo "  ✗ Gitleaks found potential secrets — aborting deploy"; exit 1; }
-elif command -v detect-secrets &>/dev/null; then
-  detect-secrets scan --list-all-plugins 2>/dev/null | detect-secrets audit --report - 2>&1 | head -5
-  echo "  detect-secrets: checked"
+  gitleaks dir . --config .gitleaks.toml --redact --no-banner 2>&1 | tail -3 \
+    && [ "${PIPESTATUS[0]}" = 0 ] && echo "  Gitleaks: OK (no secrets found)" \
+    || { echo "  ✗ Gitleaks found potential secrets (or could not run) — aborting deploy"; exit 1; }
 else
-  echo "  Secrets scanning: not installed (install gitleaks: https://github.com/gitleaks/gitleaks#installing)"
+  echo "  ✗ gitleaks is not installed — aborting deploy (install the release pinned in"
+  echo "    .github/workflows/lint.yml, checksum-verified, into ~/.local/bin)"; exit 1
 fi
 
 echo ""

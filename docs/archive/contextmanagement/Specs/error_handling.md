@@ -1358,16 +1358,16 @@ logging:
 
 **DEBUG** (adds API call tracking):
 ```
-2026-03-14 17:46:01 - src.grok_client - DEBUG - [API] CALL | type=events key=a1b2c3d4e5f6 temp=0.1
+2026-03-14 17:46:01 - src.grok_client - DEBUG - [API] CALL | type=events key=a1b2c3d4e5f6 temp=0.1  <!-- gitleaks:allow - a debug-log cache-key hash, not a secret -->
 2026-03-14 17:46:05 - src.grok_client - ERROR - Response truncated at 23144 chars — transient API error, cache cleared, will retry
-2026-03-14 17:46:05 - src.grok_client - DEBUG - [API] CALL | type=events key=a1b2c3d4e5f6 temp=0.1
+2026-03-14 17:46:05 - src.grok_client - DEBUG - [API] CALL | type=events key=a1b2c3d4e5f6 temp=0.1  <!-- gitleaks:allow - a debug-log cache-key hash, not a secret -->
 2026-03-14 17:46:10 - src.extraction.events - INFO - ✓ Successfully generated: chapter1a-event.json
-2026-03-14 17:46:10 - src.grok_client - DEBUG - [API] CACHE HIT | type=events key=f9e8d7c6b5a4
+2026-03-14 17:46:10 - src.grok_client - DEBUG - [API] CACHE HIT | type=events key=f9e8d7c6b5a4  <!-- gitleaks:allow - a debug-log cache-key hash, not a secret -->
 ```
 
 **TRACE** (adds prompt content):
 ```
-2026-03-14 17:46:01 - src.grok_client - DEBUG - [API] CALL | type=events key=a1b2c3d4e5f6 temp=0.1
+2026-03-14 17:46:01 - src.grok_client - DEBUG - [API] CALL | type=events key=a1b2c3d4e5f6 temp=0.1  <!-- gitleaks:allow - a debug-log cache-key hash, not a secret -->
 2026-03-14 17:46:01 - src.grok_client - TRACE - [API] Prompt (events): Extract all military events from the following WWII chapter text...
 ```
 

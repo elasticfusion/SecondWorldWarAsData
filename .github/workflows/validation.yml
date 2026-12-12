@@ -32,10 +32,10 @@ jobs:
       PYTHONPATH: . # make 'src' importable in every step that runs a script directly
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: "3.12"
           cache: pip
@@ -76,7 +76,7 @@ jobs:
 
       - name: Upload Validation Reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: validation-reports
           path: reports/*.html
@@ -84,7 +84,7 @@ jobs:
 
       - name: Upload Validation History
         if: always() && hashFiles('validation_history.json') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: validation-history
           path: validation_history.json
@@ -93,7 +93,7 @@ jobs:
       - name: Comment PR with Results
         if: github.event_name == 'pull_request'
         continue-on-error: true # cosmetic report; never fail validation on comment errors
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         with:
           script: |
             const fs = require('fs');

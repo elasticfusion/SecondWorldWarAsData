@@ -1,0 +1,17 @@
+# Known false positives, by exact fingerprint (gitleaks). Reviewed 2026-12-12: debug-log cache-key
+# hashes (key=a1b2c3d4e5f6) in the error-handling spec and test fixtures (xai-secret-123, a
+# placeholder AKIA... in a test URL) - none a secret. Built from the published (rewritten)
+# history only. A NEW finding is never covered here: add one only after confirming it is not a
+# secret, and never for config.yaml, .env or a log capture.
+d5084b5aefb0e11f7a11d89c0ca6973bffcf6503:tests/unit/test_wdF2_observe_hardening.py:aws-access-token:41
+d5084b5aefb0e11f7a11d89c0ca6973bffcf6503:tests/unit/test_wdF2_observe_hardening.py:generic-api-key:168
+949fe29b3120f5903ce68f8686fdd46869fdc8fb:tests/test_phase0_video.py:generic-api-key:128
+6f9982ce1400340f734ac4c582a99142bf021fc2:tests/unit/test_weather_central.py:generic-api-key:91
+d6afc939b4d4eae53da0d54690c123dd206828af:contextmanagement/Specs/error_handling.md:generic-api-key:604
+d6afc939b4d4eae53da0d54690c123dd206828af:contextmanagement/Specs/error_handling.md:generic-api-key:606
+d6afc939b4d4eae53da0d54690c123dd206828af:contextmanagement/Specs/error_handling.md:generic-api-key:608
+d6afc939b4d4eae53da0d54690c123dd206828af:contextmanagement/Specs/error_handling.md:generic-api-key:613
+c535291d4884f382ce542c1b233cc65fd061edc8:contextmanagement/Specs/error_handling.md:generic-api-key:1148
+c535291d4884f382ce542c1b233cc65fd061edc8:contextmanagement/Specs/error_handling.md:generic-api-key:1150
+c535291d4884f382ce542c1b233cc65fd061edc8:contextmanagement/Specs/error_handling.md:generic-api-key:1152
+c535291d4884f382ce542c1b233cc65fd061edc8:contextmanagement/Specs/error_handling.md:generic-api-key:1157

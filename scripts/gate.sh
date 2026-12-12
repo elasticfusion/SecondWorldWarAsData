@@ -48,6 +48,35 @@ run "mypy"     python -m mypy $SCOPE --ignore-missing-imports --no-strict-option
 # local default "auto" rewrote it silently, so the gate passed and CI failed, 2026-11-18)
 run "basedpyright" python -m basedpyright --baselinemode=lock
 run "bandit"   python -m bandit -r src/ lambda_handlers/ -ll -q
+# gitleaks: what is about to be committed, against .gitleaks.toml (default rules; reviewed false
+# positives by fingerprint in .gitleaksignore). gitleaks reads the diffs itself (added lines only):
+# the unstaged changes (intent-to-add files included) and the staged ones, then each new
+# untracked, non-ignored file by its path. Required: a scan that cannot run is a failure, never a
+# skip (2026-12-12: a live NARA key sat in history for months; CI also scans the full history).
+gate_secrets() {
+  command -v gitleaks >/dev/null || {
+    echo "gitleaks is not installed: install the release pinned in .github/workflows/lint.yml"
+    echo "(verify its checksum) into ~/.local/bin"; return 1; }
+  local args=(--config .gitleaks.toml --redact --no-banner --max-target-megabytes 10) rc=0 f
+  # a .env is skipped by the working-tree scan (it holds the local keys): it must never be
+  # tracked, staged or about to be added (security review 2026-12-12)
+  if { git ls-files; git ls-files --others --exclude-standard; } | grep -Eq '(^|/)\.env$'; then
+    echo "  a .env file is tracked or about to be added: remove it from git (it holds secrets)"
+    rc=1
+  fi
+  gitleaks git --pre-commit "${args[@]}" . || rc=1
+  gitleaks git --pre-commit --staged "${args[@]}" . || rc=1
+  while IFS= read -r -d '' f; do
+    # gitleaks skips a file over the cap and says nothing: a new file that big is refused here
+    if [ -f "$f" ] && [ "$(stat -c %s -- "$f")" -gt $((10 * 1024 * 1024)) ]; then
+      echo "  untracked $f is over 10 MB (not secret-scanned): ignore it or commit it with LFS"
+      rc=1; continue
+    fi
+    gitleaks dir "${args[@]}" "$f" >/dev/null 2>&1 || { echo "  secret in untracked $f"; rc=1; }
+  done < <(git ls-files --others --exclude-standard -z)
+  return $rc
+}
+run "gitleaks" gate_secrets
 # Ruff: high-value bug-pattern rules (flake8-bugbear 'B') only — e.g. raise-without-from,
 # loop-var-closure, mutable-default. Deliberately NOT the logging/style groups (the project uses
 # f-string logging by design; pylint W1203 is disabled for the same reason), so this adds real

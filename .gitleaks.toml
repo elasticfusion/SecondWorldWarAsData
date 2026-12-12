@@ -1,25 +1,37 @@
 # Gitleaks configuration — exclude known false positives
 title = "WWII Pipeline Gitleaks Config"
 
+# The default rule set (AWS keys, private keys, generic API keys, ...). Without this block the
+# config had NO rules - every scan reported "no leaks found" whatever it read (found 2026-12-12: a
+# live NARA key in history was never reported). The allowlist below only removes paths from it.
+[extend]
+useDefault = true
+
 [allowlist]
+# Every path is anchored to the repository root (^): an unanchored 'tmp/' also skipped any
+# '.../tmp/...' and an unanchored '\.git/' every file of a clone named '*.git' (2026-12-12).
 # EXCLUDE large data/generated/vendored trees from the secret scan. `gitleaks detect --source .
 # --no-git` walks the WHOLE working tree; without these it ballooned to ~20 GB RSS and was
 # OOM-killed by systemd-oomd mid-deploy (unprocesseddocs 5 GB + contentrepository 4.5 GB were the
 # bulk). These are .gitignore'd data / build artifacts / vendored code, never project source, so
 # scanning them for secrets is both wrong and the cause of the OOM.
 paths = [
-    '''.venv/''',
-    '''node_modules/''',
-    '''cache/''',
-    '''output/''',
-    '''htmlcov/''',
-    '''.env''',
-    '''unprocesseddocs/''',   # ~5 GB raw source documents (data, not code)
-    '''contentrepository/''', # ~4.5 GB ingested source content (data, not code)
-    '''tmp/''',               # scratch
-    '''\.mypy_cache/''',
-    '''logs/''',
-    '''filestore/''',
-    '''\.git/''',
-    '''openserp/''',          # vendored Go submodule (upstream code, audited separately)
+    '''^\.venv/''',
+    '''^node_modules/''',
+    '''^cache/''',
+    '''^output/''',
+    '''^htmlcov/''',
+    '''(^|/)\.env$''',          # local secrets file (gitignored); .env.example IS scanned
+    '''^unprocesseddocs/''',     # ~5 GB raw source documents (data, not code)
+    '''^contentrepository/''',   # ~4.5 GB ingested source content (data, not code)
+    '''^tmp/''',                 # scratch
+    '''^\.mypy_cache/''',
+    '''^\.ruff_cache/''',
+    '''^\.pytest_cache/''',       # test ids (a parametrized fixture's fake key)
+    '''^logs/''',
+    '''^filestore/''',
+    '''^\.git/''',
+    '''^openserp/''',            # vendored Go submodule (upstream code, audited separately)
+    '''^aws/dist/''',            # a vendored AWS CLI in old history: its doc examples (NextToken, ...)
+    '''(^|/)__pycache__/''',     # compiled caches (their sources are scanned)
 ]

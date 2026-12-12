@@ -38,7 +38,7 @@ def test_url_hygiene_public_names_still_work():
     "raw, secret",
     [
         (
-            "https://b.s3.amazonaws.com/k?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIAABCDEFGHIJKLMNOP%2F2024&a=1",
+            "https://b.s3.amazonaws.com/k?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIAABCDEFGHIJKLMNOP%2F2024&a=1",  # gitleaks:allow - a test fixture, not a secret
             "deadbeef",
         ),
         ("GET https://h/p?x=1&access_token=SECRETVAL failed", "SECRETVAL"),
@@ -179,7 +179,10 @@ def test_mask_secrets_is_linear_on_adversarial_input(adv):
     [
         ("Authorization:_Bearer_sk-live-123", "sk-live-123"),
         ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
-        ("Authorization: Token abcDEF123456", "abcDEF123456"),
+        (
+            "Authorization: Token abcDEF123456",  # gitleaks:allow - a test fixture
+            "abcDEF123456",  # gitleaks:allow
+        ),
         ("password: hunter2", "hunter2"),
         ("api_key: KKK123", "KKK123"),
         ('{"token": "abc123"}', "abc123"),

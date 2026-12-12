@@ -88,7 +88,7 @@ class TestNormalizeWeatherKey:
 
     def test_replaces_spaces(self):
         key = _normalize_weather_key("1944-06-06", "Omaha Beach")
-        assert key == "1944-06-06_Omaha_Beach"
+        assert key == "1944-06-06_Omaha_Beach"  # gitleaks:allow
 
 
 class TestBuildDateIdLookup:
