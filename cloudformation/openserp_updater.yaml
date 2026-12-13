@@ -49,7 +49,7 @@ Resources:
           FromPort: 443
           ToPort: 443
           CidrIp: 0.0.0.0/0
-          Description: HTTPS (GitHub, registries, ECR, AWS APIs, the probe's search engines)
+          Description: HTTPS (GitHub, registries, ECR, AWS APIs, search engines for the probe)
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
@@ -59,7 +59,7 @@ Resources:
           FromPort: 22
           ToPort: 22
           CidrIp: 0.0.0.0/0
-          Description: git over ssh to github.com (the fork's deploy key)
+          Description: git over ssh to github.com (deploy key of the fork)
         - IpProtocol: udp
           FromPort: 53
           ToPort: 53
