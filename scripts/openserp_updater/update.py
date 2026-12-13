@@ -27,7 +27,7 @@ through the same NAT as the pipeline. Once a day:
    running, each dev OpenSERP service is restarted (its task definition uses ``dev-latest``,
    owner option B: nothing changes outside CloudFormation) and waited on until stable; only then
    ``dev-running`` moves.
-8. A disabled engine (Bing, Yandex, Baidu) that answers on topic again: an alert to re-enable it.
+8. A disabled engine (Yandex, Baidu; Bing re-enabled 2026-12-13) that answers on topic again: an alert to re-enable it.
 
 Alerts go to ``ALERT_TOPIC_ARN`` (``<env>-wwii-phase2-complete``: Slack + email); a run with
 nothing to do only logs. Self-contained (stdlib + the AWS / git / docker CLIs of the CodeBuild
