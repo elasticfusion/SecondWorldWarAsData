@@ -438,3 +438,35 @@ def test_the_ci_role_can_run_the_helper():
     assert (
         "PutLifecyclePolicy" not in iam
     )  # the operator's deploy owns the policy, not CI
+
+
+# --- non-prod OpenSERP runs dev-latest (the OpenSERP updater's tag): seeded on first deploy ------
+
+
+def test_dev_latest_is_seeded_with_the_pinned_image_when_missing(ecr):
+    repos = {"wwii-openserp": {OLD: ["latest", "live-dev"]}}
+    r, st = ecr(f"seed_dev_tags {REGISTRY}/wwii-openserp@{OLD}", repos)
+    assert r.returncode == 0, r.stderr
+    assert set(st["repos"]["wwii-openserp"][OLD]) >= {"dev-latest", "dev-running"}
+
+
+def test_an_existing_dev_latest_is_never_moved_by_a_deploy(ecr):
+    repos = {"wwii-openserp": {OLD: ["latest"], NEW: ["dev-latest", "dev-running"]}}
+    r, st = ecr(f"seed_dev_tags {REGISTRY}/wwii-openserp@{OLD}", repos)
+    assert r.returncode == 0, r.stderr
+    assert st["repos"]["wwii-openserp"][NEW] == ["dev-latest", "dev-running"]
+    assert not _cmds(st, "ecr put-image")
+
+
+def test_an_unreadable_dev_latest_stops_the_deploy(ecr):
+    repos = {"wwii-openserp": {OLD: ["latest"]}}
+    r, _ = ecr(
+        f"seed_dev_tags {REGISTRY}/wwii-openserp@{OLD}",
+        repos,
+        fail={"ecr describe-images": "AccessDeniedException"},
+    )
+    assert r.returncode != 0 and "Hard stop" in r.stderr
+
+
+def test_the_deploy_seeds_dev_latest_outside_prod_only():
+    assert '[ "$ENV" = "prod" ] || seed_dev_tags "$OPENSERP_IMAGE"' in DEPLOY

@@ -145,6 +145,7 @@ Parameters:
 
 Conditions:
   HasVideoImage: !Not [!Equals [!Ref VideoImageUri, ""]]
+  IsProd: !Equals [!Ref EnvironmentName, prod]
 
 Resources:
   # --- ECS Cluster ---
@@ -2833,7 +2834,17 @@ Resources:
       ExecutionRoleArn: !Ref ECSTaskExecutionRoleArn
       ContainerDefinitions:
         - Name: openserp
-          Image: !Ref OpenSerpImageUri
+          # dev: ECR "dev-latest", moved only by the OpenSERP updater (openserp_updater.yaml,
+          # owner option B 2026-12-12; it restarts the service after a promotion); prod: the
+          # digest the deploy pinned from "latest" (moved by hand, after before/after analytics).
+          # Keep identical in OpenSerpWorkerTaskDef.
+          Image: !If
+            - IsProd
+            - !Ref OpenSerpImageUri
+            - !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/wwii-openserp:dev-latest
+          # one digest per deployment: a task started later (scale from 0, a replacement) runs
+          # what the deployment resolved, never a newer dev-latest the updater has not restarted
+          VersionConsistency: enabled
           Command: ['serve', '--host', '0.0.0.0', '--port', '7001']
           # Engines left out of serve and /mega (owner decision 2026-12-12; keep identical in
           # OpenSerpWorkerTaskDef). From the ECS NAT, Bing returns first-word-only junk for a
@@ -2936,7 +2947,11 @@ Resources:
       ContainerDefinitions:
         # Sidecar browser — identical to the standalone OpenSERP container, reached at localhost.
         - Name: openserp
-          Image: !Ref OpenSerpImageUri
+          Image: !If  # as OpenSerpTaskDef: dev ECR dev-latest, prod the pinned digest
+            - IsProd
+            - !Ref OpenSerpImageUri
+            - !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/wwii-openserp:dev-latest
+          VersionConsistency: enabled
           Essential: true
           Command: ['serve', '--host', '0.0.0.0', '--port', '7001']
           Environment:  # same disabled engines as OpenSerpTaskDef (see the note there)

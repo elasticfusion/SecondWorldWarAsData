@@ -629,6 +629,8 @@ fi
 # The stacks get each image by digest (pin_image above): the `:latest` URIs were only for the push.
 PIPELINE_IMAGE=$(pin wwii-pipeline) || exit 1
 OPENSERP_IMAGE=$(pin wwii-openserp) || exit 1
+# non-prod OpenSERP runs dev-latest (the OpenSERP updater's): seed it on the first deploy
+[ "$ENV" = "prod" ] || seed_dev_tags "$OPENSERP_IMAGE" || exit 1
 echo ""
 echo "=== 5. Deploying CloudFormation ==="
 # Check stack is in a deployable state
@@ -641,6 +643,10 @@ fi
 echo "  Stack status: $STACK_STATUS"
 aws s3 sync cloudformation/ s3://$TEMPLATE_BUCKET/cloudformation/ --region $REGION \
     || { echo "  ✗ cloudformation/ S3 sync failed — hard stop"; exit 1; }
+# The OpenSERP updater's CodeBuild source (cloudformation/openserp_updater.yaml): rebuilt every
+# deploy, so the next run uses the committed update.py / buildspec.yml
+bash scripts/openserp_updater/package.sh "$TEMPLATE_BUCKET" "$REGION" \
+    || { echo "  ✗ OpenSERP updater source upload failed — hard stop"; exit 1; }
 python3 scripts/deploy_aws.py deploy --env $ENV --region $REGION --template-bucket $TEMPLATE_BUCKET --pipeline-image $PIPELINE_IMAGE --openserp-image $OPENSERP_IMAGE $VIDEO_ARG $AV_ARG $BATCH_ARG --notification-email $EMAIL \
     || { echo "  ✗ CloudFormation deploy (deploy_aws.py) FAILED — hard stop (expected infra did not deploy)"; exit 1; }
 # The stack must now run every pinned image (a rolled-back stack would keep the old ones); only

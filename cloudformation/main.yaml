@@ -74,6 +74,7 @@ Parameters:
 Conditions:
   # prod keeps the exact Grok requests (provenance); other environments delete them after 90 days
   IsProd: !Equals [!Ref EnvironmentName, prod]
+  IsNotProd: !Not [!Condition IsProd]
 
 Resources:
   NetworkStack:
@@ -146,6 +147,22 @@ Resources:
         NotificationEmail: !Ref NotificationEmail
         OcrMergeFunctionArn: !GetAtt ComputeStack.Outputs.OcrMergeFunctionArn
         SlackFormatterRoleArn: !GetAtt ComputeStack.Outputs.SlackFormatterRoleArn
+
+  # OpenSERP updater (owner 2026-12-12, option B): dev only - prod promotes OpenSERP after the
+  # owner has seen before/after analytics (docs/current/TODO.md). Needs the alert topics
+  # (EventsStack) and the OpenSERP services (ComputeStack).
+  OpenSerpUpdaterStack:
+    Type: AWS::CloudFormation::Stack
+    Condition: IsNotProd
+    DependsOn: [ComputeStack, EventsStack]
+    Properties:
+      TemplateURL: !Sub https://${TemplateBucket}.s3.amazonaws.com/cloudformation/openserp_updater.yaml
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        VpcId: !GetAtt NetworkStack.Outputs.VpcId
+        PrivateSubnet1Id: !GetAtt NetworkStack.Outputs.PrivateSubnet1Id
+        PrivateSubnet2Id: !GetAtt NetworkStack.Outputs.PrivateSubnet2Id
+        TemplateBucket: !Ref TemplateBucket
 
   # M4.3 concurrency dispatcher (SFN Map). Deployed but NOT invoked while the
   # multi_doc kill-switch is off; start at MaxConcurrency=1 before raising the

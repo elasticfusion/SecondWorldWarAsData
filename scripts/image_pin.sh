@@ -86,6 +86,25 @@ ecr_add_tag() {  # $1 = repo, $2 = digest, $3 = tag (moved here if another image
   echo "  tagged $repo@$digest as $tag" >&2
 }
 
+seed_dev_tags() {  # $1 = pinned uri. Non-prod OpenSERP runs ECR dev-latest (moved only by the
+  # OpenSERP updater, cloudformation/openserp_updater.yaml): when there is none yet, the image this
+  # deploy pinned becomes dev-latest (and dev-running, what dev runs), so its tasks can start.
+  local uri="$1" repo digest out
+  repo="${uri#*/}"
+  repo="${repo%@*}"
+  digest="${uri##*@}"
+  if ! out=$(aws ecr describe-images --repository-name "$repo" --region "$REGION" \
+      --image-ids "imageTag=dev-latest" --query 'imageDetails[0].imageDigest' --output text 2>&1); then
+    if ! grep -q ImageNotFoundException <<<"$out"; then
+      echo "  ✗ could not read $repo:dev-latest: $out - check ECR access. Hard stop." >&2
+      return 1
+    fi
+    ecr_add_tag "$repo" "$digest" dev-latest || return 1
+    ecr_add_tag "$repo" "$digest" dev-running || return 1
+    echo "  ✓ $repo dev-latest seeded with $digest" >&2
+  fi
+}
+
 drop_tag() {  # $1 = repo, $2 = tag. Only for an image that keeps another tag (or it is deleted).
   local out
   if ! out=$(aws ecr batch-delete-image --repository-name "$1" --region "$REGION" \

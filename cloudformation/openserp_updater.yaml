@@ -1,0 +1,339 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  OpenSERP updater (owner 2026-12-12: "openserp should be updated continuously"; option B). A
+  daily CodeBuild run in the VPC (its searches leave through the pipeline's NAT) rebases our fork's
+  patches on upstream's newest release, refreshes base pins, tests, scans, probes the candidate and
+  promotes a healthy one to ECR dev-latest; dev's OpenSERP task definitions use that tag
+  (compute.yaml), so the run then restarts the dev services. scripts/openserp_updater/update.py.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+  VpcId:
+    Type: String
+  PrivateSubnet1Id:
+    Type: String
+  PrivateSubnet2Id:
+    Type: String
+  TemplateBucket:
+    Type: String
+    Description: Bucket holding openserp-updater/source.zip (uploaded by deploy_all.sh)
+  ComputeType:
+    Type: String
+    Default: BUILD_GENERAL1_MEDIUM  # 7 GB: Go tests + the image build + Docker (SMALL = 3 GB)
+    AllowedValues: [BUILD_GENERAL1_SMALL, BUILD_GENERAL1_MEDIUM]
+  ScheduleExpression:
+    Type: String
+    Default: cron(0 9 * * ? *)
+    Description: Daily; a run with nothing to build takes a few minutes
+  TrivyVersion:
+    Type: String
+    Default: 0.71.0
+  GitHubHostKey:
+    Type: String
+    Default: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+    Description: GitHub's published ed25519 host key (pinned for the push; change on rotation)
+  TrivySha256:
+    Type: String
+    Default: 30a3d22b23f88c233f1658f562fb477cae3b3e8b4761109d515b7698daf85814
+    Description: sha256 of trivy_<version>_Linux-64bit.tar.gz (its release checksums.txt)
+
+Resources:
+  UpdaterSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: OpenSERP updater build - outbound only (GitHub ssh, HTTPS, Docker registries)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS (GitHub, registries, ECR, AWS APIs, the probe's search engines)
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP (apt in the image build, search engines that redirect)
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: git over ssh to github.com (the fork's deploy key)
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS over TCP (large answers)
+
+  # The fork's deploy key (write access to elasticfusion/openserp only). CloudFormation creates
+  # the secret; the operator puts the private key once (aws secretsmanager put-secret-value).
+  # Until then every run alerts "the fork deploy key is not set".
+  DeployKeySecret:
+    Type: AWS::SecretsManager::Secret
+    # the operator's key must survive a stack delete / replacement (the template's SET-ME would
+    # otherwise come back); CloudFormation never rewrites it unless SecretString here changes
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub ${EnvironmentName}-wwii-openserp-updater/fork-deploy-key
+      Description: Private ssh deploy key of github.com/elasticfusion/openserp (write)
+      SecretString: SET-ME
+
+  # The upstream releases whose hold was alerted (said once each, not daily until a person acts)
+  HoldAlertedParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /${EnvironmentName}/wwii/openserp-updater/held-alerted
+      Type: String
+      Value: '-'
+      Description: Comma-separated upstream releases whose review hold was alerted (update.py)
+
+  UpdaterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/codebuild/${EnvironmentName}-wwii-openserp-updater
+      RetentionInDays: 30
+
+  UpdaterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-openserp-updater
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/${EnvironmentName}-wwii-openserp-updater
+      Policies:
+        - PolicyName: openserp-updater
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${UpdaterLogGroup.Arn}:*
+              - Sid: Source
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub arn:aws:s3:::${TemplateBucket}/openserp-updater/*
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: EcrOpenSerpRepo
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/wwii-openserp
+              - Sid: HoldAlerted
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter]
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${EnvironmentName}/wwii/openserp-updater/held-alerted
+              - Sid: DeployKey
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DeployKeySecret
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+              - Sid: RestartDevOpenSerp
+                Effect: Allow
+                Action: [ecs:UpdateService, ecs:DescribeServices]
+                Resource:
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${EnvironmentName}-wwii-pipeline/${EnvironmentName}-wwii-openserp
+                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${EnvironmentName}-wwii-pipeline/${EnvironmentName}-wwii-openserp-worker
+              - Sid: Phase3Running
+                Effect: Allow
+                Action: ecs:ListTasks
+                Resource: '*'
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EnvironmentName}-wwii-pipeline
+              - Sid: VpcBuild
+                Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DescribeDhcpOptions
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                Resource: '*'
+              - Sid: VpcBuildEni
+                Effect: Allow
+                Action: ec2:CreateNetworkInterfacePermission
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                Condition:
+                  StringEquals:
+                    ec2:AuthorizedService: codebuild.amazonaws.com
+                  ArnEquals:
+                    ec2:Subnet:
+                      - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${PrivateSubnet1Id}
+                      - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${PrivateSubnet2Id}
+
+  UpdaterProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub ${EnvironmentName}-wwii-openserp-updater
+      Description: Rebase, build, test, scan, probe and promote OpenSERP (scripts/openserp_updater)
+      ServiceRole: !GetAtt UpdaterRole.Arn
+      TimeoutInMinutes: 60
+      ConcurrentBuildLimit: 1
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Source:
+        Type: S3
+        Location: !Sub ${TemplateBucket}/openserp-updater/source.zip
+        BuildSpec: buildspec.yml
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: !Ref ComputeType
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true  # docker build / run of the candidate
+        EnvironmentVariables:
+          - Name: ENV_NAME
+            Value: !Ref EnvironmentName
+          - Name: ECR_REPO_NAME
+            Value: wwii-openserp
+          - Name: ECR_REPO_URI
+            Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/wwii-openserp
+          - Name: FORK_HTTPS_URL  # public: cloned without the key
+            Value: https://github.com/elasticfusion/openserp.git
+          - Name: FORK_SSH_URL  # the push only (deploy key)
+            Value: git@github.com:elasticfusion/openserp.git
+          - Name: GITHUB_HOST_KEY
+            Value: !Ref GitHubHostKey
+          - Name: HOLD_PARAM
+            Value: !Ref HoldAlertedParam
+          - Name: UPSTREAM_URL
+            Value: https://github.com/karust/openserp.git
+          - Name: DEPLOY_KEY_SECRET
+            Value: !Ref DeployKeySecret
+          - Name: ALERT_TOPIC_ARN
+            Value: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+          - Name: CLUSTER
+            Value: !Sub ${EnvironmentName}-wwii-pipeline
+          - Name: SERVICES
+            Value: !Sub ${EnvironmentName}-wwii-openserp,${EnvironmentName}-wwii-openserp-worker
+          - Name: PHASE3_FAMILY
+            Value: !Sub ${EnvironmentName}-wwii-phase3-enrich
+          - Name: TRIVY_VERSION
+            Value: !Ref TrivyVersion
+          - Name: TRIVY_SHA256
+            Value: !Ref TrivySha256
+      VpcConfig:
+        VpcId: !Ref VpcId
+        Subnets: [!Ref PrivateSubnet1Id, !Ref PrivateSubnet2Id]
+        SecurityGroupIds: [!Ref UpdaterSG]
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref UpdaterLogGroup
+
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start-openserp-updater
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: codebuild:StartBuild
+                Resource: !GetAtt UpdaterProject.Arn
+
+  UpdaterSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${EnvironmentName}-wwii-openserp-updater
+      Description: Run the OpenSERP updater daily (nothing new to build = a few minutes)
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: openserp-updater
+          Arn: !GetAtt UpdaterProject.Arn
+          RoleArn: !GetAtt ScheduleRole.Arn
+
+  # The run alerts its own failures (update.py). These alarms catch what it cannot say itself:
+  # a build that fails before or outside update.py, times out, or does not run at all.
+  UpdaterFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${EnvironmentName}-wwii-openserp-updater-failed
+      AlarmDescription: >-
+        The OpenSERP updater build failed (dev keeps its current OpenSERP). Open the build log in
+        CodeBuild (project <env>-wwii-openserp-updater); update.py's own alert, if any, says why.
+      Namespace: AWS/CodeBuild
+      MetricName: FailedBuilds
+      Dimensions:
+        - Name: ProjectName
+          Value: !Ref UpdaterProject
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-alarms
+
+  UpdaterNotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${EnvironmentName}-wwii-openserp-updater-not-succeeding
+      AlarmDescription: >-
+        No successful OpenSERP updater build for 2 days (it runs daily): OpenSERP is no longer
+        being kept current. Check the schedule rule <env>-wwii-openserp-updater and the last
+        builds of the CodeBuild project.
+      Namespace: AWS/CodeBuild
+      MetricName: SucceededBuilds
+      Dimensions:
+        - Name: ProjectName
+          Value: !Ref UpdaterProject
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-alarms
+
+Outputs:
+  UpdaterProjectName:
+    Value: !Ref UpdaterProject
+  DeployKeySecretArn:
+    Value: !Ref DeployKeySecret
