@@ -332,9 +332,20 @@ def aws(*args: str) -> Dict:
         m = re.search(r"\(([A-Za-z]+(?:Exception|Error|Fault)?)\)", out.stderr)
         code = m.group(1) if m else "Unknown"
         raise AwsError(
-            f"aws {' '.join(args[:2])} failed: {out.stderr.strip()[-400:]}", code
+            f"aws {' '.join(args[:2])} failed: {_clip(out.stderr.strip())}", code
         )
     return json.loads(out.stdout) if out.stdout.strip() else {}
+
+
+def _clip(text: str, limit: int = 400) -> str:
+    """``text`` cut to ``limit`` chars keeping its START (the error code and who was denied what)
+    and its END (why): the middle is elided. A tail-only cut lost "AccessDenied ... not
+    authorized to perform ecr:DescribeImages" (2026-12-13)."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    half = (limit - 5) // 2
+    return f"{text[:half]} ... {text[-half:]}"
 
 
 def env(name: str) -> str:
@@ -1139,8 +1150,16 @@ def main() -> int:
     return 1 if failures else 0
 
 
+_SAID: set = set()  # the failures already alerted in this run
+
+
 def _say_failure(what: str, action: str) -> int:
     log("failed", what=what[:200].replace(" ", "_").replace("\n", "_"))
+    if what in _SAID:
+        # the same cause failing a second step: one alert per cause per run
+        log("failed_again", note="already alerted in this run")
+        return 1
+    _SAID.add(what)
     try:
         alert("OpenSERP updater failed", f"{what}\nAction: {action}.")
     except (

@@ -267,6 +267,20 @@ Resources:
             Condition:
               StringEquals:
                 aws:PrincipalAccount: !Ref AWS::AccountId
+          # The OpenSERP updater (CodeBuild, openserp_updater.yaml, dev only) reads, tags and pushes
+          # the OpenSERP image: its role only, that repository only (a no-op where it is absent)
+          - Effect: Allow
+            Principal: '*'
+            Action:
+              - ecr:DescribeImages
+              - ecr:InitiateLayerUpload
+              - ecr:UploadLayerPart
+              - ecr:CompleteLayerUpload
+              - ecr:PutImage
+            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/wwii-openserp
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-openserp-updater
 
   EcrDkrEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -294,6 +308,20 @@ Resources:
             Condition:
               StringEquals:
                 aws:PrincipalAccount: !Ref AWS::AccountId
+          # The OpenSERP updater (CodeBuild, openserp_updater.yaml, dev only) reads, tags and pushes
+          # the OpenSERP image: its role only, that repository only (a no-op where it is absent)
+          - Effect: Allow
+            Principal: '*'
+            Action:
+              - ecr:DescribeImages
+              - ecr:InitiateLayerUpload
+              - ecr:UploadLayerPart
+              - ecr:CompleteLayerUpload
+              - ecr:PutImage
+            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/wwii-openserp
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-openserp-updater
 
   LogsEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -333,6 +361,15 @@ Resources:
               - secretsmanager:DescribeSecret
             Resource:
               - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/*
+          # The OpenSERP updater's fork deploy key: its role only, its own secret prefix only
+          - Effect: Allow
+            Principal: '*'
+            Action: secretsmanager:GetSecretValue
+            Resource:
+              - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-openserp-updater/*
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-openserp-updater
 
   # SSM Parameters for dynamic networking stack
   SSMVpcId:

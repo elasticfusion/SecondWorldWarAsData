@@ -722,3 +722,60 @@ def test_the_build_can_reach_the_vpc_interface_endpoints():
     }
     network = _template("network.yaml")
     assert network["Outputs"]["VpcEndpointSGId"]["Value"] == {"Ref": "VpcEndpointSG"}
+
+
+def test_one_cause_failing_both_steps_alerts_once(monkeypatch):
+    """build_if_new and ensure_dev_runs_latest both read the repository: one denied call failed
+    both and sent the same alert twice (2026-12-13)."""
+    sent = []
+    monkeypatch.setattr(up, "_SAID", set())
+    monkeypatch.setattr(up, "alert", lambda subject, body: sent.append(body))
+    monkeypatch.setattr(up, "log", lambda *a, **k: None)
+    assert up._say_failure("aws ecr describe-images failed: denied", "check") == 1
+    assert up._say_failure("aws ecr describe-images failed: denied", "check") == 1
+    assert up._say_failure("another cause", "check") == 1
+    assert len(sent) == 2  # still counted as failures, alerted once per cause
+
+
+def test_a_long_cli_error_keeps_its_start_and_its_end():
+    head = "An error occurred (AccessDeniedException) when calling the DescribeImages operation:"
+    tail = "because no VPC endpoint policy allows the ecr:DescribeImages action."
+    text = head + " " + "x" * 900 + " " + tail
+    out = up._clip(text)
+    assert len(out) <= 400
+    assert out.startswith("An error occurred (AccessDeniedException)")
+    assert out.endswith("ecr:DescribeImages action.")
+    assert up._clip("short\n error") == "short error"
+
+
+def test_the_endpoints_let_the_updater_role_use_its_repository_and_secret():
+    """The VPC's interface endpoints have their own policies (pull-only ECR, pipeline-only
+    secrets): the updater's push/describe and its deploy-key read must be allowed there too, for
+    its role only (2026-12-13: 'no VPC endpoint policy allows the ecr:DescribeImages action').
+    """
+    res = _template("network.yaml")["Resources"]
+    role = "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-openserp-updater"
+    statements = _template("openserp_updater.yaml")["Resources"]["UpdaterRole"][
+        "Properties"
+    ]["Policies"][0]["PolicyDocument"]["Statement"]
+    needed = set(
+        next(st for st in statements if st.get("Sid") == "EcrOpenSerpRepo")["Action"]
+    )
+    for name in ("EcrApiEndpoint", "EcrDkrEndpoint"):
+        stmts = res[name]["Properties"]["PolicyDocument"]["Statement"]
+        allowed = set()
+        for st in stmts:
+            acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+            allowed |= set(acts)
+        assert needed <= allowed, (name, needed - allowed)
+        mine = [st for st in stmts if "aws:PrincipalArn" in str(st.get("Condition"))]
+        assert len(mine) == 1
+        assert mine[0]["Condition"]["StringEquals"]["aws:PrincipalArn"] == {"Sub": role}
+        assert "repository/wwii-openserp" in mine[0]["Resource"]["Sub"]
+    sm = res["SecretsManagerEndpoint"]["Properties"]["PolicyDocument"]["Statement"]
+    mine = [st for st in sm if "aws:PrincipalArn" in str(st.get("Condition"))]
+    assert len(mine) == 1 and mine[0]["Action"] == "secretsmanager:GetSecretValue"
+    assert mine[0]["Resource"][0]["Sub"].endswith(
+        ":secret:${EnvironmentName}-wwii-openserp-updater/*"
+    )
+    assert mine[0]["Condition"]["StringEquals"]["aws:PrincipalArn"] == {"Sub": role}
