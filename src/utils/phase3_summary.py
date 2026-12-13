@@ -42,6 +42,7 @@ SEARCH_KEYS = (
     "goto_second_pass_resolved",
     "goto_still_not_ready",
     "breaker_opened",
+    "engine_cooldown_waits",
     "pages_grade_1",
     "pages_grade_2",
     "pages_grade_3",
@@ -177,6 +178,7 @@ def search_line(search: Optional[Dict[str, Any]]) -> str:
     for key, text in (
         ("queries_timeout", "{} OpenSERP timeouts"),
         ("breaker_opened", "{} breaker opens"),
+        ("engine_cooldown_waits", "{} waits for blocked engines to recover"),
         ("queries_deferred", "{} queries deferred"),
         ("entities_deferred", "{} entities deferred"),
         ("entities_unavailable", "{} entities left unsearched (OpenSERP unavailable)"),

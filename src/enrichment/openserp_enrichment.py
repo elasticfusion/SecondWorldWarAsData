@@ -242,6 +242,8 @@ _METRIC_KEYS = (
     "records_unreadable",
     # D37-1: finds whose page leads to a reachable document (PDF / EPUB)
     "documents_found",
+    # a step start that found every engine's breaker open and waited for its recovery
+    "engine_cooldown_waits",
 )
 _metrics: Dict[str, int] = {k: 0 for k in _METRIC_KEYS}
 
@@ -304,6 +306,7 @@ def reset_metrics() -> None:
     with _metrics_lock:
         _metrics.clear()
         _metrics.update({k: 0 for k in _METRIC_KEYS})
+        _engine_cooldown_waits_taken[0] = 0
     reset_known()  # a new run asks the registry and the queue afresh
     search_answer.reset()  # and has no degraded streak
 
@@ -513,11 +516,33 @@ def _openserp_reachable(openserp_url: str) -> bool:
     so an unreachable OpenSERP fails in one short attempt instead of 3 retries + backoff per
     call — important because this is probed once per entity step (local/dev runs with OpenSERP
     down otherwise spent ~30s retrying)."""
+    return _openserp_health(openserp_url) == "healthy"
+
+
+def _openserp_health(openserp_url: str) -> str:
+    """One fast ``/health`` probe: "healthy" (200), "cooling" (OpenSERP answers 503 only because
+    every initialized engine's breaker is open, see ``_engines_cooling``) or "down" (anything
+    else). Redirects are refused: ``/health`` never redirects. Never raises."""
     try:
-        resp = requests.get(f"{openserp_url}/health", timeout=3)
-        return resp.status_code == 200
-    except Exception:
+        resp = requests.get(f"{openserp_url}/health", timeout=3, allow_redirects=False)
+        if resp.status_code == 200:
+            return "healthy"
+        if resp.status_code == 503 and _all_breakers_open(resp.json()):
+            return "cooling"
+    except Exception:  # noqa: BLE001 - no usable answer: down
+        pass
+    return "down"
+
+
+def _all_breakers_open(body: Any) -> bool:
+    """True when the ``/health`` body lists at least one initialized engine and every initialized
+    one is ``circuit_open`` (an engine that never initialized cannot recover by waiting, but it
+    does not make the others' cool-down a dead service)."""
+    engines = body.get("engines") if isinstance(body, dict) else None
+    if not isinstance(engines, list):
         return False
+    live = [e for e in engines if isinstance(e, dict) and e.get("initialized", True)]
+    return bool(live) and all(e.get("status") == "circuit_open" for e in live)
 
 
 def _drop_flagged(results: List[Dict]) -> List[Dict]:
@@ -3399,17 +3424,89 @@ def _verify_failed(entity: str, name: Any, error: Exception) -> None:
     )
 
 
+_ENGINE_COOLDOWN_WAIT_S_DEFAULT = 120  # > OpenSERP's per-engine RecoveryTimeout (60 s)
+
+
+def _engine_cooldown_wait_seconds() -> float:
+    """``openserp.engine_cooldown_wait_seconds`` (1-900, default 120): how long a step waits when
+    OpenSERP answers but every engine's breaker is open, before it searches anyway."""
+    return float(
+        _config_int(
+            _openserp_cfg(),
+            "engine_cooldown_wait_seconds",
+            _ENGINE_COOLDOWN_WAIT_S_DEFAULT,
+            hi=900,
+        )
+    )
+
+
+def _engines_cooling(openserp_url: str) -> bool:
+    """True when OpenSERP itself answers but ``/health`` is 503 only because every engine's
+    breaker is open. OpenSERP moves an open breaker to half-open only when a REQUEST arrives
+    after its recovery timeout, and ``/health`` merely reads the state, so with no searches going
+    out it says "unhealthy" for ever (2026-12-13: a 2 h 49 m run stopped this way, 3 min after
+    the breakers were due to retry). Never raises."""
+    return _openserp_health(openserp_url) == "cooling"
+
+
+_ENGINE_COOLDOWN_WAITS_MAX = (
+    3  # per process: more means a lasting block, stop as before
+)
+_engine_cooldown_waits_taken = [0]
+
+
+def _take_cooldown_wait() -> bool:
+    """Claim one of this process's cool-down waits (False when all are used). Thread-safe."""
+    with _metrics_lock:
+        if _engine_cooldown_waits_taken[0] >= _ENGINE_COOLDOWN_WAITS_MAX:
+            return False
+        _engine_cooldown_waits_taken[0] += 1
+        return True
+
+
 def _reset_and_check_reachable(openserp_url: str) -> bool:
     """Shared driver prelude: reset the circuit breaker (don't inherit a prior book/run's state) and
-    check OpenSERP reachability. Returns True to proceed, False (with a loud warning) to skip. Every
-    enrich_*_with_openserp driver opens with this identical guard."""
+    check OpenSERP reachability. Returns True to proceed; stops the run when OpenSERP is down. An
+    OpenSERP whose engines are only cooling down (``_engines_cooling``) is waited on once and the
+    step goes on: its first search re-arms the engines, and if they still fail the mid-run check
+    (``_breaker_record_failure``) stops the run as before. Every enrich_*_with_openserp driver
+    opens with this identical guard."""
+    import time
+
     reset_circuit()  # H3: don't inherit breaker state from a prior book/run
-    if not _openserp_reachable(
-        openserp_client.current_url(openserp_url)
-    ) and not openserp_client.rediscover(openserp_url):
-        _stop_openserp_down(
-            f"health check failed at {openserp_client.current_url(openserp_url)}"
+    url = openserp_client.current_url(openserp_url)
+    if _openserp_reachable(url) or openserp_client.rediscover(openserp_url):
+        return True
+    url = openserp_client.current_url(openserp_url)
+    state = _openserp_health(url)  # again: it may have recovered since the first probe
+    if state == "healthy":
+        return True
+    if state == "cooling" and _take_cooldown_wait():
+        wait = _engine_cooldown_wait_seconds()
+        observe_warn_counted(
+            "openserp",
+            "engines_cooling",
+            key=("engines_cooling",),
+            note="OpenSERP answers but every engine's breaker is open (a recent block); waiting "
+            "for its recovery, then searching on. If searches keep failing the run stops and the "
+            f"book is deferred; at most {_ENGINE_COOLDOWN_WAITS_MAX} waits per run. Many of "
+            "these: the search engines are blocking the NAT's IP",
+            wait_s=int(wait),
+            wait_n=_engine_cooldown_waits_taken[0],
         )
+        _metric("engine_cooldown_waits")
+        time.sleep(
+            wait
+        )  # a SIGTERM's handler still runs (and stops the run) during the sleep
+        return True
+    _stop_openserp_down(
+        f"health check failed at {url}"
+        + (
+            " (engines still blocked after the cool-down waits)"
+            if state == "cooling"
+            else ""
+        )
+    )
     return True
 
 

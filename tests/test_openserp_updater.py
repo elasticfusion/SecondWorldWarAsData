@@ -698,3 +698,27 @@ def test_the_deploy_packages_the_updaters_source():
         "Properties"
     ]
     assert project["Source"]["Location"]["Sub"].endswith("openserp-updater/source.zip")
+
+
+def test_the_build_can_reach_the_vpc_interface_endpoints():
+    """The VPC's interface endpoints (private DNS) admit 443 only from listed SGs; the updater's
+    SG must be one, or its log delivery, ECR login and secret read hang in PRE_BUILD
+    (2026-12-13)."""
+    updater = _template("openserp_updater.yaml")
+    ingress = updater["Resources"]["UpdaterEndpointIngress"]
+    assert ingress["Type"] == "AWS::EC2::SecurityGroupIngress"
+    props = ingress["Properties"]
+    assert props["GroupId"] == {"Ref": "VpcEndpointSGId"}
+    assert props["SourceSecurityGroupId"] == {"Ref": "UpdaterSG"}
+    assert (props["IpProtocol"], props["FromPort"], props["ToPort"]) == (
+        "tcp",
+        443,
+        443,
+    )
+    assert "VpcEndpointSGId" in updater["Parameters"]
+    wired = _template("main.yaml")["Resources"]["OpenSerpUpdaterStack"]["Properties"]
+    assert wired["Parameters"]["VpcEndpointSGId"] == {
+        "GetAtt": "NetworkStack.Outputs.VpcEndpointSGId"
+    }
+    network = _template("network.yaml")
+    assert network["Outputs"]["VpcEndpointSGId"]["Value"] == {"Ref": "VpcEndpointSG"}

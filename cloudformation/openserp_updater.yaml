@@ -15,6 +15,9 @@ Parameters:
     Type: String
   PrivateSubnet2Id:
     Type: String
+  VpcEndpointSGId:
+    Type: String
+    Description: SG of the interface VPC endpoints (logs, ECR, Secrets Manager); the build reaches them over 443
   TemplateBucket:
     Type: String
     Description: Bucket holding openserp-updater/source.zip (uploaded by deploy_all.sh)
@@ -70,6 +73,19 @@ Resources:
           ToPort: 53
           CidrIp: 0.0.0.0/0
           Description: DNS over TCP (large answers)
+
+  # The VPC's interface endpoints (private DNS: logs, ECR, Secrets Manager) admit 443 only from
+  # the SGs listed on them; without this the build's own log delivery, ECR login and secret read
+  # hang silently in PRE_BUILD (2026-12-13). Owned here, so it goes with this dev-only stack.
+  UpdaterEndpointIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref VpcEndpointSGId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref UpdaterSG
+      Description: OpenSERP updater build (UpdaterSG) reaches the endpoints (logs, ECR, Secrets Manager)
 
   # The fork's deploy key (write access to elasticfusion/openserp only). CloudFormation creates
   # the secret; the operator puts the private key once (aws secretsmanager put-secret-value).

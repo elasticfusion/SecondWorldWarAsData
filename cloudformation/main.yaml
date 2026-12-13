@@ -162,6 +162,7 @@ Resources:
         VpcId: !GetAtt NetworkStack.Outputs.VpcId
         PrivateSubnet1Id: !GetAtt NetworkStack.Outputs.PrivateSubnet1Id
         PrivateSubnet2Id: !GetAtt NetworkStack.Outputs.PrivateSubnet2Id
+        VpcEndpointSGId: !GetAtt NetworkStack.Outputs.VpcEndpointSGId
         TemplateBucket: !Ref TemplateBucket
 
   # M4.3 concurrency dispatcher (SFN Map). Deployed but NOT invoked while the

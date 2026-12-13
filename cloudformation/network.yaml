@@ -220,6 +220,9 @@ Resources:
     Properties:
       GroupDescription: HTTPS (443) to the interface VPC endpoints from pipeline tasks
       VpcId: !Ref VPC
+      # Other stacks attach STANDALONE ingress rules to this SG (openserp_updater.yaml:
+      # UpdaterEndpointIngress). Editing this inline list can make CloudFormation revoke them;
+      # after any change here, check the updater build still gets past PRE_BUILD.
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 443
@@ -390,5 +393,7 @@ Outputs:
     Value: !Ref LambdaSG
   OpenSerpSGId:
     Value: !Ref OpenSerpSG
+  VpcEndpointSGId:
+    Value: !Ref VpcEndpointSG
   PrivateRouteTableId:
     Value: !Ref PrivateRouteTable
