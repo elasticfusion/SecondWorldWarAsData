@@ -147,3 +147,4 @@ src/ingestion/book_figures.py	shutil.copy2(local / REPORT_NAME, out / REPORT_NAM
 src/utils/fetch_provenance.py	f.write(json.dumps(record) + "\n")	append-only local fetch-provenance JSONL ledger (provenance log, not an entity record)
 src/utils/id_aliases.py	f.write(json.dumps(row) + "\n")	append-only local id-alias pointer JSONL (alias index, not an entity record)
 ecs_entrypoint.py	tmp.write_text(detail, encoding="utf-8")	the in-run funds-stop flag file (one status line for the phase subprocess, /tmp; not an entity record)
+src/utils/stop_cause.py	Path(path).write_text(	the stop-detail sidecar (cause + detail of a phase stop for the ECS wrapper, /tmp/pipeline; not an entity record)

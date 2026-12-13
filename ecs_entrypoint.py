@@ -433,6 +433,8 @@ def _sync_attempt(attempt: int) -> bool:
 _child: Dict[str, Any] = {}
 CHILD_STOP_WAIT_S = 5.0  # of ECS's 30 s window: the sync and the alert need the rest
 _APP_DIR = "/app"  # the phase process's working directory
+# why the phase process stopped, written by it (stop_cause.record_stop); outside output/, never synced
+_STOP_DETAIL = WORKDIR / ".stop_detail.json"
 _sigterm_running = threading.Event()
 
 
@@ -445,6 +447,10 @@ def _run_child(cmd: list, env: dict) -> "subprocess.CompletedProcess":
     ON the main thread, and a main thread inside ``proc.wait()`` holds Popen's wait lock, so the
     handler could never see the child exit (it always fell through to SIGKILL after the full
     wait). The main thread only waits on an Event, which the handler can wait on too."""
+    from src.utils import stop_cause
+
+    _STOP_DETAIL.unlink(missing_ok=True)  # only this run's stop may be read back
+    env = {**env, stop_cause.STOP_DETAIL_ENV: str(_STOP_DETAIL)}
     proc = subprocess.Popen(
         cmd, cwd=_APP_DIR, env=env
     )  # nosec B603 - fixed argv, no shell
@@ -5137,7 +5143,7 @@ def _queue_followup(cause: str, reason: str) -> str:
         cause=deferred,
         reason=reason,
     )
-    return _deferred_next_step(book, cause, deferred)
+    return _deferred_next_step(book, cause, deferred, reason)
 
 
 def _next_step_without_queue(book: str) -> str:
@@ -5176,7 +5182,7 @@ def _phase2_still_queued(book: str) -> bool:
     return bool((item.get("Item") or {}).get("keys"))
 
 
-def _deferred_next_step(book: str, cause: str, deferred: str) -> str:
+def _deferred_next_step(book: str, cause: str, deferred: str, reason: str = "") -> str:
     """The alert's next step for a deferred (or, after repeats, held) Phase 3 book."""
     from src.utils import pending_queue
 
@@ -5185,6 +5191,15 @@ def _deferred_next_step(book: str, cause: str, deferred: str) -> str:
             f"It stopped for {cause} too many times since the last resume, so it is held: "
             "after the fix "
             f"run `{pending_queue.RESUME_COMMAND} {book}`"
+        )
+    if cause in pending_queue.AUTO_RESUME and pending_queue.is_search_block(
+        cause, reason
+    ):
+        hours = pending_queue.search_block_retry_hours()
+        return (
+            f"OpenSERP's search engines stopped answering (see /ecs/<env>-wwii-openserp for "
+            f"CAPTCHA / blocked); the book is deferred and retried in {hours:g} h, nothing to "
+            "re-trigger. Repeats: slow the searches (openserp.rate_limit_seconds) or add egress"
         )
     if cause in pending_queue.AUTO_RESUME:
         return (
@@ -5226,6 +5241,10 @@ def _defer_on_stop_cause(returncode: int) -> str:
     if not cause:
         return ""
     reason = f"the phase exited {returncode} ({cause})"
+    stop = stop_cause.read_stop(_STOP_DETAIL)
+    if stop.get("cause") == cause and stop.get("detail"):
+        # e.g. "openserp: 5 consecutive failed searches ...": the queue waits longer for it
+        reason = " ".join(stop["detail"].split())[:200]
     if returncode == stop_cause.EXIT_DATA_CORRUPT:
         reason = _alert_data_corruption()
     return _queue_followup(cause, reason)

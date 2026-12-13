@@ -10,8 +10,11 @@ here by ``run_main``). 3/4 are run_scope_guard's and 75 is Phase 2's batch hand-
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Callable, Optional
+import os
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +67,49 @@ def is_data_corruption(error: BaseException) -> bool:
     return False
 
 
+# Where a stopped phase says WHY (cause + detail) for the ECS wrapper, which sees only the exit code:
+# set by the wrapper for each phase process (ecs_entrypoint._run_child), which clears it first
+STOP_DETAIL_ENV = "STOP_DETAIL_PATH"
+
+
+def record_stop(cause: str, detail: str) -> None:
+    """Write this stop's cause and detail where the wrapper reads them (``STOP_DETAIL_PATH``), so
+    its deferral and alert can name the service that stopped the run (an OpenSERP outage is a
+    ``connectivity`` stop like a Grok outage, but waits longer and is fixed elsewhere). Not a
+    record: a small sidecar the wrapper deletes before each run. Never raises."""
+    path = os.environ.get(STOP_DETAIL_ENV)
+    if not path:
+        return
+    try:
+        Path(path).write_text(
+            json.dumps({"cause": cause, "detail": str(detail)[:300]}), encoding="utf-8"
+        )
+    except OSError as e:
+        logger.warning(
+            "stop detail not written (%s): the alert names only the cause", e
+        )
+
+
+def is_search_block(detail: str) -> bool:
+    """A connectivity stop caused by OpenSERP (its search engines blocked the task's egress, or
+    the service is down: ``grok_models.ServiceUnreachable`` from ``where="openserp"``), not by
+    Grok. It waits longer before the book is retried (``pending_queue``)."""
+    return str(detail).strip().lower().startswith("openserp")
+
+
+def read_stop(path: Path) -> Dict[str, str]:
+    """The stop's {cause, detail} written by ``record_stop`` ({} when none or unreadable)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return (
+        {k: str(data.get(k, "")) for k in ("cause", "detail")}
+        if isinstance(data, dict)
+        else {}
+    )
+
+
 def run_main(main: Callable[[], Any]) -> Any:
     """Run a phase script's ``main`` and turn a Grok stop into its exit code. Other exits and
     exceptions are unchanged (a model that is gone still stops the run with an error).
@@ -80,6 +126,7 @@ def run_main(main: Callable[[], Any]) -> Any:
     try:
         return main()
     except WikimediaBlocked as e:
+        record_stop("wikimedia_blocked", str(e))
         # owner TODO Q18: a Wikimedia 403 stops the run and a PERSON finds out why; held for the
         # operator (like a config stop), never resumed on its own into the same 403.
         # escalate=False: wikimedia.blocked already alerted with the host, User-Agent and checks
@@ -95,6 +142,7 @@ def run_main(main: Callable[[], Any]) -> Any:
         )
         return EXIT_CONFIG
     except GrokGateMisconfigured as e:
+        record_stop("config", str(e))
         # escalate=False: credit_gate's no_budget/bad_budget alert and the run's failure notice
         # already say it
         observe_error(
@@ -108,6 +156,7 @@ def run_main(main: Callable[[], Any]) -> Any:
         )
         return EXIT_CONFIG
     except GrokFundsExhausted as e:
+        record_stop("funding", str(e))
         # escalate=False: the exit code makes ecs_entrypoint._notify_failure publish the run's
         # "<phase> FAILED" alert, which names the funding stop and what to do
         observe_error(
@@ -121,6 +170,7 @@ def run_main(main: Callable[[], Any]) -> Any:
         )
         return EXIT_FUNDING
     except GrokUnreachable as e:
+        record_stop("connectivity", str(e))
         # escalate=False: same run-failure alert as the funding stop above
         observe_error(
             "phase",
@@ -128,8 +178,14 @@ def run_main(main: Callable[[], Any]) -> Any:
             escalate=False,
             cause="connectivity",
             detail=str(e)[:200],
-            note="Grok (api.x.ai) was unreachable: check the task's network (NAT) and "
-            "https://status.x.ai; the book is deferred and resumes on its own",
+            note=(
+                "OpenSERP stopped answering (its search engines block the NAT's IP, or the "
+                "service is down): check /ecs/<env>-wwii-openserp for CAPTCHA / blocked; the "
+                "book is deferred and retried after queue.search_block_retry_hours"
+                if is_search_block(str(e))
+                else "Grok (api.x.ai) was unreachable: check the task's network (NAT) and "
+                "https://status.x.ai; the book is deferred and resumes on its own"
+            ),
         )
         return EXIT_CONNECTIVITY
 

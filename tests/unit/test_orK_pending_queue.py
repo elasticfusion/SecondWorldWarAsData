@@ -135,7 +135,7 @@ def test_unreadable_config_is_a_counted_warn(warns, monkeypatch):
 
     monkeypatch.setattr(cfgmod, "load_config", boom)
     assert pq.source_outage_retry_hours() == 24.0
-    assert warns[0][0][:2] == ("queue", "source_outage_config_unreadable")
+    assert warns[0][0][:2] == ("queue", "source_outage_retry_hours_config_unreadable")
 
 
 def test_remind_held_failure_is_a_counted_actionable_warn(warns, monkeypatch):

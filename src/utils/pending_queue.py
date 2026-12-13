@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.ddb_scan import scan_prefix
 from src.utils.record_lock import condition_failed as _condition_failed
@@ -64,6 +64,7 @@ WAIT_ONE_BOOK = ("source_outage",)  # this book only, retried after a wait, neve
 HELD = MANUAL_RESUME + RELEASE_HOLD
 CAUSES = AUTO_RESUME + HELD + WAIT_ONE_BOOK
 DEFAULT_SOURCE_OUTAGE_RETRY_HOURS = 24
+DEFAULT_SEARCH_BLOCK_RETRY_HOURS = 6
 # connectivity / funding stops since the last resume before a book is held for the operator
 DEFAULT_MAX_CONNECTIVITY_DEFERRALS = 24  # ~a day of hourly retries
 DEFAULT_MAX_FUNDING_DEFERRALS = 72  # ~3 days waiting for a top-up
@@ -129,15 +130,29 @@ def _run_order(cause: Any, at: int) -> int:
     return at if cause in AUTO_RESUME else 0
 
 
+def _newer_auto(newest: Dict[str, int], cause: Any, at: int, reason: Any) -> bool:
+    """Update ``newest`` ("auto": the newest automatic deferral, "block": the newest search
+    block) with one row; True when it is the newest automatic deferral so far."""
+    if is_search_block(cause, reason) and at > newest["block"]:
+        newest["block"] = at
+    if cause in AUTO_RESUME and at > newest["auto"]:
+        newest["auto"] = at
+        return True
+    return False
+
+
 def _split_rows(
     table: Any, kind: str, now: float = 0.0, wait_s: float = 0.0
-) -> Tuple[List[str], List[str], int, str]:
-    """(runnable, held, newest auto-deferral time, its cause) over every row of ``kind``. A book
-    waiting out its own ``source_outage`` (younger than ``wait_s``) is neither."""
+) -> Tuple[List[str], List[str], int, str, int]:
+    """(runnable, held, newest auto-deferral time, its cause, newest search-block deferral time)
+    over every row of ``kind``. A book waiting out its own ``source_outage`` (younger than
+    ``wait_s``) is neither. The search block is tracked apart: a later Grok stop of another book
+    must not cut the block's longer wait short."""
     prefix = _prefix(kind)
     runnable: List[Tuple[int, str]] = []
     held: List[str] = []
-    newest_auto, auto_cause = 0, ""
+    newest = {"auto": 0, "block": 0}
+    auto_cause = ""
     for item in _rows(table, kind):
         book = str(item["cache_key"])[len(prefix) :]
         cause = item.get("defer_cause")
@@ -147,12 +162,18 @@ def _split_rows(
         if cause in HELD:
             held.extend(_operator_held(book, cause))
             continue
-        if cause in AUTO_RESUME and at > newest_auto:
-            newest_auto, auto_cause = at, cause
+        if _newer_auto(newest, cause, at, item.get("defer_reason")):
+            auto_cause = str(cause)
         # never-deferred books first, then the OLDEST deferral: a book that keeps renewing the
         # cluster-wide hold goes last instead of starving the others (it was alphabetical)
         runnable.append((_run_order(cause, at), book))
-    return [b for _, b in sorted(runnable)], sorted(held), newest_auto, auto_cause
+    return (
+        [b for _, b in sorted(runnable)],
+        sorted(held),
+        newest["auto"],
+        auto_cause,
+        newest["block"],
+    )
 
 
 def runnable_books(
@@ -165,7 +186,7 @@ def runnable_books(
     the operator. A ``funding``/``connectivity`` deferral is cluster-wide: while the newest one is
     younger than ``retry_minutes`` nothing is runnable; after that every book is."""
     now = time.time() if now is None else now
-    runnable, held, newest_auto, auto_cause = _split_rows(
+    runnable, held, newest_auto, auto_cause, newest_block = _split_rows(
         table, kind, now, source_outage_retry_hours() * 3600
     )
     if held:
@@ -179,6 +200,11 @@ def runnable_books(
         )
         remind_held(table, kind, held, now)
     wait = int(retry_minutes * 60 - (now - newest_auto)) if newest_auto else 0
+    if newest_block:
+        # the engines blocked the NAT's IP: an hourly retry walks straight back into the block
+        block_wait = int(search_block_retry_hours() * 3600 - (now - newest_block))
+        if block_wait > wait:
+            wait, auto_cause = block_wait, "connectivity (search engines blocked)"
     if wait > 0 and runnable:
         observe(
             "queue",
@@ -706,6 +732,31 @@ def defer_retry_minutes(config: Optional[dict] = None) -> int:
 def source_outage_retry_hours(config: Optional[dict] = None) -> float:
     """``queue.source_outage_retry_hours`` (default 24): how long a book waits after its sources
     (NARA, archive.org, Gutenberg) did not answer."""
+    return _queue_hours(
+        config, "source_outage_retry_hours", DEFAULT_SOURCE_OUTAGE_RETRY_HOURS
+    )
+
+
+def search_block_retry_hours(config: Optional[dict] = None) -> float:
+    """``queue.search_block_retry_hours`` (default 6): how long every book waits after a Phase 3
+    run stopped because OpenSERP's search engines blocked the NAT's IP (2026-12-13: Google
+    CAPTCHA and Ecosia "blocked" after ~80 min of searching; the hourly retry walked straight back
+    into the block, paying the map step's Grok calls again each time)."""
+    return _queue_hours(
+        config, "search_block_retry_hours", DEFAULT_SEARCH_BLOCK_RETRY_HOURS
+    )
+
+
+def is_search_block(cause: Any, reason: Any) -> bool:
+    """A connectivity deferral whose reason names OpenSERP (``stop_cause.is_search_block``)."""
+    from src.utils.stop_cause import is_search_block as _blocked
+
+    return cause == "connectivity" and _blocked(str(reason or ""))
+
+
+def _queue_hours(config: Optional[dict], key: str, default: float) -> float:
+    """``queue.<key>`` as a positive, finite number of hours; anything else is said and
+    ``default`` used."""
     if config is None:
         try:
             from src.utils.config import load_config
@@ -714,15 +765,14 @@ def source_outage_retry_hours(config: Optional[dict] = None) -> float:
         except Exception as e:  # noqa: BLE001 - the default, loudly
             observe_warn_counted(
                 "queue",
-                "source_outage_config_unreadable",
+                f"{key}_config_unreadable",
                 key=(type(e).__name__,),
                 err=type(e).__name__,
-                note=f"the config could not be loaded ({_err_text(e)}), so queue.source_outage_retry_hours "
-                f"uses its default {DEFAULT_SOURCE_OUTAGE_RETRY_HOURS}h. Fix config.yaml / its "
-                "loader",
+                note=f"the config could not be loaded ({_err_text(e)}), so queue.{key} uses its "
+                f"default {default}h. Fix config.yaml / its loader",
             )
             config = {}
-    raw = ((config or {}).get("queue") or {}).get("source_outage_retry_hours", 24)
+    raw = ((config or {}).get("queue") or {}).get(key, default)
     try:
         hours = float(raw)
     except (TypeError, ValueError):
@@ -730,13 +780,13 @@ def source_outage_retry_hours(config: Optional[dict] = None) -> float:
     if not hours > 0 or hours == float("inf"):  # also nan / inf / zero / negative
         observe_warn_counted(
             "queue",
-            "bad_source_outage_retry_hours",
+            f"bad_{key}",
             key=(str(raw),),
             value=str(raw)[:50],
-            note=f"queue.source_outage_retry_hours={raw!r} is not a positive finite number of "
-            f"hours; using the default {DEFAULT_SOURCE_OUTAGE_RETRY_HOURS}h. Fix it in config.yaml",
+            note=f"queue.{key}={raw!r} is not a positive finite number of hours; using the "
+            f"default {default}h. Fix it in config.yaml",
         )
-        return float(DEFAULT_SOURCE_OUTAGE_RETRY_HOURS)
+        return float(default)
     return hours
 
 

@@ -2848,6 +2848,11 @@ Resources:
               Value: 'true'
             - Name: OPENSERP_BAIDU_DISABLED
               Value: 'true'
+            # OpenSERP's own /goto resolving asks Google at once and only gets the "please wait"
+            # page; the pipeline's second pass resolves the links later (search_redirect). Off:
+            # a third fewer Google requests from the NAT (2026-12-13)
+            - Name: OPENSERP_GOOGLE_RESOLVE_URLS
+              Value: 'false'
           PortMappings:
             - ContainerPort: 7001
               Protocol: tcp
@@ -2860,7 +2865,11 @@ Resources:
           HealthCheck:
             Command:
               - CMD-SHELL
-              - wget -q -O /dev/null http://localhost:7001/health || exit 1
+              # /ready: the process is up (not draining). Never /health: v0.8.22 reports it
+              # unhealthy when every engine's breaker is open (the engines block the NAT's IP),
+              # and a replaced task leaves through the same IP - ECS churned it 3 times on
+              # 2026-12-13. The pipeline reads /health itself and stops the phase (resumable).
+              - wget -q -O /dev/null http://localhost:7001/ready || exit 1
             Interval: 30
             Timeout: 5
             Retries: 3
@@ -2937,13 +2946,22 @@ Resources:
               Value: 'true'
             - Name: OPENSERP_BAIDU_DISABLED
               Value: 'true'
+            # OpenSERP's own /goto resolving asks Google at once and only gets the "please wait"
+            # page; the pipeline's second pass resolves the links later (search_redirect). Off:
+            # a third fewer Google requests from the NAT (2026-12-13)
+            - Name: OPENSERP_GOOGLE_RESOLVE_URLS
+              Value: 'false'
           PortMappings:
             - ContainerPort: 7001
               Protocol: tcp
           HealthCheck:
             Command:
               - CMD-SHELL
-              - wget -q -O /dev/null http://localhost:7001/health || exit 1
+              # /ready: the process is up (not draining). Never /health: v0.8.22 reports it
+              # unhealthy when every engine's breaker is open (the engines block the NAT's IP),
+              # and a replaced task leaves through the same IP - ECS churned it 3 times on
+              # 2026-12-13. The pipeline reads /health itself and stops the phase (resumable).
+              - wget -q -O /dev/null http://localhost:7001/ready || exit 1
             Interval: 30
             Timeout: 5
             Retries: 3
