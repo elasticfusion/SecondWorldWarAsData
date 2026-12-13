@@ -91,12 +91,12 @@ def test_healthy_needs_google_and_duckduckgo_and_reports_recovered_engines():
     results = {
         "google": good,
         "duckduckgo": good,
-        "bing": good,
-        "yandex": {},
+        "bing": good,  # enabled again (2026-12-13): no longer probed as a disabled engine
+        "yandex": good,
         "baidu": {},
     }
     healthy, problems, recovered = up.probe_verdict(results)
-    assert healthy and problems == [] and recovered == ["bing"]
+    assert healthy and problems == [] and recovered == ["yandex"]
     results["duckduckgo"] = {}
     healthy, problems, _ = up.probe_verdict(results)
     assert not healthy and len(problems) == len(up.PROBE_QUERIES)
@@ -822,7 +822,7 @@ def test_a_required_engines_off_topic_answer_is_asked_once_more(monkeypatch):
         asked.count(("duckduckgo", q)) == 1 for q in up.PROBE_QUERIES
     )  # on topic
     assert up._probe_retries == {"asked": 1, "recovered": 1}
-    assert all(asked.count(("bing", q)) == 1 for q in up.PROBE_QUERIES)
+    assert all(asked.count(("yandex", q)) == 1 for q in up.PROBE_QUERIES)
     healthy, problems, _ = up.probe_verdict(results)
     assert healthy and problems == []
 
@@ -887,3 +887,9 @@ def test_the_ci_lint_pin_knows_the_host_kernel_property():
     pin = next(line for line in reqs.splitlines() if line.startswith("cfn-lint=="))
     assert pin == "cfn-lint==1.63.0"
     assert f"pip install {pin}" in deploy
+
+
+def test_bing_is_no_longer_probed_as_disabled():
+    """The owner re-enabled Bing (2026-12-13): the daily "answering again" alert stops."""
+    assert "bing" not in up.DISABLED_ENGINES
+    assert set(up.DISABLED_ENGINES) == {"yandex", "baidu"}

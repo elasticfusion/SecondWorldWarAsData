@@ -70,7 +70,8 @@ PROBE_QUERIES = (
     "Anthony McAuliffe 101st Airborne Bastogne",
 )
 REQUIRED_ENGINES = ("google", "duckduckgo")
-DISABLED_ENGINES = ("bing", "yandex", "baidu")  # disabled in compute.yaml (2026-12-12)
+# disabled in compute.yaml (2026-12-12); Bing re-enabled by the owner 2026-12-13
+DISABLED_ENGINES = ("yandex", "baidu")
 MIN_ROWS = 3
 MIN_RELEASE_AGE_DAYS = 3  # a new upstream release waits this long before it is built
 # upstream changes a person must review before they run (supply chain): build / CI / tooling

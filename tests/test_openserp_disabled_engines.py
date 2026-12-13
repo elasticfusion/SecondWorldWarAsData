@@ -1,7 +1,8 @@
-"""Bing, Yandex and Baidu stay out of OpenSERP in BOTH task definitions (owner decision 2026-12-12).
+"""Yandex and Baidu stay out of OpenSERP in BOTH task definitions (owner decision 2026-12-12);
+Bing is back (owner 2026-12-13, after the updater's NAT probe found it on topic again).
 
-From the ECS NAT Bing answers only a query's first word, Yandex always CAPTCHAs and Baidu
-answers mostly untranslated Chinese pages, so none of them may feed /mega. The standalone service and the worker's sidecar browser must agree, or
+Yandex always CAPTCHAs and Baidu answers mostly untranslated Chinese pages, so neither may feed
+/mega. The standalone service and the worker's sidecar browser must agree, or
 one path would quietly keep querying the broken engines.
 """
 
@@ -10,7 +11,6 @@ import pytest
 from tests.test_spot_ladder import _compute
 
 DISABLED = {
-    "OPENSERP_BING_DISABLED": "true",
     "OPENSERP_YANDEX_DISABLED": "true",
     "OPENSERP_BAIDU_DISABLED": "true",
 }
@@ -23,9 +23,10 @@ def _openserp_env(task_def: str) -> dict:
 
 
 @pytest.mark.parametrize("task_def", ["OpenSerpTaskDef", "OpenSerpWorkerTaskDef"])
-def test_bing_yandex_and_baidu_are_disabled(task_def):
+def test_yandex_and_baidu_are_disabled_and_bing_is_back(task_def):
     env = _openserp_env(task_def)
     assert {k: env.get(k) for k in DISABLED} == DISABLED
+    assert "OPENSERP_BING_DISABLED" not in env
 
 
 def test_both_openserp_containers_disable_the_same_engines():
