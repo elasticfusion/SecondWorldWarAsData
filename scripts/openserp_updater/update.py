@@ -1147,7 +1147,39 @@ def main() -> int:
                 f"unexpected {type(e).__name__}: {e}",
                 "see the traceback in the build log",
             )
+    release_nat_lease()
     return 1 if failures else 0
+
+
+NAT_LEASE_KEY = (
+    "nat#lease#openserp-updater"  # written by the launcher Lambda before this build
+)
+
+
+def release_nat_lease() -> None:
+    """Drop the NAT demand the launcher wrote for this build (the NAT may go when idle). A failed
+    delete only logs: the lease's TTL (90 min) ends it anyway. Never raises."""
+    global _started, _budget_s
+    _started, _budget_s = (
+        time.monotonic(),
+        60.0,
+    )  # its own budget: the steps may have used theirs
+    table = os.environ.get("CACHE_TABLE", "")
+    if not table:
+        log("lease_not_released", note="CACHE_TABLE is not set; the lease TTL ends it")
+        return
+    try:
+        aws(
+            "dynamodb",
+            "delete-item",
+            "--table-name",
+            table,
+            "--key",
+            json.dumps({"cache_key": {"S": NAT_LEASE_KEY}}),
+        )
+        log("lease_released", key=NAT_LEASE_KEY)
+    except Exception as e:  # noqa: BLE001 - the TTL is the backstop
+        log("lease_not_released", error=type(e).__name__, note="the lease TTL ends it")
 
 
 _SAID: set = set()  # the failures already alerted in this run

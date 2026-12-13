@@ -428,6 +428,9 @@ def test_a_fast_failing_emergency_sync_is_retried(monkeypatch):
 
 
 def test_a_slow_failing_emergency_sync_is_not_retried(monkeypatch, caplog):
+    monkeypatch.delenv(
+        "BOOK_NAME", raising=False
+    )  # the line below asserts book= (none)
     calls = _sync_outcomes(
         monkeypatch, [RuntimeError("slow"), None], took=ee.EMERGENCY_RETRY_IF_UNDER_S
     )

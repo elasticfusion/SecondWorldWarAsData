@@ -65,52 +65,12 @@ def _desired_for(backlog: int) -> int:
 
 
 def _ensure_nat_ready(timeout_s: int = 45) -> bool:
-    """Bring NAT up and CONFIRM it is ready before workers are scaled up from zero.
+    """Bring NAT up and CONFIRM it is ready before workers are scaled up from zero (else the
+    next scheduled tick retries: the backlog is still there). See nat_lease.ensure_nat_ready.
+    """
+    from src.utils.nat_lease import ensure_nat_ready
 
-    Returns True once nat-manager reports ready (NAT + required endpoints available), else
-    False. We invoke SYNCHRONOUSLY (RequestResponse) and poll action=verify, because an async
-    nudge + immediate scale raced ECS task placement ahead of NAT availability -> ECR pull
-    i/o timeout (the step-4 bug). If NAT isn't ready within the budget we DON'T scale this
-    cycle; the next scheduled tick retries (the backlog is still there)."""
-    import json
-    import time
-
-    import boto3
-
-    region = get_aws_region()
-    lam = boto3.client("lambda", region_name=region)
-    fn = f"{ENV_NAME}-wwii-nat-manager"
-    try:
-        resp = lam.invoke(
-            FunctionName=fn,
-            InvocationType="RequestResponse",
-            Payload=b'{"action": "create"}',
-        )
-        body = json.loads(resp["Payload"].read() or b"{}")
-        if body.get("status") == "ready":
-            return True
-    except Exception as e:  # noqa: BLE001
-        logger.warning("NAT create invoke failed: %s", e)
-        return False
-    # create returned not_ready (endpoints/NAT still coming up): poll verify briefly.
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        time.sleep(10)
-        try:
-            v = lam.invoke(
-                FunctionName=fn,
-                InvocationType="RequestResponse",
-                Payload=b'{"action": "verify"}',
-            )
-            if json.loads(v["Payload"].read() or b"{}").get("ready"):
-                return True
-        except Exception as e:  # noqa: BLE001
-            logger.warning("NAT verify invoke failed: %s", e)
-            return False
-    logger.warning(
-        "NAT not ready within %ds — deferring scale-up to next tick", timeout_s
-    )
-    return False
+    return ensure_nat_ready(timeout_s, env_name=ENV_NAME)
 
 
 def _launch_phase3(book: str) -> None:

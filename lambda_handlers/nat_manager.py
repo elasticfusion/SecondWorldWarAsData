@@ -35,6 +35,9 @@ PRIVATE_SUBNETS = [
 VPC_ID = os.getenv("VPC_ID", "")
 SECURITY_GROUP = os.getenv("SECURITY_GROUP_ID", "")
 OPENSERP_SG = os.getenv("OPENSERP_SG_ID", "")
+# VpcEndpointSG (network.yaml): the endpoints' own SG, where other stacks' callers (the OpenSERP
+# updater build) are admitted; added to every endpoint this Lambda manages
+ENDPOINT_SG = os.getenv("ENDPOINT_SG_ID", "")
 NAT_TAG = f"{ENV_NAME}-nat"
 MANAGED_TAG = f"{ENV_NAME}-wwii-pipeline"
 
@@ -1058,6 +1061,7 @@ def _ensure_endpoints(ec2, region):
             logger.info("Endpoint %s present (untagged)", svc)
             continue
         _create_endpoint(ec2, region, svc)
+    _add_endpoint_sg(ec2)
 
     # Wait for all to be available
     for _ in range(30):
@@ -1065,6 +1069,39 @@ def _ensure_endpoints(ec2, region):
         if not pending:
             return
         time.sleep(10)
+
+
+def _add_endpoint_sg(ec2) -> int:
+    """Add ``ENDPOINT_SG`` to every managed endpoint that lacks it (those created before it was
+    passed). Returns how many were changed. A failure is said and the rest go on: only callers
+    admitted through that SG (the OpenSERP updater) are affected. Never raises."""
+    if not ENDPOINT_SG:
+        return 0
+    changed = 0
+    for e in _find_endpoints(ec2):
+        groups = {g.get("GroupId") for g in e.get("Groups", [])}
+        if e.get("State") not in ("available", "pending") or ENDPOINT_SG in groups:
+            continue
+        try:
+            ec2.modify_vpc_endpoint(
+                VpcEndpointId=e["VpcEndpointId"], AddSecurityGroupIds=[ENDPOINT_SG]
+            )
+            changed += 1
+        except (
+            Exception
+        ) as err:  # noqa: BLE001 - said; the pipeline's own SGs still work
+            observe(
+                "nat",
+                "endpoint_sg_not_added",
+                status="warn",
+                endpoint=e.get("VpcEndpointId"),
+                error=type(err).__name__,
+                note="callers admitted only through VpcEndpointSG (the OpenSERP updater build) "
+                "cannot reach this endpoint; check nat-manager's ec2:ModifyVpcEndpoint",
+            )
+    if changed:
+        observe("nat", "endpoint_sg_added", count=changed)
+    return changed
 
 
 def _wait_out_deleting(ec2, region, svc):
@@ -1127,7 +1164,9 @@ def _create_endpoint(ec2, region, svc):
                 ServiceName=service_name,
                 VpcEndpointType="Interface",
                 SubnetIds=PRIVATE_SUBNETS,
-                SecurityGroupIds=[sg for sg in [SECURITY_GROUP, OPENSERP_SG] if sg],
+                SecurityGroupIds=[
+                    sg for sg in [SECURITY_GROUP, OPENSERP_SG, ENDPOINT_SG] if sg
+                ],
                 PrivateDnsEnabled=True,
                 TagSpecifications=tag_spec,
             )

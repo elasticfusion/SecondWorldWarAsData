@@ -347,6 +347,19 @@ def _no_leftover_phase(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_leftover_book(monkeypatch):
+    """The batch-retrieve path sets BOOK_NAME in os.environ (ecs_entrypoint, a real task does):
+    one test's book must not leak into the next test's log lines (2026-12-13: book=BookA broke
+    test_a_slow_failing_emergency_sync_is_not_retried under xdist). Restored to the value the
+    test started with, so module-level defaults still hold."""
+    value = os.environ.get("BOOK_NAME")
+    if value is None:
+        monkeypatch.delenv("BOOK_NAME", raising=False)
+    else:
+        monkeypatch.setenv("BOOK_NAME", value)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_xai_balance(monkeypatch):
     """src/grok_client loads .env, which may hold the real xAI management key: no test may read
     the live credit balance (task 1.1c). Tests that need a balance pass keys and a fake session.

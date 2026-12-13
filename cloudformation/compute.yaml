@@ -59,6 +59,9 @@ Parameters:
     Type: String
   OpenSerpSGId:
     Type: String
+  VpcEndpointSGId:
+    Type: String
+    Description: SG of the interface VPC endpoints; nat_manager adds it to the endpoints it creates
   ECSTaskRoleArn:
     Type: String
   OpenSerpWorkerTaskRoleArn:
@@ -966,6 +969,19 @@ Resources:
                   StringEquals:
                     aws:RequestedRegion: !Ref AWS::Region
                     ec2:ResourceTag/ManagedBy: !Sub ${EnvironmentName}-wwii-pipeline
+              - Sid: AddEndpointSGToOwnEndpoints
+                # nat_manager adds VpcEndpointSG to the endpoints it manages (other stacks' builds,
+                # e.g. the OpenSERP updater, are admitted there): its own endpoints, that SG only
+                Effect: Allow
+                Action: ec2:ModifyVpcEndpoint
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/ManagedBy: !Sub ${EnvironmentName}-wwii-pipeline
+              - Sid: AddEndpointSGItself
+                Effect: Allow
+                Action: ec2:ModifyVpcEndpoint
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${VpcEndpointSGId}
               - Sid: TagOnCreate
                 # CreateNatGateway / CreateVpcEndpoint carry TagSpecifications
                 Effect: Allow
@@ -2133,6 +2149,7 @@ Resources:
           VPC_ID: !Ref VpcId
           SECURITY_GROUP_ID: !Ref LambdaSGId
           OPENSERP_SG_ID: !Ref OpenSerpSGId
+          ENDPOINT_SG_ID: !Ref VpcEndpointSGId
           CACHE_TABLE: !Ref CacheTableName
           NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 

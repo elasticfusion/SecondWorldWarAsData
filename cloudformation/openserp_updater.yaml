@@ -21,6 +21,14 @@ Parameters:
   TemplateBucket:
     Type: String
     Description: Bucket holding openserp-updater/source.zip (uploaded by deploy_all.sh)
+  LambdaCodeBucket:
+    Type: String
+    Description: Bucket of the pipeline's shared Lambda package (the launcher runs it)
+  LambdaCodeKey:
+    Type: String
+  CacheTableName:
+    Type: String
+    Description: The pipeline cache table holding NAT leases (nat#lease#openserp-updater)
   ComputeType:
     Type: String
     Default: BUILD_GENERAL1_MEDIUM  # 7 GB: Go tests + the image build + Docker (SMALL = 3 GB)
@@ -175,6 +183,15 @@ Resources:
                 Effect: Allow
                 Action: sns:Publish
                 Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+              - Sid: ReleaseNatLease
+                # the NAT lease the launcher wrote for this build, and only it
+                Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - nat#lease#openserp-updater
               - Sid: RestartDevOpenSerp
                 Effect: Allow
                 Action: [ecs:UpdateService, ecs:DescribeServices]
@@ -218,6 +235,7 @@ Resources:
       Description: Rebase, build, test, scan, probe and promote OpenSERP (scripts/openserp_updater)
       ServiceRole: !GetAtt UpdaterRole.Arn
       TimeoutInMinutes: 60
+      QueuedTimeoutInMinutes: 15  # a build queued longer would outlive its 90-min NAT lease
       ConcurrentBuildLimit: 1
       Artifacts:
         Type: NO_ARTIFACTS
@@ -231,6 +249,8 @@ Resources:
         Image: aws/codebuild/standard:7.0
         PrivilegedMode: true  # docker build / run of the candidate
         EnvironmentVariables:
+          - Name: CACHE_TABLE
+            Value: !Ref CacheTableName
           - Name: ENV_NAME
             Value: !Ref EnvironmentName
           - Name: ECR_REPO_NAME
@@ -270,39 +290,90 @@ Resources:
           Status: ENABLED
           GroupName: !Ref UpdaterLogGroup
 
-  ScheduleRole:
+  # The NAT (and its interface endpoints) exist only while there is demand, so the schedule runs a
+  # launcher OUTSIDE the VPC: it writes the build's NAT lease, brings the NAT up, then starts the
+  # build (lambda_handlers/openserp_updater_launcher.py); the build releases the lease at its end.
+  LauncherRole:
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-openserp-updater-launcher
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Principal:
-              Service: events.amazonaws.com
+            Principal: { Service: lambda.amazonaws.com }
             Action: sts:AssumeRole
-            Condition:
-              StringEquals:
-                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: start-openserp-updater
+        - PolicyName: openserp-updater-launcher
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Effect: Allow
+              - Sid: NatLease
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - nat#lease#openserp-updater
+              - Sid: BringNatUp
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
+              - Sid: StartBuild
+                Effect: Allow
                 Action: codebuild:StartBuild
                 Resource: !GetAtt UpdaterProject.Arn
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  LauncherFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${EnvironmentName}-wwii-openserp-updater-launcher
+      Runtime: python3.12
+      Handler: lambda_handlers.openserp_updater_launcher.handler
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 128
+      Timeout: 900  # NAT create (up to 300 s) + readiness wait (<= 240 s, cut to fit) + the rest
+      Role: !GetAtt LauncherRole.Arn
+      Environment:
+        Variables:
+          ENV_NAME: !Ref EnvironmentName
+          UPDATER_PROJECT: !Ref UpdaterProject
+          CACHE_TABLE: !Ref CacheTableName
+          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
+  LauncherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${EnvironmentName}-wwii-openserp-updater-launcher
+      RetentionInDays: 14
 
   UpdaterSchedule:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub ${EnvironmentName}-wwii-openserp-updater
-      Description: Run the OpenSERP updater daily (nothing new to build = a few minutes)
+      Description: Run the OpenSERP updater daily via its launcher (NAT up first)
       ScheduleExpression: !Ref ScheduleExpression
       State: ENABLED
       Targets:
-        - Id: openserp-updater
-          Arn: !GetAtt UpdaterProject.Arn
-          RoleArn: !GetAtt ScheduleRole.Arn
+        - Id: openserp-updater-launcher
+          Arn: !GetAtt LauncherFunction.Arn
+
+  LauncherSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LauncherFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt UpdaterSchedule.Arn
 
   # The run alerts its own failures (update.py). These alarms catch what it cannot say itself:
   # a build that fails before or outside update.py, times out, or does not run at all.

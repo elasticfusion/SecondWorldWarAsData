@@ -122,6 +122,7 @@ Resources:
         PublicSubnet2Id: !GetAtt NetworkStack.Outputs.PublicSubnet2Id
         LambdaSGId: !GetAtt NetworkStack.Outputs.LambdaSGId
         OpenSerpSGId: !GetAtt NetworkStack.Outputs.OpenSerpSGId
+        VpcEndpointSGId: !GetAtt NetworkStack.Outputs.VpcEndpointSGId
         ECSTaskRoleArn: !GetAtt IAMStack.Outputs.ECSTaskRoleArn
         OpenSerpWorkerTaskRoleArn: !GetAtt IAMStack.Outputs.OpenSerpWorkerTaskRoleArn
         ECSTaskExecutionRoleArn: !GetAtt IAMStack.Outputs.ECSTaskExecutionRoleArn
@@ -164,6 +165,9 @@ Resources:
         PrivateSubnet2Id: !GetAtt NetworkStack.Outputs.PrivateSubnet2Id
         VpcEndpointSGId: !GetAtt NetworkStack.Outputs.VpcEndpointSGId
         TemplateBucket: !Ref TemplateBucket
+        LambdaCodeBucket: !Ref LambdaCodeBucket
+        LambdaCodeKey: !Ref LambdaCodeKey
+        CacheTableName: !GetAtt StorageStack.Outputs.CacheTableName
 
   # M4.3 concurrency dispatcher (SFN Map). Deployed but NOT invoked while the
   # multi_doc kill-switch is off; start at MaxConcurrency=1 before raising the
