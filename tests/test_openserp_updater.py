@@ -61,6 +61,7 @@ def test_our_release_is_read_from_the_newest_wwii_branch():
     "query, word",
     [
         ("John W. Merrill Lt. Col. USA World War II military service", "merrill"),
+        ("Audie Murphy WWII Medal of Honor soldier", "murphy"),
         ("Carl Spaatz WWII general biography", "spaatz"),
         ("Anthony McAuliffe 101st Airborne Bastogne", "mcauliffe"),
     ],
@@ -779,3 +780,89 @@ def test_the_endpoints_let_the_updater_role_use_its_repository_and_secret():
         ":secret:${EnvironmentName}-wwii-openserp-updater/*"
     )
     assert mine[0]["Condition"]["StringEquals"]["aws:PrincipalArn"] == {"Sub": role}
+
+
+def test_a_failed_probe_says_what_the_engine_returned():
+    q = up.PROBE_QUERIES[0]
+    good = {x: _rows(*[up.distinctive_word(x)] * 3) for x in up.PROBE_QUERIES}
+    results = {
+        "google": dict(
+            good, **{q: _rows("Cookie consent", "Before you continue", "Sign in")}
+        ),
+        "duckduckgo": dict(good, **{q: []}),
+    }
+    healthy, problems, _ = up.probe_verdict(results)
+    assert not healthy
+    assert problems[0].endswith(
+        "(got 3 rows: 'Cookie consent' | 'Before you continue' | 'Sign in')"
+    )
+    assert problems[1].endswith("(got 0 rows)")  # blocked / CAPTCHA / error
+
+
+def test_a_required_engines_off_topic_answer_is_asked_once_more(monkeypatch):
+    asked = []
+    q0 = up.PROBE_QUERIES[0]
+
+    def search(base, engine, query):
+        asked.append((engine, query))
+        first = sum(1 for a in asked if a == (engine, query)) == 1
+        if engine == "google" and query == q0 and first:
+            return []  # the fresh profile's first request met a consent page
+        if engine in up.REQUIRED_ENGINES:
+            return _rows(*[up.distinctive_word(query)] * 3)
+        return []  # disabled engines: still blocked, and never asked twice
+
+    monkeypatch.setattr(up, "search", search)
+    monkeypatch.setattr(up.time, "sleep", lambda s: None)
+    monkeypatch.setattr(up, "log", lambda *a, **k: None)
+    monkeypatch.setattr(up, "_remaining", lambda: 3600.0)
+    results = up.probe("http://probe")
+    assert asked.count(("google", q0)) == 2
+    assert all(
+        asked.count(("duckduckgo", q)) == 1 for q in up.PROBE_QUERIES
+    )  # on topic
+    assert up._probe_retries == {"asked": 1, "recovered": 1}
+    assert all(asked.count(("bing", q)) == 1 for q in up.PROBE_QUERIES)
+    healthy, problems, _ = up.probe_verdict(results)
+    assert healthy and problems == []
+
+
+def _probe_with(monkeypatch, answer, left=3600.0):
+    asked = []
+
+    def search(base, engine, query):
+        asked.append((engine, query))
+        return answer(engine, query, asked.count((engine, query)))
+
+    monkeypatch.setattr(up, "search", search)
+    monkeypatch.setattr(up.time, "sleep", lambda s: None)
+    monkeypatch.setattr(up, "log", lambda *a, **k: None)
+    monkeypatch.setattr(up, "_remaining", lambda: left)
+    return up.probe("http://probe"), asked
+
+
+def test_a_lasting_block_is_asked_twice_and_the_second_answer_is_judged(monkeypatch):
+    def answer(engine, query, n):
+        if engine == "google":
+            return _rows(f"blocked {n}", "x", "y")
+        return _rows(*[up.distinctive_word(query)] * 3)
+
+    results, asked = _probe_with(monkeypatch, answer)
+    assert all(asked.count(("google", q)) == 2 for q in up.PROBE_QUERIES)
+    assert results["google"][up.PROBE_QUERIES[0]][0]["title"] == "blocked 2"
+    assert up._probe_retries == {"asked": 3, "recovered": 0}
+    healthy, problems, _ = up.probe_verdict(results)
+    assert not healthy and len(problems) == len(up.PROBE_QUERIES)
+
+
+def test_no_retry_when_the_budget_is_short(monkeypatch):
+    results, asked = _probe_with(monkeypatch, lambda e, q, n: [], left=100.0)
+    assert len(asked) == len(asked and set(asked))  # every search asked once
+    assert up._probe_retries == {"asked": 0, "recovered": 0}
+
+
+def test_titles_in_an_alert_cannot_carry_slack_markup():
+    rows = _rows("<!channel> click <https://evil.example|here> & win", "b", "c")
+    summary = up.answer_summary(rows)
+    assert "<" not in summary and ">" not in summary and "&" not in summary
+    assert summary.startswith("3 rows: '")

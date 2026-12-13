@@ -63,7 +63,9 @@ PIN_RE = re.compile(
     r"^(FROM\s+(?:--platform=\S+\s+)?)(\S+?):(\S+?)@(sha256:[0-9a-f]{64})", re.M
 )
 PROBE_QUERIES = (
-    "John W. Merrill Lt. Col. USA World War II military service",
+    # well-known subjects: the probe tests the ENGINE, not how famous its subject is (an obscure
+    # officer, John W. Merrill, failed Google's top-five check from a clean IP on 2026-12-13)
+    "Audie Murphy WWII Medal of Honor soldier",
     "Carl Spaatz WWII general biography",
     "Anthony McAuliffe 101st Airborne Bastogne",
 )
@@ -151,15 +153,33 @@ def on_topic(query: str, rows: Sequence[Dict]) -> bool:
     )
 
 
+def answer_summary(rows: Sequence[Dict], top: int = 3) -> str:
+    """What an engine returned, for a failed probe's alert: "0 rows" (blocked, CAPTCHA, error) or
+    the row count and its first titles (a weak or off-topic answer)."""
+    if not rows:
+        return "0 rows"
+    titles = " | ".join(repr(_plain_title(r.get("title", ""))) for r in rows[:top])
+    return f"{len(rows)} rows: {titles}"
+
+
+def _plain_title(title: object) -> str:
+    """A search result's title for an alert: one line, 60 chars, with ``<``, ``>``, ``&`` blanked
+    (titles are untrusted: Slack would render ``<!channel>`` or ``<url|text>`` in them).
+    """
+    text = " ".join(str(title).split())
+    return re.sub(r"[<>&]", " ", text)[:60]
+
+
 def probe_verdict(
     results: Dict[str, Dict[str, List[Dict]]],
 ) -> Tuple[bool, List[str], List[str]]:
     """(healthy, problems, recovered engines) from {engine: {query: rows}}."""
     problems = [
-        f"{engine}: off-topic or empty for {query!r}"
+        f"{engine}: off-topic or empty for {query!r} (got {answer_summary(rows)})"
         for engine in REQUIRED_ENGINES
         for query in PROBE_QUERIES
-        if not on_topic(query, results.get(engine, {}).get(query, []))
+        for rows in [results.get(engine, {}).get(query, [])]
+        if not on_topic(query, rows)
     ]
     recovered = [
         engine
@@ -515,12 +535,39 @@ def search(base: str, engine: str, query: str) -> List[Dict]:
     return [r for r in rows if isinstance(r, dict)]
 
 
+RETRY_MIN_LEFT_S = (
+    250  # a retry only with room for two more 120 s searches in the budget
+)
+_probe_retries = {
+    "asked": 0,
+    "recovered": 0,
+}  # this run's probe retries (said in "probed")
+
+
 def probe(base: str) -> Dict[str, Dict[str, List[Dict]]]:
     results: Dict[str, Dict[str, List[Dict]]] = {}
+    _probe_retries.update(asked=0, recovered=0)
     for engine in (*REQUIRED_ENGINES, *DISABLED_ENGINES):
         for query in PROBE_QUERIES:
-            results.setdefault(engine, {})[query] = search(base, engine, query)
+            rows = search(base, engine, query)
             time.sleep(PROBE_PAUSE_S)  # polite spacing, as the pipeline's searches
+            if (
+                engine in REQUIRED_ENGINES
+                and not on_topic(query, rows)
+                and _remaining() > RETRY_MIN_LEFT_S
+            ):
+                # once more: a fresh browser profile's first request may meet a consent page
+                log(
+                    "probe_retry",
+                    engine=engine,
+                    query=query[:60],
+                    got=answer_summary(rows),
+                )
+                rows = search(base, engine, query)
+                time.sleep(PROBE_PAUSE_S)
+                _probe_retries["asked"] += 1
+                _probe_retries["recovered"] += int(on_topic(query, rows))
+            results.setdefault(engine, {})[query] = rows
     return results
 
 
@@ -945,7 +992,9 @@ def probe_candidate(image: str) -> Dict[str, Dict[str, List[Dict]]]:
         return probe("http://127.0.0.1:7001")
     finally:
         run(
-            ["docker", "logs", "--tail", "60", "openserp-probe"], check=False, show=True
+            ["docker", "logs", "--tail", "250", "openserp-probe"],
+            check=False,
+            show=True,
         )
         run(["docker", "rm", "-f", "openserp-probe"], check=False)
 
@@ -1102,6 +1151,10 @@ def build_if_new(work: Path) -> None:
         healthy=healthy,
         problems=len(problems),
         recovered=",".join(recovered) or "-",
+        # answers that were off-topic first and on topic when asked again: an engine flaky on
+        # every first request would otherwise pass unseen
+        retried=_probe_retries["asked"],
+        retry_recovered=_probe_retries["recovered"],
     )
     if recovered:
         alert(
