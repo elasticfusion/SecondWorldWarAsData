@@ -77,8 +77,10 @@ Resources:
   DeployKeySecret:
     Type: AWS::SecretsManager::Secret
     # the operator's key must survive a stack delete / replacement (the template's SET-ME would
-    # otherwise come back); CloudFormation never rewrites it unless SecretString here changes
-    DeletionPolicy: Retain
+    # otherwise come back); CloudFormation never rewrites it unless SecretString here changes.
+    # RetainExceptOnCreate: a FAILED first create rolls it back too (2026-12-13: a plain Retain
+    # left an orphan SET-ME secret whose fixed name then blocked every redeploy)
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       Name: !Sub ${EnvironmentName}-wwii-openserp-updater/fork-deploy-key

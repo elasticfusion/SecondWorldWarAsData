@@ -683,7 +683,10 @@ def test_failures_and_a_stopped_schedule_alarm_to_the_alarm_topic():
 def test_the_deploy_key_secret_is_created_by_cloudformation_and_kept():
     secret = _template("openserp_updater.yaml")["Resources"]["DeployKeySecret"]
     assert secret["Properties"]["SecretString"] == up.KEY_PLACEHOLDER
-    assert secret["DeletionPolicy"] == secret["UpdateReplacePolicy"] == "Retain"
+    # kept on delete/replace; a FAILED first create drops its SET-ME copy, so the fixed name does
+    # not block the next deploy (2026-12-13: a plain Retain left an orphan that did)
+    assert secret["DeletionPolicy"] == "RetainExceptOnCreate"
+    assert secret["UpdateReplacePolicy"] == "Retain"
 
 
 def test_the_deploy_packages_the_updaters_source():
