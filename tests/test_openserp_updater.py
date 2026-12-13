@@ -866,3 +866,24 @@ def test_titles_in_an_alert_cannot_carry_slack_markup():
     summary = up.answer_summary(rows)
     assert "<" not in summary and ">" not in summary and "&" not in summary
     assert summary.startswith("3 rows: '")
+
+
+def test_the_build_host_is_amazon_linux_2023_pinned():
+    """AWS recommends moving CodeBuild hosts off Amazon Linux 2 (kernel 4). Pinned to kernel 6, not
+    LATEST, so the host changes only by a reviewed template change (the docker sandbox is still
+    verified on every run)."""
+    env = _template("openserp_updater.yaml")["Resources"]["UpdaterProject"][
+        "Properties"
+    ]["Environment"]
+    assert env["HostKernel"] == "LINUX_KERNEL_6"
+    assert env["Type"] == "LINUX_CONTAINER"
+
+
+def test_the_ci_lint_pin_knows_the_host_kernel_property():
+    """cfn-lint 1.48 rejected HostKernel (E3002); CI and requirements-ci pin the same version."""
+    root = Path(__file__).resolve().parent.parent
+    reqs = (root / "requirements-ci.txt").read_text()
+    deploy = (root / ".github" / "workflows" / "deploy.yml").read_text()
+    pin = next(line for line in reqs.splitlines() if line.startswith("cfn-lint=="))
+    assert pin == "cfn-lint==1.63.0"
+    assert f"pip install {pin}" in deploy

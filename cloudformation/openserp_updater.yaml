@@ -245,6 +245,9 @@ Resources:
         BuildSpec: buildspec.yml
       Environment:
         Type: LINUX_CONTAINER
+        # the build HOST (not the Ubuntu image): Amazon Linux 2023, pinned (not LATEST) so a new
+        # kernel cannot change the host unannounced; the docker sandbox is re-verified every run
+        HostKernel: LINUX_KERNEL_6
         ComputeType: !Ref ComputeType
         Image: aws/codebuild/standard:7.0
         PrivilegedMode: true  # docker build / run of the candidate
