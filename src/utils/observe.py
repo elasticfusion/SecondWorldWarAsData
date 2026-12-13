@@ -292,7 +292,9 @@ def _safe(value: Any, limit: int = 200) -> str:
     exact PATTERN-8 masking the sink exists to prevent). Applied to scope, event, note, and every
     field value — nothing caller-controlled reaches the line un-sanitized.
     """
-    token = "_".join(_one_line(value))
+    # masked BEFORE it is cut: a secret cut at the limit would no longer match and stay half-visible
+    # (with its spaces: a token shape needs a word boundary, which "_" would hide)
+    token = mask_secrets(" ".join(_one_line(value))).replace(" ", "_")
     if len(token) > limit:
         token = token[: limit - 3] + "..."
     return token
@@ -310,7 +312,9 @@ def _safe_note(value: Any, limit: int = NOTE_LIMIT) -> str:
     The note is the line's last part, so spaces cannot break the key=value grammar."""
     token = " ".join(_one_line(value))
     # caller text cannot pose as another OBSERV record to a viewer that greps for "OBSERV x.y"
-    token = token.replace("OBSERV ", "OBSERV_")
+    token = mask_secrets(
+        token.replace("OBSERV ", "OBSERV_")
+    )  # masked before it is cut (see _safe)
     if len(token) > limit:
         token = token[: limit - 3] + "..."
     return token
@@ -412,7 +416,7 @@ def observe(
         line = mask_secrets(line)  # exception text can embed a presigned URL / token
         logger.log(level, line)
         if canon == "error":
-            _note_first_error(scope, event, note)
+            _note_first_error(scope, event, note, fields)
         if canon == "error" and escalate:
             # fail-safe; no-op unless configured. A book's failure is its own alert.
             dedup = _dedup_key or _auto_dedup_key(event, fields)
@@ -442,15 +446,34 @@ FIRST_ERROR_ENV = "FIRST_ERROR_PATH"
 FIRST_ERROR_LIMIT = 200
 
 
-def _note_first_error(scope: str, event: str, note: str) -> None:
+# notes that say nothing about the cause: the error's own err= / error= field is kept instead
+_GENERIC_NOTES = frozenset({"error", "failed", "failure", "unknown", "see logs"})
+_GENERIC_OR_EMPTY = _GENERIC_NOTES | {""}
+
+
+def _first_error_detail(note: str, fields: dict) -> str:
+    """The text kept for the first error: its note, or - when the note is empty or generic - the
+    ``err=`` / ``error=`` field (``err=TypeError``), else the note as given."""
+    if str(note).strip().strip(".").lower() not in _GENERIC_OR_EMPTY:
+        return _safe_note(note, FIRST_ERROR_LIMIT)
+    for key in ("err", "error"):
+        if fields.get(key):
+            return f"{key}={_safe(fields[key], 80)}"
+    return _safe_note(note, FIRST_ERROR_LIMIT)
+
+
+def _note_first_error(
+    scope: str, event: str, note: str, fields: Optional[dict] = None
+) -> None:
     """Keep this process's first error, and (once) write it to ``FIRST_ERROR_PATH`` for the
-    wrapper. Sanitized and masked as the log line is. Never raises."""
+    wrapper. Sanitized and masked as the log line is: each part is masked BEFORE it is cut, so a
+    secret is never left half-visible at the limit. Never raises."""
     if _first_error:
         return
     try:
         text = mask_secrets(
             f"{_safe(scope, 40)}.{_safe(event, 40)}: "
-            f"{_safe_note(note, FIRST_ERROR_LIMIT)}"
+            f"{_first_error_detail(note, fields or {})}"
         )[:FIRST_ERROR_LIMIT]
         _first_error.append(text)
         path = os.environ.get(FIRST_ERROR_ENV)
@@ -563,8 +586,13 @@ def observe_warn_counted(
     **fields: Any,
 ) -> int:
     """Count ``key``; emit observe_warn on count 1 and every ``every``-th. Returns the new count.
-    ``note`` is REQUIRED: it must say what to do. Never raises."""
+    ``note`` is REQUIRED: it must say what to do. ``count`` is reserved for the running count: a
+    caller's own ``count=`` is renamed ``n=``. Never raises."""
     try:
+        if (
+            "count" in fields
+        ):  # would collide with the running count and drop the warning
+            fields["n"] = fields.pop("count")
         full = (scope, event) + tuple(str(k)[:_KEY_PART_MAX] for k in key)
         with _counts_lock:
             if full not in _counts and len(_counts) >= _COUNTS_MAX:
@@ -580,6 +608,19 @@ def observe_warn_counted(
         return n
     except Exception:  # noqa: BLE001 - the sink must never raise into the phase
         return 0
+
+
+def observe_warn_every(
+    scope: str, event: str, *, key: tuple, note: str, **fields: Any
+) -> int:
+    """observe_warn_counted that logs EVERY occurrence (each is also counted for the run summary)."""
+    return observe_warn_counted(scope, event, key=key, note=note, every=1, **fields)
+
+
+def bound_book_name(name: Optional[str], empty: str = "(all books)") -> str:
+    """A book slug for a notice: masked, one line, at most 120 characters (the slug is validated
+    at intake; a notice does not trust it)."""
+    return mask_secrets(" ".join((name or empty).split()))[:120]
 
 
 def reset_counted_warnings() -> None:

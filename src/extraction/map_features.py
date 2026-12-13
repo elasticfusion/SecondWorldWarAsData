@@ -34,7 +34,13 @@ from src.schemas import is_ulid
 from src.utils.batch_pending import Pending
 from src.utils.clock import utc_now_iso
 from src.utils.entity_records import load_json
-from src.utils.observe import error_site, observe, observe_warn, observe_warn_counted
+from src.utils.observe import (
+    error_site,
+    observe,
+    observe_warn,
+    observe_warn_counted,
+    observe_warn_every,
+)
 from src.utils.text_utils import collapse_text
 
 logger = logging.getLogger(__name__)
@@ -221,9 +227,10 @@ def _ask(
     except BatchModeCollecting:
         raise
     except Exception as e:  # noqa: BLE001 - one bad call must not stop the other maps
-        observe_warn(
+        observe_warn_every(
             "map_features",
             "vision_error",
+            key=(type(e).__name__,),
             kind=kind,
             error=type(e).__name__,
             at=error_site(e),

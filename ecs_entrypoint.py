@@ -25,7 +25,7 @@ from src.utils.aws_clients import (
     is_s3_not_found,
 )
 from src.utils.file_lock import is_local_artifact
-from src.utils import item_attempts, lock_token
+from src.utils import item_attempts, lock_token, phase3_summary
 from src.utils.observe import (
     FIRST_ERROR_ENV,
     first_error as observe_first_error,
@@ -35,6 +35,7 @@ from src.utils.observe import (
     observe_error,
     observe_info,
     observe_warn,
+    bound_book_name,
     observe_warn_counted,
     publish_alert,
 )
@@ -103,6 +104,8 @@ _CACHE_BOOKS_DIR = Path("/app/cache/api/books")
 # Global state for SIGTERM handler
 _current_phase_script = ""
 _balance_checked = False  # this task's Grok credit preflight passed (task 1.1c)
+# the xAI balance (USD) this task read at its start; None: not read (the notice gives no spend)
+_balance_start: Dict[str, Optional[float]] = {"usd": None}
 # The batch a resumed Phase 2 run (retrieve task) was started from: marked retrieved before the
 # run, so a reclaim mid-run must hand it back to the poller (see _handle_sigterm)
 _current_resume_batch = ""
@@ -2034,6 +2037,9 @@ def _preflight_balance_check(phase_script: str) -> None:
         _exit_before_work()
         return
     _balance_checked = True
+    _balance_start["usd"] = (
+        usd  # the completion notice's Grok spend is the fall from it
+    )
     observe(
         "grok",
         "balance",
@@ -7181,6 +7187,9 @@ def _failure_cause_section() -> str:
         lines += (
             f"Stop cause: {stop['cause']}" + (f" - {detail}" if detail else "") + "\n"
         )
+    search = phase3_summary.search_line(stop_cause.read_stop_search(_STOP_DETAIL))
+    if search:  # an OpenSERP stop: how degraded the searching was before it stopped
+        lines += f"{search}\n"
     first = read_first_error(_FIRST_ERROR)
     if first:
         lines += f"First error of this run: {first}\n"
@@ -7298,18 +7307,27 @@ def _notify_complete(phase_script: str, outcome: str = _OUTCOME_COMPLETE) -> Non
         )
         return
     phase_name = PHASE_NAMES.get(phase_script, phase_script)
+    subject = f"WWII Pipeline: {phase_name} complete"
     message = f"{phase_name} completed successfully.\nBucket: {BUCKET}"
     message += _build_results_section()
-    message += _build_phase_section(phase_script)
+    is_phase3 = "phase3" in phase_script
+    urls: Optional[int] = None
+    if is_phase3:
+        # the run's duration and Grok spend: in the subject, and the section below
+        seconds, spend = time.time() - _TASK_START_TS, _grok_spend()
+        urls = _pending_url_finds()
+        message += _phase3_section(spend, seconds, urls)
+        subject = "WWII Pipeline: " + phase3_summary.subject(
+            _book_for_notice(), spend, seconds
+        )
+    else:
+        message += _build_phase_section(phase_script)
     message += _av_section()
+    if is_phase3:
+        message += _phase3_next_line(urls)
 
     # the ONE publisher (observe.publish_alert): never raises, says a failure
-    if publish_alert(
-        f"WWII Pipeline: {phase_name} complete",
-        message,
-        topic_arn=topic_arn,
-        attempts=3,
-    ):
+    if publish_alert(subject, message, topic_arn=topic_arn, attempts=3):
         logger.info("Sent completion notification for %s", phase_name)
 
 
@@ -7405,9 +7423,7 @@ def _build_phase_section(phase_script: str) -> str:
             if dedup_url
             else ""
         )
-    if "phase3" in phase_script:
-        return _phase3_section()
-    return ""
+    return ""  # Phase 3 has its own section (_notify_complete): never built here
 
 
 def _phase1_section() -> str:
@@ -7427,19 +7443,109 @@ def _phase1_section() -> str:
     return "".join(parts)
 
 
-def _phase3_section() -> str:
-    book = os.environ.get("BOOK_NAME", "")
+def _book_for_notice() -> str:
+    """The book slug, one line and bounded, for a notice (the slug is validated at intake; do
+    not trust it in a message)."""
+    return bound_book_name(os.environ.get("BOOK_NAME", ""))
+
+
+def _grok_spend() -> Optional[float]:
+    """The xAI balance that fell during this task (read now against the balance read at its
+    start), or None when either is unknown. Includes other tasks' spend in the same window.
+    Never raises."""
+    start = _balance_start.get("usd")
+    if start is None:
+        return None
+    from src.utils import grok_balance
+
+    try:
+        return phase3_summary.spend_usd(start, grok_balance.balance_usd())
+    except Exception as e:  # noqa: BLE001 - the notice goes out with spend n/a, said
+        observe_warn_counted(
+            "grok",
+            "spend_unreadable",
+            key=(type(e).__name__,),
+            note="the completion notice gives no Grok spend (the balance could not be read at "
+            "the end): read the grok.balance lines of this task's log, or the xAI console",
+            err=type(e).__name__,
+        )
+        return None
+
+
+def _pending_url_finds() -> Optional[int]:
+    """How many URL finds wait for human review (None: unreadable). Never raises."""
+    try:
+        from src.enrichment.fetch_review import list_pending
+
+        return len(list_pending())
+    except Exception as e:  # noqa: BLE001 - the notice goes out without the count, said
+        observe_warn_counted(
+            "urlreview",
+            "count_unreadable",
+            key=(type(e).__name__,),
+            note="the completion notice gives no count of URL finds awaiting review: open the "
+            "URL Review UI to see them",
+            err=type(e).__name__,
+        )
+        return None
+
+
+def _result_claim(results: dict) -> str:
+    """The notice's verdict line: "all enriched" only when the counts prove a clean run."""
+    if phase3_summary.clean_run(results):
+        return (
+            "Result: clean. No step errors or set-aside requests, no map vision errors, map "
+            "feature vision errors or image caption failures, no degraded, deferred or "
+            "unavailable searches, no breaker opens."
+        )
+    if not results:
+        return "Result: finished, but the run's results file was not readable: nothing is proven."
     return (
-        "\n\nPipeline run complete. All entities enriched."
-        + (f"\nBook: {book}" if book else "")
-        + "\n\nEnrichment steps completed:"
-        "\n  1. People (biographical data)"
-        "\n  2. People Groups (organizational history)"
-        "\n  3. Places (geographic context)"
-        "\n  4. Bibliography (source verification)"
-        "\n  5. OpenSERP (images, academic papers)"
-        "\n  6. NOAA weather (historical measurements)"
+        "Result: finished WITH GAPS. Not every entity is proven enriched: see the lines "
+        "below."
     )
+
+
+def _phase3_section(spend: Optional[float], seconds: float, urls: Optional[int]) -> str:
+    """The Phase 3 part of the completion notice: the verdict (only 'clean' when the counts prove
+    it), duration and Grok spend, the degraded / skipped counts, URL finds awaiting review, and
+    that the book is not held (a held book gets no completion notice). ``_notify_complete`` is the
+    only caller."""
+    results = _phase_results()
+    lines = [
+        f"\n\nBook: {_book_for_notice()}",
+        _result_claim(results),
+        f"Duration: {phase3_summary.duration_text(seconds)} (this task). "
+        f"Grok spend: {phase3_summary.spend_text(spend)} (xAI balance fall over this window, "
+        "all tasks in this window; batch jobs billed later are not included)"
+        + (
+            ""
+            if spend is not None
+            else ". n/a: the balance was unreadable at the start or end, or it ROSE "
+            "(a top-up or month reset), so the fall is not the spend"
+        ),
+    ]
+    degraded = phase3_summary.degraded_lines(results.get("run_summary"))
+    lines += [f"Degraded / skipped: {ln}" for ln in degraded]
+    lines.append(
+        "URL finds awaiting review: " + ("unknown" if urls is None else str(urls))
+    )
+    # always "no": this notice is sent only for outcome COMPLETE, and a complete run removes the
+    # book's queue row (pending_queue.finish), so a held book has no completion notice at all
+    lines.append("Held: no")
+    return "\n".join(lines)
+
+
+def _phase3_next_line(urls: Optional[int]) -> str:
+    """The notice's one 'Next:' line: the URL review link when finds wait, else none."""
+    review = os.environ.get("URL_REVIEW_URL", "")
+    if urls:
+        return f"\n\nNext: review {urls} URL find(s)" + (
+            f": {review}" if review else ""
+        )
+    if urls is None:
+        return "\n\nNext: open the URL Review UI (the pending count was unreadable)"
+    return "\n\nNext: none"
 
 
 def _acquire_nat_lease() -> None:

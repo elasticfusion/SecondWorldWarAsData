@@ -93,18 +93,23 @@ def is_data_corruption(error: BaseException) -> bool:
 STOP_DETAIL_ENV = "STOP_DETAIL_PATH"
 
 
-def record_stop(cause: str, detail: str) -> None:
+def record_stop(
+    cause: str, detail: str, search: Optional[Dict[str, int]] = None
+) -> None:
     """Write this stop's cause and detail where the wrapper reads them (``STOP_DETAIL_PATH``), so
     its deferral and alert can name the service that stopped the run (an OpenSERP outage is a
     ``connectivity`` stop like a Grok outage, but waits longer and is fixed elsewhere). Not a
-    record: a small sidecar the wrapper deletes before each run. Never raises."""
+    record: a small sidecar the wrapper deletes before each run. ``search``: the run's OpenSERP
+    counts (``phase3_summary.search_counts``) for a search stop, so the alert can say how degraded
+    the searching was. Never raises."""
     path = os.environ.get(STOP_DETAIL_ENV)
     if not path:
         return
     try:
-        Path(path).write_text(
-            json.dumps({"cause": cause, "detail": str(detail)[:300]}), encoding="utf-8"
-        )
+        body: Dict[str, Any] = {"cause": cause, "detail": str(detail)[:300]}
+        if search:
+            body["search"] = {str(k): int(v) for k, v in search.items()}
+        Path(path).write_text(json.dumps(body), encoding="utf-8")
     except OSError as e:
         logger.warning(
             "stop detail not written (%s): the alert names only the cause", e
@@ -129,6 +134,25 @@ def read_stop(path: Path) -> Dict[str, str]:
         if isinstance(data, dict)
         else {}
     )
+
+
+def read_stop_search(path: Path) -> Dict[str, int]:
+    """The OpenSERP counts a search stop recorded (``record_stop(search=...)``), {} when none."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        search = data.get("search") if isinstance(data, dict) else None
+        return {str(k): int(v) for k, v in search.items()} if search else {}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _search_counts_for(detail: str) -> Optional[Dict[str, int]]:
+    """The run's OpenSERP counts when this stop is OpenSERP's (``is_search_block``), else None."""
+    if not is_search_block(detail):
+        return None
+    from src.utils.phase3_summary import search_counts
+
+    return search_counts()
 
 
 def run_main(main: Callable[[], Any]) -> Any:
@@ -191,7 +215,7 @@ def run_main(main: Callable[[], Any]) -> Any:
         )
         return EXIT_FUNDING
     except GrokUnreachable as e:
-        record_stop("connectivity", str(e))
+        record_stop("connectivity", str(e), _search_counts_for(str(e)))
         # escalate=False: same run-failure alert as the funding stop above
         observe_error(
             "phase",

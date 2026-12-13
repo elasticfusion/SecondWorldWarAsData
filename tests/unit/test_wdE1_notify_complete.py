@@ -19,12 +19,19 @@ def test_held_book_gets_no_complete_notice(monkeypatch):
     pub.assert_not_called()
 
 
-def test_completed_book_notice_says_enriched(monkeypatch):
+def test_completed_book_notice_claims_nothing_the_counts_do_not_prove(
+    monkeypatch, tmp_path
+):
     monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:topic")
+    monkeypatch.setattr(ee, "WORKDIR", tmp_path)  # no results file: nothing is proven
+    monkeypatch.setattr(ee, "_pending_url_finds", lambda: 0)
+    monkeypatch.setattr(ee, "_grok_spend", lambda: None)
     pub = mock.Mock(return_value=True)
     monkeypatch.setattr(ee, "publish_alert", pub)
     ee._notify_complete(P3, ee._OUTCOME_COMPLETE)
-    assert "All entities enriched" in pub.call_args.args[1]
+    body = pub.call_args.args[1]
+    assert "All entities enriched" not in body and "nothing is proven" in body
+    assert pub.call_args.args[0].startswith("WWII Pipeline: Phase 3 complete — ")
 
 
 def test_no_topic_warns_with_action(monkeypatch):

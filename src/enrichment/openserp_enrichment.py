@@ -164,6 +164,7 @@ _METRIC_KEYS = (
     # verify_reasked counts answers of the wrong shape that were evicted and asked once more
     "verify_reasked",
     "breaker_opened",
+    "queries_timeout",  # OpenSERP requests that timed out (no answer: counted toward the breaker)
     # answers whose results match nothing of the query but its first word (degraded engines,
     # owner 2026-12-12): not cached, counted toward the degraded stop
     "queries_degraded",
@@ -842,6 +843,8 @@ def _live_search(
         # the breaker: OpenSERP itself answered
         raise _SearchFailed(query[:60]) from None
     except Exception as e:  # noqa: BLE001 - any failure: no answer, counted
+        if isinstance(e, requests.exceptions.Timeout):
+            _metric("queries_timeout")
         logger.warning(
             "OpenSERP [%s]: %s - no results for this query (counted toward the circuit "
             "breaker); many of these: check the OpenSERP service health and its logs",

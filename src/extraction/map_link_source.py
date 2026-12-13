@@ -25,7 +25,12 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import error_site, observe, observe_warn  # noqa: E402
+from src.utils.observe import (  # noqa: E402
+    error_site,
+    observe,
+    observe_warn,
+    observe_warn_every,
+)
 from src.grok_client import BatchModeCollecting, book_scope
 from src.utils.batch_pending import Pending
 
@@ -97,9 +102,10 @@ def _vision_depicted(
     except BatchModeCollecting:
         raise  # queued for the batch, not an answer: the caller must not stamp or cache a verdict
     except Exception as e:  # noqa: BLE001 - a vision error must not crash the ingest
-        observe_warn(
+        observe_warn_every(
             "map_link",
             "vision_error",
+            key=(type(e).__name__,),
             url=img_url[:120],
             err=type(e).__name__,
             at=error_site(e),
@@ -374,9 +380,10 @@ def _read_figure_vision(
     except BatchModeCollecting:
         raise
     except Exception as e:  # noqa: BLE001 - one figure must not stop the others
-        observe_warn(
+        observe_warn_every(
             "map_link",
             "vision_error",
+            key=(type(e).__name__,),
             url=key[:120],
             err=type(e).__name__,
             at=error_site(e),

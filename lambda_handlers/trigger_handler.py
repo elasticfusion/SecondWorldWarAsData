@@ -18,13 +18,16 @@ import boto3
 from src.utils import lock_token
 from src.utils.lock_token import LOCK_TOKEN_ENV
 from src.utils.record_lock import condition_failed
+from src.utils.text_controls import mask_secrets
 from src.dedup import REVIEW_STATUS_KEY as DEDUP_STATUS_KEY, reset_review_status
 from src.utils.observe import (
     observe,
     observe_alert,
     observe_error,
     observe_warn,
+    bound_book_name,
     observe_warn_counted,
+    publish_alert,
 )
 from src.utils.aws_clients import (
     cache_table_name,
@@ -3838,21 +3841,52 @@ def _launch_plan(task_def, family, book_name):
     )
 
 
+def _launch_attempt_lines(family: str, book_name: str) -> str:
+    """For a Phase 3 launch: which attempt this is and, on a relaunch, why the book stopped before
+    (the cause and reason on its queue row). '' for other tasks, and when the row cannot be read
+    (the launch notice still goes out)."""
+    if family != TASK_FAMILIES.get(PHASE3_TASK_DEF) or not book_name:
+        return ""
+    from src.utils import pending_queue
+
+    try:
+        cap = pending_queue.max_attempts(_trigger_config())
+        state = pending_queue.book_state(_alert_dynamo(), book_name)
+    except Exception as e:  # noqa: BLE001 - the launch notice still goes out
+        observe(
+            "launch",
+            "attempt_unreadable",
+            status="warn",
+            book=book_name,
+            err=type(e).__name__,
+            note="the launch notice has no attempt number: "
+            f"`{pending_queue.RESUME_COMMAND} list` shows the book's queue state",
+        )
+        return ""
+    attempt = f"\nAttempt: {state['attempts'] + 1} of {cap}"
+    if not state["attempts"] and not state["cause"]:
+        return attempt
+    why = mask_secrets(" ".join(f"{state['cause']} {state['reason']}".split()))[:200]
+    return attempt + (
+        f"\nRelaunch after: {why}"
+        if why
+        else "\nRelaunch after: the previous attempt ended with no recorded cause"
+    )
+
+
 def _notify_launch(family: str, book_name: str, source: str) -> None:
-    """Send SNS notification that a pipeline task was launched."""
+    """Tell the operator a pipeline task was launched, through the one publisher (publish_alert:
+    masked, bounded, never raises). A Phase 3 launch says its attempt number and, on a relaunch,
+    why the book stopped before."""
     topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", NOTIFY_TOPIC)
     if not topic_arn:
         return
-    try:
-        phase = family.split("-")[-1] if "-" in family else family
-        msg = f"Pipeline task launched: {phase}\nBook: {book_name or 'all'}\nSource: {source}"
-        boto3.client("sns").publish(
-            TopicArn=topic_arn,
-            Subject=f"WWII Pipeline: {phase} started",
-            Message=msg,
-        )
-    except Exception as e:
-        logger.warning("Failed to send notification: %s", e)
+    phase = family.split("-")[-1] if "-" in family else family
+    msg = (
+        f"Pipeline task launched: {phase}\nBook: {bound_book_name(book_name, 'all')}"
+        f"\nSource: {source}" + _launch_attempt_lines(family, book_name)
+    )
+    publish_alert(f"WWII Pipeline: {phase} started", msg, topic_arn=topic_arn)
 
 
 def _queue_pending(keys):

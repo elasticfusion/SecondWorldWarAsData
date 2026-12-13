@@ -38,29 +38,6 @@ logger = logging.getLogger(__name__)
 # operator-facing source_stats error — prevents OBSERV log-line forging (repo convention).
 
 
-def _notify_enrichment_started() -> None:
-    """Send SNS notification that enrichment is starting (downloads complete)."""
-    if not os.environ.get("ECS_CONTAINER_METADATA_URI"):
-        return  # Local mode
-    try:
-        import boto3
-
-        topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
-        if not topic_arn:
-            return
-        from src.utils.config import get_aws_region
-
-        region = get_aws_region()
-        book = os.environ.get("BOOK_NAME", "all")
-        boto3.client("sns", region_name=region).publish(
-            TopicArn=topic_arn,
-            Subject="WWII Pipeline: Phase 3 enrichment in progress",
-            Message=f"Enrichment started (downloads complete, API calls beginning).\nBook: {book}",
-        )
-    except Exception as e:  # noqa: BLE001 - best-effort notify, but DON'T go silent
-        logger.warning("Could not send enrichment-started notification: %s", e)
-
-
 def _update_lock_status(status: str) -> None:
     """Update the Phase 3 lock with current enrichment status (best-effort)."""
     if not os.environ.get("ECS_CONTAINER_METADATA_URI"):
@@ -1292,6 +1269,12 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
     return total_enriched
 
 
+def _run_summary() -> dict:
+    from src.utils import phase3_summary
+
+    return phase3_summary.snapshot()
+
+
 def _service_outages() -> dict:
     from src.utils import service_outage
 
@@ -1488,9 +1471,6 @@ def main():
 
     log_policy()  # task 1.9: what this run trusts and how far links are followed
 
-    # Notify: enrichment is starting (downloads complete, real work beginning)
-    _notify_enrichment_started()
-
     if args.max_items:
         logger.info(f"Limiting to {args.max_items} items per entity type")
     if args.no_references:
@@ -1567,6 +1547,9 @@ def main():
             # D37-5: the services that failed / answered this run (the wrapper re-queues a book
             # whose sources were down: src/utils/source_outages)
             "service_outages": _service_outages(),
+            # the run's search health and repeating per-item warnings: the completion notice's
+            # degraded / skipped lines (src/utils/phase3_summary)
+            "run_summary": _run_summary(),
         },
     )
 
