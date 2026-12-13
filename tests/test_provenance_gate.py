@@ -82,15 +82,15 @@ def test_a_report_upload_failure_is_not_a_failed_validation(monkeypatch, tmp_pat
 def test_the_gate_alert_names_what_holds_phase3(monkeypatch, held_by, subject, link):
     monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:aws:sns:us-east-1:1:t")
     monkeypatch.setenv("DEDUP_REVIEW_URL", "https://review")
-    sns = mock.Mock()
+    sent = mock.Mock(return_value=True)  # the one publisher (observe.publish_alert)
     with (
-        mock.patch.object(ee.boto3, "client", return_value=sns),
+        mock.patch.object(ee, "publish_alert", sent),
+        mock.patch.object(ee.boto3, "client"),
         mock.patch.object(ee, "_topic_has_confirmed_sub", return_value=True),
     ):
         ee._notify_dedup_gate("block", "why", held_by)
-    kwargs = sns.publish.call_args.kwargs
-    assert kwargs["Subject"] == subject
-    assert ("Dedup Review UI" in kwargs["Message"]) == link
+    assert sent.call_args.args[0] == subject
+    assert ("Dedup Review UI" in sent.call_args.args[1]) == link
 
 
 def test_a_validation_that_cannot_run_fails_closed(monkeypatch):

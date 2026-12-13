@@ -18,13 +18,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
-
-import boto3
 
 from src.ingestion.book_slug import _SAFE_SLUG_RE
 from src.utils.config import get_aws_region
-from src.utils.observe import observe, observe_warn, observe_warn_counted
+from src.utils.observe import observe, observe_warn, observe_warn_counted, publish_alert
 
 logger = logging.getLogger(__name__)
 
@@ -170,23 +167,17 @@ def reject_to_review(
             "needs-review/ and re-reject the upload",
         )
 
-    topic = os.getenv("NOTIFICATION_TOPIC_ARN", "")
-    if topic:
-        try:
-            boto3.client("sns", region_name=region).publish(
-                TopicArn=topic,
-                Subject=_sns_subject(
-                    alert_subject or f"WWII Pipeline: {category} rejected to review"
-                ),
-                Message=alert_message
-                or (
-                    f"Rejected {key} — {reason}. A needs-review marker was written "
-                    f"to s3://{bucket}/{marker_key}. The file needs more extensive "
-                    f"evaluation (verify its true type / disposition and re-route)."
-                ),
-            )
-        except Exception as e:  # pragma: no cover - best-effort alert
-            logger.warning("Could not alert on reject for %s: %s", key, e)
+    publish_alert(  # the one publisher: email + Slack; never raises
+        _sns_subject(alert_subject or f"WWII Pipeline: {category} rejected to review"),
+        alert_message
+        or (
+            f"Rejected {key} — {reason}. A needs-review marker was written "
+            f"to s3://{bucket}/{marker_key}. The file needs more extensive "
+            f"evaluation (verify its true type / disposition and re-route)."
+        ),
+        region=region,
+        attempts=3,  # no deadline here: one SNS blip must not drop the reject alert
+    )
     return marker_key
 
 

@@ -55,7 +55,6 @@ def test_a_handed_off_round_enqueues_that_batch_and_ends(ep):
     _metrics(ep, "older", 2000)  # newer file, earlier round (downloaded from S3)
     with (
         mock.patch.object(ep, "_enqueue_or_alert") as enqueue,
-        mock.patch.object(ep, "_notify_batch_submitted") as old_notice,
         mock.patch.object(ep, "_log_handed_off") as alert,
         mock.patch("src.utils.job_queue.update_job_status") as status,
         mock.patch("src.utils.job_queue.get_active_jobs", return_value=[]),
@@ -68,7 +67,7 @@ def test_a_handed_off_round_enqueues_that_batch_and_ends(ep):
     alert.assert_called_once_with(
         "new", "phase2-B-1files-r2-new", "phase2_extract.py"
     )  # a log line, not an alert
-    old_notice.assert_not_called()  # not also the old "batch submitted" notice
+    assert not hasattr(ep, "_notify_batch_submitted")  # removed in batch C
     status.assert_called_once_with("prev", "retrieved")
     ep._post_process.assert_not_called()
 

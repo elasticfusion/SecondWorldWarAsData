@@ -322,17 +322,16 @@ def _unchanged_since_upload(
     )
 
 
-_ALERTED: set = set()  # (key, sha256 of our bytes) already alerted by this process
+_ALERTED: set = set()  # (record key, reason) already alerted by this process
 _ALERTED_LOCK = threading.Lock()
 
 
-def _alert_quarantine(
-    refusal: NotMergeable, key: str, ours_raw: bytes, held: str
-) -> None:
-    """An error alert the first time this process quarantines these bytes for ``key``; the
-    sync repeats (the base snapshot is unchanged, so every sync re-merges) are only counted.
-    """
-    marker = (key, hashlib.sha256(ours_raw).hexdigest())
+def _alert_quarantine(refusal: NotMergeable, key: str, held: str) -> None:
+    """ONE error alert per record and reason per process (a task): the sync repeats (the base
+    snapshot is unchanged, so every sync re-merges) and a changed local copy of the same record are
+    only counted: the repeat line carries the running count (the 1st, then every 25th) and the
+    latest held copy. 108 alerts in 7 days came from one file."""
+    marker = (key, refusal.reason)
     with _ALERTED_LOCK:
         first = marker not in _ALERTED
         _ALERTED.add(marker)
@@ -359,7 +358,7 @@ def _merge_upload(
         body = _merged_body(s3, bucket, key, ours_raw, base_root)
     except NotMergeable as refusal:
         held = _quarantine_local(s3, bucket, key, ours_raw)
-        _alert_quarantine(refusal, key, ours_raw, held)
+        _alert_quarantine(refusal, key, held)
         return "quarantined"
     if body == b"":
         return "unchanged"

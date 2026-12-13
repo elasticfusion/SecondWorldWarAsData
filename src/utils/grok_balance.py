@@ -217,7 +217,11 @@ class LowBalanceMonitor:
         read: Callable[[], float] = balance_usd,
         floor_usd: float = 0.0,
         floor_reached: Optional[Callable[[float], None]] = None,
+        on_read: Optional[Callable[[Optional[float]], None]] = None,
     ):
+        self._on_read = (
+            on_read  # called with every balance read (the run-health heartbeat)
+        )
         self._alert_usd = alert_usd
         self._interval = max(60, int(minutes) * 60)
         self._alert = alert
@@ -235,9 +239,13 @@ class LowBalanceMonitor:
             usd = self._read()
         except BalanceUnreadable as e:
             self._unreadable(e.reason)
+            self._say_read(
+                None
+            )  # the heartbeat's time trigger must not need a readable balance
             return None
         except Exception as e:  # noqa: BLE001 - a monitor bug must not stop the run
             self._unreadable(type(e).__name__)
+            self._say_read(None)
             return None
         observe(
             "grok",
@@ -246,6 +254,7 @@ class LowBalanceMonitor:
             usd=round(usd, 2),
             alert_at=round(self._alert_usd, 2),
         )
+        self._say_read(usd)
         if (
             self._stop.is_set() or self._floor_said
         ):  # the phase ended, or its work stopped
@@ -270,6 +279,22 @@ class LowBalanceMonitor:
         if usd <= self._alert_usd:
             self._alert(usd)
         return usd
+
+    def _say_read(self, usd: Optional[float]) -> None:
+        """Tell ``on_read`` the balance (None when unreadable), while the phase runs. Never
+        raises."""
+        if self._on_read is None or self._stop.is_set():
+            return
+        try:
+            self._on_read(usd)
+        except Exception as e:  # noqa: BLE001 - a heartbeat bug must not stop the run
+            observe(
+                "grok",
+                "on_read_failed",
+                status="warn",
+                err=type(e).__name__,
+                note="the per-read callback failed; the balance checks go on",
+            )
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):

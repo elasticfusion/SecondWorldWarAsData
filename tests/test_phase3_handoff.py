@@ -70,7 +70,7 @@ def test_a_handed_off_phase3_round_is_enqueued_and_the_task_leaves_cleanly(ep):
         mock.patch.object(ee, "_log_handed_off") as alert,
     ):
         ee._settle_phase2_task(P3, 75)  # no SystemExit
-    enq.assert_called_once_with(P3, batch_id="b9", notify=False)
+    enq.assert_called_once_with(P3, batch_id="b9")
     alert.assert_called_once_with("b9", "phase3-BookA-r2-40reqs", P3)
     # saved, then: attempt given back, lock freed, NAT demand dropped; NOT post-processed
     assert "_final_sync" in ep and "_post_process" not in ep

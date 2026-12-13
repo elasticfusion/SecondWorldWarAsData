@@ -16,7 +16,7 @@ import boto3
 
 from src.utils.record_lock import condition_failed
 from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
-from src.utils.observe import observe, observe_error
+from src.utils.observe import observe, observe_error, publish_alert
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -812,14 +812,12 @@ def _alert_partial_batch_failure(
 
 
 def _notify(message: str) -> None:
-    """Send SNS notification."""
-    if not NOTIFICATION_TOPIC_ARN:
-        return
-    try:
-        boto3.client("sns", region_name=REGION).publish(
-            TopicArn=NOTIFICATION_TOPIC_ARN,
-            Subject="WWII Pipeline: Batch Status",
-            Message=message,
-        )
-    except Exception as e:
-        logger.warning("Failed to notify: %s", e)
+    """Send the batch status notice through the one publisher (``observe.publish_alert``: secrets
+    masked, short timeouts, a failure is logged and never raised)."""
+    publish_alert(
+        "WWII Pipeline: Batch Status",
+        message,
+        topic_arn=NOTIFICATION_TOPIC_ARN,
+        region=REGION,
+        attempts=3,  # a Lambda with time to spare: one SNS blip must not drop the notice
+    )

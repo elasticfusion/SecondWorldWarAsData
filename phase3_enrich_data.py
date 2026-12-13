@@ -1301,12 +1301,17 @@ def _write_phase_results(output_dir: Path, payload: dict) -> None:
 
 def _stat_enriched(source_stats: dict, name: str) -> int:
     """What a step enriched in the earlier passes of this run (rounds repeat the pass)."""
-    return int(source_stats.get(name, {}).get("enriched", 0) or 0)
+    st = source_stats.get(name)
+    return int(st.get("enriched", 0) or 0) if isinstance(st, dict) else 0
 
 
 def _sources_with(source_stats: dict, status: str) -> list:
     """The steps whose status is ``status`` ("error": raised; "pending": requests set aside)."""
-    return sorted(n for n, st in source_stats.items() if st.get("status") == status)
+    return sorted(
+        n
+        for n, st in source_stats.items()
+        if isinstance(st, dict) and st.get("status") == status
+    )
 
 
 def _results_note(args, enriched: int, source_stats: dict, **fields) -> None:
@@ -1701,9 +1706,14 @@ def run_enrichment_step(source_stats: dict, name: str, fn) -> int:
     """
     from src.utils.observe import observe, observe_error
 
+    from src.utils import phase3_summary
+
     tally = _StepLogTally()
     root = logging.getLogger()
     observe("phase3", "step_start", name=name)
+    phase3_summary.record_progress(
+        name, "running", source_stats
+    )  # the heartbeat's "now"
     started = time.monotonic()
     root.addHandler(tally)
     try:
@@ -1738,6 +1748,7 @@ def run_enrichment_step(source_stats: dict, name: str, fn) -> int:
         "enriched": count + _stat_enriched(source_stats, name),
         "status": status,
     }
+    phase3_summary.record_progress(name, "done", source_stats)
     observe(
         "phase3",
         "step",

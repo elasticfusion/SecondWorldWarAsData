@@ -412,20 +412,20 @@ def _alert_systematic(clusters: List[Dict[str, Any]], block_rate: float) -> None
         "Action: fix the extraction/dedup/schema code for the above entity(ies); "
         "see output/metrics/validation_stats.json for the full breakdown."
     )
-    try:
-        import boto3
+    from src.utils.observe import observe_error, publish_alert
 
-        boto3.client("sns", region_name=get_aws_region()).publish(
-            TopicArn=topic,
-            Subject="WWII Pipeline: DATA QUALITY — systematic validation failures",
-            Message="\n".join(lines),
-        )
+    try:
+        if not publish_alert(
+            "WWII Pipeline: DATA QUALITY — systematic validation failures",
+            "\n".join(lines),
+            topic_arn=topic,
+            region=get_aws_region(),
+        ):
+            raise RuntimeError("publish_alert returned False")
         logger.info(
             "Sent systematic-failure data-quality alert (%d cluster(s))", len(clusters)
         )
     except Exception as e:  # noqa: BLE001 - alerting is best-effort
-        from src.utils.observe import observe_error
-
         observe_error(
             "validation_stats",
             "alert_failed",

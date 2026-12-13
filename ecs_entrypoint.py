@@ -447,6 +447,9 @@ _APP_DIR = "/app"  # the phase process's working directory
 _STOP_DETAIL = WORKDIR / ".stop_detail.json"
 # the first error the phase process logged (observe.FIRST_ERROR_ENV), same place and rule
 _FIRST_ERROR = WORKDIR / ".first_error.txt"
+_PHASE_PROGRESS = (
+    WORKDIR / ".phase_progress.json"
+)  # the phase's "now", for the heartbeat
 _sigterm_running = threading.Event()
 
 
@@ -463,8 +466,10 @@ def _run_child(cmd: list, env: dict) -> "subprocess.CompletedProcess":
 
     _STOP_DETAIL.unlink(missing_ok=True)  # only this run's stop may be read back
     _FIRST_ERROR.unlink(missing_ok=True)  # and only this run's first error
+    _PHASE_PROGRESS.unlink(missing_ok=True)  # and only this run's progress
     env = {
         **env,
+        phase3_summary.PROGRESS_ENV: str(_PHASE_PROGRESS),
         stop_cause.STOP_DETAIL_ENV: str(_STOP_DETAIL),
         FIRST_ERROR_ENV: str(_FIRST_ERROR),
     }
@@ -2063,6 +2068,24 @@ def _funds_stop_file() -> Path:
     return path
 
 
+def _heartbeat_for(
+    phase_script: str,
+) -> Optional[Callable[[Optional[float]], Any]]:
+    """The run-health heartbeat's ``tick`` for a Phase 3 run (None for other phases): a "still
+    running" notice when the run is long or costly (``phase3.heartbeat_*``), see
+    ``phase3_heartbeat``."""
+    if "phase3" not in phase_script:
+        return None
+    from src.utils import phase3_heartbeat
+
+    return phase3_heartbeat.Heartbeat(
+        _config_or_empty(),
+        _TASK_START_TS,
+        _balance_start.get("usd"),
+        progress_path=_PHASE_PROGRESS,
+    ).tick
+
+
 def _start_balance_monitor(phase_script: str, stop_file: Optional[Path] = None):
     """During a Grok phase, read the xAI balance every ``balance_check_minutes``: a warning every
     hour while it is at or under ``credit_warn_usd`` ($50), and under ``credit_floor_usd`` ($25)
@@ -2134,6 +2157,7 @@ def _start_balance_monitor(phase_script: str, stop_file: Optional[Path] = None):
         unreadable,
         floor_usd=floor,
         floor_reached=floor_reached,
+        on_read=_heartbeat_for(phase_script),
     )
     monitor.start()
     return monitor
@@ -4750,7 +4774,6 @@ def _post_process_phase3(phase_script: str) -> str:
             _offramp_doc_needs_review(check.problem)
         elif not check.problem:
             _clear_validation_failures()
-        _notify_url_review_pending()  # email the operator if URL finds await human review
         # After every merge (dedup auto-merge, bibliography reconcile, review-UI merges): the book
         # is "done" only if its provenance holds - in gate mode block, held for review instead.
         # the corpus the fix refreshed is reused; if its refresh failed, the gate refreshes itself
@@ -4773,6 +4796,12 @@ def _post_process_phase3(phase_script: str) -> str:
         # released even if the repair or the gate raises (D10; the enrich row then stays
         # queued for the reconcile), and before the next book is triggered: it needs the lock
         _remove_lock(phase_script)
+    # the outcome is known: a finished book's completion notice carries the URL finds; a held or
+    # retried one has no completion notice, so its pending finds are said here. Known gaps (both
+    # leave the finds pending, never lost: the next run's notice names them): an exception above
+    # skips this, but its own failure alert stops the task; an undelivered completion notice
+    # is logged as alert.publish_failed with its full text
+    _notify_url_review_pending(outcome)
     next_enrich = _get_next_pending_enrich()
     if next_enrich:
         logger.info(
@@ -5431,8 +5460,11 @@ def _notify_dedup_gate(action: str, reason: str, held_by: tuple = ("dedup",)) ->
     )
     try:
         message = _dedup_gate_message(action, reason, held_by)
-        sns = boto3.client("sns", region_name=REGION)
-        sns.publish(TopicArn=topic_arn, Subject=subject, Message=message)
+        if not publish_alert(subject, message, topic_arn=topic_arn, attempts=3):
+            raise RuntimeError("publish_alert returned False")
+        sns = boto3.client(
+            "sns", region_name=REGION
+        )  # read-only: list the subscriptions
         # Observability: a publish to a topic with NO confirmed subscriber "succeeds" but reaches
         # no inbox — a clean "dedup auto-proceed" then looks identical to a broken notifier. Emit a
         # greppable OBSERV stating the outcome AND whether it will actually be delivered.
@@ -5472,21 +5504,21 @@ def _notify_dedup_gate(action: str, reason: str, held_by: tuple = ("dedup",)) ->
         )
 
 
-def _notify_url_review_pending() -> None:
-    """At the end of Phase 3, email the operator if TEXTUAL fetch-finds await human review.
-
-    Non-blocking + fail-safe. Mirrors _notify_dedup_gate: publishes to NOTIFICATION_TOPIC_ARN with
-    the count of pending finds and the URL Review UI deep link (URL_REVIEW_URL) so the operator can
-    affirm (→ ingest) or reject (→ won't do) without hunting for the link. Never raises.
-    """
+def _notify_url_review_pending(outcome: str = _OUTCOME_HELD) -> None:
+    """For a Phase 3 run that did NOT complete (held, or retried): tell the operator that
+    TEXTUAL fetch-finds still await human review, with the URL Review UI link. A completed run
+    never sends this: its completion notice carries the count and the link (``_phase3_section``,
+    ``_phase3_next_line``). Called from ``_post_process_phase3`` once the outcome is known.
+    Non-blocking and fail-safe; never raises."""
+    if outcome == _OUTCOME_COMPLETE:
+        return  # folded into the completion notice: one message for a finished book
     topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
     if not topic_arn:
         return
     try:
         from src.enrichment.fetch_review import list_pending
 
-        pending = list_pending()
-        count = len(pending)
+        count = len(list_pending())
         if count <= 0:
             observe(
                 "urlreview",
@@ -5496,8 +5528,12 @@ def _notify_url_review_pending() -> None:
                 note="no review email",
             )
             return
+        book = _book_for_notice()
         message = (
-            f"Phase 3 complete — {count} URL(s) await human review.\n"
+            f"{count} URL find(s) await human review for {book}.\n"
+            f"This Phase 3 run did NOT complete (outcome: {outcome}; its own hold or retry "
+            "alert says why), so there is no completion summary. The finds are still "
+            "pending: review them whenever you like, they do not block the book.\n"
             f"Bucket: {BUCKET}\n\n"
             "These are Grok-confirmed primary-source finds (wayback/NARA/archive.org/Gutenberg). "
             "Affirm to promote a URL into Phase-0/1 ingestion (like an uploaded source), or reject "
@@ -5506,8 +5542,9 @@ def _notify_url_review_pending() -> None:
         review_url = os.environ.get("URL_REVIEW_URL", "")
         if review_url:
             message += f"\n\nURL Review UI: {review_url}"
+        noun = "find awaits" if count == 1 else "finds await"
         if publish_alert(
-            f"WWII Pipeline: {count} URL(s) await review",
+            f"WWII Pipeline: {count} URL {noun} review ({book})",
             message,
             topic_arn=topic_arn,
             attempts=3,
@@ -7386,15 +7423,19 @@ def _counts_lines(results: dict, counts: dict) -> list:
 def _source_lines(results: dict) -> list:
     """C3: per-source enrichment stats - partial success and any source failure, for the
     operator (the notice goes to the phase2-complete topic: email + Slack)."""
-    source_stats = results.get("source_stats") or {}
-    if not source_stats:
+    source_stats = results.get("source_stats")
+    if not source_stats or not isinstance(source_stats, dict):
         return []
     return ["\n\nEnrichment by source:"] + [
         _source_line(src, st) for src, st in sorted(source_stats.items())
     ]
 
 
-def _source_line(src: str, st: dict) -> str:
+def _source_line(src: str, st: Any) -> str:
+    if not isinstance(
+        st, dict
+    ):  # a plain count (or junk) from a step: shown, never assumed
+        return f"\n  ? {src}: {' '.join(str(st).split())[:60]} (no step stats)"
     if st.get("status") == "error":
         return f"\n  ✗ {src}: ERROR — {st.get('error', 'see logs')}"
     if st.get("status") == "pending":
@@ -7496,7 +7537,7 @@ def _result_claim(results: dict) -> str:
         return (
             "Result: clean. No step errors or set-aside requests, no map vision errors, map "
             "feature vision errors or image caption failures, no degraded, deferred or "
-            "unavailable searches, no breaker opens."
+            "unavailable searches, no links still not ready, no breaker opens."
         )
     if not results:
         return "Result: finished, but the run's results file was not readable: nothing is proven."
@@ -8118,12 +8159,11 @@ def _log_handed_off(
     )
 
 
-def _enqueue_from_metrics(
-    phase_script: str, batch_id: str = "", notify: bool = True
-) -> bool:
+def _enqueue_from_metrics(phase_script: str, batch_id: str = "") -> bool:
     """Find the latest batch metrics (or those of ``batch_id``) and enqueue the job. Returns True
-    if a batch was enqueued. ``notify`` - send the "batch submitted" notification for a pending
-    job (Phase 2's hand-off is logged instead)."""
+    if a batch was enqueued. No "batch submitted" notice: it carries no decision (the hand-off
+    is logged, and the poller's "Batch Status" notices cover failure, partial failure and
+    completion)."""
     metrics = _batch_metrics(batch_id)
     if metrics is None:
         return False
@@ -8164,7 +8204,7 @@ def _enqueue_from_metrics(
             answered=_answered(metrics),
             note="recorded as retrieved (nothing for the poller)",
         )
-    written = _enqueue_or_alert(
+    _enqueue_or_alert(
         batch_id,
         phase,
         book,
@@ -8172,8 +8212,6 @@ def _enqueue_from_metrics(
         request_count,
         status=status,
     )
-    if status == "pending" and notify and written:
-        _notify_batch_submitted(phase, book, batch_id, request_count)
     return True
 
 
@@ -8335,9 +8373,7 @@ def _settle_handed_off(phase_script: str) -> None:
     if not pending and results.get("pending_drain") and "phase3" in phase_script:
         _leave_phase3_for_workers(phase_script, str(results["pending_drain"]))
         return
-    enqueued = bool(pending) and _enqueue_from_metrics(
-        phase_script, batch_id=pending, notify=False
-    )
+    enqueued = bool(pending) and _enqueue_from_metrics(phase_script, batch_id=pending)
     _final_sync(phase_script)
     _stop_openserp_if_running(phase_script)
     if "phase3" in phase_script:
@@ -8491,26 +8527,6 @@ def _enqueue_or_alert(
             f"check that batch_job#{batch_id} exists and the job_queue table is reachable.",
         )
     return True
-
-
-def _notify_batch_submitted(
-    phase: str, book: str, batch_id: str, request_count: int
-) -> None:
-    """Send SNS notification that batch was submitted."""
-    topic_arn = os.environ.get("SNS_TOPIC_ARN", "")
-    if not topic_arn:
-        return
-    publish_alert(
-        f"WWII Pipeline: {phase} batch submitted ({request_count} requests)",
-        f"Batch submitted successfully.\n\n"
-        f"Phase: {phase}\n"
-        f"Book: {book}\n"
-        f"Batch ID: {batch_id}\n"
-        f"Requests: {request_count}\n\n"
-        f"The batch poller will retrieve results when complete.",
-        topic_arn=topic_arn,
-        attempts=3,
-    )
 
 
 def _populate_cache(grok_client, mapped: dict, batch_id: str) -> int:

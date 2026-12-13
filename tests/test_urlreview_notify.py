@@ -1,4 +1,5 @@
-"""Phase-3 URL-review completion notification: fires only when pending>0, fail-safe."""
+"""Phase-3 URL-review notice: only for a run that did NOT complete (a completed run folds the
+count into its completion notice), only when pending>0, fail-safe."""
 
 import os
 
@@ -22,6 +23,7 @@ def test_zero_pending_no_publish(monkeypatch):
 
 
 def test_pending_publishes_with_link(monkeypatch):
+    monkeypatch.setenv("BOOK_NAME", "B")
     monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:aws:sns:us-east-1:1:t")
     monkeypatch.setenv("URL_REVIEW_URL", "https://api/app/urlreview")
     monkeypatch.setattr(
@@ -31,8 +33,23 @@ def test_pending_publishes_with_link(monkeypatch):
     published = {}
     monkeypatch.setattr(E, "publish_alert", _fake_publish(published))
     E._notify_url_review_pending()
-    assert "2 URL(s)" in published["subject"]
+    assert published["subject"] == "WWII Pipeline: 2 URL finds await review (B)"
     assert "https://api/app/urlreview" in published["msg"]
+    assert "did NOT complete" in published["msg"]
+    assert "Phase 3 complete" not in published["msg"]  # the old, false title
+
+
+def test_a_completed_run_sends_no_second_message(monkeypatch):
+    monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:aws:sns:us-east-1:1:t")
+    monkeypatch.setattr(
+        "src.enrichment.fetch_review.list_pending", lambda: [{"fetch_event_id": "e1"}]
+    )
+    published = {}
+    monkeypatch.setattr(E, "publish_alert", _fake_publish(published))
+    E._notify_url_review_pending(E._OUTCOME_COMPLETE)
+    assert (
+        "msg" not in published
+    )  # the completion notice carries the count and the link
 
 
 def test_failsafe_on_error(monkeypatch):

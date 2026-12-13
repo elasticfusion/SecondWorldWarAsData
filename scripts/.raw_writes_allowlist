@@ -149,3 +149,6 @@ src/utils/id_aliases.py	f.write(json.dumps(row) + "\n")	append-only local id-ali
 ecs_entrypoint.py	tmp.write_text(detail, encoding="utf-8")	the in-run funds-stop flag file (one status line for the phase subprocess, /tmp; not an entity record)
 src/utils/stop_cause.py	Path(path).write_text(json.dumps(body), encoding="utf-8")	the stop-detail sidecar (cause + detail of a phase stop for the ECS wrapper, /tmp/pipeline; not an entity record)
 src/utils/observe.py	with open(path, "x", encoding="utf-8") as f:  # first writer wins	the phase's first-error sidecar for the ECS wrapper's failure alert (/tmp/pipeline; not an entity record)
+src/utils/phase3_summary.py	f.write(json.dumps(body))	the phase progress sidecar (current step and counts for the wrapper heartbeat, /tmp, tmp+replace; not an entity record)
+src/utils/phase3_summary.py	os.replace(	the phase progress sidecar (current step and counts for the wrapper heartbeat, /tmp, tmp+replace; not an entity record)
+src/utils/phase3_summary.py	with os.fdopen(fd, "w", encoding="utf-8") as f:	the phase progress sidecar (current step and counts for the wrapper heartbeat, /tmp, tmp+replace; not an entity record)

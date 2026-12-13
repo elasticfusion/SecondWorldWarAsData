@@ -243,14 +243,13 @@ def test_the_hand_off_does_not_also_send_the_old_submitted_notice(
     )
     with (
         mock.patch.object(ep, "_enqueue_or_alert"),
-        mock.patch.object(ep, "_notify_batch_submitted") as notice,
         mock.patch("src.utils.job_queue.get_active_jobs", return_value=[]),
         mock.patch("src.utils.job_queue._get_table"),
     ):
-        assert ep._enqueue_from_metrics(
-            "phase2_extract.py", batch_id="b-6", notify=False
-        )
-    notice.assert_not_called()
+        assert ep._enqueue_from_metrics("phase2_extract.py", batch_id="b-6")
+    assert not hasattr(
+        ep, "_notify_batch_submitted"
+    )  # batch C: never sent, now removed
 
 
 def test_a_finished_book_logs_one_rounds_summary():

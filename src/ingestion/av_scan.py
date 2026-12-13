@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import time as _time
 import uuid
@@ -38,13 +37,22 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Protocol
 
-import boto3
-
 from src.ingestion.review_reject import reject_to_review
 from src.utils.aws_clients import get_aws_region, is_s3_not_found
-from src.utils.observe import observe, observe_error, observe_info, observe_warn
+from src.utils.outage_alert import RepeatWindow
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    publish_alert,
+)
 
 logger = logging.getLogger(__name__)
+
+# a move that keeps failing (the drain retries every 15 min) alerts once per file per hour, the
+# count of repeats held back in the next alert; the log keeps every line (status=error)
+_MOVE_ALERTS = RepeatWindow()
 
 # Binary extensions whose parsers (fitz / ffmpeg / torch / pandoc) are attack
 # surface. Text (.txt/.md/.html) is intentionally excluded — see module docstring.
@@ -245,21 +253,14 @@ def freeze_submitter(
         )
     except Exception as e:  # noqa: BLE001 - best-effort
         logger.warning("Could not write freeze marker for %s: %s", identity, e)
-    topic = os.getenv("NOTIFICATION_TOPIC_ARN", "")
-    if topic:
-        try:
-            boto3.client("sns", region_name=region).publish(
-                TopicArn=topic,
-                Subject="WWII Pipeline: submitter frozen (infected upload)",
-                Message=(
-                    f"Submitter {identity} flagged for freeze pending review after "
-                    f"infected upload {key} ({signature}). Marker: "
-                    f"s3://{bucket}/{marker}. Enforcement is manual until API-key "
-                    f"disable is wired."
-                ),
-            )
-        except Exception as e:  # noqa: BLE001 - best-effort
-            logger.warning("Could not alert on freeze for %s: %s", identity, e)
+    publish_alert(  # the one publisher: masks secrets, short timeouts, says a failure
+        "WWII Pipeline: submitter frozen (infected upload)",
+        f"Submitter {identity} flagged for freeze pending review after "
+        f"infected upload {key} ({signature}). Marker: "
+        f"s3://{bucket}/{marker}. Enforcement is manual until API-key "
+        f"disable is wired.",
+        region=region,
+    )
 
 
 # copy_object cannot copy an object larger than 5 GiB; above it the managed (multipart) copy is used.
@@ -311,6 +312,26 @@ def _copy_verified(s3_client, bucket: str, src: str, dest: str) -> None:
         raise OSError(f"copy ETag mismatch: source {etag}, copy {copy_etag}")
 
 
+def _alert_move_failed(alert_key: tuple, wanted: bool, **fields) -> None:
+    """One ``av.quarantine_move_failed`` error line; escalated (when ``wanted``) at most once per
+    ``alert_key`` per hour, since the drain retries every cycle (audit #6). An escalation that was
+    not delivered releases the key, so the next drain alerts again. Never raises."""
+    from src.utils.observe import observe_error
+
+    send, held = _MOVE_ALERTS.allow(alert_key) if wanted else (False, 0)
+    delivered: list = []
+    observe_error(
+        "av",
+        "quarantine_move_failed",
+        escalate=send,
+        repeats_held_back=held or None,
+        _delivered=delivered,
+        **fields,
+    )
+    if send and not (delivered and delivered[0]):
+        _MOVE_ALERTS.forget(alert_key)
+
+
 def _move_object(
     s3_client,
     bucket: str,
@@ -327,8 +348,6 @@ def _move_object(
     copy never loses the file). Each step is retried (3 attempts, backoff). Returns True when the
     original is gone and the verified copy exists; on a final failure alerts once (observe_error)
     and returns False with the file still at ``src``. Never raises."""
-    from src.utils.observe import observe_error
-
     sleep = sleep or _time.sleep
     step = "copy"
     try:
@@ -353,13 +372,12 @@ def _move_object(
         if errors is not None:
             errors[code] = errors.get(code, 0) + 1
         quarantine = dest.startswith("quarantine/")
-        observe_error(
-            "av",
-            "quarantine_move_failed",
+        _alert_move_failed(
+            (src, step),
             # owner 2026-12-11: AV notices are a total at the end of a run. ``alert`` (the
             # caller's decision): an infected file's quarantine, or an upload the gate could not
-            # quarantine (it stays at its key, outside unscanned/, where no backstop sees it)
-            escalate=alert,
+            # quarantine (it stays at its key, outside unscanned/, where no backstop sees it).
+            alert,
             note=(
                 f"{step} of {src} to {dest} failed after {_MOVE_ATTEMPTS} attempts ({code}); the "
                 f"file is still at {src} and was NOT moved (reason: {reason or 'n/a'}). Check the "
@@ -938,11 +956,9 @@ def _move_infected(s3_client, bucket: str, src: str, dest: str, signature: str) 
     ``_move_object``) says the file is INFECTED and still in unscanned/, and what to do.
     """
     if not _ensure_prefix(s3_client, bucket, dest):
-        from src.utils.observe import observe_error
-
-        observe_error(
-            "av",
-            "quarantine_move_failed",
+        _alert_move_failed(
+            (src, "prefix"),  # its own problem: its own window
+            True,
             key=src,
             dest=dest,
             note=f"INFECTED file ({signature}) is still in unscanned/ (never processed, never "

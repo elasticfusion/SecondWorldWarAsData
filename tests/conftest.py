@@ -228,6 +228,31 @@ def _fresh_quarantine_alerts():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_outage_alerts():
+    """The OpenSERP outage alerter and the AV move-failure window are per process: each test starts
+    clean, so one test's first alert does not silence the next."""
+    from src.enrichment import bibliography_resolver
+    from src.ingestion import av_scan
+
+    import sys
+
+    from src.utils import phase3_heartbeat
+
+    windows = [bibliography_resolver._OPENSERP_OUTAGE, av_scan._MOVE_ALERTS]
+    # only when a test loaded it: importing the trigger Lambda builds boto3 clients (needs a region)
+    trigger_handler = sys.modules.get("lambda_handlers.trigger_handler")
+    if trigger_handler is not None:
+        windows.append(trigger_handler._BUSY_NOTICES)
+    for w in windows:
+        w.reset()
+    phase3_heartbeat.reset()
+    yield
+    for w in windows:
+        w.reset()
+    phase3_heartbeat.reset()
+
+
+@pytest.fixture(autouse=True)
 def _no_exit_report_of_unknown_finds(monkeypatch):
     """An UNKNOWN find state arms an interpreter-exit alert (find_queue._arm_exit_report); in the
     test process that would fire after pytest has closed its log streams. A test of the arming

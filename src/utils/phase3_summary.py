@@ -11,9 +11,17 @@ Two sides, because the phase script and the ECS wrapper are separate processes:
   ``snapshot()``.
 """
 
+import json
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.utils.observe import counted_warning_totals
+from src.utils.observe import counted_warning_totals, observe_warn_counted
+
+# where the phase says what it is doing now, for the wrapper's run-health heartbeat (set by the
+# wrapper for each phase process, like stop_cause.STOP_DETAIL_ENV)
+PROGRESS_ENV = "PHASE_PROGRESS_PATH"
 
 # per-item warnings that repeat and each cost a Grok call (a bug is asked again every run):
 # (scope, event, the label of the summary line)
@@ -80,6 +88,75 @@ def warning_counts() -> Dict[str, Dict[str, int]]:
 def snapshot() -> Dict[str, Any]:
     """The run's counters for ``.phase_results.json`` (``run_summary``)."""
     return {"search": search_counts(), "warnings": warning_counts()}
+
+
+def enriched_so_far(source_stats: Any) -> int:
+    """The entities the steps have enriched so far (non-dict step values are not counted)."""
+    if not isinstance(source_stats, dict):
+        return 0
+    return sum(
+        _clean_int(st.get("enriched"))
+        for st in source_stats.values()
+        if isinstance(st, dict)
+    )
+
+
+_PROGRESS_MAX_BYTES = 64 * 1024
+
+
+def record_progress(step: str, state: str, source_stats: Any) -> None:
+    """Say where the phase is (``step`` is ``running`` or ``done``), what it enriched so far and
+    its OpenSERP counts, in the sidecar the wrapper's heartbeat reads. Not a record. Never
+    raises."""
+    path = os.environ.get(PROGRESS_ENV)
+    if not path:
+        return
+    try:
+        body = {
+            "step": str(step)[:60],
+            "state": str(state)[:20],
+            "enriched": enriched_so_far(source_stats),
+            "search": search_counts(),
+        }
+        target = Path(path)
+        # a fresh name per write (no fixed .tmp a second writer or a planted link could share)
+        fd, tmp = tempfile.mkstemp(
+            dir=target.parent, prefix=".progress-", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(body))
+            os.replace(
+                tmp, target
+            )  # whole or absent: the reader never sees half a file
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - never raises: a progress note must not stop the phase
+        observe_warn_counted(
+            "phase3",
+            "progress_not_written",
+            key=(type(e).__name__,),
+            note="the Phase 3 heartbeat will lack the current step and counts (the progress "
+            "file could not be written: check the task's /tmp)",
+            err=type(e).__name__,
+        )
+
+
+def read_progress(path: Any) -> Dict[str, Any]:
+    """The phase's last ``record_progress`` ({} when none, unreadable or over
+    ``_PROGRESS_MAX_BYTES``)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(_PROGRESS_MAX_BYTES + 1)
+        if len(raw) > _PROGRESS_MAX_BYTES:
+            return {}  # not ours: record_progress writes a few hundred bytes
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _clean_int(value: Any) -> int:

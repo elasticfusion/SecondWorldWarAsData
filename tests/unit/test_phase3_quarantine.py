@@ -224,7 +224,7 @@ def _stub_post_process(monkeypatch, check, calls, gate=None):
     monkeypatch.setattr(ee, "_clear_validation_failures", lambda: calls.append("clear"))
     monkeypatch.setenv("BOOK_NAME", "BookA")
     monkeypatch.setattr(ee, "_phase3_durable_referential_fix", lambda: check)
-    monkeypatch.setattr(ee, "_notify_url_review_pending", lambda: None)
+    monkeypatch.setattr(ee, "_notify_url_review_pending", lambda *a: None)
     monkeypatch.setattr(ee, "_provenance_gate", gate or (lambda *a, **k: (True, "")))
     monkeypatch.setattr(ee, "_quarantine_records", lambda c: calls.append("records"))
     monkeypatch.setattr(

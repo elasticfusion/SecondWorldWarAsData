@@ -17,6 +17,7 @@ import boto3
 
 from src.utils import lock_token
 from src.utils.lock_token import LOCK_TOKEN_ENV
+from src.utils.outage_alert import RepeatWindow
 from src.utils.record_lock import condition_failed
 from src.utils.text_controls import mask_secrets
 from src.dedup import REVIEW_STATUS_KEY as DEDUP_STATUS_KEY, reset_review_status
@@ -981,17 +982,12 @@ def _alert_anomaly(kind: str, detail: str) -> None:
     did not complete as expected is itself an anomaly, even when the cause is
     unknown. Fans out to email + Slack via the phase2-complete topic."""
     logger.error("ANOMALY [%s]: %s", kind, detail)
-    topic_arn = os.environ.get("NOTIFICATION_TOPIC_ARN", NOTIFY_TOPIC)
-    if not topic_arn:
-        return
-    try:
-        boto3.client("sns").publish(
-            TopicArn=topic_arn,
-            Subject=f"WWII Pipeline ANOMALY: {kind}",
-            Message=f"Anomaly [{kind}] at intake:\n\n{detail}",
-        )
-    except Exception as e:  # pragma: no cover
-        logger.warning("Failed to publish anomaly alert: %s", e)
+    publish_alert(
+        f"WWII Pipeline ANOMALY: {kind}",
+        f"Anomaly [{kind}] at intake:\n\n{detail}",
+        topic_arn=os.environ.get("NOTIFICATION_TOPIC_ARN", NOTIFY_TOPIC),
+        attempts=3,  # no deadline here: one SNS blip must not drop the anomaly
+    )
 
 
 def _ocr_job_in_flight(book: str) -> bool:
@@ -3931,17 +3927,31 @@ def _launch_phase1_if_idle():
     _run_task(PHASE1_TASK_DEF, "pending-queue", book_name=book_name)
 
 
+# one "content queued" notice per busy task family per hour (per Lambda container)
+_BUSY_NOTICES = RepeatWindow()
+
+
 def _notify_phase1_busy(fam: str) -> None:
-    """Log + SNS-notify that the pipeline is busy so Phase 1 is deferred."""
+    """Log + notify (publish_alert: email + Slack) that the pipeline is busy so Phase 1 is
+    deferred. The notice names the busy task family, so the operator can check it is not stuck.
+    """
     logger.info("Pipeline busy (%s active), Phase 1 will run after completion", fam)
-    try:
-        boto3.client("sns").publish(
-            TopicArn=NOTIFY_TOPIC,
-            Subject="WWII Pipeline: Content queued",
-            Message="Pipeline is busy. Content queued for processing when current run completes.",
-        )
-    except Exception as e:
-        logger.warning("Failed to send queued notification: %s", e)
+    send, held = _BUSY_NOTICES.allow(fam)
+    if not send:
+        return  # said within the hour for this task: counted for the next notice
+    if not publish_alert(
+        "WWII Pipeline: Content queued",
+        f"Pipeline is busy ({fam} task active). New content is queued; Phase 1 launches when "
+        f"that task finishes. If no Phase 1 start notice follows, check the {fam} task in ECS "
+        f"cluster {CLUSTER or '(unset)'} is not stuck."
+        + (
+            f" ({held} more deferral(s) like this since the last notice.)"
+            if held
+            else ""
+        ),
+        topic_arn=NOTIFY_TOPIC,
+    ):
+        _BUSY_NOTICES.forget(fam)  # not delivered: the next deferral tries again
 
 
 def _resolve_pending_launch_book() -> Optional[str]:

@@ -252,9 +252,9 @@ def test_freeze_is_once_per_key(monkeypatch):
     s3.get_object.side_effect = lambda Bucket, Key: (
         {"Body": _Body(store[Key])} if Key in store else (_ for _ in ()).throw(KeyError)
     )
-    sns = MagicMock()
-    monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:x")
-    monkeypatch.setattr(av_scan.boto3, "client", lambda *a, **k: sns)
+    sns = MagicMock()  # the one publisher (observe.publish_alert) stands in for SNS
+    sns.publish = MagicMock(return_value=True)
+    monkeypatch.setattr(av_scan, "publish_alert", sns.publish)
     for _ in range(3):
         av_scan.freeze_submitter(s3, "b", "who", key="k1", signature="E", region="r")
     assert s3.put_object.call_count == 1 and sns.publish.call_count == 1

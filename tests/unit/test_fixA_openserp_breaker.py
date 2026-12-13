@@ -39,7 +39,7 @@ def _search(entry, side_effect):
 def test_transport_failures_open_breaker_then_cooldown_closes_it():
     entry: dict = {}
     boom = br._OpenSerpTransportError("ConnectionError")
-    with mock.patch("src.utils.observe.observe_error") as err:
+    with mock.patch("src.utils.outage_alert.observe_error") as err:
         for _ in range(br._OPENSERP_BREAKER_THRESHOLD):
             assert _search(entry, boom) is None
     assert err.call_count == 1  # one alert, when the breaker opens
@@ -151,7 +151,7 @@ def test_breaker_opens_exactly_once_under_threads():
         start.wait()
         br._openserp_transport_failed("Timeout", {})
 
-    with mock.patch("src.utils.observe.observe_error") as err:
+    with mock.patch("src.utils.outage_alert.observe_error") as err:
         ts = [threading.Thread(target=one) for _ in range(12)]
         [t.start() for t in ts]
         [t.join() for t in ts]
@@ -172,7 +172,7 @@ def test_skip_while_open_reports_into_watch_scope():
 
 def test_all_non_200_is_a_failure_not_an_answer():
     br._openserp_failures = 2
-    with mock.patch("src.utils.observe.observe_error") as err:
+    with mock.patch("src.utils.outage_alert.observe_error") as err:
         with service_outage.watch() as seen:
             assert _search({}, lambda *a, **k: (None, False)) is None
     assert "openserp" in seen
@@ -212,7 +212,7 @@ def test_permanent_4xx_run_is_no_outage_no_breaker_count_and_negative_cached():
         ),
         mock.patch("src.utils.fetch_provenance.recorded_fetch", return_value=resp),
         mock.patch("time.sleep"),
-        mock.patch("src.utils.observe.observe_error") as err,
+        mock.patch("src.utils.outage_alert.observe_error") as err,
     ):
         entry: dict = {}
         with service_outage.watch() as seen:

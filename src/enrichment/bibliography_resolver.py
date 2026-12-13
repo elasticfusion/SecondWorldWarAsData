@@ -28,6 +28,7 @@ from src.enrichment.local_holdings import build_holdings_index, find_local_holdi
 from src.utils.aws_clients import data_bucket, get_s3
 from src.utils.http_pool import get_session
 from src.utils.ids import new_ulid
+from src.utils.outage_alert import OutageAlerter
 
 logger = logging.getLogger(__name__)
 
@@ -2021,6 +2022,15 @@ def _openserp_cooldown_s() -> float:
     return min(_OPENSERP_COOLDOWN_MAX_S, max(1.0, value))
 
 
+# one alert per OpenSERP outage (first open), an hourly "still down", one "recovered"
+_OPENSERP_OUTAGE = OutageAlerter(
+    "bib",
+    "openserp_breaker_open",
+    "OpenSERP",
+    recovered_note="The citations skipped meanwhile are retried next run.",
+)
+
+
 def _openserp_breaker_open() -> bool:
     return time.monotonic() < _openserp_open_until
 
@@ -2034,6 +2044,7 @@ def _openserp_answered() -> None:
         _openserp_failures = 0
         _openserp_open_until = 0.0
     service_outage.ok("openserp")
+    _OPENSERP_OUTAGE.recovered()  # silent unless an alert went out for this outage
 
 
 def _openserp_count_failure() -> Optional[float]:
@@ -2057,7 +2068,6 @@ def _openserp_transport_failed(reason: str, entry: Optional[Dict]) -> None:
     """One OpenSERP transport failure: an outage (not an answer; retried next run), and one
     actionable alert when the breaker opens."""
     from src.utils import service_outage
-    from src.utils.observe import observe_error
 
     service_outage.failed("openserp", "archive_search", reason)
     _mark_backend_down(entry)
@@ -2070,9 +2080,7 @@ def _openserp_transport_failed(reason: str, entry: Optional[Dict]) -> None:
         _openserp_answered()  # the task was replaced: its new address answers, go on
         return
     if cooldown is not None:
-        observe_error(
-            "bib",
-            "openserp_breaker_open",
+        _OPENSERP_OUTAGE.opened(
             note=(
                 f"OpenSERP failed {_OPENSERP_BREAKER_THRESHOLD} times in a row; skipped for "
                 f"{cooldown:.0f}s, the affected citations are retried next run. Check the "
