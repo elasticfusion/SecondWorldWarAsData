@@ -154,7 +154,7 @@ def test_a_step_failure_is_counted_and_the_book_stays_queued(monkeypatch):
         lambda: {"errored_sources": ["geocode", "openserp_people"]},
     )
     called = []
-    monkeypatch.setattr(ee, "_queue_followup", lambda *a: called.append(a) or "x")
+    monkeypatch.setattr(ee, "_queue_followup", lambda *a, **k: called.append(a) or "x")
     note = ee._defer_on_stop_cause(stop_cause.EXIT_STEP_FAILED)
     assert "geocode, openserp_people" in note and "stays queued" in note
     assert called == []  # not deferred: an ordinary, counted failure (retried, capped)
@@ -180,7 +180,7 @@ def test_data_corruption_holds_the_book_and_alerts_loudly(monkeypatch):
     alerts, held = [], []
     monkeypatch.setattr(ee, "observe_error", lambda s, e, **k: alerts.append((e, k)))
     monkeypatch.setattr(
-        ee, "_queue_followup", lambda cause, reason: held.append(cause) or "HELD"
+        ee, "_queue_followup", lambda cause, reason, **k: held.append(cause) or "HELD"
     )
     assert ee._defer_on_stop_cause(stop_cause.EXIT_DATA_CORRUPT) == "HELD"
     assert held == ["failure"]  # held for the operator, not auto-resumed
@@ -201,7 +201,9 @@ def test_run_phase_with_a_step_exit_alerts_syncs_and_frees_the_lock(monkeypatch,
     monkeypatch.setattr(ee, "_run_child", lambda *a, **k: mock.Mock(returncode=code))
     monkeypatch.setattr(ee, "_phase_results", _corrupt_results)
     monkeypatch.setattr(ee, "observe_error", lambda *a, **k: order.append("loud"))
-    monkeypatch.setattr(ee, "_queue_followup", lambda *a: order.append("held") or "")
+    monkeypatch.setattr(
+        ee, "_queue_followup", lambda *a, **k: order.append("held") or ""
+    )
     with pytest.raises(SystemExit) as stop:
         ee.run_phase("phase3_enrich_data.py", [])
     assert stop.value.code == code

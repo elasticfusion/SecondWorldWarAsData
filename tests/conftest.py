@@ -538,3 +538,15 @@ def no_rename_check(monkeypatch):
     import lambda_handlers.trigger_handler as th
 
     monkeypatch.setattr(th, "_source_renamed", lambda key, slug: False)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_first_error(monkeypatch):
+    """Each test starts with no "first error of this process" from an earlier one (it is kept per
+    process for the failure alert), and no FIRST_ERROR_PATH sidecar."""
+    from src.utils import observe
+
+    monkeypatch.delenv(observe.FIRST_ERROR_ENV, raising=False)
+    observe.reset_first_error()
+    yield
+    observe.reset_first_error()

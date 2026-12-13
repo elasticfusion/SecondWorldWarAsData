@@ -232,7 +232,9 @@ def _held_env(ee, monkeypatch):
 
     seen = {}
     monkeypatch.setattr(
-        ee, "_queue_followup", lambda c, r: seen.update(cause=c, reason=r) or "HELD"
+        ee,
+        "_queue_followup",
+        lambda c, r, **k: seen.update(cause=c, reason=r) or "HELD",
     )
     monkeypatch.setattr(ee, "_attempt_counts", lambda: seen.update(counted=True))
     monkeypatch.setattr(ee, "_notify_failure", lambda *a: seen.update(notify=a))
@@ -304,7 +306,9 @@ def test_corrupt_inputs_in_retrieve_resume_hold_the_book(ee, monkeypatch):
 def test_corrupt_hold_still_notifies_and_unlocks_when_queue_fails(ee, monkeypatch):
     seen, stop_cause = _held_env(ee, monkeypatch)
     monkeypatch.setattr(
-        ee, "_queue_followup", lambda c, r: (_ for _ in ()).throw(RuntimeError("q"))
+        ee,
+        "_queue_followup",
+        lambda c, r, **k: (_ for _ in ()).throw(RuntimeError("q")),
     )
     with pytest.raises(RuntimeError):
         ee._hold_corrupt_inputs("phase3_enrich_data.py", ValueError("x"))

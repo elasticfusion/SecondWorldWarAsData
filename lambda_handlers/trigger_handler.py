@@ -11,7 +11,7 @@ import re as _re_title
 import time
 import urllib.parse
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 import boto3
 
@@ -30,6 +30,7 @@ from src.utils.aws_clients import (
     cache_table_name,
     data_bucket,
     get_aws_region,
+    get_bounded_dynamo_table,
     get_dynamo_table,
     get_s3,
     is_s3_not_found,
@@ -1534,6 +1535,18 @@ def _first_nonzero_exit(detail: dict):
     return next((x for x in exits if x not in (None, 0)), exits[0] if exits else None)
 
 
+def _run_seconds(detail: dict) -> Optional[int]:
+    """How long the task ran (ECS startedAt to stoppedAt, ISO-8601), or None if not both given."""
+    from datetime import datetime
+
+    try:
+        start = datetime.fromisoformat(str(detail["startedAt"]).replace("Z", "+00:00"))
+        stop = datetime.fromisoformat(str(detail["stoppedAt"]).replace("Z", "+00:00"))
+        return max(0, int((stop - start).total_seconds()))
+    except (KeyError, ValueError):
+        return None
+
+
 def _stop_facts(detail: dict) -> dict:
     """The fields of an ECS Task State Change (STOPPED) event that the report uses."""
     return {
@@ -1544,6 +1557,7 @@ def _stop_facts(detail: dict) -> dict:
         "code": str(detail.get("stopCode", "")),
         "reason": " ".join(str(detail.get("stoppedReason", "")).split())[:160],
         "exit": _first_nonzero_exit(detail),
+        "run_s": _run_seconds(detail),
         "cpu": int(detail.get("cpu") or 0),
         "memory": int(detail.get("memory") or 0),
     }
@@ -1881,31 +1895,120 @@ def _relay_task_alert(facts: dict, marker: dict, gave_back: bool) -> bool:
     )
 
 
+def _duration_text(seconds: Optional[int]) -> str:
+    """'7h12m' / '5m' for a run time, 'an unknown time' when ECS gave none."""
+    if seconds is None:
+        return "an unknown time"
+    hours, rest = divmod(int(seconds), 3600)
+    return f"{hours}h{rest // 60:02d}m" if hours else f"{rest // 60}m"
+
+
+_ALERT_DYNAMO: Any = None
+
+
+def _alert_dynamo() -> Any:
+    """The queue table for the stop alert's one read: bounded (``SHORT_DDB_CONFIG``), so a slow
+    DynamoDB cannot hold the alert back by more than a few seconds. Built once per container.
+    """
+    global _ALERT_DYNAMO
+    if _ALERT_DYNAMO is None:
+        _ALERT_DYNAMO = get_bounded_dynamo_table(CACHE_TABLE, region=AWS_REGION)
+    return _ALERT_DYNAMO
+
+
+def _queue_parts(facts: dict) -> "tuple[str, str]":
+    """(the queue state, the next step) of the stopped Phase 3 book, from its queue row. Other
+    tasks, and a row that cannot be read, get the plain re-trigger sentence: the alert must go
+    out. The state is '' when there is none to give."""
+    from src.utils import pending_queue
+
+    plain = "check its logs, then re-trigger the phase for this book."
+    if facts["family"] != TASK_FAMILIES.get(PHASE3_TASK_DEF) or not facts["book"]:
+        return "", plain
+    try:
+        cap = pending_queue.max_attempts(_trigger_config())
+        state = pending_queue.book_state(_alert_dynamo(), facts["book"])
+        step = f"{pending_queue.next_step_text(facts['book'], state, cap)}."
+        if not state["exists"]:
+            return "", step  # the step already says there is no row
+        return pending_queue.state_text(state, cap), step
+    except Exception as e:  # noqa: BLE001 - the stop alert still goes out
+        observe(
+            "stop",
+            "queue_state_unreadable",
+            status="warn",
+            book=facts["book"],
+            err=type(e).__name__,
+            note=f"the stop alert lacks the book's queue state: `{pending_queue.RESUME_COMMAND} "
+            "list` shows it. Check the trigger Lambda's DynamoDB access",
+        )
+        return "", f"`{pending_queue.RESUME_COMMAND} list` shows the book's state."
+
+
+def _stop_cause_text(facts: dict, marker: dict) -> str:
+    """ "SIGTERM, stopCode X, exit N" (what ECS and the task say stopped it)."""
+    cause = facts["code"] or "unknown"
+    if marker.get("sigterm"):
+        cause = f"SIGTERM, stopCode {cause}"
+    if facts["exit"] is not None:
+        cause += f", exit {facts['exit']}"
+    return cause
+
+
+def _fit_note(head: str, reason: str, tails: list) -> str:
+    """``head`` + the reason + the first tail that fits ``observe.NOTE_LIMIT`` (most informative
+    first); the reason gets what is left, the tail is never cut unless even the last is too long.
+    """
+    from src.utils.observe import NOTE_LIMIT
+
+    for tail in tails:
+        room = NOTE_LIMIT - len(head) - len(").") - len(tail) - len(": ")
+        if room >= 0:
+            cut = reason[: min(100, room)]
+            return head + (f": {cut}" if cut else "") + ")." + tail
+    return (head + ")." + tails[-1])[
+        : NOTE_LIMIT - 3
+    ] + "..."  # a next step this long: cut
+
+
+def _stop_note(facts: dict, marker: dict) -> str:
+    """The one stop alert's text: what stopped and for how long, the cause, whether the emergency
+    sync worked, the book's queue state and the next step. Always within observe.NOTE_LIMIT, and
+    the next step always whole: the cause's free text goes first, then the queue state, then the
+    sync sentence."""
+    phase = (
+        "Phase 3 (enrich)" if "phase3" in facts["family"] else facts["family"] or "Task"
+    )
+    head = (
+        f"{phase} STOPPED after {_duration_text(facts['run_s'])} "
+        f"({_stop_cause_text(facts, marker)}"
+    )
+    sync = _sync_text(facts, marker)
+    sync = sync[:1].upper() + sync[1:]
+    state, step = _queue_parts(facts)
+    queue = f"Queue: {state}. " if state else ""
+    tails = [  # most to least informative
+        f" {sync}. {queue}Next: {step}",
+        f" {sync}. Next: {step}",
+        f" Next: {step}",
+    ]
+    return _fit_note(head, facts["reason"], tails)
+
+
 def _alert_unreported_stop(facts: dict, marker: dict, gave_back: bool) -> bool:
     """A stop with no alert from the task: an outside stop it recorded (it leaves the alert to
-    this Lambda, which knows the cause), or one it could not report at all."""
+    this Lambda, which knows the cause), or one it could not report at all. ONE alert per task,
+    with the book, task, run time, cause, sync result, queue state and next step."""
     if marker.get("unsent_event"):
         return _relay_task_alert(facts, marker, gave_back)
-    queued = facts["family"] == TASK_FAMILIES.get(PHASE3_TASK_DEF) and facts["book"]
-    how = "was stopped" if marker.get("sigterm") else "stopped unreported"
-    code = facts["code"] or "unknown"
-    if facts["exit"] is not None:
-        code += f", exit {facts['exit']}"
     return observe_alert(
         "phase",
         "task_stopped" if marker.get("sigterm") else "task_stopped_unreported",
-        note=(
-            f"the task {how} ({code}: {facts['reason'][:60] or 'no reason'}); "
-            f"{_sync_text(facts, marker)}. "
-            + (
-                "The book stays queued and relaunches now"
-                if queued
-                else "Check its logs, then re-trigger the phase for this book"
-            )
-        ),
+        note=_stop_note(facts, marker),
         dedup_key=facts["task_id"],
         family=facts["family"],
         book=facts["book"] or "all",
+        task=facts["task_id"],
         attempt_given_back=gave_back,
     )
 

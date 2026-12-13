@@ -17,7 +17,9 @@ import boto3
 
 from src.schemas.entity_registry import PHASE23_ENTITY_DIRS
 from src.utils.aws_clients import (
+    SHORT_DDB_CONFIG,
     get_aws_region,
+    get_bounded_dynamo_table,
     get_dynamo_table,
     get_s3,
     is_s3_not_found,
@@ -25,6 +27,9 @@ from src.utils.aws_clients import (
 from src.utils.file_lock import is_local_artifact
 from src.utils import item_attempts, lock_token
 from src.utils.observe import (
+    FIRST_ERROR_ENV,
+    first_error as observe_first_error,
+    read_first_error,
     observe,
     observe_alert,
     observe_error,
@@ -397,6 +402,7 @@ def _emergency_sync(started: Optional[float] = None) -> bool:
         observe_error(
             "phase",
             "emergency_sync_failed",
+            book=os.environ.get("BOOK_NAME", ""),
             attempt=attempt[0],
             err="deadline",
             note=f"the sync did not finish in {EMERGENCY_SYNC_BUDGET_S:.0f} s; changes since "
@@ -418,6 +424,7 @@ def _sync_attempt(attempt: int) -> bool:
         observe_error(
             "phase",
             "emergency_sync_failed",
+            book=os.environ.get("BOOK_NAME", ""),
             attempt=attempt,
             took_s=f"{time.monotonic() - started:.1f}",
             err=type(e).__name__,
@@ -435,6 +442,8 @@ CHILD_STOP_WAIT_S = 5.0  # of ECS's 30 s window: the sync and the alert need the
 _APP_DIR = "/app"  # the phase process's working directory
 # why the phase process stopped, written by it (stop_cause.record_stop); outside output/, never synced
 _STOP_DETAIL = WORKDIR / ".stop_detail.json"
+# the first error the phase process logged (observe.FIRST_ERROR_ENV), same place and rule
+_FIRST_ERROR = WORKDIR / ".first_error.txt"
 _sigterm_running = threading.Event()
 
 
@@ -450,7 +459,12 @@ def _run_child(cmd: list, env: dict) -> "subprocess.CompletedProcess":
     from src.utils import stop_cause
 
     _STOP_DETAIL.unlink(missing_ok=True)  # only this run's stop may be read back
-    env = {**env, stop_cause.STOP_DETAIL_ENV: str(_STOP_DETAIL)}
+    _FIRST_ERROR.unlink(missing_ok=True)  # and only this run's first error
+    env = {
+        **env,
+        stop_cause.STOP_DETAIL_ENV: str(_STOP_DETAIL),
+        FIRST_ERROR_ENV: str(_FIRST_ERROR),
+    }
     proc = subprocess.Popen(
         cmd, cwd=_APP_DIR, env=env
     )  # nosec B603 - fixed argv, no shell
@@ -514,11 +528,7 @@ def _stop_child() -> None:
 # A DynamoDB call in the SIGTERM path uses connect 2 s + read 3 s and no retries
 # (_SIGTERM_DDB_CONFIG) so one call is over in 5 s; the join timeouts bound the clients this
 # module does not build (nat_lease, job_queue), whose threads are daemons and die with the task.
-_SIGTERM_DDB_CONFIG = {
-    "connect_timeout": 2,
-    "read_timeout": 3,
-    "retries": {"max_attempts": 1},
-}
+_SIGTERM_DDB_CONFIG = SHORT_DDB_CONFIG
 SIGTERM_STEPS_END_S = 24.0
 SIGTERM_HARD_DEADLINE_S = 29.0
 _SIGTERM_STEP_CAP_S = {
@@ -4361,7 +4371,11 @@ def _hold_quarantined(book: str, reason: str) -> bool:
 
     try:
         return pending_queue.hold_for_operator(
-            _cache_table(), book, pending_queue.VALIDATION_HOLD, reason
+            _cache_table(),
+            book,
+            pending_queue.VALIDATION_HOLD,
+            reason,
+            alert=False,  # the quarantine alert (reject_to_review) says why and what to do
         )
     except Exception as e:  # noqa: BLE001 - alerted: the record and alert still go out
         observe_error(
@@ -5108,6 +5122,7 @@ def _queue_followup(cause: str, reason: str) -> str:
             reason,
             pending_queue.max_connectivity_deferrals(_config_or_empty()),
             pending_queue.max_funding_deferrals(_config_or_empty()),
+            alert=False,  # the caller's failure notice (_notify_failure) is this hold's alert
         )
     except Exception as e:  # noqa: BLE001 - the caller is on its way to exit
         observe_error(
@@ -5143,7 +5158,7 @@ def _queue_followup(cause: str, reason: str) -> str:
         cause=deferred,
         reason=reason,
     )
-    return _deferred_next_step(book, cause, deferred, reason)
+    return pending_queue.deferred_next_step(book, cause, deferred, reason)
 
 
 def _next_step_without_queue(book: str) -> str:
@@ -5182,40 +5197,6 @@ def _phase2_still_queued(book: str) -> bool:
     return bool((item.get("Item") or {}).get("keys"))
 
 
-def _deferred_next_step(book: str, cause: str, deferred: str, reason: str = "") -> str:
-    """The alert's next step for a deferred (or, after repeats, held) Phase 3 book."""
-    from src.utils import pending_queue
-
-    if deferred != cause:  # repeated connectivity stops: held for the operator now
-        return (
-            f"It stopped for {cause} too many times since the last resume, so it is held: "
-            "after the fix "
-            f"run `{pending_queue.RESUME_COMMAND} {book}`"
-        )
-    if cause in pending_queue.AUTO_RESUME and pending_queue.is_search_block(
-        cause, reason
-    ):
-        hours = pending_queue.search_block_retry_hours()
-        return (
-            f"OpenSERP's search engines stopped answering (see /ecs/<env>-wwii-openserp for "
-            f"CAPTCHA / blocked); the book is deferred and retried in {hours:g} h, nothing to "
-            "re-trigger. Repeats: slow the searches (openserp.rate_limit_seconds) or add egress"
-        )
-    if cause in pending_queue.AUTO_RESUME:
-        return (
-            f"The book is deferred ({cause}); Phase 3 is held and the hourly reconcile "
-            "retries on its own, nothing to re-trigger"
-        )
-    if cause in pending_queue.RELEASE_HOLD:
-        return (
-            "The book is held; it resumes when the upgrade release finishes, or when the "
-            "Dedup Review is marked complete (a dedup hold)"
-        )
-    return (
-        f"After the fix run `{pending_queue.RESUME_COMMAND} {book}` (deferred: {cause})"
-    )
-
-
 def _defer_on_stop_cause(returncode: int) -> str:
     """The phase script exited with a src/utils/stop_cause code: defer (Grok funds,
     connectivity) or hold (data corruption) instead of counting a failure, and return what
@@ -5247,6 +5228,8 @@ def _defer_on_stop_cause(returncode: int) -> str:
         reason = " ".join(stop["detail"].split())[:200]
     if returncode == stop_cause.EXIT_DATA_CORRUPT:
         reason = _alert_data_corruption()
+    # the hold's one message is the run's failure notice (_notify_failure: book state + next step),
+    # so _queue_followup sends no hold alert of its own
     return _queue_followup(cause, reason)
 
 
@@ -7184,6 +7167,66 @@ def _av_section() -> str:
     return "" if line.empty else f"\n\n{line.line}"
 
 
+def _failure_cause_section() -> str:
+    """The failure alert's cause lines: why the phase says it stopped (its stop detail sidecar:
+    cause + detail for exits 80/81/83/84) and the phase's first status=error (its sidecar; else
+    the wrapper's own, labeled as such). Local reads only (no AWS call), so the watchdog path may use it. '' when neither is known.
+    """
+    from src.utils import stop_cause
+
+    stop = stop_cause.read_stop(_STOP_DETAIL)
+    lines = ""
+    if stop.get("cause"):
+        detail = " ".join(stop.get("detail", "").split())[:300]
+        lines += (
+            f"Stop cause: {stop['cause']}" + (f" - {detail}" if detail else "") + "\n"
+        )
+    first = read_first_error(_FIRST_ERROR)
+    if first:
+        lines += f"First error of this run: {first}\n"
+    elif (
+        observe_first_error()
+    ):  # the phase left none: this is the wrapper's own, not the phase's
+        lines += (
+            f"First error in the ECS wrapper (not the phase): {observe_first_error()}\n"
+        )
+    return lines + "\n" if lines else ""
+
+
+def _alert_table() -> Any:
+    """The queue table for the failure alert's one read: bounded (``SHORT_DDB_CONFIG``), so a slow
+    DynamoDB cannot hold the alert back by more than a few seconds."""
+    return get_bounded_dynamo_table(_cache_table_name(), region=REGION)
+
+
+def _book_state_for_alert(book: str) -> "tuple[str, str]":
+    """(the book's queue state, what happens next) for the failure alert, from its Phase 3 queue
+    row; ('', '') for any other phase or when the row cannot be read (the alert goes out
+    without them: it must not wait on, or fail on, DynamoDB)."""
+    if not book or "phase3" not in _current_phase_script:
+        return "", ""
+    from src.utils import pending_queue
+
+    try:
+        cap = pending_queue.max_attempts(_config_or_empty())
+        state = pending_queue.book_state(_alert_table(), book)
+        return (
+            pending_queue.state_text(state, cap),
+            pending_queue.next_step_text(book, state, cap),
+        )
+    except Exception as e:  # noqa: BLE001 - the failure alert still goes out
+        observe(
+            "phase",
+            "failure_state_unreadable",
+            status="warn",
+            book=book,
+            err=type(e).__name__,
+            note="the failure alert lacks the book's queue state: "
+            f"`{pending_queue.RESUME_COMMAND} list` shows it",
+        )
+        return "", ""
+
+
 def _notify_failure(
     phase_script: str, returncode: int, next_step: str = "", av_line: bool = True
 ) -> None:
@@ -7192,13 +7235,20 @@ def _notify_failure(
     ``next_step``: what happens to the book now (a queue deferral), added to the message.
     ``av_line``: False on a path that must not wait on S3 / DynamoDB reads (the watchdog).
     """
+    from src.utils import stop_cause
+
     phase_name = PHASE_NAMES.get(phase_script, phase_script)
     # one line, bounded (the slug is validated at intake; do not trust it in a message body)
     book = " ".join((os.environ.get("BOOK_NAME", "") or "(all books)").split())[:120]
+    state, derived = _book_state_for_alert(book) if av_line else ("", "")
+    next_step = next_step or derived
     sent = publish_alert(
         f"WWII Pipeline: {phase_name} FAILED",
-        f"{phase_name} failed with exit code {returncode} for book {book}.\nBucket: {BUCKET}\n\n"
-        + (f"{next_step}.\n\n" if next_step else "")
+        f"{phase_name} failed for book {book}: exit code {returncode}, "
+        f"{stop_cause.describe_exit(returncode)}.\nBucket: {BUCKET}\n\n"
+        + _failure_cause_section()
+        + (f"Book state: {state}.\n" if state else "")
+        + (f"Next: {next_step}.\n\n" if next_step else "")
         + "Check logs: aws logs tail "
         + f"/ecs/{os.environ.get('ENV_NAME', 'dev')}-wwii-pipeline --region {REGION} --since 30m"
         + (_av_section() if av_line else ""),

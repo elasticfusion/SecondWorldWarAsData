@@ -5,6 +5,7 @@ this was; the older preflight stops free the lock at once; the end-of-run chain 
 to try every queued book. Run against moto, so the condition expressions are really parsed.
 """
 
+import re
 import json
 import os
 from unittest import mock
@@ -126,9 +127,9 @@ def test_held_books_are_reminded_once_a_day(table, monkeypatch):
     assert pq.runnable_books(table, "enrich", now=1000.0) == []
     pq.runnable_books(table, "enrich", now=2000.0)  # the next hourly reconcile: silent
     pq.runnable_books(table, "enrich", now=1000.0 + pq.HELD_REMINDER_HOURS * 3600 + 1)
-    assert [e for e, _ in sent] == ["held_reminder", "held_reminder"]
-    note = sent[0][1]["note"]
-    assert "Utah" in note and pq.RESUME_COMMAND in note and sent[0][1]["count"] == 1
+    assert [e for e, _ in sent] == ["held", "held_reminder", "held_reminder"]
+    note = sent[1][1]["note"]
+    assert "Utah" in note and pq.RESUME_COMMAND in note and sent[1][1]["count"] == 1
 
 
 def test_a_long_held_list_is_shortened_in_the_reminder(table, monkeypatch):
@@ -136,9 +137,10 @@ def test_a_long_held_list_is_shortened_in_the_reminder(table, monkeypatch):
     monkeypatch.setattr(
         "src.utils.observe.observe_alert", lambda s, e, **k: sent.append(k) or True
     )
-    books = [f"Book{i:02d}" for i in range(13)]
+    books = [f"Book{i:03d}" for i in range(80)]
     assert pq.remind_held(table, "enrich", books, now=1000.0)
-    assert "(+3 more)" in sent[0]["note"] and "Book10" not in sent[0]["note"]
+    note = sent[0]["note"]
+    assert re.search(r"\(\+\d+ more\)$", note) and "Book079" not in note
 
 
 def test_an_undelivered_reminder_is_retried_by_the_next_reconcile(table, monkeypatch):

@@ -1908,6 +1908,16 @@ Resources:
         - Id: TriggerLambda
           Arn: !GetAtt TriggerFunction.Arn
 
+  # Without this permission EventBridge cannot invoke the trigger: every TaskFailureRule match was
+  # a FailedInvocation (2026-12-11/12: five SIGTERM stops of Phase 3, no stop alert).
+  TaskFailureRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TriggerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt TaskFailureRule.Arn
+
   # --- Daily Fargate price refresh for the Spot price ladder (task 1.1b) ---
   # Own role (least privilege): Cost Explorer + Price List reads, one api-cache item, alerts.
   # One Cost Explorer request a day ($0.01). lambda_handlers/price_refresh.py.

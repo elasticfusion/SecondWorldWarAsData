@@ -25,6 +25,7 @@ __all__ = [
     "cache_table_or_none",
     "data_bucket",
     "get_aws_region",
+    "get_bounded_dynamo_table",
     "get_dynamo_table",
     "get_s3",
     "in_ecs",
@@ -67,6 +68,26 @@ def get_dynamo_table(
         kwargs["config"] = client_config
     ddb: Any = boto3.resource("dynamodb", **kwargs)  # untyped boto3
     return ddb.Table(name or cache_table_name(config))
+
+
+# One DynamoDB call over in 5 s (connect 2 s + read 3 s, no retries): for a call on an alert path
+# or in the SIGTERM window, where a slow table must not delay the message or use up the stop timeout
+SHORT_DDB_CONFIG: Dict[str, Any] = {
+    "connect_timeout": 2,
+    "read_timeout": 3,
+    "retries": {"max_attempts": 1},
+}
+
+
+def get_bounded_dynamo_table(
+    name: Optional[str] = None, *, region: Optional[str] = None
+) -> Any:
+    """A DynamoDB ``Table`` handle whose calls are bounded by ``SHORT_DDB_CONFIG``."""
+    from botocore.config import Config
+
+    return get_dynamo_table(
+        name, region=region, client_config=Config(**SHORT_DDB_CONFIG)
+    )
 
 
 def in_lambda() -> bool:

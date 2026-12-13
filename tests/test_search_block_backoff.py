@@ -124,18 +124,22 @@ def test_the_wrapper_defers_an_openserp_stop_with_its_detail(monkeypatch, tmp_pa
     monkeypatch.setattr(
         ee,
         "_queue_followup",
-        lambda cause, reason: seen.update(cause=cause, reason=reason) or "",
+        lambda cause, reason, **k: seen.update(cause=cause, reason=reason) or "",
     )
     ee._defer_on_stop_cause(stop_cause.EXIT_CONNECTIVITY)
     assert seen == {"cause": "connectivity", "reason": OPENSERP_STOP}
 
 
 def test_the_alert_names_openserp_and_the_retry_time():
-    import ecs_entrypoint as ee
+    from src.utils import pending_queue
 
-    text = ee._deferred_next_step("Utah", "connectivity", "connectivity", OPENSERP_STOP)
+    text = pending_queue.deferred_next_step(
+        "Utah", "connectivity", "connectivity", OPENSERP_STOP
+    )
     assert "OpenSERP's search engines stopped answering" in text and "6 h" in text
-    plain = ee._deferred_next_step("Utah", "connectivity", "connectivity", "grok: down")
+    plain = pending_queue.deferred_next_step(
+        "Utah", "connectivity", "connectivity", "grok: down"
+    )
     assert "hourly reconcile retries" in plain
 
 
@@ -193,7 +197,9 @@ def test_a_stop_detail_of_another_cause_is_not_used(monkeypatch, tmp_path):
     monkeypatch.setattr(ee, "_STOP_DETAIL", detail)
     seen = {}
     monkeypatch.setattr(
-        ee, "_queue_followup", lambda cause, reason: seen.update(reason=reason) or ""
+        ee,
+        "_queue_followup",
+        lambda cause, reason, **k: seen.update(reason=reason) or "",
     )
     ee._defer_on_stop_cause(stop_cause.EXIT_CONNECTIVITY)
     assert seen["reason"] == "the phase exited 81 (connectivity)"

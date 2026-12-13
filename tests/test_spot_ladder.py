@@ -474,7 +474,9 @@ def test_the_worst_case_alert_notes_fit(trigger, table, monkeypatch):
     ev = _stopped(code="EssentialContainerExited", exit_code=137, task="t2")
     ev["detail"]["stoppedReason"] = "x" * 300
     trigger.handler(ev, None)
-    assert all(len(note) <= 300 for _, note, _ in trigger.alerts), trigger.alerts
+    from src.utils.observe import NOTE_LIMIT
+
+    assert all(len(note) <= NOTE_LIMIT for _, note, _ in trigger.alerts), trigger.alerts
 
 
 def test_a_killed_task_that_reported_nothing_is_alerted(trigger):

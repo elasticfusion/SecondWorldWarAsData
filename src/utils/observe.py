@@ -57,6 +57,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from src.utils.text_controls import INVISIBLE, LINE_CONTROLS, mask_secrets
@@ -410,6 +411,8 @@ def observe(
             line += f" — {_safe_note(note)}"
         line = mask_secrets(line)  # exception text can embed a presigned URL / token
         logger.log(level, line)
+        if canon == "error":
+            _note_first_error(scope, event, note)
         if canon == "error" and escalate:
             # fail-safe; no-op unless configured. A book's failure is its own alert.
             dedup = _dedup_key or _auto_dedup_key(event, fields)
@@ -427,6 +430,55 @@ def observe(
         except Exception:  # noqa: BLE001
             pass
         return "error"
+
+
+# The first status=error line of this process, kept for the run's failure alert (the cause behind
+# an exit code). One small tuple, set once: no cost per line.
+_first_error: list = []
+
+# Where the phase process leaves its first error for the ECS wrapper, which sees only an exit code:
+# set by the wrapper for each phase process (ecs_entrypoint._run_child), which clears it first
+FIRST_ERROR_ENV = "FIRST_ERROR_PATH"
+FIRST_ERROR_LIMIT = 200
+
+
+def _note_first_error(scope: str, event: str, note: str) -> None:
+    """Keep this process's first error, and (once) write it to ``FIRST_ERROR_PATH`` for the
+    wrapper. Sanitized and masked as the log line is. Never raises."""
+    if _first_error:
+        return
+    try:
+        text = mask_secrets(
+            f"{_safe(scope, 40)}.{_safe(event, 40)}: "
+            f"{_safe_note(note, FIRST_ERROR_LIMIT)}"
+        )[:FIRST_ERROR_LIMIT]
+        _first_error.append(text)
+        path = os.environ.get(FIRST_ERROR_ENV)
+        if path:
+            with open(path, "x", encoding="utf-8") as f:  # first writer wins
+                f.write(text)
+    except Exception:  # noqa: BLE001 - a log line must never fail on its sidecar
+        logger.debug("first error not written", exc_info=True)
+
+
+def first_error() -> str:
+    """'scope.event: note' of the first status=error line this process logged, or ''."""
+    return _first_error[0] if _first_error else ""
+
+
+def read_first_error(path: Any) -> str:
+    """The first error a phase process left at ``path`` (its ``FIRST_ERROR_PATH``), or ''."""
+    try:
+        return " ".join(Path(path).read_text(encoding="utf-8").split())[
+            :FIRST_ERROR_LIMIT
+        ]
+    except OSError:
+        return ""
+
+
+def reset_first_error() -> None:
+    """Forget it (tests / a new run)."""
+    _first_error.clear()
 
 
 def _auto_dedup_key(event: str, fields: dict) -> str:

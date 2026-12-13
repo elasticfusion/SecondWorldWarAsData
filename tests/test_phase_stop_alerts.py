@@ -64,7 +64,9 @@ def _one(sent, event):
 def test_a_preflight_abort_alerts(alerts, monkeypatch, status, text, event):
     monkeypatch.setenv("GROK_API_KEY", "k")
     # what happens next comes from the queue deferral (task 1.2b, tests/test_queue_deferral.py)
-    monkeypatch.setattr(ee, "_queue_followup", lambda cause, reason: f"NEXT-{cause}")
+    monkeypatch.setattr(
+        ee, "_queue_followup", lambda cause, reason, **k: f"NEXT-{cause}"
+    )
     resp = SimpleNamespace(status_code=status, text=text)
     with mock.patch("requests.post", return_value=resp):
         with pytest.raises(SystemExit):
@@ -159,7 +161,9 @@ def test_openserp_unavailable_alerts(alerts, monkeypatch, failure):
     monkeypatch.setattr(ee.boto3, "client", lambda *a, **k: ecs)
     monkeypatch.setattr(ee, "_get_openserp_alb_dns", lambda: "")
     monkeypatch.setattr("time.sleep", lambda *_: None)
-    monkeypatch.setattr(ee, "_queue_followup", lambda cause, reason: f"NEXT-{cause}")
+    monkeypatch.setattr(
+        ee, "_queue_followup", lambda cause, reason, **k: f"NEXT-{cause}"
+    )
     monkeypatch.setattr(ee, "_remove_lock", lambda *a: None)
     monkeypatch.setattr(ee, "_release_nat_lease", lambda: None)
     monkeypatch.setattr(
@@ -428,7 +432,9 @@ def test_a_slow_failing_emergency_sync_is_not_retried(monkeypatch, caplog):
         monkeypatch, [RuntimeError("slow"), None], took=ee.EMERGENCY_RETRY_IF_UNDER_S
     )
     assert ee._emergency_sync() is False and len(calls) == 1
-    assert "OBSERV phase.emergency_sync_failed status=error attempt=1" in caplog.text
+    assert (
+        "OBSERV phase.emergency_sync_failed status=error book= attempt=1" in caplog.text
+    )
 
 
 def test_an_emergency_sync_that_fails_twice_reports_unsynced(monkeypatch):

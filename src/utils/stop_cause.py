@@ -37,6 +37,27 @@ _CAUSE_BY_EXIT = {
 }
 
 
+# What each exit code of a phase run means, for the failure alert (an operator cannot read "81")
+EXIT_MEANING = {
+    1: "the phase crashed with an unhandled error",
+    3: "the run-scope guard refused the run (scope does not match what was declared)",
+    4: "the run-scope guard refused an undeclared large run",
+    EXIT_FUNDING: "xAI credit ran out (funding)",
+    EXIT_CONNECTIVITY: "Grok or OpenSERP was unreachable (connectivity)",
+    EXIT_STEP_FAILED: "a Phase 3 step raised and stopped partway (step failure)",
+    EXIT_DATA_CORRUPT: "a stored record is corrupt (data corruption)",
+    EXIT_CONFIG: "the run's configuration forbids Grok calls (config)",
+    137: "the task was killed (SIGKILL: out of memory, or ECS's stop timeout)",
+    143: "the task was stopped by SIGTERM (Spot reclaim, deploy or manual stop)",
+    -1: "the watchdog found no activity and stopped the run (stalled)",
+}
+
+
+def describe_exit(code: int) -> str:
+    """A human-readable meaning of a phase exit code ('an unrecognised exit code' if unknown)."""
+    return EXIT_MEANING.get(code, "an unrecognised exit code")
+
+
 class RecordCorrupt(ValueError):
     """A record the book has already STORED (``output/<entity>/*.json``) cannot be read or fails
     its schema. Raised only by the readers of stored records (``entity_records.read_record``),

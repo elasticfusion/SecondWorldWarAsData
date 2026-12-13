@@ -220,6 +220,190 @@ def runnable_books(
     return runnable
 
 
+def _utc_minute(ts: Any) -> str:
+    """``ts`` (epoch seconds) as 'YYYY-MM-DD HH:MMZ' UTC, or 'an unknown time'."""
+    try:
+        return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(int(ts)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "an unknown time"
+
+
+def _held_details(table: Any, kind: str) -> Dict[str, dict]:
+    """{book: deferred row} for the reminder (one scan a day, only when it is sent). {} when the
+    rows cannot be read: the reminder still names the books."""
+    try:
+        return {r["book"]: r for r in deferred_rows(table, kind)}
+    except Exception as e:  # noqa: BLE001 - the reminder goes out without the details
+        observe_warn_counted(
+            "queue",
+            "held_details_unreadable",
+            key=(kind, type(e).__name__),
+            kind=kind,
+            err=type(e).__name__,
+            note="the held-book reminder lacks each hold's reason: "
+            f"`{RESUME_COMMAND} list` shows them. Check the task role's DynamoDB scan access",
+        )
+        return {}
+
+
+def _held_line(book: str, row: Optional[dict]) -> str:
+    """One held book in the reminder: since when, cause, attempts and why."""
+    if not row:
+        return book
+    why = " ".join(str(row.get("reason", "")).split())[:100]
+    return (
+        f"{book} (held since {_utc_minute(row.get('deferred_at'))}, cause "
+        f"{row.get('cause')}, {row.get('attempts', 0)} attempt(s)"
+        + (f": {why}" if why else "")
+        + ")"
+    )
+
+
+def _held_note(
+    held: List[str], info: Dict[str, dict], limit: Optional[int] = None
+) -> str:
+    """The reminder's text within ``observe.NOTE_LIMIT`` (a longer note is cut at its end): the
+    next step first, then one line per held book while it fits (a book whose line does not fit
+    is named alone), then "(+N more)" for the rest (`resume_book.py list` shows them).
+    """
+    from src.utils.observe import NOTE_LIMIT
+
+    limit = NOTE_LIMIT if limit is None else limit
+    head = (
+        f"{len(held)} book(s) are still held for you and will not run until resumed. After the "
+        f"fix run `{RESUME_COMMAND} <book>` (`{RESUME_COMMAND} list` shows every hold). Held: "
+    )
+    shown: List[str] = []
+    for book in held:
+        left = len(held) - len(shown) - 1
+        room = limit - len(head) - len("; ".join(shown)) - (2 if shown else 0)
+        room -= len(f" (+{left} more)") if left else 0
+        line = next(
+            (x for x in (_held_line(book, info.get(book)), book) if len(x) <= room), ""
+        )
+        if not line:
+            break
+        shown.append(line)
+    more = len(held) - len(shown)
+    return head + "; ".join(shown) + (f" (+{more} more)" if more else "")
+
+
+def book_state(table: Any, book: str) -> Dict[str, Any]:
+    """The book's Phase 3 queue row as {exists, attempts, cause, reason, deferred_at}. Raises on a
+    DynamoDB error: the caller decides what an unreadable state means."""
+    item = (
+        table.get_item(
+            Key={"cache_key": row_key("enrich", book)}, ConsistentRead=True
+        ).get("Item")
+        or {}
+    )
+    return {
+        "exists": bool(item),
+        "attempts": int(item.get("attempts") or 0),
+        "cause": str(item.get("defer_cause") or ""),
+        "reason": str(item.get("defer_reason") or ""),
+        "deferred_at": int(item.get("deferred_at") or 0),
+    }
+
+
+def state_text(state: Dict[str, Any], cap: int) -> str:
+    """The book's queue state in one phrase (held / deferred / queued, with attempts)."""
+    if not state.get("exists"):
+        return "no Phase 3 queue row"
+    cause, n = state.get("cause"), state.get("attempts", 0)
+    if cause in HELD:
+        return (
+            f"HELD ({cause} since {_utc_minute(state.get('deferred_at'))}, "
+            f"{n} of {cap} attempts used)"
+        )
+    if cause:
+        return f"deferred ({cause}), retried automatically"
+    return f"queued ({n} of {cap} attempts used)"
+
+
+def next_step_text(book: str, state: Dict[str, Any], cap: int) -> str:
+    """What happens to the book next, for a stop alert: the resume command when held."""
+    if not state.get("exists"):
+        return "The book has no Phase 3 queue row, so re-trigger the phase for it"
+    if state.get("cause"):
+        return deferred_next_step(book, state["cause"], state["cause"], state["reason"])
+    if state.get("attempts", 0) >= cap:
+        return (
+            f"This was the LAST attempt ({state['attempts']} of {cap}): the book is held at its "
+            f"next start. Fix the cause, then run `{RESUME_COMMAND} {book}`"
+        )
+    return "The book stays queued and relaunches on its own; nothing to run"
+
+
+def deferred_next_step(book: str, cause: str, deferred: str, reason: str = "") -> str:
+    """The alert's next step for a deferred (or, after repeats, held) Phase 3 book. ``deferred``:
+    the cause the row was actually deferred with (differs from ``cause`` when held instead).
+    """
+    if deferred != cause:  # repeated connectivity stops: held for the operator now
+        return (
+            f"It stopped for {cause} too many times since the last resume, so it is held: "
+            f"after the fix run `{RESUME_COMMAND} {book}`"
+        )
+    if cause in AUTO_RESUME and is_search_block(cause, reason):
+        hours = search_block_retry_hours()
+        return (
+            f"OpenSERP's search engines stopped answering (see /ecs/<env>-wwii-openserp for "
+            f"CAPTCHA / blocked); the book is deferred and retried in {hours:g} h, nothing to "
+            "re-trigger. Repeats: slow the searches (openserp.rate_limit_seconds) or add egress"
+        )
+    if cause in AUTO_RESUME:
+        return (
+            f"The book is deferred ({cause}); Phase 3 is held and the hourly reconcile "
+            "retries on its own, nothing to re-trigger"
+        )
+    if cause in RELEASE_HOLD:
+        return (
+            "The book is held; it resumes when the upgrade release finishes, or when the "
+            "Dedup Review is marked complete (a dedup hold)"
+        )
+    return f"After the fix run `{RESUME_COMMAND} {book}` (deferred: {cause})"
+
+
+def alert_held(
+    book: str, cause: str, reason: str, attempts: int = 0, at: Optional[float] = None
+) -> bool:
+    """ONE alert when a book becomes held for the operator: why (reason, cause), the attempts used
+    and the next step (the resume command; an upgrade or dedup-review hold releases itself).
+    Per hold: a later hold of the same book is its own alert. Returns whether it was published.
+    Never raises.
+
+    THE RULE: a hold whose caller already sends an alert says ``alert=False`` (the failure notice,
+    ``queue.enrich_deferred`` and the quarantine alert all name the cause and the next step); a
+    caller with none leaves the default, so a hold is never silent and never announced twice.
+    """
+    from src.utils.observe import observe_alert
+
+    at = time.time() if at is None else at
+    why = " ".join(str(reason).split())[:200] or "no reason recorded"
+    until = (
+        "until the hold is released" if cause in RELEASE_HOLD else "until you resume it"
+    )
+    try:
+        return bool(
+            observe_alert(
+                "queue",
+                "held",
+                note=(
+                    f"{book} is HELD since {_utc_minute(at)} (cause {cause}, "
+                    f"{attempts} attempt(s) used) and will not run {until}. Why: {why}. "
+                    + deferred_next_step(book, cause, cause, reason)
+                ),
+                dedup_key=f"{book}.{int(at)}",
+                book=book,
+                cause=cause,
+                attempts=attempts,
+            )
+        )
+    except Exception:  # noqa: BLE001 - an alert must never break the queue write
+        logger.warning("held alert for %s failed", book, exc_info=True)
+        return False
+
+
 HELD_REMINDER_HOURS = 24
 
 
@@ -237,17 +421,10 @@ def remind_held(
     try:
         if not alert_window.claim(table, key, HELD_REMINDER_HOURS * 3600, now):
             return False
-        shown = ", ".join(held[:10]) + (
-            f" (+{len(held) - 10} more)" if len(held) > 10 else ""
-        )
         sent = observe_alert(
             "queue",
             "held_reminder",
-            note=(
-                f"{len(held)} book(s) are still held for you and will not run until resumed: "
-                f"{shown}. `{RESUME_COMMAND} list` shows why; after the fix run "
-                f"`{RESUME_COMMAND} <book>`"
-            ),
+            note=_held_note(held, _held_details(table, kind)),
             dedup_key=f"{kind}.{int(now // 86400)}",
             kind=kind,
             count=len(held),
@@ -389,7 +566,9 @@ def claim_attempt(
     cap = max(1, int(max_attempts))
     if attempts > cap:
         try:
-            defer(table, book, "failure", f"Phase 3 failed {cap} times")
+            # alert=False: the refused task's own alert (queue.enrich_deferred) names the cause
+            # and the resume command
+            defer(table, book, "failure", f"Phase 3 failed {cap} times", alert=False)
         except (
             Exception
         ) as e:  # noqa: BLE001 - fail closed: past the cap the run never starts
@@ -436,6 +615,7 @@ def defer(
     reason: str = "",
     max_connectivity: int = DEFAULT_MAX_CONNECTIVITY_DEFERRALS,
     max_funding: int = DEFAULT_MAX_FUNDING_DEFERRALS,
+    alert: bool = True,
 ) -> str:
     """Mark ``book``'s existing Phase 3 row deferred for ``cause``: kept, never dropped. Returns
     the cause it was deferred with, or '' if the book has no row (it finished, or was never
@@ -451,6 +631,10 @@ def defer(
     book that keeps stopping that way (a bug, one book's own request, a mid-run 402 after paid
     work) would retry forever. They are counted since the last resume; past ``max_connectivity``
     (``max_funding``) the book is deferred ``failure`` instead (held for the operator).
+
+    A book that becomes HELD (an operator hold, an upgrade hold, or the cap above) raises ONE alert
+    (``alert_held``). ``alert=False``: the caller's own alert already says why and how to resume.
+    A dedup-review hold has its own alert (``hold_for_review``) and never gets this one.
     """
     if cause not in CAUSES:
         raise ValueError(f"unknown deferral cause {cause!r}")
@@ -463,7 +647,9 @@ def defer(
     stops = int((resp.get("Attributes") or {}).get(field, 0))
     cap = max_connectivity if cause == "connectivity" else max_funding
     if counted and stops > max(1, int(cap)):
-        return _hold(table, book, cause, stops, reason)
+        return _hold(table, book, cause, stops, reason, alert)
+    if alert and cause in HELD and cause != REVIEW_HOLD:
+        alert_held(book, cause, reason, _attempts_of(resp))
     return cause
 
 
@@ -487,7 +673,7 @@ def _write_defer(
                     **values,
                     **cond_values,
                 },
-                ReturnValues="UPDATED_NEW",
+                ReturnValues="ALL_NEW",
             )
         except Exception as e:  # noqa: BLE001 - re-raised unless it is the guard
             if not _condition_failed(e):
@@ -559,13 +745,16 @@ def _defer_update(cause: str, field: str, counted: bool) -> Tuple[str, dict]:
     return expr, values
 
 
-def _hold(table: Any, book: str, cause: str, stops: int, reason: str) -> str:
+def _hold(
+    table: Any, book: str, cause: str, stops: int, reason: str, alert: bool = True
+) -> str:
     """Too many automatic stops: hold the book for the operator ('failure'); '' if it finished."""
     held = hold_for_operator(
         table,
         book,
         "failure",
         f"stopped for {cause} {stops} times since the last resume: {reason}",
+        alert=alert,
     )
     return "failure" if held else ""
 
@@ -609,28 +798,43 @@ def validation_retries(config: Optional[dict] = None) -> int:
     return _int_setting(config, "phase3_validation_retries", 1, minimum=0)
 
 
-def hold_for_operator(table: Any, book: str, cause: str, reason: str) -> bool:
+def hold_for_operator(
+    table: Any, book: str, cause: str, reason: str, alert: bool = True
+) -> bool:
     """Hold the book's Phase 3 row for the operator (``cause`` in MANUAL_RESUME): the reconcile
     skips it and reminds the operator daily; ``scripts/resume_book.py <book>`` releases it.
-    False when the book has no row (it finished)."""
+    False when the book has no row (it finished). ``alert``: send the hold alert (``alert_held``);
+    False only for a caller whose own alert already says why and how to resume."""
     if cause not in MANUAL_RESUME:
         raise ValueError(f"not an operator hold: {cause!r}")
+    reason = " ".join(str(reason).split())[:500]
     try:
-        table.update_item(
+        resp = table.update_item(
             Key={"cache_key": row_key("enrich", book)},
             UpdateExpression="SET defer_cause = :c, defer_reason = :r, deferred_at = :t",
             ConditionExpression="attribute_exists(cache_key)",
             ExpressionAttributeValues={
                 ":c": cause,
-                ":r": " ".join(str(reason).split())[:500],
+                ":r": reason,
                 ":t": int(time.time()),
             },
+            ReturnValues="ALL_NEW",
         )
     except Exception as e:  # noqa: BLE001 - re-raised unless the book just finished
         if _condition_failed(e):
             return False
         raise
+    if alert:
+        alert_held(book, cause, reason, _attempts_of(resp))
     return True
+
+
+def _attempts_of(resp: Any) -> int:
+    """The ``attempts`` of an update's ALL_NEW response (0 when it has none)."""
+    try:
+        return int(((resp or {}).get("Attributes") or {}).get("attempts") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
 
 
 def give_back(table: Any, book: str, task_id: str = "") -> bool:
