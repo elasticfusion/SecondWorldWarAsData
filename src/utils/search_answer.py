@@ -105,21 +105,39 @@ def _stop_after() -> int:
         return DEFAULT_STOP_AFTER
 
 
-def check(query: str, rows: List[Dict[str, Any]], where: str) -> bool:
+def check(
+    query: str, rows: List[Dict[str, Any]], where: str, counts_toward_stop: bool = True
+) -> bool:
     """True when the answer is degraded (``degraded``): said (counted), and the caller keeps it
     out of the cache. ``openserp.degraded_stop_after`` such answers in a row stop the run like an
     unreachable OpenSERP (the book is deferred and resumes on its own); a real answer resets the
     count. ``where`` names the reader. Raises ``grok_models.ServiceUnreachable`` on the stop.
+
+    ``counts_toward_stop=False`` (image searches, owner 2026-12-14): the answer is still judged,
+    said and kept out of the cache, but neither adds to nor resets the streak. Photo searches for
+    obscure places honestly find little that names them (Bing, the one image engine answering from
+    AWS, returned "Fosse Soucy" -> Shoah exhibits), and the places sort together alphabetically, so
+    they tripped a stop meant for an engine that searches one word. Text searches still stop it.
+    Such an answer is an info line, not a warning (expected for obscure places); a whole image
+    engine broken shows in the completion summary's degraded count and the updater's daily probe.
     """
-    from src.utils.observe import observe_warn_counted
+    from src.utils.observe import observe, observe_warn_counted
 
     if not degraded(query, rows):
         # only an answer big enough to judge resets the count: a degraded engine returning one or
-        # two junk rows must not keep clearing it
-        if len([r for r in rows if isinstance(r, dict)]) >= MIN_ROWS:
+        # two junk rows must not keep clearing it. An image answer never touches the count.
+        if (
+            counts_toward_stop
+            and len([r for r in rows if isinstance(r, dict)]) >= MIN_ROWS
+        ):
             with _lock:
                 _streak["n"] = 0
         return False
+    if not counts_toward_stop:
+        # expected for obscure places: counted (queries_degraded, in the completion summary), not
+        # an alert. An image engine broken for real shows in the updater's capability matrix.
+        observe("openserp", "image_answer_degraded", where=where)
+        return True
     with _lock:
         _streak["n"] += 1
         streak = _streak["n"]

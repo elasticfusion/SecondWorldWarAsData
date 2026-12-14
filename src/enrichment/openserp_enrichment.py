@@ -644,13 +644,19 @@ class _SearchFailed(Exception):
     """OpenSERP gave no answer (an HTTP error or an exception): never cached."""
 
 
-def _degraded(query: str, mapped: List[Dict[str, str]]) -> bool:
-    """``search_answer.check``, counted as ``queries_degraded`` - the answer that stops the run
-    too (it raises from inside the check)."""
+def _degraded(query: str, mapped: List[Dict[str, str]], images: bool = False) -> bool:
+    """``search_answer.check``, counted as ``queries_degraded`` - a TEXT answer that stops the run
+    too (it raises from inside the check); an image answer never stops it (owner 2026-12-14).
+    """
     from src.utils.grok_models import SearchDegraded
 
     try:
-        bad = search_answer.check(query, mapped, "openserp_search")
+        bad = search_answer.check(
+            query,
+            mapped,
+            "openserp_image" if images else "openserp_search",
+            counts_toward_stop=not images,
+        )
     except SearchDegraded:
         _metric("queries_degraded")
         raise
@@ -854,7 +860,7 @@ def _live_search(
             if not_ready and hold is not None:
                 hold.append(raw)
             _breaker_record_success()  # OpenSERP answered (its engines may not have)
-            if _degraded(query, mapped):
+            if _degraded(query, mapped, images):
                 raise _DegradedAnswer(query[:60])
             return mapped
         logger.warning(
