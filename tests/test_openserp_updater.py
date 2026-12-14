@@ -868,15 +868,60 @@ def test_titles_in_an_alert_cannot_carry_slack_markup():
     assert summary.startswith("3 rows: '")
 
 
-def test_the_build_host_is_amazon_linux_2023_pinned():
-    """AWS recommends moving CodeBuild hosts off Amazon Linux 2 (kernel 4). Pinned to kernel 6, not
-    LATEST, so the host changes only by a reviewed template change (the docker sandbox is still
-    verified on every run)."""
+def test_the_build_host_is_amazon_linux_2_until_dind_works_on_cgroup_v2():
+    """Amazon Linux 2023 hosts (cgroup v2) broke the sandboxed docker run (2026-12-14): pinned to
+    kernel 4 (not LATEST, which would move the host unannounced) until the dind cgroup setup
+    exists."""
     env = _template("openserp_updater.yaml")["Resources"]["UpdaterProject"][
         "Properties"
     ]["Environment"]
-    assert env["HostKernel"] == "LINUX_KERNEL_6"
+    assert env["HostKernel"] == "LINUX_KERNEL_4"
     assert env["Type"] == "LINUX_CONTAINER"
+
+
+def test_the_build_waits_for_egress_before_cloning():
+    tries = []
+
+    def connect(addr, timeout):
+        tries.append(addr)
+        if len(tries) < 3:
+            raise OSError("timed out")
+        return SimpleNamespace(close=lambda: None)
+
+    t = [0.0]
+    assert (
+        up.wait_for_egress(connect=connect, sleep=lambda s: t.__setitem__(0, t[0] + s),
+                           clock=lambda: t[0]) == 3
+    )  # fmt: skip
+    assert tries[0] == ("github.com", 443)
+
+
+def test_no_egress_is_a_failure_that_says_what_to_check():
+    t = [0.0]
+
+    def never(addr, timeout):
+        raise OSError("timed out")
+
+    with pytest.raises(up.UpdaterError) as e:
+        up.wait_for_egress(
+            seconds=30, connect=never, sleep=lambda s: t.__setitem__(0, t[0] + s),
+            clock=lambda: t[0],
+        )  # fmt: skip
+    assert "github.com:443" in str(e.value) and "NAT" in e.value.action
+
+
+def test_clone_waits_for_egress_first(monkeypatch, tmp_path):
+    order = []
+    monkeypatch.setattr(up, "wait_for_egress", lambda: order.append("egress"))
+    monkeypatch.setattr(up, "run", lambda args, **k: order.append(args[1]) or "")
+    monkeypatch.setenv(
+        "FORK_HTTPS_URL", "https://github.com/elasticfusion/openserp.git"
+    )
+    try:
+        up.clone(tmp_path)
+    except Exception:  # noqa: BLE001 - only the order matters here
+        pass
+    assert order[:2] == ["egress", "clone"]
 
 
 def test_the_ci_lint_pin_knows_the_host_kernel_property():

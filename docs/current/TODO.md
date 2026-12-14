@@ -758,6 +758,18 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   deterministic domain allow/deny list is the stronger control); a page rejected as unreliable
   is recorded in the URL registry as looked at and not relevant for its 90-day window, so
   lowering `reliability_reject_grade` later does not reconsider it within that window.
+- **TODO (owner 2026-12-14) [OpenSERP updater · build host] Move the CodeBuild host to Amazon
+  Linux 2023 (kernel 6).** AWS recommends moving off Amazon Linux 2. On an AL2023 host (cgroup v2)
+  the docker daemon inside `aws/codebuild/standard:7.0` fails the sandboxed `docker run` with
+  `unable to apply cgroup configuration: cannot enter cgroupv2 "/sys/fs/cgroup/docker" with domain
+  controllers -- it is in threaded mode` (build ce73ad85, 2026-12-14): `--memory` / `--pids-limit`
+  need the domain controllers. The sandbox check passed (its containers set no limits). Do: in
+  `scripts/openserp_updater/buildspec.yml` pre_build, the docker:dind cgroup v2 setup (move the
+  build's processes into a child cgroup, enable the subtree controllers) before docker starts
+  (or a CodeBuild image with it), prove a limited container runs, then
+  `HostKernel: LINUX_KERNEL_6` in `cloudformation/openserp_updater.yaml` (pinned, not LATEST) and
+  `tests/test_openserp_updater.py`. Never drop the container limits instead (the sandbox runs
+  untrusted upstream code).
 - **TODO (owner 2026-12-14) [CONFIG · soft-coding] Soft-code every 90-day window.** One setting
   exists, `enrichment.re_search_after_days` (default 90), but only `src/enrichment/enrichment_gate.py`
   reads it. The same 90 days is hard-coded in: `openserp_enrichment._openserp_recently_searched`

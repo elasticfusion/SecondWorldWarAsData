@@ -245,9 +245,11 @@ Resources:
         BuildSpec: buildspec.yml
       Environment:
         Type: LINUX_CONTAINER
-        # the build HOST (not the Ubuntu image): Amazon Linux 2023, pinned (not LATEST) so a new
-        # kernel cannot change the host unannounced; the docker sandbox is re-verified every run
-        HostKernel: LINUX_KERNEL_6
+        # the build HOST (not the Ubuntu image), pinned (not LATEST). Amazon Linux 2 (kernel 4):
+        # on Amazon Linux 2023 (cgroup v2) the docker daemon inside standard:7.0 cannot apply the
+        # sandbox's --memory / --pids-limit ("cannot enter cgroupv2 ... in threaded mode",
+        # 2026-12-14); moving to 2023 needs the dind cgroup setup first (docs/current/TODO.md)
+        HostKernel: LINUX_KERNEL_4
         ComputeType: !Ref ComputeType
         Image: aws/codebuild/standard:7.0
         PrivilegedMode: true  # docker build / run of the candidate

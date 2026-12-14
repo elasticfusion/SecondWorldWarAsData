@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -597,9 +598,48 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
     return run(["git", *args], cwd=repo, check=check)
 
 
+EGRESS_WAIT_S = (
+    180  # a NAT the launcher just created can be "available" before it passes traffic
+)
+EGRESS_RETRY_S = 10
+
+
+def wait_for_egress(
+    host: str = "github.com",
+    port: int = 443,
+    seconds: float = EGRESS_WAIT_S,
+    connect=socket.create_connection,
+    sleep=time.sleep,
+    clock=time.monotonic,
+) -> int:
+    """Wait until ``host:port`` accepts a TCP connection (the NAT passes traffic); returns the
+    attempts taken. 2026-12-14: the 09:00 run cloned within a minute of a brand-new NAT turning
+    "available" and timed out; the same NAT worked hours later. Raises UpdaterError after
+    ``seconds``."""
+    deadline = clock() + seconds
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            connect((host, port), timeout=EGRESS_RETRY_S).close()
+            if attempts > 1:
+                log("egress_ready", host=host, attempts=attempts)
+            return attempts
+        except OSError as e:
+            if clock() >= deadline:
+                raise UpdaterError(
+                    f"no egress to {host}:{port} after {int(seconds)} s "
+                    f"({attempts} tries: {type(e).__name__})",
+                    "check the NAT (nat-manager log / the Networking UP notice) and the private "
+                    "route table's 0.0.0.0/0 route; the next daily run retries",
+                ) from e
+            sleep(EGRESS_RETRY_S)
+
+
 def clone(work: Path) -> Tuple[Path, str, str]:
     """(the checkout, upstream's newest release, ours)."""
     repo = work / "openserp"
+    wait_for_egress()
     run(["git", "clone", "--quiet", "--", env("FORK_HTTPS_URL"), str(repo)])
     _git(repo, "config", "user.name", "wwii-openserp-updater")
     _git(repo, "config", "user.email", "openserp-updater@users.noreply.github.com")
