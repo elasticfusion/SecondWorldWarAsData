@@ -1,6 +1,6 @@
 # Pinned versions — update with: pip-compile requirements.in > requirements.txt
 pydantic==2.12.5
-pyyaml==6.0.3
+pyyaml==6.0.4
 python-frontmatter==1.1.0
 markdown==3.10.2
 requests==2.33.1
