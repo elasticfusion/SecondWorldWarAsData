@@ -148,8 +148,11 @@ def test_the_handed_off_log_names_the_phase(monkeypatch, caplog):
 # --- the resume ----------------------------------------------------------------------------------
 
 
-def _resume_mocks(monkeypatch, claim=True, lock=True):
+def _resume_mocks(monkeypatch, claim=True, lock=True, still_out=False):
     order = []
+    monkeypatch.setattr(
+        ee, "_book_batches_still_out", lambda b: order.append("still_out") or still_out
+    )
     monkeypatch.setattr(
         ee, "_claim_enrich_attempt", lambda: order.append("claim") or claim
     )
@@ -174,14 +177,40 @@ def _resume_mocks(monkeypatch, claim=True, lock=True):
 def test_a_resumed_phase3_prepares_like_the_start_of_a_run(monkeypatch):
     order = _resume_mocks(monkeypatch)
     assert ee._begin_phase3_resume(P3) is True
-    assert order == ["claim", "nat", "lock", "balance", "credit", "openserp"]
+    assert order == [
+        "nat",
+        "lock",
+        "still_out",
+        "claim",
+        "balance",
+        "credit",
+        "openserp",
+    ]
 
 
-def test_a_resume_past_the_attempt_cap_ends_without_touching_any_lock(monkeypatch):
-    """The retrieve task holds no lock yet: removing one would delete another run's."""
+def test_a_resume_past_the_attempt_cap_gives_its_lock_back(monkeypatch):
+    """The attempt is claimed only once the lock is held (a task waiting for it holds no
+    attempt): a refusal gives back the lock it took."""
     order = _resume_mocks(monkeypatch, claim=False)
     assert ee._begin_phase3_resume(P3) is False
-    assert order == ["claim"]  # no spend, no NAT, no lock removed, nothing started
+    assert order == ["nat", "lock", "still_out", "claim", "remove_lock", "release_nat"]
+
+
+def test_a_batch_fired_while_the_resume_waited_for_the_lock_leaves_it_to_that_batch(
+    monkeypatch,
+):
+    """The book's run fired another batch while this retrieve waited for the lock: resuming now
+    would ask (and pay for) that batch's requests again; its own retrieve resumes instead.
+    """
+    order = _resume_mocks(monkeypatch, still_out=True)
+    assert ee._begin_phase3_resume(P3) is False
+    assert order == [
+        "nat",
+        "lock",
+        "still_out",
+        "remove_lock",
+        "release_nat",
+    ]  # no claim
 
 
 def test_a_resume_that_cannot_get_the_lock_leaves_the_book_queued(monkeypatch, caplog):
@@ -190,7 +219,7 @@ def test_a_resume_that_cannot_get_the_lock_leaves_the_book_queued(monkeypatch, c
     order = _resume_mocks(monkeypatch, lock=False)
     with caplog.at_level(logging.INFO):
         assert ee._begin_phase3_resume(P3) is False
-    assert order == ["claim", "nat", "lock", "give_back", "release_nat"]
+    assert order == ["nat", "lock", "release_nat"]  # it never held an attempt
     assert "batch.resume_waiting" in caplog.text
 
 
@@ -529,20 +558,27 @@ def test_the_rounds_wait_is_the_shared_in_task_wait(tmp_path, monkeypatch):
 
     waits = []
 
+    from src.utils import job_queue
+
     class G:
         batch_mode = True
         _batch_collector = BatchCollector()
 
-        def submit_batch(self, batch_name, max_wait_minutes=None):
-            waits.append(max_wait_minutes)
-            self._batch_collector = None
-            return "b1"
+        def fire_batch(self, batch_name, on_fired=None):
+            self._batch_collector = BatchCollector()
+            if on_fired is not None:
+                on_fired("b1")
+            return ["b1"]
 
     g = G()
     g._batch_collector.add(
         BatchRequest("k", [{"role": "user", "content": "k"}], "m", 0.1, "x")
     )
     monkeypatch.setattr(P, "_run_enrichment_steps", lambda *a: 0)
+    monkeypatch.setattr(job_queue, "update_job_status", lambda *a, **k: None)
+    monkeypatch.setattr(
+        P, "wait_for_fired", lambda ids, minutes: waits.append(minutes) or []
+    )
     cfg = {"batch": {"in_task_wait_minutes": 7}}
     args = mock.Mock(output_dir=tmp_path)
     P._run_batch_rounds(args, cfg, g, {}, 1, 0)

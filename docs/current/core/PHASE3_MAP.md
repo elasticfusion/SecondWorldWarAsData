@@ -648,13 +648,22 @@ exist and none has `noaa_observed` (`validate_phase3.py:172-208`), on every run.
 1. `GrokClient(batch_mode=True)`: a cache miss (text or vision) queues the request and raises
    `BatchModeCollecting` (`grok_client._queue_messages`). It derives from `Exception`.
    `run_enrichment_step` records a step that raised it as `pending`, not `error`.
-2. `main()` runs every step once (`_run_enrichment_steps`), then `_run_batch_rounds`: submit what the pass
-   queued (`submit_batch`; fewer than `batch.min_requests` (50, env `BATCH_MIN_REQUESTS`) are answered
-   live, `_answer_small_batch_live`), run the WHOLE pass again on the answers, repeat until a pass queues
-   nothing. Every step is stamp-driven, so a repeat only does what is left. A later question that depends
-   on an earlier answer (the bibliography cascade) is simply the next round.
+2. **Per-step batches, fired without waiting (owner 2026-12-14: "these jobs need to be batched"; "as they
+   accumulate, we should be submitting more").** Every step runs through `_run_step` (the two geocode passes
+   report through `_after_step`), which calls `StepBatches.after_step`: a step that leaves `batch.min_requests`
+   (50, env `BATCH_MIN_REQUESTS`) or more requests queued is a round of its own, submitted by `fire_round` /
+   `GrokClient.fire_batch` WITHOUT waiting - its job row is `pending` at once, so the poller retrieves and
+   caches its answers while the task goes on and later steps fire their own batches. Fewer stay queued for
+   the next step. A request already in a fired batch is never queued again (`GrokClient._awaiting_ids`:
+   paid once). At the pass's end `_run_batch_rounds` fires the remainder (fewer than `min_requests` are
+   answered live, `_answer_small_batch_live`), waits for the pass's batches (`wait_for_fired`, job rows), and
+   runs the WHOLE pass again on the answers, until a pass fires and queues nothing. Every step is
+   stamp-driven, so a repeat only does what is left. A later question that depends on an earlier answer (the
+   bibliography cascade) is simply a later round. A stop loses at most one step's collection.
 3. Rounds use `src/utils/batch_rounds.BatchRounds` (shared with Phase 2): each round logs
-   `OBSERV batch.round`, repeats are flagged, and the round cap `batch.max_rounds` (default 8) is SOFT: at the
+   `OBSERV batch.round` (and `OBSERV batch.fired`), repeats are flagged, and the round cap
+   `batch.phase3_max_rounds` (default 100: every step's batch is a round; owner "I don't care how many
+   rounds") is SOFT, a runaway guard only (Phase 2 keeps `batch.max_rounds`, 8): at the
    cap the run stops (exit 1, `incomplete` in `.phase_results.json`) with an alert that names the command
    to allow more: `python3 scripts/approve_batch_rounds.py --phase phase3 --scope <book> --extra N`
    (`src/utils/round_approval`; the next run of that phase and book gets `cap + N`; the approval expires after 7
@@ -662,9 +671,14 @@ exist and none has `noaa_observed` (`validate_phase3.py:172-208`), on every run.
 4. A request submitted `batch.max_request_attempts` (default 3) times without an answer is SET ASIDE
    (`BatchRounds.drop_stuck`): it leaves the batch, one alert names it, its step stays `pending` and its
    record unstamped (`OBSERV phase3.steps_pending`), and the run ends without it. The next run asks again.
-5. Each round waits in the task up to `batch.in_task_wait_minutes` (default 5, shared with Phase 2). A round not
-   answered by then exits `HANDED_OFF_EXIT` (75) with `pending_batch` in the results file; `_settle_phase2_task`
-   enqueues the batch for the poller, gives back the task's attempt (a round trip is progress, not a failure),
+5. At a pass's end the task waits up to `batch.in_task_wait_minutes` (default 5, shared with Phase 2) for the
+   pass's fired batches. Any not answered by then: exit `HANDED_OFF_EXIT` (75) with `fired_batches` (and
+   `pending_batch`, the last) in the results file; `_settle_handed_off` checks each is the poller's
+   (`_fired_enqueued`: a row still `in_task` is enqueued from its metrics), and the poller retrieves each as it
+   is answered. Only the LAST one answered resumes the run (`_book_batches_still_out`: a retrieve with other
+   batches of the book still out caches its answers and ends, `OBSERV batch.resume_left_to_last`); the
+   resumed run continues the round count from the book's highest round (`job_queue.latest_round`). As
+   before, the task gives back the task's attempt (a round trip is progress, not a failure),
    frees the lock and drops the NAT lease, and the task ends (log line `OBSERV batch.handed_off_task`, not an alert: owner 2026-12-09).
    While the batch is live (`batch_job#` pending / ready / in_task) the trigger does not launch the book
    again (`trigger_handler._phase3_batch_live`): a second run would submit and pay for the same requests.

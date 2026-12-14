@@ -633,6 +633,10 @@ class GrokClient:
         # requests over the xAI batch file limit by themselves: never queued again this process
         # (set aside, alerted), so a round of only such requests cannot loop or pay live
         self._oversized_ids: set = set()
+        # requests in a batch this process submitted and did not wait for (``fire_batch``): their
+        # answers come back through the poller, so they are never queued (paid) a second time
+        self._awaiting_ids: set = set()
+        self._awaiting_asked = 0
         self._batch_meta: Dict[str, str] = {}
         if batch_mode:
             from src.utils.batch_api import BatchCollector
@@ -1055,8 +1059,51 @@ class GrokClient:
             h.upload_resplits = done + 1
         return halves
 
+    def forget_awaiting(self) -> None:
+        """Every fired batch was settled (answered, or failed): a request still not in the cache
+        may be asked again (a failed batch's answers never came; the round count and
+        ``batch.max_request_attempts`` bound the repeats)."""
+        self._awaiting_ids.clear()
+
+    def fire_batch(
+        self, batch_name: str, on_fired: Optional[Callable[[str], None]] = None
+    ) -> list:
+        """Submit everything collected WITHOUT waiting for the answers, then go on collecting
+        (owner 2026-12-14: as requests accumulate, more batches go out while earlier ones are
+        still being answered). Each batch (each part of one over the file limit) is handed to the
+        poller as soon as it is created - its metrics and job row name its requests - and its
+        request ids are remembered (``_awaiting_ids``), so this process never queues them again.
+        Fewer than ``batch.min_requests`` are answered live (as ``submit_batch``). Returns the
+        ids of the batches handed off (an answer already in when it was checked is cached
+        here and not among them). ``on_fired(batch_id)`` is called as EACH is handed off, before
+        the next part is submitted: a later part failing (an outage, the credit gate) never
+        leaves an earlier, paid one unrecorded."""
+        from src.utils.batch_api import BatchCollector
+
+        handed: list = []
+        unbatched, _answer = self._answer_without_batch(batch_name)
+        if not unbatched:
+            split = self._collector().split()
+            self._set_aside_oversized(split.oversized, batch_name)
+
+            def keep_going(stop: Any, part: Any) -> None:
+                handed.append(stop.batch_id)
+                self._awaiting_ids.update(r.request_id for r in part.requests)
+                if on_fired is not None:
+                    on_fired(stop.batch_id)
+
+            if split.parts:
+                self._submit_parts(split.parts, batch_name, 0.0, on_pending=keep_going)
+        self._batch_collector = BatchCollector()
+        self.batch_mode = True
+        return handed
+
     def _submit_parts(
-        self, parts: list, batch_name: str, max_wait_minutes: Optional[float]
+        self,
+        parts: list,
+        batch_name: str,
+        max_wait_minutes: Optional[float],
+        on_pending: Optional[Callable[[Any, Any], None]] = None,
     ) -> str:
         """A round over one xAI batch file's limit: its parts are submitted, polled and answered
         ONE AFTER THE OTHER, each a complete batch of its own (own batch id, credit reservation,
@@ -1064,7 +1111,8 @@ class GrokClient:
         hand-off to the poller (``BatchPending``) names exactly that one. When part k is handed
         off, the later parts were never submitted: they are dropped from the queue and the resumed
         run asks them again as new requests (never counted as an answered round).
-        Returns the last part's batch id."""
+        ``on_pending(stop, part)`` (``fire_batch``): a handed-off part is recorded and the next
+        part is submitted too. Returns the last part's batch id."""
         from src.utils.batch_api import BatchPending, UploadTooLarge
 
         started = _time.monotonic()
@@ -1088,7 +1136,10 @@ class GrokClient:
                 parts[i - 1 : i] = self._resplit(part, e, part.upload_resplits)
                 i -= 1  # send the first half next
                 continue
-            except BatchPending:
+            except BatchPending as stop:
+                if on_pending is not None:
+                    on_pending(stop, part)
+                    continue
                 later = sum(len(p) for p in parts[i:])
                 if later:
                     observe(
@@ -2360,6 +2411,20 @@ class GrokClient:
                 "set aside: this request is over the batch file limit by itself "
                 "(batch.oversized_request alerted); shrink the prompt or image"
             )
+        if cache_key in self._awaiting_ids:
+            # already in a submitted batch whose answer is not back yet: the record waits for it
+            # (left unstamped, as a queued one) - asking again would pay for it twice. Expected,
+            # so an ok-level count, not a warning
+            self._awaiting_asked += 1
+            if self._awaiting_asked == 1 or self._awaiting_asked % 100 == 0:
+                observe(
+                    "batch",
+                    "awaiting_answer",
+                    status="ok",
+                    cache_type=cache_type,
+                    n=self._awaiting_asked,
+                )
+            raise BatchModeCollecting(cache_key)
         self._observe_cache_key(
             "submit",
             cache_type,

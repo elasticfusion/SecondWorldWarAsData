@@ -117,6 +117,47 @@ LIVE_STATUSES = ("pending", "ready", "in_task")
 LIVE_MAX_AGE_S = 36 * 3600
 
 
+SETTLED_STATUSES = ("retrieved", "failed", "complete")  # nothing more comes back for it
+
+
+def job_statuses(batch_ids: List[str]) -> Dict[str, str]:
+    """{batch_id: status} of each job row ("" when it has none), read consistently: whether a
+    batch this task fired was answered yet (``SETTLED_STATUSES``)."""
+    table = _get_table()
+    out: Dict[str, str] = {}
+    for batch_id in batch_ids:
+        item = (
+            table.get_item(
+                Key={"cache_key": f"batch_job#{batch_id}"}, ConsistentRead=True
+            ).get("Item")
+            or {}
+        )
+        out[batch_id] = str(item.get("status") or "")
+    return out
+
+
+def latest_round(table, phase: str, book: str) -> int:
+    """The highest batch round of ``book``'s ``phase`` batches still on record (their names carry
+    "-r<n>-"; ``batch_rounds.round_of``), younger than LIVE_MAX_AGE_S; 0 when none. A run resumed
+    by whichever batch was answered LAST continues from here, so the round cap counts every round
+    even when several batches were in flight."""
+    from src.utils.batch_rounds import round_of
+    from src.utils.ddb_scan import scan_prefix
+
+    now = time.time()
+    best = 0
+    for item in scan_prefix(
+        table,
+        "batch_job#",
+        projection="batch_name, phase, book, submitted_at",
+        extra_filter="phase = :ph AND book = :bk",
+        values={":ph": phase, ":bk": book},
+    ):
+        if now - float(item.get("submitted_at", 0) or 0) <= LIVE_MAX_AGE_S:
+            best = max(best, round_of(str(item.get("batch_name") or "")))
+    return best
+
+
 def live_batch_for(table, phase: str, book: Optional[str]) -> Optional[str]:
     """The id of a batch of ``phase`` for ``book`` (any book when None) that is still being
     answered or waiting to be retrieved (pending / ready / in_task) and younger than

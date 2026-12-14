@@ -8373,7 +8373,13 @@ def _settle_handed_off(phase_script: str) -> None:
     if not pending and results.get("pending_drain") and "phase3" in phase_script:
         _leave_phase3_for_workers(phase_script, str(results["pending_drain"]))
         return
-    enqueued = bool(pending) and _enqueue_from_metrics(phase_script, batch_id=pending)
+    fired = [str(b) for b in results.get("fired_batches") or [] if b]
+    if fired:  # Phase 3 fired its rounds without waiting: each already is the poller's
+        enqueued = _fired_enqueued(phase_script, fired)
+    else:
+        enqueued = bool(pending) and _enqueue_from_metrics(
+            phase_script, batch_id=pending
+        )
     _final_sync(phase_script)
     _stop_openserp_if_running(phase_script)
     if "phase3" in phase_script:
@@ -8393,6 +8399,43 @@ def _settle_handed_off(phase_script: str) -> None:
         _phase_label(phase_script),
         pending,
     )
+
+
+def _fired_enqueued(phase_script: str, fired: List[str]) -> bool:
+    """Every batch a Phase 3 run fired (``phase3_enrich_data.fire_round``) has its job row, so
+    the poller retrieves it: a row the run could not mark is enqueued from its metrics now. False
+    when one has none at all (its answers would be paid for and lost)."""
+    from src.utils.job_queue import job_statuses
+
+    try:
+        statuses = job_statuses(fired)
+    except Exception as e:  # noqa: BLE001 - each is then enqueued from its metrics
+        observe_warn(
+            "batch",
+            "fired_rows_unreadable",
+            error=type(e).__name__,
+            note="the fired batches' job rows could not be read: enqueueing each from its "
+            "metrics (a row that exists is skipped)",
+        )
+        statuses = {}
+    ok = True
+    for batch_id in fired:
+        if statuses.get(batch_id) and statuses[batch_id] != "in_task":
+            continue  # pending (or already answered): the poller has it
+        if not _enqueue_from_metrics(phase_script, batch_id=batch_id) and not (
+            statuses.get(batch_id)
+        ):
+            ok = False
+            observe_error(
+                "batch",
+                "fired_not_enqueued",
+                batch=batch_id,
+                book=os.environ.get("BOOK_NAME", ""),
+                note="a fired batch has no job row and could not be enqueued from its "
+                "metrics: the poller will not retrieve it. Re-create its job row "
+                "(job_queue.enqueue_job, status pending) from its metrics#<id> row",
+            )
+    return ok
 
 
 def _handoff_not_enqueued(pending: str) -> NoReturn:
@@ -8668,6 +8711,24 @@ def _resumes_rounds(phase_script: str) -> bool:
     return "phase2" in phase_script or "phase3" in phase_script
 
 
+def _book_latest_round() -> int:
+    """The book's highest Phase 3 round on record (several batches were in flight, and the one
+    answered last need not be the latest round); 0 when unreadable (said)."""
+    from src.utils.job_queue import _get_table, latest_round
+
+    try:
+        return latest_round(_get_table(), "phase3", os.environ.get("BOOK_NAME", ""))
+    except Exception as e:  # noqa: BLE001 - the batch's own round is used
+        observe_warn(
+            "batch",
+            "latest_round_unreadable",
+            error=type(e).__name__,
+            note="the round count continues from this batch's round, which may be lower than "
+            "the book's latest: the round cap then counts fewer rounds than ran",
+        )
+        return 0
+
+
 def _retrieve_rerun_env(phase_script: str, batch_name: str = "") -> dict:
     """Environment for the retrieve re-run (it reads the cache the batch results populated).
 
@@ -8684,7 +8745,10 @@ def _retrieve_rerun_env(phase_script: str, batch_name: str = "") -> dict:
     if _resumes_rounds(phase_script):
         from src.utils.batch_rounds import round_of
 
-        env["BATCH_ROUND_START"] = str(round_of(batch_name) + 1)
+        last = round_of(batch_name)
+        if "phase3" in phase_script:
+            last = max(last, _book_latest_round())
+        env["BATCH_ROUND_START"] = str(last + 1)
         return env
     env.pop("BATCH_PHASE2", None)
     return env
@@ -8739,23 +8803,24 @@ def _begin_phase3_resume(phase_script: str) -> bool:
     end (it has said why): the book stays queued, and because the answers are cached a later
     Phase 3 run for it picks up where this one would have.
 
-    - the attempt: claimed here (the hand-off gave its own back), so only a FAILED resume counts
-      toward queue.phase3_max_attempts. A refusal means the book is deferred (alerted); this task
-      holds no lock yet, so it removes none;
-    - the lock: taken (waiting up to PHASE3_RESUME_LOCK_WAIT_S for another book's Phase 3 in serial
-      mode) BEFORE the inputs are downloaded, so the run never works on a copy another run is
-      changing, and the trigger cannot launch the same book while this task runs it;
+    - the lock: taken FIRST (waiting up to PHASE3_RESUME_LOCK_WAIT_S for another Phase 3 - in
+      serial mode another book's, or this book's own run still firing batches), BEFORE the inputs
+      are downloaded, so the run never works on a copy another run is changing, and the trigger
+      cannot launch the same book while this task runs it. A task waiting holds no attempt;
+    - then, with the lock: a batch of the book fired while this task waited (its run went on)
+      means this is not the last one answered - the resume is left to that batch's retrieve
+      (``_book_batches_still_out``), else its requests would be asked and paid for again;
+    - the attempt: claimed (the hand-off gave its own back), so only a FAILED resume counts toward
+      queue.phase3_max_attempts. A refusal means the book is deferred or held (alerted): the lock is
+      given back;
     - the credit floor, OpenSERP and NAT: as at the start of a run (more spend follows).
     """
     global _lock_owned
     _lock_owned = (
         False  # until _wait_for_lock takes it: never delete a lock held by another
     )
-    if not _claim_enrich_attempt():
-        return False
     _acquire_nat_lease()
     if not _wait_for_lock(phase_script):
-        _give_back_own_attempt()
         _release_nat_lease()
         observe(
             "batch",
@@ -8767,6 +8832,10 @@ def _begin_phase3_resume(phase_script: str) -> bool:
                 "answers are cached, so the reconcile resumes it"
             ),
         )
+        return False
+    if _book_batches_still_out(_current_resume_batch) or not _claim_enrich_attempt():
+        _remove_lock(phase_script)
+        _release_nat_lease()
         return False
     try:
         _preflight_schema_upgrade()
@@ -9009,6 +9078,8 @@ def _load_retrieved_answers(phase_script: str, batch_id: str) -> bool:
         if not _answers_cached(batch_id):
             return False
         update_job_status(batch_id, "retrieved")
+        if _book_batches_still_out(batch_id):
+            return False  # its answers are cached; the book's last batch answered resumes it
         _current_resume_batch = batch_id
         if not _begin_phase3_resume(phase_script):
             _current_resume_batch = (
@@ -9030,6 +9101,41 @@ def _load_retrieved_answers(phase_script: str, batch_id: str) -> bool:
         # reclaim mid-run puts it back to ready (_handle_sigterm).
         update_job_status(batch_id, "retrieved")
         _current_resume_batch = batch_id
+    return True
+
+
+def _book_batches_still_out(batch_id: str) -> bool:
+    """Whether another Phase 3 batch of this book is still being answered (a run fires several
+    without waiting): then this retrieve only caches its answers and ends, and the LAST one
+    answered resumes the run - one resume, not one per batch. Each retrieve marks its own batch
+    retrieved BEFORE asking, so two answered together cannot both leave it to the other. An
+    unreadable table resumes (the book's lock keeps a second run off it)."""
+    from src.utils.job_queue import _get_table, live_batch_for
+
+    book = os.environ.get("BOOK_NAME", "")
+    try:
+        other = live_batch_for(_get_table(), "phase3", book)
+    except Exception as e:  # noqa: BLE001 - said; resuming is the safe side
+        observe_warn(
+            "batch",
+            "siblings_unreadable",
+            batch=batch_id,
+            error=type(e).__name__,
+            note="could not check the book's other batches: resuming now (the lock keeps a "
+            "second run off the book)",
+        )
+        return False
+    if not other:
+        return False
+    observe(
+        "batch",
+        "resume_left_to_last",
+        status="ok",
+        batch=batch_id,
+        waiting_for=other,
+        book=book,
+        note="answers cached; the book's last batch answered resumes the run",
+    )
     return True
 
 

@@ -37,6 +37,10 @@ Phase 3 under `--batch` is a loop of passes over the SAME step list:
 2. **Rule for every step:** `BatchModeCollecting` means "not answered yet". The step must not stamp the
    record, must not cache a negative, and must not count the item as done. A shared helper
    (`phase3_rounds.pending(...)`) is the one place that catches it, so no step keeps its own `except`.
+> **Superseded in part (owner 2026-12-14):** requests are no longer held until the end of the pass. Each
+> step's batch is fired when the step ends, without waiting, and the cap is `batch.phase3_max_rounds`
+> (default 100). See `docs/current/core/PHASE3_MAP.md` (batch rounds) and `phase3_enrich_data.StepBatches`.
+
 3. At the end of the pass: 0 queued means done. Fewer than `batch.min_requests` are answered live and the
    next pass starts at once. Otherwise submit, hand the batch to the poller (`run_submit_only`), exit. The
    poller launches `run_retrieve_only`, which loads the answers into the cache and starts pass N+1.

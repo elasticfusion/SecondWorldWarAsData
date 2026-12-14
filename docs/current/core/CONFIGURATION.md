@@ -106,6 +106,7 @@ batch:
   phase2: true                       # Use batch API for Phase 2 extraction
   phase3: false                      # Phase 3 uses live calls (avoids a network bounce between submit/retrieve)
   max_rounds: 8                      # Phase 2 batch rounds before the batch.rounds_over_cap alert + stop
+  phase3_max_rounds: 100             # Phase 3: every step's batch is a round; runaway guard only
   in_task_wait_minutes: 5            # per round: how long the task waits for the batch; env BATCH_IN_TASK_WAIT_MINUTES
   min_requests: 50                   # fewer queued requests are answered live, not batched; env BATCH_MIN_REQUESTS; 0 = always batch
 ```
@@ -114,6 +115,7 @@ batch:
 - `phase2` - When true, Phase 2 auto-delegates to `run_submit_only` (submits batch, enqueues job, exits). The batch poller Lambda handles retrieval.
 - `phase3` - When true, Phase 3 auto-delegates to `run_submit_only` (same flow as Phase 2). Default `false`.
 - `max_rounds` - Phase 2 runs batch **rounds** (`src/utils/batch_rounds.py`): collect requests, submit, repeat until a pass queues nothing. After this many rounds it alerts (`batch.rounds_over_cap`) and stops.
+- `phase3_max_rounds` - Phase 3 fires a batch for every step that queued `min_requests` or more (`phase3_enrich_data.StepBatches`, without waiting: several are answered at once), so it runs many rounds; this cap (default 100) only stops a runaway, alerted, and `scripts/approve_batch_rounds.py` allows more.
 - `min_requests` - A submission with fewer requests than this is answered live (`GrokClient.submit_batch`, `src/utils/batch_api.py:43` `batch_min_requests`), because a batch can take up to 24 h. Default 50.
 - `in_task_wait_minutes` - Each round the task polls its batch for this long (`src/utils/batch_api.in_task_wait_minutes`); an unanswered batch is handed to the batch poller Lambda, which launches a `--retrieve-only` task when it is answered.
 

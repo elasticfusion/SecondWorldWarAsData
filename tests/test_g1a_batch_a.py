@@ -184,17 +184,22 @@ def test_phase3_submits_each_round_in_the_books_scope(tmp_path, monkeypatch):
         batch_mode = True
         _batch_collector = BatchCollector()
 
-        def submit_batch(self, batch_name, max_wait_minutes=None):
+        def fire_batch(self, batch_name, on_fired=None):
             seen.append(gc.current_book.get())
-            self._batch_collector = None
-            self.batch_mode = False
-            return "b1"
+            self._batch_collector = BatchCollector()
+            if on_fired is not None:
+                on_fired("b1")
+            return ["b1"]
 
     g = Grok()
     g._batch_collector.add(
         BatchRequest("k", [{"role": "user", "content": "k"}], "m", 0.1, "p")
     )
     monkeypatch.setattr(P, "_run_enrichment_steps", lambda *a: 0)
+    monkeypatch.setattr(P, "wait_for_fired", lambda ids, minutes: [])
+    from src.utils import job_queue
+
+    monkeypatch.setattr(job_queue, "update_job_status", lambda *a, **k: None)
     P._run_batch_rounds(types.SimpleNamespace(output_dir=tmp_path), {}, g, {}, 1, 0)
     assert seen == ["BookZ"]
 

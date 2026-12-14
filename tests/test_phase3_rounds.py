@@ -12,7 +12,7 @@ from moto import mock_aws
 
 import phase3_enrich_data as P
 from src.grok_client import BatchModeCollecting
-from src.utils import batch_rounds, round_approval
+from src.utils import batch_rounds, job_queue, round_approval
 from src.utils.batch_api import BatchCollector, BatchPending, BatchRequest
 
 
@@ -34,6 +34,24 @@ class FakeGrok:
         if self.handoff_at and len(self.submitted) == self.handoff_at:
             raise BatchPending("batch-9", batch_name)
         return f"batch-{len(self.submitted)}"
+
+    def fire_batch(self, batch_name, on_fired=None):
+        """Submitted without waiting: the collector restarts (``GrokClient.fire_batch``)."""
+        self.submitted.append(
+            (batch_name, [r.request_id for r in self._batch_collector.requests])
+        )
+        self._batch_collector = BatchCollector()
+        self.batch_mode = True
+        batch_id = f"batch-{len(self.submitted)}"
+        if on_fired is not None:
+            on_fired(batch_id)
+        return [batch_id]
+
+    def unanswered(self, fired):
+        """``wait_for_fired``: from the ``handoff_at``-th batch on, not answered in time."""
+        if self.handoff_at and len(self.submitted) >= self.handoff_at:
+            return list(fired)
+        return []
 
 
 def _q(grok, *keys):
@@ -60,7 +78,7 @@ def run(tmp_path, monkeypatch):
         _q(grok, *first)
         passes = iter(script)
 
-        def steps(args, cfg, g, stats, workers):
+        def steps(args, cfg, g, stats, workers, step_batches=None):
             keys = next(passes, [])
             if g._batch_collector is not None:
                 _q(g, *keys)
@@ -68,6 +86,8 @@ def run(tmp_path, monkeypatch):
             return 1
 
         monkeypatch.setattr(P, "_run_enrichment_steps", steps)
+        monkeypatch.setattr(P, "wait_for_fired", lambda ids, m: grok.unanswered(ids))
+        monkeypatch.setattr(job_queue, "update_job_status", lambda *a, **k: None)
         args = types.SimpleNamespace(output_dir=tmp_path)
         stats = {}
         out = P._run_batch_rounds(args, config or {}, grok, stats, 1, 10)
@@ -94,9 +114,8 @@ def test_a_round_not_answered_in_time_is_handed_to_the_poller(run, tmp_path):
     (enriched, stop), grok, _, _ = run([["k2"]], handoff_at=1)
     assert stop == batch_rounds.HANDED_OFF_EXIT
     res = json.loads((tmp_path / ".phase_results.json").read_text())
-    assert res["pending_batch"] == "batch-9" and res["pending_batch_name"].endswith(
-        "-r1-1reqs"
-    )
+    assert res["pending_batch"] == "batch-1" and res["fired_batches"] == ["batch-1"]
+    assert grok.submitted[0][0].endswith("-r1-1reqs")
     assert len(grok.submitted) == 1  # nothing more is submitted
 
 
@@ -108,7 +127,7 @@ def test_a_resumed_run_continues_the_round_count(run, monkeypatch):
 
 def test_the_soft_cap_stops_the_run_and_alerts_with_the_approval_command(run, tmp_path):
     (_, stop), grok, _, alerts = run(
-        [["k2"], ["k3"], ["k4"]], config={"batch": {"max_rounds": 2}}
+        [["k2"], ["k3"], ["k4"]], config={"batch": {"phase3_max_rounds": 2}}
     )
     assert stop == 1
     assert len(grok.submitted) == 2  # the third round was NOT sent
@@ -126,7 +145,7 @@ def test_an_approval_lets_the_run_past_the_cap(run, monkeypatch):
         lambda phase, scope: 2 if phase == "phase3" and scope == "BookA" else 0,
     )
     (_, stop), grok, _, alerts = run(
-        [["k2"], ["k3"], []], config={"batch": {"max_rounds": 2}}
+        [["k2"], ["k3"], []], config={"batch": {"phase3_max_rounds": 2}}
     )
     assert stop is None and len(grok.submitted) == 3 and alerts == []
 
@@ -261,7 +280,7 @@ def test_a_steps_count_adds_up_over_the_rounds_and_pending_keeps_it():
 
 def test_an_early_stop_keeps_the_step_stats_in_the_results_file(run, tmp_path):
     (_, stop), grok, stats, _ = run(
-        [["k2"], ["k3"]], config={"batch": {"max_rounds": 1}}
+        [["k2"], ["k3"]], config={"batch": {"phase3_max_rounds": 1}}
     )
     res = json.loads((tmp_path / ".phase_results.json").read_text())
     assert stop == 1 and "source_stats" in res and "errored_sources" in res

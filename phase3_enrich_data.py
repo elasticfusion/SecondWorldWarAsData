@@ -9,6 +9,7 @@ by searching external sources and merging additional data.
 import argparse
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Optional, Tuple
@@ -160,7 +161,19 @@ def _enrich_places_and_geocode(
 
     logger.info("[phase3 step 3/6] Geocoding places (coordinates)")
     _update_lock_status("step 3/6: geocoding places")
-    return enriched + _geocode_places(args, grok_client, source_stats, "geocode")
+    geocoded = _geocode_places(args, grok_client, source_stats, "geocode")
+    _after_step(
+        run_step, "geocode", geocoded
+    )  # not run through run_step: its own stats
+    return enriched + geocoded
+
+
+def _after_step(run_step, name: str, count: int) -> None:
+    """A step that does not go through ``run_step`` (geocoding keeps its own stats) still hands
+    its queued requests to the step batches (``StepBatches.after_step``)."""
+    after = getattr(run_step, "after_step", None)
+    if after is not None:
+        after(name, count)
 
 
 def _geocode_late_places(args, grok_client, source_stats) -> int:
@@ -506,20 +519,23 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
         # metrics are written by the run that searches
         logger.info("[phase3] OpenSERP steps wait for the SQS workers")
         return 0
-    enriched = _run_openserp_entity_steps(args, grok_client, run_step, openserp_url)
-    enriched += _run_openserp_map_steps(
-        args, config, grok_client, run_step, openserp_url
-    )
-    # Durable OpenSERP effectiveness/health metrics -> output/metrics/openserp_metrics.json
     try:
-        _write_openserp_metrics(args.output_dir)
-    except Exception as e:  # noqa: BLE001 - metrics write must not abort the phase
-        observe(
-            "phase3",
-            "openserp_metrics_write_failed",
-            status="warn",
-            reason=type(e).__name__,
+        enriched = _run_openserp_entity_steps(args, grok_client, run_step, openserp_url)
+        enriched += _run_openserp_map_steps(
+            args, config, grok_client, run_step, openserp_url
         )
+    finally:
+        # Durable OpenSERP effectiveness/health metrics -> output/metrics/openserp_metrics.json,
+        # also when a step's batch round stops the run mid-group (the resumed run resets them)
+        try:
+            _write_openserp_metrics(args.output_dir)
+        except Exception as e:  # noqa: BLE001 - metrics write must not abort the phase
+            observe(
+                "phase3",
+                "openserp_metrics_write_failed",
+                status="warn",
+                reason=type(e).__name__,
+            )
     return enriched
 
 
@@ -1096,17 +1112,26 @@ def _bibliography_resolve_config(config: dict) -> dict:
     }
 
 
-def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) -> int:
+def _run_enrichment_steps(
+    args, config, grok_client, source_stats, max_workers, step_batches=None
+) -> int:
     """One pass over every Phase 3 step, in order. Returns the items enriched in this pass.
 
     Under ``--batch`` a pass QUEUES what it cannot answer from the cache (``BatchModeCollecting``,
     a step then leaves that record unstamped) and the rounds loop (``_run_batch_rounds``) repeats
     the pass until nothing is queued: every step is stamp-driven, so a repeat only does what is
-    left."""
+    left. ``step_batches`` (``StepBatches``) submits what a step queued as soon as it ends.
+    """
     total_enriched = 0
 
     def _run_step(name: str, fn) -> int:
-        return run_enrichment_step(source_stats, name, fn)
+        count = run_enrichment_step(source_stats, name, fn)
+        if step_batches is not None:
+            step_batches.after_step(name, count)
+        return count
+
+    if step_batches is not None:  # for the steps not run through _run_step (geocoding)
+        _run_step.after_step = step_batches.after_step  # type: ignore[attr-defined]
 
     # D29: the open-source blocklists the link check reads first (downloaded at most once a day,
     # before any step fetches a URL; a failure keeps the last index and is said)
@@ -1210,7 +1235,9 @@ def _run_enrichment_steps(args, config, grok_client, source_stats, max_workers) 
     # Document links, photos and the provenance stamp - not web search, never gated by OpenSERP
     if not args.people_only:
         total_enriched += _run_document_link_steps(args, config, grok_client, _run_step)
-        total_enriched += _geocode_late_places(args, grok_client, source_stats)
+        late = _geocode_late_places(args, grok_client, source_stats)
+        _after_step(_run_step, "geocode_new_places", late)
+        total_enriched += late
         # the places a map shows are geocoded by now: their features get their geometry (D23)
         total_enriched += _run_step(
             "map_feature_coordinates",
@@ -1330,91 +1357,255 @@ def _results_note(args, enriched: int, source_stats: dict, **fields) -> None:
     )
 
 
-def _run_batch_rounds(
-    args, config, grok_client, source_stats, max_workers, enriched: int
-) -> Tuple[int, Optional[int]]:
-    """Submit the queued requests, repeat the whole pass on the answers, until a pass queues
-    nothing. Returns ``(enriched, stop_code)``. ``stop_code`` is None when no round is left to run;
-    a step that still has requests set aside is then ``pending`` and ``_exit_for_steps`` keeps its
-    book queued. Otherwise it is the exit code of a run that ends early:
+DEFAULT_PHASE3_MAX_ROUNDS = 100  # owner 2026-12-14: "I don't care how many rounds"
 
-    - a round not answered within the in-task wait: ``HANDED_OFF_EXIT`` (75), ``pending_batch`` in
-      the results file; the poller retrieves the batch and a new task resumes the run;
+
+class RoundsOverCap(Exception):
+    """A step's batch would pass the round cap (alerted): the run stops incomplete."""
+
+
+def new_rounds(config: dict):
+    """The run's batch rounds: every submission (a step's, or a pass's remainder) is a round;
+    ``batch.phase3_max_rounds`` (default ``DEFAULT_PHASE3_MAX_ROUNDS``) is only the runaway guard
+    (alerted; scripts/approve_batch_rounds.py allows more)."""
+    from src.utils.batch_rounds import BatchRounds, first_round_from_env
+
+    batch_cfg = config.get("batch", {}) or {}
+    return BatchRounds(
+        scope=os.environ.get("BOOK_NAME", "all"),
+        phase="phase3",
+        cap=int(batch_cfg.get("phase3_max_rounds", DEFAULT_PHASE3_MAX_ROUNDS)),
+        first=first_round_from_env(),
+        max_attempts=int(batch_cfg.get("max_request_attempts", 3)),
+    )
+
+
+def fire_round(
+    grok_client, rounds, label: str = "", fired: Optional[list] = None
+) -> list:
+    """Submit what the client collected as round ``rounds.count`` WITHOUT waiting
+    (``GrokClient.fire_batch``) and hand each batch to the poller at once (job row ``pending``):
+    the poller retrieves and caches its answers while this task goes on collecting and
+    submitting. The round is in the name ("-r<n>-"; ``batch_rounds.round_of``). Each batch is
+    marked and appended to ``fired`` the moment it is handed off (before a later part of a split
+    round is submitted), so one that is paid is never lost track of. Returns the batch ids still
+    being answered."""
+    from src.utils.job_queue import update_job_status
+
+    book = os.environ.get("BOOK_NAME", "all")
+    queued = len(getattr(grok_client._batch_collector, "requests", None) or [])
+    # never a "-r<n>-" of its own
+    label = re.sub(r"[^a-z0-9_]", "_", label.lower())[:40]
+    suffix = (f"-{label}" if label else "") + f"-r{rounds.count}-{queued}reqs"
+    logger.info(
+        "[phase3] Batch round %d%s: submitting %d requests (not waiting: the poller collects "
+        "the answers)",
+        rounds.count,
+        f" ({label})" if label else "",
+        queued,
+    )
+    fired = [] if fired is None else fired
+    handed: list = []
+
+    def to_poller(batch_id: str) -> None:
+        handed.append(batch_id)
+        fired.append(batch_id)
+        update_job_status(
+            batch_id, "pending"
+        )  # the poller's now, not when this task ends
+
+    # in the book's scope: answers of requests queued outside it are cached where the
+    # re-run reads them (each request also records its own book at queue time)
+    with book_scope(os.environ.get("BOOK_NAME")):
+        grok_client.fire_batch(
+            f"phase3-{book}"[: 128 - len(suffix)] + suffix, on_fired=to_poller
+        )
+    observe(
+        "batch",
+        "fired",
+        round=rounds.count,
+        step=label or "end_of_pass",
+        requests=queued,
+        batches=len(handed),
+        book=book,
+    )
+    return handed
+
+
+class StepBatches:
+    """Submit what a step queued as soon as the step ends, and go on (owner 2026-12-14: "these
+    jobs need to be batched"; "I don't care how many rounds"; "as they accumulate, we should be
+    submitting more"): a step that leaves ``batch.min_requests`` or more requests queued is a round
+    of its own, fired without waiting (``fire_round``); later steps' rounds go out while earlier
+    ones are still being answered. Fewer stay queued for the next step or the pass's end. A request
+    already in a fired batch is never queued again (``GrokClient._awaiting_ids``). A stop loses at
+    most one step's collection, not the whole pass's."""
+
+    def __init__(self, grok_client, rounds, min_requests: int):
+        self.grok, self.rounds = grok_client, rounds
+        self.min_requests = max(1, min_requests)
+        self.fired: list = []  # batch ids fired this pass, being answered by the poller
+        self.enriched = 0  # items enriched in the current pass (a hand-off reports it)
+
+    def after_step(self, name: str, count: int) -> None:
+        self.enriched += count or 0
+        collector = getattr(self.grok, "_batch_collector", None)
+        if not getattr(self.grok, "batch_mode", False) or collector is None:
+            return
+        self.rounds.drop_stuck(collector)
+        queued = list(getattr(collector, "requests", None) or [])
+        if len(queued) < self.min_requests:
+            return
+        if not self.rounds.admit(queued, self.grok):  # alerted: no more spend
+            raise RoundsOverCap(name)
+        fire_round(self.grok, self.rounds, label=name, fired=self.fired)
+
+    def new_pass(self) -> None:
+        self.fired, self.enriched = [], 0
+
+
+def wait_for_fired(batch_ids: list, minutes: float, poll_s: float = 30.0) -> list:
+    """The fired batches still not answered after waiting up to ``minutes`` (their job rows:
+    ``job_queue.SETTLED_STATUSES``); [] when every one is in. An unreadable row counts as not
+    answered (the hand-off then leaves it to the poller)."""
+    from src.utils.job_queue import SETTLED_STATUSES, job_statuses
+
+    ends = time.monotonic() + minutes * 60
+    while True:
+        try:
+            statuses = job_statuses(batch_ids)
+        except Exception as e:  # noqa: BLE001 - said; the batches stay the poller's
+            observe_warn(
+                "batch",
+                "fired_status_unreadable",
+                error=type(e).__name__,
+                note="the fired batches' job rows could not be read: the run hands them to "
+                "the poller instead of waiting (check DynamoDB access)",
+            )
+            return list(batch_ids)
+        open_ = [b for b in batch_ids if statuses.get(b) not in SETTLED_STATUSES]
+        if not open_ or time.monotonic() >= ends:
+            return open_
+        time.sleep(poll_s)
+
+
+def _stopped_early(
+    args, enriched: int, source_stats: dict, stop: Exception, rounds, fired=()
+) -> int:
+    """The exit code of a run a batch round ended early, its results file written: handed to the
+    poller (75: ``fired`` - the batches still being answered; the last one answered resumes the
+    run) or over the round cap (1)."""
+    from src.utils.batch_api import BatchPending
+    from src.utils.batch_rounds import HANDED_OFF_EXIT
+
+    fired = list(fired)
+    if isinstance(stop, BatchPending):
+        logger.info("[phase3] %s: handed to the poller", stop)
+        _results_note(
+            args,
+            enriched,
+            source_stats,
+            pending_batch=stop.batch_id,
+            pending_batch_name=stop.batch_name,
+            fired_batches=fired or [stop.batch_id],
+        )
+        return HANDED_OFF_EXIT
+    logger.error("[phase3] over the batch round cap: stopped incomplete")
+    _results_note(
+        args,
+        enriched,
+        source_stats,
+        incomplete=f"batch rounds over cap ({rounds.cap})",
+        fired_batches=fired,
+    )
+    return 1
+
+
+def _end_of_pass(grok_client, rounds, step_batches) -> bool:
+    """Fire what the pass left queued (fewer than ``batch.min_requests`` are answered live by
+    ``fire_batch``). False when the pass neither fired nor queued anything: the rounds are
+    done."""
+    rounds.drop_stuck(grok_client._batch_collector)
+    queued = list(getattr(grok_client._batch_collector, "requests", None) or [])
+    if queued:
+        if not rounds.admit(queued, grok_client):  # alerted: no more spend
+            raise RoundsOverCap("end of pass")
+        fire_round(grok_client, rounds, fired=step_batches.fired)
+    return bool(queued or step_batches.fired)
+
+
+def _run_batch_rounds(
+    args,
+    config,
+    grok_client,
+    source_stats,
+    max_workers,
+    enriched: int,
+    rounds=None,
+    step_batches=None,
+) -> Tuple[int, Optional[int]]:
+    """Fire what the pass left queued, wait for the pass's batches, repeat the whole pass on the
+    answers, until a pass fires and queues nothing. Returns ``(enriched, stop_code)``.
+    ``stop_code`` is None when no round is left to run; a step that still has requests set aside
+    is then ``pending`` and ``_exit_for_steps`` keeps its book queued. Otherwise it is the exit
+    code of a run that ends early:
+
+    - the pass's batches not all answered within the in-task wait: ``HANDED_OFF_EXIT`` (75),
+      ``fired_batches`` in the results file; the poller retrieves each, and the LAST one answered
+      resumes the run (``ecs_entrypoint._load_retrieved_answers``);
     - over the round cap (alerted; a human can approve more): exit 1, ``incomplete`` in the results.
 
     Requests submitted ``batch.max_request_attempts`` times without an answer are set aside.
     """
     import time as _time
 
-    from src.utils.batch_api import BatchCollector, BatchPending, in_task_wait_minutes
-    from src.utils.batch_rounds import (
-        DEFAULT_MAX_ROUNDS,
-        HANDED_OFF_EXIT,
-        BatchRounds,
-        first_round_from_env,
+    from src.utils.batch_api import (
+        BatchCollector,
+        BatchPending,
+        batch_min_requests,
+        in_task_wait_minutes,
     )
 
-    book = os.environ.get("BOOK_NAME", "all")
-    batch_cfg = config.get("batch", {}) or {}
-    rounds = BatchRounds(
-        scope=book,
-        phase="phase3",
-        cap=int(batch_cfg.get("max_rounds", DEFAULT_MAX_ROUNDS)),
-        first=first_round_from_env(),
-        max_attempts=int(batch_cfg.get("max_request_attempts", 3)),
-    )
-    # The task waits for each round up to batch.in_task_wait_minutes (as Phase 2 does); a round not
-    # answered by then is handed to the poller and a retrieve task resumes the run (exit 75).
+    # The task waits for a pass's batches up to batch.in_task_wait_minutes (the poller retrieves
+    # them meanwhile); any not answered by then are left to the poller and the run resumes (75).
     wait_minutes = in_task_wait_minutes(config)
+    rounds = rounds or new_rounds(config)
+    if step_batches is None:
+        step_batches = StepBatches(grok_client, rounds, batch_min_requests(config))
     started = _time.monotonic()
     while True:
-        rounds.drop_stuck(grok_client._batch_collector)
-        queued = list(getattr(grok_client._batch_collector, "requests", None) or [])
-        if not queued:
-            break
-        if not rounds.admit(queued, grok_client):  # alerted: no more spend
-            logger.error("[phase3] over the batch round cap: stopped incomplete")
-            _results_note(
-                args,
-                enriched,
-                source_stats,
-                incomplete=f"batch rounds over cap ({rounds.cap})",
-            )
-            return enriched, 1
-        logger.info(
-            "[phase3] Batch round %d: submitting %d requests (waiting up to %.0f min)",
-            rounds.count,
-            len(queued),
-            wait_minutes,
-        )
-        suffix = f"-r{rounds.count}-{len(queued)}reqs"
         try:
-            # in the book's scope: answers of requests queued outside it are cached where the
-            # re-run reads them (each request also records its own book at queue time)
-            with book_scope(os.environ.get("BOOK_NAME")):
-                batch_id = grok_client.submit_batch(
-                    batch_name=f"phase3-{book}"[: 128 - len(suffix)] + suffix,
-                    max_wait_minutes=wait_minutes,
-                )
-        except BatchPending as e:
-            logger.info("[phase3] %s: handed to the poller", e)
-            _results_note(
-                args,
-                enriched,
-                source_stats,
-                pending_batch=e.batch_id,
-                pending_batch_name=e.batch_name,
+            if not _end_of_pass(grok_client, rounds, step_batches):
+                break
+        except RoundsOverCap as stop:
+            return enriched, _stopped_early(
+                args, enriched, source_stats, stop, rounds, step_batches.fired
             )
-            return enriched, HANDED_OFF_EXIT
-        if not batch_id:
-            raise RuntimeError(
-                f"batch round {rounds.count}: {len(queued)} requests queued but not submitted"
+        still = wait_for_fired(step_batches.fired, wait_minutes)
+        if still:
+            pending = BatchPending(still[-1], "")
+            return enriched, _stopped_early(
+                args, enriched, source_stats, pending, rounds, still
             )
+        step_batches.new_pass()
+        forget = getattr(grok_client, "forget_awaiting", None)
+        if forget is not None:  # every fired batch settled: a miss may be asked again
+            forget()
         grok_client.batch_mode = True  # the next pass queues what these answers unlock
         grok_client._batch_collector = BatchCollector()
-        enriched += _run_enrichment_steps(
-            args, config, grok_client, source_stats, max_workers
-        )
+        try:
+            enriched += _run_enrichment_steps(
+                args, config, grok_client, source_stats, max_workers, step_batches
+            )
+        except RoundsOverCap as stop:
+            return enriched + step_batches.enriched, _stopped_early(
+                args,
+                enriched + step_batches.enriched,
+                source_stats,
+                stop,
+                rounds,
+                step_batches.fired,
+            )
     rounds.complete(_time.monotonic() - started)
     grok_client.batch_mode = False
     grok_client._batch_collector = None
@@ -1497,9 +1688,22 @@ def main():
     # rest of Phase 3.
     source_stats: dict = {}
 
-    total_enriched = _run_enrichment_steps(
-        args, config, grok_client, source_stats, max_workers
-    )
+    rounds = step_batches = None
+    if args.batch:  # each step's queued requests are fired when the step ends
+        from src.utils.batch_api import batch_min_requests
+
+        rounds = new_rounds(config)
+        step_batches = StepBatches(grok_client, rounds, batch_min_requests(config))
+    stop_code = None
+    try:
+        total_enriched = _run_enrichment_steps(
+            args, config, grok_client, source_stats, max_workers, step_batches
+        )
+    except RoundsOverCap as stop:
+        assert step_batches is not None  # a round needs --batch
+        return _stopped_early(
+            args, step_batches.enriched, source_stats, stop, rounds, step_batches.fired
+        )
     logger.info("Phase 3 complete: %d total items enriched", total_enriched)
     grok_client.log_cache_stats()
 
@@ -1507,7 +1711,14 @@ def main():
     # nothing (rounds: a later question can depend on an earlier answer).
     if args.batch:
         total_enriched, stop_code = _run_batch_rounds(
-            args, config, grok_client, source_stats, max_workers, total_enriched
+            args,
+            config,
+            grok_client,
+            source_stats,
+            max_workers,
+            total_enriched,
+            rounds,
+            step_batches,
         )
         if stop_code is not None:  # handed to the poller, or over the round cap
             return stop_code

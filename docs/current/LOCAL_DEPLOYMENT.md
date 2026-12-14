@@ -254,6 +254,6 @@ See [Testing Guide](core/TESTING.md)
 | Extract | ~30-60s/chapter | API-bound, parallel processing |
 | Enrich | ~5-10s/entity | API-bound, per-entity |
 
-Use `--batch` flag for 50% cost reduction via xAI Batch API (async processing). A batch run proceeds in rounds (requests collected, submitted, answered, then the follow-up requests of the next round) and stops after `batch.max_rounds` (8) rounds with a `batch.rounds_over_cap` alert; in AWS it waits in-task up to `batch.in_task_wait_minutes` (5) before handing the batch to the poller Lambda.
+Use `--batch` flag for 50% cost reduction via xAI Batch API (async processing). A batch run proceeds in rounds (requests collected, submitted, answered, then the follow-up requests of the next round) and stops after `batch.max_rounds` (8; Phase 3: `batch.phase3_max_rounds`, 100, where each step fires its own batch without waiting) rounds with a `batch.rounds_over_cap` alert; in AWS it waits in-task up to `batch.in_task_wait_minutes` (5) before handing the batch to the poller Lambda.
 
 See [Batch Processing](features/batch_processing/README.md)
