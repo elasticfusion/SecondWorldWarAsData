@@ -235,6 +235,9 @@ def test_the_second_pass_never_doubles_the_max_items_budget(monkeypatch):
 
 
 def test_answers_held_in_the_second_pass_are_dropped_and_said(monkeypatch, caplog):
+    from src.utils.observe import reset_counted_warnings
+
+    reset_counted_warnings()  # a counted warning another test logged first must not hide this one
     monkeypatch.setattr("time.sleep", lambda s: None)
     monkeypatch.setattr(oe, "_goto_ready_seconds", lambda: 0.0)
     oe._drop_held()

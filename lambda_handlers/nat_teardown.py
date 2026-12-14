@@ -60,19 +60,23 @@ def _is_private_ipv4(ip: str) -> bool:
 
 
 def _running_pipeline_task_ips() -> list:
-    """Private IPs of RUNNING pipeline tasks (exclude the openserp browser SERVICE, which
-    runs no entrypoint/status API). Returns [(task_id, ip)]."""
+    """Private IPs of RUNNING pipeline tasks, without the NAT-free groups (``nat_manager.
+    nat_free_groups``: the OpenSERP browser service and the SQS workers, which run no
+    entrypoint/status API: unreachable would read as busy and pin the NAT up). Returns
+    [(task_id, ip)]."""
     import boto3
+
+    from lambda_handlers.nat_manager import nat_free_groups
 
     ecs = boto3.client("ecs", region_name=REGION)
     cluster = f"{ENV_NAME}-wwii-pipeline"
-    browser_group = f"service:{ENV_NAME}-wwii-openserp"
+    free = nat_free_groups()
     arns = ecs.list_tasks(cluster=cluster, desiredStatus="RUNNING").get("taskArns", [])
     if not arns:
         return []
     out = []
     for t in ecs.describe_tasks(cluster=cluster, tasks=arns).get("tasks", []):
-        if (t.get("group", "") or "") == browser_group:
+        if (t.get("group", "") or "") in free:
             continue
         task_id = (t.get("taskArn", "") or "").split("/")[-1]
         ip = ""

@@ -197,6 +197,9 @@ Resources:
       VpcEndpointType: Gateway
       RouteTableIds:
         - !Ref PrivateRouteTable
+        # the OpenSERP workers run in the public subnets (own IPs): keep their S3/DynamoDB
+        # traffic on the endpoint, not the internet
+        - !Ref PublicRouteTable
 
   DynamoDBEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -206,6 +209,9 @@ Resources:
       VpcEndpointType: Gateway
       RouteTableIds:
         - !Ref PrivateRouteTable
+        # the OpenSERP workers run in the public subnets (own IPs): keep their S3/DynamoDB
+        # traffic on the endpoint, not the internet
+        - !Ref PublicRouteTable
 
   # --- Interface endpoints so ECS task STARTUP (ECR image pull, Secrets Manager,
   # CloudWatch Logs) does NOT depend on the NAT gateway being routable yet. Without

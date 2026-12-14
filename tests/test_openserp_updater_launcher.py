@@ -165,20 +165,6 @@ def test_ready_after_verify_and_false_on_errors(monkeypatch):
     assert nat_lease.ensure_nat_ready(60, env_name="dev") is False
 
 
-def test_the_autoscaler_uses_the_shared_helper(monkeypatch):
-    from lambda_handlers import openserp_worker_autoscaler as a
-
-    seen = []
-    monkeypatch.setattr(
-        nat_lease,
-        "ensure_nat_ready",
-        lambda t, env_name, **k: seen.append((t, k)) or True,
-    )
-    assert a._ensure_nat_ready(45) is True and seen == [
-        (45, {})
-    ]  # its 60 s read default
-
-
 # --- the build releases its lease ---------------------------------------------------------------
 
 

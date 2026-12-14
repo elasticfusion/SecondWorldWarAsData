@@ -63,25 +63,19 @@ def _run(backlog, current, nat_ready=True):
     return out, ecs, lam
 
 
-def test_scale_up_from_zero_ensures_nat_and_scales():
+def test_scale_up_from_zero_scales_at_once_without_the_nat():
+    """The workers have their own public IPs (2026-12-14): scaling up never waits for, or asks
+    for, the NAT."""
     out, ecs, lam = _run(backlog=60, current=0)  # 60/25 -> ceil = 3
     assert out["action"] == "scaled" and out["to"] == 3 and out["from"] == 0
-    # NAT create was invoked synchronously before scaling.
-    assert lam.invoke.called
-    assert b'"action": "create"' in lam.invoke.call_args_list[0].kwargs["Payload"]
+    lam.invoke.assert_not_called()
     assert ecs.update_service.call_args.kwargs["desiredCount"] == 3
 
 
-def test_scale_up_deferred_when_nat_not_ready():
-    sqs, ecs = _mocks(backlog=60, current=0)
-    with patch(
-        "boto3.client",
-        side_effect=lambda n, **k: {"sqs": sqs, "ecs": ecs, "lambda": MagicMock()}[n],
-    ):
-        with patch.object(a, "_ensure_nat_ready", return_value=False):
-            out = a.handler({}, None)
-    assert out["action"] == "deferred" and out["reason"] == "nat not ready"
-    ecs.update_service.assert_not_called()  # don't place tasks before NAT is ready
+def test_scale_up_is_not_deferred_when_the_nat_is_down():
+    out, ecs, lam = _run(backlog=60, current=0, nat_ready=False)
+    assert out["action"] == "scaled"  # no "deferred: nat not ready" any more
+    assert not hasattr(a, "_ensure_nat_ready")
 
 
 def test_scale_down_no_nat_invoke():

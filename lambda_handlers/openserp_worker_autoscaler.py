@@ -7,9 +7,10 @@ worker service desiredCount to drain it:
     desired = 0 if backlog == 0
               else clamp(ceil(backlog / MESSAGES_PER_WORKER), 1, MAX_POOL)
 
-Scale-to-zero is native (empty queue -> 0). On scale-UP from zero, NAT is ensured first (the
-worker needs ECR/S3/Grok/search egress; the nat-manager demand check now counts the worker, so
-NAT stays up while draining — see nat_manager._nat_demand_present). The worker itself idle-exits
+Scale-to-zero is native (empty queue -> 0), and with it the workers' public IPs go (Fargate's
+auto-assigned addresses, released when a task stops). Since 2026-12-14 the workers run in the
+public subnets with their own IPs, so scaling up does not wait for the NAT, and the NAT demand
+check ignores them (nat_manager.nat_free_groups). The worker itself idle-exits
 after an empty-poll streak, so this controller mostly ADDS capacity under load and lets workers
 drain + self-exit; it only forces desired=0 when the queue is confirmed empty, to release the
 service cleanly.
@@ -26,7 +27,7 @@ import logging
 import math
 import os
 from src.utils.aws_clients import get_aws_region
-from src.utils.observe import observe
+from src.utils.observe import observe, observe_error
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -62,15 +63,6 @@ def _desired_for(backlog: int) -> int:
     if backlog <= 0:
         return 0
     return max(1, min(MAX_POOL, math.ceil(backlog / MESSAGES_PER_WORKER)))
-
-
-def _ensure_nat_ready(timeout_s: int = 45) -> bool:
-    """Bring NAT up and CONFIRM it is ready before workers are scaled up from zero (else the
-    next scheduled tick retries: the backlog is still there). See nat_lease.ensure_nat_ready.
-    """
-    from src.utils.nat_lease import ensure_nat_ready
-
-    return ensure_nat_ready(timeout_s, env_name=ENV_NAME)
 
 
 def _launch_phase3(book: str) -> None:
@@ -221,17 +213,26 @@ def handler(event, _context):
         logger.info("backlog=%d desired=%d (unchanged)", backlog, desired)
         return {"action": "none", "backlog": backlog, "desired": desired}
 
-    # Scaling UP from zero: NAT must be CONFIRMED ready before the first task is placed,
-    # else ECS schedules the task ahead of NAT and the ECR pull times out. If NAT isn't
-    # ready yet, defer scaling to the next tick (backlog persists).
-    if desired > current and current == 0:
-        if not _ensure_nat_ready():
-            return {"action": "deferred", "reason": "nat not ready", "backlog": backlog}
-
     try:
         ecs.update_service(cluster=cluster, service=service, desiredCount=desired)
     except Exception as e:  # noqa: BLE001
         logger.error("autoscaler update_service failed: %s", e)
+        observe_error(
+            "openserp_workers",
+            "scale_failed",
+            current=current,
+            desired=desired,
+            backlog=backlog,
+            error=type(e).__name__,
+            note=(
+                "the worker pool was NOT scaled down: its tasks (each holding a public IP) keep "
+                "running until each idles out (5 empty polls). Check the autoscaler role's "
+                "ecs:UpdateService on the worker service; it retries every tick"
+                if desired < current
+                else "the worker pool was NOT scaled up: the queue waits. Check the autoscaler "
+                "role's ecs:UpdateService on the worker service; it retries every tick"
+            ),
+        )
         return {"action": "error", "reason": str(e)}
     logger.info("backlog=%d scaled worker %d -> %d", backlog, current, desired)
     return {"action": "scaled", "backlog": backlog, "from": current, "to": desired}

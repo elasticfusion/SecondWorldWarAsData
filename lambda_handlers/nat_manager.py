@@ -135,22 +135,28 @@ def _nat_live_lease_present(now: int) -> bool:
     return False
 
 
+def nat_free_groups() -> frozenset:
+    """ECS task groups that are NOT NAT demand (shared with nat_teardown): the OpenSERP browser
+    service (its searches only matter while a Phase 3 task runs, which counts itself) and the
+    OpenSERP SQS workers, which run in the public subnets with their own public IPs since
+    2026-12-14 and leave through the internet gateway, never the NAT."""
+    return frozenset(
+        {
+            f"service:{ENV_NAME}-wwii-openserp",
+            f"service:{ENV_NAME}-wwii-openserp-worker",
+        }
+    )
+
+
 def _nat_pipeline_task_present() -> bool:
     """Demand check 2: any running non-openserp pipeline ECS task. Raises on error so the
     caller's fail-safe (keep NAT on uncertainty) applies."""
-    # NOTE: the openserp exclusion must inspect each task's GROUP
-    # (service:{env}-wwii-openserp), NOT the task ARN — the ARN is
-    # .../task/{cluster}/{taskId} and never contains 'openserp', so an
-    # ARN-substring check silently counted openserp as a pipeline task and
-    # pinned NAT up forever. describe_tasks to read the group.
-    #
-    # Exclude ONLY the browser support service group EXACTLY
-    # (service:{env}-wwii-openserp). A substring 'openserp' match is too broad:
-    # it also excluded the SQS worker (service:{env}-wwii-openserp-worker), which
-    # DOES need NAT (ECR/S3/Grok/search egress) — so a running worker was invisible
-    # to the demand check and NAT got torn down under it (ECR pull i/o timeout).
+    # NOTE: the exclusion inspects each task's GROUP exactly (``nat_free_groups``), NOT the
+    # task ARN: the ARN never contains the service name, so an ARN-substring check silently
+    # counted the browser service as a pipeline task and pinned NAT up forever. The SQS worker
+    # needed NAT while it ran in the private subnets; since 2026-12-14 it has its own public IP.
     ecs = _ecs_client()
-    browser_group = f"service:{ENV_NAME}-wwii-openserp"
+    free = nat_free_groups()
     running = ecs.list_tasks(
         cluster=f"{ENV_NAME}-wwii-pipeline", desiredStatus="RUNNING"
     ).get("taskArns", [])
@@ -159,7 +165,7 @@ def _nat_pipeline_task_present() -> bool:
         described = ecs.describe_tasks(
             cluster=f"{ENV_NAME}-wwii-pipeline", tasks=running
         ).get("tasks", [])
-        pipeline = [t for t in described if (t.get("group", "") or "") != browser_group]
+        pipeline = [t for t in described if (t.get("group", "") or "") not in free]
     if pipeline:
         logger.info(
             "NAT demand: %d running pipeline task(s) — keeping NAT", len(pipeline)
@@ -409,11 +415,8 @@ def _create_locked(ec2, region, table, failover_from: str) -> dict:
 
         # 2. NAT Gateway (slowest — 1-2 min)
         outcome = _failover_nat(ec2, table, failover_from) if failover_from else ""
-        already_existed = bool(_find_nat(ec2))
         _ensure_nat(ec2, table)
-
-        if not already_existed:
-            _notify("Networking UP — NAT, VPC endpoints ready")
+        _announce_nat_once(ec2, table)
         _stamp_lease_floor(table)
         # Return ACCURATE readiness — never blind 'ready'. Compute must not be
         # requested until egress is verified (NAT available + all required
@@ -479,25 +482,39 @@ def _delete_all(ec2, region, force=False):
         logger.info("Delete requested but NAT demand present — refusing teardown")
         return {"action": "none", "reason": "nat demand present"}
 
-    deleted = False
-
-    # 1. NAT Gateway
-    if _delete_nat_gateway(ec2):
-        deleted = True
-
-    # 2. VPC Endpoints
-    endpoints = _find_endpoints(ec2)
-    if endpoints:
-        ep_ids = [e["VpcEndpointId"] for e in endpoints]
-        ec2.delete_vpc_endpoints(VpcEndpointIds=ep_ids)
-        logger.info("Deleted %d endpoints", len(ep_ids))
-        deleted = True
-
-    if deleted:
-        _notify("Networking DOWN — NAT, VPC endpoints deleted")
-    else:
+    nat_deleted = _delete_nat_and_say(ec2, force)  # DOWN said before the endpoint step
+    endpoints_deleted = _delete_managed_endpoints(ec2)
+    if endpoints_deleted and not nat_deleted:
+        _notify("Networking DOWN — VPC endpoints deleted (no NAT was up)")
+    elif not nat_deleted:
         logger.info("Nothing to delete — networking already down")
     return {"status": "deleted"}
+
+
+def _delete_nat_and_say(ec2, force: bool) -> bool:
+    """Delete the live NAT and say DOWN at once (an endpoint-delete error after it must not lose
+    the notice). True when a NAT was deleted."""
+    existing = _find_nat(ec2) or ""
+    if not existing:
+        return False
+    nat = _nat_details(
+        ec2, existing
+    )  # before it is gone: its IP and how long it was up
+    if not _delete_nat_gateway(ec2, existing):
+        return False
+    _say_nat_down(nat, forced=force)
+    return True
+
+
+def _delete_managed_endpoints(ec2) -> bool:
+    """Delete the interface endpoints this Lambda manages. True when any were deleted."""
+    endpoints = _find_endpoints(ec2)
+    if not endpoints:
+        return False
+    ep_ids = [e["VpcEndpointId"] for e in endpoints]
+    ec2.delete_vpc_endpoints(VpcEndpointIds=ep_ids)
+    logger.info("Deleted %d endpoints", len(ep_ids))
+    return True
 
 
 def _delete_nat_gateway(ec2, nat_id: str = "") -> bool:
@@ -1198,18 +1215,157 @@ def _create_endpoint(ec2, region, svc):
 
 
 def _notify(message):
-    """Send SNS notification."""
-    topic_arn = os.getenv("NOTIFICATION_TOPIC_ARN", "")
-    if not topic_arn:
-        return
-    try:
-        import boto3
+    """Operator notice through the one publisher (``observe.publish_alert``: email + Slack,
+    secrets masked, never raises). Subject: the text before " — "."""
+    from src.utils.observe import publish_alert
 
-        region = get_aws_region()
-        boto3.client("sns", region_name=region).publish(
-            TopicArn=topic_arn,
-            Subject=f"WWII Pipeline: {message.split(' — ')[0]}",
-            Message=message,
+    publish_alert(f"WWII Pipeline: {message.split(' — ')[0]}", message, attempts=3)
+
+
+NAT_HOURLY_USD = (
+    0.045  # us-east-1 NAT gateway hour (plus $0.045/GB processed, not counted)
+)
+
+
+def _demand_reasons() -> str:
+    """What is holding the NAT up, for the UP / DOWN notices: live lease ids and running task
+    groups (best effort, never raises; the demand decision itself is ``_nat_demand_present``).
+    """
+    return f"{_lease_reasons()}; {_task_reasons()}"
+
+
+def _lease_reasons() -> str:
+    try:
+        from src.utils.ddb_scan import scan_prefix
+
+        now = int(time.time())
+        items = scan_prefix(
+            _lease_table(),
+            "nat#lease#",
+            projection="cache_key, #t",
+            names={"#t": "ttl"},
         )
-    except Exception as e:
-        logger.warning("Notification failed: %s", e)
+        leases = [
+            str(i.get("cache_key", ""))[len("nat#lease#") :]
+            for i in items
+            if i.get("ttl") is None or int(i["ttl"]) > now
+        ]
+        return "leases: " + _listed(leases)
+    except Exception as e:  # noqa: BLE001 - a notice detail, not a decision
+        return f"leases: unreadable ({type(e).__name__})"
+
+
+def _task_reasons() -> str:
+    try:
+        ecs = _ecs_client()
+        cluster = f"{ENV_NAME}-wwii-pipeline"
+        arns = ecs.list_tasks(cluster=cluster, desiredStatus="RUNNING").get(
+            "taskArns", []
+        )
+        tasks = (
+            ecs.describe_tasks(cluster=cluster, tasks=arns[:100]).get("tasks", [])
+            if arns
+            else []
+        )
+        free = nat_free_groups()
+        groups = {
+            str(t.get("group", "") or "?")
+            for t in tasks
+            if (t.get("group", "") or "") not in free
+        }
+        return "tasks: " + _listed(groups)
+    except Exception as e:  # noqa: BLE001
+        return f"tasks: unreadable ({type(e).__name__})"
+
+
+def _listed(names, limit: int = 8) -> str:
+    """Up to ``limit`` sorted names, then "+N more" so a cut list never reads as complete."""
+    names = sorted(names)
+    if not names:
+        return "none"
+    more = len(names) - limit
+    return ", ".join(names[:limit]) + (f" +{more} more" if more > 0 else "")
+
+
+def _nat_details(ec2, nat_id: str) -> dict:
+    """{id, ip, subnet, created} of one NAT ({"id": nat_id} if it cannot be described)."""
+    try:
+        gw = ec2.describe_nat_gateways(NatGatewayIds=[nat_id])["NatGateways"][0]
+    except Exception:  # noqa: BLE001 - a notice detail
+        return {"id": nat_id}
+    addrs = gw.get("NatGatewayAddresses") or [{}]
+    return {
+        "id": nat_id,
+        "ip": addrs[0].get("PublicIp", "?"),
+        "subnet": gw.get("SubnetId", "?"),
+        "created": gw.get("CreateTime"),
+    }
+
+
+def _announce_nat_once(ec2, table) -> None:
+    """Say UP for the live NAT unless it was said already (``announced_nat`` on the NAT state
+    row): a create that timed out leaves the NAT for a later call to find, and that call must
+    still announce it (else a DOWN would arrive for a NAT never seen up). Never raises.
+    """
+    try:
+        nat_id = _find_nat(ec2) or ""
+        if not nat_id or _az_state(table).get("announced_nat") == nat_id:
+            return
+        _say_nat_up(ec2, nat_id)
+        _set_az_state(table, announced_nat=nat_id)
+    except Exception as e:  # noqa: BLE001 - a notice must never fail the create
+        observe("nat", "up_not_announced", status="warn", err=type(e).__name__)
+
+
+def _say_nat_up(ec2, nat_id: str) -> None:
+    """The NAT came up: one notice (owner 2026-12-14: watch the NAT go up and down) naming it,
+    its public IP, and what asked for it."""
+    nat = _nat_details(ec2, nat_id)
+    why = _demand_reasons()
+    observe(
+        "nat",
+        "up",
+        nat=nat["id"],
+        ip=nat.get("ip"),
+        subnet=nat.get("subnet"),
+        demand=why,
+    )
+    _notify(
+        f"Networking UP — NAT {nat['id']} ({nat.get('ip', '?')}, {nat.get('subnet', '?')}) and "
+        f"the VPC endpoints are ready. Wanted by: {why}. Costs about ${NAT_HOURLY_USD}/h plus "
+        "data while up; nat_teardown removes it once nothing holds a lease or runs. If it "
+        "should not be up: look for the lease or task above."
+    )
+
+
+def _say_nat_down(nat: dict, forced: bool = False) -> None:
+    """The NAT was deleted: one notice with how long it was up and that time's hourly charge."""
+    created = nat.get("created")
+    hours = None
+    if created is not None:
+        try:
+            import datetime as _dt
+
+            hours = (
+                _dt.datetime.now(_dt.timezone.utc) - created
+            ).total_seconds() / 3600
+        except Exception:  # noqa: BLE001 - a notice detail
+            hours = None
+    up = (
+        f"{hours:.1f} h (~${hours * NAT_HOURLY_USD:.2f} in hourly charges)"
+        if hours
+        else "?"
+    )
+    observe(
+        "nat", "down", nat=nat.get("id"), ip=nat.get("ip"), hours=round(hours or 0, 2)
+    )
+    _notify(
+        f"Networking DOWN — NAT {nat.get('id', '?')} ({nat.get('ip', '?')}) and the VPC "
+        f"endpoints deleted after {up}. "
+        + (
+            "A FORCED delete (demand was not checked): a running task may have lost egress. "
+            if forced
+            else "Nothing held a lease or ran. "
+        )
+        + "The next task that needs egress brings a new NAT up (with a new public IP)."
+    )

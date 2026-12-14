@@ -114,7 +114,7 @@ Parameters:
     Description: How often the OpenSERP worker autoscaler checks queue depth
   WorkerMaxPool:
     Type: Number
-    Default: 4
+    Default: 10  # one public IP each (owner 2026-12-14: was 4, behind the shared NAT)
     Description: Max OpenSERP sidecar workers the autoscaler will scale to
   MessagesPerWorker:
     Type: Number
@@ -149,6 +149,7 @@ Parameters:
 Conditions:
   HasVideoImage: !Not [!Equals [!Ref VideoImageUri, ""]]
   IsProd: !Equals [!Ref EnvironmentName, prod]
+  HasPublicSubnet2: !Not [!Equals [!Ref PublicSubnet2Id, ""]]
 
 Resources:
   # --- ECS Cluster ---
@@ -1082,12 +1083,12 @@ Resources:
                   ForAllValues:StringLike:
                     dynamodb:LeadingKeys:
                       - openserp_drain*
-              - Sid: InvokeNatManagerAndTrigger
-                # nat-manager (NAT ready before scale-up from zero), trigger (launch Phase 3)
+              - Sid: InvokeTrigger
+                # trigger (launch Phase 3 when a fill drained); no nat-manager: the workers have
+                # their own public IPs since 2026-12-14 and never wait for the NAT
                 Effect: Allow
                 Action: lambda:InvokeFunction
                 Resource:
-                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-nat-manager
                   - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-trigger
               - Sid: Alerts
                 Effect: Allow
@@ -2164,7 +2165,7 @@ Resources:
         S3Bucket: !Ref LambdaCodeBucket
         S3Key: !Ref LambdaCodeKey
       MemorySize: 128
-      Timeout: 120  # allows synchronous NAT create+verify before scale-up from zero
+      Timeout: 120  # queue read, fill watch (DynamoDB + trigger) and scaling; no NAT wait since 2026-12-14
       Role: !GetAtt OpenSerpWorkerAutoscalerRole.Arn
       Environment:
         Variables:
@@ -3052,11 +3053,18 @@ Resources:
         - CapacityProvider: FARGATE_SPOT
           Weight: 1
           Base: 0
+      # Each worker searches from its OWN public IP (owner 2026-12-14): behind the one NAT every
+      # worker shared one address, so the engines throttled the pool as one client. Fargate's
+      # auto-assigned address (not an Elastic IP) is released by AWS when the task stops; the
+      # autoscaler stops the pool when the queue is empty. Inbound stays closed: OpenSerpSG admits
+      # only the pipeline's own SGs (no IP range; tests/test_openserp_worker_public_ip.py).
       NetworkConfiguration:
         AwsvpcConfiguration:
-          Subnets:
-            - !Ref PrivateSubnet1Id
-            - !Ref PrivateSubnet2Id
+          AssignPublicIp: ENABLED
+          Subnets: !If
+            - HasPublicSubnet2
+            - [!Ref PublicSubnet1Id, !Ref PublicSubnet2Id]
+            - [!Ref PublicSubnet1Id]
           SecurityGroups:
             - !Ref OpenSerpSGId
 

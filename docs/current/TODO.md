@@ -758,6 +758,18 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   deterministic domain allow/deny list is the stronger control); a page rejected as unreliable
   is recorded in the URL registry as looked at and not relevant for its 90-day window, so
   lowering `reliability_reject_grade` later does not reconsider it within that window.
+- **TODO (owner 2026-12-14) [CONFIG · soft-coding] Soft-code every 90-day window.** One setting
+  exists, `enrichment.re_search_after_days` (default 90), but only `src/enrichment/enrichment_gate.py`
+  reads it. The same 90 days is hard-coded in: `openserp_enrichment._openserp_recently_searched`
+  (`90 * 86400`: an entity is not OpenSERP-searched again for 90 days), `url_registry.RETENTION_DAYS`
+  (a page looked at for any entity is skipped for 90 days, `_find_known` "looked_at"), and
+  `openserp_enrichment._URL_FETCH_RETENTION_DAYS` (a fetched page's result is kept 90 days). Changing
+  the setting today moves only the enrichment gate, so the four can drift apart. Do: read the value
+  from config in all four places (one setting, or separate entity re-search / page re-examine
+  settings: owner to choose), invalid values said and defaulted, plus a test that pins them
+  together. Also sweep for other hard-coded windows (cache TTLs such as the 14-day
+  `supplemental_material.openserp_cache_days` is already config; check the rest) and soft-code them
+  the same way.
 - **TODO (owner 2026-12-11) [EXPLORATION · TNA; priority not yet set] Explore resolving British
   archival citations against The National Archives (TNA, Kew) instead of NARA.** Background: the
   British Chiefs of Staff Committee papers ("COS (43) 416 (O)", minutes and memoranda: CAB 79 /

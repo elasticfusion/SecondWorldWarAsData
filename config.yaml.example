@@ -172,7 +172,7 @@ spot_ladder:
 
 batch:
   phase2: true                         # 50% off extraction
-  phase3: false                        # Live calls — avoids network bounce between submit/retrieve
+  phase3: true                         # 50% off; the OpenSERP workers' fill runs only in batch runs (owner 2026-12-14)
   max_rounds: 8                        # Phase 2 batch rounds before alert + stop (equipment ~6)
   in_task_wait_minutes: 5              # per round; not answered by then -> poller Lambda (5-min checks); env BATCH_IN_TASK_WAIT_MINUTES
 
