@@ -27,8 +27,8 @@ LEASE_ID = (
     "openserp-updater"  # nat#lease#openserp-updater (update.py deletes the same key)
 )
 LEASE_TTL_S = int(
-    os.getenv("UPDATER_LEASE_TTL_SECONDS", "5400")
-)  # 90 min > build timeout
+    os.getenv("UPDATER_LEASE_TTL_SECONDS", "7200")
+)  # 120 min > the build's queue (15) + run (90) timeouts
 NAT_READY_TIMEOUT_S = int(os.getenv("NAT_READY_TIMEOUT_SECONDS", "240"))
 NAT_CREATE_READ_S = 310  # nat-manager's synchronous create runs up to 300 s
 RESERVE_S = 30  # kept back for the alert / build start after the NAT wait

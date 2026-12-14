@@ -546,6 +546,7 @@ def test_roles_with_an_unrestricted_cache_table_write_deny_the_operator_rows():
                 "pull#*",
                 "pullscan#*",
                 "copynote#*",
+                "openserp_engines#*",
             } == set(keys)
 
 

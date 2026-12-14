@@ -115,6 +115,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # the OpenSERP engines a person approved (scripts/approve_openserp_engines.py)
+                      - openserp_engines#*
                       # D27: record locks belong to the phase tasks (ECS task role)
                       - reclock#*
                       # NARA pull-list statuses and added-scan provenance: a person's rows
@@ -341,6 +343,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # the OpenSERP engines a person approved (scripts/approve_openserp_engines.py)
+                      - openserp_engines#*
                       # D27: record locks belong to the phase tasks (ECS task role)
                       - reclock#*
                       # NARA pull-list statuses and added-scan provenance: a person's rows

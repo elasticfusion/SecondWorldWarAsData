@@ -683,6 +683,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # the OpenSERP engines a person approved (scripts/approve_openserp_engines.py)
+                      - openserp_engines#*
                       # D27: the record locks are taken by the phase tasks only (ECS task role);
                       # no Lambda can forge, hold or delete one
                       - reclock#*
@@ -1288,6 +1290,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # the OpenSERP engines a person approved (scripts/approve_openserp_engines.py)
+                      - openserp_engines#*
                       # D27: the record locks are taken by the phase tasks only (ECS task role);
                       # no Lambda can forge, hold or delete one
                       - reclock#*
@@ -1397,6 +1401,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # the OpenSERP engines a person approved (scripts/approve_openserp_engines.py)
+                      - openserp_engines#*
                       # D27: the record locks are taken by the phase tasks only (ECS task role);
                       # no Lambda can forge, hold or delete one
                       - reclock#*

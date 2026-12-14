@@ -770,6 +770,16 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   `HostKernel: LINUX_KERNEL_6` in `cloudformation/openserp_updater.yaml` (pinned, not LATEST) and
   `tests/test_openserp_updater.py`. Never drop the container limits instead (the sandbox runs
   untrusted upstream code).
+- **TODO (owner 2026-12-14) [SEARCH · precision] Make every image search specific before the next
+  fill.** Owner: "if we need to fine tune image searches to be highly specific in all cases, we
+  should"; option 1: tonight's Phase 3 run keeps the cached queries, the specific ones are the
+  default for the next fill. Today `search_queries/places.yaml` images are `"{name}" WWII
+  photograph` / `"{name}" 1944 war photo` (no country or region: "Paris" also finds Paris, Texas) and
+  `people_groups.yaml` images carry only `{nationality}` (no theater: the 101st in Normandy vs
+  Bastogne). Do: a `{facts}` part for places (country, admin region) as people and equipment have;
+  the book's context (its sub-event places and dates) for place and unit image queries and for
+  Grok's photo check (the book-scoped search context item); the cache key is the query text, so
+  deploy only between Phase 3 runs and expect the image part of the next fill to be searched anew.
 - **TODO (owner 2026-12-14) [CONFIG · soft-coding] Soft-code every 90-day window.** One setting
   exists, `enrichment.re_search_after_days` (default 90), but only `src/enrichment/enrichment_gate.py`
   reads it. The same 90 days is hard-coded in: `openserp_enrichment._openserp_recently_searched`

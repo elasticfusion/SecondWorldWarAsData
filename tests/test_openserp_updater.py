@@ -86,22 +86,6 @@ def test_first_word_junk_is_off_topic_and_a_real_answer_is_on_topic():
     assert not up.on_topic(q, good[:2])  # fewer than MIN_ROWS rows
 
 
-def test_healthy_needs_google_and_duckduckgo_and_reports_recovered_engines():
-    good = {q: _rows(*[up.distinctive_word(q)] * 3) for q in up.PROBE_QUERIES}
-    results = {
-        "google": good,
-        "duckduckgo": good,
-        "bing": good,  # enabled again (2026-12-13): no longer probed as a disabled engine
-        "yandex": good,
-        "baidu": {},
-    }
-    healthy, problems, recovered = up.probe_verdict(results)
-    assert healthy and problems == [] and recovered == ["yandex"]
-    results["duckduckgo"] = {}
-    healthy, problems, _ = up.probe_verdict(results)
-    assert not healthy and len(problems) == len(up.PROBE_QUERIES)
-
-
 def test_pins_are_refreshed_and_an_unreadable_digest_is_said():
     old, new = "sha256:" + "a" * 64, "sha256:" + "b" * 64
     text = (
@@ -233,34 +217,11 @@ def calls(monkeypatch):
         "SERVICES": "dev-wwii-openserp,dev-wwii-openserp-worker",
         "PHASE3_FAMILY": "dev-wwii-phase3-enrich",
         "DEPLOY_KEY_SECRET": "dev-wwii-openserp-updater/fork-deploy-key",
+        "CACHE_TABLE": "dev-wwii-api-cache",
+        "DATA_BUCKET": "dev-wwii-data",
     }.items():
         monkeypatch.setenv(k, v)
     return log
-
-
-def test_promotion_pushes_the_branch_first_and_dev_latest_last(
-    calls, monkeypatch, tmp_path
-):
-    monkeypatch.setattr(up, "write_deploy_key", lambda home: tmp_path / "key")
-    monkeypatch.setattr(
-        up, "ecr_digest", lambda repo, tag: "sha256:old" if tag == up.DEV_TAG else ""
-    )
-    tagged = []
-    monkeypatch.setattr(
-        up, "ecr_tag", lambda repo, digest, tag: tagged.append((digest, tag))
-    )
-    up.promote("openserp-candidate", tmp_path, "wwii/v0.8.22", "v0.8.22", [])
-    pushes = [c for c in calls.run if c[:2] in (["git", "push"], ["docker", "push"])]
-    assert pushes[0][:2] == ["git", "push"]  # provenance first
-    assert pushes[-1][-1].endswith(":dev-latest")  # the "done" marker last
-    assert not any(
-        c[-1].endswith(":latest") for c in pushes
-    )  # prod's tag is never moved
-    assert tagged == [("sha256:old", up.ROLLBACK_TAG)]
-    alert = [c for c in calls.aws if c[0] == "ALERT"][0]
-    assert (
-        "git -C openserp checkout deadbeef" in alert[2]
-    )  # a new commit: the gitlink action
 
 
 def test_the_deploy_key_exists_only_for_the_push(calls, monkeypatch, tmp_path):
@@ -388,36 +349,6 @@ def test_a_release_hold_is_alerted_once_and_marked_after_sending(calls, monkeypa
     assert up._hold_alerted("v0.9.0") is False
     up._mark_hold_alerted("v0.9.0")
     assert up._hold_alerted("v0.9.0") is True and store["value"] == "v0.9.0"
-
-
-def test_the_restart_check_runs_with_its_own_budget_even_when_the_build_fails(
-    monkeypatch,
-):
-    sent, ran = [], []
-    monkeypatch.setattr(up, "alert", lambda subject, body: sent.append(subject))
-    monkeypatch.setattr(
-        up,
-        "build_if_new",
-        lambda work: (_ for _ in ()).throw(up.UpdaterError("probe failed", "compare")),
-    )
-    monkeypatch.setattr(up, "ensure_dev_runs_latest", lambda: ran.append(up._budget_s))
-    assert up.main() == 1
-    assert ran == [float(up.RESTART_BUDGET_S)] and len(sent) == 1
-    assert up.DEADLINE_S + up.RESTART_BUDGET_S < 60 * 60  # both fit TimeoutInMinutes
-
-
-def test_a_retried_promotion_still_asks_for_the_gitlink(calls, monkeypatch, tmp_path):
-    monkeypatch.setattr(up, "write_deploy_key", lambda home: tmp_path / "key")
-    monkeypatch.setattr(
-        up, "ecr_digest", lambda repo, tag: ""
-    )  # no image of this commit yet
-    monkeypatch.setattr(up, "ecr_tag", lambda *a: None)
-    up.promote("img", tmp_path, "wwii/v0.8.22", "v0.8.22", [])
-    alert = [c for c in calls.aws if c[0] == "ALERT"][0]
-    assert "git -C openserp checkout" in alert[2]
-
-
-# --- the git flow on real temp repos ----------------------------------------------------------
 
 
 def _g(cwd, *args, date=None):
@@ -780,85 +711,6 @@ def test_the_endpoints_let_the_updater_role_use_its_repository_and_secret():
         ":secret:${EnvironmentName}-wwii-openserp-updater/*"
     )
     assert mine[0]["Condition"]["StringEquals"]["aws:PrincipalArn"] == {"Sub": role}
-
-
-def test_a_failed_probe_says_what_the_engine_returned():
-    q = up.PROBE_QUERIES[0]
-    good = {x: _rows(*[up.distinctive_word(x)] * 3) for x in up.PROBE_QUERIES}
-    results = {
-        "google": dict(
-            good, **{q: _rows("Cookie consent", "Before you continue", "Sign in")}
-        ),
-        "duckduckgo": dict(good, **{q: []}),
-    }
-    healthy, problems, _ = up.probe_verdict(results)
-    assert not healthy
-    assert problems[0].endswith(
-        "(got 3 rows: 'Cookie consent' | 'Before you continue' | 'Sign in')"
-    )
-    assert problems[1].endswith("(got 0 rows)")  # blocked / CAPTCHA / error
-
-
-def test_a_required_engines_off_topic_answer_is_asked_once_more(monkeypatch):
-    asked = []
-    q0 = up.PROBE_QUERIES[0]
-
-    def search(base, engine, query):
-        asked.append((engine, query))
-        first = sum(1 for a in asked if a == (engine, query)) == 1
-        if engine == "google" and query == q0 and first:
-            return []  # the fresh profile's first request met a consent page
-        if engine in up.REQUIRED_ENGINES:
-            return _rows(*[up.distinctive_word(query)] * 3)
-        return []  # disabled engines: still blocked, and never asked twice
-
-    monkeypatch.setattr(up, "search", search)
-    monkeypatch.setattr(up.time, "sleep", lambda s: None)
-    monkeypatch.setattr(up, "log", lambda *a, **k: None)
-    monkeypatch.setattr(up, "_remaining", lambda: 3600.0)
-    results = up.probe("http://probe")
-    assert asked.count(("google", q0)) == 2
-    assert all(
-        asked.count(("duckduckgo", q)) == 1 for q in up.PROBE_QUERIES
-    )  # on topic
-    assert up._probe_retries == {"asked": 1, "recovered": 1}
-    assert all(asked.count(("yandex", q)) == 1 for q in up.PROBE_QUERIES)
-    healthy, problems, _ = up.probe_verdict(results)
-    assert healthy and problems == []
-
-
-def _probe_with(monkeypatch, answer, left=3600.0):
-    asked = []
-
-    def search(base, engine, query):
-        asked.append((engine, query))
-        return answer(engine, query, asked.count((engine, query)))
-
-    monkeypatch.setattr(up, "search", search)
-    monkeypatch.setattr(up.time, "sleep", lambda s: None)
-    monkeypatch.setattr(up, "log", lambda *a, **k: None)
-    monkeypatch.setattr(up, "_remaining", lambda: left)
-    return up.probe("http://probe"), asked
-
-
-def test_a_lasting_block_is_asked_twice_and_the_second_answer_is_judged(monkeypatch):
-    def answer(engine, query, n):
-        if engine == "google":
-            return _rows(f"blocked {n}", "x", "y")
-        return _rows(*[up.distinctive_word(query)] * 3)
-
-    results, asked = _probe_with(monkeypatch, answer)
-    assert all(asked.count(("google", q)) == 2 for q in up.PROBE_QUERIES)
-    assert results["google"][up.PROBE_QUERIES[0]][0]["title"] == "blocked 2"
-    assert up._probe_retries == {"asked": 3, "recovered": 0}
-    healthy, problems, _ = up.probe_verdict(results)
-    assert not healthy and len(problems) == len(up.PROBE_QUERIES)
-
-
-def test_no_retry_when_the_budget_is_short(monkeypatch):
-    results, asked = _probe_with(monkeypatch, lambda e, q, n: [], left=100.0)
-    assert len(asked) == len(asked and set(asked))  # every search asked once
-    assert up._probe_retries == {"asked": 0, "recovered": 0}
 
 
 def test_titles_in_an_alert_cannot_carry_slack_markup():

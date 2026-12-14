@@ -102,6 +102,9 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # which OpenSERP engines run is a person's go / no-go
+                      # (scripts/approve_openserp_engines.py); the updater has its own role
+                      - openserp_engines#*
                       # D27: the record locks are taken by the phase tasks only (ECS task role);
                       # this role cannot forge, hold or delete one
                       - reclock#*
@@ -327,6 +330,16 @@ Resources:
                       - search#answer#openserp_search_v1#*
                       - search#answer#openserp_image_v1#*
                       - fetchevent#*
+              - Sid: ApprovedEngines
+                Effect: Allow
+                # src/utils/openserp_engines: the engines a person approved (read only)
+                Action: dynamodb:GetItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - openserp_engines#approved
               - Sid: Alerts
                 Effect: Allow
                 Action:
@@ -475,6 +488,9 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # which OpenSERP engines run is a person's go / no-go
+                      # (scripts/approve_openserp_engines.py); the updater has its own role
+                      - openserp_engines#*
                       # the NARA pull list's status rows and added-scan provenance rows are a
                       # person's (scripts/nara_pull_list.py), never a task's
                       - pull#*

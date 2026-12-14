@@ -581,6 +581,8 @@ Resources:
                   ForAnyValue:StringLike:
                     dynamodb:LeadingKeys:
                       - rounds#*
+                      # the OpenSERP engines a person approved (scripts/approve_openserp_engines.py)
+                      - openserp_engines#*
                       # NARA pull-list statuses and added-scan provenance: a person's rows
                       - pull#*
                       - pullscan#*

@@ -633,10 +633,19 @@ def _results_per_query(cfg: Dict[str, Any]) -> int:
     return _config_int(cfg, "results_per_query", _DEFAULT_RESULTS_PER_QUERY, hi=100)
 
 
-def _query_params(query: str, limit: int, start: int) -> Dict[str, str]:
+def _query_params(
+    query: str, limit: int, start: int, images: bool = False
+) -> Dict[str, str]:
+    from src.utils.openserp_engines import approved_engines
+
     params = {"text": query, "limit": str(limit), "mode": "any"}
     if start > 0:
         params["start"] = str(start)  # a deeper result page (paging)
+    # the engines a person approved for this kind (scripts/approve_openserp_engines.py); none
+    # approved: OpenSERP asks all its enabled engines. Not part of the search cache key.
+    engines = approved_engines("image" if images else "search")
+    if engines:
+        params["engines"] = engines
     return params
 
 
@@ -831,24 +840,13 @@ def _live_search(
     """
     import time
 
-    from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
-
     _metric("queries_issued")
     try:
         time.sleep(cfg.get("rate_limit_seconds", 5))
         # Browser-mode OpenSERP (headless Chromium across several engines) can be slow;
         # the per-request timeout is config-driven so it can absorb browser latency
         # without tripping the breaker on a slow-but-valid query.
-        resp = recorded_fetch(
-            "openserp",
-            f"{openserp_client.current_url(openserp_url)}/mega/{'image' if images else 'search'}",
-            kind=TEXTUAL,
-            internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
-            method="GET",
-            params=_query_params(query, limit, start),
-            timeout=cfg.get("request_timeout_seconds", 60),
-            result_summary_fn=lambda r: f"status={r.status_code} q={query[:40]!r}",
-        )
+        resp = _send_search(query, openserp_url, limit, start, cfg, images)
         if resp.status_code == 200:
             # parsed BEFORE success is recorded: a 200 whose body is not a search answer (a
             # captcha page, a cut-off reply) counts toward the breaker like any failure. A
@@ -884,6 +882,67 @@ def _live_search(
         )
     _breaker_record_failure()
     raise _SearchFailed(query[:60])
+
+
+def _send_search(
+    query: str,
+    openserp_url: str,
+    limit: int,
+    start: int,
+    cfg: Dict[str, Any],
+    images: bool,
+) -> Any:
+    """One request to OpenSERP's /mega endpoint. A refusal of the approved engines (HTTP 400
+    "no valid search engines": none of them is enabled in the service) is asked again with every
+    enabled engine (``_engines_refused``), so a stale approval never stops the searches.
+    """
+    from src.utils.fetch_provenance import TEXTUAL, recorded_fetch
+    from src.utils.openserp_engines import refuse
+
+    def send(params: Dict[str, str]) -> Any:
+        return recorded_fetch(
+            "openserp",
+            f"{openserp_client.current_url(openserp_url)}/mega/"
+            f"{'image' if images else 'search'}",
+            kind=TEXTUAL,
+            internal=True,  # our OpenSERP service (localhost sidecar or a private IP)
+            method="GET",
+            params=params,
+            timeout=cfg.get("request_timeout_seconds", 60),
+            result_summary_fn=lambda r: f"status={r.status_code} q={query[:40]!r}",
+        )
+
+    params = _query_params(query, limit, start, images)
+    resp = send(params)
+    if params.get("engines") and _engines_refused(resp):
+        refuse("image" if images else "search")  # not sent again until the next refresh
+        _say_engines_refused(params["engines"])
+        resp = send({k: v for k, v in params.items() if k != "engines"})
+    return resp
+
+
+def _engines_refused(resp: Any) -> bool:
+    """OpenSERP's 400 for an ``engines`` list it has none of (core/server.go ReasonNoEngines),
+    not any other 400 (a malformed query is not asked again)."""
+    if resp.status_code != 400:
+        return False
+    try:
+        return "no valid search engines" in str(resp.text).lower()
+    except Exception:  # noqa: BLE001 - an unreadable body is not that refusal
+        return False
+
+
+def _say_engines_refused(engines: str) -> None:
+    observe_warn_counted(
+        "openserp",
+        "approved_engines_refused",
+        key=(engines,),
+        engines=engines,
+        note="OpenSERP has none of the approved engines enabled (HTTP 400): asking all its "
+        "enabled engines instead. Action: re-run the updater's capability test and decide its "
+        "proposal (scripts/approve_openserp_engines.py), or re-enable the engine in "
+        "cloudformation/compute.yaml",
+    )
 
 
 def _is_search_answer(value: Any) -> bool:

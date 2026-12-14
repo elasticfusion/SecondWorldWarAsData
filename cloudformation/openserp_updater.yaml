@@ -2,9 +2,11 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   OpenSERP updater (owner 2026-12-12: "openserp should be updated continuously"; option B). A
   daily CodeBuild run in the VPC (its searches leave through the pipeline's NAT) rebases our fork's
-  patches on upstream's newest release, refreshes base pins, tests, scans, probes the candidate and
-  promotes a healthy one to ECR dev-latest; dev's OpenSERP task definitions use that tag
-  (compute.yaml), so the run then restarts the dev services. scripts/openserp_updater/update.py.
+  patches on upstream's newest release, refreshes base pins, tests, scans and stages a candidate;
+  tests every engine (text + image) on the live image and the candidate, reports to S3 and asks a
+  person for go / no-go (owner 2026-12-14: promote only on "go"; scripts/approve_openserp_engines.py
+  moves ECR dev-latest). dev's OpenSERP task definitions use that tag (compute.yaml), so the run
+  then restarts the dev services. scripts/openserp_updater/update.py.
 
 Parameters:
   EnvironmentName:
@@ -28,7 +30,10 @@ Parameters:
     Type: String
   CacheTableName:
     Type: String
-    Description: The pipeline cache table holding NAT leases (nat#lease#openserp-updater)
+    Description: The pipeline cache table holding NAT leases (nat#lease#openserp-updater) and the engine proposal / approval rows (openserp_engines#*)
+  DataBucketName:
+    Type: String
+    Description: The data bucket; the capability reports go to output/review/openserp_capabilities/
   ComputeType:
     Type: String
     Default: BUILD_GENERAL1_MEDIUM  # 7 GB: Go tests + the image build + Docker (SMALL = 3 GB)
@@ -192,6 +197,31 @@ Resources:
                   ForAllValues:StringEquals:
                     dynamodb:LeadingKeys:
                       - nat#lease#openserp-updater
+              - Sid: EngineProposal
+                # the daily capability test's proposal row (written) and the approved row a
+                # person wrote (read only: scripts/approve_openserp_engines.py, never this build)
+                Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - openserp_engines#proposal
+                      - openserp_engines#approved
+              - Sid: EngineProposalWrite
+                # conditioned updates only (update.py _ddb_set): a person's decision is never
+                # overwritten
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - openserp_engines#proposal
+              - Sid: CapabilityReports
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${DataBucketName}/output/review/openserp_capabilities/*
               - Sid: RestartDevOpenSerp
                 Effect: Allow
                 Action: [ecs:UpdateService, ecs:DescribeServices]
@@ -232,10 +262,11 @@ Resources:
     Type: AWS::CodeBuild::Project
     Properties:
       Name: !Sub ${EnvironmentName}-wwii-openserp-updater
-      Description: Rebase, build, test, scan, probe and promote OpenSERP (scripts/openserp_updater)
+      Description: Rebase, build, test, scan and stage OpenSERP; daily engine test and go/no-go proposal (scripts/openserp_updater)
       ServiceRole: !GetAtt UpdaterRole.Arn
-      TimeoutInMinutes: 60
-      QueuedTimeoutInMinutes: 15  # a build queued longer would outlive its 90-min NAT lease
+      # update.py's step budgets (build 40 + capability test 30 + restart 15 min) fit inside
+      TimeoutInMinutes: 90
+      QueuedTimeoutInMinutes: 15  # queue + run stay inside the launcher's 120-min NAT lease
       ConcurrentBuildLimit: 1
       Artifacts:
         Type: NO_ARTIFACTS
@@ -256,6 +287,8 @@ Resources:
         EnvironmentVariables:
           - Name: CACHE_TABLE
             Value: !Ref CacheTableName
+          - Name: DATA_BUCKET  # the capability reports (output/review/openserp_capabilities/)
+            Value: !Ref DataBucketName
           - Name: ENV_NAME
             Value: !Ref EnvironmentName
           - Name: ECR_REPO_NAME

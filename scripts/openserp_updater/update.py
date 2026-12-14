@@ -17,17 +17,29 @@ through the same NAT as the pipeline. Once a day:
    repo's hooks), with the build's credential / metadata endpoints blocked for containers
    (buildspec.yml): ``go vet`` + ``go test -short`` in the pinned Go image, ``docker build``, a
    pinned, checksum-verified trivy (any fixable HIGH / CRITICAL fails), then the candidate is
-   started and probed from the NAT. Google and DuckDuckGo must answer every probe query on topic.
-6. Healthy: the branch is pushed to the fork (deploy key written for that push only), then the
-   image is pushed as ``<release>-wwii-<commit>`` and LAST as ``dev-latest`` (the image it replaces
-   keeps ``rollback-previous``) - a run that fails on the way is retried. ``latest`` (what a deploy
-   pins, prod) is never moved by this updater. No new tag kind accumulates: superseded images
-   lose their tags and the repository's 14-day untagged rule expires them.
+   staged: the branch is pushed to the fork (deploy key written for that push only), then the
+   image is pushed as ``<release>-wwii-<commit>`` only. A candidate staged this ISO week is reused,
+   not rebuilt. ``dev-latest`` is NOT moved here (owner 2026-12-14: "promote only if a human says
+   go").
+6. The capability test (``assess``; skipped while a Phase 3 task shares the NAT's IP): the live
+   image (``dev-running``) and the candidate are each started in the sandbox and every engine is
+   asked, for text and image searches, specific queries (``QUERIES``). The report goes to S3
+   (``REPORT_PREFIX/<day>.md`` + ``.json``) and, when it changes what would run, a PROPOSAL row
+   (``openserp_engines#proposal``: the engines that passed, per kind, and the candidate) is written
+   and alerted with the whole report and a recommendation (no-go: a kind with no working engine,
+   or an engine the candidate lost). A pending proposal is alerted again every ``REMIND_DAYS``.
+   A person decides with scripts/approve_openserp_engines.py --go / --no-go: --go moves
+   ``dev-latest`` to the candidate (the old one keeps ``rollback-previous``) and makes the engine
+   sets the approved row that every pipeline search sends as ``engines=``
+   (src/utils/openserp_engines.py). ``latest`` (what a deploy pins, prod) is never moved. No new
+   tag kind accumulates: superseded images lose their tags and the repository's 14-day untagged
+   rule expires them.
 7. Every run: when ``dev-latest`` is not what dev runs (``dev-running``) and no Phase 3 task is
    running, each dev OpenSERP service is restarted (its task definition uses ``dev-latest``,
    owner option B: nothing changes outside CloudFormation) and waited on until stable; only then
    ``dev-running`` moves.
-8. A disabled engine (Yandex, Baidu; Bing re-enabled 2026-12-13) that answers on topic again: an alert to re-enable it.
+8. A disabled engine (Yandex, Baidu; Bing re-enabled 2026-12-13) that answers on topic again is
+   named in the report (re-enabling it is a CloudFormation change).
 
 Alerts go to ``ALERT_TOPIC_ARN`` (``<env>-wwii-phase2-complete``: Slack + email); a run with
 nothing to do only logs. Self-contained (stdlib + the AWS / git / docker CLIs of the CodeBuild
@@ -45,6 +57,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -70,17 +83,37 @@ PROBE_QUERIES = (
     "Carl Spaatz WWII general biography",
     "Anthony McAuliffe 101st Airborne Bastogne",
 )
-REQUIRED_ENGINES = ("google", "duckduckgo")
-# disabled in compute.yaml (2026-12-12); Bing re-enabled by the owner 2026-12-13
+# image searches, each SPECIFIC (owner 2026-12-14): a place with its country and year, a vehicle
+# with its war, a person with his role - one distinctive word each (``distinctive_word``)
+IMAGE_PROBE_QUERIES = (
+    "Bastogne Belgium 1944 siege photograph",
+    "M4 Sherman tank World War II photograph",
+    "Anthony McAuliffe general portrait photograph",
+)
+KINDS = ("search", "image")  # OpenSERP's /<engine>/search and /<engine>/image
+QUERIES = {"search": PROBE_QUERIES, "image": IMAGE_PROBE_QUERIES}
+# every OpenSERP engine, the enabled ones first (a run short of time leaves the last untested)
+ENGINES = ("google", "bing", "duckduckgo", "ecosia", "yandex", "baidu")
+# disabled in compute.yaml (2026-12-12); Bing re-enabled by the owner 2026-12-13. Never proposed
+# (the services do not start them); one that answers is reported as "recovered".
 DISABLED_ENGINES = ("yandex", "baidu")
+# the search cache rows the updater reads / writes (same literals in src/utils/openserp_engines.py)
+APPROVED_KEY = "openserp_engines#approved"
+PROPOSAL_KEY = "openserp_engines#proposal"
+REPORT_PREFIX = "output/review/openserp_capabilities"
+REMIND_DAYS = 7  # a pending go/no-go is alerted again after this many days
 MIN_ROWS = 3
 MIN_RELEASE_AGE_DAYS = 3  # a new upstream release waits this long before it is built
 # upstream changes a person must review before they run (supply chain): build / CI / tooling
 SENSITIVE_PATHS = re.compile(r"^(Dockerfile|\.github/|Makefile|scripts/|.*\.sh$)")
-DEV_TAG, RUNNING_TAG, ROLLBACK_TAG = "dev-latest", "dev-running", "rollback-previous"
-# each of the two steps (build, restart check) gets this budget: together under the CodeBuild
-# timeout (TimeoutInMinutes), so a slow run still alerts itself
+DEV_TAG, RUNNING_TAG = (
+    "dev-latest",
+    "dev-running",
+)  # rollback-previous: the approve script
+# each of the steps (build, capability test, restart check) gets its budget: together under the
+# CodeBuild timeout (TimeoutInMinutes), so a slow run still alerts itself
 DEADLINE_S = 40 * 60
+MATRIX_BUDGET_S = 30 * 60  # the live image's test, and the candidate's: half each
 RESTART_BUDGET_S = 15 * 60
 RESTART_PENDING_ALERT_DAYS = 7
 PROBE_PAUSE_S = 3
@@ -144,15 +177,20 @@ def distinctive_word(query: str) -> str:
     return max(names, key=len).lower() if names else ""
 
 
+def _row_text(row: Dict) -> str:
+    """What a result says about its subject: title, description and, for an image, the page it
+    is on (``source.page_url``)."""
+    source = row.get("source")
+    page = source.get("page_url", "") if isinstance(source, dict) else ""
+    return f"{row.get('title', '')} {row.get('description', '')} {page}".lower()
+
+
 def on_topic(query: str, rows: Sequence[Dict]) -> bool:
     """At least ``MIN_ROWS`` rows, and one of the top five names the query's subject."""
     word = distinctive_word(query)
     if len(rows) < MIN_ROWS or not word:
         return False
-    return any(
-        word in f"{r.get('title', '')} {r.get('description', '')}".lower()
-        for r in rows[:5]
-    )
+    return any(word in _row_text(r) for r in rows[:5])
 
 
 def answer_summary(rows: Sequence[Dict], top: int = 3) -> str:
@@ -172,23 +210,175 @@ def _plain_title(title: object) -> str:
     return re.sub(r"[<>&]", " ", text)[:60]
 
 
-def probe_verdict(
-    results: Dict[str, Dict[str, List[Dict]]],
-) -> Tuple[bool, List[str], List[str]]:
-    """(healthy, problems, recovered engines) from {engine: {query: rows}}."""
-    problems = [
-        f"{engine}: off-topic or empty for {query!r} (got {answer_summary(rows)})"
-        for engine in REQUIRED_ENGINES
-        for query in PROBE_QUERIES
-        for rows in [results.get(engine, {}).get(query, [])]
-        if not on_topic(query, rows)
+Results = Dict[str, Dict[str, Dict[str, List[Dict]]]]  # {kind: {engine: {query: rows}}}
+UNTESTED = "not tested"  # a verdict cell never asked: neither working nor failed
+Verdict = Dict[str, Dict[str, str]]  # {kind: {engine: "" (works) | the problem}}
+
+
+def verdict(results: Results) -> Verdict:
+    """Each engine, for each kind: "" when every query was answered on topic, else the first
+    problem ("not tested" when the run had no time left to ask it)."""
+    out: Verdict = {}
+    for kind in KINDS:
+        for engine in ENGINES:
+            asked = results.get(kind, {}).get(engine, {})
+            problem = ""
+            for query in QUERIES[kind]:
+                if query not in asked:
+                    problem = f"{UNTESTED} from {query!r} on (the test ran out of time)"
+                    break
+                if not on_topic(query, asked[query]):
+                    problem = (
+                        f"off-topic or empty for {query!r} "
+                        f"(got {answer_summary(asked[query])})"
+                    )
+                    break
+            out.setdefault(kind, {})[engine] = problem
+    return out
+
+
+def untested(v: Optional[Verdict]) -> List[str]:
+    """``kind/engine`` cells of enabled engines the run had no time to ask: an incomplete test
+    (never a proposal, never a regression)."""
+    return [
+        f"{kind}/{e}"
+        for kind in KINDS
+        for e in ENGINES
+        if e not in DISABLED_ENGINES
+        and str((v or {}).get(kind, {}).get(e, "")).startswith(UNTESTED)
     ]
-    recovered = [
-        engine
-        for engine in DISABLED_ENGINES
-        if all(on_topic(q, results.get(engine, {}).get(q, [])) for q in PROBE_QUERIES)
+
+
+def working(v: Verdict, kind: str) -> List[str]:
+    """The enabled engines that passed ``kind`` (disabled ones are never proposed)."""
+    return [
+        e
+        for e in ENGINES
+        if e not in DISABLED_ENGINES and not v.get(kind, {}).get(e, "x")
     ]
-    return not problems, problems, recovered
+
+
+def proposed_engines(v: Verdict) -> Dict[str, List[str]]:
+    return {kind: working(v, kind) for kind in KINDS}
+
+
+def recovered_engines(v: Verdict) -> List[str]:
+    """Disabled engines that passed a kind: worth re-enabling (a CloudFormation change)."""
+    return [
+        e for e in DISABLED_ENGINES if any(not v.get(k, {}).get(e, "x") for k in KINDS)
+    ]
+
+
+def regressions(current: Verdict, candidate: Verdict) -> List[str]:
+    """``kind/engine`` that works in the live image and not in the candidate."""
+    return [
+        f"{kind}/{e}"
+        for kind in KINDS
+        for e in ENGINES
+        if not current.get(kind, {}).get(e, "x") and candidate.get(kind, {}).get(e, "x")
+    ]
+
+
+def live_losses(
+    current: Optional[Verdict], approved: Dict[str, List[str]]
+) -> List[str]:
+    """``kind/engine`` a person approved that the LIVE image no longer answers: search engines
+    change under an unchanged OpenSERP (owner 2026-12-14), so the running image is tested daily.
+    """
+    if not current:
+        return []
+    return [
+        f"{kind}/{e}"
+        for kind in KINDS
+        for e in approved.get(kind, [])
+        if current.get(kind, {}).get(e, "x")
+        and not str(current.get(kind, {}).get(e, "")).startswith(UNTESTED)
+    ]
+
+
+def recommendation(
+    current: Optional[Verdict], candidate: Optional[Verdict]
+) -> Tuple[str, List[str]]:
+    """("go" | "no-go", why): no-go when the image that would run has no working engine for a
+    kind, or the candidate lost an engine the live image has. A person decides either way.
+    """
+    v = candidate or current or {}
+    reasons = [f"no working {kind} engine" for kind in KINDS if not working(v, kind)]
+    if candidate and current:
+        reasons += [f"the candidate lost {r}" for r in regressions(current, candidate)]
+    return ("no-go" if reasons else "go"), reasons
+
+
+def report_text(
+    day: str,
+    current: Optional[Verdict],
+    candidate: Optional[Verdict],
+    cand: Optional[Dict],
+    approved: Dict[str, List[str]],
+    approve_cmd: str,
+    report: str,
+) -> str:
+    """The capability report (S3 and the alert, the same text). The decision asked for and how to
+    give it come FIRST (Slack keeps only the first 8,000 characters), then each engine's result per
+    kind and image, then every failure with what the engine returned (titles made plain).
+    """
+    rec, reasons = recommendation(current, candidate)
+    proposed = proposed_engines(candidate or current or {})
+    lost = live_losses(current, approved)
+    lines = [
+        f"OpenSERP capability test {day} (from the NAT, text and image, {len(ENGINES)} engines)",
+        *(
+            [f"REGRESSION: the live image no longer answers approved {', '.join(lost)}"]
+            if lost
+            else []
+        ),
+        f"Recommendation: {rec.upper()}"
+        + (f" - {'; '.join(reasons)}" if reasons else ""),
+        (
+            f"Candidate build: {cand['version']} ({cand['digest']}), source "
+            f"https://github.com/elasticfusion/openserp/commit/{cand['head']}"
+            if cand
+            else "Candidate build: none (the live image was tested)"
+        ),
+    ]
+    for kind in KINDS:
+        lines.append(
+            f"Proposed {kind} engines: {', '.join(proposed[kind]) or 'none'} "
+            f"(approved now: {', '.join(approved.get(kind, [])) or 'none - all enabled'})"
+        )
+    lines += [
+        "Action: decide - nothing changes until a person does:",
+        f"  {approve_cmd} --go      (use the proposed engines"
+        + (" and promote the candidate to dev-latest)" if cand else ")"),
+        f"  {approve_cmd} --no-go   (keep what runs now)",
+        f"Full report: {report}",
+        "",
+        "Results (ok / FAIL):",
+    ]
+    tested = [
+        (label, v) for label, v in (("live", current), ("candidate", candidate)) if v
+    ]
+    for label, v in tested:
+        for kind in KINDS:
+            cells = [f"{e} {'ok' if not v[kind][e] else 'FAIL'}" for e in ENGINES]
+            lines.append(f"  {label} {kind}: {', '.join(cells)}")
+    recovered = recovered_engines(candidate or current or {})
+    if recovered:
+        lines.append(
+            f"Disabled engine(s) answering again: {', '.join(recovered)} - to use one, remove "
+            "OPENSERP_<ENGINE>_DISABLED from both OpenSERP task definitions "
+            "(cloudformation/compute.yaml); the next test then proposes it."
+        )
+    failures = [
+        f"  {label} {kind}/{e}: {_clip(v[kind][e], 240)}"
+        for label, v in tested
+        for kind in KINDS
+        for e in ENGINES
+        if v[kind][e]
+    ]
+    if failures:
+        lines += ["", "Failures:", *failures]
+    return "\n".join(lines)
 
 
 def refresh_pins(
@@ -518,13 +708,20 @@ def ecr_tag(repo: str, digest: str, tag: str) -> None:
             raise
 
 
-def search(base: str, engine: str, query: str) -> List[Dict]:
-    url = f"{base}/{engine}/search?" + urllib.parse.urlencode(
+REPORT_RESERVE_S = (
+    120  # kept back in the test step for the report, the proposal and the alert
+)
+# a blocked engine times out here, not at the 120 s a build step allows
+SEARCH_TIMEOUT_S = 45
+
+
+def search(base: str, engine: str, query: str, kind: str = "search") -> List[Dict]:
+    url = f"{base}/{engine}/{kind}?" + urllib.parse.urlencode(
         {"text": query, "limit": "10"}
     )
     try:
         with urllib.request.urlopen(  # noqa: S310 - our own container
-            url, timeout=min(120.0, _remaining())
+            url, timeout=min(float(SEARCH_TIMEOUT_S), _remaining())
         ) as resp:
             data = json.loads(resp.read())
     except UpdaterError:
@@ -538,7 +735,7 @@ def search(base: str, engine: str, query: str) -> List[Dict]:
 
 
 RETRY_MIN_LEFT_S = (
-    250  # a retry only with room for two more 120 s searches in the budget
+    120  # a retry only with room for two more 45 s searches in the budget
 )
 _probe_retries = {
     "asked": 0,
@@ -546,30 +743,44 @@ _probe_retries = {
 }  # this run's probe retries (said in "probed")
 
 
-def probe(base: str) -> Dict[str, Dict[str, List[Dict]]]:
-    results: Dict[str, Dict[str, List[Dict]]] = {}
+def probe(base: str, seconds: float) -> Results:
+    """Every engine, for each kind, with that kind's queries, within ``seconds``. An engine's kind
+    stops at its first query still off topic after one retry (one failure already fails it, and a
+    blocked engine's timeouts would use up the budget). A query not asked is absent: the verdict
+    says "not tested"."""
+    results: Results = {kind: {} for kind in KINDS}
     _probe_retries.update(asked=0, recovered=0)
-    for engine in (*REQUIRED_ENGINES, *DISABLED_ENGINES):
-        for query in PROBE_QUERIES:
-            rows = search(base, engine, query)
-            time.sleep(PROBE_PAUSE_S)  # polite spacing, as the pipeline's searches
-            if (
-                engine in REQUIRED_ENGINES
-                and not on_topic(query, rows)
-                and _remaining() > RETRY_MIN_LEFT_S
-            ):
-                # once more: a fresh browser profile's first request may meet a consent page
-                log(
-                    "probe_retry",
-                    engine=engine,
-                    query=query[:60],
-                    got=answer_summary(rows),
-                )
-                rows = search(base, engine, query)
-                time.sleep(PROBE_PAUSE_S)
-                _probe_retries["asked"] += 1
-                _probe_retries["recovered"] += int(on_topic(query, rows))
-            results.setdefault(engine, {})[query] = rows
+    ends = time.monotonic() + seconds
+
+    def left() -> float:  # never past the step's budget, less what the report needs
+        step_left = _budget_s - (time.monotonic() - _started) - REPORT_RESERVE_S
+        return min(ends - time.monotonic(), step_left)
+
+    for engine in ENGINES:
+        for kind in KINDS:
+            asked = results[kind].setdefault(engine, {})
+            for query in QUERIES[kind]:
+                if left() < SEARCH_TIMEOUT_S + PROBE_PAUSE_S:
+                    log("probe_out_of_time", engine=engine, kind=kind)
+                    return results
+                rows = search(base, engine, query, kind)
+                time.sleep(PROBE_PAUSE_S)  # polite spacing, as the pipeline's searches
+                if not on_topic(query, rows) and left() > RETRY_MIN_LEFT_S:
+                    # once more: a fresh browser profile's first request may meet a consent page
+                    log(
+                        "probe_retry",
+                        engine=engine,
+                        kind=kind,
+                        query=query[:60],
+                        got=answer_summary(rows),
+                    )
+                    rows = search(base, engine, query, kind)
+                    time.sleep(PROBE_PAUSE_S)
+                    _probe_retries["asked"] += 1
+                    _probe_retries["recovered"] += int(on_topic(query, rows))
+                asked[query] = rows
+                if not on_topic(query, rows):
+                    break
     return results
 
 
@@ -1006,7 +1217,11 @@ def build_and_check(src: Path, work: Path) -> str:
     return "openserp-candidate"
 
 
-def probe_candidate(image: str) -> Dict[str, Dict[str, List[Dict]]]:
+def probe_image(image: str, seconds: float) -> Results:
+    """Run ``image`` (a local tag or ``<repo>@<digest>``, pulled with the build's ECR login) in
+    the sandbox and test it (``probe``) within ``seconds``; the container is removed after.
+    """
+    begun = time.monotonic()  # the pull and start-up count toward ``seconds``
     run(["docker", "rm", "-f", "openserp-probe"], check=False)
     run(
         [
@@ -1029,8 +1244,8 @@ def probe_candidate(image: str) -> Dict[str, Dict[str, List[Dict]]]:
         ]
     )
     try:
-        wait_healthy("http://127.0.0.1:7001")
-        return probe("http://127.0.0.1:7001")
+        wait_healthy("http://127.0.0.1:7001", seconds=int(min(120, seconds)))
+        return probe("http://127.0.0.1:7001", seconds - (time.monotonic() - begun))
     finally:
         run(
             ["docker", "logs", "--tail", "250", "openserp-probe"],
@@ -1050,39 +1265,45 @@ def push_branch(repo: Path, branch: str) -> None:
         key.unlink(missing_ok=True)
 
 
-def promote(
+def stage_candidate(
     image: str, repo: Path, branch: str, release: str, notes: List[str]
-) -> None:
-    """Branch first, then the version tag, and ``dev-latest`` LAST (the "done" marker)."""
+) -> Dict[str, object]:
+    """The built image, tested by go vet/test and trivy, pushed under its version tag only - the
+    fork's branch first (every image's source is in the fork). ``dev-latest`` is NOT moved: a
+    person decides (scripts/approve_openserp_engines.py --go). Returns the candidate."""
     uri, name = env("ECR_REPO_URI"), env("ECR_REPO_NAME")
     head = _git(repo, "rev-parse", "HEAD").strip()
     version = version_tag(release, head)
-    # no image of this commit was promoted yet (a run that pushed the branch but failed before
-    # the image still asks for the gitlink on its retry)
-    new_source = not ecr_digest(name, version)
-    push_branch(repo, branch)  # provenance first: every image's source is in the fork
-    previous = ecr_digest(name, DEV_TAG)
-    if previous:
-        ecr_tag(name, previous, ROLLBACK_TAG)
-    for tag in (version, DEV_TAG):  # dev-latest last: "built and promoted"
-        run(["docker", "tag", image, f"{uri}:{tag}"])
-        run(["docker", "push", "--quiet", f"{uri}:{tag}"])
-    action = (
-        f"Action: record it in the superproject - git -C openserp fetch origin && git -C "
-        f"openserp checkout {head} && git add openserp && commit (gate + reviews)."
-        if new_source
-        else "No action: same source as before, rebuilt for this week's OS updates."
-    )
-    alert(
-        f"OpenSERP {release} built, tested and promoted",
-        f"OpenSERP {release} ({head[:12]}) passed go vet/test, trivy and the NAT probe and is "
-        f"now {DEV_TAG} in ECR (previous: {ROLLBACK_TAG}). "
-        f"{'; '.join(notes) or 'base images current'}.\n{action}",
-    )
+    push_branch(repo, branch)  # provenance first
+    run(["docker", "tag", image, f"{uri}:{version}"])
+    run(["docker", "push", "--quiet", f"{uri}:{version}"])
+    digest = ecr_digest(name, version)
+    log("staged", version=version, digest=digest[:19])
+    return _candidate(name, version, release, head, digest, image, notes)
 
 
-def _dev_latest() -> Dict:
-    """``dev-latest``'s ECR image details ({} when there is none yet)."""
+def _candidate(
+    name: str,
+    version: str,
+    release: str,
+    head: str,
+    digest: str,
+    image: str,
+    notes: List[str],
+) -> Dict[str, object]:
+    return {
+        "repo": name,
+        "version": version,
+        "release": release,
+        "head": head,
+        "digest": digest,
+        "image": image,
+        "notes": "; ".join(notes) or "base images current",
+    }
+
+
+def _image_details(tag: str = DEV_TAG) -> Dict:
+    """``tag``'s ECR image details ({} when there is no such image)."""
     try:
         images = aws(
             "ecr",
@@ -1090,7 +1311,7 @@ def _dev_latest() -> Dict:
             "--repository-name",
             env("ECR_REPO_NAME"),
             "--image-ids",
-            f"imageTag={DEV_TAG}",
+            f"imageTag={tag}",
         )
     except AwsError as e:
         if e.code == "ImageNotFoundException":
@@ -1151,7 +1372,7 @@ def ensure_dev_runs_latest() -> None:
         restart_services()
         ecr_tag(name, target, RUNNING_TAG)
     elif decision == "wait":
-        age_days = _age_days(_dev_latest().get("imagePushedAt", ""))
+        age_days = _age_days(_image_details().get("imagePushedAt", ""))
         if age_days >= RESTART_PENDING_ALERT_DAYS:
             alert(
                 "OpenSERP restart pending",
@@ -1169,58 +1390,389 @@ def _age_days(iso: object) -> int:
     return (_dt.datetime.now(_dt.timezone.utc) - pushed).days
 
 
-def build_if_new(work: Path) -> None:
+def build_if_new(work: Path) -> Optional[Dict[str, object]]:
+    """The candidate to test, or None when ``dev-latest`` is already this week's build of the
+    current source. A candidate staged this week (waiting for a decision) is reused, not rebuilt.
+    """
     repo, upstream, ours = clone(work)
     branch, release, notes = rebase(repo, upstream, ours)
     notes += refresh_base_pins(repo)
     head = _git(repo, "rev-parse", "HEAD").strip()
     version = version_tag(release, head)
-    dev = _dev_latest()
+    today = _dt.date.today()
+    dev = _image_details()
     if built_this_week(
-        dev.get("imageTags") or [],
-        dev.get("imagePushedAt", ""),
-        version,
-        _dt.date.today(),
+        dev.get("imageTags") or [], dev.get("imagePushedAt", ""), version, today
     ):
         log("current", release=release, version=version)
-        return
+        return None
+    staged = _image_details(version)
+    if built_this_week(
+        staged.get("imageTags") or [], staged.get("imagePushedAt", ""), version, today
+    ):
+        digest = str(staged.get("imageDigest", ""))
+        log("staged_reused", version=version, digest=digest[:19])
+        name, uri = env("ECR_REPO_NAME"), env("ECR_REPO_URI")
+        return _candidate(
+            name, version, release, head, digest, f"{uri}@{digest}", notes
+        )
     src = export_source(repo, work)
     image = build_and_check(src, work)
-    healthy, problems, recovered = probe_verdict(probe_candidate(image))
+    return stage_candidate(image, repo, branch, release, notes)
+
+
+# --- the daily capability test and its go / no-go (owner 2026-12-14) -------------------------
+
+
+def _ddb_get(key: str) -> Dict[str, str]:
+    """A cache-table row's string attributes ({} when there is none)."""
+    item = (
+        aws(
+            "dynamodb",
+            "get-item",
+            "--table-name",
+            env("CACHE_TABLE"),
+            "--key",
+            json.dumps({"cache_key": {"S": key}}),
+            "--consistent-read",  # a decision just made is seen
+        ).get("Item")
+        or {}
+    )
+    return {k: v.get("S", "") for k, v in item.items() if isinstance(v, dict)}
+
+
+def _ddb_set(key: str, expect: Dict[str, str], values: Dict[str, str]) -> bool:
+    """SET ``values`` on the row (creating it if absent), only while its ``expect`` attributes
+    still hold - so a person's decision made meanwhile is never overwritten. Other attributes are
+    kept. False when ``expect`` no longer holds: nothing is written."""
+    values = {k: v for k, v in values.items() if k != "cache_key"}
+    names = {f"#v{i}": k for i, k in enumerate(values)}
+    names.update({f"#e{i}": k for i, k in enumerate(expect)})
+    vals = {f":v{i}": {"S": str(v)} for i, v in enumerate(values.values())}
+    vals.update({f":e{i}": {"S": str(v)} for i, v in enumerate(expect.values())})
+    args = [
+        "dynamodb",
+        "update-item",
+        "--table-name",
+        env("CACHE_TABLE"),
+        "--key",
+        json.dumps({"cache_key": {"S": key}}),
+        "--update-expression",
+        "SET " + ", ".join(f"#v{i} = :v{i}" for i in range(len(values))),
+        "--expression-attribute-names",
+        json.dumps(names),
+        "--expression-attribute-values",
+        json.dumps(vals),
+    ]
+    if expect:
+        args += [
+            "--condition-expression",
+            " AND ".join(f"#e{i} = :e{i}" for i in range(len(expect))),
+        ]
+    try:
+        aws(*args)
+        return True
+    except AwsError as e:
+        if e.code == "ConditionalCheckFailedException":
+            log("proposal_decided_meanwhile", key=key)
+            return False
+        raise
+
+
+def _approved() -> Dict[str, List[str]]:
+    """The approved engine sets ({} when a person has approved none yet); unknown names dropped
+    (as src/utils/openserp_engines.parse_engines does)."""
+    try:
+        raw = json.loads(_ddb_get(APPROVED_KEY).get("engines") or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: [str(e) for e in raw[k] if str(e) in ENGINES]
+        for k in KINDS
+        if isinstance(raw.get(k), list)
+    }
+
+
+def fingerprint(engines: Dict[str, List[str]], digest: str) -> str:
+    """One proposal's identity: its engine sets and its candidate image."""
+    blob = json.dumps(
+        [{k: sorted(engines.get(k, [])) for k in KINDS}, digest], sort_keys=True
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()[:12]
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _days_since(iso: str) -> int:
+    """Whole days since ``iso``; a large number when it is empty (never done: due now)."""
+    return _age_days(iso) if iso else 10**6
+
+
+def approve_cmd() -> str:
+    return (
+        f"CACHE_TABLE={env('CACHE_TABLE')} python3 scripts/approve_openserp_engines.py"
+    )
+
+
+def put_report(day: str, text: str, data: Dict[str, object]) -> bool:
+    """The report in S3: ``REPORT_PREFIX/<day>.md`` (``report_text``) and ``.json`` (the data).
+    False when it could not be written (logged): the alert still carries the whole report.
+    """
+    bucket = env("DATA_BUCKET")
+    try:
+        for ext, body, ctype in (
+            ("md", text, "text/markdown"),
+            ("json", json.dumps(data, indent=1, sort_keys=True), "application/json"),
+        ):
+            with tempfile.NamedTemporaryFile("w", suffix=f".{ext}", delete=False) as f:
+                f.write(body)
+            try:
+                aws(
+                    "s3api",
+                    "put-object",
+                    "--bucket",
+                    bucket,
+                    "--key",
+                    f"{REPORT_PREFIX}/{day}.{ext}",
+                    "--body",
+                    f.name,
+                    "--content-type",
+                    ctype,
+                )
+            finally:
+                os.unlink(f.name)
+    except AwsError as e:
+        log("report_not_written", code=e.code, note="the alert carries the report")
+        return False
+    return True
+
+
+def _due_again(prev: Dict[str, str], lost: Sequence[str]) -> bool:
+    """A proposal seen before is said again: pending, every ``REMIND_DAYS``; after a no-go, only
+    when it drops an approved engine the live image lost and the no-go is ``REMIND_DAYS`` old.
+    """
+    if prev.get("status") == "pending":
+        return _days_since(prev.get("alerted_at", "")) >= REMIND_DAYS
+    if prev.get("status") == "rejected" and lost:
+        return _days_since(prev.get("decided_at", "")) >= REMIND_DAYS
+    return False
+
+
+def _new_proposal(
+    fp: str,
+    engines: Dict[str, List[str]],
+    cand: Optional[Dict[str, object]],
+    rec: str,
+    report: str,
+    prev: Dict[str, str],
+) -> bool:
+    """Replace the proposal row with a new pending one - only if it is still ``prev`` (a person
+    deciding meanwhile wins). False when it changed."""
+    expect = (
+        {"fingerprint": prev["fingerprint"], "status": prev.get("status", "")}
+        if prev.get("fingerprint")
+        else {}
+    )
+    return _ddb_set(
+        PROPOSAL_KEY,
+        expect,
+        {
+            "status": "pending",
+            "fingerprint": fp,
+            "engines": json.dumps(engines),
+            "candidate": json.dumps(
+                {k: v for k, v in (cand or {}).items() if k != "image"}
+            ),
+            "recommendation": rec,
+            "report": report,
+            "created": _now_iso(),
+            "alerted_at": "",  # first: a failed alert is sent again on the next run
+            "decided_at": "",
+            "decided_by": "",
+        },
+    )
+
+
+def propose(
+    engines: Dict[str, List[str]],
+    cand: Optional[Dict[str, object]],
+    rec: str,
+    report: str,
+    text: str,
+    lost: Sequence[str] = (),
+) -> str:
+    """Write the proposal and alert it (Slack + email): once per change, again when due
+    (``_due_again``). No proposal when nothing would change (no candidate, the approved sets still
+    pass). Every write is conditioned on the row read, so a decision made meanwhile stands.
+    Returns what was done (logged)."""
+    digest = str((cand or {}).get("digest", ""))
+    fp = fingerprint(engines, digest)
+    prev = _ddb_get(PROPOSAL_KEY)
+    approved = _approved()
+    unchanged = all(sorted(engines[k]) == sorted(approved.get(k, [])) for k in KINDS)
+    if not cand and unchanged and rec == "go":
+        if prev.get("status") == "pending":
+            _ddb_set(
+                PROPOSAL_KEY,
+                {"status": "pending", "fingerprint": prev.get("fingerprint", "")},
+                {"status": "superseded", "decided_at": _now_iso()},
+            )
+        return "none_needed"
+    lead = (
+        f"OpenSERP regression: live lost {', '.join(lost)}; " if lost else "OpenSERP "
+    )
+    if prev.get("fingerprint") == fp:
+        if not _due_again(prev, lost):
+            return f"unchanged_{prev.get('status') or 'none'}"
+        subject = f"{lead}go/no-go still waiting ({rec})"
+        expect = {"fingerprint": fp, "status": prev.get("status", "")}
+        if not _ddb_set(PROPOSAL_KEY, expect, {"status": "pending", "report": report}):
+            return "decided_meanwhile"
+    else:
+        subject = f"{lead}go/no-go: {rec.upper()} recommended"
+        if not _new_proposal(fp, engines, cand, rec, report, prev):
+            return "decided_meanwhile"
+    alert(subject, text)
+    _ddb_set(
+        PROPOSAL_KEY,
+        {"fingerprint": fp, "status": "pending"},
+        {"alerted_at": _now_iso()},
+    )
+    return "alerted"
+
+
+def _say_untested(why: str) -> None:
+    """No complete test today (``why``). Alerted when none completed for ``REMIND_DAYS``,
+    counted from the first day without one when no test ever completed."""
+    prev = _ddb_get(PROPOSAL_KEY)
+    since = prev.get("tested_at") or prev.get("first_untested_at", "")
+    if not since:
+        _ddb_set(PROPOSAL_KEY, {}, {"first_untested_at": _now_iso()})
+    days = _days_since(since) if since else 0
+    log("matrix_" + why, days_since_test=days)
+    if (
+        days >= REMIND_DAYS
+        and _days_since(prev.get("untested_alerted_at", "")) >= REMIND_DAYS
+    ):
+        _ddb_set(PROPOSAL_KEY, {}, {"untested_alerted_at": _now_iso()})
+        alert(
+            "OpenSERP capability test not completed",
+            f"No complete OpenSERP capability test for {days} days (today: {why}). A test waits "
+            "while a Phase 3 task runs (it shares the NAT's IP) and is incomplete when the step's "
+            "30 minutes run out. Action: if Phase 3 keeps running through the updater's hour, "
+            "move its ScheduleExpression (cloudformation/openserp_updater.yaml) to a quieter "
+            "time; if the test runs out of time, see the build log's probe_retry and "
+            "probe_out_of_time lines (slow engines) and raise MATRIX_BUDGET_S.",
+        )
+
+
+def _seen_twice(
+    engines: Dict[str, List[str]], cand: Optional[Dict[str, object]]
+) -> bool:
+    """A change of engines with no new build (an engine lost OR gained) is proposed only when the
+    previous complete test proposed the same sets: one bad or lucky day (a flaky engine, a
+    blocked IP) is not a change. A new build is proposed at once."""
+    seen = fingerprint(engines, "")
+    prev = _ddb_get(PROPOSAL_KEY).get("last_seen", "")
+    _ddb_set(PROPOSAL_KEY, {}, {"last_seen": seen})
+    return bool(cand) or prev == seen
+
+
+def _test_images(
+    live: str, cand: Optional[Dict[str, object]]
+) -> Tuple[Optional[Verdict], Optional[Verdict]]:
+    """(live verdict, candidate verdict): the LIVE image first - the regression test is never
+    the one starved of time - then the candidate, each with its share of the step."""
+    uri = env("ECR_REPO_URI")
+    each = (MATRIX_BUDGET_S - REPORT_RESERVE_S) / (2 if cand and live else 1)
+    current_v = verdict(probe_image(f"{uri}@{live}", each)) if live else None
+    candidate_v = verdict(probe_image(str(cand["image"]), each)) if cand else None
+    return current_v, candidate_v
+
+
+def assess(cand: Optional[Dict[str, object]]) -> None:
+    """The daily capability test: every engine, text and image, for the live image and the
+    candidate (if one was built); the report to S3; a proposal for a person to go / no-go. A
+    partial test proposes nothing; a loss of an approved engine is proposed when seen twice.
+    """
+    if phase3_running():
+        _say_untested("deferred")
+        return
+    name = env("ECR_REPO_NAME")
+    live = ecr_digest(name, RUNNING_TAG) or ecr_digest(name, DEV_TAG)
+    if not live and not cand:
+        raise UpdaterError(
+            "no OpenSERP image to test (no dev-running or dev-latest in ECR)",
+            "check the ECR repository wwii-openserp and the deploy that seeds dev-latest",
+        )
+    current_v, candidate_v = _test_images(live, cand)
+    rec, reasons = recommendation(current_v, candidate_v)
+    engines = proposed_engines(candidate_v or current_v or {})
+    approved = _approved()
+    lost = live_losses(current_v, approved)
+    gaps = untested(current_v) + untested(candidate_v)
     log(
         "probed",
-        healthy=healthy,
-        problems=len(problems),
-        recovered=",".join(recovered) or "-",
+        recommendation=rec,
+        live_lost=",".join(lost) or "-",
+        untested=",".join(gaps) or "-",
+        search=",".join(engines["search"]) or "-",
+        image=",".join(engines["image"]) or "-",
+        candidate=str((cand or {}).get("version", "-")),
         # answers that were off-topic first and on topic when asked again: an engine flaky on
         # every first request would otherwise pass unseen
         retried=_probe_retries["asked"],
         retry_recovered=_probe_retries["recovered"],
     )
-    if recovered:
-        alert(
-            "OpenSERP engine(s) answering again from the NAT: " + ", ".join(recovered),
-            f"{', '.join(recovered)} answered every probe query on topic. Action: consider "
-            f"re-enabling (remove OPENSERP_<ENGINE>_DISABLED from both OpenSERP task "
-            f"definitions in cloudformation/compute.yaml).",
+    day = _dt.date.today().isoformat()
+    report = f"s3://{env('DATA_BUCKET')}/{REPORT_PREFIX}/{day}.md"
+    text = report_text(
+        day, current_v, candidate_v, cand, approved, approve_cmd(), report
+    )
+    data = {
+        "day": day,
+        "candidate": {k: v for k, v in (cand or {}).items() if k != "image"},
+        "live_digest": live,
+        "live": current_v,
+        "candidate_verdict": candidate_v,
+        "proposed": engines,
+        "recommendation": rec,
+        "reasons": reasons,
+        "live_lost": lost,
+        "untested": gaps,
+    }
+    if not put_report(day, text, data):
+        report = "not written (see the build log)"
+    if gaps:
+        _say_untested("incomplete")  # never proposed from a partial test
+        return
+    _ddb_set(PROPOSAL_KEY, {}, {"tested_at": _now_iso()})
+    if not _seen_twice(engines, cand):
+        log(
+            "change_seen_once",
+            lost=",".join(lost) or "-",
+            note="proposed if seen again",
         )
-    if not healthy:
-        raise UpdaterError(
-            f"candidate {release} failed the NAT probe: " + "; ".join(problems),
-            "nothing was promoted (dev keeps its image); compare with the live service's "
-            "answers and OpenSERP's upstream issues",
-        )
-    promote(image, repo, branch, release, notes)
+        return
+    done = propose(engines, cand, rec, report, text, lost)
+    log("proposal", done=done, report=report)
 
 
 def main() -> int:
     work = Path(os.environ.get("WORK_DIR", "/tmp/openserp-updater"))
     work.mkdir(parents=True, exist_ok=True)
     failures = 0
-    # the restart check runs even when the build fails: a pending restart never waits behind it
+    built: Dict[str, Optional[Dict[str, object]]] = {"candidate": None}
+    # every step runs even when an earlier one fails: the live image is still tested, and a
+    # pending restart never waits behind a failed build
     global _started, _budget_s
     steps = (
-        (lambda: build_if_new(work), DEADLINE_S),
+        (lambda: built.update(candidate=build_if_new(work)), DEADLINE_S),
+        (lambda: assess(built["candidate"]), MATRIX_BUDGET_S),
         (ensure_dev_runs_latest, RESTART_BUDGET_S),
     )
     for step, budget in steps:
@@ -1252,7 +1804,7 @@ NAT_LEASE_KEY = (
 
 def release_nat_lease() -> None:
     """Drop the NAT demand the launcher wrote for this build (the NAT may go when idle). A failed
-    delete only logs: the lease's TTL (90 min) ends it anyway. Never raises."""
+    delete only logs: the lease's TTL (120 min) ends it anyway. Never raises."""
     global _started, _budget_s
     _started, _budget_s = (
         time.monotonic(),
