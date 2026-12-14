@@ -3017,7 +3017,10 @@ Resources:
           Image: !Ref PipelineImageUri
           Essential: true
           StopTimeout: 120  # grace for in-flight entity + heartbeat stop on SIGTERM (Spot)
-          Command: ['openserp_worker.py']
+          # Its OWN entry point: the image's ENTRYPOINT is the phase wrapper (ecs_entrypoint.py),
+          # which would run with openserp_worker.py as an argument and die on S3_BUCKET at import
+          # (the worker has no S3). Found 2026-12-14, the pool's first real run.
+          EntryPoint: ['python3', 'openserp_worker.py']
           DependsOn:
             - ContainerName: openserp
               Condition: HEALTHY

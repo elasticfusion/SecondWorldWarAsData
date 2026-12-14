@@ -133,3 +133,50 @@ def test_a_failed_scale_down_is_alerted_with_what_to_do(monkeypatch):
         event == "scale_failed" and fields["desired"] == 0 and fields["current"] == 10
     )
     assert "public IP" in fields["note"] and "ecs:UpdateService" in fields["note"]
+
+
+def test_the_worker_runs_its_own_script_not_the_phase_wrapper():
+    """The image's ENTRYPOINT is the phase wrapper (ecs_entrypoint.py, which needs S3_BUCKET at
+    import). The worker container must replace it, else it runs `ecs_entrypoint.py
+    openserp_worker.py` and dies before taking a message (2026-12-14, the pool's first run).
+    """
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert 'ENTRYPOINT ["python3", "ecs_entrypoint.py"]' in dockerfile
+    assert "openserp_worker.py" in dockerfile  # copied into the image
+    containers = COMPUTE["Resources"]["OpenSerpWorkerTaskDef"]["Properties"][
+        "ContainerDefinitions"
+    ]
+    (worker,) = [c for c in containers if c["Name"] == "worker"]
+    assert worker["EntryPoint"] == ["python3", "openserp_worker.py"]
+    assert "Command" not in worker
+    env = {e["Name"] for e in worker["Environment"]}
+    assert "S3_BUCKET" not in env  # the worker has no S3: it must not need the wrapper
+
+
+def test_the_worker_imports_with_only_its_task_environment():
+    import os
+    import subprocess
+    import sys
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "AWS_DEFAULT_REGION": "us-east-1",
+        "OPENSERP_WORK_QUEUE_URL": "https://sqs.us-east-1.amazonaws.com/1/q",
+        "NOTIFICATION_TOPIC_ARN": "arn:aws:sns:us-east-1:1:t",
+        "OPENSERP_URL": "http://localhost:7001",
+        "CACHE_TABLE": "t",
+    }
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import openserp_worker; print(callable(openserp_worker.main))",
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.returncode == 0, out.stderr[-500:]
+    assert out.stdout.strip() == "True"
