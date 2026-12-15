@@ -1,34 +1,25 @@
 """Integration tests for JSON validation system."""
 
 import json
-import tempfile
-from pathlib import Path
 
-import pytest
 
-from src.json_schemas import (
+from src.json_schemas import EVENT_SCHEMA
+from tests.legacy_json_schemas import (
     CASUALTIES_SCHEMA,
     DATE_SCHEMA,
     EQUIPMENT_SCHEMA,
-    EVENT_SCHEMA,
     MAP_SCHEMA,
-    PEOPLE_GROUPS_SCHEMA,
     PEOPLE_SCHEMA,
-    PLACE_SCHEMA,
-    SUPPLEMENTAL_SCHEMA,
 )
 from src.utils.json_validator import (
-    get_validation_stats,
     register_post_validation_hook,
     register_pre_validation_hook,
-    validate_and_write_json,
     validate_directory,
     validate_json,
 )
 from src.utils.schema_evolution import (
     detect_schema_version,
     generate_migration_report,
-    migrate_data,
     migrate_file,
     register_migration,
     scan_versions,
@@ -44,48 +35,6 @@ ULID4 = "01HQXYZ123456789ABCDEFGHJP"
 
 class TestEndToEndValidation:
     """Test complete validation workflow."""
-
-    def test_write_and_validate_people(self, tmp_path):
-        """Test writing and validating people data."""
-        data = {
-            "people": [
-                {
-                    "PersonID": ULID1,
-                    "name": "John Doe",
-                }
-            ]
-        }
-
-        filepath = tmp_path / "person.json"
-        validate_and_write_json(filepath, data, PEOPLE_SCHEMA, use_lock=False)
-
-        assert filepath.exists()
-        loaded = json.loads(filepath.read_text())
-        assert loaded["people"][0]["PersonID"] == ULID1
-        assert validate_json(loaded, PEOPLE_SCHEMA)
-
-    def test_write_and_validate_event(self, tmp_path):
-        """Test writing and validating event data."""
-        data = {
-            "Chapter": "Test Chapter",
-            "Event": {
-                "EventID": ULID1,
-                "Sub-events": [
-                    {
-                        "Sub-eventID": ULID2,
-                        "Sub-event_summary": "Test",
-                        "Sub-event_fulltext": {},
-                    }
-                ],
-            },
-        }
-
-        filepath = tmp_path / "event.json"
-        validate_and_write_json(filepath, data, EVENT_SCHEMA, use_lock=False)
-
-        assert filepath.exists()
-        loaded = json.loads(filepath.read_text())
-        assert validate_json(loaded, EVENT_SCHEMA)
 
 
 class TestBatchValidation:
@@ -217,7 +166,7 @@ class TestValidationHooks:
         validate_json(valid_data, PEOPLE_SCHEMA)
 
         # Invalid data
-        invalid_data = {"PersonID": "invalid"}
+        invalid_data = {"people": "not-a-list"}
         validate_json(invalid_data, PEOPLE_SCHEMA)
 
         assert True in hook_results  # At least one valid
@@ -287,27 +236,6 @@ class TestSchemaEvolution:
 
         assert "test_schema" in report
         assert "1.0: 3 files" in report
-
-
-class TestPerformanceMetrics:
-    """Test validation performance tracking."""
-
-    def test_validation_stats_tracking(self, tmp_path):
-        """Test validation statistics are tracked."""
-        # Perform validation with write (which tracks stats)
-        data = {"people": [{"PersonID": ULID1, "name": "Test"}]}
-        filepath = tmp_path / "test.json"
-
-        # Get initial stats
-        initial_stats = get_validation_stats()
-        initial_total = initial_stats.get("total", 0)
-
-        # Validate and write (this increments stats)
-        validate_and_write_json(filepath, data, PEOPLE_SCHEMA, use_lock=False)
-
-        # Check stats updated
-        new_stats = get_validation_stats()
-        assert new_stats["total"] > initial_total
 
 
 class TestAllSchemas:

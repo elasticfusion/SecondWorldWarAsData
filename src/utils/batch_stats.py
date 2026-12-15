@@ -27,6 +27,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
+from src.utils.aws_clients import cache_table_name, get_dynamo_table
+from src.utils.record_lock import condition_failed
+from src.utils.observe import observe
+
 logger = logging.getLogger(__name__)
 
 PREFIX = "batch_stats#"
@@ -39,15 +43,12 @@ _TABLES: Dict[str, Any] = {}
 def _table() -> Any:
     """The api-cache table, with short timeouts and no retries: a slow DynamoDB must never hold a
     batch's poll loop or the poller Lambda (a lost statistics write is acceptable)."""
-    import boto3
     from botocore.config import Config
 
-    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
-    name = os.getenv("CACHE_TABLE") or f"{os.getenv('ENV_NAME', 'dev')}-wwii-api-cache"
+    name = cache_table_name()
     if name not in _TABLES:
         cfg = Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 1})
-        ddb: Any = boto3.resource("dynamodb", region_name=region, config=cfg)
-        _TABLES[name] = ddb.Table(name)
+        _TABLES[name] = get_dynamo_table(name, client_config=cfg)
     return _TABLES[name]
 
 
@@ -103,16 +104,22 @@ def record_submitted(
                 ":wd": w["weekday"],
             },
         )
-        logger.info(
-            "OBSERV batch_stats.submitted batch=%s requests=%d hour_utc=%d types=%s",
-            batch_id,
-            requests,
-            w["hour"],
-            dict(by_type or {}),
+        observe(
+            "batch_stats",
+            "submitted",
+            status="ok",
+            batch=batch_id,
+            requests=requests,
+            hour_utc=w["hour"],
+            types=dict(by_type or {}),
         )
     except Exception as e:  # noqa: BLE001 - statistics never break a batch
-        logger.warning(
-            "OBSERV batch_stats.write_failed op=submitted err=%s", type(e).__name__
+        observe(
+            "batch_stats",
+            "write_failed",
+            status="warn",
+            op="submitted",
+            err=type(e).__name__,
         )
 
 
@@ -147,9 +154,13 @@ def record_progress(
             ExpressionAttributeValues={**values, ":id": batch_id},
         )
     except Exception as e:  # noqa: BLE001 - statistics never break a batch
-        if not _conditional(e):
-            logger.warning(
-                "OBSERV batch_stats.write_failed op=progress err=%s", type(e).__name__
+        if not condition_failed(e):
+            observe(
+                "batch_stats",
+                "write_failed",
+                status="warn",
+                op="progress",
+                err=type(e).__name__,
             )
         return False
     _append_history(tbl, key, t, int(done))
@@ -212,14 +223,14 @@ def _append_history(tbl: Any, key: dict, t: int, done: int) -> None:
             },
         )
     except Exception as e:  # noqa: BLE001
-        if not _conditional(e):
-            logger.warning(
-                "OBSERV batch_stats.write_failed op=history err=%s", type(e).__name__
+        if not condition_failed(e):
+            observe(
+                "batch_stats",
+                "write_failed",
+                status="warn",
+                op="history",
+                err=type(e).__name__,
             )
-
-
-def _conditional(e: Exception) -> bool:
-    return "ConditionalCheckFailed" in type(e).__name__ + str(e)
 
 
 def record_outcome(
@@ -239,8 +250,12 @@ def record_outcome(
             },
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "OBSERV batch_stats.write_failed op=outcome err=%s", type(e).__name__
+        observe(
+            "batch_stats",
+            "write_failed",
+            status="warn",
+            op="outcome",
+            err=type(e).__name__,
         )
 
 

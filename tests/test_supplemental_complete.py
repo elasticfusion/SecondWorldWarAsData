@@ -11,6 +11,8 @@ from src.extraction.supplemental import extract_supplemental
 from src.extraction.supplemental_advanced import enrich_with_advanced_features
 from src.grok_client import GrokClient
 
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
+
 
 @pytest.mark.requires_api
 def test_phase1():

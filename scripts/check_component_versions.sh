@@ -66,27 +66,46 @@ if [ -f .gitmodules ]; then
   while read -r path; do
     [ -z "$path" ] && continue
     [ -d "$path/.git" ] || [ -f "$path/.git" ] || { say_skip "$path (not initialized)"; continue; }
+    # A forked submodule (url = our fork, carrying local patches) names the project it tracks in
+    # `upstream`; releases are read from there, since a fork's tags do not follow upstream's.
+    # Only an https URL is accepted (never an option, a local path or another transport).
+    upstream_url="$(git config -f .gitmodules --get "submodule.$path.upstream" 2>/dev/null || true)"
+    if [ -n "$upstream_url" ] && [[ "$upstream_url" != https://* ]]; then
+      say_warn "$path: upstream '$upstream_url' is not an https URL - fix submodule.$path.upstream in .gitmodules"
+      continue
+    fi
+    source_url="${upstream_url:-origin}"
     latest_tag_out="$(
       cd "$path" || exit 0
-      git fetch --tags --quiet origin 2>/dev/null || { echo "  — $path (fetch failed)" >&2; exit 0; }
+      # Release tags land in their own namespace: a fork tag of the same name can neither clash
+      # with (and abort) the fetch nor be mistaken for an upstream release.
+      if ! git fetch --quiet --no-tags -- "$source_url" '+refs/tags/*:refs/upstream-tags/*' 2>/dev/null; then
+        echo "  ⚠ $path: fetching release tags from $source_url FAILED - check the URL/network; release currency unknown" >&2
+        echo "FETCH_FAILED"; exit 0
+      fi
       pinned="$(git rev-parse HEAD)"
       pinned_desc="$(git describe --tags --always 2>/dev/null || echo "$pinned")"
-      latest_tag="$(git tag --sort=-creatordate 2>/dev/null | head -1)"
-      if [ -z "$latest_tag" ]; then
+      latest_ref="$(git for-each-ref --sort=-creatordate --count=1 --format='%(refname)' refs/upstream-tags)"
+      if [ -z "$latest_ref" ]; then
         echo "  — $path (no upstream tags)" >&2; exit 0
       fi
-      latest_commit="$(git rev-list -n1 "$latest_tag" 2>/dev/null)"
+      latest_tag="${latest_ref#refs/upstream-tags/}"
+      latest_commit="$(git rev-list -n1 "$latest_ref" 2>/dev/null)"
       if [ "$pinned" = "$latest_commit" ]; then
         echo "  ✓ $path @ $pinned_desc (latest: $latest_tag)" >&2
       elif git merge-base --is-ancestor "$latest_commit" HEAD 2>/dev/null; then
         # HEAD already CONTAINS the latest tag (local patches on top) -> current, not behind.
         echo "  ✓ $path @ $pinned_desc (contains latest release $latest_tag + local patches)" >&2
       else
-        n="$(git rev-list --count "HEAD..$latest_tag" 2>/dev/null || echo "?")"
+        n="$(git rev-list --count "HEAD..$latest_ref" 2>/dev/null || echo "?")"
         echo "  ⚠ $path @ $pinned_desc is BEHIND latest release $latest_tag ($n commits)" >&2
-        echo "$latest_tag"  # stdout: signal 'behind' + the target tag to the parent
+        echo "$latest_ref"  # stdout: signal 'behind' + the target ref to the parent
       fi
     )"
+    if [ "$latest_tag_out" = "FETCH_FAILED" ]; then
+      behind=1  # unknown currency is not "current": --strict fails on it
+      continue
+    fi
     if [ -n "$latest_tag_out" ]; then
       behind=1
       _maybe_prompt_upgrade "$path" "$latest_tag_out"

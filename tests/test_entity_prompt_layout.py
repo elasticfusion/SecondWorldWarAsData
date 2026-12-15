@@ -73,7 +73,9 @@ def test_a_multi_sub_event_request_sends_the_text_first_and_once():
             raise gc.BatchModeCollecting("queued")
 
     asyncio.run(
-        bp._extract_people_groups(EVENT, Client(), Path(tempfile.mkdtemp()), {})
+        bp._extract_entity(
+            "people_groups", EVENT, Client(), Path(tempfile.mkdtemp()), {}
+        )
     )
     ((source, prompt),) = seen
     assert "Force U was marshaled at Tor Bay." in source and "[S2]" in source
@@ -390,7 +392,7 @@ def test_a_request_failure_inside_batch_extract_is_marked(tmp_path):
             raise RuntimeError("api down")
 
     ev = {"Event": {"EventID": "E1", "Sub-events": [EVENT["Event"]["Sub-events"][0]]}}
-    out = asyncio.run(bp._extract_places(ev, Broken(), tmp_path, {}))
+    out = asyncio.run(bp._extract_entity("places", ev, Broken(), tmp_path, {}))
     assert out["failed"] == 1 and out["count"] == 0
 
 

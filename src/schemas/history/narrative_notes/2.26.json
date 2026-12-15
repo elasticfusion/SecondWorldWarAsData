@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": true,
+  "properties": {
+    "NarrativeNoteID": {
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+      "type": "string"
+    },
+    "_last_updated": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "_schema_version": {
+      "type": "string"
+    },
+    "book": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "chapter": {
+      "type": [
+        "string",
+        "integer",
+        "null"
+      ]
+    },
+    "mentions": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "origin": {
+      "type": "string"
+    },
+    "reference_number": {
+      "type": [
+        "string",
+        "integer",
+        "null"
+      ]
+    },
+    "reference_type": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source_url": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "NarrativeNoteID"
+  ],
+  "title": "Narrative Note Output File",
+  "type": "object",
+  "version": "2.26"
+}

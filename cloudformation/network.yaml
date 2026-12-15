@@ -197,6 +197,9 @@ Resources:
       VpcEndpointType: Gateway
       RouteTableIds:
         - !Ref PrivateRouteTable
+        # the OpenSERP workers run in the public subnets (own IPs): keep their S3/DynamoDB
+        # traffic on the endpoint, not the internet
+        - !Ref PublicRouteTable
 
   DynamoDBEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -206,6 +209,9 @@ Resources:
       VpcEndpointType: Gateway
       RouteTableIds:
         - !Ref PrivateRouteTable
+        # the OpenSERP workers run in the public subnets (own IPs): keep their S3/DynamoDB
+        # traffic on the endpoint, not the internet
+        - !Ref PublicRouteTable
 
   # --- Interface endpoints so ECS task STARTUP (ECR image pull, Secrets Manager,
   # CloudWatch Logs) does NOT depend on the NAT gateway being routable yet. Without
@@ -220,6 +226,9 @@ Resources:
     Properties:
       GroupDescription: HTTPS (443) to the interface VPC endpoints from pipeline tasks
       VpcId: !Ref VPC
+      # Other stacks attach STANDALONE ingress rules to this SG (openserp_updater.yaml:
+      # UpdaterEndpointIngress). Editing this inline list can make CloudFormation revoke them;
+      # after any change here, check the updater build still gets past PRE_BUILD.
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 443
@@ -264,6 +273,20 @@ Resources:
             Condition:
               StringEquals:
                 aws:PrincipalAccount: !Ref AWS::AccountId
+          # The OpenSERP updater (CodeBuild, openserp_updater.yaml, dev only) reads, tags and pushes
+          # the OpenSERP image: its role only, that repository only (a no-op where it is absent)
+          - Effect: Allow
+            Principal: '*'
+            Action:
+              - ecr:DescribeImages
+              - ecr:InitiateLayerUpload
+              - ecr:UploadLayerPart
+              - ecr:CompleteLayerUpload
+              - ecr:PutImage
+            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/wwii-openserp
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-openserp-updater
 
   EcrDkrEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -291,6 +314,20 @@ Resources:
             Condition:
               StringEquals:
                 aws:PrincipalAccount: !Ref AWS::AccountId
+          # The OpenSERP updater (CodeBuild, openserp_updater.yaml, dev only) reads, tags and pushes
+          # the OpenSERP image: its role only, that repository only (a no-op where it is absent)
+          - Effect: Allow
+            Principal: '*'
+            Action:
+              - ecr:DescribeImages
+              - ecr:InitiateLayerUpload
+              - ecr:UploadLayerPart
+              - ecr:CompleteLayerUpload
+              - ecr:PutImage
+            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/wwii-openserp
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-openserp-updater
 
   LogsEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -330,6 +367,15 @@ Resources:
               - secretsmanager:DescribeSecret
             Resource:
               - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-pipeline/*
+          # The OpenSERP updater's fork deploy key: its role only, its own secret prefix only
+          - Effect: Allow
+            Principal: '*'
+            Action: secretsmanager:GetSecretValue
+            Resource:
+              - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvironmentName}-wwii-openserp-updater/*
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-openserp-updater
 
   # SSM Parameters for dynamic networking stack
   SSMVpcId:
@@ -390,5 +436,7 @@ Outputs:
     Value: !Ref LambdaSG
   OpenSerpSGId:
     Value: !Ref OpenSerpSG
+  VpcEndpointSGId:
+    Value: !Ref VpcEndpointSG
   PrivateRouteTableId:
     Value: !Ref PrivateRouteTable

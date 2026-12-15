@@ -26,11 +26,12 @@ def _findings(ok):
     return SimpleNamespace(ok=ok, failed={"P2-Q1": 0 if ok else 3})
 
 
-def test_no_book_is_skipped_loudly(monkeypatch):
+def test_unscoped_run_with_no_corpus_fails_closed(monkeypatch):
     monkeypatch.delenv("BOOK_NAME", raising=False)
-    with mock.patch.object(ee, "observe_warn") as warn:
-        assert ee._provenance_gate("2") == (True, "no book to validate")
-    assert warn.call_args.args[:2] == ("provenance", "validation_skipped")
+    with mock.patch.object(ee, "observe_error") as err:
+        passed, reason = ee._provenance_gate("2")
+    assert not passed and "could not run" in reason
+    assert err.call_args.args[:2] == ("provenance", "validation_failed")
 
 
 def test_the_book_is_validated_on_the_refreshed_corpus_and_the_report_uploaded(
@@ -81,15 +82,15 @@ def test_a_report_upload_failure_is_not_a_failed_validation(monkeypatch, tmp_pat
 def test_the_gate_alert_names_what_holds_phase3(monkeypatch, held_by, subject, link):
     monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:aws:sns:us-east-1:1:t")
     monkeypatch.setenv("DEDUP_REVIEW_URL", "https://review")
-    sns = mock.Mock()
+    sent = mock.Mock(return_value=True)  # the one publisher (observe.publish_alert)
     with (
-        mock.patch.object(ee.boto3, "client", return_value=sns),
+        mock.patch.object(ee, "publish_alert", sent),
+        mock.patch.object(ee.boto3, "client"),
         mock.patch.object(ee, "_topic_has_confirmed_sub", return_value=True),
     ):
         ee._notify_dedup_gate("block", "why", held_by)
-    kwargs = sns.publish.call_args.kwargs
-    assert kwargs["Subject"] == subject
-    assert ("Dedup Review UI" in kwargs["Message"]) == link
+    assert sent.call_args.args[0] == subject
+    assert ("Dedup Review UI" in sent.call_args.args[1]) == link
 
 
 def test_a_validation_that_cannot_run_fails_closed(monkeypatch):
@@ -162,7 +163,9 @@ def test_an_unreadable_gate_mode_is_closed(monkeypatch):
 def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
     monkeypatch.setenv("PROVENANCE_GATE", mode)
     calls = []
-    monkeypatch.setattr(ee, "_phase3_durable_referential_fix", lambda: refreshed)
+    monkeypatch.setattr(
+        ee, "_phase3_durable_referential_fix", lambda: ee._PostSyncCheck(refreshed)
+    )
     for name in (
         "_remove_lock",
         "_notify_url_review_pending",
@@ -172,6 +175,7 @@ def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
         monkeypatch.setattr(ee, name, mock.Mock())
     monkeypatch.setattr(ee, "_get_next_pending_enrich", lambda: "")
     monkeypatch.setattr(ee, "_get_next_pending_book", lambda: "")
+    monkeypatch.setattr(ee, "_finish_own_enrich_row", lambda **k: None)
     monkeypatch.setattr(
         ee,
         "_provenance_gate",
@@ -186,7 +190,7 @@ def _run_phase3_post_process(monkeypatch, provenance, mode, refreshed=True):
         ee, "_offramp_doc_needs_review", lambda r: calls.append(("held", r))
     )
     monkeypatch.setattr(ee, "publish_alert", mock.Mock())
-    ee._post_process("phase3_enrich_data.py", {})
+    ee._post_process("phase3_enrich_data.py")
     return calls
 
 

@@ -9,8 +9,8 @@ mis-attribute an entity to the wrong-but-real sub-event — undetectable corrupt
 import json
 from src.extraction import batch_parallel as bp
 
-_R1 = "REA10000000000000000000001"
-_R2 = "REA10000000000000000000002"
+_R1 = "0EA10000000000000000000001"
+_R2 = "0EA10000000000000000000002"
 
 
 def _run(tmp_path, response):
@@ -30,7 +30,7 @@ def _run(tmp_path, response):
         index={},
         id_field="PlaceID",
         se_by_id=se_by_id,
-        event_id="EV00000000000000000000001A",  # valid ULID ("U" is not in the ULID alphabet)
+        event_id="0V00000000000000000000001A",  # valid ULID ("U" is not in the ULID alphabet)
         event_name="ch1",
         meta={"book": "B"},
         sub_event_key="places",
@@ -53,7 +53,7 @@ def test_exact_match_anchors_to_real(tmp_path):
 
 def test_cosmetic_mangle_recovers_to_unique_real(tmp_path):
     # Case/dash noise the LLM might introduce -> normalizes to exactly one real id -> recovered.
-    mangled = "rea10000-0000-0000-0000-000002"
+    mangled = "0ea10000-0000-0000-0000-000002"
     _, recs = _run(
         tmp_path,
         {"places": [{"sub_event_id": mangled, "places": [{"name": "Aachen"}]}]},
@@ -112,6 +112,9 @@ def test_mixed_exact_and_bogus_only_exact_written(tmp_path):
 
 
 def test_normalize_ulid_cosmetic_only():
+    from src.utils.deterministic_ids import _normalize_ulid
+
+    assert bp._normalize_ulid is _normalize_ulid  # one owner
     assert bp._normalize_ulid("ReAl-0000_0000 0001") == "real000000000001"
     # distinct ids stay distinct (no fuzzy collapse)
     assert bp._normalize_ulid(_R1) != bp._normalize_ulid(_R2)
@@ -134,14 +137,14 @@ def test_fix_invalid_ulids_skip_keys_preserves_reference():
     out = _fix_invalid_ulids(data, skip_keys={"sub_event_id"})
     it = out["places"][0]
     assert it["sub_event_id"] == "BOGUSmangled"  # preserved
-    assert it["places"][0]["PlaceID"] != "bad-id"  # other invalid id still fixed
+    assert (
+        it["places"][0]["PlaceID"] is None
+    )  # a bad reference id is dropped, not minted
     # #448: sub_event_id is now preserved BY DEFAULT too (identity-id invariant) — every caller is
     # protected, not just those passing skip_keys.
     out2 = _fix_invalid_ulids(data)
     assert out2["places"][0]["sub_event_id"] == "BOGUSmangled"
-    assert (
-        out2["places"][0]["places"][0]["PlaceID"] != "bad-id"
-    )  # mention id still fixed
+    assert out2["places"][0]["places"][0]["PlaceID"] is None
 
 
 def test_cosmetic_mangle_recovers_end_to_end(tmp_path):
@@ -150,7 +153,7 @@ def test_cosmetic_mangle_recovers_end_to_end(tmp_path):
     """
     from src.utils.json_validator import _fix_invalid_ulids
 
-    real = "REA10000000000000000000001"
+    real = "0EA10000000000000000000001"
     resp = {"places": [{"sub_event_id": real.lower(), "places": [{"name": "Schmidt"}]}]}
     resp = _fix_invalid_ulids(resp, skip_keys={"sub_event_id"})  # preserve
     assert resp["places"][0]["sub_event_id"] == real.lower()
@@ -182,5 +185,4 @@ def test_identity_ids_never_randomized_by_default():
     assert se["Sub-eventID"] == "MANGLED"
     assert se["people"][0]["Sub_eventID"] == "ref2"
     assert out["sub_event_id"] == "ref3"
-    assert se["people"][0]["PersonID"] != "bad"  # mention id still fixed
-    assert len(se["people"][0]["PersonID"]) == 26
+    assert se["people"][0]["PersonID"] is None  # bad reference dropped, never minted

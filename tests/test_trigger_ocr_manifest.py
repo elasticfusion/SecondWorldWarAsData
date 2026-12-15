@@ -5,6 +5,10 @@ import json
 import os
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_rename_check")
+
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 os.environ.setdefault("S3_BUCKET", "test-bucket")
 

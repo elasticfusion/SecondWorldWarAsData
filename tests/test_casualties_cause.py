@@ -11,7 +11,8 @@ PID = "01ABCDEFGH00000000000000AA"
 PLID = "01ABCDEFGH00000000000000BB"
 
 
-def _build(cd):
+def _build(cd, people_index=None, places_index=None):
+    # a direct PersonID/PlaceID anchor is kept only when it is a known id (the run's indexes)
     return _build_casualty(
         cd,
         "01EV00000000000000000000AB",
@@ -20,8 +21,8 @@ def _build(cd):
         "Ch1",
         1,
         dates_index={},
-        places_index={},
-        people_index={},
+        places_index=places_index or {},
+        people_index=people_index or {},
         people_groups_index={},
     )
 
@@ -36,7 +37,9 @@ def test_individual_frostbite_anchored():
             "PlaceID": PLID,
             "original_text": "Sergeant Smith suffered frostbite at Bastogne",
             "impacted_people": [{"name": "Sergeant Smith", "PersonID": PID}],
-        }
+        },
+        people_index={"sergeant smith": PID},
+        places_index={"bastogne": PLID},
     )
     assert c["type"] == "non_battle" and c["cause"] == "weather_exposure"
     assert c["PersonID"] == PID and c["PlaceID"] == PLID

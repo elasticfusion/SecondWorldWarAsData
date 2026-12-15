@@ -35,54 +35,36 @@ def make_key(d: dict) -> tuple:
     )
 
 
+import sys  # noqa: E402
+
+# run directly (python3 scripts/<name>.py): the repo root must be importable for src.*
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from src.dedup.merge import store_merge_pointer  # noqa: E402
+
+
 def merge_group(files: list[tuple[Path, dict]]) -> tuple[dict, list[str]]:
-    """Merge a group of duplicate date records. Returns (merged_record, deprecated_ids)."""
+    """Merge a group of duplicate date records. Returns (merged_record, deprecated_ids). The
+    mentions are merged by the one mention rule (``entity_records.merge_mentions``; a mention has
+    no id of its own)."""
+    from src.utils.entity_records import merge_mentions
+
     # Sort by file mod time — keep earliest as canonical
     files.sort(key=lambda x: os.path.getmtime(x[0]))
 
     canonical_path, canonical = files[0]
     deprecated_ids = []
-    seen_mentions = set()
-
-    # Track existing mentions by content key -> their surviving mention id.
-    kept_mention_id: dict = {}
-    for m in canonical.get("event_mentions", []):
-        key = (
-            m.get("Sub_eventID", m.get("Sub-eventID", "")),
-            m.get("original_text", ""),
-        )
-        seen_mentions.add(key)
-        mid = m.get("DateMentionID") or m.get("MentionID")
-        if mid:
-            kept_mention_id[key] = mid
-
-    mention_id_map: dict = {}  # dropped/duplicate mention id -> surviving mention id
-
-    # Merge mentions from duplicates
+    mentions = canonical.setdefault("event_mentions", [])
     for path, dup in files[1:]:
         dup_id = dup.get("DateID", "")
         if dup_id and dup_id != canonical.get("DateID"):
             deprecated_ids.append(dup_id)
-        for m in dup.get("event_mentions", []):
-            key = (
-                m.get("Sub_eventID", m.get("Sub-eventID", "")),
-                m.get("original_text", ""),
-            )
-            dmid = m.get("DateMentionID") or m.get("MentionID")
-            if key not in seen_mentions:
-                canonical.setdefault("event_mentions", []).append(m)
-                seen_mentions.add(key)
-                if dmid:
-                    kept_mention_id[key] = dmid
-            elif dmid and kept_mention_id.get(key) and kept_mention_id[key] != dmid:
-                # identical mention deduped out -> redirect its id to the surviving one
-                mention_id_map[dmid] = kept_mention_id[key]
+        merge_mentions(mentions, dup.get("event_mentions"))
 
-    return canonical, deprecated_ids, mention_id_map
+    return canonical, deprecated_ids
 
 
 def update_cross_references(id_map: dict[str, str], dry_run: bool) -> int:
-    """Redirect deprecated DateID/DateMentionID references to the survivor across ALL
+    """Redirect deprecated DateID references to the survivor across ALL
     entity dirs + event files, via the hardened field-targeted helper
     ``src.dedup.merge.update_event_refs`` — NOT a blind text.replace (which could corrupt
     unrelated substrings and only scanned 3 dirs, leaving refs in equipment/maps/people/
@@ -98,7 +80,7 @@ def update_cross_references(id_map: dict[str, str], dry_run: bool) -> int:
     output_root = _P("output")
     for old_id, new_id in id_map.items():
         # ref_key "dates" covers sub-event date arrays; _replace_id_in_obj handles the
-        # DateID/DateMentionID fields in entity files.
+        # DateID fields in entity files.
         update_event_refs(output_root, old_id, new_id, "dates")
     return len(id_map)
 
@@ -163,13 +145,8 @@ def main():
     files_kept = 0
 
     for key, file_group in dupes.items():
-        merged, deprecated_ids, mention_id_map = merge_group(file_group)
+        merged, deprecated_ids = merge_group(file_group)
         canonical_id = merged.get("DateID", "")
-
-        # Map deprecated DateIDs -> canonical, plus deduped-mention DateMentionID redirects.
-        for old_id in deprecated_ids:
-            id_map[old_id] = canonical_id
-        id_map.update(mention_id_map)
 
         # Write merged record
         canonical_path = file_group[0][0]
@@ -177,10 +154,23 @@ def main():
             with open(canonical_path, "w") as out:
                 json.dump(merged, out, indent=2, ensure_ascii=False)
 
-        # Remove duplicate files
-        for path, _ in file_group[1:]:
+        # Remove duplicate files, each only once its DateID points at the canonical record
+        # (src/utils/id_aliases: the old id still resolves); otherwise it is kept (said). Only a
+        # removed file's ids are redirected: a kept file keeps its own id, so a re-run can still
+        # store its pointer.
+        for path, dup in file_group[1:]:
+            dup_id = str(dup.get("DateID") or "")
             if not args.dry_run:
+                if not store_merge_pointer("dates", dup_id, canonical_id):
+                    logger.error(
+                        "Kept %s: its pointer to %s was not stored (see id_aliases); re-run",
+                        path.name,
+                        canonical_id,
+                    )
+                    continue
                 path.unlink()
+            if dup_id in deprecated_ids:
+                id_map[dup_id] = canonical_id
             files_removed += 1
 
         files_kept += 1

@@ -56,11 +56,13 @@ def test_enumerate_skips_doc_lost_claim_race():
     ]
     table = _table_with(items)
 
-    class _CCFE(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
-    table.meta.client.exceptions.ConditionalCheckFailedException = _CCFE
-    table.update_item.side_effect = _CCFE()
+    table.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
+    table.update_item.side_effect = ConditionalCheckFailedException()
     with patch.object(dh, "_table", return_value=table):
         out = dh.enumerate_pending({}, None)
     assert out["count"] == 0  # claim lost -> skipped

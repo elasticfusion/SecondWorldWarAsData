@@ -88,7 +88,7 @@ class TestNormalizeWeatherKey:
 
     def test_replaces_spaces(self):
         key = _normalize_weather_key("1944-06-06", "Omaha Beach")
-        assert key == "1944-06-06_Omaha_Beach"
+        assert key == "1944-06-06_Omaha_Beach"  # gitleaks:allow
 
 
 class TestBuildDateIdLookup:
@@ -129,8 +129,10 @@ class TestBuildDatesSection:
             ]
         }
         result = _build_dates_section(sub_event)
-        assert "1944-09-15" in result
-        assert "DM1" in result
+        assert "1944-09-15" in result and "1944-09-16" in result
+        assert (
+            "DM1" not in result and "MentionID" not in result
+        )  # no mention id is offered
 
     def test_returns_empty_if_no_dates(self):
         assert _build_dates_section({}) == ""

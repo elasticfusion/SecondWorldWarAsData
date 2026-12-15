@@ -491,6 +491,7 @@ def test_the_client_reads_the_cache_item_by_item_and_the_key_from_secrets(monkey
     import src.grok_client  # noqa: F401 - its import loads .env: done BEFORE the env is cleared
 
     monkeypatch.setenv("CACHE_TABLE", "t")
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "fn")
     monkeypatch.setenv("SECRETS_ID", "s")
     monkeypatch.delenv("GROK_API_KEY", raising=False)
     sm = MagicMock()
@@ -702,10 +703,14 @@ def test_every_import_task_can_reach_grok():
         in (root / ".github" / "workflows" / "deploy.yml").read_text()
     )
     assert "'book_metadata'" in (root / "scripts" / "deploy_all.sh").read_text()
-    entry = (root / "ecs_entrypoint.py").read_text()
-    assert (
-        '"phase0_convert" not in phase_script' in entry
-        and '"phase0_video" not in phase_script' in entry
+    import os
+
+    os.environ.setdefault("S3_BUCKET", "test-bucket")  # read at import
+    import ecs_entrypoint as ee
+
+    # the import tasks bring NAT up (their title-page metadata request asks Grok)
+    assert ee._needs_internet("phase0_convert.py") and ee._needs_internet(
+        "phase0_video.py"
     )
 
 

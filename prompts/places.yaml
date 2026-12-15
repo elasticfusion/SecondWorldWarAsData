@@ -67,7 +67,6 @@ schema: |
     "Sub_eventID": "{sub_event_id}",
     "Place_Mentions": [
       {
-        "PlaceMentionID": "01KHYP2M4N6P8Q0R2S4T6V8W0X",
         "current_name": "Hürtgen",
         "historical_name": null,
         "source_language": "German",
@@ -79,7 +78,6 @@ schema: |
         "original_text": "Hill 401"
       },
       {
-        "PlaceMentionID": "01KHYP2M4N6P8Q0R2S4T6V8W0Y",
         "current_name": "Normandy",
         "historical_name": null,
         "source_language": "French",

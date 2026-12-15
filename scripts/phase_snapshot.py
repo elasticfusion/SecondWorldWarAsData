@@ -24,6 +24,13 @@ Rules (owner decisions, 2026-11-17)
     never compared or restored, so verify does not fail an hour after every restore.
   - A key that is none of these is UNCLASSIFIED: left alone and listed; verify fails until the prefix is
     added to RESET_PREFIXES or the Grok key rule.
+  - DynamoDB, the merge pointers (``{env}-wwii-id-aliases``, src/utils/id_aliases) return to the
+    snapshot too: a pointer added since is deleted (its merged-away record comes back with S3, so
+    the pointer would redirect a live id), one changed or deleted since is put back. Backup saves
+    every pointer item to backups/N/id_aliases.json (the table is small; PITR covers the rest). A
+    backup taken before the table existed (phase2-2026-11-17) has no such file: for it only the
+    pointers rebuilt by scripts/rebuild_merge_pointers.py (source ``rebuild-c3``) are kept - they
+    are the Review UI merges of 2026-11-16 23:40 - 2026-11-17 00:41 UTC, before that backup.
   - Copying a ``output/content/*-parsed.json`` back fires the bucket's Phase 2 trigger (S3 ->
     SNS -> trigger Lambda). restore --apply refuses while the plan copies any, unless
     --allow-phase2-trigger is given.
@@ -39,7 +46,6 @@ import re
 import subprocess  # nosec B404 - fixed argv (git rev-parse), no shell, no user input
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -55,10 +61,15 @@ from scripts.e2e_reset_data import (  # noqa: E402
     _batch_delete,
     _delete_objects,
 )
+from src.utils.clock import utc_now_iso
 
 PREFIXES = ("output", "dedup", "manifests")
 BACKUP_ROOT = "backups"
 KEY = "cache_key"
+ALIAS_KEY = "alias_key"  # the id-aliases table's hash key
+ALIAS_FILE = "id_aliases.json"
+# pointers kept by a restore to a backup taken before the pointer table existed (see the docstring)
+LEGACY_ALIAS_SOURCE = "rebuild-c3"
 # Returned to the snapshot. Run state and locks (shared with the E2E reset) plus what Phase 3 and
 # the dedup step write: OpenSERP/search verdicts, the URL registry and fetch gates, fetch events,
 # dedup exclusions and place coordinates, batch statistics, spend. Checked BEFORE the Grok rule:
@@ -80,12 +91,24 @@ RESET_PREFIXES = tuple(
             "metrics#",
             "credit#",
             "contenthash#",  # Phase 3 fetch claims (src/enrichment/fetch_review.py)
+            "spot#",  # Spot price ladder per book (src/utils/spot_ladder.py)
+            "taskstop#",  # a task's own stop report (src/utils/task_marker.py)
+            "stopevt#",  # stop events already reported (trigger_handler._first_report)
         )
     )
 )
 IGNORED_KEYS = frozenset(
-    {"reaper#state"}
-)  # lambda_handlers/idle_backstop_reaper._save_state
+    {
+        "reaper#state",  # lambda_handlers/idle_backstop_reaper._save_state
+        # task 1.1e (src/utils/credit_hold): the live xAI balance and its alert marker are about
+        # the account, not the corpus
+        "credit#balance",
+        "credit#hold_alerted",
+    }
+)
+# Operational caches, not run state: the daily Fargate rates (lambda_handlers/price_refresh.py);
+# launches held for low xAI credit (src/utils/credit_hold) - a restore must not drop them
+IGNORED_PREFIXES = ("price#", "credit#holds#")
 GROK_KEY = re.compile(r"(books/[A-Za-z0-9._-]+/)?[a-z0-9_]+#[0-9a-f]{64}")
 _NAME_RE = re.compile(r"[A-Za-z0-9._-]{3,64}")  # DynamoDB BackupName rules
 _ENV_RE = re.compile(r"[a-z0-9-]{1,20}")
@@ -95,7 +118,7 @@ _S3_BATCH = 1000  # S3 DeleteObjects limit
 
 def classify(key: str) -> str:
     """'ignore' | 'reset' | 'grok' | 'unclassified' for a DynamoDB cache_key (module rules)."""
-    if key in IGNORED_KEYS:
+    if key in IGNORED_KEYS or key.startswith(IGNORED_PREFIXES):
         return "ignore"
     if key.startswith(RESET_PREFIXES):
         return "reset"
@@ -127,7 +150,7 @@ def pipeline_tasks(
     return out
 
 
-def _refuse_if_busy(ecs, env: str) -> None:
+def refuse_if_busy(ecs, env: str) -> None:
     cluster = _names(env)[2]
     busy = pipeline_tasks(ecs, cluster, frozenset({f"service:{env}-wwii-openserp"}))
     if busy:
@@ -221,14 +244,14 @@ def delete_keys(s3, bucket: str, prefix: str, keys: Sequence[str]) -> int:
 # --- DynamoDB -----------------------------------------------------------------------------------
 
 
-def scan_items(ddb, table: str) -> Dict[str, dict]:
-    """{cache_key: full item (typed)} of every item; consistent, paginated."""
+def scan_items(ddb, table: str, key: str = KEY) -> Dict[str, dict]:
+    """{hash key: full item (typed)} of every item; consistent, paginated."""
     out = {}
     for page in ddb.get_paginator("scan").paginate(
         TableName=table, ConsistentRead=True
     ):
         for item in page.get("Items", []):
-            out[item[KEY]["S"]] = item
+            out[item[key]["S"]] = item
     return out
 
 
@@ -344,6 +367,26 @@ def _snapshot_side(live, snap) -> Tuple[List[str], List[str]]:
     return put, unclassified
 
 
+def alias_plan(live: Dict[str, dict], snap: Dict[str, dict]) -> Dict[str, List[str]]:
+    """What returns the pointer table to the snapshot: every pointer added since is deleted, every
+    one changed or deleted since is put back (no Grok / unclassified rules: it holds pointers only).
+    """
+    return {
+        "delete": sorted(set(live) - set(snap)),
+        "put": sorted(k for k, v in snap.items() if live.get(k) != v),
+    }
+
+
+def legacy_alias_snapshot(live: Dict[str, dict]) -> Dict[str, dict]:
+    """The pointers a backup taken before the pointer table existed is restored to: only the
+    rebuilt pre-backup merges (``LEGACY_ALIAS_SOURCE``)."""
+    return {
+        k: v
+        for k, v in live.items()
+        if v.get("source", {}).get("S") == LEGACY_ALIAS_SOURCE
+    }
+
+
 def _changed(live_item: dict, snap_item: Optional[dict]) -> bool:
     return snap_item is not None and live_item != snap_item
 
@@ -372,6 +415,10 @@ def _names(env: str) -> Tuple[str, str, str]:
     return f"{env}-wwii-data-pipeline", f"{env}-wwii-api-cache", f"{env}-wwii-pipeline"
 
 
+def _alias_table(env: str) -> str:
+    return f"{env}-wwii-id-aliases"
+
+
 def _git_sha() -> str:
     try:
         return subprocess.run(  # nosec B603 B607 - fixed argv
@@ -398,10 +445,12 @@ def _wait_backup(ddb, arn: str) -> None:
 
 def backup(s3, ddb, ecs, env: str, name: str, log=print) -> dict:
     bucket, table, _ = _names(env)
-    _refuse_if_busy(ecs, env)
+    refuse_if_busy(ecs, env)
     root = f"{BACKUP_ROOT}/{name}"
     if list_objects(s3, bucket, root) or backup_arn(ddb, table, name):
         raise ResetError(f"backup {name!r} already exists; pick another --name")
+    # read first: a missing / unreadable pointer table fails before any backup state is created
+    pointers = list(scan_items(ddb, _alias_table(env), ALIAS_KEY).values())
     counts = {}
     for p in PREFIXES:
         keys = sorted(list_objects(s3, bucket, p))
@@ -417,13 +466,17 @@ def backup(s3, ddb, ecs, env: str, name: str, log=print) -> dict:
     s3.put_object(
         Bucket=bucket, Key=f"{root}/dynamodb_keys.json", Body=json.dumps(keys).encode()
     )
+    s3.put_object(
+        Bucket=bucket, Key=f"{root}/{ALIAS_FILE}", Body=json.dumps(pointers).encode()
+    )
     manifest = {
         "name": name,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": utc_now_iso(),
         "git_sha": _git_sha(),
         "s3_objects": counts,
         "dynamodb_backup_arn": arn,
         "dynamodb_keys": len(keys),
+        "id_aliases": len(pointers),
     }
     s3.put_object(
         Bucket=bucket,
@@ -431,7 +484,8 @@ def backup(s3, ddb, ecs, env: str, name: str, log=print) -> dict:
         Body=json.dumps(manifest, indent=2).encode(),
     )
     log(
-        f"DynamoDB backup {arn} AVAILABLE; {len(keys)} key(s) saved; manifest {root}/manifest.json"
+        f"DynamoDB backup {arn} AVAILABLE; {len(keys)} key(s) and {len(pointers)} merge "
+        f"pointer(s) saved; manifest {root}/manifest.json"
     )
     return manifest
 
@@ -451,11 +505,134 @@ def _snapshot(
     return {k: None for k in json.loads(body.read())}
 
 
+def _alias_snapshot(s3, bucket: str, name: str, live: Dict[str, dict], log):
+    """The backup's pointer items by key, each checked (``checked_pointers``). Only a backup whose
+    manifest has no ``id_aliases`` count (taken before the table existed) uses
+    ``legacy_alias_snapshot``; a newer backup missing its pointer file is refused."""
+    root = f"{BACKUP_ROOT}/{name}"
+    manifest = json.loads(_read(s3, bucket, f"{root}/manifest.json"))
+    if "id_aliases" not in manifest:
+        log(
+            f"backup {name} predates the merge-pointer table: keeping only the "
+            f"{LEGACY_ALIAS_SOURCE!r} pointers (merges made before it)"
+        )
+        return legacy_alias_snapshot(live)
+    try:
+        items = json.loads(_read(s3, bucket, f"{root}/{ALIAS_FILE}"))
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - missing or not JSON: refused, nothing applied
+        raise ResetError(
+            f"backup {name}: {ALIAS_FILE} missing or unreadable ({type(e).__name__}) although "
+            "its manifest counts pointers; the backup is damaged - restore from another one"
+        ) from e
+    snap = checked_pointers(items)
+    if len(snap) != manifest["id_aliases"]:
+        raise ResetError(
+            f"backup {name}: {ALIAS_FILE} holds {len(snap)} pointer(s), its manifest "
+            f"{manifest['id_aliases']}; the backup is damaged - restore from another one"
+        )
+    return snap
+
+
+_POINTER_FIELDS = {
+    "alias_key",
+    "entity",
+    "old_id",
+    "survivor_id",
+    "source",
+    "merged_at",
+}
+
+
+def checked_pointers(items) -> Dict[str, dict]:
+    """The backup's pointer items by key, refused (ResetError, before anything is applied) unless
+    each is exactly what ``id_aliases._store`` writes - ``<entity>#<ULID>`` key of a known entity,
+    a different ULID survivor, matching entity / old id, no other fields - with no key twice and
+    no cycle: a damaged or edited file must not put pointers that redirect ids."""
+    from src.schemas import ULID_REGEX
+    from src.utils.id_aliases import ENTITIES
+
+    if not isinstance(items, list):
+        raise ResetError(f"{ALIAS_FILE}: not a list of pointer items")
+    snap: Dict[str, dict] = {}
+    for item in items:
+        why = _pointer_problem(item, ULID_REGEX, ENTITIES)
+        raw = item.get(ALIAS_KEY) if isinstance(item, dict) else None
+        key = raw.get("S", "") if isinstance(raw, dict) else ""
+        if not why and key in snap:
+            why = "listed twice"
+        if why:
+            raise ResetError(f"{ALIAS_FILE}: pointer {str(key)[:80]!r} refused: {why}")
+        snap[key] = item
+    _refuse_cycles(snap)
+    return snap
+
+
+def _pointer_problem(item, ulid, entities) -> str:
+    """Why ``item`` is not a pointer as id_aliases writes it ("" when it is)."""
+    if not isinstance(item, dict) or not set(item) <= _POINTER_FIELDS:
+        return "not a pointer item (unknown fields)"
+    text = _texts(item)
+    entity, _, old = str(text["alias_key"] or "").partition("#")
+    survivor = str(text["survivor_id"] or "")
+    checks = (
+        (
+            _shaped(entity, old, survivor, ulid, entities),
+            "not <entity>#<ULID> -> <ULID>",
+        ),
+        (old != survivor, "points at itself"),
+        (_agrees(text, entity, old), "entity / old_id disagree with the key"),
+        ("source" not in item or isinstance(text["source"], str), "source is not text"),
+    )
+    return next((why for ok, why in checks if not ok), "")
+
+
+def _shaped(entity: str, old: str, survivor: str, ulid, entities) -> bool:
+    return entity in entities and all(ulid.fullmatch(i) for i in (old, survivor))
+
+
+def _agrees(text: Dict[str, Optional[str]], entity: str, old: str) -> bool:
+    return text["entity"] in (None, entity) and text["old_id"] in (None, old)
+
+
+def _texts(item: dict) -> Dict[str, Optional[str]]:
+    """The string value of each text field of a typed DynamoDB item (None when absent/not S)."""
+    return {
+        f: item[f].get("S") if isinstance(item.get(f), dict) else None
+        for f in ("alias_key", "survivor_id", "entity", "old_id", "source")
+    }
+
+
+def _refuse_cycles(snap: Dict[str, dict]) -> None:
+    from src.utils.id_aliases import MAX_HOPS
+
+    nxt = {k: f"{k.split('#', 1)[0]}#{v['survivor_id']['S']}" for k, v in snap.items()}
+    for start in nxt:
+        seen, cur = {start}, nxt[start]
+        for _ in range(MAX_HOPS):
+            if cur not in nxt:
+                break
+            if cur in seen:
+                raise ResetError(f"{ALIAS_FILE}: pointers {start[:80]!r} form a cycle")
+            seen.add(cur)
+            cur = nxt[cur]
+        else:
+            raise ResetError(f"{ALIAS_FILE}: chain from {start[:80]!r} is too long")
+
+
 def make_plan(
-    s3, ddb, env: str, name: str, table_restore: bool = True, log=print, snap=None
+    s3,
+    ddb,
+    env: str,
+    name: str,
+    table_restore: bool = True,
+    log=print,
+    snap=None,
+    alias_snap=None,
 ) -> dict:
-    """The restore plan. ``snap`` (the snapshot items of an earlier plan) avoids restoring the
-    table backup again for the check after an apply."""
+    """The restore plan. ``snap`` / ``alias_snap`` (the snapshot items of an earlier plan) avoid
+    restoring the table backup again for the check after an apply."""
     bucket, table, _ = _names(env)
     if not _exists(s3, bucket, f"{BACKUP_ROOT}/{name}/manifest.json"):
         raise ResetError(
@@ -464,10 +641,15 @@ def make_plan(
         )
     if snap is None:
         snap = _snapshot(s3, ddb, env, name, table_restore, log)
+    live_aliases = scan_items(ddb, _alias_table(env), ALIAS_KEY)
+    if alias_snap is None:
+        alias_snap = _alias_snapshot(s3, bucket, name, live_aliases, log)
     return {
         "s3": s3_plan(s3, bucket, name),
         "ddb": ddb_plan(scan_items(ddb, table), snap),
+        "aliases": alias_plan(live_aliases, alias_snap),
         "snap": snap,
+        "alias_snap": alias_snap,
         "table_restore": table_restore,
     }
 
@@ -496,6 +678,11 @@ def report(plan: dict, log=print) -> Tuple[int, int]:
         f"dynamodb: delete {len(d['delete'])} added row(s), put back {len(d['put'])}{checked}"
     )
     _examples(log, d["put"], d["delete"])
+    a = plan["aliases"]
+    log(
+        f"merge pointers: delete {len(a['delete'])} added since, put back {len(a['put'])}"
+    )
+    _examples(log, a["put"], a["delete"])
     if d["unclassified"]:
         log(
             f"dynamodb: {len(d['unclassified'])} UNCLASSIFIED changed key(s) left alone, e.g. "
@@ -506,6 +693,7 @@ def report(plan: dict, log=print) -> Tuple[int, int]:
         log(
             f"WARNING: {len(trig)} parsed file(s) would be copied back, which starts Phase 2: {trig[:3]}"
         )
+    n += len(a["delete"]) + len(a["put"])
     return n + len(d["delete"]) + len(d["put"]), len(d["unclassified"])
 
 
@@ -517,7 +705,12 @@ def apply(s3, ddb, env: str, name: str, plan: dict, log=print) -> None:
     d = plan["ddb"]
     _batch_delete(ddb, table, [{KEY: {"S": k}} for k in d["delete"]])
     batch_put(ddb, table, [plan["snap"][k] for k in d["put"]])
-    log("applied: S3 copied back + deleted, DynamoDB rows deleted + put back")
+    a, aliases = plan["aliases"], _alias_table(env)
+    _batch_delete(ddb, aliases, [{ALIAS_KEY: {"S": k}} for k in a["delete"]])
+    batch_put(ddb, aliases, [plan["alias_snap"][k] for k in a["put"]])
+    log(
+        "applied: S3 copied back + deleted, DynamoDB rows and merge pointers deleted + put back"
+    )
 
 
 def run(mode: str, env: str, name: str, region: str, opts: dict) -> int:
@@ -528,7 +721,7 @@ def run(mode: str, env: str, name: str, region: str, opts: dict) -> int:
     if mode == "backup":
         backup(s3, ddb, ecs, env, name)
         return 0
-    _refuse_if_busy(ecs, env)
+    refuse_if_busy(ecs, env)
     plan = make_plan(s3, ddb, env, name, opts["table_restore"])
     diffs, unclassified = report(plan)
     if mode == "verify":
@@ -553,7 +746,15 @@ def _restore(s3, ddb, env: str, name: str, plan: dict, opts: dict) -> int:
         )
     apply(s3, ddb, env, name, plan)
     left, unclassified = report(
-        make_plan(s3, ddb, env, name, opts["table_restore"], snap=plan["snap"])
+        make_plan(
+            s3,
+            ddb,
+            env,
+            name,
+            opts["table_restore"],
+            snap=plan["snap"],
+            alias_snap=plan["alias_snap"],
+        )
     )
     if left or unclassified:
         print(

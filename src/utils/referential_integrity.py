@@ -9,10 +9,14 @@ same-run create-order between an event and its referrer is a non-issue).
 """
 
 import logging
+import os
+import threading
 from collections import defaultdict
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+_MAX_LOGGED_IDS = 10  # old sub-event ids shown on the repair OBSERV line
 
 # EventID/Sub-eventID both resolve to the event key-space (events have no `required_id` in the
 # registry because they are keyed inside the nested Event object, not a flat PK field). The
@@ -70,7 +74,7 @@ def _discover_edges() -> List[Tuple[str, str, str, bool]]:
     """Derive the reference edges from the registry schemas (single source — cannot drift).
 
     An edge is any schema field whose leaf name is a known PK (``PersonID``, ``EventID``, ...),
-    EXCEPT the entity's own primary key. ``*MentionID`` and other non-PK ``*ID`` names (e.g.
+    EXCEPT the entity's own primary key. Legacy ``*MentionID`` and other non-PK ``*ID`` names (e.g.
     ``maps.Sub_eventID`` with an underscore) are not PKs, so they are naturally excluded (they
     resolve to no PK set). All reference nullable (null/absent reference is allowed)."""
     from src.schemas.entity_registry import ENTITY_REGISTRY, load_schema
@@ -84,11 +88,14 @@ def _discover_edges() -> List[Tuple[str, str, str, bool]]:
             # A schema that won't load means EVERY cross-reference into/out of that entity goes
             # un-audited — the pass would report "clean" while structurally blind to a whole
             # entity. Surface it loudly (never a silent edge-map gap).
-            logger.warning(
-                "OBSERV referential.edge_discovery_skipped entity=%s reason=%s status=warn "
-                "(edges for this entity NOT audited)",
-                spec.name,
-                type(e).__name__,
+            observe(
+                "referential",
+                "edge_discovery_skipped",
+                status="warn",
+                entity=spec.name,
+                reason=type(e).__name__,
+                note="edges for this entity NOT audited: fix its schema file, then re-run "
+                "the audit",
             )
             continue
         own_pk = spec.required_id
@@ -155,21 +162,26 @@ def _iter_records(storage: Any, entity_dir: str):
             data = storage.read_json(rel)
         except Exception as e:  # noqa: BLE001
             skipped += 1
-            logger.warning(
-                "OBSERV referential.record_unreadable dir=%s file=%s reason=%s status=warn "
-                "(not audited; PK set / referrer edges incomplete)",
-                entity_dir,
-                name,
-                type(e).__name__,
+            observe(
+                "referential",
+                "record_unreadable",
+                status="warn",
+                dir=entity_dir,
+                file=name,
+                reason=type(e).__name__,
+                note="not audited; PK set / referrer edges incomplete: repair or restore "
+                "the file, then re-run the audit",
             )
             continue
         if isinstance(data, dict):
             yield rel, data
     if skipped:
-        logger.warning(
-            "OBSERV referential.records_skipped dir=%s dropped=%d status=warn",
-            entity_dir,
-            skipped,
+        observe(
+            "referential",
+            "records_skipped",
+            status="warn",
+            dir=entity_dir,
+            dropped=skipped,
         )
 
 
@@ -185,7 +197,17 @@ def _event_files(storage: Any) -> List[str]:
                     out.append(rel)
         except (
             Exception
-        ):  # noqa: BLE001  # nosec B112 - benign pattern-listing fallback (tries next glob; a real listing failure still yields [] which the caller surfaces)
+        ) as e:  # noqa: BLE001 - tries the next glob; an empty result is surfaced
+            observe_warn_counted(
+                "referential",
+                "event_listing_failed",
+                key=(pattern, type(e).__name__),
+                pattern=pattern,
+                reason=type(e).__name__,
+                note="listing event files failed for this pattern (the next pattern is tried); "
+                "if every pattern fails the event key-space is empty and references look "
+                "dangling - check storage access",
+            )
             continue
         if out:
             return out
@@ -204,27 +226,45 @@ def build_pk_sets(storage: Any) -> Dict[str, Set[str]]:
     return sets
 
 
-def _add_event_pks(storage: Any, sets: Dict[str, Set[str]]) -> None:
+def _event_file_book(rel: str) -> str:
+    """Book slug of an event file key ``content/<book>/...`` ('' when it is not under content/)."""
+    parts = rel.split("/")
+    return parts[1] if len(parts) > 2 and parts[0] == "content" else ""
+
+
+def _add_event_pks(
+    storage: Any,
+    sets: Dict[str, Set[str]],
+    by_book: Optional[Dict[str, Set[str]]] = None,
+) -> None:
     """Add EventID + Sub-eventID from the nested content/<book>/*-event.json files to
-    the ``events`` PK set (shared by build_pk_sets and the single-read audit)."""
+    the ``events`` PK set (shared by build_pk_sets and the single-read audit). When ``by_book`` is
+    given, each file's ids are also added under its book (from the file path)."""
     skipped = 0
     for rel in _event_files(storage):
         try:
             data = storage.read_json(rel)
         except Exception as e:  # noqa: BLE001
             skipped += 1
-            logger.warning(
-                "OBSERV referential.event_file_unreadable file=%s reason=%s status=warn "
-                "(events PK set incomplete; event refs may read as false danglers)",
-                rel.rsplit("/", 1)[-1],
-                type(e).__name__,
+            observe(
+                "referential",
+                "event_file_unreadable",
+                status="warn",
+                file=rel.rsplit("/", 1)[-1],
+                reason=type(e).__name__,
+                note="events PK set incomplete (event refs may read as false danglers): "
+                "repair or restore the file, then re-run the audit",
             )
             continue
         _collect_event_pks(data, sets)
+        if by_book is not None:
+            _collect_event_pks(data, {"events": by_book[_event_file_book(rel)]})
     if skipped:
-        logger.warning(
-            "OBSERV referential.event_files_skipped dropped=%d status=warn",
-            skipped,
+        observe(
+            "referential",
+            "event_files_skipped",
+            status="warn",
+            dropped=skipped,
         )
 
 
@@ -350,140 +390,350 @@ def _resolve_edge(
 
 
 from src.utils.entity_records import SUBEVENT_FIELDS as _SUBEVENT_FIELDS  # noqa: E402
+from src.utils.observe import observe, observe_error, observe_warn_counted  # noqa: E402
+from src.utils.text_utils import collapse_text  # noqa: E402
 
 # Registry entities whose records carry event_mentions with a sub-event reference that can go stale
 # when events are re-extracted (LLM segmentation can mint different deterministic Sub-eventIDs).
 _MENTION_REPAIR_ENTITIES = ("places", "people_groups", "dates", "people", "equipment")
 
 
-def repair_dangling_subevents(storage: Any) -> int:
-    """DOWN-BIND repair: for an entity's event_mention whose sub-event reference (Sub_eventID /
-    Sub-eventID) is STALE (not in the current event key-space) BUT whose parent EventID still
-    RESOLVES, blank the stale sub-event id — keeping the valid event-level link instead of leaving a
-    dangling reference. This handles the common re-extraction drift where events were regenerated
-    with different deterministic Sub-eventIDs while the entity still points at the old generation.
+def _is_s3(storage: Any) -> bool:
+    from src.utils.storage import S3Storage
 
-    Only repairs when the EventID resolves (a mention with NO resolvable EventID is a real orphan,
-    left for the audit/alert — not silently down-bound). Read-modify-write per changed record via
-    the storage backend (write_json). Fail-safe: never raises; returns the number of mentions
-    repaired."""
+    return isinstance(storage, S3Storage)
+
+
+def _book_event_ids(storage: Any, book: str) -> Optional[Set[str]]:
+    """EventID + Sub-eventID key-space of ONE book from a COMPLETE listing of its event files, or
+    None when it is not complete (listing failed, no event file, or one unreadable) - the caller
+    then repairs nothing: a partial key-space would blank valid sub-event ids."""
+    base = f"content/{book}"
     try:
-        valid = build_pk_sets(storage).get("events", set())
+        # ONE recursive listing: a book may keep event files at its top level AND under chapterN/;
+        # taking the first pattern that matched would yield a partial key-space. S3 listing is
+        # already recursive and matches the file name only, so it takes the flat pattern.
+        pattern = "*-event.json" if _is_s3(storage) else "**/*-event.json"
+        files = [
+            f for f in storage.list_files(base, pattern) if f.endswith("-event.json")
+        ]
+        sets: Dict[str, Set[str]] = defaultdict(set)
+        for rel in files:
+            _collect_event_pks(storage.read_json(rel), sets)
     except Exception as e:  # noqa: BLE001
-        logger.warning("subevent repair skipped (pk-set build failed): %s", e)
-        return 0
-    if not valid:
-        # No event key-space -> cannot distinguish stale from valid; do NOT blank anything.
-        return 0
+        observe_error(
+            "referential",
+            "subevent_repair_skipped",
+            book=book,
+            reason=type(e).__name__,
+            note="The book's events could not be listed completely, so no sub-event ref was "
+            "repaired. Check storage access and re-run the phase",
+        )
+        return None
+    return sets["events"] or None
 
-    repaired = 0
+
+def _s3_event_ids(storage: Any) -> Optional[Dict[str, Set[str]]]:
+    """Event key-space of the whole corpus per book (``{book: ids}``, report-only scan); None when
+    empty/unreadable."""
+    sets: Dict[str, Set[str]] = defaultdict(set)
+    by_book: Dict[str, Set[str]] = defaultdict(set)
+    try:
+        _add_event_pks(storage, sets, by_book)
+    except Exception as e:  # noqa: BLE001
+        observe_error(
+            "referential",
+            "subevent_scan_skipped",
+            reason=type(e).__name__,
+            note="The events could not be listed, so stale sub-event refs were not counted. "
+            "Check S3 access and re-run the phase",
+        )
+        return None
+    return dict(by_book) if sets["events"] else None
+
+
+def _stale_subevent_refs(
+    data: Dict[str, Any], valid: Set[str], book_events: Optional[Set[str]] = None
+) -> List[Tuple[Dict[str, Any], str, str]]:
+    """(mention, field, stale id) for each event_mention whose parent EventID resolves (in
+    ``book_events`` when given, else ``valid``) but whose sub-event id is not in ``valid``.
+    """
+    mentions = data.get("event_mentions")
+    if not isinstance(mentions, list):
+        return []
+    parents = valid if book_events is None else book_events
+    out: List[Tuple[Dict[str, Any], str, str]] = []
+    for m in mentions:
+        if isinstance(m, dict) and m.get("EventID") in parents:
+            # no resolvable parent -> a real orphan, left for the audit (not masked)
+            out.extend(
+                (m, fld, m[fld])
+                for fld in _SUBEVENT_FIELDS
+                if isinstance(m.get(fld), str) and m[fld] and m[fld] not in valid
+            )
+    return out
+
+
+def _count_stale(
+    counts: Dict[str, Dict[str, int]],
+    entity: str,
+    data: Dict[str, Any],
+    valid: Set[str],
+    owner: Dict[str, str],
+) -> None:
+    """Add one record's stale sub-event refs to ``counts`` under the book owning each EventID."""
+    for m, _fld, _sid in _stale_subevent_refs(data, valid):
+        ev = m.get("EventID")
+        per = counts.setdefault(owner.get(ev, "") if isinstance(ev, str) else "", {})
+        per[entity] = per.get(entity, 0) + 1
+
+
+def scan_stale_subevents(
+    storage: Any, cancel: Optional[threading.Event] = None
+) -> Dict[str, Dict[str, int]]:
+    """REPORT-ONLY: count stale sub-event refs as ``{book: {entity: n}}``, writing nothing. For S3,
+    where the shared records of every book are not this pass's to rewrite. A stale ref is
+    attributed to the book owning its parent EventID (from the event file's path; ids are
+    book-specific, so the mapping is unambiguous)."""
+    by_book = _s3_event_ids(storage)
+    counts: Dict[str, Dict[str, int]] = {}
+    if not by_book:
+        return counts
+    valid: Set[str] = set().union(*by_book.values())
+    owner = {i: b for b, ids in by_book.items() for i in ids}
     for entity in _MENTION_REPAIR_ENTITIES:
         try:
-            for rel, data in _iter_records(storage, _DIR.get(entity, entity)):
-                n = _repair_record_subevents(data, valid)
-                if not n:
-                    continue
-                # Count ONLY after a CONFIRMED schema-valid write. The storage write-guard silently
-                # blocks a schema-invalid record (returns without raising), so pre-validate here and
-                # skip (do NOT count) a record the guard would refuse — otherwise the repaired count
-                # would be inflated + non-idempotent (re-claimed every run) when the blanked field
-                # is not schema-legal for that entity.
-                if not _repaired_record_is_writable(rel, data):
-                    logger.warning(
-                        "subevent repair SKIPPED (blanked record would be schema-blocked): %s",
-                        rel,
-                    )
-                    continue
-                try:
-                    storage.write_json(rel, data)
-                    repaired += n
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("subevent repair write failed for %s: %s", rel, e)
+            for _rel, data in _iter_records(storage, _DIR.get(entity, entity)):
+                if cancel is not None and cancel.is_set():
+                    return counts
+                _count_stale(counts, entity, data, valid, owner)
         except Exception as e:  # noqa: BLE001
-            logger.warning("subevent repair skipped for %s: %s", entity, e)
-    if repaired:
-        logger.info(
-            "OBSERV referential.subevent_repair repaired=%d (stale sub-event refs down-bound to "
-            "their resolving parent EventID)",
-            repaired,
+            observe_warn_counted(
+                "referential",
+                "subevent_scan_failed",
+                key=(entity, type(e).__name__),
+                entity=entity,
+                reason=type(e).__name__,
+                note="Stale sub-event refs of this entity were not counted; re-run the phase",
+            )
+    return counts
+
+
+def repair_dangling_subevents(
+    storage: Any, book: str = "", cancel: Optional[threading.Event] = None
+) -> int:
+    """DOWN-BIND repair of the CURRENT BOOK's own mentions: an event_mention whose parent EventID
+    is one of the book's events but whose sub-event id (Sub_eventID / Sub-eventID) is not (events
+    re-extracted with different deterministic Sub-eventIDs) gets the sub-event id blanked, keeping
+    the valid event-level link.
+
+    Scope (owner 2026-12-05): S3 storage -> NEVER writes (shared records of all books; use
+    ``scan_stale_subevents``), returns 0. Local storage (the task's working copy) -> only mentions
+    of ``book`` (default BOOK_NAME), judged against a COMPLETE listing of that book's events (none
+    or incomplete -> nothing repaired), written through write_json_with_lock so the final sync
+    uploads through the locked shared-record merge. ``cancel`` (set on the phase timeout) stops
+    the pass before the next record/write. Never raises; returns the mentions repaired.
+    """
+    if _is_s3(storage):
+        return 0
+    book = book or os.environ.get("BOOK_NAME", "")
+    if not book:
+        observe_warn_counted(
+            "referential",
+            "subevent_repair_no_book",
+            key=("no_book",),
+            note="No book is known (BOOK_NAME unset), so no sub-event ref was repaired. Run the "
+            "phase with BOOK_NAME set",
         )
+        return 0
+    book_events = _book_event_ids(storage, book)
+    if not book_events:
+        return 0  # complete key-space unknown (reported by _book_event_ids) -> repair nothing
+    repaired = 0
+    old_ids: List[str] = []
+    for entity in _MENTION_REPAIR_ENTITIES:
+        try:
+            repaired += _repair_entity(storage, entity, book_events, cancel, old_ids)
+        except Exception as e:  # noqa: BLE001
+            observe_warn_counted(
+                "referential",
+                "subevent_repair_failed",
+                key=(entity, type(e).__name__),
+                entity=entity,
+                reason=type(e).__name__,
+                note="Sub-event repair stopped for this entity; re-run the phase",
+            )
+        if cancel is not None and cancel.is_set():
+            break
+    return _log_repaired(repaired, old_ids)
+
+
+def _repair_entity(
+    storage: Any,
+    entity: str,
+    book_events: Set[str],
+    cancel: Optional[threading.Event],
+    old_ids: List[str],
+) -> int:
+    """Repair one entity dir's records; appends each written record's blanked ids to ``old_ids``.
+    Stops (no further write) once ``cancel`` is set. Returns the mentions repaired."""
+    repaired = 0
+    for rel, data in _iter_records(storage, _DIR.get(entity, entity)):
+        if cancel is not None and cancel.is_set():
+            break
+        if not _stale_subevent_refs(data, book_events, book_events):
+            continue  # the scan copy is only a filter; the write re-reads under the lock
+        done = _repair_one_record(storage, rel, book_events, cancel)
+        repaired += len(done)
+        old_ids.extend(done)
     return repaired
 
 
-def _repaired_record_is_writable(rel: str, data: Dict[str, Any]) -> bool:
-    """True if the repaired record would pass the central write-guard (so the storage write will
-    actually persist). Fail-safe: on any guard-import/validation error, assume writable (the real
-    write still runs — this pre-check only prevents counting a write the guard would silently drop).
-    """
+def _repair_one_record(
+    storage: Any,
+    rel: str,
+    book_events: Set[str],
+    cancel: Optional[threading.Event],
+) -> List[str]:
+    """Blank the stale sub-event ids of ONE record, re-read under its lock so a concurrent
+    writer's update survives (only the mention sub-event fields are touched). Returns the blanked
+    ids; [] when nothing was written (already fixed, cancelled, refused - the central
+    ``update_refused`` alert has fired - or failed)."""
+    from src.utils.file_lock import locked_json
+
     try:
-        from pathlib import Path as _P
+        # storage._resolve: LocalStorage has no public path accessor (reported to the owner)
+        with locked_json(storage._resolve(rel)) as (fresh, save):
+            refs = _stale_subevent_refs(fresh, book_events, book_events)
+            if not refs or (cancel is not None and cancel.is_set()):
+                return []
+            for m, fld, _sid in refs:
+                m[fld] = None  # down-bind to event level (keep the valid EventID)
+            return [sid for _m, _f, sid in refs] if save(fresh) else []
+    except Exception as e:  # noqa: BLE001
+        observe_warn_counted(
+            "referential",
+            "subevent_repair_write_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="A repaired record was not written (it keeps its stale ref); check disk space "
+            "and permissions, then re-run the phase",
+        )
+        return []
 
-        from src.utils.file_lock import _validate_entity
 
-        return _validate_entity(_P(rel), data, record_stats=False)
-    except Exception:  # noqa: BLE001
-        return True
+def _log_repaired(repaired: int, old_ids: List[str]) -> int:
+    """OBSERV line with the blanked ids (provenance: the old value is otherwise lost), capped."""
+    if repaired:
+        shown = [collapse_text(i, 40) for i in old_ids[:_MAX_LOGGED_IDS]]
+        observe(
+            "referential",
+            "subevent_repair",
+            status="ok",
+            repaired=repaired,
+            old_ids=str(shown) + (" +more" if len(old_ids) > _MAX_LOGGED_IDS else ""),
+            note="stale sub-event refs down-bound to their resolving parent EventID",
+        )
+    return repaired
 
 
 def _repair_record_subevents(data: Dict[str, Any], valid: Set[str]) -> int:
     """Blank stale sub-event refs in one record's event_mentions when the parent EventID resolves.
     Returns the count blanked. Mutates ``data`` in place."""
-    mentions = data.get("event_mentions")
-    if not isinstance(mentions, list):
-        return 0
-    n = 0
-    for m in mentions:
-        if not isinstance(m, dict):
-            continue
-        event_id = m.get("EventID")
-        if not (isinstance(event_id, str) and event_id in valid):
-            continue  # no resolvable parent -> a real orphan, leave for the audit (don't mask)
-        for fld in _SUBEVENT_FIELDS:
-            sid = m.get(fld)
-            if isinstance(sid, str) and sid and sid not in valid:
-                m[fld] = None  # down-bind to event level (keep the valid EventID)
-                n += 1
-    return n
+    refs = _stale_subevent_refs(data, valid)
+    for m, fld, _sid in refs:
+        m[fld] = None
+    return len(refs)
 
 
-def enforce(
-    storage: Any, alert_topic_arn: str = "", region: str = "us-east-1"
-) -> Dict[str, Any]:
-    """End-of-phase ENFORCEMENT pass: run the audit after all writes, log a summary, and — if
-    any dangling references exist — ALERT the operator (email/Slack via SNS). Returns the report.
-    Order-independent + all-objects (the detective/enforcement complement to the write guard).
-    Fail-safe: never raises into the pipeline."""
-    # First DOWN-BIND any stale sub-event refs whose parent EventID still resolves (re-extraction
-    # drift), so the audit/alert below reflects the true residual (real orphans only), not
-    # re-extraction noise that we can safely repair.
+def _subevent_pass(
+    storage: Any, book: str, cancel: Optional[threading.Event]
+) -> Dict[str, Dict[str, int]]:
+    """S3: count stale sub-event refs per book (report-only). Local: repair the book's own.
+    Never raises."""
     try:
-        repair_dangling_subevents(storage)
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - repair is best-effort; never block enforcement
-        logger.warning("subevent down-bind repair skipped: %s", e)
-    try:
-        report = audit(storage)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("referential-integrity enforcement skipped (audit error): %s", e)
-        # status='unknown': audit did not complete -> this 0 is "not measured", not "clean".
-        return {"edges": [], "total_dangling": 0, "error": str(e), "status": "unknown"}
+        if _is_s3(storage):
+            return scan_stale_subevents(storage, cancel)
+        repair_dangling_subevents(storage, book=book, cancel=cancel)
+    except Exception as e:  # noqa: BLE001 - best-effort; never block enforcement
+        observe_warn_counted(
+            "referential",
+            "subevent_pass_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="The stale sub-event pass failed; re-run the phase",
+        )
+    return {}
 
+
+def _split_stale(
+    stale: Dict[str, Dict[str, int]], book: str
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """(current book's per-entity counts, {other book: total}) from the per-book scan."""
+    others = {b: sum(c.values()) for b, c in stale.items() if b != book}
+    return dict(stale.get(book, {})) if book else {}, others
+
+
+def _log_stale(current: Dict[str, int], others: Dict[str, int], book: str) -> None:
+    """Current book's stale refs are actionable (warn, alerted); other books' are INFO only."""
+    if current:
+        observe(
+            "referential",
+            "stale_subevents",
+            status="warn",
+            book=book,
+            total=sum(current.values()),
+            by_entity=current,
+            note=f"re-run Phase 2/3 for the book, or BOOK_NAME={book} local repair",
+        )
+    if others:
+        observe(
+            "referential",
+            "stale_subevents_other_books",
+            status="ok",
+            books=len(others),
+            total=sum(others.values()),
+            top=sorted(others.items(), key=lambda kv: -kv[1])[:_MAX_LOGGED_IDS],
+            note="not this book's; the corpus audit / that book's own phase reports them",
+        )
+
+
+def _report_stale(
+    report: Dict[str, Any], stale: Dict[str, Dict[str, int]], book: str
+) -> Dict[str, int]:
+    """Put the stale counts on the report and log them; returns the current book's counts."""
+    current, others = _split_stale(stale, book)
+    if current:
+        report["stale_subevents"] = current
+        report["stale_book"] = book
+    if others:
+        report["stale_subevents_other_books"] = others
+    _log_stale(current, others, book)
+    return current
+
+
+def _log_audit(report: Dict[str, Any]) -> int:
+    """Log the audit result; returns total_dangling."""
     total = report["total_dangling"]
     logger.info("Referential integrity: %d dangling cross-reference(s)", total)
     # Canonical, greppable audit result. The audit COMPLETED (the status='unknown' early-returns
     # above guard the not-measured case), so total==0 here is a genuine clean result, not a benign
     # false-zero; total>0 is a real integrity anomaly a human must resolve.
     if total:
-        logger.warning(
-            "OBSERV referential.audit total_dangling=%d edges=%d status=warn",
-            total,
-            len(report["edges"]),
+        observe(
+            "referential",
+            "audit",
+            status="warn",
+            total_dangling=total,
+            edges=len(report["edges"]),
         )
     else:
-        logger.info(
-            "OBSERV referential.audit total_dangling=0 edges=%d status=ok",
-            len(report["edges"]),
+        observe(
+            "referential",
+            "audit",
+            status="ok",
+            total_dangling="0",
+            edges=len(report["edges"]),
         )
     for edge in report["edges"]:
         if edge["dangling"]:
@@ -494,14 +744,56 @@ def enforce(
                 edge["total_refs"],
                 edge["rate"] * 100,
             )
-    if total and alert_topic_arn:
+    return total
+
+
+def enforce(
+    storage: Any,
+    alert_topic_arn: str = "",
+    region: str = "us-east-1",
+    book: str = "",
+    cancel: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """End-of-phase ENFORCEMENT pass: run the audit after all writes, log a summary, and - if
+    any dangling references exist - ALERT the operator (email/Slack via SNS). Returns the report.
+    Order-independent + all-objects (the detective/enforcement complement to the write guard).
+    Fail-safe: never raises into the pipeline.
+
+    Stale sub-event refs: on S3 they are only COUNTED (``report['stale_subevents']``, per entity);
+    on local storage the current book's own mentions are down-bound first (see
+    ``repair_dangling_subevents``). ``cancel`` (set by run_for_phase on timeout) stops the pass.
+    """
+    stale = _subevent_pass(storage, book, cancel)
+    if cancel is not None and cancel.is_set():
+        return _unknown_report(skipped="timeout")
+    try:
+        report = audit(storage)
+    except Exception as e:  # noqa: BLE001
+        observe_error(
+            "referential",
+            "enforce_skipped",
+            reason=type(e).__name__,
+            err=str(e)[:200],
+            note="the referential-integrity audit failed, so NO dangling reference was checked "
+            "or repaired (status unknown, not clean); fix the error and re-run the phase",
+        )
+        # status='unknown': audit did not complete -> this 0 is "not measured", not "clean".
+        return {"edges": [], "total_dangling": 0, "error": str(e), "status": "unknown"}
+
+    if cancel is not None and cancel.is_set():
+        return _unknown_report(
+            skipped="timeout"
+        )  # timed out: no alert, no stale report
+    current = _report_stale(report, stale, book)
+    total = _log_audit(report)
+    if (total or current) and alert_topic_arn:
         _alert(report, alert_topic_arn, region)
     # COMPLETED scan: 0 dangling here genuinely means clean.
     report.setdefault("status", "ok")
     return report
 
 
-def run_for_phase(output_root: Any, phase: str = "") -> Dict[str, Any]:
+def run_for_phase(output_root: Any, phase: str = "", book: str = "") -> Dict[str, Any]:
     """Single centralized entry point for Phase 1/2/3 end-of-phase enforcement.
 
     Resolves the storage backend (S3 when ``S3_BUCKET`` is set, else local ``output_root``) and the
@@ -514,8 +806,6 @@ def run_for_phase(output_root: Any, phase: str = "") -> Dict[str, Any]:
     is skippable via SKIP_PHASE_REFERENTIAL_ENFORCE=1. On timeout/skip it returns a skipped report
     (the standalone corpus_audit job + the S3-validation backstop still cover whole-corpus
     auditing out-of-band)."""
-    import os
-
     if os.environ.get("SKIP_PHASE_REFERENTIAL_ENFORCE") == "1":
         logger.info(
             "Referential-integrity enforcement SKIPPED (env) for %s", phase or "phase"
@@ -529,16 +819,21 @@ def run_for_phase(output_root: Any, phase: str = "") -> Dict[str, Any]:
     # consumer can never read a timed-out scan as "clean, 0 dangling".
     result: Dict[str, Any] = _unknown_report(skipped="timeout")
 
+    cancel = threading.Event()
+
     def _run() -> None:
         nonlocal result
-        result = _enforce_for_phase(output_root, phase)
-
-    import threading
+        result = _enforce_for_phase(output_root, phase, book=book, cancel=cancel)
 
     t = threading.Thread(target=_run, name="ref-integrity-enforce", daemon=True)
     t.start()
     t.join(timeout_s)
     if t.is_alive():
+        cancel.set()  # the worker checks it per record: no write after this point
+        t.join(1)
+        result = _unknown_report(
+            skipped="timeout"
+        )  # whatever the worker returns is discarded
         logger.warning(
             "referential-integrity enforcement exceeded %ds for %s — skipping (the "
             "corpus audit runs out-of-band). Set PHASE_REFERENTIAL_ENFORCE_TIMEOUT to raise. "
@@ -562,15 +857,21 @@ def _unknown_report(skipped: str = "", error: str = "") -> Dict[str, Any]:
     return report
 
 
-def _enforce_for_phase(output_root: Any, phase: str) -> Dict[str, Any]:
+def _enforce_for_phase(
+    output_root: Any,
+    phase: str,
+    book: str = "",
+    cancel: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     """Resolve storage + topic and run ``enforce``; return its report stamped ``status='ok'`` (a
     COMPLETED scan — 0 dangling here genuinely means clean). On any resolution/enforce error,
     return an ``status='unknown'`` report so a failure can't masquerade as clean. Fail-safe.
     """
-    import os
+
+    from src.utils.config import get_aws_region
 
     try:
-        region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+        region = get_aws_region()
         topic = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
         if os.environ.get("S3_BUCKET"):
             from src.utils.storage import S3Storage
@@ -586,13 +887,22 @@ def _enforce_for_phase(output_root: Any, phase: str) -> Dict[str, Any]:
             storage = LocalStorage(base_dir=Path(output_root))
         if phase:
             logger.info("Referential-integrity enforcement (%s)", phase)
-        report = enforce(storage, alert_topic_arn=topic, region=region)
+        report = enforce(
+            storage, alert_topic_arn=topic, region=region, book=book, cancel=cancel
+        )
         # enforce() already returns {'edges','total_dangling',...}; an 'error' key means the audit
         # itself failed inside enforce -> keep status unknown, else mark the completed scan ok.
         report.setdefault("status", "unknown" if report.get("error") else "ok")
         return report
     except Exception as e:  # noqa: BLE001
-        logger.warning("referential-integrity enforcement skipped: %s", e)
+        observe_error(
+            "referential",
+            "run_skipped",
+            reason=type(e).__name__,
+            err=str(e)[:200],
+            note="referential-integrity enforcement did not run (status unknown, not clean); "
+            "check storage access and re-run the phase",
+        )
         return _unknown_report(error=str(e))
 
 
@@ -604,6 +914,15 @@ def _alert(report: Dict[str, Any], topic_arn: str, region: str) -> None:
         "",
         "Edges (dangling / total):",
     ]
+    stale = report.get("stale_subevents") or {}
+    if stale:
+        book = report.get("stale_book", "")
+        lines[1:1] = [
+            f"Stale sub-event refs of book {book} (NOT repaired on S3): {sum(stale.values())} "
+            + ", ".join(f"{k}={v}" for k, v in sorted(stale.items())),
+            f"ACTION: the events of {book} changed after these mentions were written. Re-run "
+            f"Phase 2/3 for {book}, or run the repair locally (BOOK_NAME={book}) and sync.",
+        ]
     for edge in report["edges"]:
         if edge["dangling"]:
             lines.append(

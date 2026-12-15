@@ -145,11 +145,11 @@ def test_no_demand_when_only_openserp_and_no_leases():
         assert nm._nat_demand_present() is False
 
 
-def test_openserp_worker_task_IS_demand():
-    """Regression (SQS worker): a running openserp-WORKER task MUST count as NAT demand.
-    Only the browser support service (group service:{env}-wwii-openserp) is excluded; the
-    worker (service:{env}-wwii-openserp-worker) needs NAT for ECR/S3/Grok/search egress, so
-    tearing NAT down under it caused ECR-pull i/o timeouts."""
+def test_openserp_worker_task_is_not_demand():
+    """Since 2026-12-14 (owner) the SQS workers run in the public subnets with their own public
+    IPs and never use the NAT, so a running worker does NOT keep it up (it used to: in the
+    private subnets the worker needed the NAT, and tearing it down under one broke its ECR pull).
+    """
     ecs = MagicMock()
     ecs.list_tasks.return_value = {"taskArns": ["arn:.../worker-1"]}
     ecs.describe_tasks.return_value = {
@@ -166,7 +166,7 @@ def test_openserp_worker_task_IS_demand():
         patch.object(nm, "_grok_batch_pending", return_value=False),
         patch.object(nm, "_ecs_client", return_value=ecs),
     ):
-        assert nm._nat_demand_present() is True  # worker keeps NAT up
+        assert nm._nat_demand_present() is False  # a worker alone: the NAT may go
 
 
 def test_demand_check_error_assumes_present():

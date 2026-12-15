@@ -67,11 +67,11 @@ How the endnote/footnote **text** reaches the prompt (parse-time capture, HTML f
 - Every candidate is Grok-verified against the citation before it is kept (prevents hallucinated URLs)
 - Citations with no usable title/verbatim are skipped (`not_citation`)
 
-**Search order** (`bibliography_resolver._search_online_sources`, aggregated, not first-hit):
-1. NARA (`_find_in_nara`)
-2. OpenSERP (`_find_in_openserp`)
-3. Archive.org (`_find_in_archive_org`)
-4. Gutenberg (`_find_in_gutenberg`)
+**Search order** (`bibliography_resolver._SEARCH_ORDER`, one per kind of citation, aggregated, not
+first-hit; owner 2026-11-25, D13; see `docs/current/core/PHASE3_MAP.md`):
+1. archival record: NARA, Archive.org, OpenSERP
+2. book (and untyped published work): Archive.org, Gutenberg (not when in copyright), OpenSERP
+3. article: Archive.org, OpenSERP
 5. Grok LLM search (`_find_in_llm`), only when 1-4 found nothing
 
 Resolver choice depends on `document_type`/`availability` (`_pick_resolver`): archive types and

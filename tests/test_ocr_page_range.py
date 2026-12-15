@@ -12,6 +12,10 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_rename_check")
+
 _SPEC = importlib.util.spec_from_file_location(
     "submit_ocr_job",
     str(Path(__file__).resolve().parents[1] / "scripts" / "submit_ocr_job.py"),

@@ -19,12 +19,13 @@ import boto3
 
 
 from src.ingestion.book_slug import book_slug
-from src.utils.observe import observe_error, observe_warn
+from src.utils.observe import observe, observe_error, observe_warn
+from src.utils.aws_clients import get_aws_region, get_s3
 
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 # Match the convention used by every other handler (empty default + guard) so a
 # missing S3_BUCKET fails loud rather than silently writing to a wrong bucket.
 BUCKET = os.environ.get("S3_BUCKET", "")
@@ -88,7 +89,12 @@ def _retry_memory() -> str:
     raw = os.getenv("CROSSCHECK_RETRY_MEMORY", "4096")
     if raw.isdigit() and 2048 <= int(raw) <= 8192 and int(raw) % 1024 == 0:
         return raw
-    logger.warning("OBSERV ocr_merge.bad_retry_memory value=%r — using 4096", raw)
+    observe_warn(
+        "ocr_merge",
+        "bad_retry_memory",
+        value=raw,
+        note="using 4096; fix the retry-memory setting",
+    )
     return "4096"
 
 
@@ -191,7 +197,7 @@ def _redrive(book: str) -> str:
 
 
 def _s3():
-    return boto3.client("s3", region_name=REGION)
+    return get_s3(region=REGION)
 
 
 def _book_from_event(detail: dict) -> str:
@@ -257,18 +263,24 @@ def _chunk_plan(s3, book: str, force: bool = False) -> "_ChunkPlan":
         )
         return _ChunkPlan("skip")
     if manifest is None:
-        logger.info(
-            "OBSERV ocr_merge.no_manifest book=%s (legacy: merge what exists)", book
+        observe(
+            "ocr_merge",
+            "no_manifest",
+            status="ok",
+            book=book,
+            note="legacy: merge what exists",
         )
         return _ChunkPlan("ready", _listed_markdown_keys(s3, book))
     missing = cm.missing_chunks(s3, BUCKET, book, manifest)
     if missing:
-        logger.info(
-            "OBSERV ocr_merge.waiting book=%s done=%d total=%d missing=%s",
-            book,
-            len(manifest.chunks) - len(missing),
-            len(manifest.chunks),
-            missing[:5],
+        observe(
+            "ocr_merge",
+            "waiting",
+            status="ok",
+            book=book,
+            done=(len(manifest.chunks) - len(missing)),
+            total=len(manifest.chunks),
+            missing=missing[:5],
         )
         return _ChunkPlan("waiting", manifest=manifest)
     if not cm.claim_merge(s3, BUCKET, book, manifest, force):
@@ -286,11 +298,13 @@ def _report_claimed(s3, book: str, manifest) -> None:
 
     held, _etag = cm.read_claim(s3, BUCKET, book)
     age = cm.claim_age(held) if held else 0
-    logger.info(
-        "OBSERV ocr_merge.already_claimed book=%s submission=%s age_s=%d",
-        book,
-        manifest.submission,
-        age,
+    observe(
+        "ocr_merge",
+        "already_claimed",
+        status="ok",
+        book=book,
+        submission=manifest.submission,
+        age_s=age,
     )
     if age > cm.STALE_CLAIM_WARN:
         observe_warn(
@@ -335,22 +349,63 @@ def merge_ocr_output(book: str, force: bool = False) -> str:
     plan = _chunk_plan(s3, book, force)
     if plan.status != "ready":
         return ""  # waiting for the submission's other chunks, or nothing to do
+    from src.utils.grok_models import GrokFundsExhausted, GrokUnreachable
+
     try:
         return _merge_ready(s3, book, plan)
+    except (GrokUnreachable, GrokFundsExhausted) as e:
+        # the translation is required (owner 2026-11-20): stop, free the claim, alert how to
+        # re-drive once xAI is back; not re-raised (Lambda's own retries would hit the outage)
+        try:
+            _release_claim(s3, book, plan)
+        finally:
+            _alert_grok_stop(book, e)
+        return ""
     except Exception:
         # Let the event's retry (or a re-drive) merge again: an unfinished merge must not
         # leave the claim that makes every later attempt skip.
-        if plan.manifest is not None:
-            from src.ingestion import ocr_chunk_manifest as cm
-
-            cm.release_merge(s3, BUCKET, book, plan.manifest.submission)
+        _release_claim(s3, book, plan)
         raise
+
+
+def _release_claim(s3, book: str, plan: "_ChunkPlan") -> None:
+    if plan.manifest is not None:
+        from src.ingestion import ocr_chunk_manifest as cm
+
+        cm.release_merge(s3, BUCKET, book, plan.manifest.submission)
+
+
+def _alert_grok_stop(book: str, e: BaseException) -> None:
+    from src.utils.grok_models import GrokFundsExhausted, GrokGateMisconfigured
+
+    funding = isinstance(e, GrokFundsExhausted)
+    if isinstance(e, GrokGateMisconfigured):
+        why = "credit gating is on without a usable cost.budget_usd (set it)"
+    elif funding:
+        why = "xAI has no credit, or the credit gate's budget is used up (top up at "
+        why += "https://console.x.ai or raise cost.budget_usd)"
+    else:
+        why = "Grok is unreachable (check status.x.ai)"
+    observe_error(
+        "ocr_merge",
+        "grok_unavailable",
+        note=(
+            why
+            + ", so the OCR merge stopped before translating; nothing was published. Then "
+            "re-drive: " + _redrive(book)
+        ),
+        book=book,
+        cause=(
+            "config"
+            if isinstance(e, GrokGateMisconfigured)
+            else "funding" if funding else "connectivity"
+        ),
+    )
 
 
 def _merge_ready(s3, book: str, plan: "_ChunkPlan") -> str:
     from src.ingestion import ocr_promote
 
-    prefix = f"ocr-output/{book}/"
     if not plan.keys:
         # OCR produced no markdown at all — do NOT silently drop. Off-ramp to
         # needs-review (e.g. a photo/map sent to OCR, a blank scan, or a job that
@@ -390,11 +445,13 @@ def _hand_to_crosscheck(s3, book: str, manifest, raw: str) -> str:
     the claim records which task is live, so only THAT task's stop event is acted on."""
     from src.ingestion import ocr_chunk_manifest as cm
 
-    logger.info(
-        "OBSERV ocr_merge.crosscheck book=%s submission=%s validation_url=%s",
-        book,
-        manifest.submission,
-        manifest.validation_url,
+    observe(
+        "ocr_merge",
+        "crosscheck",
+        status="ok",
+        book=book,
+        submission=manifest.submission,
+        validation_url=manifest.validation_url,
     )
     task = _launch_crosscheck(book, manifest.submission)
     if task:
@@ -413,8 +470,10 @@ def _publish(s3, book: str, plan: "_ChunkPlan", parts: list) -> str:
     manifest = plan.manifest
     # Narrative track: normalize to English before promote-to-parse. Chandra emits
     # physical-page separators, so detect/translate PER PAGE (a scanned roll can
-    # mix languages). Fail-safe: English/disabled/error -> unchanged. (The OOB
-    # fork above translates in phase0_ingest, so it is intentionally skipped here.)
+    # mix languages). English/disabled -> unchanged. A FAILED translation RAISES: the publish
+    # aborts, nothing is written, the merge claim is released and the book is retried on the next
+    # run (foreign text is never promoted). (The OOB fork above translates in phase0_ingest, so
+    # it is intentionally skipped here.)
     from src.ingestion.translation import normalize_markdown_to_english
 
     keys = ocr_promote.promote(
@@ -553,12 +612,13 @@ def _recover_crosscheck(s3, book: str, submission: str, detail: dict) -> dict:
 def _relaunch(s3, book: str, submission: str, retry: int, summary: str) -> dict:
     from src.ingestion import ocr_chunk_manifest as cm
 
-    logger.warning(
-        "OBSERV ocr_merge.crosscheck_retry status=warn book=%s retry=%d %s — relaunching with %s MiB",
-        book,
-        retry,
-        summary,
-        CROSSCHECK_RETRY_MEMORY,
+    observe_warn(
+        "ocr_merge",
+        "crosscheck_retry",
+        book=book,
+        retry=retry,
+        summary=summary,
+        note=f"relaunching with {CROSSCHECK_RETRY_MEMORY} MiB",
     )
     task = _launch_crosscheck(book, submission, CROSSCHECK_RETRY_MEMORY)
     if task:

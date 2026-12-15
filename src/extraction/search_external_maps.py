@@ -9,11 +9,14 @@ Automated workflow:
 
 import json
 import logging
-from pathlib import Path
-from typing import Optional, Dict, Any, List
 import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-from src.grok_client import GrokClient
+from src.grok_client import BatchModeCollecting, GrokClient
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.observe import observe_warn_counted
+from src.utils.url_hygiene import HOST_BLOCKED, HOST_OK, HOST_TRANSIENT, fetch_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +25,7 @@ RATE_LIMIT_DELAY = 2.0
 # Image validation timeout
 IMAGE_VALIDATION_TIMEOUT = 5.0
 # User-Agent to avoid bot detection
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+USER_AGENT = BROWSER_USER_AGENT
 
 
 def _validate_map_data(map_data: Dict[str, Any]) -> bool:
@@ -77,9 +80,77 @@ def _check_duplicate(output_dir: Path, external_source_url: str) -> bool:
                 existing = json.load(f)
             if existing.get("external_source_url") == external_source_url:
                 return True
-        except Exception:  # nosec B112
+        except Exception as e:  # nosec B112
+            _step_failed(
+                "duplicate_check",
+                e,
+                "an existing map record could not be read during the duplicate check, so a "
+                "duplicate may be created; fix or remove the unreadable file in the output "
+                "directory",
+            )
             continue  # Skip invalid files
     return False
+
+
+class VerificationUnavailable(Exception):
+    """Grok (vision / licence) or the terms page could not answer: the verdict is UNKNOWN, neither
+    approved nor rejected. The candidate is skipped this run and its place is NOT marked searched
+    (owner: "deferred yes, dropped never"), so the next run asks again. ``stage`` names the step.
+    """
+
+    def __init__(self, stage: str, reason: str):
+        super().__init__(f"{stage}: {reason}")
+        self.stage = stage
+        self.reason = reason
+
+
+_GATE_OK, _GATE_BLOCKED, _GATE_TRANSIENT = HOST_OK, HOST_BLOCKED, HOST_TRANSIENT
+
+
+def _host_gate(url: str) -> str:
+    """Why ``safe_get`` would refuse ``url`` before any request (``blocked`` / ``transient`` /
+    ``ok``): the shared ``url_hygiene.fetch_refusal`` check. ``safe_get`` itself returns None for
+    all of these and for a network failure alike."""
+    return fetch_refusal(url)
+
+
+def fetch_or_unknown(url: str, *, timeout: int, headers: dict, stage: str):
+    """GET an untrusted page and classify the outcome. Returns the 200 response, or ``None`` for a
+    PERMANENT answer (a refused / blocked host, a 4xx such as 403/404, a redirect): a real
+    "unreadable", not a failure. Raises ``VerificationUnavailable`` for a TRANSIENT failure only
+    (timeout / connection error, 429, 5xx), so a permanently dead page never leaves its place
+    unmarked and re-searched at Grok cost every run."""
+    from src.utils import url_hygiene
+
+    gate = _host_gate(url)
+    if gate == _GATE_BLOCKED:
+        return None
+    if gate == _GATE_TRANSIENT:
+        raise VerificationUnavailable(stage, "DNS temporarily unavailable")
+    try:
+        resp = url_hygiene.safe_get(url, timeout=timeout, headers=headers)
+    except Exception as e:  # noqa: BLE001 - safe_get never raises; defensive
+        raise VerificationUnavailable(stage, f"fetch {type(e).__name__}") from e
+    if resp is None:  # host passed the gate, so the request itself failed
+        raise VerificationUnavailable(
+            stage, "fetch failed (timeout / connection error)"
+        )
+    code = resp.status_code
+    if code == 429 or code >= 500:
+        raise VerificationUnavailable(stage, f"fetch status {code}")
+    return resp if code == 200 else None
+
+
+def _step_failed(op: str, error: BaseException, note: str) -> None:
+    """One external-map search step failed (counted per op and error type, not one line per map)."""
+    observe_warn_counted(
+        "external_maps",
+        "step_failed",
+        key=(op, type(error).__name__),
+        note=note,
+        op=op,
+        err=type(error).__name__,
+    )
 
 
 def _validate_image_url(url: Optional[str]) -> bool:
@@ -121,7 +192,12 @@ def _validate_image_url(url: Optional[str]) -> bool:
         return False
 
     except Exception as e:
-        logger.debug(f"Image validation failed for {url}: {e}")
+        _step_failed(
+            "image_validate",
+            e,
+            "a candidate map image could not be validated and was skipped; if every search "
+            "fails, check the network path to the map hosts",
+        )
         return False
 
 
@@ -156,7 +232,12 @@ def _extract_loc_image_url(catalog_url: str) -> Optional[str]:
         return None
 
     except Exception as e:
-        logger.debug(f"Failed to extract LOC image URL from {catalog_url}: {e}")
+        _step_failed(
+            "loc_image",
+            e,
+            "the LOC catalog page could not be read for its image and the map was skipped; "
+            "check loc.gov reachability if this repeats",
+        )
         return None
 
 
@@ -309,27 +390,29 @@ def _extract_map_images(
     try:
         parser.feed(html_content)
     except Exception as e:
-        logger.debug(f"HTML parsing error: {e}")
+        _step_failed(
+            "html_parse",
+            e,
+            "a map page could not be parsed and its images were skipped; this is a code or "
+            "markup problem if it repeats",
+        )
 
     return parser.images
 
 
 def _download_page(map_url: str, page_timeout: int) -> Optional[str]:
-    """Download page content. Returns HTML or None if failed."""
-    try:
-        from src.utils.url_hygiene import fetch_text_safe
-
-        text, status = fetch_text_safe(
-            map_url, timeout=page_timeout, headers={"User-Agent": USER_AGENT}
-        )
-        if text is None:
-            if status not in (None, 200):
-                logger.info(f"   ⚠ URL returned {status}")
-            return None
-        return text
-    except Exception as e:
-        logger.warning(f"   ⚠ Page download failed: {e}")
+    """Download page content. Returns HTML, or None for a permanent answer (blocked host, 4xx).
+    Raises ``VerificationUnavailable`` on a transient failure (timeout, 429, 5xx)."""
+    resp = fetch_or_unknown(
+        map_url,
+        timeout=page_timeout,
+        headers={"User-Agent": USER_AGENT},
+        stage="page",
+    )
+    if resp is None:
+        logger.info("   ⚠ page not readable (blocked host or permanent 4xx)")
         return None
+    return resp.text
 
 
 def _check_page_for_maps(map_title: str, map_description: str) -> bool:
@@ -386,10 +469,12 @@ def _verify_single_image(
     map_title: str,
     grok_client: GrokClient,
     image_timeout: int,
-) -> Optional[tuple[bool, bool, str, Optional[dict]]]:
-    """Verify a single image with Grok vision. Returns (is_relevant, is_government, approved_url) for
-    an approved image, or None. approved_url is the SSRF-cleaned url so the caller downloads exactly
-    the image vision approved (not a re-extracted map_images[0])."""
+) -> Optional[tuple[bool, bool, str, Optional[dict], Optional[str]]]:
+    """Verify a single image with Grok vision. Returns (is_relevant, is_government, approved_url,
+    depicted, request_id) for an approved image, or None. approved_url is the SSRF-cleaned url so the
+    caller downloads exactly the image vision approved (not a re-extracted map_images[0]);
+    request_id is the RequestID the vision request was asked and checked with (provenance).
+    """
     img_url = img["url"]
     alt_text = img.get("alt", "")
     caption = img.get("caption", "")
@@ -398,9 +483,14 @@ def _verify_single_image(
     # downloads it. Require a clean http(s) URL whose host resolves to ONLY public IPs before fetch.
     cleaned = _ssrf_safe_image_url(img_url)
     if not cleaned:
-        logger.info(
-            "   ⚠ OBSERV maps.image_skipped reason=ssrf_unsafe_url url=%s",
-            img_url[:120],
+        observe_warn_counted(
+            "maps",
+            "image_skipped",
+            key=("ssrf_unsafe_url",),
+            reason="ssrf_unsafe_url",
+            url=img_url[:120],
+            note="a scraped image URL was refused (not a public http(s) host); no action unless "
+            "a legitimate map source keeps being refused, then check its image URLs",
         )
         return None
     img_url = cleaned
@@ -418,25 +508,29 @@ def _verify_single_image(
         image_timeout=image_timeout,
     )
 
-    if isinstance(result, dict):
-        is_relevant = result.get("is_relevant", False)
-        is_government = result.get("is_government_map", False)
-        reason = result.get("reason", "No reason provided")
-        depicted = result.get("depicted") if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        raise VerificationUnavailable(
+            "vision", f"unusable answer ({type(result).__name__})"
+        )
+    is_relevant = result.get("is_relevant", False)
+    is_government = result.get("is_government_map", False)
+    reason = result.get("reason", "No reason provided")
+    depicted = result.get("depicted")
 
-        if is_relevant:
-            if is_government:
-                logger.info(f"   ✓ Government map confirmed: {reason}")
-            else:
-                logger.info(f"   ✓ Grok confirmed: {reason}")
-            return True, is_government, img_url, depicted
-        else:
-            logger.info(f"   ⚠ Grok rejected: {reason}")
+    if not is_relevant:
+        logger.info(f"   ⚠ Grok rejected: {reason}")
+        return None
+    if is_government:
+        logger.info(f"   ✓ Government map confirmed: {reason}")
+    else:
+        logger.info(f"   ✓ Grok confirmed: {reason}")
+    from src.extraction.map_depicted import request_id_for
 
-    return None
+    rid = request_id_for(grok_client, prompt, img_url, "external_maps_verification")
+    return True, is_government, img_url, depicted, rid
 
 
-def _verify_map_relevance(
+def _verify_map_relevance_once(
     map_url: str,
     map_title: str,
     map_description: str,
@@ -446,7 +540,7 @@ def _verify_map_relevance(
     grok_client: GrokClient,
     page_timeout: int = 10,
     image_timeout: int = 30,
-) -> tuple[bool, bool, Optional[str], Optional[dict]]:
+) -> tuple[bool, bool, Optional[str], Optional[dict], Optional[str]]:
     """Download page, extract map images, and verify with Grok using vision.
 
     Args:
@@ -460,15 +554,19 @@ def _verify_map_relevance(
         page_timeout: Timeout for page download
         image_timeout: Timeout for image download
 
-    Returns: (is_relevant, is_government_map, approved_image_url, depicted) — relevance, whether a
-    government document, the SSRF-cleaned approved image URL, and the vision `depicted` extraction
-    (or None). depicted is populated only for an approved map with a `depicted` block.
+    Returns: (is_relevant, is_government_map, approved_image_url, depicted, request_id) — relevance,
+    whether a government document, the SSRF-cleaned approved image URL, the vision `depicted`
+    extraction (or None; populated only for an approved map with a `depicted` block) and the
+    approving request's RequestID (or None).
+
+    Raises ``VerificationUnavailable`` when Grok / the check ERRORED: that is no verdict (a real
+    "not a relevant map" answer returns ``is_relevant`` False).
     """
     try:
         # Download page
         html_content = _download_page(map_url, page_timeout)
         if not html_content:
-            return False, False, None, None
+            return False, False, None, None, None
 
         # Check for map keywords
         page_has_map_keyword = _check_page_for_maps(map_title, map_description)
@@ -479,8 +577,8 @@ def _verify_map_relevance(
         )
 
         if not map_images:
-            logger.info(f"   ⚠ No map images found in HTML")
-            return False, False, None, None
+            logger.info("   ⚠ No map images found in HTML")
+            return False, False, None, None, None
 
         logger.info(f"   Found {len(map_images)} potential map image(s)")
 
@@ -499,8 +597,49 @@ def _verify_map_relevance(
                 return result
 
         logger.info(f"   ⚠ No relevant maps found in {len(map_images)} image(s)")
-        return False, False, None, None
+        return False, False, None, None, None
 
+    except BatchModeCollecting:
+        raise  # queued for the batch, not a rejection
+    except VerificationUnavailable:
+        raise
     except Exception as e:
-        logger.warning(f"   ⚠ Verification failed: {e}")
-        return False, False, None, None
+        # an error is not a rejection: the caller skips the candidate and retries the place
+        raise VerificationUnavailable("vision", f"{type(e).__name__}: {e}") from e
+
+
+_MAP_VERIFY_KIND = "map_verify"
+_NOT_RELEVANT = (False, False, None, None, None)
+
+
+def _map_attempt_key(map_url: str) -> str:
+    """The held-item key of a candidate: its scrubbed URL. Never a host key: an outage of a host
+    (loc.gov, wikimedia) fails every page on it and must not hold every map there."""
+    from src.utils.url_hygiene import clean_url, redact_url
+
+    return f"url:{clean_url(map_url) or redact_url(map_url)}"
+
+
+def _verify_map_relevance(map_url: str, *args: Any, **kwargs: Any) -> tuple:
+    """``_verify_map_relevance_once`` with the bounded-retry rule: a URL whose verification stayed
+    UNKNOWN (``VerificationUnavailable``, at any stage) for ``item_attempts.max_failed_runs`` runs
+    is held for review and treated as REJECTED for this place (the place gets marked searched, no
+    more page / vision calls) until a person releases it or ``item_attempts.hold_days`` pass. A
+    whole-service outage is a Grok stop (BaseException) and is never counted."""
+    from src.utils import item_attempts
+
+    key = _map_attempt_key(map_url)
+    if item_attempts.is_held(_MAP_VERIFY_KIND, key):
+        logger.info("   ⚠ %s is held for review: treated as rejected", key[:80])
+        return _NOT_RELEVANT
+    try:
+        result = _verify_map_relevance_once(map_url, *args, **kwargs)
+    except VerificationUnavailable as e:
+        item_attempts.record_failure(
+            _MAP_VERIFY_KIND, key, str(e), details={"stage": e.stage}
+        )
+        if item_attempts.is_held(_MAP_VERIFY_KIND, key):
+            return _NOT_RELEVANT
+        raise
+    item_attempts.record_success(_MAP_VERIFY_KIND, key)
+    return result

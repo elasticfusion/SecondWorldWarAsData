@@ -64,8 +64,13 @@ class TestUpdateEventRefs:
         content_dir.mkdir(parents=True)
         event = {
             "Event": {
-                "EventID": "EV1",
-                "Sub-events": [{"Sub-eventID": "SE1", "people": ["OLD_ID", "OTHER"]}],
+                "EventID": "01HX7YZABCDEFGHJKMNPQRSTV3",
+                "Sub-events": [
+                    {
+                        "Sub-eventID": "01HX7YZABCDEFGHJKMNPQRSTV4",
+                        "people": ["OLD_ID", "OTHER"],
+                    }
+                ],
             }
         }
         (content_dir / "ch01-event.json").write_text(

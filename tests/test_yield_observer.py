@@ -48,7 +48,7 @@ def test_count_nonempty_real_paragraphs():
 
 
 def test_observe_yield_warns_on_starvation(caplog):
-    with caplog.at_level(logging.WARNING, logger=Y.__name__):
+    with caplog.at_level(logging.WARNING, logger="src.utils.observe"):
         v = Y.observe_yield(
             "equipment", "E1", sub_events=6, fulltext_nonempty=0, produced=0
         )
@@ -59,7 +59,7 @@ def test_observe_yield_warns_on_starvation(caplog):
 
 
 def test_observe_yield_warns_on_regression(caplog):
-    with caplog.at_level(logging.WARNING, logger=Y.__name__):
+    with caplog.at_level(logging.WARNING, logger="src.utils.observe"):
         v = Y.observe_yield(
             "places", "E1", sub_events=6, fulltext_nonempty=6, produced=0
         )
@@ -68,7 +68,7 @@ def test_observe_yield_warns_on_regression(caplog):
 
 
 def test_observe_yield_info_on_ok(caplog):
-    with caplog.at_level(logging.INFO, logger=Y.__name__):
+    with caplog.at_level(logging.INFO, logger="src.utils.observe"):
         v = Y.observe_yield(
             "places", "E1", sub_events=6, fulltext_nonempty=6, produced=7
         )

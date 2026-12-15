@@ -22,15 +22,14 @@ def test_noaa_enrich_routes_through_write_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(N, "fetch_noaa_weather", lambda *a, **k: {"temp": -5})
     calls = {}
 
-    def _guard(f, data, entity=None):
-        calls["entity"] = entity
+    def _guard(f, before, after, scope):
+        calls["after"] = after
         return True
 
-    monkeypatch.setattr("src.utils.file_lock.write_json_with_lock", _guard)
+    monkeypatch.setattr(N, "persist_delta", _guard)
     assert N._enrich_weather_file(wf, "token") is True
-    assert (
-        calls["entity"] == "weather"
-    )  # routed through the guard with the right entity
+    # routed through the locked delta writer (and so the guard), carrying the observation
+    assert calls["after"]["noaa_observed"] == {"temp": -5}
 
 
 def test_noaa_enrich_blocked_write_returns_false(tmp_path, monkeypatch):
@@ -41,9 +40,7 @@ def test_noaa_enrich_blocked_write_returns_false(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(N, "find_nearest_station", lambda *a, **k: {"id": "ST1"})
     monkeypatch.setattr(N, "fetch_noaa_weather", lambda *a, **k: {"temp": -5})
-    monkeypatch.setattr(
-        "src.utils.file_lock.write_json_with_lock", lambda f, d, entity=None: False
-    )
+    monkeypatch.setattr(N, "persist_delta", lambda f, before, after, scope: False)
     assert (
         N._enrich_weather_file(tmp_path / "w.json", "token") is False
     )  # blocked -> not enriched

@@ -4,7 +4,6 @@ the trigger's sameness check had failed on every call, and the "cheap" lookups r
 """
 
 import asyncio
-import io
 import json
 import os
 from pathlib import Path
@@ -118,6 +117,52 @@ def test_the_configured_models():
     with mock.patch.dict(os.environ, {"GROK_MODEL": "grok-4.5"}):
         assert G.default_model(cfg) == "grok-4.5"
     assert G.default_model({}) == G.DEFAULT_MODEL == "grok-4.3"
+
+
+def test_an_env_override_of_the_configured_model_warns_once(monkeypatch, caplog):
+    """GROK_MODEL replacing a different api.grok.model is reported once per process (a stale
+    .env asked a retired model, 2026-11-17); the override itself still applies."""
+    monkeypatch.setattr(G, "_override_reported", set())
+    monkeypatch.setenv("GROK_MODEL", "grok-4.20-0309-reasoning")
+    cfg = {"api": {"grok": {"model": "grok-4.3"}}}
+    with caplog.at_level("WARNING"):
+        assert G.default_model(cfg) == "grok-4.20-0309-reasoning"
+        G.default_model(cfg)
+    lines = [
+        r.getMessage() for r in caplog.records if "model_env_override" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    assert "env_model=grok-4.20-0309-reasoning" in lines[0]
+    assert "config_model=grok-4.3" in lines[0]
+    assert "status=warn" in lines[0]
+
+
+def test_an_env_model_equal_to_the_config_is_silent(monkeypatch, caplog):
+    monkeypatch.setattr(G, "_override_reported", set())
+    monkeypatch.setenv("GROK_MODEL", "grok-4.3")
+    with caplog.at_level("WARNING"):
+        assert G.default_model({"api": {"grok": {"model": "grok-4.3"}}}) == "grok-4.3"
+    assert not [r for r in caplog.records if "model_env_override" in r.getMessage()]
+
+
+def test_no_env_model_is_silent(monkeypatch, caplog):
+    monkeypatch.setattr(G, "_override_reported", set())
+    monkeypatch.delenv("GROK_MODEL", raising=False)
+    with caplog.at_level("WARNING"):
+        assert G.default_model({"api": {"grok": {"model": "grok-4.3"}}}) == "grok-4.3"
+    assert not [r for r in caplog.records if "model_env_override" in r.getMessage()]
+
+
+def test_the_env_example_does_not_pin_a_model():
+    """config.yaml is the one place the model is set: the template must not set GROK_MODEL."""
+    from pathlib import Path
+
+    lines = (
+        (Path(__file__).resolve().parents[1] / ".env.example")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert not [line for line in lines if line.strip().startswith("GROK_MODEL=")]
 
 
 def test_the_shipped_config_names_no_retired_model():
@@ -329,20 +374,14 @@ def test_the_phase_preflight_stops_when_the_default_itself_is_redirected(monkeyp
 
 
 def test_the_trigger_sameness_check_stops_on_a_missing_model():
-    import urllib.error
-
     import lambda_handlers.trigger_handler as th
 
-    err = urllib.error.HTTPError(
-        "u",
-        404,
-        "nf",
-        {},
-        io.BytesIO(b'{"error":"The model grok-2-latest does not exist"}'),
+    gone = SimpleNamespace(
+        status_code=404, text='{"error":"The model grok-2-latest does not exist"}'
     )
-    with mock.patch("urllib.request.urlopen", side_effect=err):
+    with mock.patch("requests.post", return_value=gone):
         with pytest.raises(G.GrokModelUnavailable):
-            th._sameness_call(SimpleNamespace(), "grok-2-latest")
+            th._sameness_call("k", "grok-2-latest", [{"role": "user", "content": "x"}])
 
 
 def test_the_trigger_holds_an_upload_when_its_sameness_model_is_gone(monkeypatch):

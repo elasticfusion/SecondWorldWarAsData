@@ -239,7 +239,7 @@ if __name__ == "__main__":
 
 
 def _check_entity_id_uniqueness() -> int:
-    """Check all entity primary IDs and MentionIDs for uniqueness."""
+    """Check all entity primary IDs for uniqueness, and each file for repeated mentions."""
     from collections import defaultdict
 
     CHECKS = [
@@ -286,7 +286,10 @@ def _check_entity_id_uniqueness() -> int:
             print(f"    {dirname}/{id_field}: {len(dupes)} duplicates")
             total_dupes += len(dupes)
 
-    # Check MentionID uniqueness (within each file)
+    # Check mention uniqueness (within each file): a mention has no id, its identity is where it
+    # is and what it says (entity_records.mention_identity)
+    from src.utils.entity_records import mention_identity
+
     mention_dupes = 0
     entity_dirs = [
         "people",
@@ -308,20 +311,16 @@ def _check_entity_id_uniqueness() -> int:
                 continue
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
-                mentions = data.get("event_mentions", [])
-                seen = set()
-                for m in mentions:
-                    mid = m.get("MentionID")
-                    if mid and mid in seen:
-                        mention_dupes += 1
-                        break  # count file once
-                    if mid:
-                        seen.add(mid)
+                mentions = [
+                    m for m in data.get("event_mentions", []) if isinstance(m, dict)
+                ]
+                if len({mention_identity(m) for m in mentions}) < len(mentions):
+                    mention_dupes += 1  # count file once
             except Exception:
                 continue
 
     if mention_dupes:
-        print(f"    MentionID: {mention_dupes} files with within-file duplicates")
+        print(f"    event_mentions: {mention_dupes} files with within-file duplicates")
         total_dupes += mention_dupes
 
     return total_dupes

@@ -16,12 +16,22 @@ import os
 
 import boto3
 
+from src.utils.record_lock import condition_failed
+from src.utils.aws_clients import (
+    cache_table_name,
+    data_bucket,
+    get_aws_region,
+    get_dynamo_table,
+    get_s3,
+)
+from src.utils.observe import observe
+
 logger = logging.getLogger()
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 ENV_NAME = os.getenv("ENV_NAME", "dev")
-REGION = os.getenv("AWS_REGION", "us-east-1")
-CACHE_TABLE = os.getenv("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
+REGION = get_aws_region()
+CACHE_TABLE = cache_table_name()
 
 # Fargate on-demand vCPU quota code (§5.1). Soft, raisable.
 _FARGATE_VCPU_QUOTA = "L-3032A538"
@@ -45,7 +55,7 @@ _PHASE_TASK_DEF = {
 
 
 def _table():
-    return boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+    return get_dynamo_table(CACHE_TABLE, region=REGION)
 
 
 def _claim_doc(table, cache_key: str, current_status: str) -> bool:
@@ -67,7 +77,9 @@ def _claim_doc(table, cache_key: str, current_status: str) -> bool:
             },
         )
         return True
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
         return False
 
 
@@ -134,15 +146,72 @@ def enumerate_pending(_event, _context):
     if _expected is not None and len(candidates) > LARGE_RUN_CEILING:
         _notify_large_dispatch(len(candidates))
 
+    candidates = _hold_grok_work_if_credit_low(table, candidates)
+
     # Scope approved — claim ONLY from the guarded snapshot, atomically
     # (status -> running). A doc a concurrent drain already claimed fails the
     # conditional and is skipped (no double-dispatch); the dispatched set is a
     # SUBSET of the approved snapshot, never a superset.
     items = _claim_from_snapshot(table, candidates)
+    if any(i["phase"] == "phase1" for i in items):
+        # Phase 1 starts a new dedup review (src/dedup: the task may not reset it itself)
+        from src.dedup import reset_review_status
+
+        reset_review_status(
+            get_s3(region=REGION),
+            data_bucket(),
+            "dispatcher",
+        )
     # FIFO by doc_id (arrival/enumeration order); stable + predictable (§8).
     items.sort(key=lambda x: x["doc_id"])
     logger.info("enumerate_pending: %d dispatchable docs", len(items))
     return {"count": len(items), "items": items}
+
+
+_GROK_PHASES = ("phase2", "phase3")
+
+
+def _hold_grok_work_if_credit_low(table, candidates: list) -> list:
+    """Task 1.1e (owner 2026-11-18): while xAI credit is under the floor, do not dispatch Phase
+    2/3 docs - their tasks would start only to stop at the preflight. They are left READY and
+    unclaimed (never dropped), so a later drain takes them once credit is back; Phase 1 docs
+    still go. Unreadable balance or any gate error: dispatch (the task's preflight decides).
+    """
+    grok: list = []
+    rest: list = []
+    for c in candidates:
+        (grok if c.get("next_phase", "phase1") in _GROK_PHASES else rest).append(c)
+    if not grok:
+        return candidates
+    try:
+        from src.utils import credit_hold
+        from src.utils.config import load_config
+
+        allowed, usd, floor = credit_hold.launch_allowed(
+            table, credit_hold.lambda_client(), load_config() or {}
+        )
+        if allowed or usd is None:
+            return candidates
+        credit_hold.alert_held(table, usd, floor, f"dispatcher: {len(grok)} doc(s)")
+    except Exception as e:  # noqa: BLE001 - the gate only saves cost
+        observe(
+            "credit",
+            "dispatch_gate_failed",
+            status="warn",
+            err=type(e).__name__,
+            note="dispatching anyway; the tasks' own preflight decides",
+        )
+        return candidates
+    observe(
+        "credit",
+        "dispatch_held",
+        status="ok",
+        docs=len(grok),
+        usd=round(usd, 2),
+        floor=round(floor, 2),
+        note="left READY",
+    )
+    return rest
 
 
 def _scan_ready_candidates(table) -> list:

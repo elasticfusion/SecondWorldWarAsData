@@ -10,12 +10,17 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils.aws_clients import cache_table_name  # noqa: E402
+from src.utils.config import get_aws_region  # noqa: E402
+
 
 def get_metrics_from_dynamodb(table_name: str, region: str) -> list:
     """Fetch all metrics from DynamoDB."""
-    import boto3
+    from src.utils.aws_clients import get_dynamo_table
 
-    table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+    table = get_dynamo_table(table_name, region=region)
     items = []
     scan_kwargs = {
         "FilterExpression": "begins_with(cache_key, :prefix)",
@@ -120,8 +125,8 @@ def format_metrics(metrics: list) -> str:
 
 def handler(event, _context):
     """Lambda handler — returns metrics as JSON or HTML."""
-    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
-    table = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
+    region = get_aws_region()
+    table = cache_table_name()
 
     metrics = get_metrics_from_dynamodb(table, region)
 
@@ -151,8 +156,8 @@ def main():
     parser.add_argument(
         "--source", choices=["local", "dynamodb", "auto"], default="auto"
     )
-    parser.add_argument("--region", default="us-east-1")
-    parser.add_argument("--table", default="dev-wwii-api-cache")
+    parser.add_argument("--region", default=get_aws_region())
+    parser.add_argument("--table", default=cache_table_name())
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     args = parser.parse_args()
 

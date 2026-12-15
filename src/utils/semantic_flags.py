@@ -61,7 +61,18 @@ def _load_date_window_from_config(start, end) -> tuple:
 
         cfg = load_config() or {}
         return _window_from_cfg(cfg, start, end)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "semantic_flags",
+            "date_window_config_unreadable",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            note="the config could not be read, so the DEFAULT date window "
+            f"{_DEFAULT_DATE_WINDOW_START}..{_DEFAULT_DATE_WINDOW_END} is used (a configured "
+            "processing.date_window is ignored); fix config.yaml or set DATE_WINDOW_START/END",
+        )
         return (
             start or _DEFAULT_DATE_WINDOW_START,
             end or _DEFAULT_DATE_WINDOW_END,
@@ -172,7 +183,8 @@ def _citation_identified(record: Dict[str, Any]) -> bool:
         has_archive
         or has_url
         or bool(sm.get("canonical_title"))
-        or record.get("search_status") == "reference_identified"
+        # pending: copies were found and wait in the URL-review queue (Group 3)
+        or record.get("search_status") in ("reference_identified", "pending")
     )
 
 
@@ -224,17 +236,40 @@ _OWNED_FLAGS = {
 }
 
 
-def flags_for(entity: str, record: Dict[str, Any]) -> List[str]:
-    """Pure: return the semantic quality-flag codes for a record (no mutation). Unknown entities
-    and any internal error yield no flags (fail-safe — must never affect a write)."""
+def _flag_failed(step: str, entity: str, exc: Exception) -> None:
+    """A semantic-flag step failed (the write is unaffected): the record goes unflagged. One
+    counted warning per step, entity and error type."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "semantic_flags",
+        "flag_failed",
+        key=(step, entity, type(exc).__name__),
+        step=step,
+        entity=entity,
+        reason=type(exc).__name__,
+        note="records of this entity are written without semantic quality flags; this is a "
+        "code defect in src/utils/semantic_flags.py, fix it and re-run the step",
+    )
+
+
+def _flags_or_none(entity: str, record: Dict[str, Any]) -> Optional[List[str]]:
+    """The flag codes of a record, or None when the check itself FAILED (alerted): "no flags" and
+    "could not tell" differ, and only the first may clear a flag."""
     try:
         validator = _VALIDATORS.get(entity)
         if validator is None or not isinstance(record, dict):
             return []
         return validator(record)
     except Exception as e:  # noqa: BLE001
-        logger.debug("semantic flag check skipped for %s: %s", entity, e)
-        return []
+        _flag_failed("check", entity, e)
+        return None
+
+
+def flags_for(entity: str, record: Dict[str, Any]) -> List[str]:
+    """Pure: return the semantic quality-flag codes for a record (no mutation). Unknown entities
+    and any internal error yield no flags (fail-safe — must never affect a write)."""
+    return _flags_or_none(entity, record) or []
 
 
 def annotate(entity: str, record: Dict[str, Any]) -> Dict[str, Any]:
@@ -246,7 +281,11 @@ def annotate(entity: str, record: Dict[str, Any]) -> Dict[str, Any]:
     preserved. Fail-safe + non-mutating of content: never raises, never touches content fields.
     """
     try:
-        current = flags_for(entity, record)
+        current = _flags_or_none(entity, record)
+        if current is None:
+            return (
+                record  # the check failed: flags set earlier are NOT cleared on a guess
+            )
         existing = record.get(QUALITY_FLAGS_FIELD) or []
         if not isinstance(existing, list):
             existing = []
@@ -260,5 +299,5 @@ def annotate(entity: str, record: Dict[str, Any]) -> Dict[str, Any]:
             # All owned flags cleared and nothing else remains -> drop the empty field.
             del record[QUALITY_FLAGS_FIELD]
     except Exception as e:  # noqa: BLE001
-        logger.debug("semantic flag annotate skipped for %s: %s", entity, e)
+        _flag_failed("annotate", entity, e)
     return record

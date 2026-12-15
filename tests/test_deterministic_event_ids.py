@@ -16,7 +16,9 @@ def test_event_id_is_deterministic_and_valid():
 
 
 def test_event_id_normalizes_trivial_reformatting():
-    assert event_id("The Ardennes", "COBRA") == event_id("the  ardennes", "cobra!")
+    # the book is its exact slug (immutable); the chapter and section are normalised
+    assert event_id("Ardennes", "COBRA") == event_id("Ardennes", "  cobra!")
+    assert event_id("Ardennes", "C") != event_id("ardennes", "C")
 
 
 def test_event_id_distinct_per_section():
@@ -145,3 +147,16 @@ def test_apply_deterministic_ids_idempotent_across_reruns():
         r1["Event"]["Sub-events"][0]["Sub-eventID"]
         == r2["Event"]["Sub-events"][0]["Sub-eventID"]
     )
+
+
+def test_image_id_is_a_deterministic_valid_ulid_per_section_and_url():
+    import re
+
+    from src.utils.deterministic_ids import image_id
+
+    a = image_id("S1", "http://x/a.png")
+    assert re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}", a)
+    assert a == image_id("S1", "http://x/a.png")
+    assert a != image_id("S2", "http://x/a.png")
+    assert a != image_id("S1", "http://x/b.png")
+    assert image_id(None, "u") == image_id("", "u")

@@ -297,7 +297,7 @@ def test_resolve_status_reports_transient_and_does_not_cache(monkeypatch):
     cached = []
     monkeypatch.setattr(sc, "get_cached", lambda s, q: None)
     monkeypatch.setattr(sc, "cache_result", lambda *a: cached.append(a))
-    monkeypatch.setattr(G, "_scrape_grokipedia_url", lambda n, t: sc.TRANSIENT)
+    monkeypatch.setattr(G, "_scrape_grokipedia_url", lambda n, t, **kw: sc.TRANSIENT)
     assert G.resolve_grokipedia_url_status("M1 Garand") == (None, True)
     assert G.resolve_grokipedia_url("M1 Garand") is None
     assert cached == []

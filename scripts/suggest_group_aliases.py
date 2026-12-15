@@ -13,7 +13,10 @@ from typing import Dict, List, Set
 
 import yaml
 
-from src.grok_client import GrokClient
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.grok_client import GrokClient  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

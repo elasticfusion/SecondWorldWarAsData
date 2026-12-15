@@ -15,23 +15,23 @@ def test_same_invalid_ulid_gets_same_replacement_across_nesting():
     data = {
         "MentionID": "bad-id-XYZ",
         "children": [
-            {"ref_id": "bad-id-XYZ"},
-            {"ref_id": "bad-id-XYZ"},
+            {"MentionID": "bad-id-XYZ"},
+            {"MentionID": "bad-id-XYZ"},
         ],
-        "PersonID": "another-bad-id",
+        "DateMentionID": "another-bad-id",
     }
     out = _fix_invalid_ulids(data)
 
     # All occurrences of the SAME invalid value collapse to one replacement.
     replaced = {
         out["MentionID"],
-        out["children"][0]["ref_id"],
-        out["children"][1]["ref_id"],
+        out["children"][0]["MentionID"],
+        out["children"][1]["MentionID"],
     }
     assert len(replaced) == 1, f"expected one consistent replacement, got {replaced}"
 
     # A DIFFERENT invalid value gets its own distinct replacement.
-    assert out["PersonID"] != out["MentionID"]
+    assert out["DateMentionID"] != out["MentionID"]
 
     # Input is not mutated.
     assert data["MentionID"] == "bad-id-XYZ"

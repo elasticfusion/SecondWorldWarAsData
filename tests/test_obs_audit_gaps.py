@@ -127,15 +127,34 @@ def test_retrieve_only_failure_uses_safe_sync_and_still_audits(monkeypatch):
     """
     import inspect
 
-    src = inspect.getsource(ecs_entrypoint.run_retrieve_only)
-    i_safe = src.index("_final_sync_failed_phase(phase_script)")
-    i_audit = src.index("_audit_failed_phase2(phase_script, result.returncode)")
-    i_status = src.index('update_job_status(batch_id, "failed")')
-    assert i_safe < i_audit < i_status
-    run_src = inspect.getsource(ecs_entrypoint.run_phase)
-    assert run_src.index("_final_sync_failed_phase(phase_script)") < run_src.index(
-        "_audit_failed_phase2(phase_script, result.returncode)"
+    import pytest
+
+    order = []
+    monkeypatch.setattr(
+        ecs_entrypoint, "_final_sync_failed_phase", lambda p: order.append("safe_sync")
     )
+    monkeypatch.setattr(
+        ecs_entrypoint, "_final_sync", lambda p: order.append("bare_sync")
+    )
+    monkeypatch.setattr(
+        ecs_entrypoint,
+        "_audit_failed_phase2",
+        lambda p, rc: order.append(f"audit:{rc}"),
+    )
+    monkeypatch.setattr(
+        "src.utils.job_queue.update_job_status",
+        lambda b, st: order.append(f"job:{st}"),
+    )
+    with pytest.raises(SystemExit) as stop:
+        ecs_entrypoint._finish_retrieve("phase2_extract.py", "b1", 3)
+    assert stop.value.code == 3
+    assert order == ["safe_sync", "audit:3", "job:failed"]
+    # the one failure path (run_phase and a settled Phase 3 batch run share it)
+    run_src = inspect.getsource(ecs_entrypoint._fail_run)
+    assert run_src.index("_final_sync_failed_phase(phase_script)") < run_src.index(
+        "_audit_failed_phase2(phase_script, returncode)"
+    )
+    assert "_fail_run(" in inspect.getsource(ecs_entrypoint.run_phase)
 
 
 def test_final_sync_success_is_not_observed(monkeypatch):

@@ -33,9 +33,30 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 R = TypeVar("R")
 
+
 # Requests in flight per event (async: per event loop). Each holds an executor thread while it
 # waits for the rate limiter, and the default executor is shared with event extraction.
-CONCURRENCY = int(os.environ.get("SUB_EVENT_CONCURRENCY", "8"))
+def _env_concurrency(default: int = 8) -> int:
+    """SUB_EVENT_CONCURRENCY as a positive int; a bad value is said and the default used (an
+    import-time ValueError would crash every extractor that imports this module)."""
+    raw = os.environ.get("SUB_EVENT_CONCURRENCY", str(default))
+    try:
+        value = int(raw)
+        if value >= 1:
+            return value
+    except ValueError:
+        pass
+    observe_error(
+        "sub_events",
+        "bad_concurrency",
+        note=f"SUB_EVENT_CONCURRENCY={raw[:40]!r} is not a positive integer; using {default}. "
+        "Fix the environment variable",
+        escalate=False,
+    )
+    return default
+
+
+CONCURRENCY = _env_concurrency()
 
 
 def views(event_data: Dict[str, Any]) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:

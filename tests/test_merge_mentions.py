@@ -19,14 +19,24 @@ from src.utils.entity_records import (  # noqa: E402
 )
 
 
-def _m(seid, text, mid, spelling="Sub_eventID", **kw):
+def _m(seid, text, mid, spelling="Sub_eventID", eid="E1", **kw):
     return {
         "MentionID": mid,
-        "EventID": "E1",
+        "EventID": eid,
         spelling: seid,
         "original_text": text,
         **kw,
     }
+
+
+# real ids for the merges, which bring each record to the current schema first (D2-7)
+EV = "01M00000000000000000000001"
+SE1, SE2 = "01M00000000000000000000051", "01M00000000000000000000052"
+MA, MB, MC = (
+    "01M0000000000000000000000A",
+    "01M0000000000000000000000B",
+    "01M0000000000000000000000C",
+)
 
 
 # --- the rule ------------------------------------------------------------------------------------
@@ -149,19 +159,26 @@ def test_bibliography_reconcile_keeps_distinct_unnumbered_notes():
 
 
 def test_dedup_auto_merge_unions_by_the_rule(tmp_path):
+    # real ids: the merge brings both records to the current schema first (D2-7)
+    EV = "01M00000000000000000000001"
+    SE1, SE2 = "01M00000000000000000000051", "01M00000000000000000000052"
     import json
 
     from src.dedup import merge as M
 
     d = tmp_path / "places"
     d.mkdir()
-    a = {"PlaceID": "P1", "name": "Caen", "event_mentions": [_m("S1", "q1", "M1")]}
+    a = {
+        "PlaceID": "01M00000000000000000000001",
+        "name": "Caen",
+        "event_mentions": [_m(SE1, "q1", "01M0000000000000000000000A", eid=EV)],
+    }
     b = {
-        "PlaceID": "P2",
+        "PlaceID": "01M00000000000000000000002",
         "name": "caen",
         "event_mentions": [
-            _m("S1", "q1", "M2"),
-            _m("S2", "q2", "M3", paragraph_numbers=[4]),
+            _m(SE1, "q1", "01M0000000000000000000000B", eid=EV),
+            _m(SE2, "q2", "01M0000000000000000000000C", eid=EV, paragraph_numbers=[4]),
         ],
     }
     (d / "a.json").write_text(json.dumps(a))
@@ -175,13 +192,15 @@ def test_dedup_auto_merge_unions_by_the_rule(tmp_path):
         mock.patch.object(M, "_rebase_refs_for_merge"),
         mock.patch.object(M, "_backup_before_delete", return_value=True),
         mock.patch.object(M, "_notify_deletion"),
-        mock.patch.object(M, "_dynamo_merge_sync"),
     ):
         M.merge_generic(
             d, [{"filename": "a.json"}, {"filename": "b.json"}], 0, "PlaceID"
         )
     merged = json.loads((d / "a.json").read_text())
-    assert [m["MentionID"] for m in merged["event_mentions"]] == ["M1", "M3"]
+    assert [m["MentionID"] for m in merged["event_mentions"]] == [
+        "01M0000000000000000000000A",
+        "01M0000000000000000000000C",
+    ]
     assert merged["event_mentions"][1]["paragraph_numbers"] == [4]
     assert not (d / "b.json").exists()
 
@@ -212,21 +231,23 @@ def _storage(files):
 def test_the_review_ui_merge_unions_by_the_rule_and_writes_before_deleting(
     ui, monkeypatch
 ):
-    monkeypatch.setattr(ui, "_sync_entity_to_dynamo", mock.Mock())
     monkeypatch.setattr(ui, "_append_to_manifest", mock.Mock())
     monkeypatch.setattr(ui, "_rebase_event_refs_storage", mock.Mock())
     prefix = ui.ENTITY_PREFIXES["places"]
     st = _storage(
         {
             f"{prefix}/a.json": {
-                "PlaceID": "P1",
+                "PlaceID": "01M00000000000000000000001",
                 "name": "Caen",
-                "event_mentions": [_m("S1", "q1", "M1")],
+                "event_mentions": [_m(SE1, "q1", MA, eid=EV)],
             },
             f"{prefix}/b.json": {
-                "PlaceID": "P2",
+                "PlaceID": "01M00000000000000000000002",
                 "name": "caen",
-                "event_mentions": [_m("S1", "q1", "M2"), _m("S2", "q2", "M3")],
+                "event_mentions": [
+                    _m(SE1, "q1", MB, eid=EV),
+                    _m(SE2, "q2", MC, eid=EV),
+                ],
             },
         }
     )
@@ -237,7 +258,7 @@ def test_the_review_ui_merge_unions_by_the_rule_and_writes_before_deleting(
         "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
     )
     assert [c[0] for c in calls] == ["write", "delete"]
-    assert [m["MentionID"] for m in calls[0][2]["event_mentions"]] == ["M1", "M3"]
+    assert [m["MentionID"] for m in calls[0][2]["event_mentions"]] == [MA, MC]
 
 
 def test_a_failed_primary_write_deletes_nothing(ui, monkeypatch):
@@ -245,10 +266,13 @@ def test_a_failed_primary_write_deletes_nothing(ui, monkeypatch):
     prefix = ui.ENTITY_PREFIXES["places"]
     st = _storage(
         {
-            f"{prefix}/a.json": {"PlaceID": "P1", "event_mentions": []},
+            f"{prefix}/a.json": {
+                "PlaceID": "01M00000000000000000000001",
+                "event_mentions": [],
+            },
             f"{prefix}/b.json": {
-                "PlaceID": "P2",
-                "event_mentions": [_m("S2", "q", "M3")],
+                "PlaceID": "01M00000000000000000000002",
+                "event_mentions": [_m(SE2, "q", MC, eid=EV)],
             },
         }
     )

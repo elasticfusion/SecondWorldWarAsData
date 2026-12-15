@@ -18,9 +18,9 @@ SOURCES:
   * batch_job#     -> durations (completed_at - submitted_at), throughput, per-phase/book breakdown.
 
 USAGE:
-  python scripts/batch_metrics.py                 # human-readable + OBSERV line
-  python scripts/batch_metrics.py --json          # machine-readable
-  python scripts/batch_metrics.py --phase phase2  # filter duration stats to one phase
+  python scripts/utils/batch_metrics.py                 # human-readable + OBSERV line
+  python scripts/utils/batch_metrics.py --json          # machine-readable
+  python scripts/utils/batch_metrics.py --phase phase2  # filter duration stats to one phase
 
 Credentials: uses the same AWS creds the pipeline uses; Grok key from Secrets Manager
 (dev-wwii-pipeline/grok-api-key) or $GROK_API_KEY.
@@ -33,12 +33,17 @@ import json
 import logging
 import os
 import statistics
+import sys
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-logger = logging.getLogger("batch_metrics")
+# runs standalone (python scripts/utils/batch_metrics.py): src/ is importable from the repo root
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-API_BASE = "https://api.x.ai/v1"
+from src.utils.observe import observe_info  # noqa: E402
+
+logger = logging.getLogger("batch_metrics")
 
 
 # ---------------------------------------------------------------------------
@@ -50,9 +55,9 @@ def _grok_key() -> str:
         return key
     import boto3
 
-    sm = boto3.client(
-        "secretsmanager", region_name=os.getenv("AWS_REGION", "us-east-1")
-    )
+    from src.utils.config import get_aws_region
+
+    sm = boto3.client("secretsmanager", region_name=get_aws_region())
     secret_id = os.getenv("GROK_SECRET_ID", "dev-wwii-pipeline/grok-api-key")
     val = sm.get_secret_value(SecretId=secret_id)["SecretString"]
     try:
@@ -68,14 +73,20 @@ def list_batches(
     key: str, limit: int = 100, max_pages: int = 20
 ) -> List[Dict[str, Any]]:
     """Page through GET /v1/batches. Returns the raw batch objects."""
+    from src.utils.xai_host import api_root, require_https  # the one xAI host setting
+
+    root = api_root()
+    require_https(root, "the batch list")
     out: List[Dict[str, Any]] = []
     token: Optional[str] = None
     for _ in range(max_pages):
-        url = f"{API_BASE}/batches?limit={limit}"
+        url = f"{root}/batches?limit={limit}"
         if token:
             url += f"&pagination_token={token}"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310 - fixed host
+        auth = {"Authorization": f"Bearer {key}"}
+        req = urllib.request.Request(url, headers=auth)  # noqa: S310 - https only
+        answer = urllib.request.urlopen(req, timeout=30)  # noqa: S310 - https only
+        with answer as r:
             d = json.load(r)
         out.extend(d.get("batches", []))
         token = d.get("pagination_token")
@@ -129,13 +140,11 @@ def duration_stats(phase: Optional[str] = None) -> Dict[str, Any]:
     Only jobs with a completed_at > 0 contribute to durations (i.e. jobs whose completion was
     observed via the poller/retrieve path). Returns counts of how many lacked timing so the
     coverage is honest."""
-    import boto3
     from boto3.dynamodb.conditions import Attr
 
-    table_name = os.getenv("CACHE_TABLE", "dev-wwii-api-cache")
-    t = boto3.resource(
-        "dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")
-    ).Table(table_name)
+    from src.utils.aws_clients import get_dynamo_table
+
+    t = get_dynamo_table()
     items: List[Dict[str, Any]] = []
     kwargs = {"FilterExpression": Attr("cache_key").begins_with("batch_job#")}
     resp = t.scan(**kwargs)
@@ -272,17 +281,17 @@ def main() -> None:
         # One OBSERV line for log-based tracking (consistent with the pipeline's OBSERV schema).
         ds = d.get("duration_seconds", {}) if "error" not in d else {}
         r = a.get("requests", {}) if "error" not in a else {}
-        logger.info(
-            "OBSERV batch.stats n_batches=%s req_total=%s success_rate=%s "
-            "dur_avg_s=%s dur_p50_s=%s dur_p95_s=%s timing_cov=%s/%s",
-            a.get("n_batches"),
-            r.get("total"),
-            r.get("success_rate"),
-            ds.get("avg"),
-            ds.get("p50"),
-            ds.get("p95"),
-            d.get("with_timing"),
-            d.get("jobs_total"),
+        observe_info(
+            "batch",
+            "stats",
+            n_batches=a.get("n_batches"),
+            req_total=r.get("total"),
+            success_rate=r.get("success_rate"),
+            dur_avg_s=ds.get("avg"),
+            dur_p50_s=ds.get("p50"),
+            dur_p95_s=ds.get("p95"),
+            timing_with=d.get("with_timing"),
+            timing_total=d.get("jobs_total"),
         )
 
 

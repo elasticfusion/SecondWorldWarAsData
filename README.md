@@ -24,6 +24,10 @@ python phase3_enrich_data.py         # Enrich with external data
 curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
 ```
 
+Optional environment variable: `WIKIMEDIA_CONTACT` (an email address or a public project URL). It goes
+into the User-Agent of every Wikipedia/Wikimedia request, as Wikimedia's User-Agent policy asks, so
+Wikimedia can reach the operator. Unset, the repository URL is the only contact.
+
 Full setup: [Local Deployment Guide](docs/current/LOCAL_DEPLOYMENT.md) | AWS: [AWS Deployment Guide](docs/current/AWS_DEPLOYMENT.md)
 
 ---

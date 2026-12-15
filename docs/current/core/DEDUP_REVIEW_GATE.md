@@ -68,16 +68,22 @@ The ECS detector run does not pass a Grok client, so `_verify_ambiguous_matches`
 
 ## 3. Auto-merge
 
-`_auto_merge_exact_duplicates` (`ecs_entrypoint.py:3138`) runs `_auto_merge_entity_type` (3104) for people (`PersonID`), people_groups (`GroupID`), places (`PlaceID`) and equipment (`EquipmentID`). Each group in the report's `duplicates` list is merged without review (primary = first entry, `merge_generic(entity_dir, people, 0, id_field)`) only in these two cases:
+`_auto_merge_exact_duplicates` (`ecs_entrypoint.py`) runs `_auto_merge_entity_type` for people (`PersonID`), people_groups (`GroupID`), places (`PlaceID`) and equipment (`EquipmentID`). Since 2026-11-25 (owner decisions D2-7/D3, R1/R2) a group merges without review only when it matches **exactly**. `_auto_merge_group` loads every member through `merge.load_for_merge` (the record is brought to the current schema; an unreadable or unusable record keeps the group and is logged), then asks `src/dedup/exact_match.auto_merge_rule`, which checks **every pair** in the group:
 
-1. Every named entry has the same `normalize_name_ascii` form and the group has at least two entries (`ecs_entrypoint.py:3188`).
-2. `_group_cluster_canonically_mergeable` (3166): the directory is `people_groups`, and `_all_keys_match` (3191) finds every record resolves to a canonical unit key with at least one number and `unit_keys_match` against the first record, and `_any_nationality_conflict` (3202, using `find_duplicate_groups._group_nationality_conflict`) finds no conflict. The key rules are in [group-dedup-unit-key.md](../features/people_groups/group-dedup-unit-key.md).
+1. **exact:** the same name ignoring case, whitespace and markdown emphasis (`exact_key`);
+2. **alias (R2):** one record's name is exactly one of the other's `aliases`;
+3. **transliteration (R1):** the same name after `normalize_name_ascii`, only when no known fact conflicts (people: nationality, side, rank, birth/death date; units: nationality, country of origin, group type; places: country; equipment: country of origin).
+
+Every rule needs a name that identifies one record by itself (`_names_one`): not empty (`***` is empty) and, for people, at least two words. A one-word alias ("Smith") never links two people. The survivor keeps every merged-away name and alias (`merge.extend_aliases`).
 
 Never auto-merged, so they stay in the report for a human:
 
-- Any non-identical-name group for people, places and equipment.
-- Group clusters with a keyless or underspecified name (no number in the key), any veto between a pair, or a nationality conflict.
-- Any group where the key check raises. The code returns False on any exception (`ecs_entrypoint.py:3232-3233`).
+- A surname-only match, a canonical unit key match ("9th Division" / "Ninth Infantry Division"), an abbreviation or nickname, or any conflicting fact. The canonical unit-key auto-merge was removed on 2026-11-25.
+- A bare Combat Command ("CCB", "Combat Command R"): `unit_key.is_bare_combat_command`; it names a different unit in every armored division.
+- Two records linked only through a third (B and C are both aliases of A but not of each other).
+- A group of more than 50 records, a member with no file name (`dedup.auto_merge_member_unnamed`), or a group whose merge raises (`dedup.auto_merge_group_failed`; the other groups still run).
+
+If `merge_generic` merges only part of a group, `_prune_group` keeps the members still on disk, so the report never names a file already merged away.
 
 After merging, the kept groups replace the list, and `duplicate_groups` is reset to `len(remaining)` (3149-3158). The gate reads that integer and the UI reads the list, so they must agree. If they did not, the gate would block Phase 3 while the UI showed nothing to review.
 
@@ -115,8 +121,8 @@ The UI is served by `{env}-wwii-dedup-ui` (Lambda, 30 s timeout, `compute.yaml:1
 ## 5. How Phase 3 starts
 
 - Auto-proceed: `ecs_entrypoint.py:2447-2461` invokes `{env}-wwii-trigger` with `{"source":"manual","book":<BOOK_NAME>,"phase":"3"}`. A failure to invoke is logged as a warning only.
-- After review: `POST /dedup/api/complete` (`dedup_ui_handler._mark_complete`, 1211) sets `complete: true` in `dedup/review_status.json` and publishes `{"dedup_complete": true}` to the topic named in `DEDUP_COMPLETE_TOPIC_ARN` (`{env}-wwii-dedup-complete`). That topic has one subscriber, the trigger Lambda (`events.yaml:242-261`). `_route_topics` (`trigger_handler.py:1464-1473`) handles it: `_stop_phase2_tasks()` and then `_run_task(PHASE3_TASK_DEF, topic_name)`. The task covers all books that passed dedup, not one book. If the launch fails closed (NAT not routable), nothing retries; press "Mark Review Complete" again, or publish the topic message (section 7.4).
-- `lambda_handlers/dedup_gate_handler.py` is deployed as `{env}-wwii-dedup-gate` (`compute.yaml:1239`) and updated by `scripts/update_lambdas.sh` and `deploy.yml`. No CloudFormation subscription or event source invokes it, and no other code references it, so the live path is the trigger Lambda above. Its logic: it reads `dedup/review_status.json`, returns `blocked` unless `complete` is true, and on a `dedup_complete` SNS record from `DEDUP_COMPLETE_TOPIC_ARN` it invokes Phase 3 once per record under `output/people`, `people_groups`, `places` and `bibliography`. It rejects records from any other topic (`_is_trusted_dedup_topic`, line 31).
+- After review: `POST /dedup/api/complete` (`dedup_ui_handler._mark_complete`) sets `complete: true` in `dedup/review_status.json` and publishes `{"dedup_complete": true}` to the topic named in `DEDUP_COMPLETE_TOPIC_ARN` (`{env}-wwii-dedup-complete`). That topic has one subscriber, the trigger Lambda (`events.yaml`). `_route_topics` calls `_release_dedup_review_books` (D26): it resumes every book whose Phase 3 queue row is held with cause `dedup_review` (written by `ecs_entrypoint._hold_book_for_dedup_review` when the gate blocked that book) and launches what can run. Each book is its own named Phase 3 run; the others start as each finishes (`enrich-next`). No Phase 3 run covers the whole corpus. If the release fails, the message is redelivered; pressing the button again also works.
+- `lambda_handlers/dedup_gate_handler.py` is deployed as `{env}-wwii-dedup-gate` (`compute.yaml`) and updated by `scripts/update_lambdas.sh` and `deploy.yml`. No CloudFormation subscription or event source invokes it. Since D26 it no longer acts on `dedup_complete` (the old per-record fan-out is removed); the release is the trigger's `_release_dedup_review_books`, which also requires `dedup/review_status.json` to say `complete`.
 - `dedup/review_status.json` is reset to `{"complete": false, "reviewed": {}}` at the start of every Phase 1 task (`ecs_entrypoint._prepare_phase1`, 1079-1090), so the UI's Complete button (`dedup_ui_handler.py:1345`) is enabled again after new content is parsed. A side effect: a Phase 1 run for a new book also clears the status of a review that was pending or finished for the rest of the corpus. The trigger path does not read the file (see [LOCKS_AND_LEASES.md](LOCKS_AND_LEASES.md)).
 
 ## 6. The review UI
@@ -132,7 +138,7 @@ Source: `lambda_handlers/dedup_ui_handler.py`. The HTML and JavaScript are the `
 | `GET /dedup/api/status` | `_get_status` (1179) | Per-entity `total` and the `complete` flag. `reviewed` is always 0. |
 | `POST /dedup/api/action` | `_handle_action` (339) | `merge`, `skip`, `exclude` |
 | `POST /dedup/api/undo` | `_handle_undo` (526) | Restore a snapshot |
-| `POST /dedup/api/complete` | `_mark_complete` (1211) | Finish the review and start Phase 3 |
+| `POST /dedup/api/complete` | `_mark_complete` (1211) | Finish the review and release the held books to Phase 3, one run each |
 | `GET /dedup/api/detail/<entity>/<file>`, `GET /dedup/api/search/<entity>/<query>`, `POST /dedup/api/reclassify`, `/assign`, `/rename` | lines 109-116, 121-152 | Group-card helpers: detail view, search, move an entity between types, assign to a person, fix a filename |
 
 ### 6.2 Tabs and card controls

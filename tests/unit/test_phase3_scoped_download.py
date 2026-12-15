@@ -55,6 +55,7 @@ def test_scoped_download_takes_images_from_the_manifest_and_shared_dirs_in_full(
     assert "output/images/img_1.json" in got and "output/people/p.json" in got
     assert sorted(p for p, _ in full) == [
         "output/bibliography/",
+        "output/map_features/",
         "output/maps/",
         "output/narrative_notes/",
         "output/supplemental/",

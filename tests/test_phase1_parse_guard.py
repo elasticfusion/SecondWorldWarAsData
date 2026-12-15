@@ -1,6 +1,7 @@
 """Tests for the Phase-1 parse guard (HIGH-4b): content-validity + empty-parse flag only."""
 
 import json
+from unittest import mock
 
 import src.utils.file_lock as fl
 import src.utils.validation_stats as vs
@@ -94,14 +95,18 @@ def test_guard_parsed_content_shared_helper(tmp_path):
     assert vs.get_stats()["totals"].get("allow_empty") == 1
 
 
-def test_fail_safe_writes_on_validator_error(tmp_path, monkeypatch):
-    # If validation itself errors, the parse is still written (never lost to a telemetry bug).
+def test_a_validator_error_refuses_the_parse_loudly(tmp_path, monkeypatch):
+    """If validation itself errors, the parse is NOT written unchecked (review fix 1, 2026-12-01:
+    the guard used to let it through); the refusal is alerted. A re-parse is local and cheap.
+    """
     import jsonschema
 
     def _boom(*a, **k):
         raise RuntimeError("validator exploded")
 
-    monkeypatch.setattr(jsonschema, "validate", _boom)
+    monkeypatch.setattr("src.schemas.schema_contract.get_validator", _boom)
     p = tmp_path / "fs-parsed.json"
-    assert fl.write_parsed_with_guard(p, _valid_parsed()) is True
-    assert p.exists()
+    with mock.patch("src.utils.observe.observe_error") as alert:
+        assert fl.write_parsed_with_guard(p, _valid_parsed()) is False
+    assert not p.exists()
+    assert alert.call_args.args[:2] == ("file_lock", "guard_failed")

@@ -26,9 +26,11 @@ modules and register themselves.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
-from datetime import date
-from typing import Callable, List, Optional, Protocol
+from typing import Callable, List, Optional, Protocol, Set
+
+from src.utils.clock import utc_today_iso
 
 logger = logging.getLogger(__name__)
 
@@ -156,10 +158,17 @@ class AwardCitation:
     citation_text: str
     source_name: str
     source_url: str
-    retrieved_date: str  # ISO-8601
+    retrieved_date: Optional[
+        str
+    ]  # ISO-8601 date the page was truly fetched (None = unknown)
     award: str = ""  # the award this citation is for, if the source specifies
     verified: bool = False
     language: str = "English"  # source language; non-English is translated on attach
+    # The recipient-matching rule that verified this citation (e.g. "full_name_v2"). Copied to
+    # the award so a later run can tell rule-verified citations from older ones.
+    match_rule: Optional[str] = None
+    # Storage path (S3 key / local path) of the preserved copy of the source page.
+    preserved_path: Optional[str] = None
 
 
 class AwardCitationSource(Protocol):
@@ -323,18 +332,36 @@ _AWARD_POWER_PATTERNS = [
 ]
 
 
+def _compile_award_patterns() -> list:
+    """[(code, compiled whole-phrase regex, pattern length)] for every award pattern."""
+    return [
+        (code, re.compile(r"(?<!\w)" + re.escape(p) + r"(?!\w)"), len(p))
+        for code, patterns in _AWARD_POWER_PATTERNS
+        for p in patterns
+    ]
+
+
+_COMPILED_AWARD_PATTERNS = _compile_award_patterns()
+
+
 def awarding_power(award_name: Optional[str]) -> Optional[str]:
     """The nation that ISSUED an award, inferred from its name (not the recipient's
-    nationality). Returns a canonical code (USA/GBR/DEU/FRA/ITA/BEL/NLD) or None if
-    the award name is not recognized. Note the UK/French DFC collision resolves to
-    GBR here; a French DFC is vanishingly rare in this corpus and offline anyway."""
+    nationality). Returns a canonical code (USA/GBR/DEU/FRA/ITA/BEL/NLD/...) or None if
+    the award name is not recognized OR is ambiguous. Patterns match as whole phrases and the
+    LONGEST matching pattern wins ("croix de guerre 1940" -> BEL, not FRA's "croix de guerre").
+    Two nations with an equally long match (the Distinguished Flying Cross is both USA and GBR)
+    give None: the caller then falls back to the recipient's own nationality."""
     if not award_name:
         return None
     name = award_name.strip().lower()
-    for code, patterns in _AWARD_POWER_PATTERNS:
-        if any(p in name for p in patterns):
-            return code
-    return None
+    best_len = 0
+    codes: Set[str] = set()
+    for code, rx, n in _COMPILED_AWARD_PATTERNS:
+        if n >= best_len and rx.search(name):
+            if n > best_len:
+                best_len, codes = n, set()
+            codes.add(code)
+    return next(iter(codes)) if len(codes) == 1 else None
 
 
 def award_source_nationality(award: dict, person: dict) -> Optional[str]:
@@ -431,9 +458,11 @@ def enrich_person_awards(
 
 
 def _gather_person_awards(person: dict):
-    """Resolve (awards, name) for a person, setting up the biographical_profile. Mirrors the
+    """Resolve (awards, name) for a person (does not modify the person). Mirrors the
     original field-precedence (biographical_profile first, then top-level)."""
-    bp = person.setdefault("biographical_profile", {})
+    # read-only: the awards are filled in place, so the person is never given an empty profile
+    bp = person.get("biographical_profile")
+    bp = bp if isinstance(bp, dict) else {}
     awards = bp.get("military_awards") or person.get("military_awards") or []
     name = person.get("name") or person.get("current_name") or ""
     return awards, name
@@ -476,8 +505,15 @@ def _source_one_award(award: dict, name: str, srcs) -> bool:
         award["citation_language"] = language
     award["source_name"] = citation.source_name
     award["source_url"] = citation.source_url
-    award["retrieved_date"] = citation.retrieved_date
+    if citation.retrieved_date:
+        award["retrieved_date"] = citation.retrieved_date
+    else:
+        award.pop("retrieved_date", None)  # unknown: never keep a stale/guessed date
+    if citation.preserved_path:
+        award["preserved_path"] = citation.preserved_path
     award["verified"] = citation.verified
+    if citation.match_rule:
+        award["match_rule"] = citation.match_rule
     logger.info(
         "Award citation for %s (%s) from %s%s",
         name,
@@ -552,6 +588,66 @@ def _lookup_source(src, src_name: str, name: str, award_hint: str):
     return results, None
 
 
+# Normalize common award-name variants so an entity's award string matches a source's labels.
+_AWARD_ALIASES = {
+    "dsc": "Distinguished Service Cross",
+    "distinguished service cross": "Distinguished Service Cross",
+    "moh": "Medal of Honor",
+    "medal of honor": "Medal of Honor",
+    "navy cross": "Navy Cross",
+    "silver star": "Silver Star",
+}
+
+
+def _norm_award(s: str) -> str:
+    return re.sub(r"[^a-z0-9 ]", "", s.lower()).strip()
+
+
+def canonical_award(award: Optional[str]) -> str:
+    """The ONE award canonicaliser: strips trailing "(Posthumously)" / "(1st Oak Leaf Cluster)" /
+    "- Posthumous" suffixes and maps aliases ("DSC", "silver star") to the canonical name. Both
+    sides of every award comparison must go through it."""
+    base = re.sub(r"\s*\([^)]*\)\s*$", "", award or "").strip()
+    base = re.sub(r"\s*-\s*(posthumous(ly)?)\s*$", "", base, flags=re.I).strip()
+    return _AWARD_ALIASES.get(_norm_award(base), base)
+
+
+_ORDINAL_WORDS = {
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+    "sixth": 6,
+}
+_REPEAT_RE = re.compile(
+    r"\b(?:(\d+)(?:st|nd|rd|th)|(first|second|third|fourth|fifth|sixth))\b|\b(1[89]\d\d)\b",
+    re.I,
+)
+
+
+def repeat_marker(award: Optional[str]) -> Optional[str]:
+    """The cluster ordinal ("1st Oak Leaf Cluster" -> "n1") or date/year ("... 1944" -> "y1944")
+    an award string carries inside its parenthetical, or None. Lets two citations for the same
+    medal be told apart (a first Silver Star must not verify a second one)."""
+    m = re.search(r"\(([^)]*)\)\s*$", award or "")
+    found = _REPEAT_RE.search(m.group(1) if m else "")
+    if not found:
+        return None
+    if found.group(3):
+        return "y" + found.group(3)
+    n = found.group(1) or _ORDINAL_WORDS[found.group(2).lower()]
+    return f"n{int(n)}"
+
+
+def awards_match(a: Optional[str], b: Optional[str]) -> bool:
+    """Same canonical award, and when BOTH carry a cluster ordinal / date they must agree."""
+    if canonical_award(a) != canonical_award(b):
+        return False
+    ma, mb = repeat_marker(a), repeat_marker(b)
+    return ma is None or mb is None or ma == mb
+
+
 def _scan_source_results(src, src_name: str, results, award_hint: str):
     """Scan one source's results for the first matching VERIFIED citation. Returns
     (matched_or_None, attempt_record)."""
@@ -559,7 +655,9 @@ def _scan_source_results(src, src_name: str, results, award_hint: str):
     for c in results:
         # Accept the first VERIFIED citation whose award matches (or the source
         # didn't specify an award).
-        if c.verified and (not award_hint or not c.award or c.award == award_hint):
+        if c.verified and (
+            not award_hint or not c.award or awards_match(c.award, award_hint)
+        ):
             matched = c
             break
     record = {
@@ -577,4 +675,4 @@ def _scan_source_results(src, src_name: str, results, award_hint: str):
 
 
 def today_iso() -> str:
-    return date.today().isoformat()
+    return utc_today_iso()

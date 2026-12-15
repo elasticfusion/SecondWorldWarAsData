@@ -40,7 +40,7 @@ def test_ref_timeout_returns_status_unknown(monkeypatch, caplog):
 
     import time
 
-    def _slow(output_root, phase):  # noqa: ANN001 - test stub
+    def _slow(output_root, phase, **kw):  # noqa: ANN001 - test stub
         time.sleep(5)
         return {"edges": [], "total_dangling": 0, "status": "ok"}
 
@@ -60,7 +60,7 @@ def test_ref_enforce_error_returns_status_unknown(monkeypatch):
     monkeypatch.setattr(
         RI,
         "_enforce_for_phase",
-        lambda output_root, phase: RI._unknown_report(error="storage down"),
+        lambda output_root, phase, **kw: RI._unknown_report(error="storage down"),
     )
     rep = RI.run_for_phase("/tmp/x", phase="Phase 3")
     assert rep["status"] == "unknown"
@@ -113,7 +113,7 @@ def test_prov_alert_fires_on_missing_provenance(tmp_path, monkeypatch, caplog):
         with caplog.at_level(logging.WARNING, logger=PI.__name__):
             rep = PI.run_for_phase(tmp_path, phase="Phase 2")
     # loud, greppable in-log alert fired
-    assert "OBSERV provenance.alert phase=Phase 2" in caplog.text
+    assert "OBSERV provenance.alert status=warn phase=Phase_2" in caplog.text
     # SNS parity signal published (aggregate, PII-safe)
     sns.publish.assert_called_once()
     body = sns.publish.call_args.kwargs["Message"]
@@ -217,13 +217,13 @@ def test_small_batch_below_min_count_does_not_escalate():
     assert vs.systematic_clusters() == []
 
 
-def test_small_batch_alert_body(monkeypatch):
+def test_small_batch_alert_body(monkeypatch, tmp_path):
     monkeypatch.setenv("NOTIFICATION_TOPIC_ARN", "arn:aws:sns:us-east-1:1:topic")
     for _ in range(7):
         vs.record_validation("places", "allow_empty", "below_floor", "ok")
     sns = MagicMock()
     with patch("boto3.client", return_value=sns):
-        vs.write_validation_stats("/tmp/vstest_smallbatch")
+        vs.write_validation_stats(tmp_path)
     sns.publish.assert_called_once()
     body = sns.publish.call_args.kwargs["Message"]
     assert "places" in body and "allow_empty" in body

@@ -7,6 +7,7 @@ import json
 import pytest
 
 from src.extraction import weather_central as wc
+from src.extraction._entity_common import load_processed_registry
 from src.schemas.weather_output import WEATHER_OUTPUT_SCHEMA
 
 SEID = "01M6W8ZCHP9A3NYBQSXBHDN9G3"
@@ -344,7 +345,9 @@ def test_a_failed_window_keeps_the_answered_ones_and_leaves_the_event_unprocesse
             parsed_file=parsed,
             max_retries=1,
         )
-    assert str(event_file) not in wc._load_weather_processed(wdir)  # retried next run
+    assert str(event_file) not in load_processed_registry(
+        wdir, "weather"
+    )  # retried next run
     saved = [f for f in wdir.glob("*.json") if f.name not in ("index.json",)]
     assert saved  # the answered window's statement was kept
 
@@ -436,7 +439,7 @@ def test_filenames_use_the_random_ulid_tail(tmp_path, monkeypatch):
     """Two records created in the same millisecond share the ULID timestamp prefix: the name
     must come from the random tail, or the second write overwrites the first."""
     ids = iter(["01M6W8ZC" + "A" * 18, "01M6W8ZC" + "B" * 18])
-    monkeypatch.setattr(wc.ulid, "new", lambda: next(ids))
+    monkeypatch.setattr(wc, "new_ulid", lambda: next(ids))
     index: dict = {}
     a = wc._find_or_create_weather(
         {"place_name": "Omaha", "date": "1944-06-06"},

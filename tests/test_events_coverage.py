@@ -33,13 +33,13 @@ def _response(*paragraph_sets):
 
 
 def test_full_coverage_raises_no_alert(tmp_path):
-    with patch("src.utils.observe.observe_error") as alert:
+    with patch("src.extraction.events.observe_error") as alert:
         E._observe_coverage(_response(range(1, 6), range(6, 11)), _parsed(tmp_path))
     alert.assert_not_called()
 
 
 def test_low_coverage_alerts_with_the_uncovered_ranges(tmp_path):
-    with patch("src.utils.observe.observe_error") as alert:
+    with patch("src.extraction.events.observe_error") as alert:
         E._observe_coverage(_response(range(1, 4)), _parsed(tmp_path))
     assert alert.call_args[0][:2] == ("events", "coverage_low")
     assert alert.call_args.kwargs["uncovered"] == ["4-10"]
@@ -47,7 +47,7 @@ def test_low_coverage_alerts_with_the_uncovered_ranges(tmp_path):
 
 
 def test_footnotes_do_not_count_as_uncovered_narrative(tmp_path):
-    with patch("src.utils.observe.observe_error") as alert:
+    with patch("src.extraction.events.observe_error") as alert:
         E._observe_coverage(_response(range(1, 11)), _parsed(tmp_path, footnotes=5))
     alert.assert_not_called()
 
@@ -66,6 +66,6 @@ def test_tables_are_not_narrative_the_extractors_must_cover(tmp_path):
     paras += [{"absolute_number": 4, "text": "<table>" + "x" * 5000 + "</table>"}]
     f = tmp_path / "chapter1-parsed.json"
     f.write_text(json.dumps({"paragraphs": paras}))
-    with patch("src.utils.observe.observe_error") as alert:
+    with patch("src.extraction.events.observe_error") as alert:
         E._observe_coverage(_response(range(1, 4)), f)
     alert.assert_not_called()

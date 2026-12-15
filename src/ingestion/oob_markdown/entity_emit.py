@@ -38,13 +38,12 @@ Design choices (see docs/current/dataquality/INGESTION_FRONT_END.md):
 
 from __future__ import annotations
 
+import glob as _glob
 import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-import ulid
 
 from src.extraction.people import (
     _merge_person,
@@ -56,6 +55,7 @@ from src.ingestion.oob_markdown.crosswalk import (
     CrosswalkResult,
 )
 from src.utils.file_lock import write_json_with_lock
+from src.utils.ids import new_ulid
 from src.utils.text_utils import normalize_name
 
 logger = logging.getLogger(__name__)
@@ -125,7 +125,7 @@ def _oob_biographical_profile(link: Any) -> Dict[str, Any]:
 def _new_person_dict(link: Any, notes: Optional[str] = None) -> Dict[str, Any]:
     """Mint a new ``Person``-shaped dict from a crosswalk link/row."""
     person: Dict[str, Any] = {
-        "PersonID": str(ulid.new()),
+        "PersonID": new_ulid(),
         "name": link.name,
         "source_language": "English",
         "biographical_profile": _oob_biographical_profile(link),
@@ -202,7 +202,8 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
 
         oob_person = {"biographical_profile": _oob_biographical_profile(link)}
         merged = _merge_person(existing, oob_person)
-        write_json_with_lock(person_file, merged)
+        if not write_json_with_lock(person_file, merged):
+            return EMIT_SKIPPED  # guard refused (alerted): the bio was NOT merged
         return EMIT_MERGED
 
     def _create_new(self, link: Any, note: Optional[str]) -> str:
@@ -224,7 +225,8 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
             if existing_filename and (self.people_dir / existing_filename).exists():
                 # A concurrent writer already minted this name — merge into it, no duplicate.
                 self._index[norm] = existing_filename
-                self._merge_oob_into(self.people_dir / existing_filename, link)
+                if not self._merge_oob_into(self.people_dir / existing_filename, link):
+                    return EMIT_SKIPPED
                 return EMIT_MERGED
 
             filename = _name_to_filename(person["name"], person["PersonID"])
@@ -235,16 +237,16 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
             self._index[norm] = filename
             return EMIT_CREATED
 
-    def _merge_oob_into(self, person_file: Path, link: Any) -> None:
+    def _merge_oob_into(self, person_file: Path, link: Any) -> bool:
         """Merge an OOB bio into an existing person file (the concurrent-create convergence)."""
         try:
             existing = json.loads(person_file.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
-            return
+            return False
         merged = _merge_person(
             existing, {"biographical_profile": _oob_biographical_profile(link)}
         )
-        write_json_with_lock(person_file, merged)
+        return bool(write_json_with_lock(person_file, merged))
 
     def _find_file_for_person(
         self, person_id: str, matched_name: Optional[str]
@@ -252,17 +254,20 @@ class PeopleEmitter:  # pylint: disable=too-few-public-methods
         """Resolve the people filename for a resolved PersonID.
 
         Prefers the index (matched_name -> filename); falls back to scanning for
-        a filename carrying the id's 12-char prefix (the ``_name_to_filename``
-        convention) or reading files.
+        a filename carrying the id: the current convention ends in the ULID's last 8
+        characters (``batch_parallel.entity_id_suffix``), the older one in its first 12.
         """
         if matched_name:
             fname = self._index.get(normalize_name(matched_name))
             if fname and (self.people_dir / fname).exists():
                 return fname
-        # Fallback: filename convention <name>_<id[:12]>.json
-        prefix = person_id[:12]
-        for f in self.people_dir.glob(f"*_{prefix}.json"):
-            return f.name
+        # Fallback: filename convention <name>_<last 8 of id>.json (or the full id), and the
+        # older <name>_<id[:12]>.json
+        from src.extraction.batch_parallel import entity_id_suffix
+
+        for tail in (entity_id_suffix(person_id), person_id, person_id[:12]):
+            for f in sorted(self.people_dir.glob(f"*_{_glob.escape(tail)}.json")):
+                return f.name
         return None
 
 

@@ -93,7 +93,7 @@ def test_soft_candidates_are_never_auto_merged(tmp_path):
     os.environ.setdefault("S3_BUCKET", "test-bucket")
     import ecs_entrypoint as ee
 
-    d = tmp_path / "people_groups"
-    d.mkdir()
+    from src.dedup.exact_match import auto_merge_rule
+
     recs = [{"name": "82d Division"}, {"name": "82d Airborne Division"}]
-    assert not ee._group_cluster_canonically_mergeable(d, recs)
+    assert auto_merge_rule(recs, "people_groups")[0] is None

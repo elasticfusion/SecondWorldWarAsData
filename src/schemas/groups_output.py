@@ -1,12 +1,15 @@
 """Strict output schema for groups files (output/people_groups/*.json)."""
 
+from src.schemas._common import event_mentions_field
 from src.schemas import (
+    MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
     entity_version,
     enum_field,
     make_nullable,
     ulid_field,
 )
+from src.schemas.photo_fields import WEB_PHOTO_PROPERTIES
 
 GROUPS_OUTPUT_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
@@ -16,7 +19,12 @@ GROUPS_OUTPUT_SCHEMA = {
     "required": ["GroupID"],
     "additionalProperties": False,
     "properties": {
+        # 2.33: per-field provenance of a value filled from the source text
+        # (source_recheck: sourced_from, model, request_id, EventID), as on equipment
+        "_provenance": {"type": ["object", "array", "string", "null"]},
         **METADATA_PROPERTIES,
+        # Maps whose vision-read features show this record (D23; unioned by MapID + MapFeatureID).
+        "map_mentions": MAP_MENTIONS_FIELD,
         "GroupID": ulid_field(),
         "group_name": make_nullable("string"),
         "common_name": make_nullable("string"),
@@ -65,7 +73,11 @@ GROUPS_OUTPUT_SCHEMA = {
         },
         "military_hierarchy": {"type": ["object", "array", "string", "null"]},
         "enrichment_data": {"type": ["object", "null"]},
-        "images": {"type": ["array", "null"], "items": {"type": ["object", "string"]}},
+        # an entry is a web photo (src/enrichment/web_photos, its fields named) or a legacy URL
+        "images": {
+            "type": ["array", "null"],
+            "items": {"type": ["object", "string"], "properties": WEB_PHOTO_PROPERTIES},
+        },
         # Single highest-resolution, Grok-vision-confirmed unit patch / insignia,
         # downloaded + durably stored (ARTIFACT_STORE_DESIGN.md M0). Null until one
         # is confirmed (null-over-fake). local_path is relative to the artifacts/ store.
@@ -73,14 +85,19 @@ GROUPS_OUTPUT_SCHEMA = {
             "type": ["object", "null"],
             "additionalProperties": False,
             "properties": {
-                "url": make_nullable("string"),
-                "local_path": make_nullable("string"),
-                "source": make_nullable("string"),
-                "caption": make_nullable("string"),
-                "vision_verified": {"type": ["boolean", "null"]},
+                # the same provenance fields as a web photo (url, local_path, source, caption,
+                # vision_*, source_page_url, copyright_status, sha256 ...), plus what only a
+                # unit patch records: its size, the vision model + RequestID, the download time
+                # and the fetch_provenance event
+                **WEB_PHOTO_PROPERTIES,
                 "width": {"type": ["integer", "null"]},
                 "height": {"type": ["integer", "null"]},
-                "sha256": make_nullable("string"),
+                "fetched_at": make_nullable("string"),
+                "vision_model": make_nullable("string"),
+                "vision_request_id": make_nullable("string"),
+                "fetch_event_id": make_nullable("string"),
+                # what vision looked at ("prepared_from_stored": the prepared derivative of the stored bytes)
+                "vision_input": make_nullable("string"),
             },
         },
         "wikipedia_url": make_nullable("string"),
@@ -98,25 +115,18 @@ GROUPS_OUTPUT_SCHEMA = {
         },
         "openserp_searched": {"type": ["boolean", "null"]},
         "openserp_searched_at": {"type": ["number", "null"]},
-        "event_mentions": {
-            "type": ["array", "null"],
-            "items": {
-                "type": "object",
-                "properties": {
-                    "MentionID": ulid_field(),
-                    "EventID": ulid_field(),
-                    "Event_Name": make_nullable("string"),
-                    "Sub_eventID": ulid_field(nullable=True),
-                    "Sub_event_Name": make_nullable("string"),
-                    "book": make_nullable("string"),
-                    "author": make_nullable("string"),
-                    "series": make_nullable("string"),
-                    "context": make_nullable("string"),
-                    "original_text": make_nullable("string"),
-                    "role_in_event": make_nullable("string"),
-                },
-            },
-        },
+        "event_mentions": event_mentions_field(
+            "EventID",
+            "Event_Name",
+            "Sub_eventID",
+            "Sub_event_Name",
+            "book",
+            "author",
+            "series",
+            "context",
+            "original_text",
+            "role_in_event",
+        ),
         "enrichment_status": enum_field(
             ["enriched", "not_found", "ambiguous"], nullable=True
         ),

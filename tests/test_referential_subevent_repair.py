@@ -81,7 +81,7 @@ def test_no_event_mentions_safe():
     assert _repair_record_subevents({"event_mentions": "nope"}, VALID) == 0
 
 
-def test_repair_through_real_storage_persists_and_counts(tmp_path):
+def test_repair_through_real_storage_persists_and_counts(tmp_path, monkeypatch):
     """End-to-end (the gap that hid the people/dash defect): drive repair_dangling_subevents through
     the REAL LocalStorage write path (which routes through the schema guard). A down-bound people
     record (dash Sub-eventID -> None) must now PERSIST (schema nullable) and be counted exactly once;
@@ -124,6 +124,7 @@ def test_repair_through_real_storage_persists_and_counts(tmp_path):
         )
     )
     st = LocalStorage(base_dir=out)
+    monkeypatch.setenv("BOOK_NAME", "Book")
     n = repair_dangling_subevents(st)
     assert n == 1  # counted (write confirmed, schema now allows null dash Sub-eventID)
     on_disk = json.loads(pf.read_text())

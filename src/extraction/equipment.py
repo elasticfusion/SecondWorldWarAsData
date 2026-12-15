@@ -2,28 +2,45 @@
 
 import hashlib
 import json
-import re
 import logging
+import re
 import threading
-from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import ulid
 from pydantic import BaseModel, Field, field_validator
 
-from src.utils.entity_records import merge_mentions
-from src.grok_client import for_chapter_book
-from src.grok_client import GrokClient, BatchModeCollecting
-from src.utils.observe import observe, observe_error, observe_warn
-from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.yield_observer import count_nonempty_fulltext, observe_yield
+from src.extraction._entity_common import (
+    load_processed_registry,
+    save_processed_registry,
+)
+from src.grok_client import (
+    BatchModeCollecting,
+    GrokClient,
+    current_book,
+    for_chapter_book,
+)
+from src.schemas import entity_version as _entity_version
+from src.utils.clock import utc_now_iso, utc_today_iso
+from src.utils.entity_records import load_record, mention_sub_event, merge_mentions
+from src.utils.file_lock import locked_json
+from src.utils.http_pool import BROWSER_USER_AGENT
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.json_validator import fix_invalid_ulids
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
+from src.utils.yield_observer import observe_extraction
 
 logger = logging.getLogger(__name__)
 
 # Schema version this module targets — derived from the central per-entity map.
-from src.schemas import entity_version as _entity_version
 
 SCHEMA_TARGET = _entity_version("equipment")
 
@@ -158,10 +175,6 @@ class MediaItem(BaseModel):
 class EquipmentMention(BaseModel):
     """Equipment mention in event."""
 
-    MentionID: Optional[str] = Field(
-        default=None,
-        description="server-minted (required on the stored record); LLM must NOT supply it",
-    )
     book: Optional[str] = None
     author: Optional[str] = None
     series: Optional[str] = None
@@ -193,13 +206,13 @@ class EquipmentMention(BaseModel):
     )
     EventID: str = Field(description="Links to Event.EventID")
     Event_Name: Optional[str] = None
-    Sub_eventID: str = Field(description="Links to Sub-eventID in Event.Sub-events[]")
+    Sub_eventID: Optional[str] = Field(
+        default=None,
+        description="Links to Sub-eventID in Event.Sub-events[]; null when none",
+    )
     Sub_event_Name: Optional[str] = None
     date: Optional[str] = None
     DateID: Optional[str] = Field(default=None, description="Links to date file")
-    DateMentionID: Optional[str] = Field(
-        default=None, description="Links to mention in date file"
-    )
     using_unit: Optional[UsingUnit] = None
     using_person: Optional[UsingPerson] = None
     supporting_units: List[SupportingUnit] = Field(default_factory=list)
@@ -449,22 +462,19 @@ def _load_json_files(
     for json_file in directory.glob("*.json"):
         if json_file.name in skip_files:
             continue
-        try:
-            with open(json_file, encoding="utf-8") as f:
-                data = json.load(f)
-                results.append((json_file, data))
-        except (json.JSONDecodeError, KeyError) as e:
-            logger.warning("Failed to load %s: %s", json_file.name, e)
+        data = load_record(json_file, "equipment")  # corrupt: alerted once per file
+        if data is None:
             dropped += 1
-        except Exception as e:
-            logger.warning("Skipping %s: %s", json_file.name, e)
-            dropped += 1
+            continue
+        results.append((json_file, data))
 
     if dropped > 0:
-        logger.warning(
-            "OBSERV equipment.index_load_skipped dropped=%d dir=%s",
-            dropped,
-            directory.name,
+        observe(
+            "equipment",
+            "index_load_skipped",
+            status="warn",
+            dropped=dropped,
+            dir=directory.name,
         )
     return results
 
@@ -520,11 +530,7 @@ def _build_dates_index(output_root: Path) -> Dict[str, Dict[str, str]]:
         for mention in date_data.get("event_mentions", []):
             if "EventID" in mention and "Sub_eventID" in mention:
                 key = f"{mention['EventID']}:{mention['Sub_eventID']}"
-                index[key] = {
-                    "DateID": date_data["DateID"],
-                    "DateMentionID": mention.get("DateMentionID")
-                    or mention.get("MentionID"),
-                }
+                index[key] = {"DateID": date_data["DateID"]}
 
     return index
 
@@ -571,15 +577,13 @@ def load_equipment_index(equipment_dir: Path) -> Dict[str, Path]:
     for eq_file in sorted(equipment_dir.glob("*.json")):
         if eq_file.name in ("index.json", ".processed_events.json"):
             continue
-        try:
-            with open(eq_file, encoding="utf-8") as file_handle:
-                eq_data = json.load(file_handle)
-                if "common_name" in eq_data:
-                    index[eq_data["common_name"]] = eq_file
-                if eq_data.get("canonical_name"):
-                    canonical.setdefault(eq_data["canonical_name"], eq_file)
-        except Exception as e:
-            logger.warning("Failed to load equipment file %s: %s", eq_file.name, e)
+        eq_data = load_record(eq_file, "equipment")  # corrupt: alerted once per file
+        if eq_data is None:
+            continue
+        if "common_name" in eq_data:
+            index[eq_data["common_name"]] = eq_file
+        if eq_data.get("canonical_name"):
+            canonical.setdefault(eq_data["canonical_name"], eq_file)
 
     for name, eq_file in canonical.items():
         index.setdefault(
@@ -635,6 +639,9 @@ def _verify_media_with_vision(
 
 
 _VISION_MAX_MB = 5
+# the only formats ever decoded from fetched bytes: an untrusted file that claims to be an image
+# must not reach a decoder like EPS (which runs Ghostscript)
+_DECODE_FORMATS = ["JPEG", "PNG", "GIF", "TIFF", "WEBP", "BMP"]
 _VISION_MAX_PIXELS = (
     50_000_000  # decompression-bomb cap (held on Image.MAX_IMAGE_PIXELS too)
 )
@@ -653,9 +660,11 @@ def _prepare_image_for_vision(image_data: bytes) -> tuple[Optional[bytes], str]:
     _prev_max = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = 50_000_000
     try:
-        img = Image.open(BytesIO(image_data))
+        img = Image.open(BytesIO(image_data), formats=_DECODE_FORMATS)
         img.verify()
-        img = Image.open(BytesIO(image_data))  # Reload after verify
+        img = Image.open(
+            BytesIO(image_data), formats=_DECODE_FORMATS
+        )  # Reload after verify
         if img.width * img.height > _VISION_MAX_PIXELS:
             # Pillow only RAISES above 2x MAX_IMAGE_PIXELS (it warns between 1x and 2x): enforce
             # the cap explicitly before convert()/resize() rasterize it.
@@ -693,7 +702,7 @@ def _shrink_image(image_data: bytes) -> bytes:
     if size_mb <= _VISION_MAX_MB:
         return image_data
     logger.debug("Resizing image (%.1fMB -> target <%dMB)", size_mb, _VISION_MAX_MB)
-    img = Image.open(BytesIO(image_data))
+    img = Image.open(BytesIO(image_data), formats=_DECODE_FORMATS)
     scale = 0.7
     while size_mb > _VISION_MAX_MB and scale > 0.1:
         new_size = (int(img.width * scale), int(img.height * scale))
@@ -787,7 +796,6 @@ def _apply_wikipedia_text_extract(
 
     Returns (text, url) to ground the description, or None. Raises _SourceDeferred when
     Wikipedia could not be reached (the record is NOT stamped, so it is retried)."""
-    from datetime import date
 
     if equipment_data.get("wikipedia_checked_at"):
         return _stored_wikipedia_text(equipment_data)
@@ -795,7 +803,7 @@ def _apply_wikipedia_text_extract(
     result = _lookup_wikipedia_text(common_name)
     if result is None:
         raise _SourceDeferred(f"wikipedia: {common_name}")  # unknown, not a miss: retry
-    equipment_data["wikipedia_checked_at"] = date.today().isoformat()
+    equipment_data["wikipedia_checked_at"] = utc_today_iso()
     if not result.get("extract"):
         return None
     return _keep_if_wwii(
@@ -839,11 +847,12 @@ def _keep_if_wwii(
     relevant = mentions_wwii(extract)
     equipment_data["wikipedia_wwii_relevant"] = relevant
     if not relevant or not wiki_url:
-        logger.info(
-            "OBSERV equipment.wikipedia_not_wwii name=%r url=%s (article text does not place "
-            "it in WWII; not used)",
-            common_name,
-            wiki_url,
+        observe_info(
+            "equipment",
+            "wikipedia_not_wwii",
+            name=common_name,
+            url=wiki_url,
+            note="article text does not place it in WWII; not used",
         )
         return None
     # wikipedia_url lives ONLY under external_data (EQUIPMENT_OUTPUT_SCHEMA is
@@ -882,10 +891,12 @@ def _grokipedia_article(
     except (_SourceDeferred, BatchModeCollecting):
         raise
     except Exception as e:  # noqa: BLE001 - a parser bug is unknown, not a miss: retry
-        logger.warning(
-            "OBSERV equipment.grokipedia_error name=%r err=%s status=warn",
-            common_name,
-            type(e).__name__,
+        observe_warn(
+            "equipment",
+            "grokipedia_error",
+            name=common_name,
+            err=type(e).__name__,
+            note="Grokipedia lookup failed; the next run asks again",
         )
         raise _SourceDeferred(f"grokipedia error: {common_name}") from e
     if text is TRANSIENT:
@@ -906,11 +917,12 @@ def _apply_grokipedia_text(
     if not (grok_url and text):
         return None
     if not mentions_wwii(text):
-        logger.info(
-            "OBSERV equipment.grokipedia_not_wwii name=%r url=%s (article text does not place "
-            "it in WWII; not used)",
-            common_name,
-            grok_url,
+        observe_info(
+            "equipment",
+            "grokipedia_not_wwii",
+            name=common_name,
+            url=grok_url,
+            note="article text does not place it in WWII; not used",
         )
         return None
     _build_external_data({"grokipedia_url": grok_url}, equipment_data)
@@ -941,15 +953,16 @@ def _enrich_from_encyclopedias(
         if s
     ]
     if not sources:
-        logger.info(
-            "OBSERV equipment.enrich_no_source name=%r (no WWII Grokipedia/Wikipedia text; "
-            "description not generated)",
-            common_name,
+        observe_info(
+            "equipment",
+            "enrich_no_source",
+            name=common_name,
+            note="no WWII Grokipedia/Wikipedia text; description not generated",
         )
         return
-    source_text = "\n\n".join(f"[{url}]\n{text}" for text, url in sources)[
-        :_GROUNDING_CHARS
-    ]
+    # an equal share per source: a cited source is never cut off entirely by the other one
+    share = _GROUNDING_CHARS // len(sources)
+    source_text = "\n\n".join(f"[{url}]\n{text[:share]}" for text, url in sources)
     primary_url = sources[0][1]
     logger.info("Enriching equipment data for: %s", common_name)
     enriched = _enrich_equipment_data(
@@ -987,15 +1000,15 @@ def _compute_image_hash(image_path) -> Optional[str]:
     if isinstance(image_path, (bytes, bytearray)):
         image_path = BytesIO(image_path)
     try:
-        from PIL import Image
         import imagehash
+        from PIL import Image
 
         # Decompression-bomb defense: imagehash.average_hash fully decodes the raster, so cap decoded
         # pixels (a bomb file on disk would otherwise expand uncapped here).
         _prev_max = Image.MAX_IMAGE_PIXELS
         Image.MAX_IMAGE_PIXELS = 50_000_000
         try:
-            with Image.open(image_path) as img:
+            with Image.open(image_path, formats=_DECODE_FORMATS) as img:
                 # Use average hash (fast and effective for duplicates)
                 return str(imagehash.average_hash(img))
         finally:
@@ -1005,10 +1018,12 @@ def _compute_image_hash(image_path) -> Optional[str]:
             from PIL import Image as _Img
 
             if isinstance(e, _Img.DecompressionBombError):
-                logger.warning(
-                    "OBSERV equipment.hash_image_bomb_rejected file=%s err=%s",
-                    label,
-                    str(e)[:120],
+                observe(
+                    "equipment",
+                    "hash_image_bomb_rejected",
+                    status="warn",
+                    file=label,
+                    err=str(e)[:120],
                 )
                 return None
         except Exception:  # noqa: BLE001
@@ -1034,7 +1049,7 @@ def _extract_image_urls_from_page(
         # Fetch page content. page_url is UNTRUSTED (wiki/search-derived), so route through
         # fetch_text_safe (SSRF-safe: clean_url + DNS-rebind resolve-check + no redirects + cap).
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": BROWSER_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.5",
             "Accept-Encoding": "gzip, deflate, br",
@@ -1047,10 +1062,12 @@ def _extract_image_urls_from_page(
 
         page_content, status = fetch_text_safe(page_url, timeout=30, headers=headers)
         if page_content is None:
-            logger.warning(
-                "OBSERV equipment.page_blocked ssrf_or_fetch_fail status=%s url=%s",
-                status,
-                str(page_url)[:120],
+            observe_warn(
+                "equipment",
+                "page_blocked",
+                http_status=status,
+                url=str(page_url)[:120],
+                note="ssrf_or_fetch_fail; the page was not used",
             )
             return []
 
@@ -1079,7 +1096,7 @@ def _extract_image_urls_from_page(
             return image_urls
 
     except Exception as e:
-        logger.debug("Failed to extract images from %s: %s", page_url, e)
+        _media_search_failed("page_images", type(e).__name__)
 
     return []
 
@@ -1091,6 +1108,20 @@ def _build_search_query(
     identifier = technical_identifier or common_name
     year_str = year if year else "1939-1945"
     return f"{identifier} {common_name} WWII {year_str} photo wikipedia commons"
+
+
+def _media_search_failed(op: str, reason: str) -> None:
+    """An equipment media search step failed: the equipment is written without those images (a
+    later enrichment run may add them), counted rather than one line per item."""
+    observe_warn_counted(
+        "equipment",
+        "media_search_failed",
+        key=(op, reason),
+        note="equipment media lookup failed, so records are written without these images; check "
+        "tools/search_media and the OpenSERP service, then re-run Phase 3 image enrichment",
+        op=op,
+        reason=reason,
+    )
 
 
 def _run_openserp_search(search_query: str) -> list:
@@ -1107,19 +1138,19 @@ def _run_openserp_search(search_query: str) -> list:
         )
 
         if result.returncode != 0:
-            logger.debug("OpenSERP search failed: %s", result.stderr)
+            _media_search_failed("search_exit", f"exit{result.returncode}")
             return []
 
         return json.loads(result.stdout)
 
     except FileNotFoundError:
-        logger.debug("OpenSERP tool not found, skipping")
+        _media_search_failed("tool_missing", "FileNotFoundError")
         return []
     except subprocess.TimeoutExpired:
-        logger.warning("OpenSERP search timed out")
+        _media_search_failed("search_timeout", "TimeoutExpired")
         return []
     except json.JSONDecodeError as e:
-        logger.debug("Failed to parse OpenSERP response: %s", e)
+        _media_search_failed("search_parse", type(e).__name__)
         return []
 
 
@@ -1187,7 +1218,7 @@ def _extract_media_with_openserp(
         return media_list
 
     except Exception as e:
-        logger.debug("OpenSERP search error: %s", e)
+        _media_search_failed("search_error", type(e).__name__)
         return []
 
 
@@ -1336,15 +1367,15 @@ def _best_fuzzy_candidate(name_lower, equipment_index):
     for existing_name, eq_file in equipment_index.items():
         if is_vessel_key(existing_name):
             continue
-        try:
-            with open(eq_file, encoding="utf-8") as f:
-                eq_data = json.load(f)
-            for alt_name in eq_data.get("alternate_names", []):
-                ratio = SequenceMatcher(None, name_lower, alt_name.lower()).ratio()
-                if ratio > best_ratio:
-                    best_ratio, best_match = ratio, existing_name
-        except Exception:  # nosec B112
+        eq_data = load_record(
+            Path(eq_file), "equipment"
+        )  # corrupt: alerted once per file
+        if eq_data is None:
             continue
+        for alt_name in eq_data.get("alternate_names", []):
+            ratio = SequenceMatcher(None, name_lower, str(alt_name).lower()).ratio()
+            if ratio > best_ratio:
+                best_ratio, best_match = ratio, existing_name
     return best_match, best_ratio
 
 
@@ -1377,34 +1408,76 @@ def _fuzzy_match_equipment(
         # vs "155-mm howitzer", ratio 0.93) is a DISTINCT piece of equipment — refusing the
         # merge here is the fix for the XChannel-8 equipment undercount (7 extracted collapsed
         # to 3 via fuzzy over-merge of different calibers). Loud so the near-miss is greppable.
-        logger.warning(
-            "OBSERV equipment.fuzzy_merge_blocked name=%r candidate=%r ratio=%.2f "
-            "reason=numeric_token_conflict — kept as DISTINCT equipment",
-            name,
-            best_match,
-            best_ratio,
+        observe_warn(
+            "equipment",
+            "fuzzy_merge_blocked",
+            name=name,
+            candidate=best_match,
+            ratio=round(best_ratio, 2),
+            reason="numeric_token_conflict",
+            note="kept as DISTINCT equipment",
         )
 
     return None
 
 
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10}
+_ROMAN_TOKEN = re.compile(r"(?<![\w.])([IVX]{1,4})(?!\w)")
+# a model suffix glued to the number: the "A1" of "M4A1", the "A3E8" of "M4A3E8"
+_MODEL_SUFFIX = re.compile(r"(?<![\w])[A-Za-z]{0,3}\d+((?:[A-Z]\d*)+)(?![\w])")
+# "Ausf. D" / "Ausf G": the German variant letter (the letter is upper-case in the sources)
+_AUSF_LETTER = re.compile(
+    r"\bAusf(?:\.|uhrung|ührung)?\s*([A-Z]\d?)(?![\w])", re.IGNORECASE
+)
+
+
+def _roman_numbers(name: str) -> set:
+    """Roman-numeral tokens of ``name`` as numbers ("Panzer IV" -> {4}). Only upper-case standalone
+    I/V/X words count (a lower-case word never matches)."""
+    found = set()
+    for m in _ROMAN_TOKEN.finditer(name or ""):
+        token = m.group(1)
+        if not token:
+            continue
+        total = 0
+        for ch, nxt in zip(token, token[1:] + " "):
+            value = _ROMAN_VALUES[ch]
+            total += -value if _ROMAN_VALUES.get(nxt, 0) > value else value
+        found.add(total)
+    return found
+
+
+def _variant_tokens(name: str) -> set:
+    """Model-suffix / Ausf. letter tokens of ``name`` ({"A1"} for "M4A1", {"ausf:D"} for "Ausf. D")."""
+    tokens = {m.group(1) for m in _MODEL_SUFFIX.finditer(name or "")}
+    tokens |= {f"ausf:{m.group(1).upper()}" for m in _AUSF_LETTER.finditer(name or "")}
+    return tokens
+
+
 def _equipment_numeric_conflict(a: str, b: str) -> bool:
-    """True if two equipment names carry DIFFERENT numeric tokens (calibers/designations), which
-    means they are distinct equipment and must NOT be fuzzy-merged despite a high string ratio.
+    """True if two equipment names carry DIFFERENT designations, which means they are distinct
+    equipment and must NOT be fuzzy-merged despite a high string ratio.
 
-    "105-mm howitzer" vs "155-mm howitzer" -> {105} != {155} -> CONFLICT (block merge).
-    "M4 Sherman"      vs "M4A1 Sherman"    -> {4} vs {4,1}; 4 is shared and neither is a pure
-      disjoint caliber set -> NO conflict (legitimate variant, allow merge).
-    Rule: extract integer runs from each name; if BOTH have numbers and the sets are DISJOINT
-    (no shared number), they conflict. If one has no numbers, or they share a number, no conflict.
+    Three independent checks, any one blocks the merge:
+    * integers: "105-mm howitzer" vs "155-mm howitzer" -> {105} vs {155}, disjoint -> CONFLICT.
+      "M4 Sherman" vs "M4 Sherman (75mm)" share 4 -> no conflict. If one name has no numbers,
+      or they share a number, there is no conflict.
+    * roman numerals, compared as numbers: "Panzer IV" vs "Panzer VI", "Tiger I" vs "Tiger II"
+      -> CONFLICT; "Panzer IV" vs "PzKpfw IV" -> same {4} -> no conflict.
+    * model suffixes when BOTH names carry one: "M4A1" vs "M4A3" (A1 vs A3), "Ausf. D" vs
+      "Ausf. G" -> CONFLICT. "M4" vs "M4A1" (one bare) stays a legitimate variant: allowed.
     """
-    import re as _re
-
-    na = set(_re.findall(r"\d+", a or ""))
-    nb = set(_re.findall(r"\d+", b or ""))
-    if not na or not nb:
-        return False
-    return na.isdisjoint(nb)
+    na = set(re.findall(r"\d+", a or ""))
+    nb = set(re.findall(r"\d+", b or ""))
+    if na and nb and na.isdisjoint(nb):
+        return True
+    return any(
+        x and y and x != y
+        for x, y in (
+            (_roman_numbers(a), _roman_numbers(b)),
+            (_variant_tokens(a), _variant_tokens(b)),
+        )
+    )
 
 
 def _find_matching_equipment(
@@ -1432,31 +1505,70 @@ def _find_matching_equipment(
     return _fuzzy_match_equipment(common_name, equipment_index)
 
 
+def _stable_dedup(items: list) -> list:
+    """Order-preserving dedup that also accepts unhashable items (dicts/lists)."""
+    out: list = []
+    seen: set = set()
+    for item in items:
+        try:
+            k = json.dumps(item, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            k = repr(item)
+        if k not in seen:
+            seen.add(k)
+            out.append(item)
+    return out
+
+
+def _merge_variants(existing: dict, incoming: list) -> None:
+    """Merge variants by variant_name; first writer wins. A variant with no name is kept as-is
+    (deduplicated) rather than raising KeyError."""
+    merged: Dict[str, dict] = {}
+    nameless: list = []
+    for v in list(existing.get("variants") or []) + list(incoming):
+        name = v.get("variant_name") if isinstance(v, dict) else None
+        if not name:
+            nameless.append(v)
+        elif name not in merged:
+            merged[name] = v
+    existing["variants"] = _stable_dedup(list(merged.values()) + nameless)
+
+
+def _fill_if_empty(existing: dict, equipment_data: dict, key: str) -> None:
+    """First non-empty value wins; a description keeps the source URL it was written from."""
+    if existing.get(key):
+        return
+    existing[key] = equipment_data[key]
+    if key == "description" and equipment_data.get("description_source_url"):
+        existing["description_source_url"] = equipment_data["description_source_url"]
+
+
+def _merge_one_field(existing: dict, equipment_data: dict, key: str) -> None:
+    incoming = equipment_data.get(key)
+    if not incoming:
+        return
+    if key == "alternate_names":
+        existing[key] = _stable_dedup(list(existing.get(key) or []) + incoming)
+    elif key == "variants":
+        _merge_variants(existing, incoming)
+    elif key == "specifications" and isinstance(incoming, dict):
+        existing[key] = {**incoming, **(existing.get(key) or {})}
+    else:
+        _fill_if_empty(existing, equipment_data, key)
+
+
 def _merge_equipment_fields(existing: dict, equipment_data: dict) -> None:
-    """Merge equipment fields from new data into existing."""
-    for key in [
+    """Merge equipment fields from new data into existing, deterministically: the FIRST
+    non-empty description/subcategory wins (it keeps its description_source_url), specifications
+    are merged key by key with existing keys winning, lists keep first-seen order."""
+    for key in (
         "description",
         "alternate_names",
         "subcategory",
         "variants",
         "specifications",
-    ]:
-        if key not in equipment_data or not equipment_data[key]:
-            continue
-
-        if key == "alternate_names" and key in existing:
-            # Merge alternate names
-            existing[key] = list(set(existing[key] + equipment_data[key]))
-        elif key == "variants" and key in existing:
-            # Merge variants by variant_name
-            existing_variants = {
-                v["variant_name"]: v for v in existing.get("variants", [])
-            }
-            for new_variant in equipment_data.get("variants", []):
-                existing_variants[new_variant["variant_name"]] = new_variant
-            existing["variants"] = list(existing_variants.values())
-        else:
-            existing[key] = equipment_data[key]
+    ):
+        _merge_one_field(existing, equipment_data, key)
 
     _merge_related_equipment(existing, equipment_data)
     _merge_crew_accounts(existing, equipment_data)
@@ -1509,19 +1621,59 @@ def _merge_crew_accounts(existing: dict, equipment_data: dict) -> None:
 
 def _merge_related_equipment(existing: dict, equipment_data: dict) -> None:
     """Accumulate narrative-sourced related_equipment across mentions, deduped by
-    (relationship, lowercased name). New relationships are added; exact duplicates
+    (lowercased relationship, lowercased name). New relationships are added; exact duplicates
     collapse (conflicting/different relationships are all kept — each is traceable)."""
     incoming = equipment_data.get("related_equipment") or []
     if not incoming:
         return
     merged = list(existing.get("related_equipment") or [])
-    seen = {(r.get("relationship"), (r.get("name") or "").lower()) for r in merged}
-    for rel in incoming:
-        key = (rel.get("relationship"), (rel.get("name") or "").lower())
-        if key not in seen:
-            merged.append(rel)
-            seen.add(key)
+    _accumulate_deduped(
+        merged,
+        incoming,
+        lambda r: (
+            (r.get("relationship") or "").lower(),
+            (r.get("name") or "").lower(),
+        ),
+    )
     existing["related_equipment"] = merged
+
+
+def _enrichment_delta(
+    eq_file: Path,
+    new_mention: dict,
+    equipment_data: dict,
+    matched_name: str,
+    grok_client: Optional[GrokClient],
+) -> dict:
+    """The fields an enrichment RETRY would set on the stored record, worked out on a COPY with the
+    lock NOT held (the Grok / encyclopedia calls take seconds to minutes and must not block the
+    other writers of the record). {} when there is nothing to retry. A record whose first
+    enrichment FAILED was saved without an enrichment_status stamp; a later mention is our chance
+    to retry (idempotent: _enrich_on_identity no-ops once stamped). May raise BatchModeCollecting
+    before anything is written, as before."""
+    import copy
+
+    from src.schemas.schema_contract import read_for_update
+
+    if not grok_client:
+        return {}
+    try:
+        work = read_json(eq_file, default=None, on_corrupt=RAISE)
+    except Exception:  # noqa: BLE001 - locked_json reads it again and reports it
+        return {}
+    if not isinstance(work, dict):
+        return {}
+    work, skip = read_for_update(work, SCHEMA_TARGET, logger, matched_name)
+    if skip or work.get("enrichment_status"):
+        return {}
+    if not merge_mentions(work["event_mentions"], [copy.deepcopy(new_mention)]):
+        return (
+            {}
+        )  # the mention is already there: nothing is merged, so nothing is retried
+    _merge_equipment_fields(work, equipment_data)
+    before = copy.deepcopy(work)
+    _enrich_on_identity(work, grok_client)
+    return {k: v for k, v in work.items() if k not in before or before[k] != v}
 
 
 def _merge_into_existing(
@@ -1535,8 +1687,12 @@ def _merge_into_existing(
     logger.debug("Merging mention into existing equipment: %s", matched_name)
 
     # Load existing
-    from src.utils.file_lock import locked_json
     from src.schemas.schema_contract import read_for_update
+
+    # slow work first, on a copy: the lock below covers only the read-modify-write
+    enrichment = _enrichment_delta(
+        eq_file, new_mention, equipment_data, matched_name, grok_client
+    )
 
     with locked_json(eq_file) as (existing, save):
         # Read the historical record under this module's schema contract: a FUTURE-schema
@@ -1556,16 +1712,15 @@ def _merge_into_existing(
             # Update optional fields
             _merge_equipment_fields(existing, equipment_data)
 
-            # Enrichment RETRY: a record whose first enrichment FAILED was saved without an
-            # enrichment_status stamp. A later mention is our chance to retry (idempotent —
-            # _enrich_on_identity no-ops once stamped). Already-enriched records are untouched.
-            if grok_client and not existing.get("enrichment_status"):
-                _enrich_on_identity(existing, grok_client)
+            # Enrichment RETRY result: only the fields enrichment set, and only while no other
+            # writer has enriched the record in the meantime.
+            if enrichment and not existing.get("enrichment_status"):
+                existing.update(enrichment)
 
             # Stamp last-modified (equipment previously only set extracted_date on create).
-            existing["_last_updated"] = datetime.now(timezone.utc).date().isoformat()
+            existing["_last_updated"] = utc_today_iso()
 
-            # Save
+            # Save (False: the write guard refused it; it alerted, and the mention is not stored)
             save(existing)
 
     return eq_file
@@ -1825,7 +1980,6 @@ def _is_enrichment_target(equipment_data: dict, grok_client: GrokClient) -> bool
 
 def _alert_enrich_deferred(equipment_data: dict, err: Exception) -> None:
     """One counted alert per name (the wikimedia/grokipedia transient lines say why)."""
-    from src.utils.observe import observe_warn_counted
 
     name = str(equipment_data.get("common_name") or "")
     observe_warn_counted(
@@ -1891,14 +2045,26 @@ def _enrich_on_identity(
         # Unknown, not a miss: no enrichment_status and no checked stamp, so it is retried.
         _alert_enrich_deferred(equipment_data, e)
     except Exception as e:  # noqa: BLE001 - enrichment is best-effort, never block
-        # Stamp the CHECK even on failure so the staleness gate still advances (limit
-        # updates); leave enrichment_status unset so a later run can still retry.
-        stamp_checked(equipment_data)
-        logger.warning(
-            "Identity enrichment failed for %s: %s",
-            equipment_data.get("common_name"),
-            e,
+        # A failure is NOT a negative result: no checked stamp and no enrichment_status, so the
+        # record is retried on its next mention / Phase 2 run.
+        name = str(equipment_data.get("common_name") or "")
+        # keyed by exception TYPE: an outage (Grok/Wikipedia down) hits every record, and one
+        # alert per record would flood SNS. The count rides in each (1st, then every 25th) alert.
+        observe_warn_counted(
+            "equipment",
+            "enrich_failed",
+            key=(type(e).__name__,),
+            note=(
+                "identity enrichment raised; the record was left unenriched and unstamped, so "
+                "it is retried next run. Fix the cause named in `error` if this repeats"
+            ),
+            name=name,
+            error=f"{type(e).__name__}: {e}",
         )
+
+
+class EquipmentWriteRefused(RuntimeError):
+    """The schema guard refused an equipment record (write_json_with_lock returned False)."""
 
 
 def _create_new_equipment(
@@ -1908,8 +2074,11 @@ def _create_new_equipment(
     equipment_index: Dict[str, Path],
     grok_client: Optional[GrokClient],
     enable_enrichment: bool,
+    enrich_now: bool = True,
 ) -> Path:
-    """Create new equipment file."""
+    """Create new equipment file. ``enrich_now=False``: the caller has already enriched
+    ``equipment_data`` (outside its lock: the encyclopedia calls take seconds to minutes).
+    """
     common_name = equipment_data["common_name"]
     logger.debug("Creating new equipment file: %s", common_name)
 
@@ -1917,19 +2086,20 @@ def _create_new_equipment(
     # (M4 Sherman, M2 .50 cal), Grokipedia/Wikipedia text enrichment is the natural next step
     # — not an opt-in flag. Generic records (bare "tank") stay unenriched. Enriched once,
     # stamped (never re-enriched). Images: Phase 3 (vision-checked).
-    _enrich_on_identity(equipment_data, grok_client)
+    if enrich_now:
+        _enrich_on_identity(equipment_data, grok_client)
 
-    equipment_id = str(ulid.new())
+    equipment_id = new_ulid()
     equipment_data["EquipmentID"] = equipment_id
     equipment_data["event_mentions"] = [new_mention]
-    equipment_data["extracted_date"] = datetime.now(timezone.utc).isoformat()
-    equipment_data["_last_updated"] = datetime.now(timezone.utc).date().isoformat()
+    equipment_data["extracted_date"] = utc_now_iso()
+    equipment_data["_last_updated"] = utc_today_iso()
 
     # Path-traversal guard (common_name is LLM-derived): harden + contain (write does
     # mkdir(parents=True)); fall back to the equipment ULID.
     from src.extraction.batch_parallel import (
-        _safe_entity_filename,
         _contained_entity_path,
+        _safe_entity_filename,
     )
 
     safe_name = common_name.replace(" ", "_").replace("/", "_")[:120]
@@ -1942,7 +2112,12 @@ def _create_new_equipment(
 
     from src.utils.file_lock import write_json_with_lock
 
-    write_json_with_lock(eq_file, equipment_data, entity="equipment")
+    if not write_json_with_lock(eq_file, equipment_data, entity="equipment"):
+        # refused by the write guard (alerted there): nothing is indexed, so no mention points at
+        # a record that does not exist; _persist_equipment_item reports the item as not saved
+        raise EquipmentWriteRefused(
+            f"the equipment record for {common_name!r} was refused by the write guard"
+        )
 
     # Update index (prefer technical_identifier for stability)
     index_key = equipment_data.get("technical_identifier") or common_name
@@ -1990,27 +2165,37 @@ def merge_or_create_equipment(
     # Find matching equipment (canonical identity is the most stable key)
     technical_id = equipment_data.get("technical_identifier", "")
     canonical = equipment_data.get("canonical_name", "")
-    with _FIND_OR_CREATE_LOCK:
-        # chapters run in parallel threads, each with its own index snapshot: see the records
-        # the others created this run, and find + create as ONE step - else two chapters each
-        # created their own "M4 Sherman" (left to the dedup review)
-        _see_created_this_run(equipment_index, equipment_dir)
-        matched_name = _find_matching_equipment(
-            common_name, equipment_index, technical_id, canonical, canonical_only=vessel
-        )
-        if not matched_name:
-            known = set(equipment_index)
-            created = _create_new_equipment(
-                equipment_data,
-                new_mention,
-                equipment_dir,
+    enriched = False
+    while True:
+        with _FIND_OR_CREATE_LOCK:
+            # chapters run in parallel threads, each with its own index snapshot: see the records
+            # the others created this run, and find + create as ONE step - else two chapters each
+            # created their own "M4 Sherman" (left to the dedup review)
+            _see_created_this_run(equipment_index, equipment_dir)
+            matched_name = _find_matching_equipment(
+                common_name,
                 equipment_index,
-                grok_client,
-                enable_enrichment,
+                technical_id,
+                canonical,
+                canonical_only=vessel,
             )
-            for key in set(equipment_index) - known:
-                _CREATED_THIS_RUN[key] = equipment_index[key]
-            return created
+            if matched_name:
+                break
+            if enriched:
+                return _create_and_register(
+                    equipment_data,
+                    new_mention,
+                    equipment_dir,
+                    equipment_index,
+                    grok_client,
+                    enable_enrichment,
+                )
+        # Not found: enrich OUTSIDE the lock (the encyclopedia calls take seconds to minutes and
+        # must not hold up the other chapters), then look again under it - another chapter may
+        # have created the record meanwhile. BatchModeCollecting propagates: nothing is written.
+        _enrich_on_identity(equipment_data, grok_client)
+        canonical = equipment_data.get("canonical_name", "")
+        enriched = True
     return _merge_into_existing(
         equipment_index[matched_name],
         new_mention,
@@ -2018,6 +2203,30 @@ def merge_or_create_equipment(
         matched_name,
         grok_client,
     )
+
+
+def _create_and_register(
+    equipment_data: dict,
+    new_mention: dict,
+    equipment_dir: Path,
+    equipment_index: Dict[str, Path],
+    grok_client: Optional[GrokClient],
+    enable_enrichment: bool,
+) -> Path:
+    """Create the (already enriched) record; the caller holds _FIND_OR_CREATE_LOCK."""
+    known = set(equipment_index)
+    created = _create_new_equipment(
+        equipment_data,
+        new_mention,
+        equipment_dir,
+        equipment_index,
+        grok_client,
+        enable_enrichment,
+        enrich_now=False,
+    )
+    for key in set(equipment_index) - known:
+        _CREATED_THIS_RUN[key] = equipment_index[key]
+    return created
 
 
 def _see_created_this_run(
@@ -2081,7 +2290,6 @@ def _resolve_named_vessel(
     equipment_data["canonical_name"] = (
         f"{name} (unresolved vessel, {year})" if year else f"{name} (unresolved vessel)"
     )
-    from src.utils.observe import observe_warn_counted
 
     observe_warn_counted(
         "equipment",
@@ -2103,6 +2311,14 @@ def _resolve_named_vessel(
         transient=transient,
     )
     return True
+
+
+def _ids(event_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The ``event_id`` and ``book`` fields an equipment alert carries so it names the chapter to
+    re-run (never raises)."""
+    event = (event_data or {}).get("Event") if isinstance(event_data, dict) else None
+    event_id = event.get("EventID", "") if isinstance(event, dict) else ""
+    return {"event_id": event_id, "book": current_book.get() or ""}
 
 
 def _validate_event_data(event_data: Dict[str, Any], event_file: Path) -> bool:
@@ -2191,7 +2407,7 @@ def _extract_equipment_with_llm(
             event_id=(event_data.get("Event") or {}).get("EventID", ""),
             note="refine returned no usable classification; kept minimal present record",
         )
-    return _fix_invalid_ulids(refined)
+    return fix_invalid_ulids(refined, "EquipmentID", skip_keys={_SETTLED_SE})
 
 
 def _extract_equipment_broad(
@@ -2212,9 +2428,17 @@ def _extract_equipment_broad(
             return _extract_equipment_broad_one({}, event_data, grok_client)
         except BatchModeCollecting:
             raise
-        except (
-            Exception
-        ):  # noqa: BLE001 - alerted as broad_failed; a loud empty, not a crash
+        except Exception as e:  # noqa: BLE001 - a loud empty, not a crash
+            # _extract_equipment_broad_one alerts broad_failed for the whole-event call; this
+            # covers the rest of the event (prompt render, cache key, pinning), which it does not
+            observe_error(
+                "equipment",
+                "broad_event_failed",
+                note="equipment extraction produced nothing for this whole event; re-run Phase 2 "
+                "equipment for the book (the event is not marked processed)",
+                reason=type(e).__name__,
+                **_ids(event_data),
+            )
             return []
     found = per_sub_event.run_sync(
         lambda se, view: _extract_equipment_broad_one(se, view, grok_client),
@@ -2260,7 +2484,14 @@ def _extract_equipment_broad_one(
         if (
             not se
         ):  # whole-event call; a sub-event's failure is alerted by sub_events.run_sync
-            observe_error("equipment", "broad_failed", reason=type(e).__name__)
+            observe_error(
+                "equipment",
+                "broad_failed",
+                note="the broad equipment call for this event failed; re-run Phase 2 equipment "
+                "for the book and check the Grok errors in this log",
+                reason=type(e).__name__,
+                **_ids(view),
+            )
         raise
     if isinstance(out, dict):
         for _k in ("Equipment", "equipment"):
@@ -2269,6 +2500,13 @@ def _extract_equipment_broad_one(
                 break
     items: List[Any] = out if isinstance(out, list) else []
     return _pin_all(items, se)
+
+
+# Private item keys: the sub-event an item was settled in, and (an unquoted item only) that
+# sub-event's paragraph numbers as refine CONTEXT. Never cited, never persisted:
+# ``_prepare_equipment_item`` pops both before the item is validated.
+_SETTLED_SE = "_settled_se"
+_CONTEXT_NUMS = "_context_nums"
 
 
 def _pin_all(items: List[Any], se: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -2310,7 +2548,14 @@ def _pin_to_sub_event(
         return item
     item = {**item, "paragraph_numbers": []}
     nums = settle_item(item, fulltext, "equipment", str(se.get("Sub-eventID", "")))
-    return item if nums is not None else None
+    if nums is None:
+        return None
+    if not item.get(
+        "paragraph_numbers"
+    ):  # unquoted: no citation, the window is context
+        item[_SETTLED_SE] = str(se.get("Sub-eventID", ""))
+        item[_CONTEXT_NUMS] = sorted(_sub_event_paragraphs(se))
+    return item
 
 
 def _build_extended_text(
@@ -2460,14 +2705,27 @@ def _refine_or_fallback(
     except Exception as e:  # noqa: BLE001 - never lose the broad find
         name = str(item.get("name") or item.get("common_name") or "").strip()
         observe_error(
-            "equipment", "refine_failed", reason=type(e).__name__, item=name[:40]
+            "equipment",
+            "refine_failed",
+            note="refining this equipment item failed; the broad find was kept as a minimal "
+            "record. Re-run Phase 2 equipment for the book to refine it",
+            reason=type(e).__name__,
+            item=name[:40],
+            **_ids(event_data),
         )
         rec = _unwrap_refined_record(None, name)
         rec["original_text"] = str(item.get("original_text", "")).strip() or None
         rec["paragraph_numbers"] = list(
             item.get("paragraph_numbers") or []
         )  # pinned ints
+        if item.get(_SETTLED_SE):
+            rec[_SETTLED_SE] = item[_SETTLED_SE]
         return rec
+
+
+def _context_nums(item: Dict[str, Any]) -> List[int]:
+    """The paragraphs of the window an unquoted item was settled in (refine context only)."""
+    return [n for n in item.get(_CONTEXT_NUMS) or [] if isinstance(n, int)]
 
 
 def _refine_equipment_item(
@@ -2485,7 +2743,8 @@ def _refine_equipment_item(
         item.get("paragraph_numbers"), scope="equipment.broad", subject=name
     )
     extended_text = _build_extended_text(event_data, paras)
-    out = _call_refine(name, original_text, extended_text, event_data, grok_client)
+    context = extended_text or _build_extended_text(event_data, _context_nums(item))
+    out = _call_refine(name, original_text, context, event_data, grok_client)
     rec = _unwrap_refined_record(out, name)
     # provenance: always carry both the tight anchor + the context window
     rec.setdefault("common_name", name)
@@ -2501,6 +2760,12 @@ def _refine_equipment_item(
             )
             or paras
         )
+    elif item.get(_SETTLED_SE):
+        rec["paragraph_numbers"] = (
+            []
+        )  # unquoted: numbers the model gives are not credited
+    if item.get(_SETTLED_SE):
+        rec[_SETTLED_SE] = item[_SETTLED_SE]
     _backfill_operating_country(rec, extended_text)
     return rec
 
@@ -2542,7 +2807,13 @@ def _call_refine(
         Exception
     ) as e:  # noqa: BLE001 - never lose the item; caller emits a minimal record
         observe_error(
-            "equipment", "refine_failed", reason=type(e).__name__, item=name[:40]
+            "equipment",
+            "refine_failed",
+            note="the refine call for this equipment item failed; the broad find is kept as a "
+            "minimal record. Re-run Phase 2 equipment for the book to refine it",
+            reason=type(e).__name__,
+            item=name[:40],
+            **_ids(event_data),
         )
         return None
 
@@ -2610,36 +2881,68 @@ def _equipment_cache_key(
     )
 
 
-def _find_sub_event(
-    event_data: Dict[str, Any], paragraph_numbers: List[int]
-) -> Dict[str, Any]:
-    """Find the sub-event matching the given paragraph numbers."""
-    from src.utils.paragraph_numbers import paragraph_number as _para_number
-
-    sub_events = event_data["Event"].get("Sub-events", [])
-    if not sub_events:
-        return {}
-    if not paragraph_numbers:
-        return sub_events[0]
-
-    # Match by paragraph number in fulltext keys
-    for se in sub_events:
-        fulltext = se.get("Sub-event_fulltext", {})
-        if isinstance(fulltext, dict):
-            for key in fulltext:
-                if _para_number(key) in paragraph_numbers:
-                    return se
-    from src.utils.observe import observe_warn_counted
-
+def _warn_sub_event_unmatched(
+    event_data: Dict[str, Any],
+    paragraph_numbers: List[int],
+    reason: str = "no_paragraph_match",
+) -> None:
+    """No single sub-event can be attributed to the item: counted, actionable."""
     observe_warn_counted(
         "equipment",
         "sub_event_unmatched",
-        key=(event_data["Event"].get("EventID", ""),),
+        key=(reason,),
+        event_id=event_data["Event"].get("EventID", ""),
         paragraphs=",".join(str(n) for n in paragraph_numbers[:5]),
-        note="no sub-event holds the item's paragraphs (events left them out?): the mention was "
-        "put on the FIRST sub-event - check events coverage",
+        note="the mention has no sub-event (Sub_eventID left null, no guess, no date link): its "
+        "paragraphs match no sub-event or it has none and the event has several; review "
+        "events coverage for this EventID",
     )
-    return sub_events[0]
+
+
+def _match_sub_event(
+    sub_events: List[Dict[str, Any]],
+    paragraph_numbers: List[int],
+    settled_se: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """The sub-event holding the paragraphs, or (unquoted) the one the item was settled in."""
+    from src.utils.paragraph_numbers import paragraph_number as _para_number
+
+    for se in sub_events:
+        if not paragraph_numbers:
+            if settled_se and se.get("Sub-eventID") == settled_se:
+                return se
+            continue
+        fulltext = se.get("Sub-event_fulltext", {})
+        if isinstance(fulltext, dict) and any(
+            _para_number(key) in paragraph_numbers for key in fulltext
+        ):
+            return se
+    return None
+
+
+def _find_sub_event(
+    event_data: Dict[str, Any],
+    paragraph_numbers: List[int],
+    settled_se: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Find the sub-event matching the given paragraph numbers; an item with no paragraphs
+    (unquoted) belongs to the sub-event it was settled in (``settled_se``). Never guesses:
+    returns {} unless the match is unambiguous (or the event has exactly one sub-event).
+    """
+    sub_events = event_data["Event"].get("Sub-events", [])
+    if not sub_events:
+        return {}
+    found = _match_sub_event(sub_events, paragraph_numbers, settled_se)
+    if found is not None:
+        return found
+    if len(sub_events) == 1:
+        return sub_events[0]
+    _warn_sub_event_unmatched(
+        event_data,
+        paragraph_numbers,
+        "no_paragraph_match" if paragraph_numbers else "no_paragraphs_unsettled",
+    )
+    return {}
 
 
 def _build_mention(
@@ -2652,14 +2955,13 @@ def _build_mention(
     dates_index: Dict[str, Dict[str, str]],
     output_root: Path,
     places_index: Optional[Dict[str, str]] = None,
+    settled_se: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build equipment mention with all metadata."""
-    sub_event = _find_sub_event(event_data, eq.paragraph_numbers)
-    mention_id = str(ulid.new())
+    sub_event = _find_sub_event(event_data, eq.paragraph_numbers, settled_se)
     mention = {
-        "MentionID": mention_id,
         "EventID": event_data["Event"]["EventID"],
-        "Sub_eventID": sub_event.get("Sub-eventID", str(ulid.new())),
+        "Sub_eventID": sub_event.get("Sub-eventID"),
     }
 
     # Add metadata and event names
@@ -2968,6 +3270,10 @@ def _prepare_equipment_item(
     the canonical identity, re-check fields from the source. Writes nothing, so the items of a
     chapter can be prepared concurrently (and, on a batch collect pass, all queued at once).
     Returns (eq, mention, equipment_data) or None when the item is gated out."""
+    settled_se = eq_data.get(_SETTLED_SE)
+    eq_data = {
+        k: v for k, v in eq_data.items() if k not in (_SETTLED_SE, _CONTEXT_NUMS)
+    }
     eq = _validate_and_gate_equipment(eq_data)
     if eq is None:
         return None
@@ -2991,6 +3297,7 @@ def _prepare_equipment_item(
         dates_index,
         output_root,
         places_index,
+        settled_se,
     )
     equipment_data = _build_equipment_data(eq)
 
@@ -3006,20 +3313,16 @@ def _prepare_equipment_item(
     return eq, mention, equipment_data
 
 
-def _persist_equipment_item(
-    prepared: Tuple["EquipmentExtraction", Dict[str, Any], Dict[str, Any]],
+def _link_record_level(
+    eq: "EquipmentExtraction",
+    equipment_data: Dict[str, Any],
     people_index: Dict[str, str],
     output_dir: Path,
     equipment_index: Dict[str, Path],
     grok_client: GrokClient,
-    enable_enrichment: bool = False,
-) -> Optional[Path]:
-    """Link related records and merge or create the equipment file. Writes, so the items of a
-    chapter are persisted one after another. On a batch collect pass a call here (vessel
-    disambiguation, enrichment) raises BatchModeCollecting before this item's record is written;
-    an item already written is a no-op when its chapter is processed again (one mention per
-    sub-event)."""
-    eq, mention, equipment_data = prepared
+    mention: Dict[str, Any],
+) -> None:
+    """Stamp the narrative-sourced record-level links on ``equipment_data``."""
 
     # Record-level related_equipment (narrative-sourced). Resolve/auto-create distinct
     # related records so links carry a real EquipmentID.
@@ -3044,6 +3347,31 @@ def _persist_equipment_item(
         if linked_env:
             equipment_data["environmental_performance"] = linked_env
 
+
+def _persist_equipment_item(
+    prepared: Tuple["EquipmentExtraction", Dict[str, Any], Dict[str, Any]],
+    people_index: Dict[str, str],
+    output_dir: Path,
+    equipment_index: Dict[str, Path],
+    grok_client: GrokClient,
+    enable_enrichment: bool = False,
+) -> Optional[Path]:
+    """Link related records and merge or create the equipment file. Writes, so the items of a
+    chapter are persisted one after another. On a batch collect pass a call here (vessel
+    disambiguation, enrichment) raises BatchModeCollecting before this item's record is written;
+    an item already written is a no-op when its chapter is processed again (one mention per
+    sub-event)."""
+    eq, mention, equipment_data = prepared
+    _link_record_level(
+        eq,
+        equipment_data,
+        people_index,
+        output_dir,
+        equipment_index,
+        grok_client,
+        mention,
+    )
+
     # Merge or create
     try:
         eq_file = merge_or_create_equipment(
@@ -3059,23 +3387,51 @@ def _persist_equipment_item(
     except BatchModeCollecting:
         raise  # batch collect pass: a Grok call was queued; the retrieve pass saves it
     except Exception as e:
-        logger.error("Failed to save equipment '%s': %s", eq.common_name, e)
+        observe_error(
+            "equipment",
+            "save_failed",
+            note="an equipment record was NOT written; re-run Phase 2 equipment for the book",
+            item=str(eq.common_name)[:60],
+            reason=type(e).__name__,
+            event_id=mention.get("EventID", "") if isinstance(mention, dict) else "",
+            book=current_book.get() or "",
+        )
         return None
 
 
 def _load_event_data(event_file: Path) -> Optional[Dict[str, Any]]:
     """Load and validate event data from file."""
-    try:
-        with open(event_file, encoding="utf-8") as f:
-            event_data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError) as e:
-        logger.error("Failed to load event file {event_file}: %s", e)
+    event_data = read_json(
+        event_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="equipment",
+        note=f"{event_file.name} cannot be read, so no equipment is extracted from it; repair "
+        "the file (re-run Phase 2 events for the chapter), then re-run the step",
+    )
+    if event_data is None:
+        logger.error("Failed to load event file %s (missing or unreadable)", event_file)
         return None
 
     if not _validate_event_data(event_data, event_file):
         return None
 
     return event_data
+
+
+def _rebuild_index_alerted(output_dir: Path) -> None:
+    """Rebuild equipment/index.json; a failure is alerted (never raised) so the chapter's other
+    work finishes."""
+    try:
+        generate_equipment_index(output_dir)
+    except Exception as e:  # noqa: BLE001
+        observe_error(
+            "equipment",
+            "index_generation_failed",
+            note="equipment/index.json was NOT rebuilt, so new records are missing from it; "
+            "fix the error named here and re-run Phase 2 equipment (or rebuild the index)",
+            error=f"{type(e).__name__}: {e}",
+        )
 
 
 def _finalize_extraction(
@@ -3086,13 +3442,10 @@ def _finalize_extraction(
 ) -> None:
     """Generate index and mark event as processed."""
     if modified_files:
-        try:
-            generate_equipment_index(output_dir)
-        except Exception as e:
-            logger.warning("Failed to generate index: %s", e)
+        _rebuild_index_alerted(output_dir)
 
     processed[str(event_file)] = True
-    _save_processed_registry(output_dir, processed)
+    save_processed_registry(output_dir, "equipment", {str(event_file): True})
 
 
 def _link_supporting_units(
@@ -3152,11 +3505,10 @@ def _resolve_support_equipment_id(
             path = equipment_index.get(matched)
     if not path:
         return None
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f).get("EquipmentID")
-    except Exception:  # nosec B110 - best-effort link
-        return None
+    rec = load_record(
+        Path(path), "equipment"
+    )  # best-effort link; corrupt: alerted once
+    return rec.get("EquipmentID") if rec else None
 
 
 def _link_crew_accounts(
@@ -3282,10 +3634,71 @@ def _stub_mention(
         for k in _SOURCE_LOCATION_KEYS
         if source_mention.get(k) is not None
     }
-    mention["MentionID"] = str(ulid.new())
     mention["original_text"] = original_text or source_mention.get("original_text")
     mention["context"] = f"named as related equipment ({relation or 'related'})"
     return mention
+
+
+def _stub_equipment_id(name: str) -> str:
+    """EquipmentID of a NEW related-equipment stub: deterministic from the normalised name, so two
+    ECS tasks that both create a stub for the same piece write the SAME file, which the shared-record
+    upload merges (``shared_record_upload``) instead of keeping two records. Used only for stubs
+    created from now on; existing records keep the id they have. A name with no letters or digits
+    gets a random ULID."""
+    from src.utils.deterministic_ids import equipment_stub_id
+
+    return equipment_stub_id(name) or new_ulid()
+
+
+def _write_stub(
+    name: str,
+    record: Dict[str, Any],
+    equipment_index: Dict[str, Path],
+    output_dir: Path,
+) -> Optional[str]:
+    """Write the stub file, register it in the index and ``_CREATED_THIS_RUN``; the caller holds
+    ``_FIND_OR_CREATE_LOCK``. A file already there (an earlier run or task, same deterministic id)
+    is never overwritten: its id is returned and it is registered."""
+    from src.extraction.batch_parallel import (
+        _contained_entity_path,
+        _safe_entity_filename,
+    )
+    from src.utils.file_lock import write_json_with_lock
+
+    equipment_id = record["EquipmentID"]
+    # Path-traversal guard (name is LLM-derived): harden + contain; fall back to the ULID.
+    safe_name = name.replace(" ", "_").replace("/", "_")[:120]
+    _eqname = _safe_entity_filename(
+        f"{safe_name}_{equipment_id[-8:]}.json", f"equipment_{equipment_id[-12:]}"
+    )
+    eq_file = _contained_entity_path(output_dir, _eqname)
+    if eq_file is None:
+        eq_file = output_dir / f"equipment_{equipment_id[-12:]}.json"
+    if eq_file.exists():
+        present = read_json(eq_file, default=None, on_corrupt=ALERT, scope="equipment")
+        if isinstance(present, dict) and present.get("EquipmentID"):
+            equipment_index[name] = _CREATED_THIS_RUN[name] = eq_file
+            return str(present["EquipmentID"])
+        from src.utils.observe import observe_error
+
+        observe_error(
+            "equipment",
+            "stub_file_unreadable",
+            note=(
+                f"stub file {eq_file} exists but is unreadable or has no EquipmentID; it was NOT "
+                "overwritten and no stub was created. Repair or remove the file, then re-run."
+            ),
+            equipment=name,
+            path=str(eq_file),
+        )
+        return None
+    if not write_json_with_lock(eq_file, record, entity="equipment"):
+        # refused by the write guard (alerted there): no record, so no index entry and no
+        # EquipmentID for the link to point at; it falls back to the name only
+        return None
+    equipment_index[name] = _CREATED_THIS_RUN[name] = eq_file
+    logger.info("  ＋ Auto-created related equipment record: %s", name)
+    return equipment_id
 
 
 def _autocreate_minimal_equipment(
@@ -3301,56 +3714,39 @@ def _autocreate_minimal_equipment(
     identity (e.g. 'M26 Pershing') it is enriched on creation (Grokipedia/Wikipedia text;
     images come from Phase 3). Registers it in the index. Returns the EquipmentID."""
     try:
-        equipment_id = str(ulid.new())
+        with (
+            _FIND_OR_CREATE_LOCK
+        ):  # another chapter thread may have created it meanwhile
+            _see_created_this_run(equipment_index, output_dir)
+            known_id = _resolve_support_equipment_id(name, equipment_index)
+        if known_id:
+            return known_id
+        equipment_id = _stub_equipment_id(name)
         record: Dict[str, Any] = {
             "EquipmentID": equipment_id,
             "common_name": name,
-            "extracted_date": datetime.now(timezone.utc).isoformat(),
+            "extracted_date": utc_now_iso(),
             # the mention that names it: a stub is traceable to its source like any record
             "event_mentions": [mention] if mention else [],
         }
-        # Enrich the stub on identity (no Sub_eventID -> no date context).
+        # Enrich the stub on identity (no Sub_eventID -> no date context). Outside the lock: the
+        # encyclopedia calls take long and must not hold up the other chapters.
         _enrich_on_identity(record, grok_client)
-        # Path-traversal guard (name is LLM-derived): harden + contain; fall back to the ULID.
-        from src.extraction.batch_parallel import (
-            _safe_entity_filename,
-            _contained_entity_path,
-        )
-
-        safe_name = name.replace(" ", "_").replace("/", "_")[:120]
-        _eqname = _safe_entity_filename(
-            f"{safe_name}_{equipment_id[-8:]}.json", f"equipment_{equipment_id[-12:]}"
-        )
-        eq_file = _contained_entity_path(output_dir, _eqname)
-        if eq_file is None:
-            eq_file = output_dir / f"equipment_{equipment_id[-12:]}.json"
-        from src.utils.file_lock import write_json_with_lock
-
-        write_json_with_lock(eq_file, record, entity="equipment")
-        equipment_index[name] = eq_file
-        logger.info("  ＋ Auto-created related equipment record: %s", name)
-        return equipment_id
+        with _FIND_OR_CREATE_LOCK:
+            return _write_stub(name, record, equipment_index, output_dir)
     except BatchModeCollecting:
         raise  # batch collect pass: the stub's enrichment is queued; it is created next round
     except Exception as e:  # noqa: BLE001 - best-effort; link falls back to name-only
-        logger.warning("Could not auto-create related equipment '%s': %s", name, e)
+        observe_warn_counted(
+            "equipment",
+            "autocreate_failed",
+            key=(type(e).__name__,),
+            name=name[:60],
+            error=f"{type(e).__name__}: {e}",
+            note="a related-equipment record could not be created, so the link holds the name "
+            "only; fix the error named here and re-run Phase 2 equipment for the book",
+        )
         return None
-
-
-def _load_processed_registry(output_dir: Path) -> Dict[str, bool]:
-    """Load processed events registry."""
-    processed_registry = output_dir / ".processed_events.json"
-    if processed_registry.exists():
-        with open(processed_registry, encoding="utf-8") as f:
-            return json.load(f)
-    return {}
-
-
-def _save_processed_registry(output_dir: Path, processed: Dict[str, bool]) -> None:
-    """Save processed events registry."""
-    processed_registry = output_dir / ".processed_events.json"
-    with open(processed_registry, "w") as f:
-        json.dump(processed, f, indent=2)
 
 
 def _link_entity(
@@ -3442,11 +3838,14 @@ def _build_performance_notes(eq: EquipmentExtraction) -> Optional[Dict[str, List
 def _add_metadata_to_mention(
     mention: Dict[str, Any], event_data: Dict[str, Any]
 ) -> None:
-    """Add book metadata to mention."""
+    """Add book metadata to mention. The book is the slug, like every other record's mention (not
+    the display title: one book, one name): the event's ``metadata`` when it has one, else the book
+    this chapter is extracted for (``current_book``) - event files carry no ``metadata``, so every
+    equipment mention had no book (2026-12-10: 2,586 on USA-E-XChannel)."""
     metadata = event_data.get("metadata", {})
-    if metadata.get("book"):
-        # the slug, like every other record's mention (not the display title: one book, one name)
-        mention["book"] = metadata["book"]
+    book = metadata.get("book") or current_book.get() or ""
+    if book:
+        mention["book"] = book
     if metadata.get("author"):
         mention["author"] = metadata["author"]
     if metadata.get("series"):
@@ -3462,7 +3861,7 @@ def _add_event_names_to_mention(
     if event_data["Event"].get("Event_Name"):
         mention["Event_Name"] = event_data["Event"]["Event_Name"]
     # Find the sub-event matching the mention's Sub_eventID
-    sub_event_id = mention.get("Sub_eventID")
+    sub_event_id = mention_sub_event(mention)
     for se in event_data["Event"].get("Sub-events", []):
         if se.get("Sub-eventID") == sub_event_id and se.get("Sub-event_Name"):
             mention["Sub_event_Name"] = se["Sub-event_Name"]
@@ -3474,41 +3873,25 @@ def _link_date_to_mention(
 ) -> None:
     """Link date to mention."""
     event_id = mention["EventID"]
-    sub_event_id = mention["Sub_eventID"]
+    sub_event_id = mention_sub_event(mention)
+    if not sub_event_id:
+        return
     date_key = f"{event_id}:{sub_event_id}"
     if date_key not in dates_index:
         return
 
     mention["DateID"] = dates_index[date_key]["DateID"]
-    mention["DateMentionID"] = dates_index[date_key]["DateMentionID"]
 
     # Add human-readable date
     date_file = output_root / "dates" / f"{dates_index[date_key]['DateID']}.json"
-    if date_file.exists():
-        with open(date_file, encoding="utf-8") as f:
-            date_data = json.load(f)
-            date_val = date_data.get("date_start") or date_data.get("date")
-            if date_val:
-                mention["date"] = date_val
+    date_data = load_record(
+        date_file, "equipment"
+    )  # missing / corrupt: skipped (alerted)
+    if date_data:
+        date_val = date_data.get("date_start") or date_data.get("date")
+        if date_val:
+            mention["date"] = date_val
     logger.debug("Linked to date %s", mention["DateID"])
-
-
-def _observe_equipment_yield(event_data: dict, produced: int) -> None:
-    """Emit the expected-yield baseline for equipment (fail-safe). Separates a starved event
-    (sub-events had no resolved fulltext) from a genuinely equipment-free section."""
-    try:
-        event_obj = event_data.get("Event", {}) if isinstance(event_data, dict) else {}
-        sub_events = event_obj.get("Sub-events", []) or []
-        event_id = event_obj.get("EventID", "") or "?"
-        observe_yield(
-            "equipment",
-            event_id,
-            len(sub_events),
-            count_nonempty_fulltext(event_data),
-            produced,
-        )
-    except Exception as e:  # noqa: BLE001 - observability must never break extraction
-        logger.debug("equipment yield observe skipped: %s", e)
 
 
 def _observe_equipment_items_dropped(extracted: int, persisted: int) -> None:
@@ -3518,11 +3901,13 @@ def _observe_equipment_items_dropped(extracted: int, persisted: int) -> None:
     """
     dropped = extracted - persisted
     if dropped > 0:
-        logger.warning(
-            "OBSERV equipment.items_dropped dropped=%d extracted=%d persisted=%d",
-            dropped,
-            extracted,
-            persisted,
+        observe(
+            "equipment",
+            "items_dropped",
+            status="warn",
+            dropped=dropped,
+            extracted=extracted,
+            persisted=persisted,
         )
 
 
@@ -3543,6 +3928,44 @@ def _observe_persist_shortfall(
         event_id=(event_data.get("Event") or {}).get("EventID", ""),
         note="refined equipment items did not all persist (gate/merge drop)",
     )
+
+
+def _load_event_indices(
+    event_file: Path, output_dir: Path, output_root: Path
+) -> Optional[tuple]:
+    """(people, people_groups, dates, equipment, places) name indices, or None (alerted) when they
+    cannot be loaded."""
+    try:
+        people_index, people_groups_index, dates_index = load_entity_indices(
+            output_root
+        )
+        equipment_index = load_equipment_index(output_dir)
+        # Places name -> PlaceID index. Use the places module's OWN alias-aware index
+        # (keys on current_name AND every alias) rather than a bare 'name' lookup, so a
+        # mention's place_name resolves even when the source uses an alias/variant. Falls
+        # back to the generic index if the places module is unavailable.
+        try:
+            from src.extraction.places import _build_place_name_index
+
+            places_index, _ = _build_place_name_index(output_root / "places")
+        except Exception:  # noqa: BLE001 - fall back to the generic name index
+            from src.utils.entity_index import build_name_index
+
+            places_index = build_name_index(
+                output_root / "places", "PlaceID", "current_name"
+            )
+    except Exception as e:
+        observe_error(
+            "equipment",
+            "indices_failed",
+            note="the entity indices could not be loaded, so this event's equipment was skipped; "
+            "re-run Phase 2 equipment for the book after fixing the file named by the error type",
+            reason=type(e).__name__,
+            event_file=str(event_file)[-120:],
+            book=current_book.get() or "",
+        )
+        return None
+    return people_index, people_groups_index, dates_index, equipment_index, places_index
 
 
 @for_chapter_book
@@ -3571,7 +3994,7 @@ def extract_equipment_from_event(
 
     # Setup
     output_dir.mkdir(parents=True, exist_ok=True)
-    processed = _load_processed_registry(output_dir)
+    processed = load_processed_registry(output_dir, "equipment")
     if str(event_file) in processed:
         from src.utils.config import should_reprocess
 
@@ -3584,30 +4007,13 @@ def extract_equipment_from_event(
     if not event_data:
         return []
 
-    # Load indices
     output_root = output_root or output_dir.parent
-    try:
-        people_index, people_groups_index, dates_index = load_entity_indices(
-            output_root
-        )
-        equipment_index = load_equipment_index(output_dir)
-        # Places name -> PlaceID index. Use the places module's OWN alias-aware index
-        # (keys on current_name AND every alias) rather than a bare 'name' lookup, so a
-        # mention's place_name resolves even when the source uses an alias/variant. Falls
-        # back to the generic index if the places module is unavailable.
-        try:
-            from src.extraction.places import _build_place_name_index
-
-            places_index, _ = _build_place_name_index(output_root / "places")
-        except Exception:  # noqa: BLE001 - fall back to the generic name index
-            from src.utils.entity_index import build_name_index
-
-            places_index = build_name_index(
-                output_root / "places", "PlaceID", "current_name"
-            )
-    except Exception as e:
-        logger.error("Failed to load indices: %s", e)
+    indices = _load_event_indices(event_file, output_dir, output_root)
+    if indices is None:
         return []
+    people_index, people_groups_index, dates_index, equipment_index, places_index = (
+        indices
+    )
 
     # Extract equipment using LLM: discovery in the chapter's paragraph windows (windows)
     from src.extraction import windows
@@ -3618,7 +4024,7 @@ def extract_equipment_from_event(
     )
     if not equipment_list:
         logger.info("  No equipment extracted")
-        _observe_equipment_yield(event_data, 0)
+        observe_extraction("equipment", event_data, 0)
         return []
 
     failures: List[Tuple[str, BaseException]] = []
@@ -3641,13 +4047,13 @@ def extract_equipment_from_event(
     # same sub-event is one mention: entity_records.merge_mentions).
     if failures:
         if modified_files:
-            generate_equipment_index(output_dir)
+            _rebuild_index_alerted(output_dir)
     else:
         _finalize_extraction(output_dir, modified_files, event_file, processed)
     _observe_equipment_items_dropped(len(equipment_list), len(modified_files))
     # yield MUST measure PERSISTED reality, not the pre-drop model list — the XChannel-8 false-OK
     # was produced=len(equipment_list)=7 while only 3 persisted (verdict=ok hid the 7->3 loss).
-    _observe_equipment_yield(event_data, len(modified_files))
+    observe_extraction("equipment", event_data, len(modified_files))
     return modified_files
 
 
@@ -3740,29 +4146,44 @@ def _load_equipment_records(
     return records
 
 
+def _backfill_one(
+    data: Dict[str, Any], rel: Any, records: Dict[str, Any], stubs: set
+) -> bool:
+    """Give the stub ``rel`` names (if it is a still-mentionless one) the mention it was named in.
+    True when stored."""
+    eid = rel.get("EquipmentID") if isinstance(rel, dict) else None
+    if not isinstance(eid, str) or eid not in stubs:
+        return False
+    stub_file, stub = records[eid]
+    if stub.get("event_mentions"):
+        return False
+    src = _relation_source(data.get("event_mentions") or [], rel.get("original_text"))
+    mention = _stub_mention(
+        src, rel.get("original_text"), rel.get("relationship") or ""
+    )
+    if not (mention and _store_stub_mention(stub_file, mention)):
+        return False
+    stub["event_mentions"] = [mention]  # the in-memory copy follows what is stored
+    return True
+
+
 def _backfill_from(data: Dict[str, Any], records: Dict[str, Any], stubs: set) -> int:
     """Give each still-mentionless stub ``data`` relates to the mention it was named in."""
-    from src.utils.file_lock import write_json_with_lock
+    return sum(
+        _backfill_one(data, rel, records, stubs)
+        for rel in data.get("related_equipment") or []
+    )
 
-    repaired = 0
-    for rel in data.get("related_equipment") or []:
-        eid = rel.get("EquipmentID") if isinstance(rel, dict) else None
-        if not isinstance(eid, str) or eid not in stubs:
-            continue
-        if records[eid][1].get("event_mentions"):
-            continue
-        src = _relation_source(
-            data.get("event_mentions") or [], rel.get("original_text")
-        )
-        mention = _stub_mention(
-            src, rel.get("original_text"), rel.get("relationship") or ""
-        )
-        if mention:
-            stub_file, stub = records[eid]
-            stub["event_mentions"] = [mention]
-            write_json_with_lock(stub_file, stub, entity="equipment")
-            repaired += 1
-    return repaired
+
+def _store_stub_mention(stub_file: Path, mention: Dict[str, Any]) -> bool:
+    """Give the stub on disk its mention, under the record's lock (re-read: it may have changed
+    since the directory was loaded; only ``event_mentions`` is set, and only while it is empty).
+    True when stored."""
+    with locked_json(stub_file) as (stub, save):
+        if not stub or stub.get("event_mentions"):
+            return False
+        stub["event_mentions"] = [mention]
+        return bool(save(stub))  # False: refused by the write guard, which alerted
 
 
 def backfill_stub_mentions(equipment_dir: Path) -> int:
@@ -3785,11 +4206,13 @@ def _observe_stub_backfill(records: Dict[str, Any], stubs: set, repaired: int) -
     left = sorted(
         records[e][0].name for e in stubs if not records[e][1].get("event_mentions")
     )
-    logger.info(
-        "OBSERV equipment.stub_backfill stubs=%d repaired=%d unplaced=%d",
-        len(stubs),
-        repaired,
-        len(left),
+    observe(
+        "equipment",
+        "stub_backfill",
+        status="ok",
+        stubs=len(stubs),
+        repaired=repaired,
+        unplaced=len(left),
     )
     if left:
         from src.utils.observe import observe_warn
@@ -3808,26 +4231,41 @@ def _observe_stub_backfill(records: Dict[str, Any], stubs: set, repaired: int) -
 def generate_equipment_index(equipment_dir: Path) -> None:
     """Generate index.json mapping equipment names to files."""
     index = {}
+    unreadable = set()
 
     for eq_file in equipment_dir.glob("*.json"):
         if eq_file.name in ("index.json", ".processed_events.json"):
             continue
         try:
-            with open(eq_file, encoding="utf-8") as file_handle:
-                eq_data = json.load(file_handle)
-                index[eq_data["common_name"]] = eq_file.name
-        except Exception as e:
-            logger.warning("Failed to index %s: %s", eq_file.name, e)
+            eq_data = read_json(eq_file, default=None, on_corrupt=RAISE)
+            index[eq_data["common_name"]] = eq_file.name
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - one unreadable record must not stop the rebuild
+            unreadable.add(eq_file.name)
+            observe_warn_counted(
+                "equipment",
+                "index_record_skipped",
+                key=(type(e).__name__,),
+                file=eq_file.name,
+                err=type(e).__name__,
+                note="an equipment record could not be read or has no common_name, so it is "
+                "missing from index.json; repair or delete the file and rebuild the index",
+            )
 
-    index_file = equipment_dir / "index.json"
-    with open(index_file, "w", encoding="utf-8") as file_handle:
-        json.dump(index, file_handle, indent=2, sort_keys=True)
+    # the rebuilt index replaces the old one, under the same lock as every other index writer
+    with locked_json(equipment_dir / "index.json") as (old, save):
+        # a record that could not be read this time keeps the entries it had (they are not lost
+        # because the file is unreadable now)
+        index.update({k: v for k, v in old.items() if v in unreadable})
+        save(dict(sorted(index.items())))
 
     logger.info("Generated index with %d equipment entries", len(index))
 
 
 if __name__ == "__main__":
     import sys
+
     from src.grok_client import GrokClient  # pylint: disable=reimported
 
     logging.basicConfig(level=logging.INFO)

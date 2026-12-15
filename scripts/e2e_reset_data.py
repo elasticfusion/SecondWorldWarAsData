@@ -32,6 +32,9 @@ from typing import Callable, Iterable, List, Sequence, Tuple
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # Always swept. lock#/batch_job#/nat# are what nat-manager's demand check reads: left behind they
 # keep the NAT up (the reset would then report NOT clean for no visible reason).
@@ -58,18 +61,9 @@ FULL_RUNSTATE_PREFIXES = (
     "retrieve#",
     "reviewed#",
 )
-ENTITY_TABLES = (
-    "people",
-    "places",
-    "maps",
-    "bibliography",
-    "casualties",
-    "dates",
-    "equipment",
-    "groups",
-    "logistics",
-    "weather",
-)
+# Derived tables a --full reset empties. The per-entity JSON tables were removed 2026-11-21; the
+# merge pointers (id-aliases) describe the records being deleted, so they go too.
+ENTITY_TABLES = ("id-aliases",)
 # Every SQS queue defined in cloudformation/ (compute.yaml, events.yaml). trigger-queue has a Lambda
 # event-source mapping, so sweep() purges the queues FIRST.
 SQS_QUEUES = (
@@ -77,6 +71,7 @@ SQS_QUEUES = (
     "openserp-work",
     "openserp-work-dlq",
     "s3-validation-backstop-dlq",
+    "trigger-dlq",
 )
 FULL_S3_PREFIXES = ("output", "needs-review", "dedup", "person_photos")
 SAFE_ENVS = ("dev", "test")
@@ -288,7 +283,9 @@ def sweep(
     """
     p = plan(full, titles, queues)
     ddb = boto3.client("dynamodb", region_name=region)
-    s3 = boto3.client("s3", region_name=region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=region)
     sqs = boto3.client("sqs", region_name=region)
     cache, bucket = f"{env}-wwii-api-cache", f"{env}-wwii-data-pipeline"
     problems = 0
@@ -344,7 +341,9 @@ def verify(
     """
     p = plan(full, titles)
     ddb = boto3.client("dynamodb", region_name=region)
-    s3 = boto3.client("s3", region_name=region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=region)
     sqs = boto3.client("sqs", region_name=region)
     cache, bucket = f"{env}-wwii-api-cache", f"{env}-wwii-data-pipeline"
     left = 0

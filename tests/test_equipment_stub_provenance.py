@@ -30,7 +30,8 @@ def test_a_stub_mention_keeps_the_location_not_the_relating_records_claims():
     src = _mention(TEXT, DateID="01M7GDR73VZ668JBKHVFDPQXGX")
     m = E._stub_mention(src, "the first model LST", "predecessor")
     assert (m["EventID"], m["paragraph_numbers"]) == (E_ID, [49])
-    assert m["original_text"] == "the first model LST" and m["MentionID"]
+    assert m["original_text"] == "the first model LST"
+    assert not [k for k in m if k.endswith("MentionID")]
     # named there, not asserted present: no sub-event, date, operator, quantity or assertion
     for k in (
         "Sub_eventID",

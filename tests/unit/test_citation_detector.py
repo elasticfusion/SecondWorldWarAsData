@@ -14,6 +14,21 @@ _CITATIONS = [
     "Ltr, Hodges to Gerow, 11 Sep 44, FUSA G-3 file.",
     "V Corps Operations in the ETO, p. 256.",
     "12th A Gp and FUSA G-1 Daily Summaries, 12 Sep 44, FUSA G-2 TAC Misc file.",
+    # strategic-planning papers (Cross-Channel Attack, 2026-12-11: classed not_citation)
+    "CCS 379/1, 29 Oct 43.",
+    "CCS 151/2, 17 Feb 43 and JCS Spec Mtg, 26 Jul 43.",
+    "COSSAC (44) 9",
+    "Joint Board Estimate of United States Over-all Production Requirements, 11 Sep 41, "
+    "JB 355, ser 707. OPD files.",
+    "Brief of ABC-1 Conv. See n. 4.",
+    "Minutes of a Meeting at the White House on Thursday, 7 January 1943, at 1500.",
+    "Admiral King speaking at CCS 58th Mtg.",
+    "Dir, 12 Feb 44.",
+    "See the KTB's for the reports.",
+    "COS (44) 273 (O), Attacks on Rail Targets in Enemy Occupied Territory, 19 Mar 44.",
+    "Abstract from SKYSCRAPER Plan. Hist Div files.",
+    "Amendment No. 1, 1 May 44 to Operation NEPTUNE, Naval Orders. 12 A Gp files, dr 89.",
+    "OPD 381, sec. 3.",
 ]
 
 _PROSE = [
@@ -31,6 +46,26 @@ _PROSE = [
     "Fighting raged near the Roer dams until 9 Feb.",
     "The report of enemy strength proved exaggerated.",
     "The 5th Armored Division held the line.",
+    # narrative footnotes of the same book that must stay narrative
+    "Colonel Johnson was awarded the DSC.",
+    "After forty minutes of fighting the beach was cleared.",
+    # the same letters in prose (review 2026-12-11)
+    "SHAEF 1944 planners say otherwise",
+    "He crossed on WP 5 that night",
+    "Allied files were captured",
+    "the surname Min",
+    "the OPD 2 officers met",
+    "In SHAEF 1944, planners met.",
+    "He crossed on WP 5.",
+    "Documents were in Allied files, and",
+    "The Germans burned German files.",
+    "He took the Dir of the school.",
+    "Conf of generals fell",
+    "The Supreme Allied Commander.",
+    "Undoubtedly units of the *100th Panzer Replacement Battalion* equipped with light Russian "
+    "and French tanks.",
+    "Western Naval Task Force had nine LCG(L)'s armored and equipped with multiple rocket "
+    "projectors.",
 ]
 
 

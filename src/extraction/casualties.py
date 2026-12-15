@@ -11,8 +11,6 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import ulid
-
 from src.grok_client import (
     BatchModeCollecting,
     GrokClient,
@@ -21,10 +19,18 @@ from src.grok_client import (
     GrokTruncationError,
     for_chapter_book,
 )
+from src.dedup.unit_key import NicknameTableError
 from src.json_schemas import CASUALTY_ITEM_SCHEMA
-from src.utils.json_validator import _fix_invalid_ulids
-from src.utils.observe import observe, observe_error, observe_warn
 from src.utils.entity_records import is_record_file
+from src.utils.ids import new_ulid
+from src.utils.json_validator import fix_invalid_ulids
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +64,8 @@ def extract_casualties(
         return []
 
     # Build entity indexes
-    from src.utils.entity_index import build_name_index
-
     from src.extraction.weather_central import _build_date_id_lookup
+    from src.utils.entity_index import build_name_index
 
     dates_index = _build_date_id_lookup(output_root / "dates")
     from src.extraction.places import _build_place_name_index
@@ -109,11 +114,14 @@ def extract_casualties(
     # Process results for each sub-event
     # HIGH#7b: batch_results is keyed by the LLM-ECHOED Sub-eventID; reconcile to the KNOWN ids so a
     # mangled echoed key does not silently drop a sub-event's casualties.
+    from src.utils.chunked_extract import raise_if_dropped
     from src.utils.deterministic_ids import reconcile_echoed_keys
 
+    asked = batch_results
     batch_results = reconcile_echoed_keys(
         [se.get("Sub-eventID") for se in sub_events], batch_results, "casualties"
     )
+    build_failed = 0
     for sub_event in sub_events:
         sub_event_id = sub_event.get("Sub-eventID")
         casualties_data = batch_results.get(sub_event_id, [])
@@ -136,18 +144,58 @@ def extract_casualties(
                     logistics_index=logistics_index,
                 )
                 casualties.append(casualty)
+            except (BatchModeCollecting, NicknameTableError):
+                # batch collection / a missing nickname table hold the step (retried); they are
+                # never a dropped casualty. GrokModelUnavailable is a BaseException: not caught here.
+                raise
             except Exception as e:
+                build_failed += 1
                 _observe_build_failed(chapter, sub_event_id, casualty_data, e)
+    if build_failed:
+        observe_error(
+            "casualties",
+            "build_failed_summary",
+            event_id=event_id,
+            dropped=build_failed,
+            note="these casualties were dropped (see the casualties.build_failed lines); fix "
+            "the cause and re-run casualties for the chapter",
+        )
 
     # Save casualties: each statement once
-    _save_new(casualties, casualties_dir)
+    unsaved = _save_new(casualties, casualties_dir)
 
     # #7 PATTERN-8: casualties had NO yield rollup, so a {}-batch -> [] (a dropped/empty extraction)
     # was invisible. Emit a canonical produced-count rollup so the per-event yield is always a loud,
     # greppable line (status=ok here; the point-of-loss drops above fire status=error separately).
     _observe_casualties_rollup(event_id, len(sub_events), len(casualties))
 
+    # the answered chunks are saved above; a dropped chunk raises so the caller does not mark the
+    # event processed for casualties (the next run retries it)
+    raise_if_dropped(asked, "casualties", event_file.name)
+    _raise_if_unsaved(unsaved, event_file)
     return casualties
+
+
+def _raise_if_unsaved(unsaved: int, event_file: Path) -> None:
+    """A casualty that was not saved must not leave its event marked processed: raise (alerted),
+    so the next run extracts the event again."""
+    if not unsaved:
+        return
+    from src.utils.chunked_extract import ChunksDropped
+
+    observe_error(
+        "casualties",
+        "save_failed",
+        note=f"{unsaved} casualty record(s) of {event_file.name} were NOT saved (the schema "
+        "guard refused them, see the update_refused/BLOCKED lines, or the write failed), so the "
+        "event is not marked processed for casualties; fix the cause and re-run Phase 2",
+        unsaved=unsaved,
+        event_file=event_file.name,
+    )
+    raise ChunksDropped(
+        f"{unsaved} casualty record(s) of {event_file.name} were not saved; "
+        "the event is not marked processed for it"
+    )
 
 
 def _ask_casualties(
@@ -186,23 +234,40 @@ def _ask_casualties(
         groups_index,
         chunk_size=1,
     )
-    return windows.attribute_found(found, wev, real, "casualties")
+    from src.utils.chunked_extract import carry_dropped
+
+    return carry_dropped(found, windows.attribute_found(found, wev, real, "casualties"))
 
 
-def _save_new(casualties: List[Dict[str, Any]], casualties_dir: Path) -> None:
+def _save_new(casualties: List[Dict[str, Any]], casualties_dir: Path) -> int:
     """Save each casualty statement once (entity_records.mention_identity - the ONE statement
-    rule): a re-run of a chapter used to write every casualty again under a new id."""
+    rule): a re-run of a chapter used to write every casualty again under a new id. Returns how
+    many were NOT saved (a refused or failed write; a statement is only remembered once saved).
+    """
     seen = _existing_statements(casualties_dir)
+    unsaved = 0
     for casualty in casualties:
         key = _casualty_statement(casualty)
         if key in seen:
             continue
         try:
-            _save_casualty(casualty, casualties_dir)
-            seen.add(key)
+            if _save_casualty(casualty, casualties_dir):
+                seen.add(key)
+            else:
+                unsaved += 1
         except Exception as e:
+            unsaved += 1
             casualty_id = casualty.get("CasualtyID", "unknown")
-            logger.error("Failed to save casualty %s: %s", casualty_id, e)
+            observe_warn_counted(
+                "casualties",
+                "save_exception",
+                key=(type(e).__name__,),
+                note="a casualty record could not be written (see err); the event is not "
+                "marked processed, so fix the cause and re-run Phase 2",
+                casualty_id=str(casualty_id)[:40],
+                err=type(e).__name__,
+            )
+    return unsaved
 
 
 def _casualty_statement(casualty: Dict[str, Any]) -> tuple:
@@ -256,10 +321,12 @@ def _existing_statements(casualties_dir: Path) -> set:
         try:
             keys.add(_casualty_statement(json.loads(f.read_text(encoding="utf-8"))))
         except (OSError, ValueError, AttributeError) as e:
-            logger.warning(
-                "OBSERV casualties.unreadable_record file=%s err=%s: not deduplicated against",
-                f.name,
-                type(e).__name__,
+            observe_warn(
+                "casualties",
+                "unreadable_record",
+                file=f.name,
+                err=type(e).__name__,
+                note="not deduplicated against this record; repair or remove the file",
             )
     return keys
 
@@ -339,7 +406,6 @@ def _batch_extract_casualties(
 
     # Chunk to avoid truncation on large chapters
     chunks = [relevant[i : i + chunk_size] for i in range(0, len(relevant), chunk_size)]
-    all_results: Dict[str, List[Dict[str, Any]]] = {}
 
     from src.utils.chunked_extract import extract_with_chunk_halving
 
@@ -442,9 +508,11 @@ def _call_and_parse_casualties(
             # Do NOT retry a truncation in-place or swallow it to {} — propagate to
             # extract_with_chunk_halving, which recovers by recursively halving the chunk (#488).
             # Swallowing here dropped the WHOLE chunk silently.
-            logger.warning(
-                "OBSERV casualties.truncated -> propagating to chunk halver (attempt %d)",
-                attempt + 1,
+            observe_warn(
+                "casualties",
+                "truncated",
+                attempt=attempt + 1,
+                note="propagating to the chunk halver",
             )
             raise
         except GrokIdentityError:
@@ -501,7 +569,7 @@ def _casualties_by_sub_event(parsed: Any) -> Dict[str, List[Dict[str, Any]]]:
     result = {}
     for seid, items in parsed.items():
         if isinstance(items, list):
-            items = _fix_invalid_ulids(items)
+            items = fix_invalid_ulids(items, "CasualtyID")
             result[seid] = _validate_items(items)
     return result
 
@@ -649,14 +717,20 @@ def _validate_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     LLM field no longer rejects the whole item under additionalProperties:False (#671 class). A
     still-invalid item (a real modeled-field violation) is dropped loudly, and any net drop is
     surfaced as a canonical aggregate OBSERV (not a silent benign 0)."""
-    from jsonschema import validate, ValidationError
+    from jsonschema import ValidationError
+
+    from src.json_schemas import null_invalid_echoed_ids
+    from src.schemas._common import validate_item
 
     received = len(items)
     valid = []
     for item in items:
         _coerce_casualty_schema_keys(item)
+        null_invalid_echoed_ids(
+            item, "casualties"
+        )  # a bad echoed id is cleared, not the item
         try:
-            validate(instance=item, schema=CASUALTY_ITEM_SCHEMA)
+            validate_item(item, CASUALTY_ITEM_SCHEMA)
             valid.append(item)
         except ValidationError as e:
             logger.warning("Dropping invalid casualty item: %s", e.message)
@@ -687,28 +761,64 @@ def _resolve_casualty_date(
     return None
 
 
+_KNOWN_IDS_CACHE: Dict[int, Tuple[Any, int, frozenset]] = {}
+
+
+def _known_ids(index: Dict[str, Any]) -> frozenset:
+    """The ids (values) of a name->id index, cached per index object so a chapter's casualties
+    do not rebuild the set each time (the index is held by the cache entry, so its id is stable).
+    """
+    entry = _KNOWN_IDS_CACHE.get(id(index))
+    if entry is None or entry[0] is not index or entry[1] != len(index):
+        entry = (index, len(index), frozenset(v for v in index.values() if v))
+        _KNOWN_IDS_CACHE.clear()  # one chapter's indexes at a time: bounded
+        _KNOWN_IDS_CACHE[id(index)] = entry
+    return entry[2]
+
+
 def _resolve_direct_anchor(
-    explicit_id: Optional[str], items: List[Dict[str, Any]], id_key: str
+    explicit_id: Optional[str],
+    items: List[Dict[str, Any]],
+    id_key: str,
+    known_index: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Prefer an explicit LLM id; else hoist the sole resolved item's id (single-item only)."""
+    """Accept an explicit LLM id only when it is a known id (a value of ``known_index``, the
+    people/places name->id index); an invented or foreign id (e.g. injected by source text) is
+    rejected with a counted warning and falls back to hoisting the sole resolved item's id.
+    """
     if explicit_id:
-        return explicit_id
+        if known_index is not None and explicit_id in _known_ids(known_index):
+            return explicit_id
+        observe_warn_counted(
+            "casualties",
+            "direct_anchor_unknown_id",
+            key=(id_key,),
+            field=id_key,
+            value=str(explicit_id)[:40],
+            note=f"the model echoed a {id_key} that is not in the loaded entity index; it was "
+            "ignored (name resolution used instead). If frequent, check the prompt's entity "
+            "list or the source text for injected ids",
+        )
     if len(items) == 1 and items[0].get(id_key):
         return items[0][id_key]
     return None
 
 
 def _set_direct_anchors(
-    casualty: Dict[str, Any], casualty_data: Dict[str, Any]
+    casualty: Dict[str, Any],
+    casualty_data: Dict[str, Any],
+    people_index: Optional[Dict[str, Any]] = None,
+    places_index: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Set direct PersonID / PlaceID anchors for the person+place+date join. Prefer an
-    explicit LLM-provided ID; else, for a single-person / single-place casualty, hoist the
-    sole resolved impacted person/place so the anchor doesn't require parsing the lists.
+    """Set direct PersonID / PlaceID anchors for the person+place+date join. Use an explicit
+    LLM-provided ID only if it is in the loaded people/places index; else, for a single-person /
+    single-place casualty, hoist the sole resolved impacted person/place.
     """
     person_id = _resolve_direct_anchor(
         casualty_data.get("PersonID"),
         casualty.get("impacted_people") or [],
         "PersonID",
+        people_index if people_index is not None else {},
     )
     if person_id:
         casualty["PersonID"] = person_id
@@ -717,6 +827,7 @@ def _set_direct_anchors(
         casualty_data.get("PlaceID"),
         casualty.get("impacted_places") or [],
         "PlaceID",
+        places_index if places_index is not None else {},
     )
     if place_id:
         casualty["PlaceID"] = place_id
@@ -727,16 +838,24 @@ def _observe_build_failed(
 ) -> None:
     """One casualty that could not be built: dropped, said with what identifies it."""
     data = casualty_data if isinstance(casualty_data, dict) else {}
-    logger.error(
-        "OBSERV casualties.build_failed chapter=%s sub_event=%s type=%s quote=%r reason=%s: "
-        "%s - this casualty is dropped (fix the cause and re-run casualties for the chapter)",
+    logger.warning(
+        "casualty build failed chapter=%s sub_event=%s (traceback follows)",
         chapter,
         sub_event_id,
-        str(data.get("type") or "")[:40],
-        str(data.get("original_text") or "")[:80],
-        type(error).__name__,
-        error,
-        exc_info=True,
+        exc_info=error,
+    )
+    observe_warn_counted(
+        "casualties",
+        "build_failed",
+        key=(type(error).__name__,),
+        chapter=chapter,
+        sub_event=sub_event_id,
+        type=str(data.get("type") or "")[:40],
+        quote=str(data.get("original_text") or "")[:80],
+        reason=type(error).__name__,
+        error=str(error)[:120],
+        note="this casualty is dropped (the event summary raises one alert); fix the cause "
+        "and re-run casualties for the chapter",
     )
 
 
@@ -762,10 +881,12 @@ def _resolve_impacted_entities(
         if isinstance(value, list):
             casualty[field] = resolver(value)
         elif value is not None:  # a null answer is "none"; another shape is malformed
-            logger.info(
-                "OBSERV casualties.field_malformed field=%s shape=%s: ignored",
-                field,
-                type(value).__name__,
+            observe_info(
+                "casualties",
+                "field_malformed",
+                field=field,
+                shape=type(value).__name__,
+                note="ignored",
             )
 
 
@@ -810,7 +931,7 @@ def _init_casualty_record(
 ) -> Dict[str, Any]:
     """Build the base casualty record (id, clamped side, source) before enrichment."""
     return {
-        "CasualtyID": str(ulid.new()),
+        "CasualtyID": new_ulid(),
         "type": casualty_data.get("type") or "casualties",
         "side": _known(casualty_data.get("side"), VALID_SIDES, "unknown"),
         "description": casualty_data.get("description") or "",
@@ -879,6 +1000,11 @@ def _build_casualty(
         casualty["event_context"] = {
             "EventID": event_id,
             "Sub-eventID": sub_event_id or None,
+            # the book, as the schema has it: a casualty's mention names its book like every
+            # other record's (2026-12-10). Its ``chapter`` is the event file's name
+            # ("chapter8full", as bibliography mentions have it), set by the link step's
+            # mention_repairs - not ``chapter`` here, which is the chapter's title
+            "book": book or None,
         }
 
     if "count" in casualty_data:
@@ -910,7 +1036,7 @@ def _build_casualty(
     # Direct individual anchors: prefer an explicit PersonID/PlaceID from the LLM; else, for
     # a single-person / single-place casualty, hoist from the resolved impacted_* lists so
     # the person+place+date join doesn't require parsing the loose arrays.
-    _set_direct_anchors(casualty, casualty_data)
+    _set_direct_anchors(casualty, casualty_data, people_index, places_index)
 
     # Logistics cross-ref (Phase B): explicit text-asserted links + inferred co-occurring
     # candidates (shared GroupID + overlapping date), honestly labeled by association.
@@ -966,7 +1092,6 @@ def _event_year_lookup(dates_dir: Path) -> Dict[str, Optional[int]]:
     """Map EventID -> the single year its linked date records fall in, or None when the
     event spans multiple years (ambiguous -> don't infer). Used to fill a year-less
     casualty date from its event's context without fabricating."""
-    import glob
 
     years: Dict[str, set] = {}
     if not dates_dir.exists():
@@ -1194,8 +1319,8 @@ def _find_person_id(name: str, index: Dict[str, str]) -> Optional[str]:
     return index.get(name.lower())
 
 
-def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
-    """Save casualty to JSON file."""
+def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> bool:
+    """Save casualty to JSON file. False when the write guard refused it (alerted)."""
     casualty_id = casualty["CasualtyID"]
     # 'type' is UNTRUSTED LLM output used in the filename ({type}_{id}.json) — clamp it to the schema
     # enum so neither a traversal payload nor a junk value reaches the path, then sanitize+contain.
@@ -1210,24 +1335,28 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
     raw_type = str(casualty.get("type", "") or "").strip().lower()
     casualty_type = raw_type if raw_type in _CASUALTY_TYPES else "casualties"
     if casualty_type != raw_type:
-        logger.info(
-            "OBSERV casualties.type_clamped raw=%r -> %s id=%s",
-            raw_type[:40],
-            casualty_type,
-            casualty_id,
+        observe_info(
+            "casualties",
+            "type_clamped",
+            raw=raw_type[:40],
+            clamped_to=casualty_type,
+            id=casualty_id,
         )
 
     from src.extraction.batch_parallel import (
-        _safe_entity_filename,
         _contained_entity_path,
+        _safe_entity_filename,
     )
 
     proposed = f"{casualty_type}_{casualty_id}.json"
     filename = _safe_entity_filename(proposed, casualty_id)
     filepath = _contained_entity_path(output_dir, filename)
     if filepath is None:
-        logger.warning(
-            "OBSERV casualties.filename_contained_fallback id=%s", casualty_id
+        observe(
+            "casualties",
+            "filename_contained_fallback",
+            status="warn",
+            id=casualty_id,
         )
         filename = f"{casualty_id}.json"
         filepath = output_dir / filename
@@ -1236,6 +1365,7 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
 
     if write_json_with_lock(filepath, casualty):
         logger.info("Saved casualty: %s", filename)
+        return True
     else:
         # The write guard (schema-invalid) rejected it. Previously this return was IGNORED, so a
         # rejected casualty vanished with NO signal (silent data loss — the anti-swallow violation;
@@ -1249,3 +1379,4 @@ def _save_casualty(casualty: Dict[str, Any], output_dir: Path) -> None:
             ctype=casualty_type,
             reason="schema_guard_rejected",
         )
+        return False

@@ -22,7 +22,20 @@ def test_a_person_not_yet_enriched_is_not_skipped():
 
 def test_a_cached_wikipedia_answer_waits_for_no_rate_limit_slot():
     with (
-        mock.patch("src.utils.search_cache.get_cached", return_value="cached bio"),
+        mock.patch(
+            "src.utils.search_cache.get_cached",
+            return_value=E._pack_wikipedia(
+                {
+                    "title": "Eisenhower",
+                    "url": "https://en.wikipedia.org/wiki/Eisenhower",
+                    "revision": 1,
+                    "retrieved_at": "2026-01-01",
+                    "confidence": 0.9,
+                    "confidence_basis": "exact",
+                },
+                "cached bio",
+            ),
+        ),
         mock.patch.object(E, "_wikipedia_rate_limit") as wait,
     ):
         assert E.search_wikipedia("Eisenhower") == "cached bio"

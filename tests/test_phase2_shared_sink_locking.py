@@ -36,9 +36,9 @@ def test_place_image_append_no_lost_update(tmp_path: Path):
 
     places = tmp_path / "places"
     places.mkdir()
-    pf = places / "Caen_01HTEST0000000000000000PL.json"
+    pf = places / "Caen_01HTEST0000000000000000P10.json"
     pf.write_text(
-        json.dumps({"PlaceID": "01HTEST0000000000000000PL", "current_name": "Caen"}),
+        json.dumps({"PlaceID": "01HTEST0000000000000000P10", "current_name": "Caen"}),
         encoding="utf-8",
     )
 

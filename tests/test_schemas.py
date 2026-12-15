@@ -3,17 +3,15 @@
 import pytest
 from jsonschema import Draft7Validator, SchemaError
 
-from src.json_schemas import (
+from src.json_schemas import EVENT_SCHEMA, SCHEMA_VERSION, SUPPLEMENTAL_SCHEMA
+from tests.legacy_json_schemas import (
     CASUALTIES_SCHEMA,
     DATE_SCHEMA,
     EQUIPMENT_SCHEMA,
-    EVENT_SCHEMA,
     MAP_SCHEMA,
     PEOPLE_GROUPS_SCHEMA,
     PEOPLE_SCHEMA,
     PLACE_SCHEMA,
-    SCHEMA_VERSION,
-    SUPPLEMENTAL_SCHEMA,
 )
 
 
@@ -121,7 +119,7 @@ class TestSchemaValidity:
 class TestSchemaULIDPatterns:  # pylint: disable=too-few-public-methods
     """Test ULID patterns in schemas."""
 
-    ULID_PATTERN = "^[0-9A-HJKMNP-TV-Z]{26}$"
+    from src.schemas import ULID_PATTERN  # the one pattern every schema must use
 
     def test_ulid_pattern_consistency(self):
         """Test that all ULID patterns are consistent."""

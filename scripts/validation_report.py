@@ -5,9 +5,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from src.utils.json_validator import validate_directory
-from src.utils.schema_registry import get_registry
-from src.utils.validation_reports import (
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils.json_validator import validate_directory  # noqa: E402
+from src.utils.schema_registry import get_registry  # noqa: E402
+from src.utils.validation_reports import (  # noqa: E402
     generate_trend_report,
     generate_validation_report,
     save_validation_history,

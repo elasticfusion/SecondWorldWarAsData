@@ -24,9 +24,7 @@ FORBIDDEN = {
     "sequential_search",
     "search_archive_org",
     "search_archive_org_candidates",
-    "search_gutenberg_openserp",
     "search_gutenberg_candidates",
-    "search_openserp",
     "search_llm",
     "supplemental_search",
 }
@@ -84,8 +82,6 @@ def test_apply_license_makes_no_network_or_search_call(monkeypatch):
 
     for name in (
         "search_archive_org",
-        "search_gutenberg_openserp",
-        "search_openserp",
         "search_llm",
         "search_archive_org_candidates",
         "search_gutenberg_candidates",
@@ -105,7 +101,7 @@ def test_route_one_material_leaves_resource_urls_empty_for_phase3(
 ):
     """The citation lands in the bibliography with an EMPTY resource_urls so the Phase 3 resolver
     (NARA first) is not short-circuited."""
-    for name in ("search_archive_org", "search_llm", "search_openserp"):
+    for name in ("search_archive_org", "search_llm", "search_amazon_candidates"):
         monkeypatch.setattr(
             ss, name, lambda *a, **k: pytest.fail("Phase 2 must not search")
         )
@@ -154,11 +150,11 @@ def _resolver():
 def test_llm_search_is_a_phase3_source_and_must_verify(monkeypatch):
     br = _resolver()
     monkeypatch.setattr(ss, "search_llm", lambda t, a, g: "https://example.org/doc")
-    monkeypatch.setattr(br, "_verify_url_content", lambda url, q, g: False)
+    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g, *a: False)
     assert (
         br._find_in_llm({}, "q", "Title", "Auth", object(), {"llm_search": True}) == []
     )
-    monkeypatch.setattr(br, "_verify_url_content", lambda url, q, g: True)
+    monkeypatch.setattr(br, "_page_verdict", lambda url, q, g, *a: True)
     assert br._find_in_llm(
         {}, "q", "Title", "Auth", object(), {"llm_search": True}
     ) == [("https://example.org/doc", "llm")]
@@ -181,16 +177,18 @@ def test_llm_search_runs_only_when_no_other_source_found_a_copy(monkeypatch):
     monkeypatch.setattr(br, "_find_in_openserp", lambda *a, **k: [])
     monkeypatch.setattr(br, "_find_in_gutenberg", lambda *a, **k: [])
     monkeypatch.setattr(br, "_find_in_llm", lambda *a, **k: calls.append("llm") or [])
-    monkeypatch.setattr(br, "_aggregate_findings", lambda e, f: None)
+    monkeypatch.setattr(br, "_queue_found", lambda *a, **k: None)
 
     monkeypatch.setattr(
         br, "_find_in_archive_org", lambda *a, **k: [("https://a/x", "archive_org")]
     )
-    br._search_online_sources({}, "verbatim", "st", "T", object(), {})
+    monkeypatch.setattr(br, "_archive_meta", lambda url: None)
+    monkeypatch.setattr(br, "_page_verdict", lambda *a: True)
+    br._search_in_order({}, br.ARCHIVAL, "verbatim", "st", "T", object(), {})
     assert calls == []  # archive.org found one -> no LLM call
 
     monkeypatch.setattr(br, "_find_in_archive_org", lambda *a, **k: [])
-    br._search_online_sources({}, "verbatim", "st", "T", object(), {})
+    br._search_in_order({}, br.ARCHIVAL, "verbatim", "st", "T", object(), {})
     assert calls == ["llm"]
 
 
@@ -214,12 +212,13 @@ def test_resolve_config_is_built_once_and_carries_every_search_flag():
         "search_gutenberg": False,
         "search_archive_org": True,
         "llm_search": False,
+        "search_open_library": True,  # default on (D13-Q4)
         "use_openserp": True,
         "openserp_url": "http://o:1",
     }
-    # DRY: both Phase 3 call sites use the helper (no second inline dict)
+    # DRY: the one Phase 3 call site (the rounds repeat the same pass) uses the helper
     src = inspect.getsource(p3)
-    assert src.count("_bibliography_resolve_config(config)") == 2
+    assert src.count("_bibliography_resolve_config(config)") == 1
     assert '"search_archive_org": supplemental_config.get' not in src
 
 
@@ -232,28 +231,27 @@ def test_untyped_citation_gets_the_full_verified_search_not_an_unverified_first_
     br = _resolver()
     seen = {}
 
-    def _search(entry, verbatim, search_text, title, grok_client, config):
-        seen["called"] = (verbatim, title)
+    def _search(entry, kind, verbatim, search_text, title, grok_client, config):
+        seen["called"] = (verbatim, title, kind)
         return ("https://www.gutenberg.org/ebooks/1", "gutenberg")
 
-    monkeypatch.setattr(br, "_search_online_sources", _search)
+    monkeypatch.setattr(br, "_search_in_order", _search)
     entry = {
         "verbatim_reference": "Harrison, Cross-Channel Attack, p. 12.",
         "citation": {"title": "Cross-Channel Attack", "author": ["Harrison"]},
     }
     out = br._resolve_generic_entry(entry, entry["citation"], object(), {})
     assert out == ("https://www.gutenberg.org/ebooks/1", "gutenberg", None)
-    assert seen["called"][0].startswith("Harrison")
+    assert seen["called"][0].startswith("Harrison") and seen["called"][2] == br.BOOK
     assert not hasattr(br, "_resolve_generic")  # the unverified path is gone
 
 
 def test_book_path_falls_back_to_verified_llm_search_once(monkeypatch):
-    """The LLM fallback runs ONCE per book entry, after the title + alt_title searches (not inside
-    each search, which would pay for it twice)."""
+    """The LLM fallback runs ONCE per book entry, after every other source missed."""
     br = _resolver()
-    monkeypatch.setattr(ss, "search_archive_org", lambda *a, **k: None)
-    monkeypatch.setattr(ss, "search_gutenberg_openserp", lambda *a, **k: None)
-    monkeypatch.setattr(ss, "search_openserp", lambda *a, **k: None)
+    for name in ("archive_org", "gutenberg", "openserp"):
+        monkeypatch.setattr(br, f"_find_in_{name}", lambda *a, **k: [])
+    monkeypatch.setattr(br, "_queue_found", lambda *a, **k: None)
     calls = []
     monkeypatch.setattr(
         br,
@@ -288,19 +286,24 @@ def test_license_is_rederived_once_phase3_finds_a_url():
     assert decided["license"] == "copyrighted"  # never overrides a decided license
 
 
-def test_llm_search_is_deferred_in_batch_collect_pass(monkeypatch):
-    """Batch COLLECT only queues Grok calls: running the LLM search would be swallowed as 'no URL'
-    and raise a false verify alert. It must be skipped then and run on the batch re-run.
-    """
+def test_llm_search_is_queued_in_batch_mode_not_swallowed_as_no_url():
+    """Batch rounds (Group 2): the LLM search QUEUES its Grok call (BatchModeCollecting) and the
+    next pass has the answer. It must neither be skipped (the entry would be persisted as
+    not_found and sent to human review) nor swallowed as a failure."""
+    from src.grok_client import BatchModeCollecting
+
     br = _resolver()
-    monkeypatch.setattr(
-        ss, "search_llm", lambda *a: pytest.fail("no LLM call in collect")
-    )
 
     class _Batch:
         batch_mode = True
 
-    assert br._find_in_llm({}, "q", "T", "A", _Batch(), {"llm_search": True}) == []
+        def chat_completion(self, **_k):
+            raise BatchModeCollecting("k")
+
+    with pytest.raises(BatchModeCollecting):
+        br._find_in_llm({}, "q", "T", "A", _Batch(), {"llm_search": True})
+    with pytest.raises(BatchModeCollecting):
+        ss.search_llm("T", "A", _Batch())
 
 
 def test_llm_search_failure_is_visible(monkeypatch, caplog):

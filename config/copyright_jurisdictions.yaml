@@ -1,0 +1,175 @@
+# One row per country (ISO-3166 alpha-3 key). Read by src/extraction/copyright_calculator.py.
+# A new country = a new row, no code change.
+#
+# Rule (owner 2026-12-04): US law for every work (the site is served from the US). A foreign work
+# published before 1978 is protected in the US only if its country is a Berne (or WTO) member AND it
+# was still protected at home on 1 Jan 1996 (URAA, 17 U.S.C. 104A); then 95 years from publication.
+#
+# Fields:
+#   name                 country name (matched case-insensitively against a citation's country text)
+#   aliases              other spellings of the country seen in citations (optional)
+#   berne_member_since   year the country joined the Berne Convention (null if not a member)
+#   wto                  year the country joined the WTO (null if not a member); URAA also restores
+#                        works of WTO members. A country is a member on 1 Jan 1996 when either this
+#                        year or berne_member_since is before 1996 (the WTO began on 1 Jan 1995).
+#   home_term_1996       the country's term on 1 Jan 1996:
+#                          {basis: life, years: N}         N years after the author's death
+#                          {basis: publication, years: N}  N years after publication
+#   notes / source       where the figures come from
+countries:
+  USA:
+    name: United States
+    aliases: [US, U.S., U.S.A., United States of America, America]
+    berne_member_since: 1989
+    wto: 1995
+    home_term_1996: {basis: publication, years: 95}
+    notes: US works are judged by their own law (17 U.S.C. 304), not by this home term.
+    source: https://www.copyright.gov/circs/circ15a.pdf
+  GBR:
+    name: United Kingdom
+    aliases: [UK, U.K., Great Britain, England, Scotland, Britain]
+    berne_member_since: 1887
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 since 1 Jan 1996 (Duration of Copyright and Rights in Performances Regulations 1995).
+    source: https://www.legislation.gov.uk/uksi/1995/3297/contents/made
+  DEU:
+    name: Germany
+    aliases: [Federal Republic of Germany, Deutschland, West Germany, Nazi Germany]
+    berne_member_since: 1887
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 (UrhG s. 64; EU Directive 93/98/EEC, in force in Germany from 1 July 1995).
+    source: https://www.gesetze-im-internet.de/urhg/__64.html
+  FRA:
+    name: France
+    aliases: [French Republic]
+    berne_member_since: 1887
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 (Law 97-283 of 27 Mar 1997, retroactive to 1 July 1995 under EU Directive 93/98/EEC); French wartime extensions are not modelled.
+    source: https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:31993L0098
+  ITA:
+    name: Italy
+    aliases: [Italian Republic]
+    berne_member_since: 1887
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 (Law 52/1996 implementing EU Directive 93/98/EEC; the 1995 term applies).
+    source: https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:31993L0098
+  JPN:
+    name: Japan
+    aliases: [Japanese Empire, Empire of Japan]
+    berne_member_since: 1899
+    wto: 1995
+    home_term_1996: {basis: life, years: 50}
+    notes: Life + 50 in 1996 (extended to life + 70 only from 30 Dec 2018, not retroactively).
+    source: https://www.cric.or.jp/english/clj/cl2.html
+  AUS:
+    name: Australia
+    aliases: [Commonwealth of Australia]
+    berne_member_since: 1928
+    wto: 1995
+    home_term_1996: {basis: life, years: 50}
+    notes: Life + 50 in 1996 (extended to life + 70 from 1 Jan 2005, not retroactively for works already in the public domain).
+    source: https://www.legislation.gov.au/C1968A00063/latest/text
+  RUS:
+    name: Russia
+    aliases: [Russian Federation, USSR, Soviet Union, U.S.S.R.]
+    berne_member_since: 1995
+    wto: 2012
+    home_term_1996: {basis: life, years: 50}
+    notes: Berne member since 13 Mar 1995 (the USSR was not a member; works of the USSR are treated as Russian). Life + 50 in 1996 (extended to life + 70 in 2004).
+    source: https://www.wipo.int/treaties/en/ShowResults.jsp?lang=en&treaty_id=15
+  CAN:
+    name: Canada
+    aliases: []
+    berne_member_since: 1928
+    wto: 1995
+    home_term_1996: {basis: life, years: 50}
+    notes: Life + 50 in 1996 (extended to life + 70 only from 30 Dec 2022, not retroactively).
+    source: https://laws-lois.justice.gc.ca/eng/acts/c-42/
+  # --- added 2026-12-04. Berne years: WIPO Berne contracting-party list. Home terms: the
+  # country's statute in force on 1 Jan 1996 (WIPO Lex https://www.wipo.int/wipolex/en/); several
+  # rows come from the owner brief and were not re-checked online (see each note). Left out because
+  # unverified: HUN (life + 50 or + 70 in 1996?) and YUG / SRB (successor-state membership).
+  POL:
+    name: Poland
+    aliases: [Republic of Poland, Polish Republic]
+    berne_member_since: 1920
+    wto: 1995
+    home_term_1996: {basis: life, years: 50}
+    notes: Act of 4 Feb 1994 gave life + 50; life + 70 came with the 2000 amendment, not retroactive for works already free. Not independently re-verified; life + 50 is the conservative reading the owner brief allows.
+    source: https://www.wipo.int/wipolex/en/
+  NLD:
+    name: Netherlands
+    aliases: [The Netherlands, Holland, Kingdom of the Netherlands]
+    berne_member_since: 1912
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 from 1 Jul 1995 (EU Directive 93/98/EEC implemented in the Auteurswet).
+    source: https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:31993L0098
+  BEL:
+    name: Belgium
+    aliases: [Kingdom of Belgium]
+    berne_member_since: 1887
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 (Law of 30 Jun 1994, EU Directive 93/98/EEC).
+    source: https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:31993L0098
+  CZE:
+    name: Czech Republic
+    aliases: [Czechoslovakia, Czech, Czechia, Czecho-Slovakia]
+    berne_member_since: 1921
+    wto: 1995
+    home_term_1996: {basis: life, years: 50}
+    notes: Czechoslovakia joined Berne in 1921 and the Czech Republic is its successor (1993). Life + 50 in 1996 (Act 35/1965; life + 70 from 2000). Slovak works are not covered by this row.
+    source: https://www.wipo.int/wipolex/en/
+  NOR:
+    name: Norway
+    aliases: [Kingdom of Norway]
+    berne_member_since: 1896
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 from 1995 (EEA harmonisation with EU Directive 93/98/EEC).
+    source: https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:31993L0098
+  CHN:
+    name: China
+    aliases: [People's Republic of China, PRC]
+    berne_member_since: 1992
+    wto: 2001
+    home_term_1996: {basis: life, years: 50}
+    notes: Berne from 15 Oct 1992. Life + 50 (Copyright Law of 1990).
+    source: https://www.wipo.int/wipolex/en/
+  IND:
+    name: India
+    aliases: [Republic of India, British India]
+    berne_member_since: 1928
+    wto: 1995
+    home_term_1996: {basis: life, years: 60}
+    notes: Life + 60 (Copyright Act 1957, s. 22).
+    source: https://www.indiacode.nic.in/
+  NZL:
+    name: New Zealand
+    aliases: [NZ]
+    berne_member_since: 1928
+    wto: 1995
+    home_term_1996: {basis: life, years: 50}
+    notes: Life + 50 in 1996 (Copyright Act 1994; life + 70 from 2022, not retroactively).
+    source: https://www.legislation.govt.nz/act/public/1994/0143/latest/DLM345634.html
+  AUT:
+    name: Austria
+    aliases: [Republic of Austria, Österreich]
+    berne_member_since: 1920
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 (UrhG s. 60, since 1972).
+    source: https://www.ris.bka.gv.at/
+  GRC:
+    name: Greece
+    aliases: [Hellenic Republic]
+    berne_member_since: 1920
+    wto: 1995
+    home_term_1996: {basis: life, years: 70}
+    notes: Life + 70 (Law 2121/1993, art. 29).
+    source: https://www.wipo.int/wipolex/en/

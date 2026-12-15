@@ -19,10 +19,18 @@ def test_provenance_inputs_downloads_content_prefix():
 
 
 def test_provenance_inputs_rejects_traversal_book():
+    import pytest
+
     calls = []
-    with mock.patch.object(EE, "s3_sync_down", lambda p, _w: calls.append(p) or 0):
-        EE._download_phase3_provenance_inputs(object(), "../evil")
-        EE._download_phase3_provenance_inputs(object(), "a/../b")
+    with (
+        mock.patch.object(EE, "s3_sync_down", lambda p, _w: calls.append(p) or 0),
+        mock.patch.object(EE, "_alert_phase_stopped"),
+        mock.patch.object(EE, "_queue_followup", return_value=""),
+        mock.patch.object(EE, "_exit_before_work", side_effect=SystemExit(1)),
+    ):
+        for bad in ("../evil", "a/../b"):
+            with pytest.raises(SystemExit):
+                EE._download_phase3_provenance_inputs(object(), bad)
     assert calls == []  # malicious -> no download
 
 

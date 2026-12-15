@@ -125,7 +125,7 @@ class BlockQuoteResult:
     changed: bool = False
 
 
-def _split_paragraphs(markdown: str) -> List[str]:
+def split_paragraphs(markdown: str) -> List[str]:
     """Split markdown into blank-line-separated paragraph blocks.
 
     Blocks are returned verbatim (no stripping) so the re-marked output can be
@@ -134,6 +134,11 @@ def _split_paragraphs(markdown: str) -> List[str]:
     # Normalize newlines, then split on one-or-more blank lines.
     text = markdown.replace("\r\n", "\n").replace("\r", "\n")
     return re.split(r"\n\s*\n", text)
+
+
+_split_paragraphs = (
+    split_paragraphs  # the original private name (kept for existing callers)
+)
 
 
 def _is_heading_or_table(block: str) -> bool:
@@ -219,7 +224,7 @@ def detect_block_quotes(markdown: str) -> BlockQuoteResult:
 
     The detector never alters the quotation's words; re-marking adds ``> `` only.
     """
-    blocks = _split_paragraphs(markdown)
+    blocks = split_paragraphs(markdown)
     spans: List[BlockQuoteSpan] = []
 
     i = 0

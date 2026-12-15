@@ -70,8 +70,14 @@ def content_candidate(key: str) -> str:
 
 def _validated(candidate: str, key: str) -> str:
     if not is_safe_slug(candidate):
-        logger.warning(
-            "OBSERV book.slug_rejected key=%r (unsafe/untitled -> %r)", key, UNKNOWN
+        from src.utils.observe import observe_warn
+
+        observe_warn(
+            "book",
+            "slug_rejected",
+            key=key,
+            mapped_to=UNKNOWN,
+            note="unsafe/untitled name: rename the upload to a safe filename",
         )
         return UNKNOWN
     return candidate

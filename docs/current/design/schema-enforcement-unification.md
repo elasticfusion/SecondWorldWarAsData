@@ -1,9 +1,11 @@
 # Design decision: unify schema enforcement (json_schemas.py ↔ src/schemas registry)
 
-Status: PARTLY DONE (checked 2026-11-16). Decision phase 1 is in: `src/json_schemas.py` now holds 11 schemas
-(`WEATHER_SCHEMA`, `LOGISTICS_SCHEMA`, `BIBLIOGRAPHY_SCHEMA`, `IMAGES_SCHEMA` are gone). Phases 2 and 3 are NOT done: the 7 test-coupled
-schemas (DATE, PLACE, PEOPLE, PEOPLE_GROUPS, EQUIPMENT, MAP, CASUALTIES) are still in the file, the 4 live ones are still imported by
-`events.py`, `supplemental.py`, `casualties.py`, `people_groups.py` (all under `src/extraction/`), and `supplemental` is still not in `ENTITY_REGISTRY`.
+Status: MOSTLY DONE (updated 2026-12-02). `src/json_schemas.py` now holds only the 4 live extraction-time
+schemas (`EVENT_SCHEMA`, `SUPPLEMENTAL_SCHEMA`, `CASUALTY_ITEM_SCHEMA`, `PEOPLE_GROUP_ITEM_SCHEMA`), imported by
+`events.py`, `supplemental.py`, `casualties.py`, `people_groups.py` (all under `src/extraction/`). The 4 dead schemas
+and the 7 test-coupled ones (`DATE_SCHEMA`, `PLACE_SCHEMA`, `PEOPLE_SCHEMA`, `PEOPLE_GROUPS_SCHEMA`, `EQUIPMENT_SCHEMA`,
+`MAP_SCHEMA`, `CASUALTIES_SCHEMA`) are gone from `src/`: the generic validator tests use fixtures in
+`tests/legacy_json_schemas.py`. Still open: `supplemental` is not in `ENTITY_REGISTRY`, so its legacy schema is its sole schema.
 The counts below are the original findings (2026-10). (PR-B of the "same validators across the project" audit; PR-A consolidated the ULID pattern).
 
 ## Problem

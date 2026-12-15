@@ -442,7 +442,7 @@ def test_an_extractor_runs_for_the_book_of_its_file(tmp_path):
         extract(event_file=tmp_path / "B2" / "chapter1-event.json")
         extract(tmp_path / "Bad Name!" / "chapter1-event.json")  # no safe slug: no book
         # a caller's scratch folder: the caller's book
-        extract(tmp_path / "_supplemental_tmp" / "x-event.json")
+        extract(tmp_path / "_system" / "x-event.json")
         extract(tmp_path / "_Foo" / "chapter1-event.json")  # a slug may start with "_"
         assert gc.current_book.get() == "SomeOtherBook"  # restored
     finally:

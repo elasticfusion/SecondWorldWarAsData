@@ -6,6 +6,9 @@ Usage:
     python scripts/debug_searches.py [--section all|nara|archive|gutenberg|openserp|wikipedia]
 
 Requires: GROK_API_KEY env var (or in .env), config.yaml with API keys
+
+Side effects: the same code paths as the pipeline, so Grok is billed and the portrait section
+stores kept photos (S3 ``unscanned/``), their pages and photo decision records.
 """
 
 import argparse
@@ -298,30 +301,17 @@ def section_archive_org(config, grok_client):
 
 
 # =============================================================================
-# Gutenberg — uses search_gutenberg_openserp from supplemental_search.py
+# Gutenberg — uses search_gutenberg_candidates (Gutendex) from supplemental_search.py
 # =============================================================================
 
 
 def section_gutenberg(config, grok_client):
-    """Test Gutenberg search using production code path (requires OpenSERP)."""
+    """Test Gutenberg search using the production code path (Gutendex API)."""
     print("\n" + "=" * 70)
-    print("Project Gutenberg (via OpenSERP)")
+    print("Project Gutenberg (Gutendex)")
     print("=" * 70)
 
-    from src.extraction.supplemental_search import search_gutenberg_openserp
-
-    openserp_url = config.get("supplemental_material", {}).get(
-        "openserp_url", config.get("openserp", {}).get("url", "http://localhost:7001")
-    )
-
-    # Health check
-    import requests
-
-    try:
-        requests.get(f"{openserp_url}/health", timeout=3)
-    except Exception:
-        print(f"  OpenSERP not available at {openserp_url} — SKIPPING")
-        return
+    from src.extraction.supplemental_search import search_gutenberg_candidates
 
     # Sample published books (same filter as Archive.org section)
     def _is_book(d):
@@ -376,7 +366,7 @@ def section_gutenberg(config, grok_client):
         ]
 
     print(
-        f"\n  Searching up to 50 entries via search_gutenberg_openserp() (until first success):\n"
+        f"\n  Searching up to 50 entries via search_gutenberg_candidates() (until first success):\n"
     )
     found = False
     for entry in entries:
@@ -385,7 +375,8 @@ def section_gutenberg(config, grok_client):
         author = citation.get("author", [])
         author_str = author[0] if isinstance(author, list) and author else ""
         print(f"  Title: {title[:60]}")
-        url = search_gutenberg_openserp(title, author_str, openserp_url)
+        cands = search_gutenberg_candidates(title, author_str or None)
+        url = cands[0][0] if cands else None
         if url:
             print(f"    ✅ {url}")
             _confirmed_urls.append(
@@ -429,8 +420,8 @@ def section_openserp(config, grok_client):
         print(f"  OpenSERP not available at {openserp_url} — SKIPPING")
         return
 
+    from src.enrichment import openserp_enrichment as oe
     from src.enrichment.openserp_enrichment import (
-        search_person_images,
         search_military_awards,
         search_equipment_images,
     )
@@ -444,7 +435,9 @@ def section_openserp(config, grok_client):
     if not people:
         people = [{"name": "Dwight D. Eisenhower"}, {"name": "George S. Patton"}]
 
-    print("\n  Portrait Images (search_person_images, until Grok-confirmed):")
+    print(
+        "\n  Portrait Images (web photos: image search + Grok vision, until one is kept):"
+    )
     found_portrait = False
     for p in people:
         if found_portrait:
@@ -454,8 +447,13 @@ def section_openserp(config, grok_client):
 
         queries = render_search_queries("people", "portrait_images", name=name)
         print(f"    {name} (query: {queries[0] if queries else 'N/A'})")
-        results = search_person_images(name, openserp_url, grok_client)
-        print(f"      {len(results)} Grok-confirmed results")
+        record = dict(p, images=[])  # a copy: the sampled record on disk is not changed
+        if not oe._apply_person_photos(
+            {"openserp_url": openserp_url}, record, name, grok_client, max_images=1
+        ):
+            print("      no photo kept (or the record has no PersonID)")
+        results = record["images"]
+        print(f"      {len(results)} vision-confirmed photos")
         for r in results[:2]:
             print(f"      → {r.get('title', '')[:50]} | {r.get('url', '')[:50]}")
         if results:

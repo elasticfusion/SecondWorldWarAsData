@@ -25,7 +25,7 @@ def test_av_scanner_unavailable_is_loud_warning_and_quarantines(caplog):
         and "result=scanner_unavailable" in caplog.text
     )
     assert "fail_closed" in caplog.text
-    assert "book.pdf" in out.quarantined_keys  # fail-closed
+    assert "book.pdf" in out.unscanned_keys  # fail-closed
 
 
 def test_av_infected_is_error_level(caplog):

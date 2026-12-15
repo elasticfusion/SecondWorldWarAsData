@@ -135,7 +135,7 @@ def test_hall_of_valor_rejects_wrong_recipient(tmp_path):
 
 
 def test_canonical_award_strips_suffixes():
-    from src.enrichment.award_hall_of_valor import _canonical_award
+    from src.enrichment.award_sources import canonical_award as _canonical_award
 
     assert _canonical_award("Medal of Honor (Posthumously)") == "Medal of Honor"
     assert _canonical_award("Silver Star (1st Oak Leaf Cluster)") == "Silver Star"

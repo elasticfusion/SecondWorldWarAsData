@@ -425,11 +425,18 @@ def resolve_from_biblio_note(
     if not parsed:
         return None
     volume, note_url = parsed
+    # The note URL is only a verified page when the generated map holds it; the conventional
+    # ``<vol>-Biblio.html`` is a guess, so it is never emitted as provenance.
+    note_ref = {"biblio_note_url": note_url} if volume in _VOLUME_BIBLIO_URLS else {}
+    # Matching is by loose keywords, never by reading the note: the result is a lead, not a
+    # verified holding.
+    basis = {"match_basis": "keyword", "verified": False}
     try:
         work = _match_published_work(verbatim, volume)
         if work:
             return {
-                "biblio_note_url": note_url,
+                **note_ref,
+                **basis,
                 "biblio_volume": volume,
                 "biblio_category": "published_work",
                 "canonical_title": work["title"],
@@ -438,9 +445,10 @@ def resolve_from_biblio_note(
                 "year": work["year"],
             }
         for pattern, prov in _CATEGORIES:
-            if pattern.search(verbatim):
+            if pattern.search(verbatim):  # first match wins: a lead only
                 out = {
-                    "biblio_note_url": note_url,
+                    **note_ref,
+                    **basis,
                     "biblio_volume": volume,
                     "biblio_category": "archival",
                 }

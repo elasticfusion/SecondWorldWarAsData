@@ -352,7 +352,8 @@ def test_the_converter_logs_one_observ_line(caplog, tmp_path):
     with caplog.at_level(logging.INFO):
         TC._normalise_hyperwar(_page("Alpha.", "Beta."), "x.html")
     assert any(
-        "convert.hyperwar file=x.html pages=2" in r.getMessage() for r in caplog.records
+        "convert.hyperwar status=ok file=x.html pages=2" in r.getMessage()
+        for r in caplog.records
     )
 
 

@@ -21,6 +21,8 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 
 def _safe_book(book: str) -> str:
     b = (book or "").strip()
@@ -48,9 +50,10 @@ def main() -> None:
     args = ap.parse_args()
 
     book = _safe_book(args.book)
-    import boto3
 
-    s3 = boto3.client("s3", region_name=args.region)
+    from src.utils.aws_clients import get_s3
+
+    s3 = get_s3(region=args.region)
     prefix = f"diagnostics/cache/{book}/"
     dest = Path(args.dest)
     dest.mkdir(parents=True, exist_ok=True)

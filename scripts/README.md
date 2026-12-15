@@ -129,7 +129,7 @@ kept in `scripts/`.
 | `consolidate_people_groups.py` | Apply group aliases / consolidate |
 | `fix_orphaned_person_refs.py` | Find/fix orphaned PersonID refs (maintenance) |
 | `cleanup_book_cache.py` | Clear low-value cache for a completed book (maintenance) |
-| `proto_map_vision.py` | Map-interior vision extraction prototype (maps feature docs) |
+| `read_map_features.py` | Read one map image into GeoJSON with the production reader (asks before spending; links nothing) |
 | `stop_all_tasks.sh` | Emergency-stop all ECS tasks (RUNBOOK/MONITORING) |
 | `run_tests.sh` | Run the test suite (LOCAL_DEPLOYMENT) |
 | `ai_review.sh` | AI code-review companion to `gate.sh` (dev workflow) |
@@ -181,7 +181,7 @@ Representative (not exhaustive): `backfill_*.py`, `fix_fake_place_ulids.py`,
 `fix_place_map_urls.py`, `fix_shared_subevents.py`, `reset_*.py`,
 `consolidate_places.py`, `merge_equipment_dupes.py`, `merge_related_groups.py`,
 `resolve_weather_places.py`, `migrate_output_content.py`, `stamp_schema_version.py`,
-`process_supplemental_info.py`, `derive_bib_titles.py`, `flush_search_cache.py`,
+`derive_bib_titles.py`, `flush_search_cache.py`,
 `wipe_entity_store.py`, `rerun_equipment_only.py`, `split_chapters.py`,
 `generate_dashboard.py`, `generate_schema_docs.py`, `render_mermaid_diagrams.py`,
 `test_nara_api.py` / `test_nara_resolve.py` / `test_noaa_api.py`,

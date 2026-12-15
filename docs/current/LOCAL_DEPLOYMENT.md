@@ -12,7 +12,7 @@ Run the WWII Data Extraction Pipeline on your local machine with filesystem stor
 - **Grok API key** from [x.ai](https://x.ai)
 - **Chrome/Chromium** (for PDF conversion and OpenSERP web scraping)
 - **Go 1.21+** (optional — for building OpenSERP search tool)
-- **AWS credentials** (optional — only for `import_to_dynamodb.py`; there is no MongoDB import path)
+- **AWS credentials** (optional — only for running against AWS; entity records stay as JSON files)
 
 ### Install Chrome
 
@@ -119,10 +119,8 @@ python3 phase2_retry.py
 python3 phase2_extract.py --batch
 
 # 4. Enrich people/places/groups (optional)
-python3 phase3_retry.py
+python3 phase3_enrich_data.py   # Phase 3 retries are the pending queue's job (src/utils/pending_queue.py); to re-run a held book use scripts/resume_book.py
 
-# 5. Import to database (optional)
-python3 import_to_dynamodb.py    # DynamoDB (no MongoDB path exists)
 ```
 
 Output is in `output/` as JSON files.
@@ -256,6 +254,6 @@ See [Testing Guide](core/TESTING.md)
 | Extract | ~30-60s/chapter | API-bound, parallel processing |
 | Enrich | ~5-10s/entity | API-bound, per-entity |
 
-Use `--batch` flag for 50% cost reduction via xAI Batch API (async processing). A batch run proceeds in rounds (requests collected, submitted, answered, then the follow-up requests of the next round) and stops after `batch.max_rounds` (8) rounds with a `batch.rounds_over_cap` alert; in AWS it waits in-task up to `batch.in_task_wait_minutes` (5) before handing the batch to the poller Lambda.
+Use `--batch` flag for 50% cost reduction via xAI Batch API (async processing). A batch run proceeds in rounds (requests collected, submitted, answered, then the follow-up requests of the next round) and stops after `batch.max_rounds` (8; Phase 3: `batch.phase3_max_rounds`, 100, where each step fires its own batch without waiting) rounds with a `batch.rounds_over_cap` alert; in AWS it waits in-task up to `batch.in_task_wait_minutes` (5) before handing the batch to the poller Lambda.
 
 See [Batch Processing](features/batch_processing/README.md)

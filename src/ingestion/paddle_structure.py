@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional
 
+from src.utils.observe import observe
+
 logger = logging.getLogger(__name__)
 
 
@@ -58,17 +60,25 @@ def _observe_convert_pdf_ocr(
     ``skipped`` (dep absent), and ``error`` are LOUD. Fail-safe.
     """
     try:
-        base = (
-            "OBSERV convert.pdf stage=ppstructure image=%s pages=%d chars=%d "
-            "tables=%d status=%s"
-            % (getattr(image_path, "name", image_path), pages, chars, tables, status)
+        observe(
+            "convert",
+            "pdf",
+            status="ok" if status == "ok" else "warn",
+            stage="ppstructure",
+            image=getattr(image_path, "name", image_path),
+            pages=pages,
+            chars=chars,
+            tables=tables,
+            result=status,
+            note=(
+                (
+                    note
+                    or f"the recovery run ended {status}; check the PDF's OCR output by hand"
+                )
+                if status != "ok"
+                else note
+            ),
         )
-        if note:
-            base += " note=%s" % (str(note)[:200],)
-        if status == "ok":
-            logger.info(base)
-        else:
-            logger.warning(base)
     except (
         Exception
     ):  # noqa: BLE001 - observability never breaks OCR  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)

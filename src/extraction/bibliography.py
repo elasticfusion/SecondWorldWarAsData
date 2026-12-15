@@ -8,9 +8,17 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ulid
-
-from src.utils.entity_records import citation_identity, merge_mentions
+from src.schemas import ULID_REGEX
+from src.utils.entity_records import citation_identity, load_record, merge_mentions
+from src.utils.deterministic_ids import bibliography_id, book_id
+from src.utils.ids import new_ulid
+from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_warn,
+    observe_warn_counted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +36,7 @@ _STUB_RE = re.compile(
 )
 
 
-def _is_stub_citation(text: str) -> bool:
+def is_stub_citation(text: str) -> bool:
     """A citation fragment that is a bare cross-reference/stub (e.g. 'Ibid.',
     'See n. 5, above.') carries no standalone document identity — skip it."""
     t = (text or "").strip()
@@ -88,7 +96,16 @@ def _resolve_opcit(
     for w in reversed(works_so_far):
         if author and (author in w["author"] or author in w["short"]):
             return w["title"]
-    return works_so_far[-1]["title"]  # fallback: previous work
+    # No work by that author: the previous work would be a guess, so it stays unresolved.
+    observe_warn_counted(
+        "bib",
+        "opcit_unresolved",
+        key=("opcit",),
+        note="an 'op. cit.' back-reference names an author with no earlier full citation in "
+        "this chapter; it was left unlinked (not guessed). Check the chapter's footnote order "
+        "or add the full citation",
+    )
+    return None
 
 
 def _resolve_short_title_repeat(
@@ -132,18 +149,69 @@ def extract_bibliography_deterministic(
     if notes is None:
         return 0
     bib_dir = output_root / "bibliography"
+    chapter_ids = _chapter_section_ids(parsed_file, output_root)
+    if chapter_ids:  # parsed notes carry no ids: the chapter's own anchor (note's wins)
+        notes = [{**chapter_ids, **n} for n in notes]
     stored, skipped_stub = _store_notes(notes, bib_dir, book, chapter)
     try:
-        logger.info(
-            "OBSERV bib.deterministic file=%s notes=%d stored=%d skipped_stub=%d",
-            parsed_file.name,
-            len(notes),
-            stored,
-            skipped_stub,
+        observe(
+            "bib",
+            "deterministic",
+            status="ok",
+            file=parsed_file.name,
+            notes=len(notes),
+            stored=stored,
+            skipped_stub=skipped_stub,
+            source_section=bool(chapter_ids),
         )
     except Exception:  # noqa: BLE001 - observability never breaks the pass
         pass
     return stored
+
+
+def _chapter_section_ids(parsed_file: Path, output_root: Path) -> Dict[str, str]:
+    """``{EventID, SourceSectionID}`` of the chapter the parsed file is, or ``{}`` (alerted).
+
+    EventID is derived exactly as the event pass does (``deterministic_ids.event_id`` over the
+    parsed book / ``chapter_key`` / section_id, see ``windows.window_event``); it is returned only
+    when the chapter's ``source_section`` record exists, whose SourceSectionID is then read from it
+    (``source_section._find_section_record_by_event_id``: the event's own dir first)."""
+    from src.extraction.source_section import _find_section_record_by_event_id
+    from src.utils.deterministic_ids import chapter_key, event_id
+
+    data = read_json(parsed_file, default=None, on_corrupt=ALERT, scope="bibliography")
+    if not isinstance(data, dict):
+        return {}
+    section = data.get("section_id") or data.get("section") or "full"
+    eid = event_id(data.get("book"), chapter_key(data), section)
+    rec_path = _find_section_record_by_event_id(
+        output_root, eid, near=parsed_file.parent / "source_section"
+    )
+    rec = (
+        read_json(
+            rec_path,
+            default=None,
+            on_corrupt=ALERT,
+            scope="bibliography",
+            note=f"{rec_path.name} cannot be read, so this chapter's mentions get no "
+            "SourceSectionID; repair or delete the file, then re-run the step",
+        )
+        if rec_path
+        else None
+    )
+    sid = rec.get("SourceSectionID") if isinstance(rec, dict) else None
+    if isinstance(sid, str) and ULID_REGEX.match(sid):
+        return {"EventID": eid, "SourceSectionID": sid}
+    observe_warn_counted(
+        "bibliography",
+        "chapter_source_section_missing",
+        key=("no_record" if rec_path is None else "bad_record",),
+        file=parsed_file.name,
+        note="this chapter's bibliography mentions get no SourceSectionID/EventID (provenance "
+        "gap); run the Phase 2 event + source_section pass for the chapter, then re-run the "
+        "bibliography pass",
+    )
+    return {}
 
 
 def materialize_bibliography_to_local(output_root: Path) -> int:
@@ -159,15 +227,33 @@ def collect_parsed_notes(parsed_file: Path) -> Optional[List[Dict[str, Any]]]:
     file is absent/unreadable (so the caller returns 0 without raising)."""
     if not parsed_file or not parsed_file.exists():
         return None
-    try:
-        data = json.loads(parsed_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:  # malformed parse must not break the pass
-        logger.warning("Deterministic bibliography: unreadable %s: %s", parsed_file, e)
+    # a malformed parse must not break the pass: alerted, then None
+    data = read_json(
+        parsed_file,
+        default=None,
+        on_corrupt=ALERT,
+        scope="bibliography",
+        note=f"{parsed_file.name} cannot be read, so this chapter's footnotes get no bibliography "
+        "records; repair the file (re-run Phase 1 for the chapter), then re-run Phase 2",
+    )
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        observe_warn_counted(
+            "bibliography",
+            "parsed_file_not_object",
+            key=(type(data).__name__,),
+            note=f"{parsed_file.name} holds a JSON {type(data).__name__}, not an object, so this "
+            "chapter's footnotes get no bibliography records; repair the file (re-run Phase 1 "
+            "for the chapter), then re-run Phase 2",
+            file=parsed_file.name,
+        )
         return None
     # Accept either key — footnotes (same-page) or endnotes (end-of-chapter).
     notes: List[Dict[str, Any]] = []
     for key, ref_type in (("footnotes", "footnote"), ("endnotes", "endnote")):
-        for n in data.get(key, []) or []:
+        listed = data.get(key)
+        for n in listed if isinstance(listed, list) else []:
             if isinstance(n, dict):
                 # Phase 1 records the SOURCE's own label per note (src/notes); the array key is
                 # only the fallback for records written before notes carried a kind.
@@ -236,6 +322,9 @@ def _store_notes(
     """
     stored = 0
     skipped_stub = 0
+    failed: List[str] = (
+        []
+    )  # "<note number>:<ExceptionType>" per citation that failed to store
     works_so_far: List[Dict[str, str]] = []
     for note in _expand_multidoc_notes(notes):
         material = _note_to_material(note)
@@ -270,6 +359,22 @@ def _store_notes(
                 note.get("number"),
                 e,
             )
+            failed.append(f"{note.get('number')}:{type(e).__name__}")
+    if failed:
+        observe_error(
+            "bib",
+            "store_notes_failed",
+            note=(
+                f"{len(failed)} citation(s) of {chapter} were not stored (no record, so no "
+                "provenance for them); see the per-note warnings, fix the cause and re-run "
+                "Phase 2 for this chapter"
+            ),
+            book=book,
+            chapter=chapter,
+            failed=len(failed),
+            stored=stored,
+            first=",".join(failed[:5]),
+        )
     return stored, skipped_stub
 
 
@@ -280,7 +385,7 @@ def _note_to_material(note: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     (``ibid``/``see n. N``) that carries no standalone document identity.
     """
     text = (note.get("text") or "").strip()
-    if not text or _is_stub_citation(text):
+    if not text or is_stub_citation(text):
         return None
     # Defense-in-depth: only keep http(s) source URLs — a crafted source doc could inject
     # javascript:/data:/file: URLs that would surface downstream in UI/export.
@@ -308,34 +413,15 @@ def _note_to_material(note: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "source_url": url,
         "resource_urls": [],
     }
-    # DETERMINISTIC license: anything sourced from ibiblio/hyperwar (the US Army CMH
-    # "green books" and material hosted there) is a US Government work -> PUBLIC DOMAIN.
-    # Knowable at parse time from the source domain, so set it here (not deferred to the
-    # Phase-3 resolver / LLM).
-    material.update(_public_domain_fields(url))
+    # Provenance the note carries (a real ULID only; _build_mention drops anything else): the
+    # citing source_section and, when known, the event / sub-event.
+    for idf in ("SourceSectionID", "EventID", "Sub-eventID"):
+        if note.get(idf):
+            material[idf] = note[idf]
+    # NO licence here (owner 2026-12-03): a bibliography licence is not inherited from the page
+    # that cites the work (a HyperWar volume is public domain; a commercial book it cites is
+    # not). Each cited work is judged on its own facts by copyright_calculator in Phase 3.
     return material
-
-
-# ibiblio hyperwar hosts the US Army Center of Military History "green books" (US Gov
-# works) + related public-domain material. A citation sourced from there is public domain.
-_PUBLIC_DOMAIN_HOSTS = ("ibiblio.org/hyperwar", "hyperwar")
-
-
-def _public_domain_fields(url: str) -> Dict[str, Any]:
-    """Deterministic public-domain license fields for a US-Gov/ibiblio-hyperwar source
-    URL; empty dict otherwise (left for Phase-3 resolution / LLM)."""
-    u = (url or "").lower()
-    if not any(h in u for h in _PUBLIC_DOMAIN_HOSTS):
-        return {}
-    return {
-        "license": "public_domain",
-        "license_notes": "US Government work (US Army CMH / ibiblio hyperwar); public domain.",
-        "copyright_status": {
-            "status": "public_domain",
-            "determination_basis": "US Government work hosted on ibiblio hyperwar (CMH green books).",
-            "jurisdiction": "US",
-        },
-    }
 
 
 # NOTE: alt_title is intentionally NOT derived deterministically. It is a SEMANTIC field
@@ -377,7 +463,7 @@ def _writer_id() -> str:
     generated once per process."""
     global _WRITER_ID
     if _WRITER_ID is None:
-        _WRITER_ID = os.environ.get("ECS_TASK_ID") or str(ulid.new())
+        _WRITER_ID = os.environ.get("ECS_TASK_ID") or new_ulid()
     return _WRITER_ID
 
 
@@ -543,25 +629,27 @@ def _match_keys(material_or_entry: Dict[str, Any], title: str) -> Dict[str, str]
 def _load_index(bib_dir: Path) -> Dict[str, Dict[str, str]]:
     """Load the multi-key bibliography index. Structure:
     {'titles': {norm_title: id}, 'refs': {norm_ref: id}, 'authors': {author: id}}.
-    Back-compat: a legacy flat {norm_title: filename} index is read as 'titles'."""
-    index_file = bib_dir / "index.json"
-    if index_file.exists():
-        with open(index_file, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if raw and not any(k in raw for k in ("titles", "refs", "authors")):
-            return {"titles": raw, "refs": {}, "authors": {}}  # legacy flat
-        return {
-            "titles": raw.get("titles", {}),
-            "refs": raw.get("refs", {}),
-            "authors": raw.get("authors", {}),
-        }
-    return {"titles": {}, "refs": {}, "authors": {}}
+    Back-compat: a legacy flat {norm_title: filename} index is read as 'titles'. An unreadable
+    index raises (``load_json_index``): an empty one would duplicate every citation."""
+    from src.extraction._entity_common import load_json_index
+
+    raw = load_json_index(bib_dir / "index.json", "bibliography")
+    if raw and not any(k in raw for k in ("titles", "refs", "authors")):
+        return {"titles": raw, "refs": {}, "authors": {}}  # legacy flat
+    return {
+        "titles": raw.get("titles", {}),
+        "refs": raw.get("refs", {}),
+        "authors": raw.get("authors", {}),
+    }
 
 
 def _save_index(bib_dir: Path, index: Dict[str, Dict[str, str]]) -> None:
-    """Save the multi-key bibliography index."""
-    with open(bib_dir / "index.json", "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2, ensure_ascii=False, sort_keys=True)
+    """Save the multi-key bibliography index (rebuilt by reconcile, so it replaces the old one),
+    under the file lock like every index writer."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(bib_dir / "index.json") as (_, save):
+        save(index)
 
 
 def _find_match(
@@ -612,20 +700,24 @@ def _build_mention(
 ) -> Dict[str, Any]:
     """Build a mention entry from a supplemental material."""
     mention = {
-        "MentionID": str(ulid.new()),
         "book": book,
         "chapter": chapter,
         "reference_type": material.get("reference_type", ""),
         "reference_number": material.get("reference_number", ""),
         "verbatim_reference": material.get("verbatim_reference", ""),
     }
+    if (
+        book
+    ):  # provenance back to the citing book (its slug is immutable: BookID is stable)
+        mention["BookID"] = book_id(book)
     # EventID/Sub-eventID are NON-nullable ULIDs but OPTIONAL in the mention schema. Only
     # attach them when the material carries a real 26-char ULID — never "" (which would fail
     # the pattern and block the whole bibliography write).
     import re as _re
+
     from src.schemas import ULID_PATTERN as _ULID  # single ULID source
 
-    for idf in ("EventID", "Sub-eventID"):
+    for idf in ("EventID", "Sub-eventID", "SourceSectionID"):
         val = material.get(idf)
         if isinstance(val, str) and _re.match(_ULID, val):
             mention[idf] = val
@@ -665,39 +757,39 @@ def _derive_bib_title(citation: Dict[str, Any], material: Dict[str, Any]) -> str
     return "Unknown"
 
 
+def clean_archive_reference(value: Any) -> Optional[str]:
+    """An archive reference as text, or None: the LLM / a stringified None writes "None" / "null"
+    for "no reference", which is not one."""
+    text = str(value).strip() if value is not None else ""
+    return None if text.casefold() in ("", "none", "null", "n/a") else text
+
+
 def _build_bib_entry(material: Dict[str, Any]) -> Dict[str, Any]:
-    """Build a new bibliography entry from a material."""
+    """Build a new bibliography entry from a material. Its ``BibliographyID`` is derived from the
+    same match key that names its file, so rebuilding the entry (each batch round, each task)
+    gives the same id."""
     citation = material.get("citation") or {}
+    title = _derive_bib_title(citation, material)
     return {
-        "BibliographyID": str(ulid.new()),
-        "title": _derive_bib_title(citation, material),
+        "BibliographyID": bibliography_id(_bib_hash(_match_keys(material, title))),
+        "title": title,
         "alt_title": citation.get("alt_title"),
         "citation": citation,
         "availability": material.get("availability", "unknown"),
         "resource_urls": material.get("resource_urls", []),
-        "archive_reference_number": material.get("archive_reference_number"),
+        "archive_reference_number": clean_archive_reference(
+            material.get("archive_reference_number")
+        ),
         "archive_physical_address": material.get("archive_physical_address"),
         "license": material.get("license", "unknown"),
         "license_notes": material.get("license_notes"),
+        # the rule's mark only (copyright_calculator.apply_license); anything else is not ours
+        "license_origin": (
+            "rule" if material.get("license_origin") == "rule" else None
+        ),
         "copyright_status": material.get("copyright_status"),
         "mentions": [],
     }
-
-
-def _atomic_write_json(path: str, rec: dict) -> None:
-    """Write ``rec`` as JSON to ``path`` atomically (tempfile + os.replace) so an interrupted
-    write (e.g. ECS SIGTERM) can never leave a truncated/corrupt record."""
-    import tempfile
-
-    d = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(rec, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
 
 
 def backfill_bib_titles(bib_dir: Path) -> tuple:
@@ -719,7 +811,13 @@ def backfill_bib_titles(bib_dir: Path) -> tuple:
         scanned_inc, fixed_inc = _backfill_one_bib_file(f)
         scanned += scanned_inc
         fixed += fixed_inc
-    logger.info("OBSERV bib.title_backfill scanned=%d fixed=%d", scanned, fixed)
+    observe(
+        "bib",
+        "title_backfill",
+        status="ok",
+        scanned=scanned,
+        fixed=fixed,
+    )
     return scanned, fixed
 
 
@@ -732,8 +830,7 @@ def _backfill_one_bib_file(f: str) -> tuple:
     """
     scanned = fixed = 0
     try:
-        with open(f, "r", encoding="utf-8") as fh:
-            rec = json.load(fh)
+        rec = load_record(Path(f), "bibliography")  # corrupt: alerted once per file
         if not isinstance(rec, dict):
             return scanned, fixed
         scanned += 1
@@ -742,7 +839,15 @@ def _backfill_one_bib_file(f: str) -> tuple:
             return scanned, fixed  # already has a real title
         fixed += _repair_bib_title(f, rec, cur)
     except Exception as e:  # noqa: BLE001 - per-file best-effort
-        logger.debug("bib title backfill skipped %s: %s", f, e)
+        observe_error(
+            "bibliography",
+            "title_backfill_failed",
+            note="a bibliography record could not be read or rewritten while backfilling its "
+            "title; check the file (disk, permissions, JSON) and re-run the backfill",
+            file=os.path.basename(f),
+            error=type(e).__name__,
+            detail=str(e)[:200],
+        )
     return scanned, fixed
 
 
@@ -753,14 +858,30 @@ def _repair_bib_title(f: str, rec: Dict[str, Any], cur: Any) -> int:
     mention = (rec.get("mentions") or [{}])[0] or {}
     material = {"verbatim_reference": mention.get("verbatim_reference")}
     new_title = _derive_bib_title(citation, material)
-    if new_title and new_title != "Unknown" and new_title != cur:
-        rec["title"] = new_title
-        if not citation.get("title") or citation.get("title") == "Unknown":
-            citation["title"] = new_title
-            rec["citation"] = citation
-        _atomic_write_json(f, rec)
-        return 1
-    return 0
+    if not new_title or new_title in ("Unknown", cur):
+        return 0
+    return _set_title_locked(f, new_title)
+
+
+def _set_title_locked(f: str, new_title: str) -> int:
+    """Set the title under the record lock, re-reading first and changing ONLY the title fields,
+    so a concurrent writer's change survives; the schema guard refuses an invalid record.
+    Returns 1 when written."""
+    from src.utils.file_lock import locked_json
+
+    with locked_json(Path(f)) as (fresh, save):
+        if not isinstance(fresh, dict) or fresh.get("title") not in (
+            None,
+            "",
+            "Unknown",
+        ):
+            return 0  # changed meanwhile: nothing left to repair
+        fresh["title"] = new_title
+        fcit = fresh.get("citation") or {}
+        if not fcit.get("title") or fcit.get("title") == "Unknown":
+            fcit["title"] = new_title
+            fresh["citation"] = fcit
+        return 1 if save(fresh) else 0
 
 
 def _has_mention(mentions: List[Dict], mention: Dict) -> bool:
@@ -769,6 +890,50 @@ def _has_mention(mentions: List[Dict], mention: Dict) -> bool:
     """
     key = citation_identity(mention)
     return any(citation_identity(m) == key for m in mentions if isinstance(m, dict))
+
+
+def _stamp_known_mention(mentions: List[Dict], mention: Dict) -> bool:
+    """Give the already-stored copy of ``mention`` its BookID when it predates the field (records
+    written before schema 2.39). True when a mention was changed (the shard must be rewritten).
+    """
+    bid = mention.get("BookID")
+    if not bid:
+        return False
+    key = citation_identity(mention)
+    changed = False
+    for m in mentions:
+        if isinstance(m, dict) and citation_identity(m) == key and not m.get("BookID"):
+            if m.get("book") == mention.get("book"):
+                m["BookID"] = bid
+                changed = True
+    return changed
+
+
+def _append_mention_to_shard(
+    shard_path: Path, bib_data: Dict[str, Any], mention: Dict[str, Any]
+) -> Optional[str]:
+    """Add ``mention`` to an existing shard without losing a concurrent writer's mention and
+    without duplicating one: the duplicate check (same citation identity) and the append both run
+    on the shard's FRESH content under the file lock (``locked_json``), so two threads adding the
+    same citation store it once while different mentions both survive. ``bib_data`` is refreshed
+    from what was saved. Returns the BibliographyID, or None when the schema guard refused the
+    write (alerted centrally).
+    """
+    from src.utils.file_lock import locked_json
+
+    with locked_json(Path(shard_path)) as (fresh, save):
+        if not isinstance(fresh, dict) or not fresh:
+            fresh = bib_data  # shard vanished/unreadable: write what we hold
+        mentions = fresh.setdefault("mentions", [])
+        dirty = _stamp_known_mention(mentions, mention)
+        if not _has_mention(mentions, mention):
+            mentions.append(mention)
+            dirty = True
+        if dirty and not save(fresh):
+            return None
+        bib_data.clear()
+        bib_data.update(fresh)
+    return bib_data.get("BibliographyID")
 
 
 def store_bibliography_entry(
@@ -811,34 +976,171 @@ def store_bibliography_entry(
     shard_name = _bib_shard_filename(keys)
     shard_path = bib_dir / shard_name
     if shard_path.exists():
-        with open(shard_path, "r", encoding="utf-8") as f:
-            bib_data = json.load(f)
-        if not _has_mention(bib_data.get("mentions", []), mention):
-            bib_data.setdefault("mentions", []).append(mention)
-            write_json_with_lock(shard_path, bib_data, entity="bibliography")
-        return bib_data.get("BibliographyID")
+        bib_data = load_record(
+            shard_path, "bibliography"
+        )  # corrupt: alerted once per file
+        if bib_data is None:
+            return None  # left as it is (never rewritten): the book is held at the end of the run
+        return _append_mention_to_shard(shard_path, bib_data, mention)
 
     bib_data = _build_bib_entry(material)
     bib_data["mentions"].append(mention)
-    write_json_with_lock(shard_path, bib_data, entity="bibliography")
+    if not write_json_with_lock(shard_path, bib_data, entity="bibliography"):
+        return None  # refused by the schema guard (alerted centrally): no shard, no id
     logger.debug("New bibliography shard: %s", shard_name)
     return bib_data["BibliographyID"]
 
 
-def _merge_bib_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+def citation_key(d: Dict[str, Any]) -> str:
+    """Dedup key: verbatim text, else alt_title, else author|title (lowercased).
+
+    Deterministic bibliography records (source-url split) store the verbatim on the
+    MENTION with top-level verbatim_reference=None and title='Unknown' — so without the
+    mention/alt_title fallback EVERY such record keys to '|unknown' and 15/16 wrongly
+    collapse in the resolver dedup (only one ever reaches NARA)."""
+    cit = d.get("citation") or {}
+    verbatim = _stripped_verbatim(d, cit)
+    return (
+        verbatim
+        or str(cit.get("alt_title") or "").strip()
+        or f"{cit.get('author', '')}|{cit.get('title', '')}".strip()
+    ).lower()
+
+
+def _stripped_verbatim(d: Dict[str, Any], cit: Dict[str, Any]) -> str:
+    """Stripped verbatim text for the dedup key: top-level verbatim_reference / citation.verbatim,
+    else the first non-empty mention verbatim_reference, else ""."""
+    verbatim = str(d.get("verbatim_reference") or cit.get("verbatim") or "").strip()
+    if verbatim:
+        return verbatim
+    for m in d.get("mentions") or []:
+        mv = str(m.get("verbatim_reference") or "").strip()
+        if mv:
+            return mv
+    return ""
+
+
+def _store_pointers(id_aliases: Any, survivor: str, wanted: List[str]) -> int:
+    """Point every id in ``wanted`` at ``survivor``; returns how many failed. Ids with no pointer
+    yet go first, so an id absorbed earlier (A -> S1) is checked after its old survivor's own
+    pointer (S1 -> survivor) exists and its chain already leads here."""
+    end = id_aliases.resolve("bibliography", survivor)
+    ends = {o: id_aliases.resolve("bibliography", o) for o in wanted}
+    # an id whose chain already ends where the survivor's does needs nothing (a re-run: one read)
+    todo = [o for o in wanted if end is None or ends[o] != end]
+    fresh = [o for o in todo if ends[o] == o]
+    rest = [o for o in todo if o not in fresh]
+    failed = 0
+    for o in fresh + rest:
+        failed += not id_aliases.record("bibliography", o, survivor, "bib_reconcile")
+    return failed
+
+
+def record_merge_pointers(bib_dir: Path) -> bool:
+    """Store a pointer (``src/utils/id_aliases``) from every BibliographyID a record absorbed
+    (``merged_from``) to that record. Returns False when any could not be stored, or a record could
+    not be read (it may be a survivor): then the merged-away files must not be deleted yet (the
+    next run combines them again and retries)."""
+    from src.utils import id_aliases
+    from src.utils.observe import observe_error
+
+    ok = stored = unreadable = 0
+    for f in sorted(Path(bib_dir).glob("bib_*.json")):
+        try:
+            rec = read_json(f, default=None, on_corrupt=RAISE)
+        except (OSError, ValueError, RecursionError):
+            unreadable += 1
+            observe_error(  # per file; rate-limited per scope.event, the summary below has the count
+                "bib",
+                "merge_pointers_unreadable",
+                file=f.name,
+                note="a bibliography record could not be read, so merged-away records are kept "
+                "this run; fix it (restore its previous S3 version) or remove it, then re-run "
+                "the reconcile",
+            )
+            continue
+        absorbed = rec.get("merged_from") if isinstance(rec, dict) else None
+        survivor = str(rec.get("BibliographyID") or "") if isinstance(rec, dict) else ""
+        wanted = (
+            [str(o) for o in absorbed]
+            if isinstance(absorbed, list) and survivor
+            else []
+        )
+        stored += len(wanted)
+        ok += len(wanted) - _store_pointers(id_aliases, survivor, wanted)
+    observe(
+        "bib",
+        "merge_pointers",
+        status="ok",
+        stored=ok,
+        failed=(stored - ok),
+        unreadable=unreadable,
+    )
+    return ok == stored and not unreadable
+
+
+def _merge_bib_records(
+    records: List[Dict[str, Any]], keep_id: Optional[str] = None
+) -> Dict[str, Any]:
     """Merge records that share a match key into one: union mentions (entity_records
     .citation_identity), and prefer the most-enriched base fields (a real title over 'Unknown', non-empty
     alt_title/author/resource_urls). Deterministic: records sorted by BibliographyID so the
-    outcome is stable regardless of listing order."""
+    outcome is stable regardless of listing order. ``keep_id`` is the id the result keeps (see
+    ``_survivor_bib_id``); every other id goes to ``merged_from``."""
     records = sorted(records, key=lambda r: str(r.get("BibliographyID") or ""))
     base = dict(records[0])
+    if keep_id:
+        base["BibliographyID"] = keep_id
     merged_mentions: List[Dict[str, Any]] = []
     for rec in records:
         _merge_bib_fields(base, rec)
         merge_mentions(merged_mentions, rec.get("mentions"), citation_identity)
     base["mentions"] = merged_mentions
+    _keep_manual_label(base, records)
+    _note_merged_from(base, records)
     _align_alt_title(base)
+    _align_citation_title(base)
     return base
+
+
+def _keep_manual_label(base: Dict[str, Any], records: List[Dict[str, Any]]) -> None:
+    """D8/D9: a sourcing label a person set survives the merge (a derived one is re-derived by
+    Phase 3). Two different manual labels: the first is kept and the conflict alerted.
+    """
+    manual = [
+        r["source_label"]
+        for r in records
+        if isinstance(r.get("source_label"), dict)
+        and r["source_label"].get("method") == "manual"
+    ]
+    if not manual:
+        return
+    base["source_label"] = manual[0]
+    if any(m.get("label") != manual[0].get("label") for m in manual[1:]):
+        observe_warn(
+            "bibliography",
+            "manual_label_conflict",
+            note="merged bibliography records carried different manual sourcing labels; the "
+            "first was kept: check the record and set the right source_label by hand",
+            BibliographyID=str(base.get("BibliographyID") or ""),
+            labels=",".join(str(m.get("label")) for m in manual),
+        )
+
+
+def _note_merged_from(base: Dict[str, Any], records: List[Dict[str, Any]]) -> None:
+    """Record on the surviving record every BibliographyID it absorbed (and those they had absorbed),
+    so a reference to an absorbed id still finds its record: the merge's provenance. Each citing
+    source keeps its own provenance on its mention."""
+    own = str(base.get("BibliographyID") or "")
+    absorbed = {
+        str(i)
+        for rec in records
+        for i in [rec.get("BibliographyID"), *(rec.get("merged_from") or [])]
+        # only a valid ULID can be referenced (the write guard repairs any other primary key)
+        if isinstance(i, str) and ULID_REGEX.match(i) and i != own
+    }
+    if absorbed:
+        base["merged_from"] = sorted(absorbed)
 
 
 def _align_alt_title(rec: Dict[str, Any]) -> None:
@@ -854,9 +1156,8 @@ def _align_alt_title(rec: Dict[str, Any]) -> None:
     set_alt_title(rec, citation.get("alt_title") or rec.get("alt_title"))
 
 
-def _merge_bib_fields(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
-    """Prefer the most-enriched base fields from ``rec`` (real title, populated fields)."""
-    # prefer a real title / populated fields from any record
+def _merge_titles(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
+    """A real title over "Unknown", and an alt_title when the base has none."""
     if base.get("title", "Unknown") in ("", "Unknown") and rec.get("title") not in (
         "",
         "Unknown",
@@ -866,14 +1167,155 @@ def _merge_bib_fields(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
     if not base.get("alt_title") and rec.get("alt_title"):
         from src.utils.entity_records import set_alt_title
 
-        base["citation"] = dict(
-            base.get("citation") or {}
-        )  # never alias the merged shard's
+        base["citation"] = dict(base.get("citation") or {})  # never alias the shard's
         set_alt_title(base, rec["alt_title"])  # both copies: the guard rejects a drift
-    if not base.get("archive_reference_number") and rec.get("archive_reference_number"):
-        base["archive_reference_number"] = rec["archive_reference_number"]
-    if not base.get("resource_urls") and rec.get("resource_urls"):
-        base["resource_urls"] = rec["resource_urls"]
+
+
+# the licence determination: written together by one decision, so taken together
+_LICENCE_FIELDS = ("license", "license_notes", "license_origin", "copyright_status")
+# decided together: how the record's group was found goes with the group
+_GROUP_FIELDS = ("record_group", "record_group_source")
+# a nested block taken from one record (the furthest along), the other's filling what it lacks
+_BLOCK_FIELDS = ("source_qualification", "held_in_corpus")
+
+
+def _blank(value: Any) -> bool:
+    """No information: absent, empty or the "Unknown" placeholder."""
+    return value in (None, "", [], {}, "Unknown")
+
+
+def _union_by(mine: Any, theirs: Any, identity) -> List[Any]:
+    """``mine`` then each of ``theirs`` whose identity is not held yet (order kept)."""
+    out = list(mine) if isinstance(mine, list) else []
+    seen = {identity(x) for x in out}
+    for item in theirs if isinstance(theirs, list) else []:
+        if identity(item) not in seen:
+            out.append(item)
+            seen.add(identity(item))
+    return out
+
+
+def _item_identity(item: Any) -> str:
+    return json.dumps(item, sort_keys=True, default=str)
+
+
+def _merge_blocks(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
+    """Field by field, never dropping what only one record holds: the citation block, the licence
+    block (license, license_notes, license_origin, copyright_status), the record group and the
+    nested blocks come from the record furthest along in resolution (the base on a tie), the
+    other filling what it lacks; editions and copy_issues are unions."""
+    ahead, behind = (
+        (rec, base) if _resolution_rank(rec) > _resolution_rank(base) else (base, rec)
+    )
+    _merge_nested(base, "citation", ahead.get("citation"), behind.get("citation"))
+    for group in (_LICENCE_FIELDS, _GROUP_FIELDS):
+        src = ahead if any(ahead.get(k) for k in group) else behind
+        # every key of the group from ONE record: a key it lacks is dropped, never kept
+        # from the other record's (different) determination
+        for k in group:
+            if src.get(k) is None:
+                base.pop(k, None)
+            else:
+                base[k] = src[k]
+    for key in _BLOCK_FIELDS:
+        _merge_nested(base, key, ahead.get(key), behind.get(key))
+    for key in ("editions", "copy_issues"):
+        union = _union_by(ahead.get(key), behind.get(key), _item_identity)
+        if union:
+            base[key] = union
+
+
+def _fill_blanks(one: Dict[str, Any], two: Dict[str, Any]) -> Dict[str, Any]:
+    """``one`` with each blank field filled from ``two`` (a field is never dropped)."""
+    out = dict(one)
+    out.update({k: v for k, v in two.items() if _blank(out.get(k)) and not _blank(v)})
+    return out
+
+
+def _merge_nested(base: Dict[str, Any], key: str, one: Any, two: Any) -> None:
+    """A nested block: ``one`` (furthest along) wins, ``two`` fills the fields it lacks."""
+    if isinstance(one, dict) and isinstance(two, dict):
+        base[key] = _fill_blanks(one, two)
+    elif one is not None or two is not None:
+        base[key] = one if one is not None else two
+
+
+def _align_citation_title(rec: Dict[str, Any]) -> None:
+    """The citation's title is the record's real title, never "Unknown" beside a real one."""
+    citation = rec.get("citation")
+    if not isinstance(citation, dict) or _blank(rec.get("title")):
+        return
+    if _blank(citation.get("title")):
+        rec["citation"] = {**citation, "title": rec["title"]}
+
+
+def _merge_bib_fields(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
+    """Prefer the most-enriched base fields from ``rec``: a real title, an archive reference,
+    every copy, and the furthest resolution state."""
+    _merge_titles(base, rec)
+    _merge_blocks(base, rec)
+    if not clean_archive_reference(
+        base.get("archive_reference_number")
+    ) and clean_archive_reference(rec.get("archive_reference_number")):
+        base["archive_reference_number"] = clean_archive_reference(
+            rec["archive_reference_number"]
+        )
+    _merge_copies(base, rec)
+    if _resolution_rank(rec) > _resolution_rank(base):
+        # as a unit: a stale field of the other record never mixes in
+        base.update({k: rec.get(k) for k in _RESOLUTION_FIELDS})
+
+
+# how far a record's own search got: a merge keeps the furthest (a resolved record's status,
+# source and downloaded file must not be lost under a not-found survivor)
+_RESOLUTION_ORDER = (
+    None,
+    "unresolved",
+    "not_found",
+    "pending",
+    "reference_identified",
+    "held_unprocessed",
+    "resolved",
+)
+_RESOLUTION_FIELDS = (
+    "search_status",
+    "search_source",
+    "availability",
+    "download_status",
+    "download_path",
+)
+
+
+def _resolution_rank(rec: Dict[str, Any]) -> int:
+    status = rec.get("search_status")
+    return _RESOLUTION_ORDER.index(status) if status in _RESOLUTION_ORDER else 0
+
+
+def _findings(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    found = (rec.get("source_metadata") or {}).get("findings")
+    return [f for f in found if isinstance(f, dict)] if isinstance(found, list) else []
+
+
+def _merge_copies(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
+    """Every copy URL of both records (order kept, no repeats), and both records' approved
+    findings, so an approval on either holds for the combined record."""
+    urls = list(base.get("resource_urls") or [])
+    urls += [u for u in rec.get("resource_urls") or [] if u not in urls]
+    if urls:
+        base["resource_urls"] = urls
+    _merge_findings(base, rec)
+
+
+def _merge_findings(base: Dict[str, Any], rec: Dict[str, Any]) -> None:
+    """Add ``rec``'s findings the base does not hold yet (by URL)."""
+    theirs = _findings(rec)
+    if not theirs:
+        return
+    mine = _findings(base)
+    seen = {f.get("url") for f in mine}
+    meta = dict(base.get("source_metadata") or {})
+    meta["findings"] = mine + [f for f in theirs if f.get("url") not in seen]
+    base["source_metadata"] = meta
 
 
 def _group_title(items: List[tuple]) -> str:
@@ -893,74 +1335,380 @@ def _group_title(items: List[tuple]) -> str:
     return ""
 
 
-def _fuzzy_collapse_groups(groups: Dict[str, List[tuple]]) -> None:
-    """Fold deterministic groups whose representative titles fuzzy-match (>=0.85) into one
-    canonical group, mutating ``groups`` in place. This preserves the near-title dedup that
-    used to run per-write in ``_find_match`` (0.85 SequenceMatcher), now done once per run.
+# (The near-title automatic merge, _fuzzy_collapse_groups, was removed 2026-11-25: owner D3, exact
+# matches only. Its candidates are listed for review by _near_title_candidates instead.)
 
-    Only title-bearing groups participate; each merge target is the lexicographically-smallest
-    group key so the collapse is deterministic regardless of iteration order. Fail-safe.
-    """
 
-    titled = [(k, _group_title(v)) for k, v in list(groups.items())]
-    titled = [(k, t) for k, t in titled if t]
-    titled.sort(key=lambda kt: kt[0])  # stable canonical selection
+# a verbatim shorter than this is too generic to say two records cite one work
+_MIN_SHARED_VERBATIM = 12
 
-    absorbed: Dict[str, str] = {}  # key -> canonical key it was merged into
-    for i, (key_i, title_i) in enumerate(titled):
-        if key_i in absorbed:
+
+def _citation_text(data: Dict[str, Any]) -> str:
+    """The citation's own text (verbatim, else alt_title), lowercased: never the author|title
+    fallback ("hodges|unknown" names no work)."""
+    raw = data.get("citation")
+    cit: Dict[str, Any] = raw if isinstance(raw, dict) else {}
+    text = _stripped_verbatim(data, cit) or str(cit.get("alt_title") or "").strip()
+    return text.lower()
+
+
+def _points_elsewhere(plain: str) -> bool:
+    """A note that is not a work of its own: too short, a stub or back-reference ("Ibid.", "op.
+    cit."), a cross-reference ("See below, ch. III."), or only a date."""
+    return bool(
+        len(plain) < _MIN_SHARED_VERBATIM
+        or is_stub_citation(plain)
+        or _IBID_CONTENT_RE.match(plain)
+        or _OPCIT_RE.search(plain)
+        or _CROSS_REF_RE.match(plain)
+        or not _names_a_work(plain)
+    )
+
+
+def _shared_citation_key(data: Dict[str, Any]) -> str:
+    """The citation identity two records must share to be combined, or "" when this record's text
+    cannot say which work it cites."""
+    key = _citation_text(data)
+    plain = re.sub(r"[*_`]+", "", key).strip()  # markdown emphasis hides "*Ibid.*"
+    return "" if _points_elsewhere(plain) else key
+
+
+# a note that points at another note ("See below, ch. III.", "Cf. n. 12"), not at a work
+_CROSS_REF_RE = re.compile(
+    r"^\s*(see|cf\.?)\s+(also\s+)?(above|below|n\.|nn\.|note|notes|ch\.|chapter|p\.|pp\.)",
+    re.IGNORECASE,
+)
+_OPCIT_RE = re.compile(r"\b(op\.?\s*cit|loc\.?\s*cit)\b", re.IGNORECASE)
+_DATE_WORDS = re.compile(rf"\b{_MONTH}|\b\d+(st|nd|rd|th|d)?\b", re.IGNORECASE)
+
+
+def _names_a_work(text: str) -> bool:
+    """Whether the text names something beyond a date (a bare "29 April 1944" is the tail of an
+    earlier citation, not a work of its own)."""
+    rest = re.sub(r"[^A-Za-z]+", " ", _DATE_WORDS.sub(" ", text))
+    return any(len(w) >= 2 for w in rest.split())
+
+
+def _fold_groups(
+    groups: Dict[str, List[tuple]], owner: Dict[str, str], linked: set, target: str
+) -> int:
+    """Move every group in ``linked`` into ``target`` and re-point the keys they held."""
+    folded = 0
+    for other in sorted(linked - {target}):
+        if other in groups:
+            groups[target].extend(groups.pop(other))
+            owner.update({k: target for k, g in owner.items() if g == other})
+            folded += 1
+    return folded
+
+
+def _verbatim_collapse_groups(groups: Dict[str, List[tuple]]) -> int:
+    """Fold groups whose records share a citation identity (the same footnote text) into one,
+    mutating ``groups``. Phase 2 can write one footnote as several records (the deterministic pass
+    titles it "Unknown", the Grok pass gives it a real title), so their title-based groups differ.
+    Groups chained through shared texts all end in the smallest group key (deterministic, one
+    pass). Returns the number of groups folded away."""
+    owner: Dict[str, str] = {}  # citation key -> the group key that holds it
+    folded = 0
+    for gkey in sorted(groups):
+        if gkey not in groups:
             continue
-        _absorb_same_documents(groups, absorbed, key_i, title_i, titled[i + 1 :])
+        keys = {_shared_citation_key(d) for _f, d in groups[gkey]} - {""}
+        linked = {owner[k] for k in keys if k in owner} | {gkey}
+        target = min(linked)
+        folded += _fold_groups(groups, owner, linked, target)
+        owner.update({k: target for k in keys})
+    return folded
 
 
-def _absorb_same_documents(groups, absorbed, key_i, title_i, candidates) -> None:
-    """Fold every candidate group naming the same document into ``key_i``. A candidate must be
-    the same document as EVERY member already folded in (no chain merges)."""
-    members = [title_i]
-    for key_j, title_j in candidates:
-        if key_j in absorbed or key_j == key_i:
-            continue
-        if all(_same_document(m, title_j) for m in members):
-            groups[key_i].extend(groups.get(key_j, []))
-            groups.pop(key_j, None)
-            absorbed[key_j] = key_i
-            members.append(title_j)
+def _guarded_grouping(step: str, fn: Any, *args: Any, default: Any) -> Any:
+    """Run one grouping pass of the reconcile. A bug or a malformed record in it must not break
+    the reconcile's "never raises" contract: it is alerted (the duplicates it would have folded
+    stay as separate records until fixed) and the reconcile goes on with the groups as they are.
+    Run-stop exceptions (BaseException) still propagate."""
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001 - reconcile never raises
+        observe_error(
+            "bibliography",
+            "reconcile_grouping_failed",
+            note=f"the {step} pass of the bibliography reconcile failed, so its duplicates were "
+            "not folded this run (every record was kept); fix the cause shown in err, then "
+            "re-run bibliography reconcile",
+            step=step,
+            err=f"{type(e).__name__}: {e}"[:200],
+        )
+        return default
 
 
-def reconcile_bibliography_dir(bib_dir: Path) -> int:
+def reconcile_bibliography_dir(
+    bib_dir: Path,
+    removed: Optional[List[str]] = None,
+    held: Optional[List[str]] = None,
+) -> int:
     """Rebuild-time reconcile (Option B): union mentions across all bibliography records that
     belong to the same citation, collapsing per-writer shards (``bib_<hash>__<writer>.json``),
     cross-task duplicates, AND legacy random-ULID duplicates into ONE canonical deterministic
     file (``bib_<hash>.json``). Groups primarily by the ``<hash>`` embedded in the filename
     (stable across shards even if one shard's title got enriched differently), falling back to a
-    hash recomputed from the record's match key for legacy/non-conforming names; then a fuzzy
-    near-title pass folds typo-level duplicates. Rebuilds the derived index. Idempotent +
-    fail-safe (never raises). Returns the number of duplicate files merged away. Run at
-    end-of-run / full-corpus reconcile phase — S3-authoritative, no Dynamo."""
+    hash recomputed from the record's match key for legacy/non-conforming names; records citing
+    the same footnote text are combined (the survivor lists the absorbed ids in ``merged_from``).
+
+    Exact matches only (owner 2026-11-25, D3): groups whose titles are merely SIMILAR are never
+    merged here; they are listed in ``merge_review.json`` for a person to approve or deny.
+    Every record is brought to the current schema first (D2): one that cannot be used is left out,
+    left unchanged and listed in ``held``; one citation that fails to merge keeps its files and
+    is said, never stopping the merge of the rest (D1-R1).
+
+    ``removed`` collects the file names merged away, so the caller can delete them where they are
+    stored too. Rebuilds the derived index. Idempotent; never raises. Returns the number of
+    duplicate files merged away. Run at end-of-run / full-corpus reconcile phase -
+    S3-authoritative, no Dynamo."""
     bib_dir = Path(bib_dir)
     if not bib_dir.exists():
         return 0
 
     # Group record files by citation hash (filename hash preferred; recomputed match-key hash as
-    # a legacy fallback). Then a fuzzy near-title pass folds typo-level duplicates.
-    groups = _group_bib_files_by_hash(bib_dir)
-    _fuzzy_collapse_groups(groups)
+    # a legacy fallback); near-title pairs go to review; same-footnote groups are combined.
+    groups = _group_bib_files_by_hash(bib_dir, held)
+    review: List[Dict[str, Any]] = []
+    title_folded = _guarded_grouping(
+        "exact_title_collapse", _exact_title_collapse_groups, groups, review, default=0
+    )
+    review += _guarded_grouping(
+        "near_title_candidates", _near_title_candidates, groups, default=[]
+    )
+    _write_merge_review(bib_dir, review)
+    folded = (
+        _guarded_grouping(
+            "verbatim_collapse", _verbatim_collapse_groups, groups, default=0
+        )
+        + title_folded
+    )
 
     merged_away = 0
+    failed = 0
     new_index: Dict[str, Dict[str, str]] = {"titles": {}, "refs": {}, "authors": {}}
     for canon_name, items in groups.items():
-        merged_away += _reconcile_bib_group(bib_dir, canon_name, items, new_index)
+        got = _reconcile_bib_group_guarded(
+            bib_dir, canon_name, items, new_index, removed
+        )
+        if got is None:
+            failed += 1
+        else:
+            merged_away += got
     try:
         _save_index(bib_dir, new_index)
-    except OSError:
-        pass
-    logger.info(
-        "OBSERV bib.reconcile groups=%d merged_away=%d periodic_date_residue=%d",
-        len(groups),
-        merged_away,
-        _periodic_date_residue(groups),
+    except OSError as e:
+        observe_error(
+            "bibliography",
+            "index_write_failed",
+            note="the rebuilt bibliography index.json could not be written, so the old index "
+            "stays and may point at merged-away records; check disk space and permissions on "
+            f"{bib_dir.name}, then re-run bibliography reconcile",
+            err=type(e).__name__,
+        )
+    observe(
+        "bib",
+        "reconcile",
+        status="ok",
+        groups=len(groups),
+        merged_away=merged_away,
+        same_citation_folded=folded,
+        near_title_for_review=len(review),
+        groups_failed=failed,
+        held=(len(held) if held is not None else 0),
+        periodic_date_residue=_periodic_date_residue(groups),
     )
     return merged_away
+
+
+MERGE_REVIEW_FILE = "bibliography_merge_review.json"
+
+
+def merge_review_path(bib_dir: Path) -> Path:
+    """Where the merge candidates for review are written: ``output/review/``, beside (not in) the
+    bibliography dir, so nothing that lists the entity dir can take it for a record."""
+    return Path(bib_dir).parent / "review" / MERGE_REVIEW_FILE
+
+
+def _group_identity(items: List[tuple]) -> Dict[str, set]:
+    """The author keys and archive references of a group's records (non-empty only)."""
+    authors: set = set()
+    refs: set = set()
+    for _f, data in items:
+        cit = data.get("citation") if isinstance(data.get("citation"), dict) else {}
+        authors.add(_author_key(cit))
+        refs.add(
+            _normalize_ref(
+                data.get("archive_reference_number")
+                or cit.get("archive_reference_number")
+                or ""
+            )
+        )
+    return {"author": authors - {""}, "ref": refs - {""}}
+
+
+# a title shorter than this ("Report", "Diary", "Unit Journal") names no one work by itself
+_MIN_SPECIFIC_TITLE_TOKENS = 3
+
+
+def _same_work_evidence(one: Dict[str, set], two: Dict[str, set], title: str) -> bool:
+    """Whether two groups with the SAME title are one work. A shared author key or archive
+    reference says yes. Two different authors (or references) say no. With no evidence on one
+    side, only a specific title (3+ words) is enough: "Report" of two units is not."""
+    if one["author"] & two["author"] or one["ref"] & two["ref"]:
+        return True
+    for field in ("author", "ref"):
+        if one[field] and two[field]:  # both known and disjoint: different works
+            return False
+    return len(title.split()) >= _MIN_SPECIFIC_TITLE_TOKENS
+
+
+def _exact_title_collapse_groups(
+    groups: Dict[str, List[tuple]], review: Optional[List[Dict[str, Any]]] = None
+) -> int:
+    """Fold groups whose normalized titles are IDENTICAL into one (the smallest group key),
+    mutating ``groups``; returns the number folded away. Identical by ``_group_title``: case,
+    punctuation and, for a journal / KTB / diary, the entry date are ignored (the existing
+    "one record, many citations" rule). A title alone is not enough ("Report" of two units):
+    the groups must also share an author key or archive reference (or, with none recorded,
+    the title must be specific). Same-title groups without that evidence are NOT merged; each is appended to ``review`` (when given) for a person.
+    """
+    by_title: Dict[str, List[str]] = {}
+    for key in sorted(groups):
+        title = _group_title(groups[key])
+        if title:
+            by_title.setdefault(title, []).append(key)
+    return sum(
+        _fold_same_title(groups, title, keys, review)
+        for title, keys in by_title.items()
+    )
+
+
+def _fold_same_title(
+    groups: Dict[str, List[tuple]],
+    title: str,
+    keys: List[str],
+    review: Optional[List[Dict[str, Any]]],
+) -> int:
+    """Fold the groups titled ``title`` that are the same work; list the rest for review."""
+    ident = {k: _group_identity(groups[k]) for k in keys}
+    kept: List[str] = []
+    folded = 0
+    for other in keys:
+        home = next(
+            (k for k in kept if _same_work_evidence(ident[k], ident[other], title)),
+            None,
+        )
+        if home is None:
+            if kept and review is not None:
+                review.append(
+                    _review_pair(
+                        groups,
+                        kept[0],
+                        title,
+                        other,
+                        title,
+                        "same_title_no_shared_author_or_ref",
+                    )
+                )
+            kept.append(other)
+            continue
+        groups[home].extend(groups.pop(other))
+        ident[home]["author"] |= ident[other]["author"]
+        ident[home]["ref"] |= ident[other]["ref"]
+        folded += 1
+    return folded
+
+
+def _reconcile_bib_group_guarded(
+    bib_dir: Path,
+    canon_name: str,
+    items: "List[tuple]",
+    new_index: "Dict[str, Dict[str, str]]",
+    removed: Optional[List[str]],
+) -> Optional[int]:
+    """``_reconcile_bib_group``, or None when it raised: that citation keeps its files unmerged
+    and is said; the merge of every other citation goes on (D1-R1)."""
+    from src.utils.observe import observe_error
+
+    try:
+        return _reconcile_bib_group(bib_dir, canon_name, items, new_index, removed)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - one citation must never stop the corpus merge
+        observe_error(
+            "bib",
+            "group_merge_failed",
+            canon=canon_name[:80],
+            files=len(items),
+            error=type(e).__name__,
+            note="this citation's files were not merged and are left as they are; the rest of "
+            "the bibliography merged. See the traceback logged with this line, fix the cause, then "
+            "re-run the reconcile",
+        )
+        logger.error(
+            "bib group merge traceback canon=%r", canon_name[:80], exc_info=True
+        )
+        return None
+
+
+def _near_title_candidates(groups: Dict[str, List[tuple]]) -> List[Dict[str, Any]]:
+    """Pairs of groups whose titles name the same document by the near-title rule
+    (``_same_document``: same start, same identifiers, similarity >= 0.85) but are not EXACT
+    matches. They are NOT merged (owner 2026-11-25, D3): each pair is a candidate for a person to
+    approve or deny in the Dedup Review UI. Deterministic order; ``groups`` is not changed.
+    """
+    titled = sorted(
+        (k, t) for k, t in ((k, _group_title(v)) for k, v in groups.items()) if t
+    )
+    pairs: List[Dict[str, Any]] = []
+    for i, (key_i, title_i) in enumerate(titled):
+        for key_j, title_j in titled[i + 1 :]:
+            if title_i != title_j and _same_document(title_i, title_j):
+                pairs.append(_review_pair(groups, key_i, title_i, key_j, title_j))
+    return pairs
+
+
+def _review_pair(
+    groups, key_i, title_i, key_j, title_j, rule: str = "near_title"
+) -> Dict[str, Any]:
+    """One merge candidate for review: both groups' canonical names, titles and record ids."""
+
+    def ids(key):
+        return sorted(
+            {str(d.get("BibliographyID") or "") for _f, d in groups[key]} - {""}
+        )
+
+    return {
+        "rule": rule,
+        "a": {"canon": key_i, "title": title_i, "ids": ids(key_i)},
+        "b": {"canon": key_j, "title": title_j, "ids": ids(key_j)},
+    }
+
+
+def _write_merge_review(bib_dir: Path, pairs: List[Dict[str, Any]]) -> None:
+    """Write the merge candidates for human review (the whole list, rebuilt each run)."""
+    from src.utils.file_lock import atomic_write_bytes
+
+    path = merge_review_path(bib_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(
+            path,
+            json.dumps(
+                {"pairs": pairs}, indent=2, ensure_ascii=False, sort_keys=True
+            ).encode("utf-8"),
+        )
+    except OSError as e:
+        observe_error(
+            "bib",
+            "merge_review_unwritten",
+            error=type(e).__name__,
+            note="the near-title merge candidates were not written (nothing was merged): check "
+            "the disk, then re-run the reconcile",
+        )
 
 
 _MONTH_WORD = re.compile(rf"\b{_MONTH}", re.IGNORECASE)
@@ -982,24 +1730,60 @@ def _periodic_date_residue(groups: Dict[str, List[tuple]]) -> int:
     return count
 
 
-def _group_bib_files_by_hash(bib_dir: Path) -> "Dict[str, List[tuple]]":
+def _group_bib_files_by_hash(
+    bib_dir: Path, held: Optional[List[str]] = None
+) -> "Dict[str, List[tuple]]":
     """Group bibliography record files by their canonical citation filename. Prefer the <hash>
     embedded in the filename (shards + canonical share it); fall back to a hash recomputed from
-    the record's match key for legacy random-ULID names. Skips index/queue + non-records.
+    the record's match key for legacy random-ULID names. Only usable records are grouped
+    (``_usable_bib_record``); the names of those left out are added to ``held``.
     """
     groups: Dict[str, List[tuple]] = {}
     for f in sorted(bib_dir.glob("*.json")):
-        if f.name in ("index.json", "review_queue.json"):
-            continue
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict) or "BibliographyID" not in data:
+        data = _usable_bib_record(f, held)
+        if data is None:
             continue
         canon = _canonical_bib_name(f, data)
         groups.setdefault(canon, []).append((f, data))
     return groups
+
+
+def _usable_bib_record(f: Path, held: Optional[List[str]]) -> Optional[Dict[str, Any]]:
+    """The record in ``f`` brought to the current schema (src/schemas/schema_contract
+    .bring_forward), or None: a non-record file is skipped quietly; an unreadable file or a record
+    that cannot be used (wrong shape, needs the upgrade release, newer code) is said, left
+    unchanged and listed in ``held`` - kept out of this merge, never silently skipped, and never
+    able to stop the merge of the rest (owner 2026-11-25, D1/D2)."""
+    from src.schemas.schema_contract import bring_forward, say_unusable
+    from src.utils.entity_records import is_record_file
+    from src.utils.observe import observe_error
+
+    if not is_record_file(f):
+        return None
+    try:
+        data = read_json(f, default=None, on_corrupt=RAISE)
+    except (OSError, ValueError, RecursionError) as e:
+        observe_error(
+            "bib",
+            "record_unreadable",
+            file=f.name[:120],
+            error=type(e).__name__,
+            note="the file is not readable JSON: it is left out of the merge and left as it is. "
+            "Restore its previous version from S3 (the bucket is versioned) or delete it, then "
+            "re-run the reconcile",
+        )
+        if held is not None:
+            held.append(f.name)
+        return None
+    if not isinstance(data, dict) or "BibliographyID" not in data:
+        return None  # not a bibliography record (a sidecar written by another step)
+    out = bring_forward(data, "bibliography")
+    if not out.usable:
+        say_unusable(logger, "bibliography", f.name, out)
+        if held is not None:
+            held.append(f.name)
+        return None
+    return out.record
 
 
 def _canonical_bib_name(f: Path, data: Dict[str, Any]) -> str:
@@ -1016,27 +1800,60 @@ def _canonical_bib_name(f: Path, data: Dict[str, Any]) -> str:
     return _deterministic_bib_filename(_match_keys(data, title))
 
 
+def _survivor_bib_id(canon_name: str, items: "List[tuple]") -> Optional[str]:
+    """The id a merged citation group keeps. It must be the id the canonical file has (or will
+    have) everywhere, or the shared-record upload refuses the file as ``record_lock.key_collision``
+    (a Phase 2 task reconciles only its own shards and derives the deterministic id):
+
+    1. the id of the record already in the canonical file - an id already published never changes
+       (records written before ids were deterministic keep theirs);
+    2. else the deterministic id of the canonical file's hash - also when other stored groups are
+       folded in (a same-footnote fold): their files are merged away, and their ids go to
+       ``merged_from`` (and from there to the id-alias pointers), so a reference to one still
+       finds the record.
+
+    None when the canonical name carries no hash (the merge keeps its sorted-first id).
+    """
+    for f, d in items:
+        bid = str(d.get("BibliographyID") or "")
+        if f.name == canon_name and ULID_REGEX.match(bid):
+            return bid
+    group_hash = _hash_from_bib_filename(canon_name)
+    return bibliography_id(group_hash) if group_hash else None
+
+
 def _reconcile_bib_group(
     bib_dir: Path,
     canon_name: str,
     items: "List[tuple]",
     new_index: "Dict[str, Dict[str, str]]",
+    removed: Optional[List[str]] = None,
 ) -> int:
     """Merge one citation group's records into the canonical file, delete the non-canonical ones,
     and index the result. Returns the count merged away. Fail-safe (never raises)."""
     files = [f for f, _ in items]
     records = [d for _, d in items]
-    merged = _merge_bib_records(records) if len(records) > 1 else records[0]
+    merged = (
+        _merge_bib_records(records, _survivor_bib_id(canon_name, items))
+        if len(records) > 1
+        else records[0]
+    )
     canon_path = bib_dir / canon_name
-    merged_away = _persist_merged_bib(canon_path, canon_name, merged, files)
+    merged_away = _persist_merged_bib(canon_path, canon_name, merged, files, removed)
     if merged_away < 0:
         return 0  # canonical write blocked/failed — shards kept (no data loss)
-    title = merged.get("title", "") or merged.get("verbatim_reference", "") or ""
-    _index_entry(new_index, _match_keys(merged, title), canon_name)
+    for rec in [merged, *records]:
+        title = rec.get("title", "") or ""
+        if title in (
+            "",
+            "Unknown",
+        ):  # the placeholder names no work: index the text instead
+            title = rec.get("verbatim_reference", "") or _citation_text(rec)
+        _index_entry(new_index, _match_keys(rec, title), canon_name)
     return merged_away
 
 
-def _persist_merged_bib(canon_path, canon_name, merged, files) -> int:
+def _persist_merged_bib(canon_path, canon_name, merged, files, removed=None) -> int:
     """Write the canonical record, then (only on a CONFIRMED write) unlink the non-canonical source
     shards. Returns the count merged away, or -1 if the write was blocked/failed (caller keeps the
     shards — never unlink on an unconfirmed canonical write = no silent data loss). Fail-safe.
@@ -1044,13 +1861,17 @@ def _persist_merged_bib(canon_path, canon_name, merged, files) -> int:
     from src.utils.file_lock import write_json_with_lock
 
     merged_away = 0
+    unlink_failed: List[str] = []
     try:
         if not write_json_with_lock(canon_path, merged, entity="bibliography"):
-            logger.error(
-                "OBSERV bib.reconcile_blocked canon=%s shards=%d — canonical write refused by "
-                "schema guard; keeping all source shards (merge aborted, no data deleted)",
-                canon_name,
-                len(files),
+            observe_error(
+                "bib",
+                "reconcile_blocked",
+                canon=canon_name,
+                shards=len(files),
+                note="canonical write refused by the schema guard; all source shards are kept "
+                "(merge aborted, no data deleted). Fix the schema error in the preceding refusal "
+                "alert and re-run the bibliography merge",
             )
             return -1
         for f in files:
@@ -1058,9 +1879,32 @@ def _persist_merged_bib(canon_path, canon_name, merged, files) -> int:
                 try:
                     f.unlink()
                     merged_away += 1
+                    if removed is not None:
+                        removed.append(f.name)
                 except OSError:
-                    pass
+                    unlink_failed.append(f.name)
     except Exception as e:  # noqa: BLE001 - reconcile must never break the run
-        logger.warning("reconcile bibliography %s failed: %s", canon_name, e)
+        observe_error(
+            "bib",
+            "reconcile_failed",
+            canon=canon_name,
+            shards=len(files),
+            error=type(e).__name__,
+            action="shards_kept",
+            note="the canonical write raised; all source shards are kept (no data deleted). "
+            "Fix the error named here and re-run the bibliography merge",
+        )
         return -1
+    if unlink_failed:
+        observe_error(
+            "bib",
+            "reconcile_shard_left",
+            canon=canon_name,
+            left=len(unlink_failed),
+            first=",".join(unlink_failed[:5]),
+            action="canonical_written_shards_left",
+            note="the merged record is written but these source shards could not be deleted; "
+            "they will be merged again (harmless) until removed: check the folder's "
+            "permissions / S3 mount and delete them",
+        )
     return merged_away

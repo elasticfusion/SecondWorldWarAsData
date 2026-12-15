@@ -192,7 +192,7 @@ This guide covers map **cataloging** (metadata, download, entity linking). Extra
 movements, and fortifications drawn on it — into structured, entity-linked data is a
 separate capability. See **[MAP_FEATURES_SCHEMA.md](MAP_FEATURES_SCHEMA.md)** for the
 enforced GeoJSON `map_features` schema, the Grok-vision prototype
-(`scripts/proto_map_vision.py`), unit resolution via the shared `unit_key` with APP-6
+(`scripts/read_map_features.py`), unit resolution via the shared `unit_key` with APP-6
 symbology constraints, and the reverse-registration pass
 (`src/extraction/map_registration.py`) that links narrative entities onto a map by
 `(PlaceID, DateID)` coverage.

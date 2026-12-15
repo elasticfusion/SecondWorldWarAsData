@@ -21,10 +21,15 @@ from __future__ import annotations
 
 import base64
 import logging
+import math
 from dataclasses import dataclass
 from typing import Optional
+from src.grok_client import BatchModeCollecting
+from src.utils.observe import error_site, observe_warn_counted
 
 logger = logging.getLogger(__name__)
+
+CLASSIFICATIONS = ("photograph", "diagram", "map", "unknown")
 
 # Below this confidence the caption is kept but flagged for human review.
 AUTO_ACCEPT_CONFIDENCE = 0.75
@@ -94,6 +99,69 @@ def _prompt(context: dict) -> str:
     )
 
 
+def _valid_classification(raw: object) -> tuple:
+    """(classification, ok): the model's value when it is one of ``CLASSIFICATIONS``, else
+    ("unknown", False)."""
+    value = str(raw or "").strip().lower()
+    return (value, True) if value in CLASSIFICATIONS else ("unknown", False)
+
+
+def _valid_confidence(raw: object) -> tuple:
+    """(confidence, ok): a finite number clamped to 0..1; NaN / inf / non-numbers are (0.0, False)
+    (NaN would compare below no threshold and be auto-accepted)."""
+    try:
+        conf = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0, False
+    if not math.isfinite(conf):
+        return 0.0, False
+    return min(1.0, max(0.0, conf)), True
+
+
+def _unusable_field(context: dict, result: dict, cls_ok: bool, conf_ok: bool) -> None:
+    observe_warn_counted(
+        "images",
+        "caption_field_unusable",
+        key=("classification" if not cls_ok else "confidence",),
+        note="the vision answer's classification (photograph|diagram|map|unknown) or confidence "
+        "(0..1) was not usable, so the image is flagged needs_review; if this repeats check "
+        "the vision prompt/model",
+        image_id=str(context.get("image_id") or "")[:40],
+        classification=str(result.get("classification"))[:30],
+        confidence=str(result.get("confidence"))[:30],
+    )
+
+
+def _context_caption(context: dict, classification: str, method: str) -> ImageCaption:
+    """A needs_review caption from the linked context text alone (no vision description)."""
+    return ImageCaption(
+        description=(context.get("alt_text") or "").strip(),
+        classification=classification,
+        confidence=0.0,
+        needs_review=True,
+        method=method,
+    )
+
+
+def _caption_from_result(result: dict, context: dict) -> ImageCaption:
+    """The caption of a usable vision ``result``; a field that is not a real value is alerted and
+    sends the caption to review."""
+    desc = str(result.get("description", "")).strip()
+    cls, cls_ok = _valid_classification(result.get("classification"))
+    conf, conf_ok = _valid_confidence(result.get("confidence"))
+    if not (cls_ok and conf_ok):
+        _unusable_field(context, result, cls_ok, conf_ok)
+    # Needs review if low confidence OR no description OR a field is not a real value.
+    needs_review = conf < AUTO_ACCEPT_CONFIDENCE or not desc or not (cls_ok and conf_ok)
+    return ImageCaption(
+        description=desc,
+        classification=cls,
+        confidence=conf,
+        needs_review=needs_review,
+        method="grok-vision",
+    )
+
+
 class ImageCaptioner:  # pylint: disable=too-few-public-methods
     """Captions document still-images via Grok vision (injectable client)."""
 
@@ -113,13 +181,8 @@ class ImageCaptioner:  # pylint: disable=too-few-public-methods
         never fabricate, never raise."""
         if not image_bytes:
             # No image to look at — fall back to the linked context text only.
-            alt = (context.get("alt_text") or "").strip()
-            return ImageCaption(
-                description=alt,
-                classification=context.get("classification", "unknown"),
-                confidence=0.0,
-                needs_review=True,
-                method="context-only",
+            return _context_caption(
+                context, context.get("classification", "unknown"), "context-only"
             )
         try:
             client = self._get_client()
@@ -132,27 +195,19 @@ class ImageCaptioner:  # pylint: disable=too-few-public-methods
             )
             if not isinstance(result, dict):
                 raise ValueError("non-dict vision result")
-            desc = str(result.get("description", "")).strip()
-            cls = str(result.get("classification", "unknown")).strip() or "unknown"
-            try:
-                conf = float(result.get("confidence", 0.0))
-            except (TypeError, ValueError):
-                conf = 0.0
-            # Needs review if low confidence OR the model produced no description.
-            needs_review = conf < AUTO_ACCEPT_CONFIDENCE or not desc
-            return ImageCaption(
-                description=desc,
-                classification=cls,
-                confidence=conf,
-                needs_review=needs_review,
-                method="grok-vision",
-            )
+            return _caption_from_result(result, context)
+        except BatchModeCollecting:
+            raise  # queued for the batch, not a failure: no "error" caption may be recorded
         except Exception as e:  # noqa: BLE001 - vision failure -> unknown, not crash
-            logger.warning("Image caption failed: %s", e)
-            return ImageCaption(
-                description=(context.get("alt_text") or "").strip(),
-                classification="unknown",
-                confidence=0.0,
-                needs_review=True,
-                method="error",
+            observe_warn_counted(
+                "images",
+                "caption_failed",
+                key=(type(e).__name__,),
+                note="vision captioning failed for an image, which is flagged needs_review with "
+                "no vision description; check the Grok key/credit and the image bytes",
+                image_id=str(context.get("image_id") or "")[:40],
+                url=str(context.get("url") or "")[:120],
+                err=type(e).__name__,
+                at=error_site(e),
             )
+            return _context_caption(context, "unknown", "error")

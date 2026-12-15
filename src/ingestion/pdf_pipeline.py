@@ -30,13 +30,15 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 
 from src.ingestion.disposition_classifier import classify_pdf, detect_scanned
 from src.ingestion.media_detection import build_source_metadata
 from src.ingestion.region_converter import convert_manifest
 from src.ingestion.routing_manifest import build_manifest
+
+from src.utils.observe import observe_info, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -61,23 +63,25 @@ def _observe_convert_pdf(
     (digital PDF yielding 0 pages / no chars when input was present). ``ok`` and
     ``needs_ocr`` (a legitimate Chandra hand-off) are info. Fail-safe.
     """
-    try:
-        base = "OBSERV convert.pdf file=%s pages=%d chars=%d status=%s" % (
-            pdf_path.name,
-            pages,
-            chars,
-            status,
+    fields: Dict[str, Any] = {
+        "file": pdf_path.name,
+        "pages": pages,
+        "chars": chars,
+        "outcome": status,
+    }
+    if note:
+        fields["detail"] = str(note)[:200]
+    if status in (STATUS_CONVERTED, STATUS_NEEDS_OCR):
+        observe_info("convert", "pdf", **fields)
+    else:
+        observe_warn_counted(
+            "convert",
+            "pdf",
+            key=(status,),
+            note="this PDF produced no markdown (empty, unsupported or failed): open the "
+            "file, check it is a readable PDF, then re-run Phase 0 for the book",
+            **fields,
         )
-        if note:
-            base += " note=%s" % (str(note)[:200],)
-        if status in ("ok", "needs_ocr"):
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks the PDF path  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
 
 
 @dataclass

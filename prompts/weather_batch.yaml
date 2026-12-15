@@ -21,9 +21,8 @@ prompt_template: |
 
   For each mention provide:
   - place_name: the place as the text gives it ("Omaha Beach", "off Utah Beach", "the
-    Channel", "Portsmouth"); PlaceMentionID ONLY if a places list is given with the text and
-    that place is in it - otherwise null
-  - date (YYYY-MM-DD) and DateMentionID - see DATES below
+    Channel", "Portsmouth")
+  - date (YYYY-MM-DD) - see DATES below
   - observation_type:
       "observed"             - conditions that actually occurred
       "forecast"             - a forecast or prediction ("the forecast for 5 June called for...")
@@ -51,8 +50,7 @@ prompt_template: |
 
   DATES - NEVER DROP A MENTION FOR ITS DATE:
   - An exact date stated or unambiguous in context ("D Day" in a Normandy chapter; "that night"
-    after the text dates the day) -> that YYYY-MM-DD, and its DateMentionID ONLY if a dates
-    list is given with the text (otherwise null).
+    after the text dates the day) -> that YYYY-MM-DD.
   - Otherwise (no date, or only an approximate one like "early June") -> date null, and keep
     the mention.
   - A forecast's date is the date it is a forecast FOR.
@@ -65,11 +63,8 @@ schema: |
   {
     "<Sub-eventID>": [
       {
-        "WeatherMentionID": "<ULID>",
         "place_name": "<place as written>",
-        "PlaceMentionID": "<ULID from the list, or null>",
         "date": "<YYYY-MM-DD or null>",
-        "DateMentionID": "<ULID from the list, or null>",
         "observation_type": "<observed | forecast | planning_requirement>",
         "weather_description": "<what the text says>",
         "wind_text": "<wind phrase as written, or null>",
@@ -100,8 +95,6 @@ rules:
   - Mark every mention observed / forecast / planning_requirement; a forecast or a planning
     requirement is NEVER reported as observed
   - Keep a mention whose date is missing or approximate (date null); never drop it for the date
-  - Link PlaceMentionID and DateMentionID only from lists given with the text; with no list,
-    null
   - EXTRACT specifics only when the TEXT STATES them (verbatim-grounded); NEVER infer,
     convert, or invent a number — unstated specifics come from the weather APIs
   - temperature_unit is "C" or "F"; measurement_system is "metric" or "imperial"
@@ -111,5 +104,5 @@ rules:
     "and"/"or" or in a comma list, emit ONE weather mention per place/date — NEVER a single
     merged record spanning several. Examples:
     - "snow fell on Bastogne and Noville" -> TWO mentions, one place_name "Bastogne", one
-      "Noville" (each with its own PlaceMentionID).
+      "Noville".
     - "heavy surf off Omaha and Utah Beaches" -> TWO mentions, one per beach.

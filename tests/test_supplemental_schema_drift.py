@@ -125,7 +125,8 @@ def test_dropped_subevent_is_loud(caplog):
         _observe_supplemental_extract(Path("ch1-event.json"), prompts, responses)
     assert "dropped=2" in caplog.text
     assert "supplemental.anomaly" in caplog.text
-    assert "2/3 sub-event(s) DROPPED" in caplog.text
+    assert "kind=subevents_dropped" in caplog.text
+    assert "dropped=2 of=3" in caplog.text
 
 
 def test_no_anomaly_when_none_dropped(caplog):

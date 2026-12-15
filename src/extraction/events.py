@@ -4,50 +4,83 @@ import bisect
 import json
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from jsonschema import ValidationError, validate
+from jsonschema import ValidationError
 
 from src.grok_client import GrokClient, GrokAPIError, current_book
 from src.json_schemas import EVENT_SCHEMA
-from src.utils.json_validator import _fix_invalid_ulids
 from src.schemas import ULID_PATTERN
+from src.schemas._common import validate_item
 
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_info,
+    observe_warn,
+    observe_warn_counted,
+)
 from src.utils.prompt_loader import get_system_prompt
 from src.utils.paragraph_numbers import paragraph_key
 
 logger = logging.getLogger(__name__)
 
 
-def _is_footnote_paragraph(para: Dict[str, Any], all_paragraphs: list) -> bool:
-    """Check if a paragraph is part of the footnote section."""
-    text = para["text"].strip()
+_FOOTNOTE_HEADERS = frozenset(
+    {"### footnotes", "## footnotes", "# footnotes", "footnotes"}
+)
+_NO_INDEX = object()
 
-    # Check if this is the footnote section header
-    if text.lower() in ["### footnotes", "## footnotes", "# footnotes", "footnotes"]:
+
+def _is_ascii_number(value: Any) -> bool:
+    """A string of ASCII digits only: ``str.isdigit`` also accepts superscripts and other Unicode
+    digits that ``int()`` then rejects."""
+    text = str(value)
+    return text.isascii() and text.isdigit()
+
+
+def _is_footnote_header(para: Dict[str, Any]) -> bool:
+    return para["text"].strip().lower() in _FOOTNOTE_HEADERS
+
+
+def _footnote_header_index(all_paragraphs: list) -> Optional[int]:
+    """Index of the LAST footnote header among ``all_paragraphs``, else None: computed once per
+    chapter, not once per paragraph."""
+    found = None
+    for i, p in enumerate(all_paragraphs):
+        if _is_footnote_header(p):
+            found = i
+    return found
+
+
+def _content_paragraphs_of(all_paragraphs: list) -> list:
+    """``all_paragraphs`` without the footnote section (one pass)."""
+    header_idx = _footnote_header_index(all_paragraphs)
+    return [
+        p
+        for i, p in enumerate(all_paragraphs)
+        if not _is_footnote_header(p) and (header_idx is None or i < header_idx)
+    ]
+
+
+def _is_footnote_paragraph(
+    para: Dict[str, Any], all_paragraphs: list, header_idx: Any = _NO_INDEX
+) -> bool:
+    """Check if a paragraph is part of the footnote section. Pass ``header_idx``
+    (``_footnote_header_index``) when testing many paragraphs of one list."""
+    if _is_footnote_header(para):
         return True
-
-    # Find if there's a footnote header before this paragraph
+    if header_idx is _NO_INDEX:
+        header_idx = _footnote_header_index(all_paragraphs)
+    if header_idx is None:
+        return False
     para_idx = None
-    footnote_header_idx = None
-
     for i, p in enumerate(all_paragraphs):
         if p == para:
             para_idx = i
-        p_text = p["text"].strip().lower()
-        if p_text in ["### footnotes", "## footnotes", "# footnotes", "footnotes"]:
-            footnote_header_idx = i
-
-    # If we found both and this para is after the footnote header, it's a footnote
-    if (
-        para_idx is not None
-        and footnote_header_idx is not None
-        and para_idx > footnote_header_idx
-    ):
-        return True
-
-    return False
+    return para_idx is not None and para_idx > header_idx
 
 
 def validate_event_json(data: Dict[str, Any]) -> None:
@@ -57,7 +90,7 @@ def validate_event_json(data: Dict[str, Any]) -> None:
     Raises:
         ValidationError: If JSON doesn't match schema or has duplicate IDs
     """
-    validate(instance=data, schema=EVENT_SCHEMA)
+    validate_item(data, EVENT_SCHEMA)
 
     # Enforce unique Sub-eventIDs within this file
     sub_events = data.get("Event", {}).get("Sub-events", [])
@@ -97,11 +130,14 @@ def _build_subevent_fulltext(se: dict, para_lookup: dict) -> None:
     # path — entity extraction then sees only the summary, not source paragraphs — so log it LOUDLY
     # (WARNING + OBSERV) rather than silently at debug (observability gap, XChannel-8 2026-10-28).
     if not fulltext and se.get("Sub-event_summary"):
-        logger.warning(
-            "OBSERV events.fulltext_fallback sub_event=%s reason=no_resolved_paragraphs "
-            "nums=%s — entity extraction will see SUMMARY ONLY (degraded yield)",
-            se.get("Sub-eventID"),
-            nums,
+        observe(
+            "events",
+            "fulltext_fallback",
+            status="warn",
+            sub_event=se.get("Sub-eventID"),
+            reason="no_resolved_paragraphs",
+            nums=nums,
+            note="entity extraction will see SUMMARY ONLY (degraded yield)",
         )
         se["Sub-event_fulltext"] = {"summary": se["Sub-event_summary"]}
 
@@ -167,13 +203,14 @@ def _make_paragraphs_disjoint(
         if nums and not kept:
             emptied.append(str(subs[i].get("Sub-event_summary") or "")[:60])
     if contested:
-        logger.info(
-            "OBSERV events.paragraph_overlap_resolved contested=%d sub_events=%d emptied=%d "
-            "(each paragraph now belongs to one sub-event; emptied ones keep their summary)%s",
-            len(contested),
-            len(claims),
-            len(emptied),
-            f" emptied_summaries={emptied}" if emptied else "",
+        observe_info(
+            "events",
+            "paragraph_overlap_resolved",
+            contested=len(contested),
+            sub_events=len(claims),
+            emptied=len(emptied),
+            emptied_summaries=emptied or None,
+            note="each paragraph now belongs to one sub-event; emptied ones keep their summary",
         )
     return len(contested)
 
@@ -196,12 +233,13 @@ def _claim_orphan_paragraphs(response: dict, parsed_data: Optional[dict]) -> int
         return 0
     share = _held_share(owner, parsed_data or {})
     _give_to_nearest(subs, owner, orphans)
-    logger.info(
-        "OBSERV events.orphans_claimed count=%d held_share=%.3f paragraphs=%s (given to the "
-        "nearest sub-event: the events answer left them out)",
-        len(orphans),
-        share,
-        _ranges(orphans)[:20],
+    observe_info(
+        "events",
+        "orphans_claimed",
+        count=len(orphans),
+        held_share=round(share, 3),
+        paragraphs=_ranges(orphans)[:20],
+        note="given to the nearest sub-event: the events answer left them out",
     )
     return len(orphans)
 
@@ -362,10 +400,14 @@ def _parse_note_context(parsed_data: dict) -> tuple:
             isinstance(parsed_data, dict) and parsed_data.get("paragraphs")
         )
         if paragraphs_present:
-            logger.warning(
-                "OBSERV events.note_context_unparseable paragraphs present but could not be "
-                "parsed (-> 0 note-refs resolved, silent bibliography loss): %s",
-                e,
+            observe_warn(
+                "events",
+                "note_context_unparseable",
+                err=e,
+                note=(
+                    "paragraphs present but could not be parsed (-> 0 note-refs resolved, silent "
+                    "bibliography loss); fix the event's paragraph data"
+                ),
             )
         else:
             logger.debug("footnote-ref parse of parsed_data skipped: %s", e)
@@ -379,7 +421,7 @@ def _marks_from_refs(refs) -> set:
     return {
         int(r)
         for r in refs
-        if isinstance(r, int) or (isinstance(r, str) and r.isdigit())
+        if isinstance(r, int) or (isinstance(r, str) and _is_ascii_number(r))
     }
 
 
@@ -411,15 +453,23 @@ def _classify_marks(marks: set, fn_nums: set, en_nums: set) -> tuple:
     return fnotes, enotes
 
 
+_norefs_lock = threading.Lock()
+_norefs_sampled = False
+
+
 def _sample_norefs(se: dict) -> None:
     """One-time OBSERV sample explaining why a sub-event yielded no marks."""
-    if not getattr(_populate_footnote_refs, "_sampled", False):
-        _populate_footnote_refs._sampled = True  # type: ignore[attr-defined]
-        logger.info(
-            "OBSERV events.refs.sample case=no_refs keys=%s references=%r paragraph_numbers=%r",
-            sorted(se.keys()),
-            se.get("references"),
-            se.get("paragraph_numbers"),
+    global _norefs_sampled
+    with _norefs_lock:
+        first, _norefs_sampled = not _norefs_sampled, True
+    if first:
+        observe_info(
+            "events",
+            "refs.sample",
+            case="no_refs",
+            keys=sorted(se.keys()),
+            references=se.get("references"),
+            paragraph_numbers=se.get("paragraph_numbers"),
         )
 
 
@@ -454,7 +504,20 @@ def _populate_footnote_refs(response: dict, parsed_data: dict) -> dict:
             if enotes:
                 se["Endnote_References"] = enotes
         except Exception as e:  # noqa: BLE001 - additive; never block extraction
-            logger.debug("footnote-ref population skipped for a sub-event: %s", e)
+            observe_warn_counted(
+                "events",
+                "refs_population_failed",
+                key=(type(e).__name__,),
+                reason=type(e).__name__,
+                sub_event=(
+                    str(se.get("Sub-eventID") or se.get("Sub-event_Title") or "?")[:80]
+                    if isinstance(se, dict)
+                    else "?"
+                ),
+                note="a sub-event lost its footnote/endnote references (its note text will not "
+                "reach the bibliography step); fix the cause and re-run Phase 2 events for the "
+                "book",
+            )
     return response
 
 
@@ -508,6 +571,7 @@ def _apply_deterministic_ids(response: dict, parsed_data: dict) -> dict:
     model's id is derived/validated rather than trusted. Central: ids come from
     ``src.utils.deterministic_ids``. Called after fulltext reconstruction, before validation.
     """
+    from src.utils.deterministic_ids import chapter_key
     from src.utils.deterministic_ids import event_id as _event_id
 
     event = response.get("Event")
@@ -517,11 +581,7 @@ def _apply_deterministic_ids(response: dict, parsed_data: dict) -> dict:
     # "section" key does not exist. Using the wrong key collapses every section of a chapter onto
     # one EventID (over-merge), so read section_id explicitly.
     section = parsed_data.get("section_id") or parsed_data.get("section") or "full"
-    eid = _event_id(
-        parsed_data.get("book"),
-        parsed_data.get("chapter_title"),
-        section,
-    )
+    eid = _event_id(parsed_data.get("book"), chapter_key(parsed_data), section)
     event["EventID"] = eid
     _assign_subevent_ids(event, eid)
     return response
@@ -535,9 +595,7 @@ def create_event_prompt(parsed_data: Dict[str, Any]) -> Optional[str]:
 
     # Filter out footnote paragraphs
     all_paragraphs = parsed_data["paragraphs"]
-    content_paragraphs = [
-        p for p in all_paragraphs if not _is_footnote_paragraph(p, all_paragraphs)
-    ]
+    content_paragraphs = _content_paragraphs_of(all_paragraphs)
 
     # Skip files that contain only footnotes
     if not content_paragraphs:
@@ -570,7 +628,7 @@ def create_event_prompt(parsed_data: Dict[str, Any]) -> Optional[str]:
 
     maps_text = "\n".join(maps) if maps else "None"
 
-    from src.utils.prompt_loader import get_system_prompt, render_prompt
+    from src.utils.prompt_loader import render_prompt
 
     prompt = render_prompt(
         "events",
@@ -585,28 +643,11 @@ def create_event_prompt(parsed_data: Dict[str, Any]) -> Optional[str]:
     return prompt
 
 
-def _write_processing_summary(parsed_data: dict) -> None:
-    """Write processing summary to log."""
-    summary_log = Path("logs") / "processing_summary.json"
-    summary_log.parent.mkdir(parents=True, exist_ok=True)
-
-    summary = {
-        "book": parsed_data["book"],
-        "chapter": parsed_data["chapter_title"],
-        "section": parsed_data.get("section", "full"),
-        "paragraph_range": {
-            "start": parsed_data["paragraphs"][0]["absolute_number"],
-            "end": parsed_data["paragraphs"][-1]["absolute_number"],
-            "count": len(parsed_data["paragraphs"]),
-        },
-    }
-
-    with open(summary_log, "a", encoding="utf-8") as f:
-        f.write(json.dumps(summary) + "\n")
-
-
-def _save_event_output(response: dict, parsed_file: Path, output_dir: Path) -> Path:
-    """Save event extraction output to file."""
+def _save_event_output(
+    response: dict, parsed_file: Path, output_dir: Path
+) -> Optional[Path]:
+    """Save event extraction output to file. None when the schema guard BLOCKED the write (the
+    event is not on disk: never report it as saved)."""
     output_file = output_dir / parsed_file.name.replace("-parsed.json", "-event.json")
     from src.utils.file_lock import write_json_with_lock
 
@@ -616,22 +657,29 @@ def _save_event_output(response: dict, parsed_file: Path, output_dir: Path) -> P
     if write_json_with_lock(output_file, response, entity="events"):
         event_obj = response.get("Event", {}) or {}
         n_subs = len(event_obj.get("Sub-events", []) or [])
-        logger.info(
-            "OBSERV events.extract event_id=%s sub_events=%d persisted=1",
-            event_obj.get("EventID") or "?",
-            n_subs,
+        observe(
+            "events",
+            "extract",
+            status="ok",
+            event_id=(event_obj.get("EventID") or "?"),
+            sub_events=n_subs,
+            persisted="1",
         )
         _observe_coverage(response, parsed_file)
         _emit_source_section_safe(response, parsed_file, output_dir)
     else:
-        logger.warning(
-            "Event write BLOCKED for %s — skipping its source_section to avoid a dangling ref",
-            output_file.name,
+        observe_error(
+            "events",
+            "save_blocked",
+            note="the schema guard blocked this chapter's event record (see the BLOCKED line "
+            "above for the field), so it is NOT saved and its source_section was skipped; fix "
+            "the cause and re-run Phase 2 event extraction for the book",
+            event_id=(response.get("Event", {}) or {}).get("EventID") or "?",
+            file=output_file.name,
+            persisted=0,
+            book=current_book.get() or parsed_file.parent.name,
         )
-        logger.info(
-            "OBSERV events.extract event_id=%s status=blocked persisted=0",
-            (response.get("Event", {}) or {}).get("EventID") or "?",
-        )
+        return None
     return output_file
 
 
@@ -648,23 +696,30 @@ def _observe_coverage(response: dict, parsed_file: Path) -> None:
     try:
         found = _coverage(response, parsed_file)
     except Exception as e:  # noqa: BLE001 - observability must never break extraction
-        logger.warning(
-            "OBSERV events.coverage status=unknown file=%s err=%s", parsed_file.name, e
+        observe(
+            "events",
+            "coverage",
+            status="warn",
+            outcome="unknown",
+            file=parsed_file.name,
+            err=e,
+            note="the event-coverage check failed for this file, so its coverage is not "
+            "known (the events were still extracted); check the parsed file and the error",
         )
         return
     if found is None:
         return
     share, paragraphs, missing = found
-    logger.info(
-        "OBSERV events.coverage file=%s share=%.3f paragraphs=%d uncovered=%d",
-        parsed_file.name,
-        share,
-        paragraphs,
-        len(missing),
+    observe(
+        "events",
+        "coverage",
+        status="ok",
+        file=parsed_file.name,
+        share=round(share, 3),
+        paragraphs=paragraphs,
+        uncovered=len(missing),
     )
     if share < _MIN_COVERAGE:
-        from src.utils.observe import observe_error
-
         observe_error(
             "events",
             "coverage_low",
@@ -700,11 +755,13 @@ def _coverage_of(response: dict, paragraphs: list):
 
 def _narrative_sizes(paragraphs: list) -> Dict[int, int]:
     """{paragraph number: characters} of the narrative: no footnotes, no tables."""
+    header_idx = _footnote_header_index(paragraphs)
     return {
         int(p["absolute_number"]): len(str(p.get("text", "")))
-        for p in paragraphs
+        for i, p in enumerate(paragraphs)
         if _is_numbered(p)
-        and not _is_footnote_paragraph(p, paragraphs)
+        and not _is_footnote_header(p)
+        and (header_idx is None or i < header_idx)
         and not _is_table(p)
     }
 
@@ -715,7 +772,9 @@ def _is_table(p: dict) -> bool:
 
 
 def _is_numbered(p: Any) -> bool:
-    return isinstance(p, dict) and str(p.get("absolute_number", "")).isdigit()
+    return (
+        _is_ascii_number(p.get("absolute_number", "")) if isinstance(p, dict) else False
+    )
 
 
 def _covered_paragraphs(response: dict) -> set:
@@ -724,7 +783,7 @@ def _covered_paragraphs(response: dict) -> set:
         fulltext = se.get("Sub-event_fulltext") if isinstance(se, dict) else None
         for key in fulltext or {}:
             key = str(key)
-            if key.startswith("Paragraph_") and key[10:].isdigit():
+            if key.startswith("Paragraph_") and _is_ascii_number(key[10:]):
                 covered.add(int(key[10:]))
     return covered
 
@@ -763,12 +822,24 @@ def _emit_source_section_safe(
             # Raised DEBUG->WARNING: missing source metadata means the source_section anchor is
             # written WITHOUT book/author/series provenance -> it reads as a benign anchor while
             # silently dropping provenance. Keep the fail-safe (source stays None); make it loud.
-            logger.warning(
-                "OBSERV source_section.source_meta_unavailable err=%s", meta_err
+            observe(
+                "source_section",
+                "source_meta_unavailable",
+                status="warn",
+                err=meta_err,
             )
         emit_source_section(response, output_dir, source=source)
     except Exception as e:  # noqa: BLE001
-        logger.warning("source_section emit skipped: %s", e)
+        observe_error(
+            "events",
+            "source_section_emit_failed",
+            note="the source_section anchor of this section was NOT written, so its entities "
+            "have no entity->event->section link; fix the error and re-run Phase 2 event "
+            "extraction for the book",
+            file=parsed_file.name,
+            reason=type(e).__name__,
+            err=str(e)[:200],
+        )
 
 
 def _split_paragraphs(paragraphs: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
@@ -872,35 +943,6 @@ def _extract_chunk(
     return result
 
 
-def _try_fix_ulid_errors(
-    response: dict, e: ValidationError, parsed_file: Path, output_dir: Path
-) -> Optional[Path]:
-    """Try to fix ULID validation errors automatically."""
-    if f"does not match '{ULID_PATTERN}'" not in e.message:
-        return None
-
-    try:
-        fixed_response = _fix_invalid_ulids(response)
-        if isinstance(fixed_response, dict):
-            validate_event_json(fixed_response)
-            found = _coverage(fixed_response, parsed_file)
-            if found is not None and found[0] < _MIN_COVERAGE:
-                return None  # fixed ids, but too little of the chapter: the retry loop decides
-            logger.info("Fixed invalid ULIDs automatically")
-            return _save_event_output(fixed_response, parsed_file, output_dir)
-    except Exception as fix_err:  # noqa: BLE001
-        # Do NOT shadow the ValidationError `e` behind a generic message: the ULID auto-fix
-        # itself failed, and the ORIGINAL validation cause is the actionable signal. Log both
-        # (the real fix failure AND the original e.message) so the drop is diagnosable, not masked.
-        logger.warning(
-            "OBSERV events.ulid_autofix_failed fix_err=%s original_cause=%s",
-            fix_err,
-            e.message,
-        )
-
-    return None
-
-
 def _build_retry_prompt(prompt: str, error_msg: str, ulid_error: bool) -> str:
     """Build prompt with validation feedback for retry."""
     ulid_warning = (
@@ -916,10 +958,31 @@ PREVIOUS ATTEMPT FAILED VALIDATION:
 
 Please fix the JSON to match the schema exactly. Ensure:
 - All required fields are present
-- "paragraphs" is an array of integer paragraph numbers only
+- "paragraph_numbers" is an array of integer paragraph numbers only
 - Images and Maps are arrays of [url, description] pairs
 - References are arrays of integers
 """
+
+
+def _safe_extract_chunk(parsed_data, chunk, idx, total, grok_client):
+    """``_extract_chunk``, or None after an alert when the part fails schema validation (one bad
+    part must not discard the others)."""
+    try:
+        return _extract_chunk(parsed_data, chunk, idx, grok_client)
+    except ValidationError as e:
+        observe_error(
+            "events",
+            "chunk_invalid",
+            note="a part of a split chapter failed schema validation and is missing from "
+            "the merged events (the result is marked partial); clear the chapter's events "
+            "cache and re-run Phase 1 for it",
+            book=parsed_data.get("book", ""),
+            chapter=parsed_data.get("chapter_title", ""),
+            chunk=idx + 1,
+            of=total,
+            reason=str(getattr(e, "message", e))[:200],
+        )
+        return None
 
 
 def _auto_split_and_extract(
@@ -933,17 +996,13 @@ def _auto_split_and_extract(
     ``require_coverage`` the merged sub-events must hold the chapter's narrative (_MIN_COVERAGE):
     otherwise nothing is saved, the chunks' cached answers are evicted, and None is returned.
     """
-    content_paras = [
-        p
-        for p in parsed_data["paragraphs"]
-        if not _is_footnote_paragraph(p, parsed_data["paragraphs"])
-    ]
+    content_paras = _content_paragraphs_of(parsed_data["paragraphs"])
     chunks = _split_paragraphs(content_paras)
     if len(chunks) < 2:
         return None
     results = []
     for idx, chunk in enumerate(chunks):
-        result = _extract_chunk(parsed_data, chunk, idx, grok_client)
+        result = _safe_extract_chunk(parsed_data, chunk, idx, len(chunks), grok_client)
         if result:
             results.append(result)
     if not results:
@@ -1015,7 +1074,7 @@ def _valid_paragraph_set(parsed_data: dict) -> set:
     return {
         int(p["absolute_number"])
         for p in parsed_data.get("paragraphs", [])
-        if isinstance(p, dict) and str(p.get("absolute_number", "")).isdigit()
+        if _is_numbered(p)
     }
 
 
@@ -1050,24 +1109,36 @@ def _validate_paragraph_range(response: dict, parsed_data: dict, attempt: int) -
         out_of_range = [n for n in nums if n not in valid]
         frac = len(out_of_range) / len(nums)
         max_valid = max(valid)
-    except Exception:  # noqa: BLE001 - bookkeeping must never crash extraction
+    except Exception as e:  # noqa: BLE001 - bookkeeping must never crash extraction
+        observe_warn_counted(
+            "events",
+            "paragraph_range_check_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            file=str(
+                parsed_data.get("file_path") or parsed_data.get("chapter_title") or "?"
+            )[:120],
+            note="the paragraph-range check of an events answer failed, so it was NOT validated "
+            "against the input paragraphs (a hallucinated range would pass). Check the parsed "
+            "file's paragraph numbers and re-run the chapter",
+        )
         return
     # A few stray refs are tolerable; a MAJORITY out-of-range is a hallucinated response.
     if frac < 0.5:
         return
-    try:
-        logger.warning(
-            "OBSERV events.paragraph_range_invalid status=error attempt=%d out_of_range=%d/%d "
-            "max_valid=%d sample=%s — rejecting + resubmitting (hallucinated paragraph_numbers "
-            "would starve entity extraction)",
-            attempt + 1,
-            len(out_of_range),
-            len(nums),
-            max_valid,
-            out_of_range[:5],
-        )
-    except Exception:  # noqa: BLE001
-        pass
+    # escalate=False: each attempt is resubmitted; the exhausted retry loop alerts
+    # events.validation_failed (_handle_validation_failure) for a chapter that never passes.
+    observe_error(
+        "events",
+        "paragraph_range_invalid",
+        escalate=False,
+        note="rejecting + resubmitting: hallucinated paragraph_numbers would starve entity "
+        "extraction. If every attempt fails, re-run Phase 2 event extraction for the book",
+        attempt=attempt + 1,
+        out_of_range=f"{len(out_of_range)}/{len(nums)}",
+        max_valid=max_valid,
+        sample=out_of_range[:5],
+    )
     raise ValidationError(
         f"paragraph_numbers out of range: {len(out_of_range)} of {len(nums)} cited numbers "
         f"are not among the {len(valid)} paragraphs provided (valid range 1..{max_valid}). "
@@ -1093,8 +1164,6 @@ def extract_events(
     # Load parsed data
     with open(parsed_file, "r", encoding="utf-8") as f:
         parsed_data = json.load(f)
-
-    _write_processing_summary(parsed_data)
 
     # Create prompt
     prompt = create_event_prompt(parsed_data)
@@ -1167,7 +1236,7 @@ def extract_events(
                 output_dir,
                 attempt,
                 grok_client,
-                (original_prompt, system_prompt, raw, book),
+                (original_prompt, system_prompt, raw, book, prompt),
             )
 
         except ValidationError as e:
@@ -1207,9 +1276,12 @@ def _split_on_truncation(e, parsed_data, parsed_file, output_dir, grok_client) -
 
 def _save_accepted(response, parsed_file, output_dir, attempt, grok_client, asked):
     """Save the accepted answer. After a retry, also store it under the ORIGINAL request's key
-    (``asked`` = original prompt, system prompt, answer as received, book), so a re-run of the chapter
+    (``asked`` = original prompt, system prompt, answer as received, book, the prompt it was
+    asked as), so a re-run of the chapter
     is served it instead of re-asking - and re-rejecting - the first answer."""
     output_file = _save_event_output(response, parsed_file, output_dir)
+    if output_file is None:
+        return None  # blocked (alerted): never cache an answer that was not saved
     if attempt > 0:
         logger.info(f"  Validation passed on attempt {attempt + 1}")
         _cache_answer(grok_client, *asked)
@@ -1236,15 +1308,17 @@ def _reject_low_coverage(
         prompt, cache_type="events", system_prompt=system_prompt, book=book
     )
     kept = _keep_rejected(grok_client, parsed_file, attempt, raw, share, missing)
-    logger.warning(
-        "OBSERV events.coverage_rejected status=warn file=%s attempt=%d share=%.3f "
-        "uncovered=%s evicted=%s kept=%s — asking again with the uncovered paragraphs named",
-        parsed_file.name,
-        attempt + 1,
-        share,
-        _ranges(missing)[:20],
-        evicted,
-        kept or "-",
+    observe(
+        "events",
+        "coverage_rejected",
+        status="warn",
+        file=parsed_file.name,
+        attempt=(attempt + 1),
+        share=round(share, 3),
+        uncovered=_ranges(missing)[:20],
+        evicted=evicted,
+        kept=(kept or "-"),
+        note="asking again with the uncovered paragraphs named",
     )
 
 
@@ -1302,12 +1376,25 @@ def _cache_answer(
     system_prompt: Optional[str],
     raw: str,
     book: Optional[str] = None,
+    asked_as: Optional[str] = None,
 ) -> None:
-    """Store ``raw`` as the answer to ``prompt``, stamped with THAT request's identity (the answer
-    came from a re-ask, which carried its own RequestID; unstamped, a re-run would reject it).
+    """Store ``raw`` as the answer to ``prompt`` with THAT request's identity (the answer came from
+    a re-ask, ``asked_as``, which carried its own RequestID): stamped only if the re-ask's answer
+    echoed its identity, else marked unproven - a re-run reads it either way, without re-asking.
     """
+    proven = bool(asked_as) and bool(
+        grok_client.answer_was_proven(
+            asked_as, system_prompt, "events", temperature=0.1, book=book
+        )
+    )
     grok_client.store_json_answer(
-        prompt, system_prompt, "events", json.loads(raw), temperature=0.1, book=book
+        prompt,
+        system_prompt,
+        "events",
+        json.loads(raw),
+        temperature=0.1,
+        book=book,
+        proven=proven,
     )
 
 
@@ -1330,8 +1417,6 @@ def _split_after_low_coverage(
         out, error = None, e
     if out:
         return out
-    from src.utils.observe import observe_error
-
     observe_error(
         "events",
         "coverage_unrecoverable",
@@ -1380,15 +1465,26 @@ def _normalize_event_response(response, parsed_data, parsed_file):
             if isinstance(s, dict)
             and (s.get("Footnote_References") or s.get("Endnote_References"))
         )
-        logger.info(
-            "OBSERV events.refs file=%s sub_events=%d with_refs=%d parsed_footnotes=%d",
-            parsed_file.name,
-            len(subs),
-            with_refs,
-            len(parsed_data.get("footnotes", [])),
+        observe(
+            "events",
+            "refs",
+            status="ok",
+            file=parsed_file.name,
+            sub_events=len(subs),
+            with_refs=with_refs,
+            parsed_footnotes=len(parsed_data.get("footnotes", [])),
         )
-    except Exception:  # noqa: BLE001 - observability must never break extraction
-        pass
+    except Exception as e:  # noqa: BLE001 - observability must never break extraction
+        observe_warn_counted(
+            "events",
+            "refs_observation_failed",
+            key=(type(e).__name__,),
+            reason=type(e).__name__,
+            file=getattr(parsed_file, "name", "?"),
+            note="the per-file footnote-reference summary could not be written (the references "
+            "themselves are unaffected); a repeating error is a code defect in the refs "
+            "summary of _normalize_event_response",
+        )
     # Replace LLM-supplied event ids with deterministic, content-derived ids (idempotent across
     # re-runs → no cross-reference ripple; the model's id is derived, not trusted).
     _apply_deterministic_ids(response, parsed_data)
@@ -1399,14 +1495,10 @@ def _handle_validation_failure(
     response, e, parsed_file, output_dir, prompt, attempt, max_retries
 ):
     """Handle a schema ValidationError inside the extract retry loop. Returns
-    (output_path_or_None, next_prompt): a non-None output means a ULID-autofix recovered it;
-    otherwise builds the validation-feedback retry prompt, or raises on the final attempt.
+    (None, next_prompt): builds the validation-feedback retry prompt, or alerts once and raises on
+    the final attempt. No ULID auto-fix: EventID/Sub-eventID are deterministic ids the fixer never
+    touches, so a ULID validation failure here is reported, not "repaired".
     """
-    # Try to fix ULID errors automatically.
-    fixed_output = _try_fix_ulid_errors(response, e, parsed_file, output_dir)
-    if fixed_output:
-        return fixed_output, prompt
-
     error_msg = f"Validation error: {e.message}\nPath: {e.json_path}"
     logger.warning(f"  Attempt {attempt + 1}/{max_retries} failed: {e.message}")
 
@@ -1415,8 +1507,17 @@ def _handle_validation_failure(
         ulid_error = f"does not match '{ULID_PATTERN}'" in e.message
         return None, _build_retry_prompt(prompt, error_msg, ulid_error)
 
-    logger.error(f"  Validation failed after {max_retries} attempts")
-    logger.error(f"  Final error: {e.message}")
+    observe_error(
+        "events",
+        "validation_failed",
+        note="this chapter's event extraction failed validation on every attempt and its "
+        "events were NOT saved; clear the chapter's events cache and re-run Phase 2 event "
+        "extraction for the book",
+        file=parsed_file.name,
+        attempts=max_retries,
+        path=str(getattr(e, "json_path", ""))[:120],
+        book=current_book.get() or parsed_file.parent.name,
+    )
     raise ValueError(
         f"JSON validation failed after {max_retries} attempts: {e.message}"
     ) from e

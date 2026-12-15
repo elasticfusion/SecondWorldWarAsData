@@ -20,14 +20,21 @@ Design (per the TODO spec):
 import logging
 import os
 from datetime import datetime, timezone
+from src.utils.aws_clients import (
+    cache_table_name,
+    get_aws_region,
+    get_dynamo_table,
+    get_s3,
+    scan_any,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 ENV_NAME = os.getenv("ENV_NAME", "dev")
-REGION = os.getenv("AWS_REGION", "us-east-1")
+REGION = get_aws_region()
 S3_BUCKET = os.environ.get("S3_BUCKET", f"{ENV_NAME}-wwii-data-pipeline")
-CACHE_TABLE = os.environ.get("CACHE_TABLE", f"{ENV_NAME}-wwii-api-cache")
+CACHE_TABLE = cache_table_name()
 TOPIC_ARN = os.environ.get(
     "NOTIFICATION_TOPIC_ARN",
     "",
@@ -82,22 +89,12 @@ def _lock_or_lease_held(table) -> bool:
 
 def _any_lock_present(table, paginator_kwargs) -> bool:
     """Paginate the full lock# keyspace (NO scan Limit); any lock row means work in flight."""
-    start_key = None
-    while True:
-        kw = dict(
-            FilterExpression="begins_with(cache_key, :p)",
-            ExpressionAttributeValues={":p": "lock#"},
-            **paginator_kwargs,
-        )
-        if start_key:
-            kw["ExclusiveStartKey"] = start_key
-        resp = table.scan(**kw)
-        if resp.get("Items"):
-            return True
-        start_key = resp.get("LastEvaluatedKey")
-        if not start_key:
-            break
-    return False
+    return scan_any(
+        table,
+        FilterExpression="begins_with(cache_key, :p)",
+        ExpressionAttributeValues={":p": "lock#"},
+        **paginator_kwargs,
+    )
 
 
 def _any_live_lease_present(table, paginator_kwargs, now: int) -> bool:
@@ -208,9 +205,9 @@ def handler(event, _context=None):
         import boto3
 
         ec2 = boto3.client("ec2", region_name=REGION)
-        s3 = boto3.client("s3", region_name=REGION)
+        s3 = get_s3(region=REGION)
         ecs = boto3.client("ecs", region_name=REGION)
-        table = boto3.resource("dynamodb", region_name=REGION).Table(CACHE_TABLE)
+        table = get_dynamo_table(CACHE_TABLE, region=REGION)
 
         # If NAT is already down there is no cost leak to reap — reset + exit.
         if not _nat_up(ec2):

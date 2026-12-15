@@ -24,6 +24,8 @@ from typing import Any, Dict, List, Optional, Sequence
 from src.ingestion.disposition import DecisionSource, Disposition, DispositionResult
 from src.ingestion.source_metadata import SourceMetadata
 
+from src.utils.observe import observe_info, observe_warn_counted
+
 logger = logging.getLogger(__name__)
 
 # The dispositions this front-end knows how to route downstream. Anything else
@@ -44,21 +46,23 @@ def _observe_disposition_routed(
     ``ok`` is info; ``unknown`` (unroutable disposition) and ``empty`` (no
     region produced) are LOUD. Fail-safe: never raises into the phase.
     """
-    try:
-        base = "OBSERV disposition.routed source=%s target=%s pages=%d status=%s" % (
-            source_id,
-            target,
-            pages,
-            status,
+    fields: Dict[str, Any] = {
+        "source": source_id,
+        "target": target,
+        "pages": pages,
+        "outcome": status,
+    }
+    if status == "ok":
+        observe_info("disposition", "routed", **fields)
+    else:
+        observe_warn_counted(
+            "disposition",
+            "routed",
+            key=(status,),
+            note="a source was not routed (unknown disposition or no region produced): "
+            "check the source's media type and its classifier output, then re-run Phase 0",
+            **fields,
         )
-        if status == "ok":
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks the phase  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
 
 
 def _observe_manifest(

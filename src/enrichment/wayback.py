@@ -19,6 +19,7 @@ POLITENESS (archive.org etiquette, mirrors the Nominatim client in this repo):
 
 import logging
 import random
+import re
 import threading
 import time
 from typing import Optional, Tuple
@@ -38,7 +39,6 @@ _AVAILABILITY_API = "https://archive.org/wayback/available"
 # Be a good citizen: space archive.org calls out. Archive.org has no hard public
 # rate limit, but courtesy spacing avoids pressure during a corpus-wide pass.
 _MIN_INTERVAL = 2.0
-_MAX_RETRIES = 3
 
 _rate_lock = threading.Lock()
 _last_call: dict = (
@@ -76,6 +76,25 @@ _STRONG_BLOCK_MARKERS: Tuple[str, ...] = (
 )
 
 
+_BLOCK_PAGE_MAX_LEN = 4000  # weak-marker bound
+_STRONG_MAX_LEN = 64 * 1024  # strong markers anywhere in a body up to this size
+_HEAD_LEN = 2048  # ...or in the head / <title> of a body of any size
+_MAX_BODY_BYTES = 10 * 1024 * 1024
+
+
+def _strong_block(low: str) -> bool:
+    """A strong marker counts anywhere in a body up to 64 KB (challenge pages carry >4 KB of inline
+    JS), or in the first 2 KB / <title> of a body of any size; never deep in a long real page.
+    """
+    strong = [m for m in _STRONG_BLOCK_MARKERS if m in low]
+    if not strong:
+        return False
+    if len(low) <= _STRONG_MAX_LEN or any(m in low[:_HEAD_LEN] for m in strong):
+        return True
+    title = re.search(r"<title[^>]*>(.*?)</title>", low[:_STRONG_MAX_LEN], re.S)
+    return bool(title and any(m in title.group(1) for m in strong))
+
+
 def is_block_page(html: Optional[str], status_code: Optional[int] = None) -> bool:
     """Heuristically detect a WAF / bot-protection block page.
 
@@ -89,11 +108,12 @@ def is_block_page(html: Optional[str], status_code: Optional[int] = None) -> boo
     if not html:
         return False
     low = html.lower()
-    if any(m in low for m in _STRONG_BLOCK_MARKERS):
+    if _strong_block(low):
         return True
-    # Weak markers: require >= 2 AND a short body (block pages are tiny).
-    hits = sum(1 for m in _BLOCK_MARKERS if m in low)
-    return hits >= 2 and len(html) < 4000
+    if len(html) >= _BLOCK_PAGE_MAX_LEN:
+        return False  # weak markers only count in a short body
+    # Weak markers: require >= 2 (two-marker rule).
+    return sum(1 for m in _BLOCK_MARKERS if m in low) >= 2
 
 
 def _throttle(host: str) -> None:
@@ -139,49 +159,40 @@ def _get_with_courtesy(
     if vetted_tuple is None:
         return None
     url, host, vetted = vetted_tuple
-    for attempt in range(_MAX_RETRIES):
-        _throttle(host)
-        try:
-            resp = _pinned_get(url, host, vetted, timeout=timeout, headers=_HEADERS)
-        except requests.RequestException as exc:
-            logger.debug("wayback GET failed (%s): %s", exc, url)
-            return None
-        if resp.status_code in (429, 503):
-            # Respect Retry-After if present, else exponential backoff; then retry.
-            retry_after = resp.headers.get("Retry-After")
-            try:
-                delay = float(retry_after) if retry_after else 2.0 * (attempt + 1)
-            except ValueError:
-                delay = 2.0 * (attempt + 1)
-            logger.debug(
-                "wayback throttled (%d), backing off %.1fs (attempt %d/%d)",
-                resp.status_code,
-                delay,
-                attempt + 1,
-                _MAX_RETRIES,
-            )
-            time.sleep(min(delay, 30.0))
-            continue
-        # Byte-cap the archived body (stream=True) so a large snapshot can't OOM the task.
-        _MAX = 10 * 1024 * 1024
-        body = b""
-        try:
-            for chunk in resp.iter_content(8192):
-                body += chunk
-                if len(body) > _MAX:
-                    logger.debug(
-                        "wayback body exceeded %d bytes, truncating: %s", _MAX, url
-                    )
-                    break
-            resp._content = (
-                body  # noqa: SLF001 - materialize the capped body so .text works
-            )
-        except Exception as exc:  # noqa: BLE001 - read error -> treat as transient
-            logger.debug("wayback body read failed (%s): %s", exc, url)
-            return None
-        return resp
-    logger.debug("wayback gave up after %d throttled attempts: %s", _MAX_RETRIES, url)
-    return None
+    _throttle(host)
+    try:
+        # 429 / 5xx / network errors: the shared retry in _pinned_get (Retry-After honored)
+        resp = _pinned_get(url, host, vetted, timeout=timeout, headers=_HEADERS)
+    except requests.RequestException as exc:
+        logger.debug("wayback GET failed (%s): %s", exc, url)
+        return None
+    if resp.status_code in (429, 503):
+        logger.debug("wayback still throttled (%d): %s", resp.status_code, url)
+        resp.close()  # streamed: free the connection
+        return None
+    # Byte-cap the archived body (stream=True) so a large snapshot can't OOM the task. A body over
+    # the cap (or a bomb / too-slow read) is a FAILURE: cut HTML is never returned as the page.
+    from src.utils.url_hygiene import stream_capped
+
+    try:
+        body, why = stream_capped(resp, _MAX_BODY_BYTES)
+    except Exception as exc:  # noqa: BLE001 - read error -> treat as transient
+        logger.debug("wayback body read failed (%s): %s", exc, url)
+        return None
+    if why != "ok":
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "wayback",
+            "body_truncated",
+            key=(why,),
+            note=f"wayback body rejected ({why}, cap {_MAX_BODY_BYTES} bytes); snapshot skipped. "
+            "Check the archived page size or raise the cap.",
+            url=url,
+        )
+        return None
+    resp._content = body  # noqa: SLF001 - materialize the capped body so .text works
+    return resp
 
 
 def find_snapshot(url: str, timeout: int = 15) -> Optional[Tuple[str, str]]:
@@ -216,7 +227,7 @@ def find_snapshot(url: str, timeout: int = 15) -> Optional[Tuple[str, str]]:
 
 def _record_wayback_fetch(url, archived_url, ts, error=None) -> None:
     """Record a textual fetch-provenance event for a Wayback lookup. Positive snapshot -> a
-    hit enqueued for human review (review_status=pending); no snapshot -> a miss; an availability
+    hit (provenance only, never a review item); no snapshot -> a miss; an availability
     API transport/non-200/parse failure -> an error (API misbehavior stays walk-backable). Fail-safe.
     """
     try:
@@ -259,8 +270,49 @@ def _record_wayback_fetch(url, archived_url, ts, error=None) -> None:
                 outcome=MISS,
                 result_summary="no snapshot",
             )
-    except Exception:  # noqa: BLE001 - telemetry must never block the lookup
-        pass
+    except Exception as exc:  # noqa: BLE001 - telemetry must never block the lookup
+        _warn_telemetry(exc)
+
+
+def _warn_telemetry(exc: Exception) -> None:
+    """A provenance-recording failure is alerted (counted by type), never swallowed."""
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "wayback",
+        "provenance_record_failed",
+        key=(type(exc).__name__,),
+        error=type(exc).__name__,
+        note="wayback fetch-provenance recording failed; the lookup itself continued. Check the "
+        "fetch-event table/credentials.",
+    )
+
+
+def _record_snapshot_fetch(archived_url: str, resp, ts: str) -> None:
+    """Fetch-provenance event for the snapshot CONTENT fetch (URL, capture ts, status, sha256)."""
+    try:
+        import hashlib
+
+        from src.utils.fetch_provenance import ERROR, HIT, TEXTUAL, record_fetch_event
+
+        status = getattr(resp, "status_code", None) if resp is not None else None
+        body = getattr(resp, "content", b"") if resp is not None else b""
+        ok = resp is not None and status == 200
+        record_fetch_event(
+            provider="wayback",
+            endpoint=archived_url,
+            kind=TEXTUAL,
+            http_status=status,
+            outcome=HIT if ok else ERROR,
+            result_summary=(
+                f"snapshot {ts} sha256={hashlib.sha256(body).hexdigest()} bytes={len(body)}"
+                if ok
+                else None
+            ),
+            error=None if ok else "snapshot content fetch failed",
+        )
+    except Exception as exc:  # noqa: BLE001
+        _warn_telemetry(exc)
 
 
 def fetch_archived(url: str, timeout: int = 20) -> Optional[Tuple[str, str, str]]:
@@ -280,6 +332,7 @@ def fetch_archived(url: str, timeout: int = 20) -> Optional[Tuple[str, str, str]
     # resolved_host_is_safe + _pinned_get, which pins the vetted IP and always refuses redirects),
     # closing the DNS-rebind TOCTOU. Body byte-capped there.
     resp = _get_with_courtesy(archived_url, timeout=timeout)
+    _record_snapshot_fetch(archived_url, resp, ts)
     if resp is None or resp.status_code != 200 or not resp.text:
         return None
     # The crawler may itself have archived a block page — reject that too.

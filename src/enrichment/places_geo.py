@@ -29,11 +29,14 @@ This module is import-safe and side-effect-free until a caller invokes
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
 from typing import Any, Dict, List, Optional, Tuple
+
+from src.utils.record_delta import snapshot
+from src.utils.geo import bounding_box, map_urls
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,9 @@ class PlaceGeoReport:
     scanned: int = 0
     derived_fields_added: int = 0
     outliers_flagged: int = 0
+    write_failed: int = (
+        0  # changed records whose write was refused (alerted by the writer)
+    )
     needs_geocoding: List[str] = field(default_factory=list)
     non_settlement: List[str] = field(default_factory=list)
     outliers: List[Dict[str, Any]] = field(default_factory=list)
@@ -68,32 +74,13 @@ class PlaceGeoReport:
             "scanned": self.scanned,
             "derived_fields_added": self.derived_fields_added,
             "outliers_flagged": self.outliers_flagged,
+            "write_failed": self.write_failed,
             "needs_geocoding_count": len(self.needs_geocoding),
             "needs_geocoding": sorted(self.needs_geocoding),
             "non_settlement_count": len(self.non_settlement),
             "non_settlement": sorted(self.non_settlement),
             "outliers": self.outliers,
         }
-
-
-def _bounding_box(lat: float, lon: float) -> Dict[str, float]:
-    """Return a ~100km bounding box around a coordinate (matches extractor)."""
-    return {
-        "north": round(lat + 0.9, 4),
-        "south": round(lat - 0.9, 4),
-        "east": round(lon + 0.9, 4),
-        "west": round(lon - 0.9, 4),
-    }
-
-
-def _map_urls(lat: float, lon: float) -> Dict[str, str]:
-    """Return map-service URLs for a coordinate (matches extractor)."""
-    return {
-        "google_maps": f"https://www.google.com/maps?q={lat},{lon}",
-        "openstreetmap": (
-            f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}&zoom=12"
-        ),
-    }
 
 
 def _coords(place: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
@@ -141,10 +128,10 @@ def enrich_place(place: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
         return place, changes
 
     if not place.get("bounding_box"):
-        place["bounding_box"] = _bounding_box(lat, lon)
+        place["bounding_box"] = bounding_box(lat, lon)
         changes.append("derived")
     if not place.get("map_urls"):
-        place["map_urls"] = _map_urls(lat, lon)
+        place["map_urls"] = map_urls(lat, lon)
         if "derived" not in changes:
             changes.append("derived")
 
@@ -216,12 +203,11 @@ def enrich_places_dir(places_dir: Path, write: bool = False) -> PlaceGeoReport:
 
 
 def _load_place(path: Path) -> Optional[Dict[str, Any]]:
-    """Load a place JSON file, or None if unreadable/not an object."""
-    try:
-        place = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return place if isinstance(place, dict) else None
+    """Load a place record, or None (a corrupt one is alerted and holds the book:
+    entity_records.load_record)."""
+    from src.utils.entity_records import load_record
+
+    return load_record(path, "places_geo")
 
 
 def _process_place(
@@ -240,24 +226,30 @@ def _process_place(
             queue.append(name)
         return
 
+    before = snapshot(place)
     updated, changes = enrich_place(place)
+    if changes and write and not _write_place(path, before, updated):
+        report.write_failed += (
+            1  # not counted as added: the record on disk is unchanged
+        )
+        return
     if "derived" in changes:
         report.derived_fields_added += 1
-    if changes and write:
-        _write_place(path, updated)
 
 
-def _write_place(path: Path, place: Dict[str, Any]) -> None:
-    """Persist an updated place record via the durable writer."""
-    from src.schemas import inject_metadata
-    from src.utils.file_lock import write_json_with_lock
+def _write_place(path: Path, before: Dict[str, Any], place: Dict[str, Any]) -> bool:
+    """Persist the derived fields onto the place's CURRENT record (only this step's changes, under
+    the file lock: a whole-record write from the loaded copy would undo a concurrent writer's
+    update). False when the record is gone or the schema guard refused it (alerted by the writer).
+    """
+    from src.utils.record_delta import persist_delta
 
-    inject_metadata(place, entity="places")
-    write_json_with_lock(path, place, entity="places")
+    return persist_delta(path, before, place, "places_geo")
 
 
-def write_geo_report(output_root: Path, report: PlaceGeoReport) -> Path:
-    """Persist the geo-enrichment report under output/places/reports/.
+def write_geo_report(output_root: Path, report: PlaceGeoReport) -> Optional[Path]:
+    """Persist the geo-enrichment report under output/places/reports/ and return its path, or None
+    when the write was refused (alerted by the writer; the report is then missing).
 
     Written to a ``reports`` subdirectory (not the ``places`` entity dir) so the
     entity-field validator does not treat the report as a malformed place.
@@ -265,7 +257,8 @@ def write_geo_report(output_root: Path, report: PlaceGeoReport) -> Path:
     from src.utils.file_lock import write_json_with_lock
 
     out_path = output_root / "places" / "reports" / "geo_report.json"
-    write_json_with_lock(out_path, report.to_dict())
+    if not write_json_with_lock(out_path, report.to_dict()):
+        return None
     logger.info("Wrote place geo report to %s", out_path)
     return out_path
 

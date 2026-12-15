@@ -46,38 +46,30 @@ def test_load_events_local_when_no_table(monkeypatch, tmp_path):
     assert [p["fetch_event_id"] for p in FR.list_pending()] == ["e3"]
 
 
-def test_resolve_table_uses_cache_table_env(monkeypatch):
-    """Lambda path: _resolve_table must use CACHE_TABLE env even when config.aws.enabled is false
-    (the config flag is only set inside ECS, never in the review Lambda)."""
+def test_resolve_table_follows_the_one_aws_mode_rule(monkeypatch):
+    """The review Lambda (CACHE_TABLE set, config.aws.enabled false) and ECS resolve the table
+    through fetch_provenance._table (aws_clients.cache_table_or_none); a Lambda with no
+    CACHE_TABLE still gets the default table."""
     import src.enrichment.fetch_review as FR2
-
-    captured = {}
-
-    class _Res:
-        def Table(self, name):
-            captured["table"] = name
-            return "TABLE_HANDLE"
-
-    class _Boto:
-        @staticmethod
-        def resource(svc, region_name=None):
-            captured["svc"] = svc
-            captured["region"] = region_name
-            return _Res()
+    from unittest import mock
 
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "dev-wwii-urlreview-ui")
     monkeypatch.setenv("CACHE_TABLE", "dev-wwii-api-cache")
     monkeypatch.setenv("AWS_REGION", "us-east-1")
-    monkeypatch.setitem(__import__("sys").modules, "boto3", _Boto)
-    # fp._table must NOT be consulted when CACHE_TABLE env is present
+    with mock.patch("boto3.resource") as res:
+        handle = FR2._resolve_table(fp)
+    assert handle is res.return_value.Table.return_value
+    res.assert_called_once_with("dynamodb", region_name="us-east-1")
+    res.return_value.Table.assert_called_once_with("dev-wwii-api-cache")
+
+
+def test_resolve_table_is_none_when_the_lookup_fails(monkeypatch):
+    import src.enrichment.fetch_review as FR2
+
     monkeypatch.setattr(
-        fp,
-        "_table",
-        lambda: (_ for _ in ()).throw(AssertionError("should not call fp._table")),
+        fp, "_table", lambda: (_ for _ in ()).throw(RuntimeError("no table"))
     )
-    handle = FR2._resolve_table(fp)
-    assert handle == "TABLE_HANDLE"
-    assert captured["table"] == "dev-wwii-api-cache" and captured["svc"] == "dynamodb"
+    assert FR2._resolve_table(fp) is None
 
 
 def test_resolve_table_falls_back_to_config(monkeypatch):

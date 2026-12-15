@@ -23,6 +23,8 @@ import pytest
 
 from src.grok_client import GrokAPIError, GrokClient
 
+pytestmark = pytest.mark.usefixtures("no_cache_table")  # a local GrokClient cache
+
 
 @pytest.fixture(autouse=True)
 def _offline_observe(monkeypatch):

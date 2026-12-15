@@ -90,10 +90,13 @@ def test_block_alert_includes_dedup_review_url(monkeypatch):
     monkeypatch.setenv(
         "DEDUP_REVIEW_URL", "https://abc.execute-api.us-east-1.amazonaws.com/app/dedup"
     )
-    sns = MagicMock()
-    with patch("ecs_entrypoint.boto3.client", return_value=sns):
+    sent = MagicMock(return_value=True)  # the one publisher (observe.publish_alert)
+    with (
+        patch("ecs_entrypoint.publish_alert", sent),
+        patch("ecs_entrypoint.boto3.client"),
+    ):
         ecs_entrypoint._notify_dedup_gate("block", "duplicate groups pending review")
-    msg = sns.publish.call_args.kwargs["Message"]
+    msg = sent.call_args.args[1]
     assert (
         "Dedup Review UI: https://abc.execute-api.us-east-1.amazonaws.com/app/dedup"
         in msg
@@ -109,8 +112,11 @@ def test_auto_proceed_alert_omits_url(monkeypatch):
     monkeypatch.setenv(
         "DEDUP_REVIEW_URL", "https://abc.execute-api.us-east-1.amazonaws.com/app/dedup"
     )
-    sns = MagicMock()
-    with patch("ecs_entrypoint.boto3.client", return_value=sns):
+    sent = MagicMock(return_value=True)  # the one publisher (observe.publish_alert)
+    with (
+        patch("ecs_entrypoint.publish_alert", sent),
+        patch("ecs_entrypoint.boto3.client"),
+    ):
         ecs_entrypoint._notify_dedup_gate("auto_proceed", "clean")
-    msg = sns.publish.call_args.kwargs["Message"]
+    msg = sent.call_args.args[1]
     assert "Dedup Review UI" not in msg

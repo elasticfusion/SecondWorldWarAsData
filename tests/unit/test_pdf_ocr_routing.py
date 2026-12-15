@@ -12,6 +12,8 @@ import pytest
 
 from lambda_handlers import trigger_handler as th
 
+pytestmark = pytest.mark.usefixtures("no_rename_check")
+
 
 @pytest.fixture(autouse=True)
 def _no_s3_for_the_chunk_manifest():
@@ -57,7 +59,12 @@ def test_split_by_media_separates_pdf_from_parseable():
 def test_submit_video_launches_phase0_video_task():
     """A video routes to a demand-only Phase-0 video task with VIDEO_KEY."""
     with patch.object(th, "_run_task") as run:
-        th._submit_video("contentrepository/vid/Battle of the Bulge.mp4")
+        th._submit_phase0(
+            "contentrepository/vid/Battle of the Bulge.mp4",
+            th.PHASE0_VIDEO_TASK_DEF,
+            "content-uploaded-video",
+            "VIDEO_KEY",
+        )
     args, kwargs = run.call_args
     assert args[0] == th.PHASE0_VIDEO_TASK_DEF
     assert kwargs["book_name"] == "Battle_of_the_Bulge"
@@ -91,17 +98,19 @@ def _dynamo_with_existing_claim():
     """A dynamo mock whose conditional put_item raises ConditionalCheckFailed
     (claim already exists); a later unconditional reclaim put succeeds."""
 
-    class _CCFE(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
     dy = MagicMock()
-    dy.meta.client.exceptions.ConditionalCheckFailedException = _CCFE
+    dy.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
     calls = {"n": 0}
 
     def put_item(**kwargs):
         if "ConditionExpression" in kwargs and calls["n"] == 0:
             calls["n"] += 1
-            raise _CCFE()
+            raise ConditionalCheckFailedException()
         return {}
 
     dy.put_item.side_effect = put_item
@@ -144,7 +153,12 @@ def test_submit_ocr_claim_without_job_alerts_and_reclaims():
 def test_submit_convert_launches_phase0_task():
     """epub/docx route to a Phase-0 convert task with the CONVERT_KEY override."""
     with patch.object(th, "_run_task") as run:
-        th._submit_convert("contentrepository/books/Patton at the Bulge.epub")
+        th._submit_phase0(
+            "contentrepository/books/Patton at the Bulge.epub",
+            th.PHASE0_TASK_DEF,
+            "content-uploaded-convert",
+            "CONVERT_KEY",
+        )
     args, kwargs = run.call_args
     assert args[0] == th.PHASE0_TASK_DEF
     assert kwargs["book_name"] == "Patton_at_the_Bulge"

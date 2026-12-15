@@ -8,6 +8,7 @@ Phase 0 source_url resolution, and the Phase 2/3 entity-dir sync list.
 
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -298,7 +299,7 @@ def test_phase3_refused_write_is_undecided_and_alerts(tmp_path, monkeypatch):
     monkeypatch.setattr(
         imv, "vision_is_map", lambda b, c, g: (False, _cap("photograph"))
     )
-    monkeypatch.setattr(fl, "write_json_with_lock", lambda *a, **k: False)
+    monkeypatch.setattr(fl, "_guarded_save", lambda *a, **k: False)
     assert imv.resolve_pending(tmp_path, object())["undecided"] == 1
     assert alerts == ["map_vision_incomplete"]
 
@@ -420,13 +421,13 @@ def test_document_media_steps_run_without_openserp(monkeypatch, tmp_path):
     p3._run_document_media_steps(
         args, config, None, lambda name, fn: ran.append(name) or 0
     )
-    assert ran == ["in_doc_map_links", "image_map_vision"]
+    assert ran == ["in_doc_map_links", "image_map_vision", "map_features"]
 
 
-def test_in_doc_maps_persist_always_but_recycle_only_when_enabled(
+def test_in_doc_maps_persist_always_but_are_read_only_when_enabled(
     monkeypatch, tmp_path
 ):
-    """Map ENTITIES always persist; the paid relevance-vision recycle keeps its cost gate."""
+    """Map ENTITIES always persist; the paid vision read keeps its cost gate."""
     import phase3_enrich_data as p3
     import src.extraction.map_link_source as mls
 
@@ -438,14 +439,14 @@ def test_in_doc_maps_persist_always_but_recycle_only_when_enabled(
         mls, "persist_map_entities", lambda *a, **k: calls.append("persist")
     )
     monkeypatch.setattr(
-        mls, "ingest_in_doc_map_links", lambda *a, **k: calls.append("recycle") or {}
+        mls, "read_in_doc_maps", lambda *a, **k: calls.append("read") or {}
     )
     # external_maps.enabled (OpenSERP web search) must NOT switch the recycle on by itself.
     p3._ingest_in_doc_map_links(tmp_path, None, {"enabled": True})
     assert calls == ["persist"]
     calls.clear()
     p3._ingest_in_doc_map_links(tmp_path, None, {"recycle_in_doc_maps": True})
-    assert calls == ["recycle", "persist"]
+    assert calls == ["persist", "read"]
 
 
 def test_all_converters_share_one_meta_builder():
@@ -497,24 +498,24 @@ def test_orphan_map_claims_no_vision_timestamp(tmp_path, monkeypatch):
     assert m["source_url"] == orphan and not m.get("map_vision_checked_at")
 
 
-def test_map_persist_failure_is_retryable_and_alerts(tmp_path, monkeypatch):
-    f = _pending_image(tmp_path, url="not a url")  # clean_url rejects -> no Map
-    alerts = []
-    monkeypatch.setattr(imv, "observe_warn", lambda *a, **k: alerts.append(a[1]))
+def test_a_map_whose_url_is_rejected_goes_to_a_person_once(tmp_path, monkeypatch):
+    # a URL clean_url rejects can never become a Map: terminal needs_review, not retried and
+    # re-alerted every run (Phase 3 review item)
+    f = _pending_image(tmp_path, url="not a url")
     monkeypatch.setattr(imv, "_image_bytes", lambda rec, root: b"img")
     monkeypatch.setattr(imv, "vision_is_map", lambda b, c, g: (True, _cap("map")))
-    assert imv.resolve_pending(tmp_path, object())["persist_failed"] == 1
+    assert imv.resolve_pending(tmp_path, object())["needs_human"] == 1
     rec = json.loads(f.read_text())
     assert (
-        rec["map_check"] == "pending_vision" and rec["is_map"] is True
+        rec["is_map"] is True and rec["map_vision_needs_human"] is True
     )  # verdict kept
-    assert alerts == ["map_persist_failed"]
 
     def _no_call(*_a):
-        pytest.fail("persist retry must not re-ask Grok")
+        pytest.fail("a record waiting for a person must not re-ask Grok")
 
     monkeypatch.setattr(imv, "vision_is_map", _no_call)
-    assert imv.resolve_pending(tmp_path, object())["persist_failed"] == 1
+    second = imv.resolve_pending(tmp_path, object())
+    assert second["needs_human"] == 0 and second["persist_failed"] == 0
 
 
 def test_link_persisted_map_uses_callers_grok_client(tmp_path, monkeypatch):
@@ -548,7 +549,7 @@ def test_in_doc_maps_persist_even_when_follow_links_disabled(monkeypatch, tmp_pa
         mls, "persist_map_entities", lambda *a, **k: calls.append("persist")
     )
     monkeypatch.setattr(
-        mls, "ingest_in_doc_map_links", lambda *a, **k: calls.append("recycle") or {}
+        mls, "read_in_doc_maps", lambda *a, **k: calls.append("read") or {}
     )
     cfg = {"recycle_in_doc_maps": True, "follow_in_doc_links": False}
     p3._ingest_in_doc_map_links(tmp_path, None, cfg)
@@ -581,16 +582,20 @@ def test_uploader_controlled_source_host_cannot_widen_the_fetch_allowlist(
         "_source_url": "https://evil.example/x.html",
         "maps": [{"url": "https://evil.example/maps/a.jpg", "map_id": "A"}],
     }
-    out = mls.ingest_in_doc_map_links([doc], object())
-    assert not fetched and out["skipped"] == 1 and out["fetched"] == 0
+    out = mls.read_in_doc_maps([doc], object(), Path("/nonexistent"))
+    assert not fetched and out["skipped"] == 1 and out["read"] == 0
 
 
-def test_recycle_cap_limits_paid_calls_and_alerts(monkeypatch):
+def test_the_read_cap_limits_paid_calls_and_alerts(monkeypatch):
     import src.extraction.map_link_source as mls
 
     alerts, asked = [], []
     monkeypatch.setattr(mls, "observe_warn", lambda *a, **k: alerts.append((a, k)))
     monkeypatch.setattr(mls, "_ssrf_safe_image_url", lambda u: u)
+    monkeypatch.setattr(
+        mls, "_map_file", lambda *a: Path("/m.json")
+    )  # each has a record
+    monkeypatch.setattr(mls, "_read_record", lambda f: {})  # none read yet
     monkeypatch.setattr(
         mls, "_vision_depicted", lambda *a, **k: asked.append(a[2]) or None
     )
@@ -598,8 +603,8 @@ def test_recycle_cap_limits_paid_calls_and_alerts(monkeypatch):
         {"url": f"https://www.ibiblio.org/hyperwar/x/maps/m{i}.jpg", "map_id": str(i)}
         for i in range(10)
     ]
-    out = mls.ingest_in_doc_map_links(
-        [{"book": "B", "maps": maps}], object(), max_per_doc=3
+    out = mls.read_in_doc_maps(
+        [{"book": "B", "maps": maps}], object(), Path("/nonexistent"), max_per_doc=3
     )
     assert len(asked) == 3 and out["links"] == 3 and out["skipped"] == 3 + 7
     assert alerts and alerts[0][0][1] == "cap_hit" and alerts[0][1]["note"]

@@ -29,13 +29,14 @@ pixel size, and why the chosen one won.
 from __future__ import annotations
 
 import difflib
-import hashlib
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src.ingestion import pdf_html_crosscheck as X
+from src.utils.hashing import sha256_hex
+from src.utils.ids import new_ulid
 
 _IMAGE_PARAGRAPH = re.compile(r"^!\[(?P<alt>[^\]]*)\]\((?P<file>[^)\s]+)\)")
 _IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<file>[^)\s]+)\)")
@@ -329,10 +330,8 @@ def build_figures(
 
 def _identify(figures: Sequence[Figure], front: FrontMatter, known: Dict) -> None:
     """IDs (kept from an earlier run) and the book's photo credit of each figure's page."""
-    import ulid
-
     for f in figures:
-        f.figure_id = known.get((f.pdf_page, f.position)) or str(ulid.new())
+        f.figure_id = known.get((f.pdf_page, f.position)) or new_ulid()
         f.credit = front.credits.get(f.printed_page, []) if f.printed_page else []
 
 
@@ -468,7 +467,7 @@ def _page_render(doc, page: int, files: Path, position: int = 0) -> Figure:
         figure_id="", pdf_page=page, printed_page=None, position=position, kind="figure",
         number=None, title=None, caption=None, credit=[], machine_description=None,
         file=f"files/{name}", width=pix.width, height=pix.height, mode="L",
-        sha256=hashlib.sha256(data).hexdigest(), source="pdf_page_render",
+        sha256=sha256_hex(data), source="pdf_page_render",
         chosen_because=f"the book lists a figure here that Chandra transcribed as text, not a "
         f"picture: the printed page, rendered at its stored {dpi} dpi",
         candidates=[asdict(cand)],
@@ -571,7 +570,7 @@ def _native_figure(
         figure_id="", pdf_page=page, printed_page=None, position=position, kind="figure",
         number=None, title=None, caption=img.caption, credit=[],
         machine_description=img.alt or None, file=f"files/{name}", width=region.width,
-        height=region.height, mode=region.mode, sha256=hashlib.sha256(data).hexdigest(),
+        height=region.height, mode=region.mode, sha256=sha256_hex(data),
         source="pdf_page_image", chosen_because=why,
         candidates=[asdict(cand), asdict(_crop_candidate(img, folder))],
         parts=[{"file": p.file, "machine_description": p.alt} for p in parts],
@@ -679,7 +678,7 @@ def _crop(
         figure_id="", pdf_page=img.pdf_page, printed_page=None, position=img.position,
         kind="figure", number=None, title=None, caption=img.caption, credit=[],
         machine_description=img.alt or None, file=f"files/{img.file}", width=cand.width,
-        height=cand.height, mode=cand.mode, sha256=hashlib.sha256(data).hexdigest(),
+        height=cand.height, mode=cand.mode, sha256=sha256_hex(data),
         source="chandra_crop", chosen_because=why, candidates=[asdict(cand)],
     )  # fmt: skip
 
@@ -1032,7 +1031,7 @@ def _replace(f: Figure, data: bytes, cand: Candidate, out_dir: Path) -> None:
         cand.height,
         cand.mode,
     )
-    f.sha256, f.source = hashlib.sha256(data).hexdigest(), cand.source
+    f.sha256, f.source = sha256_hex(data), cand.source
 
 
 # --- the text that cites them --------------------------------------------------------------------

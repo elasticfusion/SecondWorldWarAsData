@@ -1,11 +1,11 @@
 # JSON Schema Reference
 
-**Last Updated:** 2026-11-16
-**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-11-16: places 2.30, equipment 2.30, people_groups 2.29, bibliography 2.29, images 2.28, people 2.27, casualties 2.27, maps 2.26, source_section 2.26, events/dates/weather/logistics 2.25, map_features 2.24) — there is no single global number
+**Last Updated:** 2026-11-28
+**Schema Version:** per-entity (see `ENTITY_SCHEMA_VERSIONS` in `src/schemas/__init__.py`; as of 2026-12-02: places 2.33, equipment 2.31, people_groups 2.31, bibliography 2.36, images 2.29, people 2.28, casualties 2.27, maps 2.29, source_section 2.26, events/logistics 2.25, dates 2.26, weather 2.26, map_features 2.25) — there is no single global number
 
 > **Equipment 2.29+ (2026-11-07):** `identity_scope` (specific | generic | unresolved) decides enrichment: generic mentions are kept but never searched; named vessels are resolved to one ship by date (`identity_resolution`). Images are Phase 3 only, and an image counts as attached only when `images[].vision_check == "verified"` (`vision_verified: true`).
 
-All entity files use 26-character ULIDs for cross-referencing. Cross-references always point to top-level entity IDs (e.g., `DateMentionID` → `DateID` in a date file, `PlaceMentionID` → `PlaceID` in a place file).
+All entity files use 26-character ULIDs for cross-referencing. Cross-references always point to top-level entity IDs (e.g., `DateID` → a date file, `PlaceID` → a place file). A mention has no id of its own (owner D38, 2026-12-06): it is identified by where it is (`EventID` + `Sub_eventID`) and what it says (the quote); `MentionID`, `PlaceMentionID`, `DateMentionID`, `EventMentionID`, `WeatherMentionID` and `PeopleGroupMentionID` are gone. A stored record that still carries them stays valid (mention items are open) and is brought forward by `version_steps.drop_mention_ids`.
 
 All entity files include internal metadata fields (prefixed with `_`):
 
@@ -26,9 +26,8 @@ All entity types follow a consistent pattern for linking:
 
 | Field Name | Points To | Target Field |
 |---|---|---|
-| `DateMentionID` | `output/dates/*.json` | `DateID` (top-level) |
 | `DateID` | `output/dates/*.json` | `DateID` (top-level) |
-| `PlaceMentionID` | `output/places/*.json` | `PlaceID` (top-level) |
+| `PlaceID` | `output/places/*.json` | `PlaceID` (top-level) |
 | `EventID` | `output/content/{Book}/*-event.json` | `Event.EventID` |
 | `Sub_eventID` | `output/content/{Book}/*-event.json` | `Event.Sub-events[].Sub-eventID` |
 | `PersonID` | `output/people/*.json` | `PersonID` (top-level) |
@@ -70,7 +69,7 @@ Per-chapter event files containing hierarchical sub-events.
 }
 ```
 
-Sub-event entity arrays contain top-level entity IDs (DateID, PlaceID, PersonID, GroupID, EquipmentID). `Chapter` may be a string, object, or null. The only required fields are `Event` (top-level), `Event.EventID`, `Event.Sub-events`, and each sub-event's `Sub-eventID`.
+Sourcing labels (2.28, D8/D9; rules in `config/source_labels.yaml`, written by `src/extraction/source_label_step` during the sub-event link pass): `Event.source_label` is the book's label object (`label` primary / secondary / null, `basis`, `method`); each sub-event's `source_label` is primary, secondary_cited (it has a footnote, endnote or citation) or secondary_uncited, and `cited_sources[]` lists the bibliography records it cites (`BibliographyID`, `source_label`). A label says where a fact came from, not whether it is accurate. Sub-event entity arrays contain top-level entity IDs, one list per entity type (2.27, D38): `dates`, `places`, `people`, `peoplegroups` (GroupID), `equipment`, `weather`, `logistics`, `casualties`, `maps`, `bibliography`, `images`, `narrative_notes`. They are derived from the entity records' mentions by `src/extraction/sub_event_links` (end of Phase 2 and Phase 3): any two entities listed on one sub-event are linked through it. `Chapter` may be a string, object, or null. The only required fields are `Event` (top-level), `Event.EventID`, `Event.Sub-events`, and each sub-event's `Sub-eventID`.
 
 ---
 
@@ -99,7 +98,6 @@ Sub-event entity arrays contain top-level entity IDs (DateID, PlaceID, PersonID,
   "mention_count": 12,
   "event_mentions": [
     {
-      "DateMentionID": "01ULID...",
       "EventID": "01ULID...",
       "Sub_eventID": "01ULID...|null",
       "book": "Cross-Channel Attack",
@@ -115,7 +113,7 @@ Notes:
 - `date_start` is the only required field besides `DateID`. `date_start`/`original_text` remain the verbatim authority; `resolved_earliest`/`resolved_latest` are the derived, queryable ISO-8601 bounds (`resolution_method` records how they were derived).
 - `time_precision` and `time_source` are free-form nullable strings (not enforced enums).
 - `summary*` fields are a derived convenience layer synthesized strictly from this date's own `event_mentions`.
-- Date `event_mentions` items use `DateMentionID` (not `MentionID`) and carry only `EventID`, `Sub_eventID`, `book`, `chapter`, `time_start`, `original_text`.
+- Date `event_mentions` items carry only `EventID`, `Sub_eventID`, `book`, `chapter`, `time_start`, `original_text` (no mention id).
 
 ---
 
@@ -145,13 +143,12 @@ Notes:
   "related_places": [{ "PlaceID": "01ULID...", "relationship": "contains|part_of|near|connected_by_route|same_as" }],
   "event_mentions": [
     {
-      "MentionID": "01ULID...",
       "Event_Name": "...", "EventID": "01ULID...",
       "Sub_event_Name": "...", "Sub_eventID": "01ULID...|null",
       "book": "...", "author": "...", "series": "...",
       "context": "...|null",
       "date_context": "1944-06-06",
-      "DateMentionID": "01ULID...|null",
+      "DateID": "01ULID...|null",
       "role_in_event": "battle location|null",
       "original_text": "exact quote|null",
       "nationality": "...|null"
@@ -218,7 +215,7 @@ Notes:
 - `PersonID` and `name` are required.
 - Inside `biographical_profile`, `ranks`, `military_awards`, `aliases`, `biography_sources`, `units_served`, and `education` are arrays of **strings** (not objects). Structured per-mention award provenance is tracked separately (see Award Sourcing); `group_affiliations` is the array of objects linking people to units.
 - Top-level `military_awards` is a separate enrichment list of `{url, title, source}` objects (distinct from `biographical_profile.military_awards`).
-- People `event_mentions` use the shared minimal shape (`EventID`, `Sub-eventID` with hyphen, `book`, `chapter`) — no `MentionID`, `Event_Name`, `date`, or `DateMentionID`.
+- People `event_mentions` use the shared minimal shape (`EventID`, `Sub_eventID`, `book`, `chapter`) with an optional `DateID` link; no mention id.
 
 ---
 
@@ -249,7 +246,6 @@ Notes:
   },
   "event_mentions": [
     {
-      "MentionID": "01ULID...",
       "Event_Name": "...", "EventID": "01ULID...",
       "Sub_event_Name": "...", "Sub_eventID": "01ULID...|null",
       "book": "...", "author": "...", "series": "...",
@@ -267,7 +263,7 @@ Notes:
 Notes:
 - `GroupID` is the only required field. `group_type` is a free-form nullable string; `military_hierarchy` may be an object, array, string, or null.
 - `enrichment_data` is a free-form object (no enforced inner properties; common fields shown).
-- Group `event_mentions` carry `MentionID`, `EventID`, `Event_Name`, `Sub_eventID`, `Sub_event_Name`, `book`, `author`, `series`, `context`, `original_text`, `role_in_event` — no `date` or `DateMentionID`.
+- Group `event_mentions` carry `EventID`, `Event_Name`, `Sub_eventID`, `Sub_event_Name`, `book`, `author`, `series`, `context`, `original_text`, `role_in_event` (no mention id) - no `date`.
 
 ---
 
@@ -316,10 +312,17 @@ Deduplicated by date+location. One file per unique weather observation.
     "wind_speed_ms": 3.1,
     "wind_gust_fastest2min_ms": 7.2, "wind_gust_fastest5sec_ms": 9.4,
     "wind_dir_fastest2min_deg": 230, "wind_dir_fastest5sec_deg": 240,
-    "raw_elements": { "WT01": 1, "WESD": 5.0 },
+    "raw_elements": { "WT01": 1, "WESD": 5.0 },  // pinned copy: GHCN-Daily values as stated (tenths for TMAX/TMIN/TAVG/PRCP/AWND/WSF2/WSF5)
     "station_id": "GHCND:BE000006447", "station_name": "ANTWERPEN/DEURNE, BE",
     "station_latitude": 51.19, "station_longitude": 4.46, "station_distance_km": 142.3,
-    "source": "noaa_cdo", "source_url": "https://www.ncei.noaa.gov/...",
+    "station_bearing_deg": 12.5, "station_direction": "NNE",
+    "ghcnd_version": "3.35-upd-2026112718",
+    "element_stations": { "TMAX": { "station_id": "BE000006447", "station_name": "ANTWERPEN/DEURNE",
+      "station_latitude": 51.19, "station_longitude": 4.46, "distance_km": 142.3,
+      "bearing_deg": 12.5, "direction": "NNE" } },
+    "source": "noaa_ghcnd_pinned (the pinned GHCN-Daily copy; older records: noaa_cdo)",
+    "source_url": "https://noaa-ghcn-pds.s3.amazonaws.com/csv.gz/by_year/1944.csv.gz",
+    "pinned_key": "reference/noaa-ghcnd/<version>/csv.gz/by_year/1944.csv.gz",
     "data_type": "observed"
   },
   "event_mentions": [
@@ -396,7 +399,6 @@ Deduplicated by date+location. One file per unique weather observation.
   "extracted_date": "2026-03-15T...",
   "event_mentions": [
     {
-      "MentionID": "01ULID...",
       "EventID": "01ULID...", "Sub_eventID": "01ULID...|null",
       "book": "...",
       "context": "Attack on St. Lô",
@@ -411,7 +413,6 @@ Deduplicated by date+location. One file per unique weather observation.
       "Event_Name": "...|null",
       "Sub_event_Name": "...|null",
       "DateID": "01ULID...|null",
-      "DateMentionID": "01ULID...|null",
       "paragraph_numbers": [145, 146],
       "variant_mentioned": "...|null",
       "using_unit": { "...": "object|null" },
@@ -426,7 +427,7 @@ Deduplicated by date+location. One file per unique weather observation.
 
 Notes:
 - `EquipmentID` is the only required field. `category`/`subcategory`/`country_of_origin` are free-form nullable strings; `identity_source` is an enum (`exact|alias|learned_alias|fuzzy|grok_disambiguation`); `related_equipment[].relationship` enum is `predecessor|successor|variant`.
-- Equipment uses `event_mentions` (not the earlier `mentions`); each mention carries both `DateID` and `DateMentionID`, plus per-mention operator (`operating_country`, `captured`), quantity (`quantity`, `quantity_text`), place (`PlaceID`, `place_name`), and `assertion_source` (`narrative|media_narration`). `using_unit`/`using_person` are free-form objects.
+- Equipment uses `event_mentions` (not the earlier `mentions`); each mention carries `DateID` (no mention id), plus per-mention operator (`operating_country`, `captured`), quantity (`quantity`, `quantity_text`), place (`PlaceID`, `place_name`), and `assertion_source` (`narrative|media_narration`). `using_unit`/`using_person` are free-form objects.
 - `variants` items may be strings or objects; `specifications` (top-level and per-variant) is tolerant of extra keys. `canonical_name`, `timeline`, `technical_evolution`, `logistics`, and `environmental_performance` are source-tracked (narrative-sourced carry `original_text`; enrichment-sourced carry `source`/`source_url`).
 - `enrichment_checked_at` is an epoch integer stamped on every enrichment check.
 
@@ -458,7 +459,6 @@ Notes:
   "impacted_equipment": [{ "name": "...", "EquipmentID": "01ULID..." }],
   "event_mentions": [
     {
-      "MentionID": "01ULID...",
       "EventID": "01ULID...",
       "Sub_eventID": "01ULID...|null",
       "book": "...",
@@ -472,7 +472,7 @@ Notes:
 - `LogisticsID` and `logistics_type` are required. `logistics_type` is a free-form string; `category` and `status` are free-form nullable strings; `severity` is the only enforced enum (`critical|high|medium|low`).
 - `temporal`, `quantity`, and `resolution` are loosely typed (object/string/number/null) — the inner shape shown is illustrative, not enforced.
 - `impacted_organizations`, `impacted_people`, and `impacted_equipment` are arrays whose items may be strings or objects.
-- Logistics `event_mentions` use `MentionID` (not `EventMentionID`) and carry `EventID`, `Sub_eventID`, `book`, `chapter`.
+- Logistics `event_mentions` carry `EventID`, `Sub_eventID`, `book`, `chapter` (no mention id).
 
 ---
 
@@ -553,9 +553,9 @@ Notes:
   "Sub-eventID": "01ULID...",
   "Sub-event_Name": "...",
   "place_name": null,
-  "PlaceMentionID": "01ULID...|null",
+  "PlaceID": "01ULID...|null",
   "date": "1944-06-06|null",
-  "DateMentionID": "01ULID...|null"
+  "DateID": "01ULID...|null"
 }
 ```
 
@@ -585,11 +585,22 @@ Note: Images use `Sub-eventID` (hyphen) and `Sub-event_Name` (hyphen). No `event
     "first_edition_date": null, "author_death_date": null
   },
   "availability": "online|offline|archive|unknown|null",
+  "source_label": {"label": "primary|secondary_cited|secondary_uncited|unsourced|unlocatable|null", "basis": "participant_account|record|record_undated|archival_holding|not_found|...", "method": "derived|manual"},
+  "held_in_corpus": {
+    "BookID": "01ULID...", "book": "USA-A-Omaha", "volume": "USA-A-Omaha",
+    "format": "pdf|html|unknown", "edition": "CMH Pub 100-11|null", "copyright_date": "1945|null",
+    "linked_at": "2026-11-24T...",
+    "evidence": [{"book": "XChannel", "chapter": "chapter6k", "reference_number": "116", "url": "https://..."}]
+  },
   "resource_urls": ["https://..."],
   "archive_reference_number": null,
   "archive_physical_address": null,
+  "record_group": null,
+  "record_group_source": null,
+  "editions": null,
   "license": "public_domain|...",
   "license_notes": "...",
+  "license_origin": "rule|null",
   "copyright_status": {
     "status": "...|null",
     "author_death_date": "...|null",
@@ -598,11 +609,15 @@ Note: Images use `Sub-eventID` (hyphen) and `Sub-event_Name` (hyphen). No `event
   },
   "search_status": "resolved|not_found|pending|null",
   "search_source": "...|null",
+  "source_metadata": {
+    "findings": [{"url": "...", "source": "archive_org|gutenberg|nara_catalog|...", "kind": "bookseller|null"}],
+    "bookseller": [{"url": "https://www.amazon.com/dp/<ASIN>", "source": "amazon", "kind": "bookseller"}],
+    "bookseller_searched_at": 1789000000
+  },
   "download_status": "pending|downloaded|extracted|gated|skipped|error|null",
   "download_path": "...|null",
   "mentions": [
     {
-      "MentionID": "01ULID...",
       "EventID": "01ULID...",
       "Sub-eventID": "01ULID...",
       "book": "Cross-Channel Attack",
@@ -617,7 +632,7 @@ Note: Images use `Sub-eventID` (hyphen) and `Sub-event_Name` (hyphen). No `event
 }
 ```
 
-Note: `BibliographyID` and `title` are required. Bibliography uses `Sub-eventID` (hyphen) in mentions. The output `availability` enum is `online|offline|archive|unknown`. The extraction-time schema (`src/json_schemas.py`) uses `MaterialID` per item, while the consolidated output uses `BibliographyID`.
+Note: `source_metadata` is open (provenance keys vary by source); `findings`, `bookseller` and `bookseller_searched_at` are modeled (2.30). `copy_issues` (2.36) holds a person's notes on a copy's problems (D7): which copy (an online URL or the held copy's `contentrepository/` key), the issues (`missing_pages`, `illegible`, `incomplete`, `damaged`, `wrong_edition`, `wrong_document`, `other`), pages, a note, who and when; `note_id` is its `copynote#` row (written only by `scripts/copy_issues.py`), so copies from different sites can be compared. Each `findings` item may carry `access` (2.35): `download` when archive.org offers a public PDF, EPUB, DjVu, film or sound file (or an original image) and no file of the item is restricted, private or a DRM copy, `borrow` otherwise (lending library, private or encrypted content, nothing downloadable); it drives the archive.org licence presumption (D10-IA). `license_origin` (2.35) is `rule` when `copyright_calculator` wrote the licence (a re-run may replace it as facts arrive); a licence without it was decided elsewhere and the rule never replaces it. `editions` (2.34) lists every edition of the cited work found and where (`found_in`: the copy we hold, an approved online copy, Open Library's book data, a bookseller listing); an ISBN is only on the edition it came from (most cited works predate ISBNs), and `cited` marks the edition of the citation's publication year. `record_group` (2.33) is the NARA record group number and `record_group_source` how it was found (`cited` in the citation's reference, or `pattern`: inferred from its words, a signal rather than the source's statement); `archive_reference_number` keeps the full reference (entry, box, file) and `archive_physical_address` is where NARA's own index says the group is held (`config/nara_record_groups.yaml`). `held_in_corpus` (2.32) says the cited work is in the corpus: the defining copy we hold (a PDF first) and the notes whose links matched it (`src/extraction/bibliography_corpus`). `merged_from` (2.31) lists the BibliographyIDs of records combined into this one (same footnote text); a reference to one of them resolves here. A `bookseller` listing is a pointer to buy, never an online copy: it is not in `resource_urls`, and its URL must be the canonical `https://www.amazon.com/dp/<10-char ASIN>`. `BibliographyID` and `title` are required. Bibliography uses `Sub-eventID` (hyphen) in mentions. The output `availability` enum is `online|offline|archive|unknown`. The extraction-time schema (`src/json_schemas.py`) uses `MaterialID` per item, while the consolidated output uses `BibliographyID`.
 
 ---
 
@@ -638,18 +653,32 @@ Note: `BibliographyID` and `title` are required. Bibliography uses `Sub-eventID`
   "Sub_eventID": "01ULID...",
   "Sub_event_Name": "...",
   "place_name": null,
-  "PlaceMentionID": "01ULID...|null",
+  "PlaceID": "01ULID...|null",
   "date": null,
-  "DateMentionID": "01ULID...|null",
+  "DateID": "01ULID...|null",
   "description": "...",
   "source_url": "https://...",
   "local_path": "output/maps/01ULID.json",
   "local_image_path": "path|null",
   "file_format": "png|jpg|null",
   "storage_backend": "local|s3",
-  "extracted_date": "2026-03-15T..."
+  "extracted_date": "2026-03-15T...",
+  "depicted": {
+    "units": ["28th Infantry Division"], "places": ["Schmidt"], "movements": ["..."],
+    "front_line_or_sector": "...", "date_or_window": "2-8 November 1944", "operation": "...",
+    "description": "...", "legibility_confidence": 0.8
+  },
+  "depicted_provenance": {
+    "verdict": "depicted|not_relevant", "kind": "in_doc_map_vision|external_maps_verification",
+    "model": "...|null", "request_id": "...|null", "checked_at": "2026-11-24T...",
+    "image_url": "https://...", "found_in": "<book slug>|openserp"
+  }
 }
 ```
+
+`depicted` (2.27) is what Grok map vision says the map shows (null when the image was judged not a
+relevant map); `depicted_provenance` records where that answer came from. A map with
+`depicted_provenance` is never sent to vision again (`src/extraction/map_depicted`).
 
 Note: Maps use `Sub_eventID` (underscore) — inconsistent with images/bibliography which use hyphen.
 
@@ -739,6 +768,8 @@ The per-entity JSON examples above predate several Phase 2 additions. The enforc
 | people | `name_resolution` (object), `oob_convergence_note` (string) | nullable |
 | people_groups | `organization_lifecycle` (`standing`/`ephemeral`), `active_period` `{start,end,precision(exact/approximate/unresolved),original_text}`, `constituent_units[]`, `members[]`, `member_countries[]` | schema 2.29 and earlier |
 | equipment | `variant_of`, `distinguishing_features` (lineage, 2.30), `lineage_source` (`grok_disambiguation`), `identity_scope` (`specific`/`generic`/`unresolved`), `identity_resolution`, `presence`, `absence_reason`, `extended_text` | nullable |
+| equipment (images[]) | `page_sha256`, `sha256`, `period_photo` (`yes`/`no`/`unsure`), `copyright_status` (web photos, 2.31) | nullable |
+| people (2.28), places (2.31), people_groups (2.30): images[] | the same web-photo fields (`src/schemas/photo_fields.py`, one definition for all four) | nullable |
 | logistics | `original_text` (verbatim anchor), `weather_impact` `{WeatherID, impact_description, severity, ...}`, `impacted_places[]` | nullable |
 | casualties | `magnitude` (`none`/`light`/`moderate`/`heavy`/`severe`), `is_comparative` (bool), `impacted_equipment[]`, `impacted_logistics[]` | nullable |
 | places, people, people_groups, equipment, source_section | `openserp_searched_at` (number), `wikipedia_checked_at` (string) | nullable enrichment bookkeeping |
@@ -750,7 +781,7 @@ The per-entity JSON examples above predate several Phase 2 additions. The enforc
 | images | `thumbnailUrl` (must match `^https?://`), `caption_method`, `caption_confidence`, `map_vision_attempts` (integer >= 0), `needs_review` | nullable |
 | source_section | Whole entity (`src/schemas/source_section_output.py`, one record per source section, stored beside the book's events in `output/content/{Book}/source_section/`). Only `SourceSectionID` is required. Fields: `section_title`, `section_summary`, `source` `{book, author, series}`, `EventID`, `operation` `{name, wikipedia_title, aliases[], confidence, source}`, `reference_articles[]` `{source, title, url, extract, references[], license, retrieved_at}`, `primary_sources[]`, `wikipedia_checked_at`, `media_checked_at`, `openserp_searched`, `openserp_searched_at` | nullable except the ID |
 | bibliography | `source_qualification` (how a source qualifies for a fact, not veracity), `source_metadata` | nullable objects |
-| maps | `is_map`, `map_vision_checked_at`, `PeopleGroupID`, `PeopleGroupMentionID`, `PeopleGroup_Name` | nullable |
+| maps | `is_map`, `map_vision_checked_at`, `PeopleGroupID`, `PeopleGroup_Name` | nullable |
 | images | `map_check`, `map_check_basis`, `is_map`, `superseded_by_map_id`, `vision_classification`, `SourceSectionID`, schema.org fields (`contentUrl`, `caption`, `creditText`, `copyrightNotice`, `copyrightHolder`, `acquireLicensePage`, `contentLocation`, `dateCreated`, `datePublished`, `width`, `height`, `encodingFormat`, `exifData`) | nullable |
 
 ---
@@ -762,7 +793,6 @@ The per-entity JSON examples above predate several Phase 2 additions. The enforc
 | `Sub-eventID` vs `Sub_eventID` | Images/Bibliography/Casualties use hyphen; Maps/Equipment/Logistics/Dates/Places/Groups use underscore | Legacy; both resolve correctly |
 | `mentions` vs `event_mentions` | Bibliography uses `mentions`; most others use `event_mentions` | Legacy convention |
 | `event_context` vs `event_mentions` | Casualties use `event_context` object; others use `event_mentions` array | Casualties are single-event |
-| `DateMentionID` vs `MentionID` | Dates use `DateMentionID`; places/groups/equipment/logistics/bibliography use `MentionID` | Per-entity mention-ID naming |
 
 ---
 

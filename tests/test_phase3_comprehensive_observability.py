@@ -26,7 +26,7 @@ def test_validation_summary_and_systematic_observ(tmp_path, caplog):
         V.write_validation_stats(tmp_path)
     m = _msgs(caplog)
     assert "OBSERV validation.summary" in m and "block=20" in m
-    assert "OBSERV validation.systematic entity=bibliography" in m
+    assert "OBSERV validation.systematic status=warn entity=bibliography" in m
     assert "keyword=additionalProperties" in m
     V.reset_stats()
 
@@ -57,8 +57,10 @@ def test_groups_summary_and_anomaly(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         G.enrich_all_groups(tmp_path, object(), max_workers=1)
     m = _msgs(caplog)
-    assert "OBSERV groups.summary total=2 needed=2 enriched=0" in m
-    assert "OBSERV groups.anomaly 0-of-2" in m
+    assert "OBSERV groups.summary status=" in m and "total=2 needed=2 enriched=0" in m
+    assert (
+        "OBSERV groups.anomaly status=error kind=zero_enriched needed=2 enriched=0" in m
+    )
 
 
 def test_groups_no_anomaly_on_already_enriched_rerun(tmp_path, monkeypatch, caplog):
@@ -94,8 +96,10 @@ def test_places_summary_and_anomaly(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         P.enrich_all_places(tmp_path, object(), max_workers=1)
     m = _msgs(caplog)
-    assert "OBSERV places.summary total=1 needed=1 enriched=0" in m
-    assert "OBSERV places.anomaly 0-of-1" in m
+    assert "OBSERV places.summary status=" in m and "total=1 needed=1 enriched=0" in m
+    assert (
+        "OBSERV places.anomaly status=error kind=zero_enriched needed=1 enriched=0" in m
+    )
 
 
 def test_places_no_anomaly_on_already_enriched_rerun(tmp_path, monkeypatch, caplog):
@@ -129,7 +133,10 @@ def test_openserp_summary_and_breaker_anomaly(tmp_path, caplog):
         O.write_metrics(tmp_path)
     m = _msgs(caplog)
     assert "OBSERV openserp.summary" in m and "searched=3" in m
-    assert "OBSERV openserp.anomaly circuit_breaker_opened=1" in m
+    assert (
+        "OBSERV openserp.anomaly status=error kind=circuit_breaker_opened circuit_breaker_opened=1"
+        in m
+    )
     O.reset_metrics()
 
 
@@ -141,7 +148,10 @@ def test_openserp_zero_enriched_anomaly(tmp_path, caplog):
     with caplog.at_level(logging.INFO):
         O.write_metrics(tmp_path)
     m = _msgs(caplog)
-    assert "OBSERV openserp.anomaly 0-of-4 entities enriched" in m
+    assert (
+        "OBSERV openserp.anomaly status=error kind=zero_enriched searched=4 enriched=0"
+        in m
+    )
     O.reset_metrics()
 
 
@@ -184,10 +194,12 @@ def test_bibliography_resolve_summary_and_anomaly(caplog):
             _bib_stats(not_found=5, not_citation=1, queued=5), 6, []
         )
     m = _msgs(caplog)
-    assert "OBSERV bibliography.resolve_summary in=6" in m
+    assert "OBSERV bibliography.resolve_summary" in m and "in_=6" in m
+    # 6 - 1 not_citation = 5 resolvable; an error alert (escalated) that says what to do
     assert (
-        "OBSERV bibliography.resolve_anomaly 0-of-5" in m
-    )  # 6 - 1 not_citation = 5 resolvable
+        "OBSERV bibliography.resolve_anomaly status=error reason=zero_resolved tried=5"
+        in m
+    )
 
 
 def test_bibliography_all_not_citation_no_anomaly(caplog):
@@ -197,7 +209,7 @@ def test_bibliography_all_not_citation_no_anomaly(caplog):
     with caplog.at_level(logging.INFO):
         B._log_bib_resolution_summary(_bib_stats(not_citation=4), 4, [])
     m = _msgs(caplog)
-    assert "OBSERV bibliography.resolve_summary in=4" in m
+    assert "OBSERV bibliography.resolve_summary" in m and "in_=4" in m
     assert "resolve_anomaly" not in m
 
 
@@ -207,7 +219,10 @@ def test_bibliography_errors_anomaly(caplog):
     with caplog.at_level(logging.INFO):
         B._log_bib_resolution_summary(_bib_stats(resolved=3, errors=2), 5, [])
     m = _msgs(caplog)
-    assert "OBSERV bibliography.resolve_anomaly errors=2 of in=5" in m
+    assert (
+        "OBSERV bibliography.resolve_anomaly status=error reason=errors errors=2 processed=5"
+        in m
+    )
 
 
 def test_bibliography_resolve_no_anomaly_when_resolved(caplog):
@@ -220,5 +235,5 @@ def test_bibliography_resolve_no_anomaly_when_resolved(caplog):
             [],
         )
     m = _msgs(caplog)
-    assert "OBSERV bibliography.resolve_summary in=6" in m
+    assert "OBSERV bibliography.resolve_summary" in m and "in_=6" in m
     assert "resolve_anomaly" not in m

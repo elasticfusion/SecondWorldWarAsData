@@ -31,7 +31,7 @@ def test_one_failure_does_not_abort(caplog):
     with caplog.at_level(logging.WARNING):
         n = _run([lambda: True, boom, lambda: True])
     assert n == 2  # the 2 successes still counted despite the raise
-    assert "Failed to enrich widget" in caplog.text
+    assert "enrichment.item_failed" in caplog.text
 
 
 def test_both_collectors_delegate(monkeypatch):

@@ -1,0 +1,300 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "Chapter": {
+      "type": [
+        "object",
+        "string",
+        "null"
+      ]
+    },
+    "Event": {
+      "properties": {
+        "EventID": {
+          "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+          "type": "string"
+        },
+        "Event_Name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "SourceSectionID": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "Sub-events": {
+          "items": {
+            "properties": {
+              "Endnote_References": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "Footnote_References": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "SourceSectionID": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "Sub-eventID": {
+                "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+                "type": "string"
+              },
+              "Sub-event_fulltext": {
+                "type": [
+                  "string",
+                  "object",
+                  "null"
+                ]
+              },
+              "Sub-event_summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bibliography": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "casualties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "cited_sources": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "BibliographyID": {
+                      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "source_label": {
+                      "enum": [
+                        "primary",
+                        "secondary_cited",
+                        "secondary_uncited",
+                        "unsourced",
+                        "unlocatable",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "dates": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "equipment": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "groups": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "images": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "logistics": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "maps": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "narrative_notes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "people": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "peoplegroups": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "places": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "source_label": {
+                "enum": [
+                  "primary",
+                  "secondary_cited",
+                  "secondary_uncited",
+                  "unsourced",
+                  "unlocatable",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "weather": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "Sub-eventID"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "source_label": {
+          "additionalProperties": false,
+          "properties": {
+            "basis": {
+              "maxLength": 64,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "enum": [
+                "primary",
+                "secondary_cited",
+                "secondary_uncited",
+                "unsourced",
+                "unlocatable",
+                "secondary",
+                null
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "enum": [
+                "derived",
+                "manual",
+                null
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "EventID",
+        "Sub-events"
+      ],
+      "type": "object"
+    },
+    "_last_updated": {
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "type": "string"
+    },
+    "_schema_version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "Event"
+  ],
+  "title": "Events Output File",
+  "type": "object",
+  "version": "2.28"
+}

@@ -27,6 +27,7 @@ from src.ingestion.source_metadata import (
     SourceMetadata,
     compute_checksum,
 )
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -275,11 +276,15 @@ def _mismatch_for_zip_container(path: Path, declared: MediaType) -> "MediaMismat
     all verification errors are contained in :func:`_verify_zip_container`.
     """
     if not _sniff_is_zip(path):
-        logger.warning(
-            "OBSERV media.checked file=%s declared=%s sniffed=non-zip "
-            "verdict=mismatch action=reject_to_review",
-            path.name,
-            declared,
+        observe(
+            "media",
+            "checked",
+            status="warn",
+            file=path.name,
+            declared=declared,
+            sniffed="non-zip",
+            verdict="mismatch",
+            action="reject_to_review",
         )
         return MediaMismatch(
             is_mismatch=True,
@@ -290,11 +295,15 @@ def _mismatch_for_zip_container(path: Path, declared: MediaType) -> "MediaMismat
 
     is_mismatch, reason = _verify_zip_container(path, declared)
     if is_mismatch:
-        logger.warning(
-            "OBSERV media.checked file=%s declared=%s sniffed=zip "
-            "verdict=mismatch action=reject_to_review",
-            path.name,
-            declared,
+        observe(
+            "media",
+            "checked",
+            status="warn",
+            file=path.name,
+            declared=declared,
+            sniffed="zip",
+            verdict="mismatch",
+            action="reject_to_review",
         )
         return MediaMismatch(
             is_mismatch=True,
@@ -303,11 +312,15 @@ def _mismatch_for_zip_container(path: Path, declared: MediaType) -> "MediaMismat
             reason=reason,
         )
 
-    logger.info(
-        "OBSERV media.checked file=%s declared=%s sniffed=zip verdict=match "
-        "(container verified)",
-        path.name,
-        declared,
+    observe(
+        "media",
+        "checked",
+        status="ok",
+        file=path.name,
+        declared=declared,
+        sniffed="zip",
+        verdict="match",
+        note="container verified",
     )
     return MediaMismatch(is_mismatch=False, declared=declared, detected=declared)
 
@@ -331,12 +344,15 @@ def detect_media_mismatch(
     # against the sniffed bytes. Only a confident, contradictory sniff flags.
     declared = declared_ct or by_ext
     if sniffed and declared and sniffed != declared:
-        logger.warning(
-            "OBSERV media.checked file=%s declared=%s sniffed=%s verdict=mismatch "
-            "action=reject_to_review",
-            path.name,
-            declared,
-            sniffed,
+        observe(
+            "media",
+            "checked",
+            status="warn",
+            file=path.name,
+            declared=declared,
+            sniffed=sniffed,
+            verdict="mismatch",
+            action="reject_to_review",
         )
         return MediaMismatch(
             is_mismatch=True,
@@ -359,18 +375,25 @@ def detect_media_mismatch(
     # docx/epub whose signature isn't in _MAGIC_SIGNATURES) is a LOUD warning, not a silent
     # pass: the type-spoof gate is effectively blind for that file and an operator must know.
     if declared and not sniffed:
-        logger.warning(
-            "OBSERV media.checked file=%s declared=%s sniffed=none verdict=unsniffable "
-            "(spoof gate blind for this format)",
-            path.name,
-            declared,
+        observe(
+            "media",
+            "checked",
+            status="warn",
+            file=path.name,
+            declared=declared,
+            sniffed="none",
+            verdict="unsniffable",
+            note="spoof gate blind for this format: check the file by hand",
         )
     else:
-        logger.info(
-            "OBSERV media.checked file=%s declared=%s sniffed=%s verdict=match",
-            path.name,
-            declared,
-            sniffed,
+        observe(
+            "media",
+            "checked",
+            status="ok",
+            file=path.name,
+            declared=declared,
+            sniffed=sniffed,
+            verdict="match",
         )
     return MediaMismatch(is_mismatch=False, declared=declared, detected=sniffed)
 

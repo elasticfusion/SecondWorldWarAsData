@@ -7,12 +7,13 @@ from typing import Any, Dict, Optional
 import yaml
 
 
-def get_aws_region() -> str:
-    """Get AWS region from env var, config, or default. Single source of truth."""
-    return os.environ.get(
-        "AWS_REGION",
-        os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
-    )
+def get_aws_region(config: Optional[Dict[str, Any]] = None) -> str:
+    """The ONE AWS region rule: ``AWS_REGION`` env, else ``AWS_DEFAULT_REGION``, else the
+    config's ``aws.region`` (when the caller has a config dict), else ``us-east-1``."""
+    env = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    if env:
+        return env
+    return str(((config or {}).get("aws") or {}).get("region") or "us-east-1")
 
 
 def should_reprocess(entity_type: str) -> bool:
@@ -49,10 +50,13 @@ ENTITY_DIRS = frozenset(
 )
 
 
+_CONFIG_PATH = Path(__file__).parent.parent.parent / "config.yaml"
+
+
 def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     """Load configuration from YAML file with validation."""
     if config_path is None:
-        config_path = Path(__file__).parent.parent.parent / "config.yaml"
+        config_path = _CONFIG_PATH
 
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
@@ -62,16 +66,51 @@ def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     return config
 
 
+def enable_aws_mode(
+    region: str,
+    bucket: str = "",
+    cache_table: str = "",
+    config_path: Optional[Path] = None,
+) -> None:
+    """Switch the container's config.yaml to AWS mode: the search cache, fetch provenance and
+    the other shared caches use the DynamoDB api-cache table (``cache_table``) instead of local
+    files that die with the container. Entity JSON stays on the filesystem backend (synced to
+    S3). Used by the phase entrypoint and by the SQS OpenSERP worker, which has no entrypoint.
+    """
+    path = config_path or _CONFIG_PATH
+    with open(path, "r", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    aws = config.setdefault("aws", {})
+    aws["enabled"] = True
+    aws["region"] = region
+    if bucket:
+        aws["s3_bucket"] = bucket
+    if cache_table:
+        aws["cache_table"] = cache_table
+    config.setdefault("storage", {})["entity_backend"] = "filesystem"
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.dump(config, f, default_flow_style=False)
+    os.chmod(tmp, os.stat(path).st_mode)
+    os.replace(tmp, path)  # never a half-written config
+
+
 def _apply_env_overrides(config: Dict[str, Any]) -> None:
     """Inject secrets from environment variables into the loaded config.
 
     Secrets must not live in the committed config file. When the matching env
     var is set it takes precedence, so ``config.yaml`` can hold an empty
-    placeholder. Currently: ``NARA_API_KEY`` -> ``api.nara_api_key``.
+    placeholder. Currently: ``NARA_API_KEY`` -> ``api.nara_api_key``, ``NOAA_API_KEY`` ->
+    ``api.noaa_api_token``. On AWS the task entrypoint loads both from Secrets Manager into the
+    environment; locally they come from ``.env`` (exported into the shell).
     """
-    nara_key = os.environ.get("NARA_API_KEY")
-    if nara_key:
-        config.setdefault("api", {})["nara_api_key"] = nara_key
+    for env_var, field in (
+        ("NARA_API_KEY", "nara_api_key"),
+        ("NOAA_API_KEY", "noaa_api_token"),
+    ):
+        value = os.environ.get(env_var)
+        if value:
+            config.setdefault("api", {})[field] = value
 
 
 def _validate_config(config: Dict[str, Any], path: Path) -> None:

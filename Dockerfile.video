@@ -27,6 +27,8 @@ COPY --from=builder /deps /usr/local/lib/python3.12/site-packages/
 COPY src/ src/
 COPY prompts/ prompts/
 COPY config.yaml .
+# the copyright term table (copyright_calculator via book_metadata)
+COPY config/copyright_jurisdictions.yaml config/
 COPY phase0_video.py .
 
 RUN chown -R pipeline:pipeline /app

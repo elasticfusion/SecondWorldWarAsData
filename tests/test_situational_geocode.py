@@ -1,5 +1,6 @@
 """Tests for situational-place geocoding (Grokipedia-first context; no network)."""
 
+from tests.geocode_fakes import ExtractJsonFromText
 from src.enrichment.places_grok_geocode import GeocodeResult
 from src.enrichment.situational_geocode import (
     encyclopedia_context,
@@ -123,7 +124,7 @@ def test_encyclopedia_none_when_both_miss(monkeypatch) -> None:
     assert source == "none"
 
 
-class _FakeGrok:
+class _FakeGrok(ExtractJsonFromText):
     def __init__(self, reply: GeocodeResult):
         self._reply = reply
 

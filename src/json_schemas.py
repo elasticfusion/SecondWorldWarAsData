@@ -1,6 +1,24 @@
 """JSON schemas for validation."""
 
-from src.schemas import SCHEMA_VERSION, ULID_PATTERN
+import copy
+from typing import Any, Dict, Iterable, cast
+
+from src.schemas import SCHEMA_VERSION, ULID_PATTERN, is_ulid, ulid_field
+from src.schemas.bibliography_output import BIBLIOGRAPHY_OUTPUT_SCHEMA
+from src.schemas.casualties_output import CASUALTIES_OUTPUT_SCHEMA
+from src.schemas.groups_output import GROUPS_OUTPUT_SCHEMA
+from src.utils.observe import observe_warn_counted
+
+# Enums shared with the output schemas (one source of truth, never a copy): the item schemas only
+# ever re-use what the output schema accepts, so they cannot drift from it.
+_CASUALTY_OUT: Dict[str, Any] = cast(Dict[str, Any], CASUALTIES_OUTPUT_SCHEMA)[
+    "properties"
+]
+_BIB_OUT: Dict[str, Any] = cast(Dict[str, Any], BIBLIOGRAPHY_OUTPUT_SCHEMA)[
+    "properties"
+]
+_GROUPS_OUT: Dict[str, Any] = cast(Dict[str, Any], GROUPS_OUTPUT_SCHEMA)["properties"]
+AVAILABILITY_VALUES = [v for v in _BIB_OUT["availability"]["enum"] if v is not None]
 
 # Event schema
 EVENT_SCHEMA = {
@@ -35,185 +53,6 @@ EVENT_SCHEMA = {
                             "Sub-event_fulltext": {"type": "object"},
                             "Endnote_References": {"type": "array"},
                             "Footnote_References": {"type": "array"},
-                        },
-                    },
-                },
-            },
-        },
-    },
-}
-
-# Date schema
-DATE_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "version": SCHEMA_VERSION,
-    "type": "object",
-    "additionalProperties": False,
-    "patternProperties": {"^_": {}},
-    "required": [
-        "Event_Name",
-        "EventID",
-        "Sub-event_Name",
-        "Sub-eventID",
-        "Date_Mentions",
-    ],
-    "properties": {
-        "Event_Name": {"type": "string"},
-        "EventID": {"type": "string", "pattern": ULID_PATTERN},
-        "Sub-event_Name": {"type": "string"},
-        "Sub-eventID": {"type": "string", "pattern": ULID_PATTERN},
-        "Date_Mentions": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": [
-                    "DateMentionID",
-                    "date_start",
-                    "original_text",
-                ],
-                "properties": {
-                    "DateMentionID": {
-                        "type": "string",
-                        "pattern": ULID_PATTERN,
-                    },
-                    "date_start": {"type": "string"},
-                    "date_end": {"type": ["string", "null"]},
-                    "time_start": {"type": ["string", "null"]},
-                    "time_end": {"type": ["string", "null"]},
-                    "time_precision": {
-                        "type": ["string", "null"],
-                        "enum": ["exact", "approximate", None],
-                    },
-                    "date_precision": {
-                        "type": ["string", "null"],
-                        "enum": [
-                            "exact",
-                            "early",
-                            "mid",
-                            "late",
-                            "spring",
-                            "summer",
-                            "fall",
-                            "winter",
-                            None,
-                        ],
-                    },
-                    "time_source": {
-                        "type": ["string", "null"],
-                        "enum": [
-                            "German",
-                            "Allied",
-                            "Zulu",
-                            "GMT",
-                            "CET",
-                            "Local",
-                            None,
-                        ],
-                    },
-                    "original_text": {"type": "string"},
-                },
-            },
-        },
-    },
-}
-
-# Place schema
-PLACE_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "version": SCHEMA_VERSION,
-    "type": "object",
-    "additionalProperties": False,
-    "patternProperties": {"^_": {}},
-    "required": [
-        "Event_Name",
-        "EventID",
-        "Sub-event_Name",
-        "Sub-eventID",
-        "Place_Mentions",
-    ],
-    "properties": {
-        "Event_Name": {"type": "string"},
-        "EventID": {"type": "string", "pattern": ULID_PATTERN},
-        "Sub-event_Name": {"type": "string"},
-        "Sub-eventID": {"type": "string", "pattern": ULID_PATTERN},
-        "Place_Mentions": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": [
-                    "PlaceMentionID",
-                    "current_name",
-                    "source_language",
-                    "geography_type",
-                    "original_text",
-                ],
-                "properties": {
-                    "PlaceMentionID": {
-                        "type": "string",
-                        "pattern": ULID_PATTERN,
-                    },
-                    "current_name": {"type": "string"},
-                    "historical_name": {"type": ["string", "null"]},
-                    "source_language": {"type": "string"},
-                    "latitude": {"type": ["number", "null"]},
-                    "longitude": {"type": ["number", "null"]},
-                    "bounding_box": {
-                        "type": ["object", "null"],
-                        "properties": {
-                            "north": {"type": "number"},
-                            "south": {"type": "number"},
-                            "east": {"type": "number"},
-                            "west": {"type": "number"},
-                        },
-                    },
-                    "geography_type": {
-                        "type": "string",
-                        "enum": [
-                            "country",
-                            "state",
-                            "province",
-                            "city",
-                            "town",
-                            "village",
-                            "military_theater",
-                            "military_base",
-                            "fortification",
-                            "region",
-                            "peninsula",
-                            "island",
-                            "archipelago",
-                            "mountain",
-                            "mountain_range",
-                            "valley",
-                            "plain",
-                            "sea",
-                            "ocean",
-                            "river",
-                            "lake",
-                            "channel",
-                        ],
-                    },
-                    "precision": {
-                        "type": ["string", "null"],
-                        "enum": ["exact", "approximate", "region_center", None],
-                    },
-                    "confidence": {"type": ["number", "null"]},
-                    "date_context": {"type": ["string", "null"]},
-                    "original_text": {"type": "string"},
-                    "route": {
-                        "type": ["array", "null"],
-                        "items": {
-                            "type": "object",
-                            "required": ["sequence", "current_name", "geography_type"],
-                            "properties": {
-                                "sequence": {"type": "integer"},
-                                "current_name": {"type": "string"},
-                                "historical_name": {"type": ["string", "null"]},
-                                "latitude": {"type": ["number", "null"]},
-                                "longitude": {"type": ["number", "null"]},
-                                "bounding_box": {"type": ["object", "null"]},
-                                "geography_type": {"type": "string"},
-                            },
                         },
                     },
                 },
@@ -320,7 +159,7 @@ SUPPLEMENTAL_SCHEMA = {
                     },
                     "availability": {
                         "type": "string",
-                        "enum": ["online", "offline", "archive", "unknown"],
+                        "enum": list(AVAILABILITY_VALUES),
                     },
                     "resource_urls": {"type": "array", "items": {"type": "string"}},
                     "archive_reference_number": {"type": ["string", "null"]},
@@ -329,212 +168,6 @@ SUPPLEMENTAL_SCHEMA = {
                     "url_validation_date": {"type": ["string", "null"]},
                     "license": {"type": ["string", "null"]},
                     "license_notes": {"type": ["string", "null"]},
-                },
-            },
-        },
-    },
-}
-
-# People schema
-PEOPLE_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "version": SCHEMA_VERSION,
-    "type": "object",
-    "additionalProperties": False,
-    "patternProperties": {"^_": {}},
-    "required": ["people"],
-    "properties": {
-        "people": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["PersonID", "name"],
-                "properties": {
-                    "PersonID": {
-                        "type": "string",
-                        "pattern": ULID_PATTERN,
-                    },
-                    "name": {"type": "string"},
-                    "birth_date": {"type": ["string", "null"]},
-                    "death_date": {"type": ["string", "null"]},
-                },
-            },
-        },
-    },
-}
-
-# People Groups schema
-PEOPLE_GROUPS_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "version": SCHEMA_VERSION,
-    "type": "object",
-    "additionalProperties": False,
-    "patternProperties": {"^_": {}},
-    "required": ["groups"],
-    "properties": {
-        "groups": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["GroupID", "name"],
-                "properties": {
-                    "GroupID": {
-                        "type": "string",
-                        "pattern": ULID_PATTERN,
-                    },
-                    "name": {"type": "string"},
-                },
-            },
-        },
-    },
-}
-
-# Equipment schema
-EQUIPMENT_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "version": SCHEMA_VERSION,
-    "type": "object",
-    "additionalProperties": False,
-    "patternProperties": {"^_": {}},
-    "required": ["equipment"],
-    "properties": {
-        "equipment": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["EquipmentID", "name"],
-                "properties": {
-                    "EquipmentID": {
-                        "type": "string",
-                        "pattern": ULID_PATTERN,
-                    },
-                    "name": {"type": "string"},
-                },
-            },
-        },
-    },
-}
-
-# Map schema
-MAP_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "version": SCHEMA_VERSION,
-    "type": "object",
-    "additionalProperties": False,
-    "patternProperties": {"^_": {}},
-    "required": [
-        "MapID",
-        "map_title",
-        "source_book",
-        "source_author",
-        "EventID",
-        "Sub_eventID",
-        "local_path",
-        "extracted_date",
-    ],
-    "properties": {
-        "MapID": {"type": "string", "pattern": ULID_PATTERN},
-        "map_title": {"type": "string", "minLength": 1},
-        "source_book": {"type": "string", "minLength": 1},
-        "source_author": {"type": "string", "minLength": 1},
-        "source_series": {"type": ["string", "null"]},
-        "page_number": {"type": ["integer", "null"]},
-        "figure_number": {"type": ["string", "null"]},
-        "EventID": {"type": "string", "pattern": ULID_PATTERN},
-        "Event_Name": {"type": ["string", "null"]},
-        "Sub_eventID": {"type": "string", "pattern": ULID_PATTERN},
-        "Sub_event_Name": {"type": ["string", "null"]},
-        "place_name": {"type": ["string", "null"]},
-        "PlaceMentionID": {"type": ["string", "null"]},
-        "date": {"type": ["string", "null"]},
-        "DateMentionID": {"type": ["string", "null"]},
-        "local_path": {"type": "string"},
-        "local_image_path": {"type": ["string", "null"]},
-        "source_url": {"type": ["string", "null"]},
-        "file_format": {
-            "type": ["string", "null"],
-            "enum": ["jpg", "png", "tif", "pdf", None],
-        },
-        "map_type": {
-            "type": ["string", "null"],
-            "enum": ["tactical", "strategic", "political", "terrain", "other", None],
-        },
-        "description": {"type": ["string", "null"]},
-        "extracted_date": {"type": "string"},
-    },
-}
-
-# Casualties schema
-CASUALTIES_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "version": SCHEMA_VERSION,
-    "type": "object",
-    "additionalProperties": False,
-    "patternProperties": {"^_": {}},
-    "required": ["casualties"],
-    "properties": {
-        "casualties": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": [
-                    "CasualtyID",
-                    "type",
-                    "description",
-                    "event_context",
-                    "source",
-                ],
-                "properties": {
-                    "CasualtyID": {
-                        "type": "string",
-                        "pattern": ULID_PATTERN,
-                    },
-                    "type": {
-                        "type": "string",
-                        "enum": ["wounded", "killed", "casualties", "pow", "missing"],
-                    },
-                    "description": {"type": "string"},
-                    "side": {
-                        "type": ["string", "null"],
-                        "enum": [
-                            "allied",
-                            "axis",
-                            "civilian",
-                            "unknown",
-                            None,
-                        ],
-                    },
-                    "count": {
-                        "type": ["object", "null"],
-                    },
-                    "date": {
-                        "type": ["object", "null"],
-                        "properties": {
-                            "DateID": {"type": ["string", "null"]},
-                            "date_string": {"type": ["string", "null"]},
-                            "precision": {"type": ["string", "null"]},
-                        },
-                    },
-                    "event_context": {
-                        "type": "object",
-                        "required": ["EventID"],
-                        "properties": {
-                            "EventID": {"type": "string"},
-                            "Sub-eventID": {"type": ["string", "null"]},
-                        },
-                    },
-                    "source": {
-                        "type": "object",
-                        "required": ["book", "chapter"],
-                        "properties": {
-                            "book": {"type": "string"},
-                            "chapter": {"type": "string"},
-                            "paragraph_number": {"type": ["integer", "null"]},
-                        },
-                    },
-                    "impacted_organizations": {"type": ["array", "null"]},
-                    "impacted_people": {"type": ["array", "null"]},
-                    "impacted_places": {"type": ["array", "null"]},
                 },
             },
         },
@@ -575,39 +208,23 @@ CASUALTY_ITEM_SCHEMA = {
         },
         # cause classifies HOW (combat vs weather_exposure/disease/accident). The model emits
         # it per prompts/casualties.yaml; omitting it from properties dropped the whole item.
-        "cause": {
-            "type": ["string", "null"],
-            "enum": [
-                "combat",
-                "weather_exposure",
-                "disease",
-                "accident",
-                "other",
-                None,
-            ],
-        },
+        "cause": copy.deepcopy(_CASUALTY_OUT["cause"]),
         "description": {"type": "string"},
         # original_text is the provenance anchor (mandatory in the prompt) — it MUST be an
         # accepted property or every sourced casualty item is rejected (the 0-on-684 bug).
         "original_text": {"type": ["string", "null"]},
-        "side": {
-            "type": "string",
-            "enum": ["allied", "axis", "civilian", "neutral", "unknown"],
-        },
+        "side": copy.deepcopy(_CASUALTY_OUT["side"]),
         "nationality": {"type": ["string", "null"]},
         "count": {"type": ["object", "integer", "number", "null"]},
         # qualitative magnitude / comparative flag (schema 2.27): a casualty fact is valid
         # without an absolute count ("heavy casualties").
-        "magnitude": {
-            "type": ["string", "null"],
-            "enum": ["none", "light", "moderate", "heavy", "severe", None],
-        },
+        "magnitude": copy.deepcopy(_CASUALTY_OUT["magnitude"]),
         "is_comparative": {"type": ["boolean", "null"]},
         "date_string": {"type": ["string", "null"]},
         "date": {"type": ["object", "string", "null"]},
-        "PersonID": {"type": ["string", "null"]},
-        "PlaceID": {"type": ["string", "null"]},
-        "DateID": {"type": ["string", "null"]},
+        "PersonID": ulid_field(nullable=True),
+        "PlaceID": ulid_field(nullable=True),
+        "DateID": ulid_field(nullable=True),
         "source": {"type": ["object", "string", "null"]},
         "event_context": {"type": ["object", "null"]},
         "impacted_organizations": {"type": "array"},
@@ -624,13 +241,13 @@ PEOPLE_GROUP_ITEM_SCHEMA = {
     "patternProperties": {"^_": {}},
     "required": ["group_name"],
     "properties": {
-        "GroupID": {"type": "string"},
+        "GroupID": ulid_field(),
         "group_name": {"type": "string"},
         "group_type": {"type": ["string", "null"]},
         "nationality": {"type": ["string", "null"]},
         "country_of_origin": {"type": ["string", "null"]},
         "source_language": {"type": ["string", "null"]},
-        "military_hierarchy": {"type": ["string", "null"]},
+        "military_hierarchy": copy.deepcopy(_GROUPS_OUT["military_hierarchy"]),
         "alliance_membership": {"type": "array"},
         "description": {"type": ["string", "null"]},
         "parent_organization": {"type": ["string", "null"]},
@@ -641,3 +258,47 @@ PEOPLE_GROUP_ITEM_SCHEMA = {
         "event_mentions": {"type": "array"},
     },
 }
+
+
+ECHOED_ID_KEYS = ("PersonID", "PlaceID", "DateID", "GroupID")
+
+
+def null_invalid_echoed_ids(
+    item: Dict[str, Any], scope: str, keys: Iterable[str] = ECHOED_ID_KEYS
+) -> int:
+    """Clear echoed ids that are not a ULID (e.g. the prompt's literal "<COPY ...>" placeholder,
+    a name, "") BEFORE schema validation, so one bad echo neither drops the whole item (the item
+    schema now pattern-checks these ids) nor is stored as an id. A nullable id becomes None, a
+    non-nullable one (GroupID) is removed. Each clear is a counted, actionable warning. Returns
+    the number cleared. Never raises."""
+    cleared = 0
+    try:
+        for key in keys:
+            if key not in item:
+                continue
+            value = item[key]
+            if value is None or is_ulid(value):
+                continue
+            if isinstance(value, str) and value.isascii() and is_ulid(value.upper()):
+                item[key] = (
+                    value.upper()
+                )  # a pure case slip of a real id: restore quietly
+                continue
+            observe_warn_counted(
+                scope,
+                "echoed_id_invalid",
+                key=(key,),
+                note=f"the model echoed a non-ULID {key}; it was cleared (the item is kept "
+                "and the link left unresolved). If frequent, check the prompt's entity list "
+                "for that entity type",
+                field=key,
+                value=str(value)[:40],
+            )
+            if key == "GroupID":
+                del item[key]
+            else:
+                item[key] = None
+            cleared += 1
+    except Exception:  # noqa: BLE001 - sanitising must never break extraction
+        return cleared
+    return cleared

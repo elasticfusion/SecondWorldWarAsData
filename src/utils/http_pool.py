@@ -1,15 +1,22 @@
 """HTTP connection pooling for improved performance."""
 
+import threading
+from typing import Dict, Optional
+
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-# Global sessions with connection pooling. Two variants share one configuration and differ only
-# in whether the transport retries rate limits (429/503) itself (see get_session).
-_session = None
-_session_no_rate_retry = None
+# The shared sessions with connection pooling, keyed by ``retry_rate_limited``. The two variants
+# share one configuration and differ only in whether the transport retries rate limits (429/503)
+# itself (see get_session). Built once, under a lock (two threads must not build two pools).
+_sessions: Dict[bool, requests.Session] = {}
+_sessions_lock = threading.Lock()
 
-_RETRY_METHODS = ["HEAD", "GET", "POST", "PUT", "DELETE", "OPTIONS", "TRACE"]
+# Idempotent methods only. POST is never retried by the transport: a POST can be a BILLED call
+# (every Grok request), and urllib3 would repeat it up to 3 times inside each of the caller's own
+# retries (5 x 4 = 20 paid requests for one ask). A POST's caller owns its retry policy.
+_RETRY_METHODS = ["HEAD", "GET", "PUT", "DELETE", "OPTIONS", "TRACE"]
 
 
 class _CallerHandlesRateLimitRetry(Retry):
@@ -22,26 +29,35 @@ class _CallerHandlesRateLimitRetry(Retry):
     RETRY_AFTER_STATUS_CODES = frozenset({413})
 
 
+MAX_RETRY_AFTER_S = 60.0  # a server's Retry-After is honoured up to this (TODO G2)
+
+
+class _CappedRetry(Retry):
+    """The rate-limit-aware Retry, with a server's Retry-After capped at ``MAX_RETRY_AFTER_S``:
+    urllib3 sleeps it as given (``Retry-After: 3600`` x 3 held a thread for 3 hours)."""
+
+    def get_retry_after(self, response):  # type: ignore[override]
+        after = super().get_retry_after(response)
+        return None if after is None else min(float(after), MAX_RETRY_AFTER_S)
+
+
 def _build_session(retry_rate_limited: bool) -> requests.Session:
     session = requests.Session()
     # Retries are POLITE: exponential backoff AND honor the server's Retry-After header
     # (respect_retry_after_header).
     statuses = [429, 500, 502, 503, 504] if retry_rate_limited else [500, 502, 504]
-    retry_kwargs = dict(
+    retry_cls = _CappedRetry if retry_rate_limited else _CallerHandlesRateLimitRetry
+    # urllib3 2.x (pinned, requirements.txt): the old ``method_whitelist`` spelling is gone
+    retry_strategy = retry_cls(
         total=3,
         backoff_factor=1,
         status_forcelist=statuses,
+        allowed_methods=_RETRY_METHODS,
         # The rate-limit-aware variant must never sleep a server-supplied Retry-After itself
         # (urllib3 sleeps it uncapped for ANY retried status, e.g. a 502 with Retry-After: 120
         # would cost 360 s); its 5xx retries use the exponential backoff only.
         respect_retry_after_header=retry_rate_limited,
     )
-    # allowed_methods was called method_whitelist in older urllib3
-    retry_cls = Retry if retry_rate_limited else _CallerHandlesRateLimitRetry
-    try:
-        retry_strategy = retry_cls(allowed_methods=_RETRY_METHODS, **retry_kwargs)  # type: ignore[arg-type]
-    except TypeError:
-        retry_strategy = retry_cls(method_whitelist=_RETRY_METHODS, **retry_kwargs)  # type: ignore[call-arg, arg-type]
 
     adapter = HTTPAdapter(
         pool_connections=10,  # Number of connection pools
@@ -68,25 +84,19 @@ def get_session(retry_rate_limited: bool = True) -> requests.Session:
     Returns:
         Configured requests.Session with connection pooling
     """
-    global _session, _session_no_rate_retry
-
-    if retry_rate_limited:
-        if _session is None:
-            _session = _build_session(retry_rate_limited=True)
-        return _session
-    if _session_no_rate_retry is None:
-        _session_no_rate_retry = _build_session(retry_rate_limited=False)
-    return _session_no_rate_retry
+    key = bool(retry_rate_limited)
+    with _sessions_lock:
+        if key not in _sessions:
+            _sessions[key] = _build_session(retry_rate_limited=key)
+        return _sessions[key]
 
 
-def close_session():
-    """Close the global sessions and cleanup connections."""
-    global _session, _session_no_rate_retry
-    for sess in (_session, _session_no_rate_retry):
-        if sess is not None:
+def close_session() -> None:
+    """Close the shared sessions and clean up their connections."""
+    with _sessions_lock:
+        for sess in _sessions.values():
             sess.close()
-    _session = None
-    _session_no_rate_retry = None
+        _sessions.clear()
 
 
 # Full browser header profile. Testing (2026-10-02) showed many WAF-fronted public
@@ -94,11 +104,14 @@ def close_session():
 # HTTP client ONLY when it sends a complete browser-like header set — bare UA+Accept
 # gets 403/challenge. These are the headers a real Chrome sends; use them for polite
 # direct fetches of such sources (NOT for defeating a JS-interstitial challenge).
+# The ONE browser User-Agent, for non-Wikimedia hosts that refuse a non-browser client (Wikimedia
+# requires a descriptive UA instead: src/utils/wikimedia_client.USER_AGENT).
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": BROWSER_USER_AGENT,
     "Accept": (
         "text/html,application/xhtml+xml,application/xml;q=0.9,"
         "image/avif,image/webp,*/*;q=0.8"
@@ -115,7 +128,7 @@ BROWSER_HEADERS = {
 }
 
 
-def browser_headers(extra: dict = None) -> dict:
+def browser_headers(extra: Optional[dict] = None) -> dict:
     """Return the full browser header profile (optionally merged with ``extra``).
 
     Use for polite direct fetches of WAF-fronted public sources that reject bare

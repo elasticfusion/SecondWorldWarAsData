@@ -3,7 +3,6 @@ EquipmentID are redirected to the survivor (no dangling refs) — same as people
 """
 
 import json
-from pathlib import Path
 
 from src.dedup.merge import update_event_refs
 
@@ -14,10 +13,10 @@ def test_equipment_ref_redirect_in_event_files(tmp_path):
         json.dumps(
             {
                 "Event": {
-                    "EventID": "01EV",
+                    "EventID": "01HX7YZABCDEFGHJKMNPQRSTV3",
                     "Sub-events": [
                         {
-                            "Sub-eventID": "01SE",
+                            "Sub-eventID": "01HX7YZABCDEFGHJKMNPQRSTV4",
                             "equipment": [
                                 "01LOSER0000000000000000000",
                                 "01OTHER000000000000000000",

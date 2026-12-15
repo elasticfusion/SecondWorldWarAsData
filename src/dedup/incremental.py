@@ -1,7 +1,6 @@
 """Incremental dedup support — track last run time, identify new files."""
 
 import logging
-import os
 import time
 from pathlib import Path
 from typing import Optional, Set
@@ -24,39 +23,58 @@ _NON_RECORD_STEMS = {
 }
 
 
+def _dedup_run_table():
+    """The cache table that holds the ``dedup_run#`` rows in AWS mode, else None (a local run has
+    no marker: every record counts as new)."""
+    from src.utils.aws_clients import cache_table_or_none
+
+    return cache_table_or_none()
+
+
+def _observe_dedup_run_failure(event: str, entity_type: str, e: Exception) -> None:
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "dedup",
+        event,
+        key=(entity_type, type(e).__name__),
+        entity_type=entity_type,
+        error=type(e).__name__,
+        note="the last-dedup-run marker could not be read/written, so the incremental dedup "
+        "treats the run as the first and compares every record again (costly but not wrong); "
+        "check the cache table name and the task's DynamoDB permissions",
+    )
+
+
 def get_last_dedup_run(entity_type: str) -> Optional[float]:
     """Get the timestamp of the last dedup run for this entity type from DynamoDB."""
     try:
-        import boto3
-
-        table_name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
-        region = os.environ.get("AWS_REGION", "us-east-1")
-        table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+        table = _dedup_run_table()
+        if table is None:
+            return None
         resp = table.get_item(Key={"cache_key": f"dedup_run#{entity_type}"})
         item = resp.get("Item")
         if item:
             return float(item.get("timestamp", 0))
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - observed; None means "never ran"
+        _observe_dedup_run_failure("last_run_read_failed", entity_type, e)
     return None
 
 
 def set_last_dedup_run(entity_type: str) -> None:
     """Record the current timestamp as the last dedup run for this entity type."""
     try:
-        import boto3
-
-        table_name = os.environ.get("CACHE_TABLE", "dev-wwii-api-cache")
-        region = os.environ.get("AWS_REGION", "us-east-1")
-        table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+        table = _dedup_run_table()
+        if table is None:
+            return
         table.put_item(
             Item={
                 "cache_key": f"dedup_run#{entity_type}",
                 "timestamp": int(time.time()),
             }
         )
-    except Exception as e:
-        logger.debug("Failed to set last dedup run: %s", e)
+    except Exception as e:  # noqa: BLE001 - observed
+        _observe_dedup_run_failure("last_run_write_failed", entity_type, e)
 
 
 def get_new_files(entity_dir: Path, since: Optional[float]) -> Set[str]:

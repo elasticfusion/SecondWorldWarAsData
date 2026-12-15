@@ -127,3 +127,107 @@ def test_people_academic_references_deduped(monkeypatch):
     }
     dedup_entity(data, "people")
     assert len(data["academic_references"]) == 1
+
+
+def test_repeat_dedup_is_byte_identical(monkeypatch):
+    import copy
+    import json
+
+    data = {"images": [{"url": "https://ex.com/p.jpg", "checked_at": "2020-01-01"}]}
+    dedup_entity(data, "people")
+    first = copy.deepcopy(data)
+    assert first["images"][0]["checked_at"] == "2020-01-01"  # no false "verified today"
+    assert first["images"][0]["history"] == [{"checked_at": "2020-01-01"}]
+    dedup_entity(data, "people")
+    assert json.dumps(data, sort_keys=True) == json.dumps(first, sort_keys=True)
+
+
+def test_stray_observed_now_is_stripped_and_never_forges_a_stamp():
+    data = {
+        "images": [
+            {
+                "url": "https://ex.com/p.jpg",
+                "checked_at": "2020-01-01",
+                "history": [{"checked_at": "2020-01-01"}],
+                "_observed_now": True,
+            }
+        ]
+    }
+    dedup_entity(data, "people")
+    e = data["images"][0]
+    assert "_observed_now" not in e
+    assert e["checked_at"] == "2020-01-01" and len(e["history"]) == 1
+
+
+def test_stray_marker_stripped_on_fail_safe_path(monkeypatch):
+    import src.utils.result_dedup as rd
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(rd, "_dedup_list", boom)
+    data = {"images": [{"url": "https://ex.com/p.jpg", "_observed_now": True}]}
+    dedup_entity(data, "people")
+    assert data["images"] == [{"url": "https://ex.com/p.jpg"}]
+
+
+def test_future_or_malformed_checked_at_becomes_today():
+    import src.utils.result_dedup as rd
+
+    for bad in ("2999-01-01", "20200101", "2020-13-45", 5, "yesterday"):
+        data = {"images": [{"url": "https://ex.com/p.jpg", "checked_at": bad}]}
+        dedup_entity(data, "people")
+        e = data["images"][0]
+        assert e["checked_at"] == rd.utc_today_iso()
+        assert e["history"] == [{"checked_at": rd.utc_today_iso()}]
+
+
+def test_malformed_history_rows_dropped_with_counted_warning(monkeypatch):
+    import src.utils.result_dedup as rd
+
+    warns = []
+    monkeypatch.setattr(
+        rd, "observe_warn_counted", lambda scope, event, **kw: warns.append(event)
+    )
+    data = {
+        "images": [
+            {
+                "url": "https://ex.com/p.jpg",
+                "checked_at": "2020-01-01",
+                "history": [
+                    {"checked_at": "2020-01-01"},
+                    {"checked_at": "2999-01-01"},
+                    {"checked_at": "junk"},
+                    "str",
+                ],
+            }
+        ]
+    }
+    dedup_entity(data, "people")
+    assert data["images"][0]["history"] == [{"checked_at": "2020-01-01"}]
+    assert warns == ["history_row_dropped"]
+
+
+def test_all_history_rows_malformed_restamps_first_row():
+    import src.utils.result_dedup as rd
+
+    data = {
+        "images": [
+            {
+                "url": "https://ex.com/p.jpg",
+                "checked_at": "2020-01-01",
+                "history": ["x"],
+            }
+        ]
+    }
+    dedup_entity(data, "people")
+    assert data["images"][0]["history"] == [{"checked_at": "2020-01-01"}]
+    assert rd.utc_today_iso() >= "2020-01-01"
+
+
+def test_duplicate_merge_adds_at_most_one_row_per_day():
+    url = "https://ex.com/p.jpg"
+    data = {"images": [{"url": url}, {"url": url}, {"url": url + "?utm_source=x"}]}
+    dedup_entity(data, "people")
+    assert len(data["images"]) == 1
+    assert len(data["images"][0]["history"]) == 1

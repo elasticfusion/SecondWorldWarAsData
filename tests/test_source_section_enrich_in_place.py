@@ -134,7 +134,8 @@ def test_refused_save_is_an_error_not_a_silent_enriched(tmp_path, monkeypatch):
     import src.utils.observe as obs
 
     monkeypatch.setattr(obs, "observe_warn", lambda *a, **k: alerts.append(a[1]) or "")
-    monkeypatch.setattr(ss, "write_json_with_lock", lambda *a, **k: False)
+    # an existing record is saved under its file lock (locked_json): refuse that save
+    monkeypatch.setattr("src.utils.file_lock._guarded_save", lambda *a, **k: False)
     assert _enrich(out, book) == "error"
     assert alerts == ["save_refused"]
 

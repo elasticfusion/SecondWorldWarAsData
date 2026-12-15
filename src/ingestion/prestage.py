@@ -19,10 +19,11 @@ import hashlib
 import logging
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.ingestion import doc_lifecycle
 from src.ingestion.media_detection import detect_media_type
+from src.utils.observe import observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +78,16 @@ def route_file(path: Path) -> Tuple[str, str, str]:
 def _bomb_reject(archive_name: str, member: str, detail: str) -> None:
     """Emit the LOUD OBSERV bomb-rejection WARNING. Fail-safe: never raises."""
     try:
-        logger.warning(
-            "OBSERV prestage.bomb_rejected archive=%s member=%s %s "
-            "status=anomaly (decompression bomb — member skipped)",
-            archive_name,
-            member,
-            detail,
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "prestage",
+            "bomb_rejected",
+            key=(archive_name,),
+            archive=archive_name,
+            member=member,
+            detail=detail,
+            note="decompression bomb: member skipped; inspect or reject the upload",
         )
     except (
         Exception
@@ -246,18 +251,17 @@ def _observe_expansion(archive: Path, extracted: List[Path]) -> None:
             except OSError:
                 continue
         n = len(extracted)
-        base = "OBSERV prestage.expanded archive=%s members=%d bytes=%d" % (
-            archive.name,
-            n,
-            total,
-        )
+        fields: Dict[str, Any] = {"archive": archive.name, "members": n, "bytes": total}
         if total > _EXPAND_BYTES_WARN or n > _EXPAND_MEMBERS_WARN:
-            logger.warning(
-                base
-                + " status=anomaly (expansion exceeds cap — possible decompression bomb)"
+            observe_warn(
+                "prestage",
+                "expanded",
+                note="the expansion exceeds the size cap (possible decompression bomb); "
+                "check the archive before processing its members",
+                **fields,
             )
         else:
-            logger.info(base + " status=ok")
+            observe_info("prestage", "expanded", **fields)
     except (
         Exception
     ):  # noqa: BLE001 - observability never breaks expansion  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
@@ -364,15 +368,21 @@ def _observe_prestage_summary(summary: Dict[str, int]) -> None:
     try:
         skipped = summary.get("skip", 0)
         total = sum(summary.values())
-        line = "OBSERV prestage.summary total=%d routed=%s skipped=%d" % (
-            total,
-            {k: v for k, v in summary.items() if k != "skip"},
-            skipped,
-        )
+        fields: Dict[str, Any] = {
+            "total": total,
+            "routed": {k: v for k, v in summary.items() if k != "skip"},
+            "skipped": skipped,
+        }
         if skipped:
-            logger.warning(line + " status=anomaly (unsupported files -> needs-review)")
+            observe_warn(
+                "prestage",
+                "summary",
+                note="unsupported files were moved to needs-review/; convert them or delete "
+                "them by hand",
+                **fields,
+            )
         else:
-            logger.info(line + " status=ok")
+            observe_info("prestage", "summary", **fields)
     except (
         Exception
     ):  # noqa: BLE001 - observability never breaks prestage  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)

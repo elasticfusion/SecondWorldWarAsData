@@ -32,10 +32,12 @@ from __future__ import annotations
 import json
 import os
 import time
-
-from botocore.exceptions import ParamValidationError
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence
+
+from botocore.exceptions import ParamValidationError
+
+from src.utils.aws_clients import is_s3_not_found
 
 MANIFEST_NAME = ".chunks.json"
 MERGED_NAME = ".merged"
@@ -224,7 +226,7 @@ def read_manifest(s3: Any, bucket: str, book: str) -> Optional[Manifest]:
     try:
         raw = s3.get_object(Bucket=bucket, Key=manifest_key(book))["Body"].read()
     except Exception as e:  # noqa: BLE001 - only an absent manifest is "no manifest"
-        if _is_not_found(e):
+        if is_s3_not_found(e):
             return None
         raise
     return Manifest.from_json(raw)
@@ -238,7 +240,7 @@ def missing_chunks(s3: Any, bucket: str, book: str, manifest: Manifest) -> List[
         try:
             head = s3.head_object(Bucket=bucket, Key=chunk_markdown_key(book, chunk))
         except Exception as e:  # noqa: BLE001
-            if not _is_not_found(e):
+            if not is_s3_not_found(e):
                 raise
             missing.append(chunk)
             continue
@@ -300,7 +302,7 @@ def read_claim(s3: Any, bucket: str, book: str):
     try:
         obj = s3.get_object(Bucket=bucket, Key=merged_key(book))
     except Exception as e:  # noqa: BLE001
-        if _is_not_found(e):
+        if is_s3_not_found(e):
             return None, None
         raise
     raw = obj["Body"].read().decode("utf-8", "replace")
@@ -397,7 +399,3 @@ def release_merge(s3: Any, bucket: str, book: str, submission: str) -> bool:
 def _error_code(e: Exception) -> str:
     response = getattr(e, "response", None) or {}
     return str((response.get("Error") or {}).get("Code", ""))
-
-
-def _is_not_found(e: Exception) -> bool:
-    return _error_code(e) in ("404", "NoSuchKey", "NotFound")

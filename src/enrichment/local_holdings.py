@@ -16,6 +16,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from src.utils.observe import observe_warn_counted
+
 logger = logging.getLogger(__name__)
 
 # Source directories, split by processing state. A citation matching a PROCESSED
@@ -27,6 +29,26 @@ PROCESSED_SOURCE_DIRS = (
     Path("output/content"),
 )
 UNPROCESSED_SOURCE_DIRS = (Path("unprocesseddocs"),)
+# where a copy we hold lives (a local holding, a NARA visit scan under contentrepository/nara-scans)
+HELD_ROOTS = tuple(
+    f"{d.as_posix()}/" for d in (*PROCESSED_SOURCE_DIRS, *UNPROCESSED_SOURCE_DIRS)
+)
+_HELD_PATH = re.compile(r"[A-Za-z0-9._/ -]{1,300}")
+
+
+def is_held_path(text: object) -> bool:
+    """``text`` is the path of a copy we hold: under a holdings root, plain characters, no ``..``,
+    ``//`` or ``/./`` segment (a held copy beats every other source, D7: only a real one counts).
+    """
+    s = text if isinstance(text, str) else ""
+    return bool(
+        s.startswith(HELD_ROOTS)
+        and _HELD_PATH.fullmatch(s)
+        and ".." not in s
+        and "//" not in s
+        and "/./" not in s
+    )
+
 
 # MS-number series identifiers: "MS #B-405", "MS # A-105", "B-405", "M-502".
 _MS_ID = re.compile(r"\bMS\s*#?\s*([A-Z])\s*-?\s*(\d{2,4})\b", re.IGNORECASE)
@@ -52,15 +74,29 @@ def normalize_source_id(text: str) -> Optional[str]:
 def _index_dir(root: Path) -> Dict[str, str]:
     """Map canonical source-id -> file path for source docs under ``root``."""
     index: Dict[str, str] = {}
+    root = root.resolve()  # a relative root is anchored to the cwd of THIS run, once
     if not root.exists():
         return index
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
+    # sorted: the first file of a duplicate id wins, not whichever the filesystem lists first
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
         canon = normalize_source_id(path.stem)
         if canon and canon not in index:
             index[canon] = str(path)
     return index
+
+
+def _warn_if_roots_missing(roots: List[Path]) -> None:
+    """Alert when none of the holdings directories exist (a wrong cwd), else do nothing."""
+    if roots and not any(Path(r).exists() for r in roots):
+        observe_warn_counted(
+            "bib",
+            "local_holdings_roots_missing",
+            key=("roots_missing",),
+            note="none of the local holdings directories exist (cwd "
+            f"{Path.cwd()}); no citation can match a held document, so held sources are "
+            "searched online instead. Run from the project root or pass the directories",
+            roots=",".join(str(r) for r in roots)[:200],
+        )
 
 
 def build_holdings_index(
@@ -82,6 +118,7 @@ def build_holdings_index(
         else list(UNPROCESSED_SOURCE_DIRS)
     )
     index: Dict[str, Tuple[str, str]] = {}
+    _warn_if_roots_missing([*u_dirs, *p_dirs])
     # Unprocessed first, then processed overrides (processed wins).
     for root in u_dirs:
         for canon, path in _index_dir(root).items():

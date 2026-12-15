@@ -30,8 +30,14 @@ class URLExtractor:
 
         response = safe_get(url, timeout=self.timeout)
         if response is None:
-            logger.warning(
-                "OBSERV url_extractor.blocked ssrf_or_fetch_fail url=%s", str(url)[:120]
+            from src.utils.observe import observe_warn
+
+            observe_warn(
+                "url_extractor",
+                "blocked",
+                reason="ssrf_or_fetch_fail",
+                url=str(url)[:120],
+                note="the URL was refused or unreachable: check it, or fix the source",
             )
             raise ValueError(f"URL blocked or unreachable (SSRF-safe fetch): {url}")
         response.raise_for_status()

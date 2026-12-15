@@ -55,10 +55,11 @@ def test_oversize_url_image_is_loud_not_silently_dropped(caplog):
     )
 
 
-def test_truncation_is_loud(caplog):
-    import logging
+def test_truncation_is_loud():
+    from unittest.mock import patch
+
     from src import parser
 
-    with caplog.at_level(logging.WARNING, logger="src.parser"):
+    with patch.object(parser, "observe_warn_counted") as warn:
         parser.extract_images("x" * 600_000)
-    assert "OBSERV parser.text_truncated area=images" in caplog.text
+    assert warn.call_args.args[1] == "scan_hard_cut"

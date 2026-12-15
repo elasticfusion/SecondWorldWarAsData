@@ -14,7 +14,15 @@ content rewriter — it only re-formats already-present text into clean markdown
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional
+
+from src.utils.grok_models import (
+    GrokFundsExhausted,
+    GrokUnreachable,
+    clear_transient_stop,
+)
+
+from src.utils.observe import observe_info, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -31,18 +39,20 @@ def _observe_mdcorrect(changed: bool, status: str, *, reason: str = "") -> None:
     ``ok`` is info; ``skipped`` (nothing to repair) and ``error`` are LOUD.
     Fail-safe: observability never raises into the (best-effort) repair.
     """
-    try:
-        base = "OBSERV mdcorrect.applied changed=%s status=%s" % (bool(changed), status)
-        if reason:
-            base += " reason=%s" % (str(reason)[:200],)
-        if status == "ok":
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks repair  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    fields: Dict[str, Any] = {"changed": bool(changed), "outcome": status}
+    if reason:
+        fields["reason"] = str(reason)[:200]
+    if status == "ok":
+        observe_info("mdcorrect", "applied", **fields)
+    else:
+        observe_warn_counted(
+            "mdcorrect",
+            "applied",
+            key=(status,),
+            note="the Grok markdown repair gave nothing usable, so the text goes to human "
+            "review: check the 'reason' field and the source's OCR quality",
+            **fields,
+        )
 
 
 _SYSTEM = (
@@ -53,6 +63,30 @@ _SYSTEM = (
     "translate, or add content. If the input has no recoverable prose, return an "
     "empty response."
 )
+
+
+def _ask_repair(raw_text: str, grok_client, source_hint: str) -> Optional[str]:
+    """Grok's repair, or None when Grok is down or out of credit: the repair is optional (owner
+    2026-11-20, task 1.2f), so the import goes on and the document goes to human review like any
+    failed repair."""
+    prompt = (
+        "Repair the following extracted document text into clean Markdown. "
+        "Preserve all wording verbatim; only fix structure and remove "
+        f"extraction artifacts.{(' Source: ' + source_hint) if source_hint else ''}"
+        "\n\n--- RAW TEXT ---\n" + raw_text
+    )
+    try:
+        return grok_client.chat_completion(
+            prompt=prompt, system_prompt=_SYSTEM, temperature=0.0, cache_type="default"
+        )
+    except (GrokUnreachable, GrokFundsExhausted) as e:
+        clear_transient_stop()
+        logger.warning(
+            "MD-correction skipped for %s: Grok unavailable (%s)",
+            source_hint or "input",
+            type(e).__name__,
+        )
+        return None
 
 
 def correct_markdown(
@@ -73,15 +107,7 @@ def correct_markdown(
         _observe_mdcorrect(False, "skipped", reason="input below minimum usable chars")
         return None
     try:
-        prompt = (
-            "Repair the following extracted document text into clean Markdown. "
-            "Preserve all wording verbatim; only fix structure and remove "
-            f"extraction artifacts.{(' Source: ' + source_hint) if source_hint else ''}"
-            "\n\n--- RAW TEXT ---\n" + raw_text
-        )
-        result = grok_client.chat_completion(
-            prompt=prompt, system_prompt=_SYSTEM, temperature=0.0, cache_type="default"
-        )
+        result = _ask_repair(raw_text, grok_client, source_hint)
         if result and len(result.strip()) >= min_chars:
             logger.info(
                 "MD-correction second pass recovered %d chars from %s",

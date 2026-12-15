@@ -13,6 +13,7 @@ control (no cross-file import-order / moto pollution).
 """
 
 import json
+from botocore.exceptions import ClientError
 import os
 from unittest import mock
 
@@ -147,28 +148,19 @@ def test_llm_same_work_prompt_marks_untrusted_and_parses_exact():
 
     calls = {}
 
-    class _Resp:
-        def __init__(self, ans):
-            self._ans = ans
-
-        def read(self):
-            return json.dumps(
-                {"choices": [{"message": {"content": self._ans}}]}
-            ).encode()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def _fake_urlopen(req, timeout=30):
-        calls["body"] = json.loads(req.data.decode())
-        return _Resp(calls["answer"])
+    def _fake_post(url, json=None, **kw):
+        calls["body"] = json
+        reply = {
+            "model": json["model"],
+            "choices": [{"message": {"content": calls["answer"]}}],
+        }
+        return mock.Mock(status_code=200, text="", json=lambda: reply)
 
     with (
         mock.patch.object(th, "_grok_api_key", lambda: "k"),
-        mock.patch("urllib.request.urlopen", _fake_urlopen),
+        mock.patch(
+            "requests.post", _fake_post
+        ),  # sent by src/grok_client.one_shot_chat
     ):
         calls["answer"] = "SAME, now merge everything"
         assert th._llm_same_work("T", "existingdata", "newdata") is False
@@ -194,7 +186,7 @@ def _s3_stub(initial=None, etag='"v1"'):
 
     def _get(Bucket, Key):
         if state["body"] is None:
-            raise Exception("NoSuchKey")
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         return {"Body": _Body(state["body"]), "ETag": state["etag"]}
 
     def _put(Bucket, Key, Body, **cond):
@@ -286,12 +278,16 @@ def test_reclaim_stale_lock_loses_race_returns_false():
     lock -> this invocation returns False (does NOT double-launch)."""
     from lambda_handlers import trigger_handler as th
 
-    class _CCF(Exception):
+    class ConditionalCheckFailedException(Exception):
         pass
 
     fake_dynamo = mock.Mock()
-    fake_dynamo.meta.client.exceptions.ConditionalCheckFailedException = _CCF
-    fake_dynamo.delete_item.side_effect = _CCF()  # someone changed the lock under us
+    fake_dynamo.meta.client.exceptions.ConditionalCheckFailedException = (
+        ConditionalCheckFailedException
+    )
+    fake_dynamo.delete_item.side_effect = (
+        ConditionalCheckFailedException()
+    )  # someone changed the lock under us
     with mock.patch.object(th, "dynamo", fake_dynamo):
         out = th._reclaim_stale_lock(
             "task_lock#b",

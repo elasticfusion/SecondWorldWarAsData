@@ -1,0 +1,14 @@
+# Gitleaks config for the FULL-HISTORY scan (CI: .github/workflows/lint.yml). Default rules; the
+# ONLY path allowlisted is a vendored AWS CLI that sat in old history (its documentation examples:
+# NextToken, ...). Unlike .gitleaks.toml (working-tree scans, which must skip GBs of local data),
+# NO data, log, tmp or .env path is skipped here: a .env, a log capture or a tmp file committed at
+# any time is exactly what a history scan exists to find (security review 2026-12-12).
+title = "WWII Pipeline Gitleaks Config - history"
+
+[extend]
+useDefault = true
+
+[allowlist]
+paths = [
+    '''^aws/dist/''',
+]

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from src.models import ChapterGroup
+from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +87,14 @@ def _fallback_chapter_number(chapter_num: str) -> int:
     # Large positive offset keeps it clear of real chapter numbers AND of the
     # old constant-0 collision; distinct tokens -> distinct ids.
     fallback = 1_000_000 + (int(digest[:8], 16) % 1_000_000)
-    logger.warning(
-        "OBSERV discovery.chapter_number_unresolved token=%r fallback=%d",
-        chapter_num,
-        fallback,
+    observe(
+        "discovery",
+        "chapter_number_unresolved",
+        status="warn",
+        token=chapter_num,
+        fallback=fallback,
+        note="chapter number is not numeric: a hash-derived id is used; name the chapter "
+        "folder chapterN",
     )
     return fallback
 
@@ -130,27 +135,36 @@ def _process_chapter_dir(chapter_dir: Path, book_name: str) -> Optional[ChapterG
     # Extract chapter number
     chapter_num = _extract_chapter_number(chapter_dir.name)
     if not chapter_num:
-        logger.warning(
-            "OBSERV discovery.chapter_skipped reason=no_chapter_num dir=%s",
-            chapter_dir,
+        observe(
+            "discovery",
+            "chapter_skipped",
+            status="warn",
+            reason="no_chapter_num",
+            dir=chapter_dir,
         )
         return None
 
     # Find meta file
     meta_file = _find_meta_file(chapter_dir)
     if not meta_file:
-        logger.warning(
-            "OBSERV discovery.chapter_skipped reason=no_meta dir=%s",
-            chapter_dir,
+        observe(
+            "discovery",
+            "chapter_skipped",
+            status="warn",
+            reason="no_meta",
+            dir=chapter_dir,
         )
         return None
 
     # Find content files
     content_files = _find_content_files(chapter_dir, chapter_num)
     if not content_files:
-        logger.warning(
-            "OBSERV discovery.chapter_skipped reason=no_content dir=%s",
-            chapter_dir,
+        observe(
+            "discovery",
+            "chapter_skipped",
+            status="warn",
+            reason="no_content",
+            dir=chapter_dir,
         )
         return None
 

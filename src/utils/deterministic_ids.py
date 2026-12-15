@@ -19,14 +19,21 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import ulid
+from src.utils.observe import observe, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
 # Bump ONLY for an intentional, corpus-wide re-key (changes every derived id by design).
 _SCHEMA = "v1"
+# EventID / Sub-eventID derivation (owner Q2, 2026-12-06: one deliberate re-key). v2: the book is
+# its exact slug (immutable, like BookID); chapter / section / sub-event names are normalised
+# Unicode-aware (NFKC + casefold, every script's letters kept), so a German or Cyrillic title no
+# longer collapses to "" and collides; the chapter is its structural key (``chapter_key``), not
+# its free-text title. The v1 derivation is kept as ``event_id_v1`` for the id_aliases pointers.
+_EVENT_SCHEMA = "v2"
 
 
 def _normalize(text: Optional[str]) -> str:
@@ -38,6 +45,72 @@ def _normalize(text: Optional[str]) -> str:
     return " ".join(cleaned.split())
 
 
+_EMPTY_NORM_DEFAULT_NOTE = (
+    "a non-empty {field} normalised to '' (no [0-9a-z] characters), so every such {field} under "
+    "the same parent gets the SAME id; give it a Latin/ASCII label (the derivation is unchanged "
+    "so stored ids stay stable)"
+)
+# a book slug is immutable, so "give it a Latin label" is not actionable for books
+_EMPTY_NORM_NOTES = {
+    "book": (
+        "a non-Latin book slug gives an empty normalised part: owner decision (see TODO "
+        "ULID/schema owner question on Unicode-aware ids)"
+    ),
+}
+
+
+def _normalize_unicode(text: Optional[str]) -> str:
+    """NFKC + casefold, every run of non-letters/digits (any script) to one space, trimmed:
+    trivial reformatting does not change identity, and "Lüttich" stays distinct from "Luttich".
+    """
+    import unicodedata
+
+    if not text:
+        return ""
+    folded = unicodedata.normalize("NFKC", str(text)).casefold()
+    return " ".join(re.sub(r"[\W_]+", " ", folded).split())
+
+
+def chapter_key(parsed: Dict[str, Any]) -> str:
+    """The structural key of a parsed chapter: ``chapter<N>`` from its ``chapter_number`` (the
+    ``contentrepository/<slug>/chapterN/`` folder Phase 0 writes), stable however the title is
+    OCR'd or edited. A chapter without a number falls back to its title (counted alert).
+    """
+    number = parsed.get("chapter_number")
+    if number not in (None, ""):
+        return f"chapter{str(number).strip()}"
+    observe_warn_counted(
+        "ids",
+        "chapter_without_number",
+        key=("title_fallback",),
+        note="a parsed chapter has no chapter_number, so its EventID is derived from its title "
+        "(changes if the title is re-OCR'd); set chapter_number in the chapter meta",
+        book=str(parsed.get("book") or "")[:60],
+        title=str(parsed.get("chapter_title") or "")[:60],
+    )
+    return str(parsed.get("chapter_title") or "")
+
+
+def _normalize_checked(text: Optional[str], field: str) -> str:
+    """``_normalize`` plus a collision-risk alert: a non-empty input that normalises to "" (e.g. an
+    all-non-Latin name, since only [0-9a-z] survive) shares its id with every other such input.
+    The derivation is NOT changed (that would re-key stored ids); this only makes it visible.
+    """
+    norm = _normalize(text)
+    if not norm and text and str(text).strip():
+        observe_warn_counted(
+            "ids",
+            "normalize_empty",
+            key=(field,),
+            note=_EMPTY_NORM_NOTES.get(field, _EMPTY_NORM_DEFAULT_NOTE).format(
+                field=field
+            ),
+            field=field,
+            sample=str(text)[:40],
+        )
+    return norm
+
+
 def _ulid_from_key(key: str) -> str:
     """Mint a deterministic, schema-valid ULID string from an identity key (first 128 bits of its
     sha256 digest)."""
@@ -45,14 +118,67 @@ def _ulid_from_key(key: str) -> str:
     return str(ulid.from_bytes(digest))
 
 
+def bibliography_id(group_hash: str) -> str:
+    """Deterministic ``BibliographyID`` of a cited work, from the 16-hex grouping hash that also
+    names its file (``bibliography._bib_hash``: ``bib_<hash>.json``). One citation therefore has
+    one id in every task and every round, so the shared-record upload never sees two ids for one
+    file (``record_lock.key_collision``). The ``v1`` is part of the stored identity."""
+    return _ulid_from_key(f"bibliography|v1|{group_hash}")
+
+
+def equipment_stub_id(name: Optional[str]) -> Optional[str]:
+    """Deterministic EquipmentID of a related-equipment stub, from the normalised name; ``None``
+    when the name has no letters or digits (the caller mints a random id). The ``v1`` here is part
+    of the stored identity of existing stubs and is independent of ``_SCHEMA``."""
+    norm = _normalize_checked(name, "equipment_name")
+    return _ulid_from_key(f"equipment-stub|v1|{norm}") if norm else None
+
+
 def event_id(book: Optional[str], chapter: Optional[str], section: str = "full") -> str:
-    """Deterministic ``EventID`` for one source section.
+    """Deterministic ``EventID`` for one source section (v2).
 
     One Event per source section (chunk-split chapters are merged into a single Event upstream, so
-    ``section`` defaults to ``"full"``). Derived from ``book`` + ``chapter`` + ``section`` only.
+    ``section`` defaults to ``"full"``). Derived from the book's exact slug + the chapter's key
+    (``chapter_key``) + ``section`` only. JSON-joined, so no part can make two identities collide.
     """
+    import json
+
+    if not book:
+        observe_warn_counted(
+            "ids",
+            "event_without_book",
+            key=("event",),
+            note="an EventID was derived with no book slug, so it can collide with another "
+            "book's chapter of the same key; find the caller (the event / notes / windows pass) "
+            "and give it the chapter's book",
+            chapter=str(chapter or "")[:60],
+        )
+    return _ulid_from_key(
+        json.dumps(
+            [
+                "event",
+                _EVENT_SCHEMA,
+                str(book or ""),
+                _normalize_unicode(chapter),
+                _normalize_unicode(section or "full"),
+            ]
+        )
+    )
+
+
+def event_id_v1(
+    book: Optional[str], chapter: Optional[str], section: str = "full"
+) -> str:
+    """The v1 ``EventID`` (book + chapter TITLE, ASCII-normalised): only to point old ids at the
+    new ones (scripts/rekey_event_ids.py). Never mint a new id with it."""
     key = "|".join(
-        ["event", _SCHEMA, _normalize(book), _normalize(chapter), _normalize(section)]
+        [
+            "event",
+            _SCHEMA,
+            _normalize_checked(book, "book"),
+            _normalize_checked(chapter, "chapter"),
+            _normalize_checked(section, "section"),
+        ]
     )
     return _ulid_from_key(key)
 
@@ -69,13 +195,17 @@ def sub_event_id(
     Preferred key is the sub-event's paragraph range (objective, stable across runs); falls back to
     a normalized ``name`` only when no range is available (less stable — the model can reword). At
     least one of (para_start/para_end) or ``name`` must be provided."""
+    import json
+
     if para_start is not None or para_end is not None:
         locator = f"p{para_start}-{para_end}"
     elif name:
-        locator = f"n:{_normalize(name)}"
+        locator = f"n:{_normalize_unicode(name)}"
     else:
         raise ValueError("sub_event_id requires a paragraph range or a name")
-    return _ulid_from_key("|".join(["subevent", _SCHEMA, parent_event_id, locator]))
+    return _ulid_from_key(
+        json.dumps(["subevent", _EVENT_SCHEMA, str(parent_event_id), locator])
+    )
 
 
 def _normalize_ulid(value: Optional[str]) -> str:
@@ -115,14 +245,16 @@ def observe_embedded_ulid(known_id: str, echoed_id: Optional[str], entity: str) 
     try:
         trusted, outcome = verify_embedded_ulid(known_id, echoed_id)
         if outcome == "exact":
-            logger.debug("OBSERV xref.embedded_ulid entity=%s outcome=exact", entity)
+            logger.debug("xref.embedded_ulid entity=%s outcome=exact", entity)
         else:
-            logger.info(
-                "OBSERV xref.embedded_ulid entity=%s outcome=%s echoed=%r known=%s",
-                entity,
-                outcome,
-                (echoed_id or "")[:40],
-                known_id,
+            observe(
+                "xref",
+                "embedded_ulid",
+                status="ok",
+                entity=entity,
+                outcome=outcome,
+                echoed=(echoed_id or "")[:40],
+                known=known_id,
             )
         return trusted
     except Exception:  # noqa: BLE001 - observability must never break extraction
@@ -144,16 +276,46 @@ def reconcile_echoed_keys(known_ids, keyed: dict, entity: str) -> dict:
         if not known or not isinstance(keyed, dict):
             return keyed
         reconciled, exact, recovered = _reconcile_known_against_keyed(known, keyed)
+        # response keys no known id consumed (a known id missing from the response is normal:
+        # the model may omit units with nothing to report, so it is never alerted)
+        unmatched = max(len(keyed) - exact - recovered, 0)
+        if unmatched:
+            observe_warn_counted(
+                "xref",
+                "echoed_keys_unmatched",
+                key=(entity,),
+                note=(
+                    "the model returned keys that match no known id (or match ambiguously); that "
+                    "data is dropped. Check the prompt/response for this entity and re-run"
+                ),
+                entity=entity,
+                unmatched=unmatched,
+                response_keys=len(keyed),
+                known=len(known),
+            )
         if recovered:
-            logger.info(
-                "OBSERV xref.embedded_ulid entity=%s exact=%d recovered=%d known=%d",
-                entity,
-                exact,
-                recovered,
-                len(known),
+            observe(
+                "xref",
+                "embedded_ulid",
+                status="ok",
+                entity=entity,
+                exact=exact,
+                recovered=recovered,
+                known=len(known),
             )
         return reconciled or keyed
-    except Exception:  # noqa: BLE001 - reconciliation must never break extraction
+    except (
+        Exception
+    ) as exc:  # noqa: BLE001 - reconciliation must never break extraction
+        observe_warn_counted(
+            "xref",
+            "echoed_keys_error",
+            key=(entity, type(exc).__name__),
+            note="reconcile_echoed_keys failed and returned the keys unchanged; fix the cause "
+            "(see error) or this entity loses data for echoed-key mismatches",
+            entity=entity,
+            error=str(exc)[:200],
+        )
         return keyed
 
 
@@ -187,3 +349,68 @@ def book_id(book: Optional[str]) -> str:
     The slug is used as given (not normalised): it is already a safe, exact identifier.
     """
     return _ulid_from_key("|".join(["book", _SCHEMA, str(book or "")]))
+
+
+def fetch_event_id(*parts: object) -> str:
+    """Deterministic ``fetch_event_id`` for an event that must be recorded ONCE however often a
+    run repeats (e.g. one link of one source section queued for review, task 1.2f)."""
+    import json
+
+    # JSON, not "|".join: a part containing "|" cannot make two identities collide
+    return _ulid_from_key(json.dumps(["fetchevent", _SCHEMA, *(str(p) for p in parts)]))
+
+
+def map_feature_id(map_id: str, kind: str, label: object) -> str:
+    """Deterministic ``MapFeatureID`` / ``FeatureID`` (ULID) of one feature of one map: the same
+    map read again names the same feature the same way (D23)."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(
+            [
+                "mapfeature",
+                _SCHEMA,
+                str(map_id),
+                str(kind),
+                # case-folded as given, not _normalize: it drops non-ASCII letters, so
+                # "Lüttich" and "Luttich" (or any Cyrillic name and "") would be one feature
+                str(label or "").casefold(),
+            ]
+        )
+    )
+
+
+def weather_id(weather_key: str) -> str:
+    """Deterministic ``WeatherID`` (ULID) of one weather record, from the extractor's dedup key
+    (date + canonical PlaceID or normalised place name + observation kind, + EventID when undated).
+    The same key names the same record on every run, so a re-run after a crash (record written, index
+    not) finds the file it made instead of creating a duplicate with a new random id. Records
+    created before this keep their ids: they are found through the index first."""
+    import json
+
+    return _ulid_from_key(json.dumps(["weather", _SCHEMA, str(weather_key)]))
+
+
+def chapter_image_id(book: str, event_id: Optional[str], url: str) -> str:
+    """Deterministic ``ImageID`` (ULID) of one image printed in one chapter: the same image (its
+    URL - for a book's own figure, its ``_figures/files/`` key) in the same chapter (its EventID)
+    is the same record on every run, so a Phase 2 re-run updates it instead of adding a copy
+    (2026-12-09: every re-run duplicated the book's 92 figures under new random ids)."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(
+            ["chapterimage", _SCHEMA, str(book or ""), str(event_id or ""), str(url)]
+        )
+    )
+
+
+def image_id(source_section_id: Optional[str], url: str) -> str:
+    """Deterministic ``ImageID`` (ULID) of one image of one source section: the same image URL for
+    the same section is the same image on every run, so a re-run reuses the record instead of
+    duplicating it."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(["sectionimage", _SCHEMA, str(source_section_id or ""), str(url)])
+    )

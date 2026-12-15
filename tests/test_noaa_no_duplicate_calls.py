@@ -60,7 +60,7 @@ def test_noaa_called_once_per_station_date(tmp_path, monkeypatch):
     # the nw._get patch below (get_session is not used by noaa_weather).
     import src.utils.search_cache as sc
 
-    monkeypatch.setattr(sc, "_cache_backend", sc._LocalBackend(tmp_path / "cache"))
+    monkeypatch.setitem(sc._backend, "b", sc._LocalBackend(tmp_path / "cache"))
 
     _fake_get.data_calls = Counter()
     monkeypatch.setattr(nw, "_get", _fake_get)
@@ -69,9 +69,9 @@ def test_noaa_called_once_per_station_date(tmp_path, monkeypatch):
     wdir = tmp_path / "weather"
     wdir.mkdir()
     # TWO St. Vith / 15 Dec files (simulating a dedup miss) + ONE Paris / 15 Dec
-    _write_weather(wdir, "01STVITHAAAAAAAAAAAAAAAAAA", "St. Vith", 50.3, 6.1)
-    _write_weather(wdir, "01STVITHBBBBBBBBBBBBBBBBBB", "Sankt Vith", 50.3, 6.1)
-    _write_weather(wdir, "01PARISCCCCCCCCCCCCCCCCCCC", "Paris", 48.9, 2.4)
+    _write_weather(wdir, "01STV1THAAAAAAAAAAAAAAAAAA", "St. Vith", 50.3, 6.1)
+    _write_weather(wdir, "01STV1THBBBBBBBBBBBBBBBBBB", "Sankt Vith", 50.3, 6.1)
+    _write_weather(wdir, "01PAR1SCCCCCCCCCCCCCCCCCCC", "Paris", 48.9, 2.4)
 
     enriched = nw.enrich_weather_with_noaa(wdir, token="tok")
 
@@ -88,7 +88,7 @@ def test_noaa_skips_already_enriched_file(tmp_path, monkeypatch):
     """Per-file guard: a file already carrying noaa_observed triggers no new call."""
     import src.utils.search_cache as sc
 
-    monkeypatch.setattr(sc, "_cache_backend", sc._LocalBackend(tmp_path / "cache"))
+    monkeypatch.setitem(sc._backend, "b", sc._LocalBackend(tmp_path / "cache"))
     _fake_get.data_calls = Counter()
     monkeypatch.setattr(nw, "_get", _fake_get)
     monkeypatch.setattr(nw, "_rate_limit", lambda: None)
@@ -96,7 +96,7 @@ def test_noaa_skips_already_enriched_file(tmp_path, monkeypatch):
     wdir = tmp_path / "weather"
     wdir.mkdir()
     rec = {
-        "WeatherID": "01ALREADYDONEAAAAAAAAAAAAA",
+        "WeatherID": "01A1READYD0NEAAAAAAAAAAAAA",
         "date": "1944-12-15",
         "location": {"place_name": "St. Vith", "latitude": 50.3, "longitude": 6.1},
         "source_type": "api_only",

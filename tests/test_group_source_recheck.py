@@ -44,17 +44,33 @@ def test_gap_fill_only_never_overwrites():
     assert g["nationality"] == "USA"
 
 
-def test_book_hint_when_text_yields_nothing():
+def test_the_source_book_never_sets_nationality():
+    """Owner 2026-12-03: groups are assessed by Grok from the text around them. A US Army volume
+    cites German units too, so the book's title says nothing about a unit's nation."""
     g = {
         "name": "9th Division",
         "event_mentions": [
             {"original_text": "advanced east", "book": "Cross-Channel Attack"}
         ],
     }
-    # Grok returns null nationality -> fall back to the source-book hint (USA)
-    n = recheck_group_from_source(g, _Grok({"nationality": None}))
-    assert n == 1 and g["nationality"] == "USA"
-    assert g["_provenance"]["nationality"]["sourced_from"] == "source_book_hint"
+    assert recheck_group_from_source(g, _Grok({"nationality": None})) == 0
+    assert "nationality" not in g
+
+
+def test_the_prompt_asks_grok_to_judge_the_context_not_the_book():
+    seen = []
+
+    class _Spy(_Grok):
+        def extract_json(self, prompt, use_cache=True, cache_type=""):
+            seen.append(prompt)
+            return {"nationality": "DEU"}
+
+    g = _group("116th Panzer Division", "The 116th Panzer attacked the American lines.")
+    assert recheck_group_from_source(g, _Spy(None)) == 1 and g["nationality"] == "DEU"
+    assert "context" in seen[0] and "Never infer it from the book" in seen[0]
+    assert (
+        "116th Panzer attacked" in seen[0]
+    )  # the passage around the unit is what is judged
 
 
 def test_fail_safe_on_grok_error():
@@ -63,7 +79,7 @@ def test_fail_safe_on_grok_error():
             raise RuntimeError("down")
 
     g = _group("2nd Armored Division", "German 2nd Armored Division")
-    # error -> no crash; book hint not applicable (unknown book) -> 0, record unchanged
+    # error -> no crash -> 0, record unchanged
     assert recheck_group_from_source(g, _Boom()) == 0
     assert "nationality" not in g
 

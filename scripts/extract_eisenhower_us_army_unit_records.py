@@ -10,6 +10,11 @@ from pathlib import Path
 
 import fitz
 
+import sys
+
+# Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BASE_URL = "https://www.eisenhowerlibrary.gov"
 LANDING_PAGE_URL = f"{BASE_URL}/research/finding-aids/us-army-unit-records"

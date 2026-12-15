@@ -28,7 +28,9 @@ def test_reject_to_review_writes_marker_and_alerts():
                 "OCR intake: declared pdf, bytes say html",
                 category="ocr-media-mismatch",
             )
-    assert key == "needs-review/ocr-media-mismatch/B9.json"
+    assert key.startswith("needs-review/ocr-media-mismatch/B9-") and key.endswith(
+        ".json"
+    )
     # marker NOT under contentrepository/ (must never re-trigger parse)
     put = s3.put_object.call_args.kwargs
     assert put["Key"].startswith("needs-review/")

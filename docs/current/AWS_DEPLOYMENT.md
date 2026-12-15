@@ -106,6 +106,13 @@ aws secretsmanager create-secret \
   --secret-string "your-grok-api-key" \
   --region us-east-1
 
+# Optional keys, each a plain string (a missing one is said in the Phase 3 run, never stops it):
+#   NARA catalog (bibliography), NOAA climate data (observed weather, D25), Google Safe Browsing
+for name in nara-api-key noaa-api-key safe-browsing-api-key; do
+  aws secretsmanager create-secret --name "dev-wwii-pipeline/$name" \
+    --secret-string "the-key" --region us-east-1
+done
+
 # Dedup review UI password (username:password format)
 aws secretsmanager create-secret \
   --name dev-wwii-pipeline/dedup-auth \
@@ -178,10 +185,14 @@ python3 scripts/deploy_aws.py deploy \
   --region us-east-1 \
   --template-bucket wwii-pipeline-deploy \
   --pipeline-image <account-id>.dkr.ecr.us-east-1.amazonaws.com/wwii-pipeline:latest \
-  --openserp-image <account-id>.dkr.ecr.us-east-1.amazonaws.com/wwii-openserp:latest
+  --openserp-image <account-id>.dkr.ecr.us-east-1.amazonaws.com/wwii-openserp:latest \
+  --av-image <account-id>.dkr.ecr.us-east-1.amazonaws.com/wwii-clamav:latest
 ```
 
-Optional flags: `--video-image`, `--av-image` (ClamAV scanning is enabled only when an AV image is given), `--multi-doc true|false` (dispatcher kill-switch, default false), `--batch-phase2 true|false` (omitted keeps the live value), `--profile`, `--dry-run`.
+`--av-image` is REQUIRED: ClamAV scans every binary object, and the template rejects an empty
+`AvImageUri` (owner 2026-11-23). `deploy_all.sh` builds the image if it is missing.
+
+Optional flags: `--video-image`, `--multi-doc true|false` (dispatcher kill-switch, default false), `--batch-phase2 true|false` (omitted keeps the live value), `--profile`, `--dry-run`.
 
 The deploy script reads `notification_email` from `config.yaml` automatically. You can also pass `--notification-email you@example.com` to override. You'll receive a confirmation email from SNS that you must click to activate notifications.
 
@@ -245,7 +256,7 @@ Inside ECS tasks `ecs_entrypoint._patch_config()` sets `aws.enabled`, `aws.s3_bu
 |----------|-----------|
 | `network.yaml` | VPC, subnets, NAT Gateway, security groups, VPC endpoints |
 | `storage.yaml` | S3 bucket (DeletionPolicy: Retain, PublicAccessBlock enabled), DynamoDB tables, AWS Budget |
-| `iam.yaml` | Lambda and ECS IAM roles |
+| `iam.yaml` | ECS task, task-execution, scheduler, OpenSERP-worker and CI roles (each Lambda's own role is next to it in `compute.yaml`) |
 | `compute.yaml` | ECS cluster, task definitions (phase0-convert/ingest/crosscheck/video, av-scan, phase1-parse, phase2-extract, phase3-enrich, import), trigger, batch-poller, ocr-merge, slack-formatter, nat-manager/nat-teardown, idle-backstop-reaper, s3-validation-backstop Lambdas, OpenSERP service + worker service/queue, dedup/mdreview/urlreview UI, metrics API, gate and auth Lambdas |
 | `ocr.yaml` | Chandra (and Paddle) AWS Batch GPU compute, queues, job definitions, ocr-spot-controller Lambda |
 | `dispatcher.yaml` | Step Functions dispatcher + enumerate-pending / clamp-pool / human-gate Lambdas |
@@ -512,20 +523,12 @@ aws ecs describe-tasks --cluster dev-wwii-pipeline \
 
 ---
 
-## Import to DynamoDB
+## DynamoDB
 
-```bash
-# Run as ECS task
-aws ecs run-task \
-  --cluster dev-wwii-pipeline \
-  --task-definition dev-wwii-import \
-  --launch-type FARGATE \
-  --network-configuration "awsvpcConfiguration={subnets=[<subnet-id>],securityGroups=[<sg-id>],assignPublicIp=DISABLED}" \
-  --region us-east-1
-
-# Or from local machine
-python3 import_to_dynamodb.py --region us-east-1 --prefix dev-wwii-
-```
+Entity records live only in S3 (`output/<entity>/*.json`). DynamoDB holds run state and the review
+queue (`<env>-wwii-api-cache`) and merge pointers (`<env>-wwii-id-aliases`: a merged-away record id ->
+the id that absorbed it, `src/utils/id_aliases`). The per-entity JSON tables and the
+`<env>-wwii-import` task were removed on 2026-11-21 (nothing wrote or read them).
 
 ---
 

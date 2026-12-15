@@ -56,8 +56,8 @@ carries the provenance chain: `EventID`, `Sub_eventID`, `book`, `author`, `serie
 
 ### A4. Did Grokipedia/Wikipedia enhancement occur? (+ is it linked back to source?)
 Phase-2 enriches **people** from Grokipedia/Wikipedia in place (moved from Phase 3). Validate:
-- **Coverage:** the `enrich.summary` rollup (people `total=N enriched=M skipped_already=K
-  collecting=J errors=E`) — assert **not** `total>0 && enriched==0 && collecting==0` (the
+- **Coverage:** the `enrich.summary` rollup (people `total=N enriched=M skipped=S already_enriched=K
+  collecting=J errors=E`) — assert **not** `total-already_enriched>0 && enriched==0 && collecting==0` (the
   `enrich.anomaly` case = enrichment dead, the exact bug that hid before).
 - **Per obvious candidate:** a configurable sample of well-known people (e.g. named generals) SHOULD
   have `enrichment_status == "enriched"` OR a recorded `not_found` with `last_enrichment_search`
@@ -132,7 +132,7 @@ Phase-2 already logs these; the validator asserts thresholds:
 
 1. **Exit code:** the validator exits non-zero on any **A-level** failure (schema/version/traceback/
    enrichment-anomaly) → fails the pipeline step / CI.
-2. **Explicit summary line:** `OBSERV phase2.validation result=FAIL checks=N failed=M` with a
+2. **Explicit summary line:** `OBSERV phase2.validation result=FAIL schema_files_checked=N failures=M warnings=W` (`scripts/_validate_common.py`; Phase 3 prints `phase3.validation` the same way) with a
    per-check breakdown; `result=PASS` only when all A-checks pass.
 3. **SNS data-quality alert:** reuse the existing `validation_stats` systematic-failure alert channel
    (`validation_stats._alert_systematic`) so a FAIL pages the operator. Not implemented for validate_phase2 FAIL.

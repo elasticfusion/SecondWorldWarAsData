@@ -1,0 +1,244 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": true,
+  "items": {
+    "additionalProperties": true,
+    "properties": {
+      "EventID": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "Sub-eventID": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "Supplemental_Material": {
+        "items": {
+          "additionalProperties": true,
+          "properties": {
+            "EventID": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "MaterialID": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "Sub-eventID": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "citation": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "source_metadata": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "Supplemental_Materials": {
+        "items": {
+          "additionalProperties": true,
+          "properties": {
+            "EventID": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "MaterialID": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "Sub-eventID": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "citation": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "source_metadata": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "type": "array"
+      }
+    },
+    "type": "object"
+  },
+  "properties": {
+    "EventID": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "Sub-eventID": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "Supplemental_Material": {
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "EventID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "MaterialID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Sub-eventID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "citation": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "source_metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "Supplemental_Materials": {
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "EventID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "MaterialID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Sub-eventID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "citation": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "source_metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "_last_updated": {
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "type": "string"
+    },
+    "_schema_version": {
+      "type": "string"
+    },
+    "materials": {
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "EventID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "MaterialID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Sub-eventID": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "citation": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "source_metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "title": "Supplemental Output File",
+  "type": [
+    "object",
+    "array"
+  ],
+  "version": "2.26"
+}

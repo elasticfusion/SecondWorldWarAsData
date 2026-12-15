@@ -29,10 +29,13 @@ The handler table in STRUCTURED_DATA_ROUTING.md marks docx/epub/txt as
 
 from __future__ import annotations
 
+from typing import Any, Dict
 import logging
+import re
 import shutil
 import subprocess  # nosec B404 - subprocess used list-form, no shell
 from pathlib import Path
+from src.utils.observe import observe, observe_info, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -181,28 +184,101 @@ def _strip_inline_js(soup) -> None:
                     del el[uattr]
 
 
-def _strip_html_boilerplate(html: str) -> str:
+# class / id words that mark an element as advertising or promotion, not the page's content
+# (owner 2026-12-12: "is the page updated, exclusive of advertising"). Matched as whole words of
+# the class / id split on spaces, "-" and "_", so "header" or "download" never match "ad".
+_PROMO_WORDS = frozenset(
+    "ad ads adv advert adverts advertisement advertising adslot adbox sponsor sponsored sponsors "
+    "promo promos promotion promotions promoted cookie cookies newsletter related".split()
+)
+_PROMO_SPLIT = re.compile(r"[\s_-]+")
+# never removed for a class / id: removing these would remove the whole page
+_PROMO_KEEP_TAGS = frozenset({"html", "body", "main", "article"})
+
+
+def _is_promotion(el) -> bool:
+    if el.name in _PROMO_KEEP_TAGS or not getattr(el, "attrs", None):
+        return False
+    classes = el.get("class") or []
+    names = " ".join(classes if isinstance(classes, list) else [str(classes)])
+    names = f"{names} {el.get('id') or ''}".lower()
+    return any(w in _PROMO_WORDS for w in _PROMO_SPLIT.split(names) if w)
+
+
+# promotions may hold at most this share of the page's text: more, and the class / id words
+# are on the content itself (a wrapper "related-wrap", a "post ad-free"), so nothing is removed
+_PROMO_MAX_SHARE = 0.5
+
+
+def _text_len(el) -> int:
+    return len("".join(el.get_text(" ").split()))
+
+
+def _promotions_are_content(soup, outer) -> bool:
+    """True (said) when the marked elements hold over ``_PROMO_MAX_SHARE`` of the page's text."""
+    total = _text_len(soup)
+    promo = sum(_text_len(e) for e in outer)
+    if not total or promo <= _PROMO_MAX_SHARE * total:
+        return False
+    observe(
+        "convert",
+        "promotions_kept",
+        status="ok",
+        share=round(promo / total, 2),
+        elements=len(outer),
+        note="elements marked as ads / promotions hold most of the page's text, so they are "
+        "taken as its content and kept",
+    )
+    return True
+
+
+def _drop_promotions(soup) -> None:
+    """Remove the elements whose class or id marks them as ads or promotions (``_PROMO_WORDS``),
+    unless together they hold over ``_PROMO_MAX_SHARE`` of the page's text (said)."""
+    found = [e for e in soup.find_all(True) if _is_promotion(e)]
+    outer = [e for e in found if not any(_is_promotion(p) for p in e.parents)]
+    if outer and not _promotions_are_content(soup, outer):
+        for el in outer:
+            el.decompose()
+
+
+def clean_html_soup(html: str, *, drop_promotions: bool = False):
+    """The page's content region as a BeautifulSoup element: chrome (``_HTML_BOILERPLATE_TAGS``)
+    and inline JavaScript removed, and with ``drop_promotions`` the ad / promotion elements too
+    (``_drop_promotions``); the ``main`` / ``article`` region when the page marks one. Raises
+    when the page cannot be parsed (``_strip_html_boilerplate`` is the fail-safe form).
+    """
+    from bs4 import BeautifulSoup  # pinned dependency (beautifulsoup4)
+
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(list(_HTML_BOILERPLATE_TAGS)):
+        tag.decompose()
+    _strip_inline_js(soup)
+    if drop_promotions:
+        _drop_promotions(soup)
+    # Prefer the main content region when the page marks one; else the whole (cleaned) doc.
+    return soup.find("main") or soup.find("article") or soup
+
+
+def _strip_html_boilerplate(html: str, *, drop_promotions: bool = False) -> str:
     """Remove non-content chrome (scripts/styles/nav/header/footer/aside/...) from an HTML
-    document, returning the cleaned HTML. Fail-safe: if BeautifulSoup is unavailable or parsing
-    fails, return the original HTML unchanged (pandoc still converts it, just with more chrome).
+    document, returning the cleaned HTML (``clean_html_soup``). Fail-safe: if BeautifulSoup is
+    unavailable or parsing fails, return the original HTML unchanged (pandoc still converts it,
+    just with more chrome).
     """
     try:
-        from bs4 import BeautifulSoup  # pinned dependency (beautifulsoup4)
-
-        soup = BeautifulSoup(html, "html.parser")
-        for tag in soup(list(_HTML_BOILERPLATE_TAGS)):
-            tag.decompose()
-        _strip_inline_js(soup)
-        # Prefer the main content region when the page marks one; else the whole (cleaned) doc.
-        main = soup.find("main") or soup.find("article") or soup
-        return str(main)
+        return str(clean_html_soup(html, drop_promotions=drop_promotions))
     except Exception as e:  # noqa: BLE001 - never let cleaning block conversion
         # DEGRADED FALLBACK: we convert the raw (chrome-laden) HTML instead of a
         # cleaned document. Session anti-swallow rule -> LOUD, never debug.
-        logger.warning(
-            "OBSERV convert.text kind=html status=degraded "
-            "action=raw_html_fallback reason=%s",
-            str(e)[:200],
+        observe(
+            "convert",
+            "text",
+            status="warn",
+            kind="html",
+            action="raw_html_fallback",
+            reason=str(e)[:200],
+            note="the raw HTML is converted without cleaning: check the source markup",
         )
         return html
 
@@ -245,27 +321,33 @@ def _normalise_hyperwar(raw: str, name: str) -> str:
     if report.labels and report.pages < report.labels:
         # Some page footers were NOT split into page breaks: those pages may still read as one
         # paragraph each. Never silent.
-        logger.warning(
-            "OBSERV convert.hyperwar_unsplit status=warn file=%s labels=%d pages=%d — some page "
-            "footers were not recognised (unusual markup); check this page's footers and extend "
-            "src/ingestion/hyperwar_html for it before parsing",
-            name,
-            report.labels,
-            report.pages,
+        observe(
+            "convert",
+            "hyperwar_unsplit",
+            status="warn",
+            file=name,
+            labels=report.labels,
+            pages=report.pages,
+            note=(
+                "some page footers were not recognised (unusual markup); check this "
+                "page's footers and extend src/ingestion/hyperwar_html for it before"
+                " parsing"
+            ),
         )
     if report.labels:
-        logger.info(
-            "OBSERV convert.hyperwar file=%s pages=%d paragraphs=%d joined=%d kept_apart=%d "
-            "figures_moved=%d quotes=%d captions=%d labels_without_anchor=%d",
-            name,
-            report.pages,
-            report.paragraphs,
-            report.joined,
-            report.kept_apart,
-            report.figures_moved,
-            report.quotes,
-            report.captions,
-            len(report.labels_without_anchor),
+        observe(
+            "convert",
+            "hyperwar",
+            status="ok",
+            file=name,
+            pages=report.pages,
+            paragraphs=report.paragraphs,
+            joined=report.joined,
+            kept_apart=report.kept_apart,
+            figures_moved=report.figures_moved,
+            quotes=report.quotes,
+            captions=report.captions,
+            labels_without_anchor=len(report.labels_without_anchor),
         )
     return html
 
@@ -325,18 +407,20 @@ def _observe_convert_text(
     ``error`` (converter unavailable/failed); info only on a genuine ``ok``.
     Fail-safe: observability never raises into the convert path.
     """
-    try:
-        base = "OBSERV convert.text kind=%s chars=%d status=%s" % (kind, chars, status)
-        if reason:
-            base += " reason=%s" % (str(reason)[:200],)
-        if status == "ok":
-            logger.info(base)
-        else:
-            logger.warning(base)
-    except (
-        Exception
-    ):  # noqa: BLE001 - observability never breaks conversion  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
-        pass
+    fields: Dict[str, Any] = {"kind": kind, "chars": chars, "outcome": status}
+    if reason:
+        fields["reason"] = str(reason)[:200]
+    if status == "ok":
+        observe_info("convert", "text", **fields)
+    else:
+        observe_warn_counted(
+            "convert",
+            "text",
+            key=(kind, status),
+            note="a text document converted to nothing or failed: check that the converter "
+            "(pandoc/python lib) is installed and the file is readable, then re-run Phase 0",
+            **fields,
+        )
 
 
 def _input_char_len(path: Path) -> int:

@@ -83,7 +83,7 @@ class TestResolveDir:
         stats = self._run(tmp_path, files, monkeypatch)
         assert stats["not_citation"] == 1
         assert stats["queued"] == 0
-        assert not (tmp_path / "review_queue.json").exists()
+        assert json.loads((tmp_path / "review_queue.json").read_text()) == []
 
     def test_unresolvable_citation_queued_for_human(self, tmp_path, monkeypatch):
         files = {"e.json": {"verbatim_reference": "AAR, RG 407, Box 12, pp. 3-5"}}

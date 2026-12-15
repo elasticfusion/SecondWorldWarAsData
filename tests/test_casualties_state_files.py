@@ -18,4 +18,4 @@ def test_a_corrupt_record_is_still_reported(tmp_path, caplog):
     (tmp_path / "cas_1.json").write_text("[1, 2]")
     with caplog.at_level(logging.WARNING):
         C._existing_statements(tmp_path)
-    assert "unreadable_record file=cas_1.json" in caplog.text
+    assert "unreadable_record status=warn file=cas_1.json" in caplog.text

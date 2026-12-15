@@ -324,3 +324,13 @@ def test_the_enrichment_key_does_not_depend_on_the_fetched_text():
     b = eq._enrichment_cache_key(client, "X", "X", "artillery", list(urls))
     assert a == b and a != eq._enrichment_cache_key(client, "Y", "Y", "artillery", urls)
     assert eq._enrichment_cache_key(client, "X", "X", "artillery", None) is None
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.fixture(autouse=True)
+def _local_learned_store(monkeypatch):
+    """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
+    at import time); these tests exercise the local YAML store."""
+    monkeypatch.delenv("S3_BUCKET", raising=False)

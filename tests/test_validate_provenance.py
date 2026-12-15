@@ -12,11 +12,11 @@ from scripts import validate_provenance as V
 from src.utils import quote_match as Q
 
 EV, S1, S2 = (
-    "EV000000000000000000000001",
+    "01HZZZZZZZZZZZZZZZZZZZZEV1",
     "SE000000000000000000000001",
     "SE000000000000000000000002",
 )
-NOTES_EV, NS1 = "EV000000000000000000000NTS", "SE00000000000000000000NTS1"
+NOTES_EV, NS1 = "01HZZZZZZZZZZZZZZZZZZZZNTS", "SE00000000000000000000NTS1"
 
 PARAS = {
     1: "Force U was marshaled in the Tor Bay area and east of Plymouth.",
@@ -584,3 +584,18 @@ def test_another_countrys_national_archives_is_not_nara(root):
         resource_urls=[{"url": "https://discovery.nationalarchives.gov.uk/details/C1"}],
     )
     assert _p3(root, "P3-R1") == []
+
+
+def test_a_lettered_note_is_checked_against_its_base_note(root):
+    """2026-12-09: "1b" (one of several citations in note 1) is not printed as a note of its
+    own: its quote is checked against note 1 - in it passes, not in it still fails."""
+    _bib(
+        root,
+        reference_number="1b",
+        verbatim_reference="Phantom Intercept in 21 A Gp Sitrep 4",
+    )
+    assert _run(root).ok
+    _bib(root, reference_number="1b", verbatim_reference="Some other source entirely")
+    assert _reasons(_run(root), "P2-Q2") == [
+        ("fail", "quote is not in the chapter's notes")
+    ]

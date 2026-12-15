@@ -135,3 +135,13 @@ def test_canonical_name_resolves_nickname():
     assert (
         _canonical_equipment_name("M4 Sherman") == "M4 Sherman"
     )  # unchanged if not alias
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.fixture(autouse=True)
+def _local_learned_store(monkeypatch):
+    """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
+    at import time); these tests exercise the local YAML store."""
+    monkeypatch.delenv("S3_BUCKET", raising=False)

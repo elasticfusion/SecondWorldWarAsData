@@ -69,8 +69,8 @@ def test_download_writes_under_given_storage_dir(tmp_path, monkeypatch):
     from src.extraction.images import _download_image
 
     monkeypatch.setattr(
-        "src.extraction.images.fetch_image_bytes",
-        lambda url: (b"\xff\xd8\xffdata", "jpg"),
+        "src.extraction.images.fetch_image_bytes_with_reason",
+        lambda url: (b"\xff\xd8\xffdata", "jpg", "ok"),
     )
     storage = tmp_path / "output" / "images" / "files"
     path, ext, _w, _h, _mime = _download_image(

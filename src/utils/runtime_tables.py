@@ -15,7 +15,7 @@ new loader cannot reintroduce the silent omission.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
 
 # relative path -> top-level YAML key that must be non-empty (None = file must merely parse).
 REQUIRED_RUNTIME_TABLES: Dict[str, str | None] = {
@@ -25,10 +25,26 @@ REQUIRED_RUNTIME_TABLES: Dict[str, str | None] = {
     "config/award_sources.yaml": "sources",
     "data/surname_frequency.yaml": "surnames",
     "data/unit_nicknames.yaml": "nicknames",
+    "config/nara_record_groups.yaml": "record_groups",
+    "config/copyright_jurisdictions.yaml": "countries",
+    "config/government_domains.yaml": "domains",
+    "config/shared_hosting_domains.yaml": "domains",
+    "config/source_labels.yaml": "books",
+    "config/map_licences.yaml": "licences",
 }
 
 # Read at runtime but legitimately absent until first written (learned at runtime).
 OPTIONAL_RUNTIME_TABLES = ("config/equipment_aliases_learned.yaml",)
+
+
+def _names_by_dir(bad: List[str]) -> Dict[str, Any]:
+    """``{"tables_config": "a,b", "tables_data": "c"}``: the unusable tables' basenames, one alert
+    field per top directory (each stays under observe's field cap)."""
+    out: Dict[str, List[str]] = {}
+    for b in bad:
+        rel = Path(b.split("=")[0])
+        out.setdefault(f"tables_{rel.parts[0]}", []).append(rel.stem)
+    return {k: ",".join(v) for k, v in out.items()}
 
 
 def _problem(path: Path, key: str | None) -> str | None:
@@ -74,9 +90,9 @@ def check_runtime_tables(root: Path) -> List[str]:
         status="error" if bad else "ok",
         required=len(REQUIRED_RUNTIME_TABLES),
         unusable=len(bad),
-        # Basenames keep the one escalated line under observe's 200-char field cap; the per-table
-        # warn lines above carry the full path + reason.
-        tables=",".join(Path(b.split("=")[0]).stem for b in bad) if bad else None,
+        # Basenames, one field per top directory, keep the one escalated line under observe's
+        # 200-char field cap; the per-table warn lines above carry the full path + reason.
+        **_names_by_dir(bad),
         note=(
             "loaders silently fall back to empty tables; output quality degraded"
             if bad

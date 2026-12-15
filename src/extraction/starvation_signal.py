@@ -16,6 +16,7 @@ Everything here is FAIL-SAFE: a telemetry error must never crash or halt an extr
 
 import logging
 from typing import Optional
+from src.utils.observe import observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +31,14 @@ def note_empty_fulltext_skip(
     so the caller can later compare empty-skips against the sub-event total. Fail-safe: never raises.
     """
     try:
-        logger.warning(
-            "OBSERV %s.empty_fulltext_skip sub_event=%s — resolved fulltext EMPTY, "
-            "sub-event skipped (starvation signature; cf. paragraph_numbers 2026-10-28)",
+        observe_warn(
             entity,
-            sub_event_id or "?",
+            "empty_fulltext_skip",
+            sub_event=sub_event_id or "?",
+            note=(
+                "resolved fulltext EMPTY, sub-event skipped (starvation signature; "
+                "cf. paragraph_numbers 2026-10-28)"
+            ),
         )
         if isinstance(counter, dict):
             counter["empty"] = int(counter.get("empty", 0)) + 1
@@ -52,12 +56,15 @@ def warn_all_subevents_empty(
     """
     try:
         if sub_events > 0 and empty >= sub_events:
-            logger.warning(
-                "OBSERV %s.all_subevents_empty event=%s sub_events=%d — ALL sub-events had "
-                "EMPTY fulltext (upstream data-loss/starvation; check paragraph resolution)",
+            observe_warn(
                 entity,
-                event_id or "?",
-                sub_events,
+                "all_subevents_empty",
+                event_=event_id or "?",
+                sub_events=sub_events,
+                note=(
+                    "ALL sub-events had EMPTY fulltext (upstream data-loss/starvation; "
+                    "check paragraph resolution)"
+                ),
             )
     except Exception as e:  # noqa: BLE001 - observability must never break extraction
         logger.debug("warn_all_subevents_empty skipped for %s: %s", entity, e)

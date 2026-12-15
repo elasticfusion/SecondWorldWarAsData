@@ -6,6 +6,8 @@ translation orchestration is tested with no network.
 
 from __future__ import annotations
 
+import pytest
+
 from src.ingestion import translation as t
 
 
@@ -47,8 +49,9 @@ def test_detect_language_empty_defaults_english():
     assert g.calls == []  # no Grok call for empty doc
 
 
-def test_detect_language_unusable_response_defaults_english():
-    assert t.detect_language("text", FakeGrok("!!!")) == "English"
+def test_detect_language_unusable_response_is_not_english():
+    with pytest.raises(t.LanguageUndetected):
+        t.detect_language("text", FakeGrok("!!!"))
 
 
 def test_english_document_is_passthrough_no_translation():
@@ -218,7 +221,7 @@ def test_a_mixed_language_document_translates_only_its_foreign_sections():
             self.calls.append({"prompt": prompt})
             if "Identify the PRIMARY language" in prompt:
                 return "German"
-            return "The division was committed on the coast."
+            return "The division was committed on the coast. " * 8  # a plausible length
 
     english_part = "\n\n".join([ENGLISH] * 60)  # past one translation chunk
     md = english_part + "\n\n" + GERMAN

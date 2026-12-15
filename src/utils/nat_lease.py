@@ -141,3 +141,57 @@ def has_nat_demand(
     if running_task_count > 0 or pending_queue_depth > 0:
         return True
     return live_lease_count(region) > 0
+
+
+def ensure_nat_ready(
+    timeout_s: int = 45, env_name: Optional[str] = None, read_timeout_s: int = 60
+) -> bool:
+    """Bring the NAT up and CONFIRM it is ready (NAT + required interface endpoints available).
+
+    Invokes ``<env>-wwii-nat-manager`` SYNCHRONOUSLY (action=create), then polls action=verify for
+    up to ``timeout_s``: an async nudge raced callers ahead of NAT availability (ECR pull i/o
+    timeouts). False when not ready in time or an invoke failed; the caller retries or alerts.
+    Call from OUTSIDE the VPC, or while egress exists: the Lambda API endpoint is part of the NAT
+    cycle. Never raises."""
+    import json
+
+    import boto3
+
+    from src.utils.aws_clients import get_aws_region
+
+    from botocore.config import Config
+
+    # ``read_timeout_s``: how long the synchronous create may block (nat-manager runs up to 300 s;
+    # a caller with less time left passes less). Never retried: one create at a time.
+    lam = boto3.client(
+        "lambda",
+        region_name=get_aws_region(),
+        config=Config(read_timeout=read_timeout_s, retries={"max_attempts": 1}),
+    )
+    fn = f"{env_name or os.getenv('ENV_NAME', 'dev')}-wwii-nat-manager"
+
+    def call(action: str) -> dict:
+        resp = lam.invoke(
+            FunctionName=fn,
+            InvocationType="RequestResponse",
+            Payload=json.dumps({"action": action}).encode(),
+        )
+        return json.loads(resp["Payload"].read() or b"{}")
+
+    try:
+        if call("create").get("status") == "ready":
+            return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("NAT create invoke failed: %s", e)
+        return False
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        time.sleep(10)
+        try:
+            if call("verify").get("ready"):
+                return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning("NAT verify invoke failed: %s", e)
+            return False
+    logger.warning("NAT not ready within %ds", timeout_s)
+    return False

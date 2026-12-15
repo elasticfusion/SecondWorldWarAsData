@@ -6,15 +6,56 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 jobs:
+  # Secrets in the FULL history (owner 2026-12-12: a live NARA key sat in history for months and
+  # nothing scanned for it; the local config even had no rules). Pinned, checksum-verified
+  # releases; .gitleaks.toml = default rules + allowlisted data paths, .gitleaksignore = reviewed
+  # false positives by fingerprint. scripts/gate.sh runs the same check on each change.
+  secrets:
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+      HADOLINT_VERSION: "2.16.1"
+      HADOLINT_SHA256: "a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$f" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
+          echo "${GITLEAKS_SHA256}  $f" | sha256sum -c -
+          tar -xzf "$f" gitleaks && sudo install -m 755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Gitleaks (full history)
+        # .gitleaks-history.toml: no data / log / tmp / .env path is skipped in history
+        run: gitleaks git . --config .gitleaks-history.toml --redact --no-banner --verbose
+
+      - name: Install hadolint (pinned, checksum-verified)
+        run: |
+          curl -fsSL -o hadolint "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64"
+          echo "${HADOLINT_SHA256}  hadolint" | sha256sum -c -
+          sudo install -m 755 hadolint /usr/local/bin/hadolint
+          hadolint --version
+
+      - name: Hadolint (Dockerfiles; errors fail, warnings are reported)
+        run: hadolint --failure-threshold error Dockerfile Dockerfile.*
+
   lint:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: "3.12"
           cache: pip

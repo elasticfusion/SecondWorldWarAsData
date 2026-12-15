@@ -1,9 +1,10 @@
 """Validation reporting utilities."""
 
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
+
+from src.utils.clock import utc_now_iso
 
 
 def generate_validation_report(
@@ -25,7 +26,7 @@ def generate_validation_report(
         Report content as string
     """
     report_data = {
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": utc_now_iso(),
         "schema": schema_name,
         "directory": str(directory),
         "summary": {
@@ -145,7 +146,7 @@ def save_validation_history(
         history_file: Path to history JSON file
     """
     entry = {
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": utc_now_iso(),
         "schema": schema_name,
         "directory": str(directory),
         "total": results["total"],

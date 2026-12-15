@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 import fitz
 
@@ -39,6 +39,7 @@ from src.ingestion.disposition import (
     DispositionResult,
     PageSignals,
 )
+from src.utils.observe import observe, observe_info, observe_warn
 
 logger = logging.getLogger(__name__)
 
@@ -57,15 +58,25 @@ def _observe_classified(
     auto-routed classification is info. Fail-safe: never raises into the phase.
     """
     try:
-        base = (
-            "OBSERV disposition.routed source=%s stage=classify pages=%d "
-            "scanned=%s review=%d unknown=%d"
-            % (pdf_name, total, scanned, review, unknown)
-        )
+        fields: Dict[str, Any] = {
+            "source": pdf_name,
+            "stage": "classify",
+            "pages": total,
+            "scanned": scanned,
+            "review": review,
+            "unknown": unknown,
+        }
         if unknown or total == 0 or review:
-            logger.warning(base + " status=anomaly")
+            observe_warn(
+                "disposition",
+                "routed",
+                note="pages with an unknown disposition or flagged for review (or a PDF with no "
+                "pages) need a human look before they are trusted; check the page dispositions "
+                "of this PDF",
+                **fields,
+            )
         else:
-            logger.info(base + " status=ok")
+            observe_info("disposition", "routed", **fields)
     except (
         Exception
     ):  # noqa: BLE001 - observability never breaks the phase  # nosec B110 - benign fail-safe (observability/cleanup; loud OBSERV elsewhere)
@@ -130,10 +141,13 @@ def _measure_tables(page: "fitz.Page") -> tuple[int, float]:
     except (RuntimeError, ValueError, AttributeError) as exc:  # pragma: no cover
         # DEGRADED FALLBACK: table signal unavailable -> a page that may be
         # structured is measured as 0 tables. Session anti-swallow rule -> LOUD.
-        logger.warning(
-            "OBSERV disposition.signal_degraded signal=find_tables detail=%s "
-            "action=table_count_0",
-            str(exc)[:120],
+        observe(
+            "disposition",
+            "signal_degraded",
+            status="warn",
+            signal="find_tables",
+            detail=str(exc)[:120],
+            action="table_count_0",
         )
         return 0, 0.0
     table_list = list(getattr(tables, "tables", []) or [])
@@ -147,10 +161,13 @@ def _count_drawings(page: "fitz.Page") -> int:
         return len(page.get_drawings())
     except (RuntimeError, ValueError) as exc:  # pragma: no cover - defensive
         # DEGRADED FALLBACK: a map-cue signal silently becomes 0 -> LOUD.
-        logger.warning(
-            "OBSERV disposition.signal_degraded signal=get_drawings detail=%s "
-            "action=drawing_count_0",
-            str(exc)[:120],
+        observe(
+            "disposition",
+            "signal_degraded",
+            status="warn",
+            signal="get_drawings",
+            detail=str(exc)[:120],
+            action="drawing_count_0",
         )
         return 0
 

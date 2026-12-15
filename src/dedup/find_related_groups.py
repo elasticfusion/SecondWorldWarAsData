@@ -285,36 +285,123 @@ def _get_group_name(data: Dict) -> str:
     return data.get("group_name") or data.get("name", "")
 
 
+_ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+# a Roman numeral is a unit number only before a formation word ("XLVII Panzer Corps", "II SS
+# Panzer Corps"), never on its own (a pronoun "I", a "C-47")
+_ROMAN_UNIT = re.compile(
+    r"\b([IVXLC]+)\s+(?:SS\s+)?(?:Panzer\s+|Parachute\s+)?(?:Corps|Army|Division|Armee|Korps)\b"
+)
+# a lettered unit: "Company G", "Battery B", "Task Force O", "Combat Command A", "Army Group B"
+_LETTER_UNIT = re.compile(
+    r"\b(?:company|battery|troop|platoon|squadron|combat command|task force|group|army|corps|"
+    r"team)\s+([a-z])\b"
+)
+# a lettered unit written letter-first: "A Company", "B Battery" (case matters: "a company" is the
+# article and a generic word, "A Company" is Company A)
+_LETTER_FIRST_UNIT = re.compile(
+    r"\b([A-Z])\s+(?:[Cc]ompany|[Bb]attery|[Tt]roop|[Pp]latoon|[Ss]quadron)\b"
+)
+# the words of a GENERIC name ("airborne division", "U.S. army group", "company"): unit kinds,
+# arms of service, nationalities and quantities - nothing that names one particular unit
+_GENERIC_WORDS = frozenset(
+    """u.s. us american british german soviet russian french polish canadian italian allied
+    enemy corps division divisions army armies group groups regiment regiments
+    battalion battalions brigade brigades company companies battery batteries troop troops
+    squadron squadrons platoon platoons wing wings headquarters hq staff command commands force
+    forces task combat team teams unit units infantry airborne armored armoured panzer tank tanks
+    artillery field engineer engineers cavalry parachute glider mountain mechanized motorized
+    grenadier ss naval air two three four five six several many some other""".split()
+)
+
+
+# a well-formed Roman numeral up to 399 (a word like "CIVIC" or "IIII" is not one)
+_VALID_ROMAN = re.compile(r"C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+# articles and joining words say nothing about which unit is meant ("A Company" = "Company A")
+_FILLER_WORDS = frozenset({"the", "a", "an", "of", "and"})
+
+
+def _roman_value(numeral: str) -> int:
+    total = prev = 0
+    for ch in reversed(numeral):
+        v = _ROMAN[ch]
+        total = total - v if v < prev else total + v
+        prev = max(prev, v)
+    return total
+
+
+def _unit_ids(name: str) -> tuple[frozenset, frozenset]:
+    """(unit numbers, unit letters) of a name. Numbers from every system compared as numbers:
+    "1st", "First", "1" and "I Corps" are all 1 (``_normalize_ordinals`` + Roman numerals).
+    """
+    numbers = {
+        int(n)
+        for n in re.findall(r"\b(\d+)\b", _normalize_ordinals(name))
+        if not 1900
+        <= int(n)
+        <= 1999  # a year ("2nd Armored Division (1944)") is not a unit id
+    }
+    numbers |= {
+        _roman_value(r) for r in _ROMAN_UNIT.findall(name) if _VALID_ROMAN.fullmatch(r)
+    }
+    letters = set(_LETTER_UNIT.findall(name.lower()))
+    letters |= {x.lower() for x in _LETTER_FIRST_UNIT.findall(name)}
+    return frozenset(numbers), frozenset(letters)
+
+
+def _is_generic_name(name: str) -> bool:
+    """A name of no one unit: every word is a unit kind, arm, nationality or quantity."""
+    words = [
+        w
+        for w in re.findall(r"[a-z.]+", name.lower())
+        if w.strip(".") not in _FILLER_WORDS
+    ]
+    return bool(words) and all(
+        w.strip(".") in _GENERIC_WORDS or w in _GENERIC_WORDS for w in words
+    )
+
+
 def _different_unit_identifiers(name1: str, name2: str) -> bool:
-    """Return True if names have different unit numbers, Roman numerals, or letters."""
-    n1 = _normalize_ordinals(name1)
-    n2 = _normalize_ordinals(name2)
-    num1 = re.findall(r"\b(\d+)\b", n1)
-    num2 = re.findall(r"\b(\d+)\b", n2)
-    if num1 and num2 and num1 != num2:
+    """True when the names number or letter DIFFERENT units ("1 Corps" / "V Corps", "Company G" /
+    "Company K", "Task Force O" / "Task Force U"). Equal numbers never mean the same unit (the US
+    and the French 2nd Division): such a pair is left for the other checks and Grok."""
+    nums1, letters1 = _unit_ids(name1)
+    nums2, letters2 = _unit_ids(name2)
+    # neither set within the other: "Company G, 16th Infantry" may be "Company G, 2nd Battalion,
+    # 16th Infantry" written short, so a pair whose ids nest is left for Grok
+    if nums1 and nums2 and not (nums1 <= nums2 or nums2 <= nums1):
         return True
+    return bool(
+        letters1 and letters2 and not (letters1 <= letters2 or letters2 <= letters1)
+    )
 
-    roman1 = re.findall(r"\b([IVXLC]+)\s+(?:Corps|Army|Division|Panzer)", name1)
-    roman2 = re.findall(r"\b([IVXLC]+)\s+(?:Corps|Army|Division|Panzer)", name2)
-    if roman1 and roman2 and roman1 != roman2:
-        return True
 
-    letter1 = re.findall(r"\b(?:group|army|corps)\s+([a-z])\b", name1.lower())
-    letter2 = re.findall(r"\b(?:group|army|corps)\s+([a-z])\b", name2.lower())
-    if letter1 and letter2 and letter1 != letter2:
-        return True
+def _generic_vs_specific(name1: str, name2: str) -> bool:
+    """True when one name is one numbered/lettered unit and the other a generic term ("101st
+    Airborne Division" / "airborne division", "Company G" / "company"): a description of a kind
+    of unit is never a duplicate of one unit. Two generic names are NOT ruled on ("Army Air Force"
+    / "Army Air Forces" are the same)."""
+    specific1, specific2 = any(_unit_ids(name1)), any(_unit_ids(name2))
+    return (specific1 and not specific2 and _is_generic_name(name2)) or (
+        specific2 and not specific1 and _is_generic_name(name1)
+    )
 
-    return False
+
+# Pairs sent to Grok this run (the pre-filter's rules settle the rest: 2026-12-09, 281 of 670
+# USA-E-XChannel candidate pairs, none of them a pair Grok called a duplicate). Logged once a run.
+_ASKED: Dict[str, int] = {"grok": 0}
 
 
 def _should_skip_pair(group1: Dict, group2: Dict, name1: str, name2: str) -> bool:
-    """Check if pair should be skipped (different countries or unit IDs)."""
+    """Check if pair should be skipped (different countries, different unit ids, or a generic term
+    against one unit). A missing country is never taken for the same country."""
     country1 = (group1.get("country_of_origin") or "").lower()
     country2 = (group2.get("country_of_origin") or "").lower()
     if country1 and country2 and country1 != country2:
         if _similarity_ratio(name1, name2) < 0.90:
             return True
-    return _different_unit_identifiers(name1, name2)
+    return _different_unit_identifiers(name1, name2) or _generic_vs_specific(
+        name1, name2
+    )
 
 
 def _score_name_similarity(
@@ -456,6 +543,7 @@ def _try_match_pair(
         return None
 
     if use_llm and grok_client:
+        _ASKED["grok"] += 1  # what the pre-filter left for Grok
         llm_result = _verify_duplicate_with_llm(group1, group2, grok_client)
         if llm_result.get("relationship") != "TRUE_DUPLICATE":
             logger.info(
@@ -591,13 +679,25 @@ def find_related_groups(
     groups_data = _load_groups_data(groups_dir_path)
     logger.info("Analyzing %d groups for relationships...", len(groups_data))
 
-    return _find_related_clusters(
+    _ASKED["grok"] = 0
+    clusters = _find_related_clusters(
         groups_data,
         excluded_clusters,
         excluded_pairs,
         use_llm_verification,
         grok_client,
     )
+    from src.utils.observe import observe
+
+    observe(
+        "dedup",
+        "related_groups_prefilter",
+        status="ok",
+        groups=len(groups_data),
+        asked_grok=_ASKED["grok"],
+        clusters=len(clusters),
+    )
+    return clusters
 
 
 def generate_related_groups_report(

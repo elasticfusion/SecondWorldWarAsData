@@ -32,26 +32,25 @@ def queue():
         mock.patch("src.utils.job_queue._get_table") as table,
         mock.patch("src.utils.job_queue.enqueue_job") as enqueue,
         mock.patch("src.utils.job_queue.get_job", return_value=object()),
-        mock.patch.object(ep, "_notify_batch_submitted") as notify,
     ):
         table.return_value.scan.return_value = {"Items": []}
-        yield enqueue, notify
+        yield enqueue
 
 
 def test_a_batch_answered_in_task_is_recorded_retrieved(tmp_path, monkeypatch, queue):
-    enqueue, notify = queue
+    enqueue = queue
     _metrics(tmp_path, monkeypatch, api_successes=99, api_errors=0, valid=99)
     assert ep._enqueue_from_metrics("phase2_extract.py") is True
     assert enqueue.call_args.args[0].status == "retrieved"
-    notify.assert_not_called()  # nothing was left waiting
 
 
 def test_a_submitted_batch_still_goes_to_the_poller(tmp_path, monkeypatch, queue):
-    enqueue, notify = queue
+    enqueue = queue
     _metrics(tmp_path, monkeypatch, api_successes=0, api_errors=0)
     assert ep._enqueue_from_metrics("phase2_extract.py") is True
     assert enqueue.call_args.args[0].status == "pending"
-    notify.assert_called_once()
+    # no "batch submitted" notice: it carries no decision (batch C, audit #9)
+    assert not hasattr(ep, "_notify_batch_submitted")
 
 
 def test_a_partly_answered_batch_is_not_called_retrieved():
