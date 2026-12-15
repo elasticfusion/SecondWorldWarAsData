@@ -8948,6 +8948,21 @@ def _cache_batch_answers(batch_id: str) -> int:
     )
     populated = _populate_cache(grok_client, mapped.mapped, batch_id)
     _check_batch_answers(batch_id, submitted, mapped, populated)
+    from src.utils import verdict_tally
+
+    # YES / NO share of the link checks in this batch (owner 2026-12-14), on its job row. Only
+    # tracking: it never fails the retrieve (the answers are cached already)
+    try:
+        verdict_tally.record(batch_id, verdict_tally.tally(mapped.mapped))
+    except Exception as e:  # noqa: BLE001 - said; the retrieve goes on
+        observe_warn(
+            "batch",
+            "verdict_tally_failed",
+            batch=batch_id,
+            error=type(e).__name__,
+            note="the batch's YES/NO counts were not taken (its answers are cached as usual): "
+            "scripts/batch_verdicts.py will not list it; see the traceback-free error type",
+        )
     return populated
 
 
