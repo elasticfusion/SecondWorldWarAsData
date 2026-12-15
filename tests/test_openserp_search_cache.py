@@ -12,7 +12,13 @@ import src.enrichment.openserp_enrichment as oe
 def serp(monkeypatch):
     monkeypatch.setattr(
         "src.utils.config.load_config",
-        lambda *a, **k: {"openserp": {"rate_limit_seconds": 5, "results_per_query": 5}},
+        lambda *a, **k: {
+            "openserp": {
+                "rate_limit_seconds": 5,
+                "results_per_query": 5,
+                "max_result_pages": 1,  # one page per search: these pin the per-page cache
+            }
+        },
     )
     sleeps, sent, replies = [], [], []
     monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
@@ -69,8 +75,9 @@ def test_a_failed_search_is_not_kept(serp):
     assert statuses == ["results"] and len(out) == 1 and len(sent) == 2
 
 
-def test_each_result_page_is_its_own_answer(serp):
+def test_each_result_page_is_its_own_answer(serp, monkeypatch):
     sent, replies, _ = serp
+    monkeypatch.setattr(oe, "_paging_limits", lambda: (5, 2))  # a second page exists
     oe._search_openserp("q", "http://serp", start=0)
     oe._search_openserp("q", "http://serp", start=5)
     assert len(sent) == 2 and sent[1]["start"] == "5"

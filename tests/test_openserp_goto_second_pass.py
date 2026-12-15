@@ -60,6 +60,8 @@ def env(monkeypatch, tmp_path):
     backend = _Backend()
     monkeypatch.setattr("src.utils.search_cache._get_backend", lambda: backend)
     monkeypatch.setattr(oe, "_goto_ready_seconds", lambda: 0.0)
+    # one result page per search: these pin the held-answer mechanism of a page
+    monkeypatch.setattr(oe, "_paging_limits", lambda: (5, 1))
     calls = []
 
     def live(query, url, limit, start, cfg, images=False, hold=None):

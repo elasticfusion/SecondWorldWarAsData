@@ -197,6 +197,8 @@ _METRIC_KEYS = (
     "pages_deeper",
     # searches the cache lacked on a used worker fill: not sent from the NAT (block_live_search)
     "live_search_skipped",
+    # further result pages asked because a page held fewer unique links than the limit
+    "pages_continued",
     "queries_cached",  # searches answered from the search-response cache (no query sent)
     "queries_cache_unusable",  # a cached answer of the wrong shape (asked again)
     # Google /goto "please wait" (search_redirect.NOT_READY): answers held for the second pass
@@ -640,7 +642,9 @@ def _query_params(
 ) -> Dict[str, str]:
     from src.utils.openserp_engines import approved_engines
 
-    params = {"text": query, "limit": str(limit), "mode": "any"}
+    # balanced: every approved engine in parallel, merged and de-duplicated by OpenSERP (owner
+    # 2026-12-15: the top unique links across engines, not the first engine's)
+    params = {"text": query, "limit": str(limit), "mode": "balanced"}
     if start > 0:
         params["start"] = str(start)  # a deeper result page (paging)
     # the engines a person approved for this kind (scripts/approve_openserp_engines.py); none
@@ -700,10 +704,24 @@ def _search_key(query: str, limit: int, start: int, images: bool) -> "tuple[str,
 
 
 def search_is_cached(query: str, images: bool, start: int, limit: int) -> bool:
-    """Whether this search's answer is in the search cache now (no search is sent)."""
-    from src.utils.search_cache import has_answer
+    """Whether this search's answer is in the search cache now (no search is sent): every page
+    ``prefetch_search`` would read (the same ``_Unique`` rule), so a later page a worker could not
+    get is seen as missing and the next fill asks it."""
+    from src.utils.search_cache import has_answer, peek_answer
 
-    return has_answer(*_search_key(query, limit, start, images))
+    if images:
+        return has_answer(*_search_key(query, limit, start, images))
+    _, pages = _paging_limits()
+    found = _Unique(limit)
+    offset = start
+    while offset < pages * limit:
+        page = peek_answer(*_search_key(query, limit, offset, images))
+        if not _is_search_answer(page):
+            return False
+        if not found.more_after(page, found.add(page)):
+            return True
+        offset += limit
+    return True
 
 
 def _search_openserp(
@@ -726,6 +744,95 @@ def _search_openserp(
     return _drop_excluded_domains(mapped)
 
 
+def _row_key(row: Dict[str, str]) -> str:
+    """The page a result is, for "unique" (``page_identity.page_key``: www / slash / scheme
+    variants are one page); the raw URL when it has no safe key, "" for none."""
+    from src.utils.page_identity import page_key
+
+    url = str(row.get("url") or "")
+    return (page_key(url) or url) if url else ""
+
+
+class _Unique:
+    """The distinct results of a search over its pages, best-ranked first, and when it has
+    enough: ``limit`` USABLE ones (excluded sites do not count: ``_drop_excluded_domains``).
+    """
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.rows: List[Dict[str, str]] = []
+        self.seen: set = set()
+        self.usable: Dict[str, bool] = (
+            {}
+        )  # row key -> counts toward the limit (checked once)
+        self._hosts: Dict[str, bool] = {}  # host -> excluded, for this search only
+
+    def add(self, page: List[Dict[str, str]]) -> int:
+        added = 0
+        for row in page or []:
+            k = _row_key(row)
+            if k and k not in self.seen:
+                self.seen.add(k)
+                self.rows.append(row)
+                self.usable[k] = not self._excluded(row)
+                added += 1
+        return added
+
+    def _excluded(self, row: Dict[str, str]) -> bool:
+        """Whether the row's site (or its image's page's) is on the denylist - quietly, once per
+        host per search: only to count (the filter after the cache drops it and says so).
+        Unknown (the denylist unreadable): counted as usable."""
+        from src.utils.url_registry import _host_of, is_domain_excluded
+
+        for url in (row.get("url", ""), row.get("page_url", "")):
+            host = _host_of(url) if url else ""
+            if not host:
+                continue
+            if host not in self._hosts:
+                try:
+                    self._hosts[host] = bool(is_domain_excluded(host))
+                except Exception:  # noqa: BLE001 - unknown: counted as usable here
+                    self._hosts[host] = False
+            if self._hosts[host]:
+                return True
+        return False
+
+    def enough(self) -> bool:
+        return sum(self.usable.values()) >= self.limit
+
+    def more_after(self, page: List[Dict[str, str]], added: int) -> bool:
+        """Ask the next page: still short, and this page was not empty and added something (a
+        short page is not the end: the engines' merge returns fewer than ``limit`` often).
+        """
+        return bool(page) and added > 0 and not self.enough()
+
+    def top(self) -> List[Dict[str, str]]:
+        """The rows up to the one that makes ``limit`` usable (the excluded ones kept: the
+        caller drops them after the cache, as before)."""
+        out, n = [], 0
+        for row in self.rows:
+            out.append(row)
+            n += self.usable.get(_row_key(row), True)
+            if n >= self.limit:
+                break
+        return out
+
+
+def _one_trace_entry(t: Any, first_entry: Optional[int], found: "_Unique") -> None:
+    """The search's pages as ONE trace entry (the first page's): a later page left to the
+    workers marks it blocked (the entity stays unstamped; the next top-up asks it), a later page
+    that failed does not undo the first page's results."""
+    if t is None or first_entry is None:
+        return
+    later = t["queries"][first_entry + 1 :]
+    del t["queries"][first_entry + 1 :]
+    if found.rows and 0 <= first_entry < len(t["queries"]):
+        blocked = any(q.get("status") == "blocked" for q in later)
+        t["queries"][first_entry].update(
+            status="blocked" if blocked else "results", results=len(found.rows)
+        )
+
+
 def prefetch_search(
     query: str,
     openserp_url: str,
@@ -733,9 +840,51 @@ def prefetch_search(
     start: int = 0,
     images: bool = False,
 ) -> List[Dict[str, str]]:
-    """The cached (or now sent and cached) answer of one search, unfiltered: what an SQS worker
-    sends ahead of Phase 3 (D22), and the first half of ``_search_openserp``. [] for a failed or
-    empty search (traced as error / empty). The breaker stops the run when OpenSERP is down.
+    """The top ``limit`` UNIQUE results of a search, unfiltered (owner 2026-12-15: "top 10 unique
+    links, so if bing returns 10 links but overlaps with google, it should keep going until 10 is
+    reached"): OpenSERP merges every approved engine's answer and drops repeats
+    (``mode=balanced``); while fewer than ``limit`` distinct usable pages came back
+    (``_Unique``), the next result page is asked, up to ``openserp.max_result_pages``,
+    best-ranked first. An image search reads one page (an entity keeps a few photos). An SQS
+    worker calls this too, so every page Phase 3 will read is cached before it runs (D22;
+    ``search_is_cached`` follows the same pages). The search is ONE trace entry: a later page
+    that failed does not undo the first page's results; one left to the workers (blocked)
+    marks the search blocked, so its entity stays unstamped and the next top-up asks that page.
+    [] for a failed or empty search."""
+    if limit is None:
+        from src.utils.config import load_config
+
+        limit = _results_per_query(load_config().get("openserp", {}))
+    if images:
+        return _search_page(query, openserp_url, limit, start, images)
+    _, pages = _paging_limits()
+    found = _Unique(limit)
+    t = _trace.get()
+    first_entry = None
+    offset, asked = start, 0
+    while offset < pages * limit:
+        page = _search_page(query, openserp_url, limit, offset, images)
+        asked += 1
+        if t is not None and first_entry is None:
+            first_entry = len(t["queries"]) - 1  # the first page's entry, kept
+        if not found.more_after(page, found.add(page)):
+            break
+        offset += limit
+    if asked > 1:
+        _metric("pages_continued", asked - 1)
+    _one_trace_entry(t, first_entry, found)
+    return found.top()
+
+
+def _search_page(
+    query: str,
+    openserp_url: str,
+    limit: int,
+    start: int,
+    images: bool,
+) -> List[Dict[str, str]]:
+    """The cached (or now sent and cached) answer of one result page, unfiltered. [] for a failed
+    or empty search (traced as error / empty). The breaker stops the run when OpenSERP is down.
     """
     if _breaker_is_open():
         # OpenSERP was found down: nothing may be searched (and stamped) until it is back
@@ -747,8 +896,6 @@ def prefetch_search(
     from src.utils.config import load_config
 
     cfg = load_config().get("openserp", {})
-    if limit is None:
-        limit = _results_per_query(cfg)
     asked: List[bool] = []
     source, key = _search_key(query, limit, start, images)
     # only an entity search (``_search_entity``: its step runs a second pass) defers; any other

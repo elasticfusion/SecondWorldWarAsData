@@ -210,19 +210,9 @@ def cached_answer(
     from src.utils import service_outage
 
     key = _make_key(f"answer#{source}", query)
-    try:
-        raw = _get_backend().get(key)
-        if raw is not None:
-            return json.loads(raw)
-    except Exception as e:  # noqa: BLE001 - unknown or not ours: ask the source
-        _reraise_stop(e)
-        _not_kept(
-            "answer_unreadable",
-            source,
-            type(e).__name__,
-            "A cached answer could not be read, so the source is asked again (paid for a paid "
-            "source). Check the cache table; delete the entry if it is not JSON",
-        )
+    held = _read_answer(source, query)
+    if held is not _MISS:
+        return held  # a recorded empty answer (None) is a hit too
     with service_outage.watch() as outages:
         answer = fetch()
     if answer is TRANSIENT:
@@ -257,6 +247,36 @@ def cached_answer(
             "the cache table",
         )
     return answer
+
+
+_MISS = object()  # no recorded answer (a recorded empty one may be None)
+
+
+def _read_answer(source: str, query: str) -> Any:
+    """The recorded answer (parsed, None included), or ``_MISS`` when there is none or it cannot
+    be read (said). Nothing is asked."""
+    try:
+        raw = _get_backend().get(_make_key(f"answer#{source}", query))
+        return _MISS if raw is None else json.loads(raw)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - unknown or not ours: the caller asks the source
+        _reraise_stop(e)
+        _not_kept(
+            "answer_unreadable",
+            source,
+            type(e).__name__,
+            "A cached answer could not be read, so the source is asked again (paid for a paid "
+            "source). Check the cache table; delete the entry if it is not JSON",
+        )
+        return _MISS
+
+
+def peek_answer(source: str, query: str) -> Any:
+    """The cached answer to ``query`` at ``source`` (parsed), or None when there is none or it
+    cannot be read (said). Nothing is asked."""
+    held = _read_answer(source, query)
+    return None if held is _MISS else held
 
 
 def has_answer(source: str, query: str) -> bool:

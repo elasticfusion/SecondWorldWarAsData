@@ -82,6 +82,7 @@ def test_openserp_reset_circuit():
 
     from src.utils import grok_models
 
+    oe.reset_circuit()  # from a clean breaker: another test may have left failures counted
     for _ in range(oe._CIRCUIT_BREAKER_THRESHOLD - 1):
         oe._breaker_record_failure()
     with pytest.raises(grok_models.ServiceUnreachable):

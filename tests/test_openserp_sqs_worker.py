@@ -181,11 +181,15 @@ def test_a_worker_answer_is_a_cache_hit_for_phase3(monkeypatch):
 
     monkeypatch.setattr(oe, "_live_search", live_search)
     monkeypatch.setattr(oe, "_drop_excluded_domains", lambda r: r)
+    monkeypatch.setattr(
+        oe, "_paging_limits", lambda: (5, 2)
+    )  # page 2 (start 5) is the last
     oe.reset_circuit()
     assert w.process_message(_body(searches=[["q", False, 5, 5]]), "u") == "done"
     assert oe._search_openserp("q", "u", limit=5, start=5) and live == ["q"]
     monkeypatch.undo()  # the real search_is_cached: the producer sees the answer held
     monkeypatch.setattr("src.utils.search_cache._get_backend", lambda: backend)
+    monkeypatch.setattr(oe, "_paging_limits", lambda: (5, 2))  # as the worker searched
     assert oe.search_is_cached("q", False, 5, 5)
     assert not oe.search_is_cached("q", True, 5, 5)  # an image search is another answer
 
