@@ -1,3 +1,5 @@
+- MUST use Codebase MCP and note use grep AND stop all processing when it is not available AND ALERT.
+- MUST IGNORE local data, all data reviews must be S3 based.  If S3 data is not available, stop all processing AND ALERT.
 - MUST run all code through scripts/gate.sh before committing it to git
 - MUST, before committing code, pass independent MCP-based code and security sub-agent reviews.
 - MUST: all code must pass successfully through GitHub pipeline tests.

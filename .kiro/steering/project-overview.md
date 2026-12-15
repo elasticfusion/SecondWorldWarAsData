@@ -2,6 +2,10 @@
 
 This project revolves around using WWII unstructured data and turning it into structured, citable data. 
 
+WHEN A USER SAYS "WHAT HAPPENED ON THIS DATE ON OCTOBER 24, 1944, THEY SHOULD BE ABLE TO TRACK ALL SUB-EVENT/EVENTS THAT OCCURRED ON THAT DATE, BACK TO THE ORIGINAL SOURCE, AND IN THE CASE OF PUBLIC DOMAIN TEXTUAL DATA, BACK TO THE ORIGINAL TEXT AND IDEALLY BACK TO THE SOURCE THE TEXT FOOTNOTED/ENDNOTED"
+
+FOR COPYRIGHTED MATERIAL THE GOAL IS THE SAME, BUT A MORE LIMITED VIEW OF THE ORIGINAL MATERIAL WILL BE REQUIRED.
+
 The long-term goal is a low-cost, mostly-static website backed by this data, with a
 continuous stream of new data added over time, and eventually a paid API.
 
@@ -34,6 +38,8 @@ LLM-extraction pipeline.
 
 ## Data model (established, do not relearn)
 
+- MUST EVERY ENTITY MUST BE LINKABLE TO AT LEAST ONE SUB-EVENT.  WHEN SEPARATE SUB-EVENTS MENTION THE SAME ENTITY (PEOPLE, PEOPLE_GROUPS, DATE, WEATHER, EQUIPMENT, ETC...) THAT ENTITY SHOULD CONTAIN A LINK BACK TO EVERY SUB-EVENT.  PROVENANCE OF EVERY PIECE OF DATA IS CRITICAL.
+- WHEN BOOK/EVENT/SUB-EVENT CITES A SOURCE, THE GOAL IS TO LINK TO THAT SOURCE.  PROVENANCE IS THE DEFINING CONCERN OF THIS PROJECT.
 - Entities are **event-centric**, keyed on `EventID` / `Sub-eventID`, with a
   `mentions` / `event_mentions` junction linking entities to events and sources.
 - **ULID** primary keys throughout (`PersonID`, `PlaceID`, `CasualtyID`,
