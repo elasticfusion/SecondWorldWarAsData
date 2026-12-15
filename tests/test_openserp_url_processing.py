@@ -198,7 +198,13 @@ def test_a_verdict_is_kept_for_the_page_retention_window(verdicts):
     oe._verify_result(
         "t", "ctx", object(), url="https://example.org/x", entity_key="place#01H"
     )
-    assert set(backend.ttl.values()) == {oe._URL_FETCH_RETENTION_DAYS}
+    # a YES for the retention window, a NO for good (owner 2026-12-12: page_rejections)
+    from src.utils.page_rejections import PERMANENT_DAYS
+
+    assert set(backend.ttl.values()) in (
+        {oe._URL_FETCH_RETENTION_DAYS},
+        {PERMANENT_DAYS},
+    )
 
 
 def test_verdict_keys_are_unambiguous_and_carry_the_entity_and_its_context():

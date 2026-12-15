@@ -170,6 +170,31 @@ def exclude_domain(url_or_host: str, *, reason: str = "", source: str = "") -> b
         return False
 
 
+def lift_domain_exclusion(url_or_host: str) -> bool:
+    """Take a SITE off the permanent denylist (``scripts/lift_site_ban.py``). True when the row
+    was deleted (or was not there); False with no host / no table, or on a DynamoDB error (said).
+    """
+    host = _host_of(url_or_host)
+    table = _table() if host else None
+    if table is None:
+        return False
+    try:
+        table.delete_item(Key={"cache_key": _excludedomain_key(host)})
+    except Exception as e:  # noqa: BLE001 - said; the operator runs it again
+        observe(
+            "url_registry",
+            "domain_lift_failed",
+            status="warn",
+            host=host,
+            err=type(e).__name__,
+            note="the site is still banned. Check dynamodb:DeleteItem on the api-cache table "
+            "and run the lift again",
+        )
+        return False
+    observe("url_registry", "domain_lifted", status="ok", host=host)
+    return True
+
+
 class DenylistUnreadable(RuntimeError):
     """The site-level denylist could not be read: whether the domain is excluded is unknown."""
 

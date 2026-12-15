@@ -61,8 +61,14 @@ PAGE_FIELDS = (
     "page_archived_url",
     "page_wayback_capture_timestamp",
 )
-# set only when it applies: links to possibly malicious sites taken out (link_safety)
-OPTIONAL_PAGE_FIELDS = ("page_links_removed",)
+# set only when it applies: links to possibly malicious sites taken out (link_safety); the
+# checksum of the page's content as fetched, before the sanitizer (``page_content``: what a
+# re-check compares) and the definition it was taken under
+OPTIONAL_PAGE_FIELDS = (
+    "page_links_removed",
+    "page_content_sha256",
+    "page_content_sha_algo",
+)
 
 
 def content_sha256(data: bytes) -> str:
@@ -234,6 +240,7 @@ def keep(
         links_removed
     ):  # provenance: the kept page is not byte-for-byte what the site served
         fields["page_links_removed"] = links_removed
+    fields.update(_content_fields(url, html))
     sha = fields["page_sha256"]
     store = _storage()
     page_path = _page_path(sha)
@@ -259,21 +266,30 @@ def keep(
     return {**fields, "page_kept": True}
 
 
-_TAG_RE = re.compile(r"<[^>]*>")
-_SPACE_RE = re.compile(r"\s+")
+def _content_fields(url: str, html: str) -> Dict[str, Any]:
+    """The checksum of the page's content as fetched (``page_content``), or nothing when it
+    cannot be taken (said: the find's first re-check then takes the live page as its baseline).
+    """
+    from src.utils.html_safety import PageTooComplex
+    from src.utils.page_content import CONTENT_SHA_ALGO, content_sha256
 
+    try:
+        sha = content_sha256(html)
+    except PageTooComplex as e:
+        from src.utils.find_queue import clean_for_log
 
-def text_sha256(html: str) -> str:
-    """``sha256:<hex>`` of a page's TEXT: active content stripped (``html_safety``, as ``keep``
-    does), then markup dropped, entities decoded and whitespace collapsed - so a page that only
-    changes its scripts, ads markup or layout has the same text checksum. Raises
-    ``PageTooComplex`` like ``keep``."""
-    import html as _html
-
-    from src.utils.html_safety import strip_active_content
-
-    text = _html.unescape(_TAG_RE.sub(" ", strip_active_content(html or "")))
-    return content_sha256(_SPACE_RE.sub(" ", text).strip().encode("utf-8"))
+        observe(
+            "find_pages",
+            "content_sha_failed",
+            status="warn",
+            url=clean_for_log(url),
+            why=str(e)[:200],
+            note="the page is kept without its content checksum, so its first re-check takes "
+            "the live page as the baseline (a change before then goes unseen). Many of these: "
+            "check page_content against these pages",
+        )
+        return {}
+    return {"page_content_sha256": sha, "page_content_sha_algo": CONTENT_SHA_ALGO}
 
 
 def lookup(url: str) -> Dict[str, Any]:

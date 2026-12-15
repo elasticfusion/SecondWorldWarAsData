@@ -2,9 +2,12 @@
 
 An approved (affirmed or submitted) find names the page it was judged on (``find_pages``: kept
 under its checksum). Every ``find_recheck.interval_days`` (default 180) the page is fetched again
-through ``url_fetch`` (registry, politeness, SSRF checks, Wayback fallback) and its TEXT checksum
-(``find_pages.text_sha256``: active content, markup and whitespace dropped) is compared with the
-kept page's:
+through ``url_fetch`` (registry, politeness, SSRF checks, Wayback fallback) and its CONTENT
+checksum (``page_content.content_sha256``: chrome, ads and promotions, markup and whitespace
+dropped - the same content the page was judged on) is compared with the one taken when the page
+was kept (``page_content_sha256``) or at the last check. A find kept before that checksum existed,
+or last checked under an older definition (``text_sha_algo``), is re-baselined silently on its
+next check, never queued as changed for that alone:
 
 * **unchanged** - no Grok request; the check is recorded (``last_checked_at``).
 * **changed** - the new page is kept (without moving the URL's pointer: the cached summary still
@@ -22,8 +25,8 @@ kept page's:
   (the last state, its date and history are kept; the attempt is noted). A change that could not
   be kept or queued is tried again in ``FAILED_BACKOFF_DAYS``, so it cannot hold the per-run cap.
 
-The comparison is of the page's TEXT: a page that changes only a link target or an image (same
-text) counts as unchanged; the approved copy keeps the links it had.
+The comparison is of the page's CONTENT text: a page that changes only a link target, an image,
+an ad or a "related" box counts as unchanged; the approved copy keeps the links it had.
 
 Each check is a record (``find_recheck_v1``, keyed on the find's id, 10 years) with the history of
 earlier states, so every change is traceable to the page versions it compared. Runs as a Phase 3
@@ -193,29 +196,61 @@ def due_finds(
 
 
 def _kept_text_sha(event: Dict[str, Any], state: Optional[Dict[str, Any]]) -> str:
-    """The text checksum the page is compared with: the last check's, else the kept page's
-    ("" only when the find kept no page: the live page is then the baseline). A kept page that is
-    missing or altered raises ``KeptPageLost`` (never a baseline). ``SanitizerFailed`` and
-    ``find_pages.PageReadFailed`` (a throttled / timed-out read) propagate: they are not answers,
-    the caller retries later (no baseline recorded)."""
+    """The content checksum the live page is compared with (``page_content``): the last check's,
+    else the one taken when the find's page was kept (``page_content_sha256``). "" means there is
+    nothing to compare under the current definition (no kept page, a page kept before the
+    checksum existed, or a last check under an older definition): the live page becomes the
+    baseline, silently - a new definition alone never queues a change. A find that names a kept
+    page still has it read, so a missing or altered page raises ``KeptPageLost`` (never a
+    baseline). ``find_pages.PageReadFailed`` (a throttled / timed-out read) propagates: not an
+    answer, the caller retries later (no baseline recorded)."""
+    from src.utils.page_content import CONTENT_SHA_ALGO
+
+    if state and state.get("text_sha256"):
+        if state.get("text_sha_algo") == CONTENT_SHA_ALGO:
+            return str(state["text_sha256"])
+        _rebaselined(event, "the last check's checksum is of an older definition")
+        return ""
+    params = event.get("request_params") or {}
+    _check_kept_page(params)
+    if params.get("page_content_sha256") and (
+        params.get("page_content_sha_algo") == CONTENT_SHA_ALGO
+    ):
+        return str(params["page_content_sha256"])
+    if params.get("page_kept") or params.get("page_sha256"):
+        _rebaselined(event, "the page was kept before its content checksum was taken")
+    return ""
+
+
+def _check_kept_page(params: Dict[str, Any]) -> None:
+    """Raise ``KeptPageLost`` when the find names a kept page that is missing or altered."""
     from src.utils import find_pages
     from src.utils.html_safety import PageTooComplex
 
-    if state and state.get("text_sha256"):
-        return str(state["text_sha256"])
-    params = event.get("request_params") or {}
     kept = bool(params.get("page_kept")) or bool(params.get("page_sha256"))
+    if not kept:
+        return
     try:
         body = find_pages.load(params)
-        if body:
-            return find_pages.text_sha256(body.decode("utf-8", "replace"))
     except find_pages.PageReadFailed:
         raise  # transient: the caller retries later; the page is not known to be lost
     except (find_pages.PageUnusable, PageTooComplex) as e:
         raise KeptPageLost(f"{type(e).__name__}: {e}") from e
-    if kept:
+    if not body:
         raise KeptPageLost("the find names a kept page but it has no content")
-    return ""
+
+
+def _rebaselined(event: Dict[str, Any], why: str) -> None:
+    from src.utils.find_queue import clean_for_log
+
+    observe(
+        "find_recheck",
+        "rebaselined",
+        status="ok",
+        fetch_event_id=clean_for_log(event.get("fetch_event_id"), 40),
+        why=why,
+        note="the live page is this find's new baseline (not compared, not queued as changed)",
+    )
 
 
 def _record(
@@ -228,13 +263,14 @@ def _record(
 ) -> Dict[str, Any]:
     """A check that decided something: the new state, the previous one moved to the history."""
     prev = state or {}
-    history = list(prev.get("history") or [])
-    if state:
-        keys = ("status", "checked_at", "text_sha256", "page_sha256")
-        history.append({k: prev.get(k) for k in keys})
+    history = _history(state)
     params = event.get("request_params") or {}
     if status == DEAD:
         fields["dead_since"] = _dead_since(prev, now)
+    if fields.get("text_sha256"):
+        from src.utils.page_content import CONTENT_SHA_ALGO
+
+        fields["text_sha_algo"] = CONTENT_SHA_ALGO
     return {
         "fetch_event_id": event["fetch_event_id"],
         "url": event.get("endpoint"),
@@ -243,10 +279,19 @@ def _record(
         "last_checked_at": now,
         "next_check_at": next_s,
         "text_sha256": prev.get("text_sha256") or "",
+        "text_sha_algo": prev.get("text_sha_algo") or "",
         "page_sha256": prev.get("page_sha256") or params.get("page_sha256"),
         **fields,
         "history": history[-_HISTORY_MAX:],
     }
+
+
+def _history(state: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The earlier states, the previous one appended (capped by the caller)."""
+    if not state:
+        return []
+    keys = ("status", "checked_at", "text_sha256", "text_sha_algo", "page_sha256")
+    return [*(state.get("history") or []), {k: state.get(k) for k in keys}]
 
 
 def _dead_since(prev: Dict[str, Any], now: float) -> str:
@@ -409,15 +454,12 @@ def _compare(
     """The live page against the approved one: unchanged, changed (queued), or a baseline."""
     from src.utils import find_pages
     from src.utils.find_queue import clean_for_log
-    from src.utils.html_safety import PageTooComplex, SanitizerFailed
+    from src.utils.html_safety import PageTooComplex
+    from src.utils.page_content import content_sha256
 
     fid = event["fetch_event_id"]
     try:
-        new_sha = find_pages.text_sha256(html)
-    except SanitizerFailed:
-        # infrastructure, already alerted once by html_safety: no baseline, no answer; retry later
-        _save(fid, _retry(event, state, now, later, "sanitizer unavailable"))
-        return RETRY
+        new_sha = content_sha256(html)
     except PageTooComplex as e:
         observe(
             "find_recheck",
@@ -426,18 +468,16 @@ def _compare(
             fetch_event_id=clean_for_log(fid, 40),
             why=clean_for_log(e, 120),
             note=(
-                "the page could not be compared (too large or too slow to strip), so"
-                " a change would go unseen; it is tried again after the interval. "
-                "Many of these: check html_safety's limits against these pages"
+                "the page could not be compared (too large, or its content could not be"
+                " parsed), so a change would go unseen; it is tried again after the interval."
+                " Many of these: check html_safety.MAX_PAGE_BYTES and page_content against"
+                " these pages"
             ),
         )
         _save(fid, _retry(event, state, now, later, "page too complex to compare"))
         return RETRY
     try:
         old_sha = _kept_text_sha(event, state)
-    except SanitizerFailed:
-        _save(fid, _retry(event, state, now, later, "sanitizer unavailable"))
-        return RETRY
     except find_pages.PageReadFailed as e:
         return _page_read_failed(event, state, now, e)
     except KeptPageLost as e:

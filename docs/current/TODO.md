@@ -731,6 +731,25 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   Baike, social posts) of little value for US personnel, and finds are not translated. Remaining
   engines: Google, DuckDuckGo, Ecosia (DuckDuckGo and Ecosia both draw largely on Bing's index,
   which is why DuckDuckGo's answers look like Bing's from a non-AWS egress).
+  Update 2026-12-15: items 5 and 6 built (`src/utils/page_rejections.py`, `src/utils/page_content.py`;
+  tests `tests/test_page_rejections.py`, `tests/test_page_content.py`).
+  5: a title / snippet NO is cached for good (10 years) under its verdict key (entity + its
+  context: a new alias asks again); a NO on the page's OWN TEXT, or a page graded unreliable, is kept
+  for good per (entity, `page_key`) whatever the context, and checked before any Grok question
+  (read-only; the planner never writes). Only own-text relevance rejections count toward a site ban
+  (not title NOs: a good site returns many namesake pages; not unreliable grades). Never banned: a site
+  with any accepted page, a name that is not a plain host (it goes into a shell command in the notice),
+  or a site under `openserp.site_ban_exempt` (.gov, .mil, .edu, wikipedia.org) or `open_blocklists`'
+  exclusions (archive.org, ibiblio.org, gutenberg.org, hathitrust.org, ...). The ban is
+  `exclude_domain` + an alert (Slack + email) naming `scripts/lift_site_ban.py <site>` (marks the site
+  accepted, then lifts). `openserp.site_ban_entities` = 5 - **owner to confirm N**. No site is banned
+  in an environment until `scripts/lift_site_ban.py --backfill-accepted` has run once there (marks the
+  site of every stored OpenSERP find accepted; `OBSERV page_rejections.backfill_missing` says so).
+  6: one content definition (chrome, iframes, and class/id ad / sponsor / promo / cookie / newsletter /
+  related elements removed) for the Grok page text and the re-check checksum; the checksum is taken
+  of the page as fetched (`page_content_sha256` on the find; the kept copy has lost class/id to the
+  sanitizer) and stamped `text_sha_algo`; a find kept or checked under the old checksum is
+  re-baselined silently (`OBSERV find_recheck.rebaselined`), never queued as changed for that.
 - **TODO (owner 2026-12-12) [EXPLORATION · OpenSERP egress] VPN to other regions and compare
   engine results.** Re-run the engine probe (Google, Bing, Yandex, Baidu, DuckDuckGo; the same
   three queries) through VPN exits in several regions (e.g. EU, UK, Asia) and from other AWS

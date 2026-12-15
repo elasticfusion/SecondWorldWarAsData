@@ -269,10 +269,12 @@ def test_unreadable_events_are_said(monkeypatch, caplog):
 
 
 def test_the_text_checksum_ignores_markup_and_whitespace():
-    a = find_pages.text_sha256("<p>The   3rd&nbsp;Armored</p>")
-    b = find_pages.text_sha256("<div><b>The 3rd</b>\n Armored</div>")
+    from src.utils.page_content import content_sha256
+
+    a = content_sha256("<p>The   3rd&nbsp;Armored</p>")
+    b = content_sha256("<div><b>The 3rd</b>\n Armored</div>")
     assert a == b
-    assert a != find_pages.text_sha256("<p>The 4th Armored</p>")
+    assert a != content_sha256("<p>The 4th Armored</p>")
 
 
 def test_settings_come_from_config_and_bad_values_fall_back():
@@ -369,7 +371,7 @@ def test_a_page_too_complex_to_compare_is_said(monkeypatch, web, caplog):
     def boom(html):
         raise PageTooComplex("too big")
 
-    monkeypatch.setattr(find_pages, "text_sha256", boom)
+    monkeypatch.setattr("src.utils.page_content.content_sha256", boom)
     with caplog.at_level(logging.WARNING):
         _run_on(monkeypatch, [event])
     assert "OBSERV find_recheck.page_too_complex" in caplog.text

@@ -56,6 +56,7 @@ def test_old_baseline_is_kept_when_flagged(monkeypatch, _saved):
     state = {
         "status": fr.UNCHANGED,
         "text_sha256": "sha256:old",
+        "text_sha_algo": "content-v1",
         "history": [],
     }
     monkeypatch.setattr(

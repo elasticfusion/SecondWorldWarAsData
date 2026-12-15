@@ -189,6 +189,9 @@ _METRIC_KEYS = (
     # a page the title + snippet said yes to whose own text said no (owner 2026-12-11): not queued
     "pages_not_about",
     "pages_about",  # ... and whose text said yes (the NO rate is not_about / (about + not_about))
+    # results / pages rejected for this entity before (page_rejections, permanent): not asked
+    "verify_rejected_before",
+    "pages_rejected_before",
     # results asked about in a batched relevance request (one request per query's results)
     "verify_batched",
     # batched answers without a clear verdict for every result (asked one by one instead)
@@ -1922,6 +1925,73 @@ def _verify_key(context: str, title: str, url: str, entity_key: str = "") -> str
     return json.dumps([context, title, url], ensure_ascii=False)
 
 
+def _site_ban_settings() -> "tuple[int, tuple]":
+    """``openserp.site_ban_entities`` (1-1000, default 5: owner to confirm) and
+    ``openserp.site_ban_exempt`` (site suffixes never banned automatically)."""
+    from src.utils import page_rejections
+
+    cfg = _openserp_cfg()
+    n = _config_int(cfg, "site_ban_entities", page_rejections.DEFAULT_BAN_AFTER)
+    exempt = cfg.get("site_ban_exempt", page_rejections.DEFAULT_EXEMPT)
+    if not isinstance(exempt, (list, tuple)) or not all(
+        isinstance(x, str) for x in exempt
+    ):
+        observe_warn_counted(
+            "openserp",
+            "bad_site_ban_exempt",
+            key=("site_ban_exempt",),
+            every=500,
+            note="not a list of site suffixes; using the default "
+            f"{list(page_rejections.DEFAULT_EXEMPT)}. Fix openserp.site_ban_exempt in config.yaml",
+        )
+        exempt = page_rejections.DEFAULT_EXEMPT
+    return n, tuple(exempt)
+
+
+def _reject_page(entity_key: str, url: str, why: str, page_read: bool) -> None:
+    """The page is rejected for this entity for good (``page_rejections``); a page whose own text
+    was rejected counts toward its site's ban."""
+    from src.utils import page_rejections
+
+    if not entity_key:
+        return
+    n, exempt = _site_ban_settings() if page_read else (1, ())
+    page_rejections.reject(
+        entity_key, url, why, page_read=page_read, ban_after=n, exempt=exempt
+    )
+
+
+def _cache_verdict(cache_key: str, answer: str) -> None:
+    """Cache a fresh relevance verdict: a YES for the retention window; a NO for good
+    (``page_rejections.PERMANENT_DAYS``, owner 2026-12-12) under its key, which carries the
+    entity AND its context, so a new alias still asks again. Read-only paths never write.
+    """
+    from src.utils.page_rejections import PERMANENT_DAYS
+    from src.utils.search_cache import cache_result
+
+    days = _URL_FETCH_RETENTION_DAYS if answer == "YES" else PERMANENT_DAYS
+    cache_result("openserp_verify", cache_key, answer, positive_days=days)
+    _metric("verify_yes" if answer == "YES" else "verify_no")
+
+
+def _known_verdict(cache_key: str, entity_key: str, url: str) -> Optional[str]:
+    """The verdict already known for this result (read-only): the cached one ("YES" / "NO"),
+    else "NO" when the page's own text was rejected for this entity before (permanent, whatever
+    the context now), else None (ask)."""
+    from src.utils import page_rejections
+    from src.utils.search_cache import get_cached
+
+    cached = get_cached("openserp_verify", cache_key)
+    if cached == "YES":
+        return "YES"
+    if cached in ("NO", "NOT_FOUND"):
+        return "NO"
+    if entity_key and page_rejections.is_rejected(entity_key, url):
+        _metric("verify_rejected_before")
+        return "NO"
+    return None
+
+
 def _verify_result(
     candidate_title: str,
     expected_context: str,
@@ -1939,16 +2009,13 @@ def _verify_result(
     if not grok_client:
         # No verifier available -> cannot confirm relevance -> reject (fail-closed).
         return False
-    from src.utils.search_cache import cache_result, get_cached
-
     cache_key = _verify_key(expected_context, candidate_title, url, entity_key)
     prompt = _single_verify_prompt(expected_context, candidate_title, snippet, url)
     model = _model_for(grok_client, "openserp_verify")
-    cached = get_cached("openserp_verify", cache_key)
-    if cached in ("YES", "NO", "NOT_FOUND"):
-        verdict = "YES" if cached == "YES" else "NO"
-        _trace_verdict(candidate_title, url, verdict, prompt, model, cached=True)
-        return verdict == "YES"
+    known = _known_verdict(cache_key, entity_key, url)
+    if known:
+        _trace_verdict(candidate_title, url, known, prompt, model, cached=True)
+        return known == "YES"
 
     try:
         answer = _ask_verdicts(
@@ -1958,10 +2025,7 @@ def _verify_result(
         _metric("verify_failed")
         raise
     _trace_verdict(candidate_title, url, answer, prompt, model, cached=False)
-    cache_result(
-        "openserp_verify", cache_key, answer, positive_days=_URL_FETCH_RETENTION_DAYS
-    )
-    _metric("verify_yes" if answer == "YES" else "verify_no")
+    _cache_verdict(cache_key, answer)
     logger.info(
         "Grok verify [%s]: %s — '%s'",
         answer,
@@ -1982,8 +2046,6 @@ def _prefilter_verify_cache(
     """Compute per-result cache keys (EXACTLY as _verify_result) and consult the cache. Fills
     ``verdicts`` for already-decided results and returns (cache_keys, indices_still_needing_Grok).
     """
-    from src.utils.search_cache import get_cached
-
     cache_keys: List[str] = []
     to_verify: List[int] = []
     for i, r in enumerate(results):
@@ -1991,15 +2053,15 @@ def _prefilter_verify_cache(
         url = str(r.get(url_key, "") or "")
         cache_key = _verify_key(expected_context, title, url, entity_key)
         cache_keys.append(cache_key)
-        cached = get_cached("openserp_verify", cache_key)
-        if cached in ("YES", "NO", "NOT_FOUND"):
+        cached = _known_verdict(cache_key, entity_key, url)
+        if cached:
             verdicts[i] = cached == "YES"
             # a cached verdict counts in the entity's outcome too (a resumed run is mostly
             # cache hits); its prompt is the one-result prompt that decided it
             _trace_verdict(
                 title,
                 url,
-                "YES" if cached == "YES" else "NO",
+                cached,
                 _single_verify_prompt(
                     expected_context, title, str(r.get("description", "") or ""), url
                 ),
@@ -2080,8 +2142,6 @@ def _verify_results_batch(
         # No verifier available -> cannot confirm any -> reject all (fail-closed).
         return verdicts
 
-    from src.utils.search_cache import cache_result
-
     # Pre-compute per-result cache keys (EXACTLY as _verify_result) and consult the cache so
     # already-decided results stay free (no Grok call) on repeat runs.
     cache_keys, to_verify = _prefilter_verify_cache(
@@ -2112,13 +2172,7 @@ def _verify_results_batch(
     for n, idx in enumerate(to_verify):
         answer = answers[n]
         verdicts[idx] = answer == "YES"
-        cache_result(
-            "openserp_verify",
-            cache_keys[idx],
-            answer,
-            positive_days=_URL_FETCH_RETENTION_DAYS,
-        )
-        _metric("verify_yes" if answer == "YES" else "verify_no")
+        _cache_verdict(cache_keys[idx], answer)
     logger.info(
         "Grok batch verify: %d results for '%s' -> %d YES",
         len(to_verify),
@@ -2201,7 +2255,7 @@ def _grok_summarize_html(
         # about the subject, but not a source to cite: never queued; the registry records the
         # page as looked at and not relevant (as for a page not about the subject)
         _metric("pages_unreliable")
-        return _NOT_ABOUT_SENTINEL
+        return _UNRELIABLE_SENTINEL
     _metric("pages_about")
     if provenance is not None:
         provenance["reliability_grade"] = grade
@@ -2234,20 +2288,22 @@ _PAGE_VERDICT_SYSTEM = (
 # the page is not about this entity (its text said no): not a fetch failure, so no REJECT is
 # cached for the URL (the registry already records the page as looked at)
 _NOT_ABOUT_SENTINEL = "\x00__NOT_ABOUT__\x00"
+# about the subject but graded unreliable (``reliability_reject_grade``): not queued, rejected for
+# the entity, but NOT a relevance rejection, so it never counts toward its site's ban
+_UNRELIABLE_SENTINEL = "\x00__UNRELIABLE__\x00"
+_NOT_FOUND_SENTINELS = (_NOT_ABOUT_SENTINEL, _UNRELIABLE_SENTINEL)
 
 
 def _page_text(html: str) -> str:
-    """The page's text as Grok judges it: the shared sanitizer drops scripts, styles, menus,
-    headers and footers and prefers the main / article region (``_strip_html_boilerplate``; a
-    page that opens with kilobytes of script would otherwise be judged on its script), then tags
-    go, and any run of < or > is broken so the page cannot close the prompt's fence."""
+    """The page's text as Grok judges it: the page's content (``page_content.content_text``:
+    scripts, styles, menus, headers, footers, ads and promotions dropped, the main / article
+    region preferred - the same content a re-check's checksum is of), then any run of < or > is
+    broken so the page cannot close the prompt's fence."""
     import re as _re
 
-    from src.ingestion.text_converters import _strip_html_boilerplate
+    from src.utils.page_content import content_text
 
-    text = _re.sub(r"<[^>]+>", " ", _strip_html_boilerplate(html))
-    text = _re.sub(r"<{3,}|>{3,}", " ", text)
-    return _re.sub(r"\s+", " ", text).strip()[:_PAGE_CHARS]
+    return _re.sub(r"<{3,}|>{3,}", " ", content_text(html)).strip()[:_PAGE_CHARS]
 
 
 def _page_verdict_prompt(context: str, url: str, text: str) -> str:
@@ -2480,7 +2536,7 @@ def _record_summary(
     The entry is URL-wide (the 90-day "looked at" rule, owner 2026-12-11: ``_find_known``): a
     page judged NOT about one entity is not looked at for another within the window either, and
     its cached summary (same window) is never reused for another entity inside it."""
-    about = bool(summary) and summary != _NOT_ABOUT_SENTINEL
+    about = bool(summary) and summary not in _NOT_FOUND_SENTINELS
     _finalize_url(url, result, about, context)
     if about and provenance is not None:
         provenance["page_html"] = result.content
@@ -2604,6 +2660,43 @@ def _with_document(result: Dict[str, Any], html: Any) -> Dict[str, Any]:
     return result
 
 
+def _known_dead_end(url: str, entity_key: str, cached: Optional[str]) -> bool:
+    """True when the page is not worth a question: rejected for this entity before (for good),
+    unfetchable, or to be retried later (``cached``: the URL-wide verdict)."""
+    from src.utils import page_rejections
+
+    if entity_key and page_rejections.is_rejected(entity_key, url):
+        _metric("pages_rejected_before")
+        return True
+    return cached in ("REJECT", _RETRY_VERDICT)
+
+
+def _summary_missed(summary: Optional[str], url: str, entity_key: str) -> bool:
+    """True when the page gave no summary (and what that means is recorded)."""
+    if summary == _RETRY_SENTINEL:
+        # walled / rate-limited, no archive: not a negative, but not fetched again for an hour
+        _cache_url_verdict(url, _RETRY_VERDICT, ttl_days=RETRY_LATER_HOURS / 24)
+        _metric("urls_retry_later")
+        return True
+    if summary in _NOT_FOUND_SENTINELS:
+        # the page's own text is not about this entity (counted toward its site's ban), or not a
+        # source to cite (not counted): rejected for this entity for good. Not a fetch failure:
+        # no URL-wide REJECT is cached
+        why = "page" if summary == _NOT_ABOUT_SENTINEL else "unreliable"
+        _reject_page(entity_key, url, why, page_read=summary == _NOT_ABOUT_SENTINEL)
+        return True
+    if summary == _SKIP_SENTINEL:
+        # already searched (reuse) or deferred (retry later): a prior/positive summary (if any)
+        # is served from the shared url-keyed verdict cache, or a later run resolves the deferral
+        return True
+    if not summary:
+        # Verified-relevant but the page could not be fetched/summarized: still a negative for
+        # reprocessing purposes -> cache REJECT so we don't retry the fetch for 90 days.
+        _cache_url_verdict(url, "REJECT")
+        return True
+    return False
+
+
 def process_positive_url(
     url: str,
     title: str,
@@ -2625,35 +2718,24 @@ def process_positive_url(
     """
     import time as _time
 
-    if not url:
-        return None
-    cached = _url_verdict_cached(url)
-    if cached in ("REJECT", _RETRY_VERDICT):  # page state: unfetchable, or retry later
+    from src.utils import page_rejections
+
+    cached = _url_verdict_cached(url) if url else None
+    if not url or _known_dead_end(url, entity_key, cached):
         return None
     if not _verify_result(
         title, context, grok_client, snippet=snippet, url=url, entity_key=entity_key
     ):
         return None  # not about this entity: cached for it alone, never URL-wide
     if cached:  # positive summary cached: the page it was made from was kept then
+        page_rejections.accept(
+            url
+        )  # its site has an accepted page (older ones predate this)
         return _from_cached_summary(url, title, cached)
 
     prov: Dict[str, Any] = {}
     summary = _summarize_url_page(url, context, grok_client, provenance=prov)
-    if summary == _RETRY_SENTINEL:
-        # walled / rate-limited, no archive: not a negative, but not fetched again for an hour
-        _cache_url_verdict(url, _RETRY_VERDICT, ttl_days=RETRY_LATER_HOURS / 24)
-        _metric("urls_retry_later")
-        return None
-    if summary in (_SKIP_SENTINEL, _NOT_ABOUT_SENTINEL):
-        # SKIP: already searched (reuse) or deferred (retry later); NOT_ABOUT: the page's own text
-        # is not about this entity (pages_not_about). Neither is a fetch failure: no REJECT is
-        # cached; a prior/positive summary (if any) is served from the shared url-keyed verdict
-        # cache above, or a later run resolves the deferral.
-        return None
-    if not summary:
-        # Verified-relevant but the page could not be fetched/summarized: still a negative for
-        # reprocessing purposes -> cache REJECT so we don't retry the fetch for 90 days.
-        _cache_url_verdict(url, "REJECT")
+    if _summary_missed(summary, url, entity_key) or not summary:
         return None
     _metric("urls_fetched")  # a real page fetch+summarize (cache hits return earlier)
     raw_html = prov.pop("page_html", "")
@@ -2662,6 +2744,7 @@ def process_positive_url(
     if not page["page_kept"]:
         _metric("pages_not_kept")  # find_pages logged the error
     _cache_url_verdict(url, summary)
+    page_rejections.accept(url)
     result: Dict[str, Any] = {
         "url": url,  # ALWAYS the original source URL (citation anchor)
         "title": title,
@@ -2731,8 +2814,6 @@ def _would_ask(
 ) -> bool:
     """Whether ``find_page`` would send Grok a question about this result (the same checks, in
     its order, and no verdict cached for this entity yet)."""
-    from src.utils.search_cache import get_cached
-
     url = r.get("url")
     if not url or (keep is not None and not keep(r)):
         return False
@@ -2745,8 +2826,8 @@ def _would_ask(
         return False  # find_page meets the same and leaves the entity unsearched
     if _url_verdict_cached(url) in ("REJECT", _RETRY_VERDICT):
         return False
-    key = _verify_key(context, "", url, _entity_key(origin))
-    return get_cached("openserp_verify", key) is None
+    entity = _entity_key(origin)
+    return _known_verdict(_verify_key(context, "", url, entity), entity, url) is None
 
 
 def prefetch_relevance(

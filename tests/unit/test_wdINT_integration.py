@@ -99,26 +99,30 @@ def test_already_queued_unknown_means_skip(monkeypatch, states, legacy, expect):
     )
 
 
-def test_recheck_sanitizer_failure_retries_without_baseline(monkeypatch):
+def test_recheck_content_checksum_failure_retries_without_baseline(monkeypatch):
     from src.enrichment import find_recheck as fr
-    from src.utils import find_pages
-    from src.utils.html_safety import SanitizerFailed
+    from src.utils import find_pages, page_content
+    from src.utils.html_safety import PageTooComplex
 
     saved = []
     monkeypatch.setattr(fr, "_save", lambda fid, rec: saved.append(rec) or True)
 
     def boom(_h):
-        raise SanitizerFailed("nh3 missing")
+        raise PageTooComplex("content not parsed")
 
-    monkeypatch.setattr(find_pages, "text_sha256", boom)
+    monkeypatch.setattr(page_content, "content_sha256", boom)
     event = {"fetch_event_id": "f1", "request_params": {}}
     assert fr._compare(event, None, "<p>x</p>", 1.0, 2.0) == fr.RETRY
     assert saved and saved[0].get("status") != fr.BASELINE
     assert not saved[0].get("text_sha256")
 
-    # the kept-page checksum path
-    monkeypatch.setattr(find_pages, "text_sha256", lambda h: "newsha")
-    monkeypatch.setattr(fr, "_kept_text_sha", lambda e, s: boom(None))
+    # a throttled read of the kept page: retried, the live page is not the baseline
+    monkeypatch.setattr(page_content, "content_sha256", lambda h: "newsha")
+
+    def read_failed(e, s):
+        raise find_pages.PageReadFailed("throttled")
+
+    monkeypatch.setattr(fr, "_kept_text_sha", read_failed)
     saved.clear()
     assert fr._compare(event, None, "<p>x</p>", 1.0, 2.0) == fr.RETRY
     assert saved and saved[0].get("text_sha256") != "newsha"
