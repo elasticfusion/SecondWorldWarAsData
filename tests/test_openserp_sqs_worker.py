@@ -704,3 +704,120 @@ def test_a_top_up_that_cannot_go_out_uses_the_cache_never_the_nat(
         monkeypatch.setattr(drain, "begin_fill", lambda *a, **k: False)
         monkeypatch.setattr(p, "_after_lost_race", lambda *a: p.RUN)
     assert _decide(tmp_path, aws, now=now) == p.USED
+
+
+# ---- owner 2026-12-15: replace the task on degraded engines; a gap between searches --------
+
+
+def test_the_poll_loop_exits_after_a_replacement_and_main_says_so(monkeypatch):
+    import openserp_worker as w
+
+    monkeypatch.setattr(w, "_replace", type(w._replace)())
+    finished = []
+
+    class SQS:
+        def receive_message(self, **k):
+            return {"Messages": [{"ReceiptHandle": "r", "Body": "{}"}]}
+
+    def degraded(body, url):
+        w._replace.set()
+        return "defer"
+
+    monkeypatch.setattr(w, "process_message", degraded)
+    monkeypatch.setattr(w, "_finish", lambda *a: finished.append(a[4]) or 0)
+
+    class Beat:
+        def __init__(self, *a):
+            self.lost = type(w._replace)()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+    monkeypatch.setattr(w, "_Heartbeat", Beat)
+    tally = {"done": 0, "skip": 0, "defer": 0, "bad_envelope": 0}
+    w._poll_loop(SQS(), "q", "http://o", 900, 5, tally)
+    assert finished == ["defer"]  # the message was re-queued, then the loop stopped
+    assert (
+        w.EXIT_REPLACE == 0
+    )  # the task stops either way; 0 keeps the stop-alert rule quiet
+
+
+def test_only_searches_that_go_out_are_paced(monkeypatch):
+    import openserp_worker as w
+    from src.enrichment import openserp_enrichment as oe
+
+    paced = []
+    monkeypatch.setattr(w, "_pace", lambda: paced.append(1))
+    issued = {"n": 0}
+    monkeypatch.setattr(oe, "_metric_value", lambda k: issued["n"])
+
+    def search(query, url, limit, start, images):
+        if query == "live":
+            issued["n"] += 1
+
+    monkeypatch.setattr(oe, "prefetch_search", search)
+    monkeypatch.setattr(
+        w,
+        "parse_searches",
+        lambda b: [("cached", False, 0, 10), ("live", False, 0, 10)],
+    )
+    monkeypatch.setattr(oe, "_new_trace", lambda *a: {"queries": []})
+    w.process_message({"entity_type": "people"}, "http://o")
+    assert paced == [1]
+
+
+def test_the_gap_waits_out_the_rest_of_the_interval(monkeypatch):
+    import openserp_worker as w
+
+    waits = []
+    monkeypatch.setattr(w._shutdown, "wait", lambda s: waits.append(round(s)))
+    clock = iter([100.0, 110.0, 110.0])
+    monkeypatch.setattr(w.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(w, "_gap", {"s": 45.0, "last": None})
+    w._pace()  # the first search of this process: no wait
+    w._pace()  # 10 s later: waits the other 35
+    assert waits == [35]
+
+
+def test_a_bad_gap_setting_falls_back(monkeypatch, caplog):
+    import logging
+
+    import openserp_worker as w
+
+    monkeypatch.setattr(
+        "src.utils.config.load_config",
+        lambda: {"openserp": {"worker_search_gap_seconds": "slow"}},
+    )
+    with caplog.at_level(logging.WARNING):
+        assert w.search_gap_seconds() == 45.0
+    assert "bad_search_gap" in caplog.text
+    monkeypatch.setattr(
+        "src.utils.config.load_config",
+        lambda: {"openserp": {"worker_search_gap_seconds": 0}},
+    )
+    assert w.search_gap_seconds() == 0.0
+
+
+def test_a_message_that_runs_out_of_time_is_sent_again(monkeypatch, caplog):
+    import logging
+
+    import openserp_worker as w
+    from src.enrichment import openserp_enrichment as oe
+
+    searched = []
+    monkeypatch.setattr(oe, "prefetch_search", lambda q, *a: searched.append(q))
+    monkeypatch.setattr(oe, "_metric_value", lambda k: 0)
+    monkeypatch.setattr(oe, "_new_trace", lambda *a: {"queries": []})
+    monkeypatch.setattr(
+        w, "parse_searches", lambda b: [("a", False, 0, 10), ("b", False, 0, 10)]
+    )
+    clock = iter([0.0, 1.0, w._MESSAGE_BUDGET_S + 1])
+    monkeypatch.setattr(w.time, "monotonic", lambda: next(clock))
+    with caplog.at_level(logging.WARNING):
+        assert w.process_message({"entity_type": "people"}, "http://o") == "defer"
+    assert searched == ["a"]
+    assert "OBSERV openserp_worker.message_out_of_time" in caplog.text
+    assert w._MESSAGE_BUDGET_S < w._MAX_ENTITY_SECONDS

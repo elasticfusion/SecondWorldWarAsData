@@ -340,6 +340,17 @@ Resources:
                   ForAllValues:StringEquals:
                     dynamodb:LeadingKeys:
                       - openserp_engines#approved
+              - Sid: SiteDenylist
+                Effect: Allow
+                # url_registry.is_domain_excluded (excludedomain#<host>, read only): a search's
+                # top-10 unique links do not count banned sites (openserp_enrichment._Unique)
+                Action: dynamodb:GetItem
+                Resource:
+                  - !Ref CacheTableArn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - excludedomain#*
               - Sid: Alerts
                 Effect: Allow
                 Action:

@@ -32,6 +32,7 @@ logger = logging.getLogger("openserp_worker")
 from src.utils.observe import (  # noqa: E402
     observe,
     observe_error,
+    observe_warn,
     observe_warn_counted,
 )
 from src.enrichment.openserp_plan import (  # noqa: E402
@@ -48,6 +49,12 @@ _MAX_ENTITY_SECONDS = (
 )  # hard cap: stop heartbeating a stuck entity -> redeliver/DLQ
 
 _shutdown = threading.Event()
+# owner 2026-12-15: after a degraded-engine stop the worker is REPLACED, not paused - a new Fargate
+# task usually gets a new public IP, and the engines CAPTCHA by address (the pause kept the same one)
+_replace = threading.Event()
+# the exit code when the worker asks for a fresh task: 0 (the essential container's exit stops the
+# task and the service starts another; a non-zero code would also wake the task-stop alert rule)
+EXIT_REPLACE = 0
 
 
 def _valid_search(s: Any, limit: int, pages: int) -> Optional[Search]:
@@ -189,35 +196,101 @@ from src.utils.grok_models import (  # noqa: E402
 
 
 def _pause_on_outage(e: BaseException) -> str:
-    """The breaker opened (OpenSERP down) or its engines are degraded (``search_answer``): say
-    which, pause, then look again - an open breaker would stop every later message too.
-    """
+    """The breaker opened (OpenSERP down): say so, pause, then look again - an open breaker would
+    stop every later message too. Degraded engines (``search_answer``) replace the task instead
+    (``_replace_task``): pausing kept the address the engines CAPTCHA."""
     import src.enrichment.openserp_enrichment as oe
     from src.utils.grok_models import SearchDegraded
 
-    degraded = isinstance(e, SearchDegraded)
+    if isinstance(e, SearchDegraded):
+        return _replace_task()
     observe_error(
         "openserp_worker",
-        "engines_degraded" if degraded else "openserp_down",
-        note=f"pausing {OUTAGE_PAUSE_S}s; the message is sent again later. "
-        + (
-            "OpenSERP answers but its engines do not: look for 'CAPTCHA detected' in the "
-            "OpenSERP task's log and which engines still answer"
-            if degraded
-            else "Check the openserp sidecar's health and logs"
-        ),
+        "openserp_down",
+        note=f"pausing {OUTAGE_PAUSE_S}s; the message is sent again later. Check the "
+        "openserp sidecar's health and logs",
         pause_s=OUTAGE_PAUSE_S,
     )
     _shutdown.wait(OUTAGE_PAUSE_S)  # a SIGTERM ends the pause at once
-    oe.reset_circuit()  # the breaker and the degraded streak start again
-    if degraded:
-        # stop_run also stopped every Grok call in this process for its window: the worker
-        # searches again after its pause, so THAT stop is over too (only that one: a funding or
-        # outage stop from another caller is never cleared here)
-        from src.utils import grok_models
+    oe.reset_circuit()  # the breaker starts again
+    return "defer"
 
-        if grok_models.transient_stop_class() is SearchDegraded:
-            grok_models.clear_transient_stop()
+
+_GAP_DEFAULT_S = 45.0
+# a message stops being searched before the heartbeat's cap (_MAX_ENTITY_SECONDS): with the gap
+# between searches a large message could outlast it, lose its visibility and be searched twice
+_MESSAGE_BUDGET_S = _MAX_ENTITY_SECONDS - 5 * 60
+
+
+def _out_of_time(done: int, total: int) -> str:
+    """Re-queue a message that ran out of time: its answers so far are cached (the replay
+    costs nothing), the rest are sent later."""
+    observe_warn_counted(
+        "openserp_worker",
+        "message_out_of_time",
+        key=("budget",),
+        every=25,
+        searched=done,
+        searches=total,
+        budget_s=_MESSAGE_BUDGET_S,
+        note="a message's searches did not fit its time with the gap between searches; it was "
+        "sent again later (its answers so far are cached). Many of these: lower "
+        "openserp.worker_search_gap_seconds or raise openserp.worker_visibility_seconds",
+    )
+    return "defer"
+
+
+def search_gap_seconds() -> float:
+    """``openserp.worker_search_gap_seconds`` (0-600, default 45): the least time between two
+    searches this worker sends out (owner 2026-12-15: slower per address, fewer CAPTCHAs).
+    """
+    from src.utils.config import load_config
+
+    raw = (load_config().get("openserp") or {}).get(
+        "worker_search_gap_seconds", _GAP_DEFAULT_S
+    )
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and 0 <= raw <= 600:
+        return float(raw)
+    observe_warn_counted(
+        "openserp_worker",
+        "bad_search_gap",
+        key=("worker_search_gap_seconds",),
+        every=500,
+        value=str(raw)[:20],
+        note=f"not a number from 0 to 600; using {_GAP_DEFAULT_S:.0f}. Fix "
+        "openserp.worker_search_gap_seconds in config.yaml",
+    )
+    return _GAP_DEFAULT_S
+
+
+_gap: dict = {"s": None, "last": None}  # last: this process has sent no search yet
+
+
+def _pace() -> None:
+    """Wait out the rest of the gap since this worker's last search (a SIGTERM ends it)."""
+    if _gap["s"] is None:
+        _gap["s"] = search_gap_seconds()
+    if _gap["last"] is not None:
+        wait = _gap["last"] + float(_gap["s"]) - time.monotonic()
+        if wait > 0:
+            _shutdown.wait(wait)
+    _gap["last"] = time.monotonic()
+
+
+def _replace_task() -> str:
+    """The engines answer this task's address with CAPTCHAs: re-queue the message (delayed)
+    and exit after it, so the ECS service starts a fresh task (usually a new public IP).
+    """
+    observe_warn(  # one per task (each replacement is a new process): a log line, not an alert
+        "openserp_worker",
+        "engines_degraded",
+        note="this task is replaced (a new task usually has a new public IP); the message is "
+        "sent again later. If replacements keep recurring, the engines CAPTCHA every AWS "
+        "address: look for 'CAPTCHA detected' in this log group's openserp streams and which "
+        "engines still answer, and raise openserp.worker_search_gap_seconds",
+        action="replace_task",
+    )
+    _replace.set()
     return "defer"
 
 
@@ -245,11 +318,17 @@ def process_message(body: dict, openserp_url: str) -> str:
         )
         return "skip"
     trace = oe._new_trace(entity, "", {}, "")
+    started = time.monotonic()
     try:
         with oe._tracing(trace):
             for query, images, start, limit in searches:
+                if time.monotonic() - started > _MESSAGE_BUDGET_S:
+                    return _out_of_time(len(trace["queries"]), len(searches))
                 # the answer only (no link-safety or site filter: Phase 3 applies them)
+                issued = oe._metric_value("queries_issued")
                 oe.prefetch_search(query, openserp_url, limit, start, images)
+                if oe._metric_value("queries_issued") > issued:
+                    _pace()  # it went out to the engines (a cached answer costs nothing)
     except ServiceUnreachable as e:
         return _pause_on_outage(e)
     statuses = [q["status"] for q in trace["queries"]]
@@ -371,6 +450,7 @@ def run_worker(
     idle_exit_polls: int = 5,
 ) -> int:
     """Receive-process-delete loop. Returns the number of messages completed (done+skip)."""
+    _replace.clear()  # a fresh run of this process is not (yet) asking to be replaced
     tally = {"done": 0, "skip": 0, "defer": 0, "bad_envelope": 0}
     try:
         return _poll_loop(
@@ -485,6 +565,8 @@ def _poll_loop(sqs, queue_url, openserp_url, visibility, idle_exit_polls, tally)
             # Interrupted mid-flight: leave the message for redelivery.
             break
         completed += _finish(sqs, queue_url, m, receipt, verdict, lost)
+        if _replace.is_set():
+            break  # the message is re-queued: exit, ECS starts a fresh task
     return completed
 
 
@@ -535,8 +617,9 @@ def main() -> int:
         queries_issued=m.get("queries_issued", 0),
         queries_cached=m.get("queries_cached", 0),
         unavailable=m.get("entities_unavailable", 0),
+        replaced=_replace.is_set(),
     )
-    return 0
+    return EXIT_REPLACE if _replace.is_set() else 0
 
 
 if __name__ == "__main__":
