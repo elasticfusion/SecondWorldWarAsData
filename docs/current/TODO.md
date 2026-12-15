@@ -315,6 +315,21 @@ quoted; nothing is built yet. Data repair (re-running people) waits for the owne
     of political party", P102) as a source needing no Grok call, and as an identity check (item 6).
 11. **Scans offered (read-only, S3)**: every surname-only person record against its full-name candidates
     (ties, rank conflicts, merged records whose name is shorter than an alias).
+12. **Awards and their citations** (Capt. Robert D. Rae, DSC). The owner's DuckDuckGo search "WWII
+    Capt. R. D. Rae" returns homeofheroes.com, sonsoflibertymuseum.org, tracesofwar.com and
+    valor.militarytimes.com (Hall of Valor) pages with his DSC and some biography; none reached the
+    pipeline (no URL-registry record) and his records have neither the award nor the citation.
+    (a) Awards from the book: `robert d rae.json` was made from Appendix I, the DSC recipients list
+    ("Rae, Capt. Robert D."), yet has no `military_awards`; every person in an award list gets that
+    award, citing the list's sub-event, with the (P) posthumous flag. (b) `_source_award_citations`
+    runs only inside a successful biography enrichment (both Rae records are `not_found`) and only
+    cites awards already recorded: run it for every person with an award, whatever the biography
+    lookups found. (c) Dedup: "R. D. Rae" (la Fiere causeway) and "Robert D. Rae" were never paired;
+    initials that agree with a full name, with the same rank and nationality, are a match signal.
+    (d) Search: "R. D. Rae" was searched on 2026-12-12 (the degraded-engine day); its two web queries
+    returned 5 results each and none reached Grok; "Robert D. Rae" has no search outcome recorded.
+    Queries use the most complete name and the person's known awards ("Robert D. Rae Distinguished
+    Service Cross"). A find still goes to the URL-review queue before it reaches the record.
 
 ## Owner reminders
 
