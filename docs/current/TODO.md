@@ -710,7 +710,7 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
      rejected for an entity stays rejected for that (entity, page) permanently (today 30 / 90
      days); a SITE whose pages are rejected for N different entities and never accepted joins the
      existing permanent site denylist (`url_registry.exclude_domain`) with an actionable notice
-     (N soft-coded in config.yaml; suggested 5 - owner to confirm). A page rejected for one person
+     (N soft-coded in config.yaml; 5, owner-confirmed 2026-12-15). A page rejected for one person
      is never banned for everyone (it may be about someone else).
   6. **Change detection without ads (owner: "is the page updated, exclusive of advertising"):**
      `find_recheck` compares `find_pages.text_sha256`, which drops scripts and markup but keeps all
@@ -742,7 +742,7 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   or a site under `openserp.site_ban_exempt` (.gov, .mil, .edu, wikipedia.org) or `open_blocklists`'
   exclusions (archive.org, ibiblio.org, gutenberg.org, hathitrust.org, ...). The ban is
   `exclude_domain` + an alert (Slack + email) naming `scripts/lift_site_ban.py <site>` (marks the site
-  accepted, then lifts). `openserp.site_ban_entities` = 5 - **owner to confirm N**. No site is banned
+  accepted, then lifts). `openserp.site_ban_entities` = 5 (owner-confirmed 2026-12-15). No site is banned
   in an environment until `scripts/lift_site_ban.py --backfill-accepted` has run once there (marks the
   site of every stored OpenSERP find accepted; `OBSERV page_rejections.backfill_missing` says so).
   6: one content definition (chrome, iframes, and class/id ad / sponsor / promo / cookie / newsletter /

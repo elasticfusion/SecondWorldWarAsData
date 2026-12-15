@@ -35,7 +35,7 @@ SITE_ENTITY = (
 )
 SITE_COUNT = "openserp_site_rejections"  # counter per site: different entities rejected
 SITE_ACCEPTED = "openserp_site_accepted"  # a site with a page accepted: never banned
-DEFAULT_BAN_AFTER = 5  # owner to confirm (TODO 692 item 5)
+DEFAULT_BAN_AFTER = 5  # owner-confirmed 2026-12-15 (TODO 692 item 5)
 DEFAULT_EXEMPT = (".gov", ".mil", ".edu", "wikipedia.org")
 LIFT_COMMAND = "scripts/lift_site_ban.py"
 BACKFILL_MARK = (

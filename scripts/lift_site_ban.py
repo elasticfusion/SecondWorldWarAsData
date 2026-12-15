@@ -15,13 +15,45 @@ Pages rejected for an entity stay rejected for that entity; only the site-wide b
 
 import argparse
 import logging
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 # Repo root on sys.path so `src.*` imports work when run as `python3 scripts/<name>.py`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import page_rejections, url_registry  # noqa: E402
+
+
+def use_dynamodb() -> bool:
+    """Point this process at the DynamoDB cache table named by ``CACHE_TABLE`` (a private copy of
+    config.yaml in AWS mode; the repo's config.yaml is not touched). False when it is not set:
+    the script never falls back to the local cache, where a ban or a mark would reach nothing.
+    """
+    from src.utils import config as cfg
+    from src.utils import search_cache
+
+    table = os.environ.get("CACHE_TABLE", "").strip()
+    if not table:
+        print(
+            "CACHE_TABLE is not set (e.g. dev-wwii-api-cache): nothing done",
+            file=sys.stderr,
+        )
+        return False
+    region = (
+        os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or "us-east-1"
+    )
+    private = Path(tempfile.mkdtemp(prefix="lift_site_ban-")) / "config.yaml"
+    shutil.copy(cfg._CONFIG_PATH, private)  # noqa: SLF001 - this process only
+    cfg.enable_aws_mode(region, cache_table=table, config_path=private)
+    cfg._CONFIG_PATH = private  # noqa: SLF001
+    search_cache._backend.clear()  # noqa: SLF001 - built again, now on DynamoDB
+    print(f"cache table: {table} ({region})")
+    return True
 
 
 def backfill_accepted() -> int:
@@ -66,6 +98,8 @@ def main(argv=None) -> int:
     )
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if not use_dynamodb():
+        return 2
     if args.backfill_accepted:
         return backfill_accepted()
     if not args.site:

@@ -57,6 +57,9 @@ def _script():
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod.use_dynamodb = (
+        lambda: True
+    )  # the tests' private local cache stands in for the table
     return mod
 
 
@@ -243,6 +246,40 @@ def test_backfill_marks_sites_with_finds_accepted(monkeypatch):
     assert mod.main(["--backfill-accepted"]) == 0
     assert pr.is_accepted("good.example") and not pr.is_accepted("other.example")
     assert pr.is_accepted(pr.BACKFILL_MARK)
+
+
+def test_the_script_needs_the_cache_table(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "lift_site_ban_real",
+        Path(__file__).resolve().parent.parent / "scripts/lift_site_ban.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.delenv("CACHE_TABLE", raising=False)
+    assert mod.main(["--backfill-accepted"]) == 2
+    assert not pr.is_accepted(pr.BACKFILL_MARK)
+
+
+def test_the_script_uses_a_private_aws_config(monkeypatch, tmp_path):
+    from src.utils import config as cfg
+
+    spec = importlib.util.spec_from_file_location(
+        "lift_site_ban_real2",
+        Path(__file__).resolve().parent.parent / "scripts/lift_site_ban.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    repo_cfg = tmp_path / "config.yaml"
+    repo_cfg.write_text("paths: {}\napi: {}\n", encoding="utf-8")
+    monkeypatch.setattr(cfg, "_CONFIG_PATH", repo_cfg)
+    monkeypatch.setenv("CACHE_TABLE", "dev-wwii-api-cache")
+    monkeypatch.setitem(search_cache._backend, "b", object())
+    assert mod.use_dynamodb()
+    assert cfg._CONFIG_PATH != repo_cfg
+    aws = cfg.load_config()["aws"]
+    assert aws["enabled"] is True and aws["cache_table"] == "dev-wwii-api-cache"
+    assert repo_cfg.read_text(encoding="utf-8") == "paths: {}\napi: {}\n"
+    assert "b" not in search_cache._backend
 
 
 def test_lift_domain_exclusion_deletes_the_row(monkeypatch):

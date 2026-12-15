@@ -1926,7 +1926,7 @@ def _verify_key(context: str, title: str, url: str, entity_key: str = "") -> str
 
 
 def _site_ban_settings() -> "tuple[int, tuple]":
-    """``openserp.site_ban_entities`` (1-1000, default 5: owner to confirm) and
+    """``openserp.site_ban_entities`` (1-1000, default 5: owner-confirmed 2026-12-15) and
     ``openserp.site_ban_exempt`` (site suffixes never banned automatically)."""
     from src.utils import page_rejections
 
