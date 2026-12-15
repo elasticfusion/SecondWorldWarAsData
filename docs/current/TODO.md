@@ -330,6 +330,20 @@ quoted; nothing is built yet. Data repair (re-running people) waits for the owne
     returned 5 results each and none reached Grok; "Robert D. Rae" has no search outcome recorded.
     Queries use the most complete name and the person's known awards ("Robert D. Rae Distinguished
     Service Cross"). A find still goes to the URL-review queue before it reaches the record.
+13. **Burial and memorial sources** (Lt. Col. William L. Turner, DSC (P)). The owner's DuckDuckGo search
+    "WWII William L. Turner" (5th link) returns project-legacy.org (veteran page with his burial plot);
+    the American Battle Monuments Commission (ABMC) database, weremember.abmc.gov (search
+    `https://weremember.abmc.gov/s?q=*&type=16&v=G&a=c`), was not working on 2026-12-15 - owner: "when
+    it is back to working, we should include it". Nothing in the code uses ABMC (only the NARA record
+    group listing). Add ABMC as a source for US war dead buried or memorialised overseas (cemetery,
+    plot, row, grave, date of death, unit, awards), first for people with a posthumous award or a
+    death in the book's period; add project-legacy.org pages as a known source. Each fact cites its
+    page; the site's terms and robots rules are checked first. His record is `not_found` with no award
+    (item 12(a): Appendix I lists "Turner, Lt. Col. William L. (P)").
+14. **Missing search outcomes** (observability): "William L. Turner" (searched 2026-12-13) and "Robert D.
+    Rae" have no line in `output/review/openserp_misses/`, so what their queries returned is unknown;
+    "R. D. Rae" has one. Every searched entity gets an outcome line (queries, results, verdicts, why
+    nothing was queued), whatever the outcome.
 
 ## Owner reminders
 
