@@ -49,6 +49,10 @@ FILL_STALE_SECONDS = 900  # sending a fill takes a minute or two
 DRAINED_USE_SECONDS = (
     3 * 86400
 )  # a resumed run (and its batch rounds) uses the drained fill
+# a drained fill whose cache still lacks searches (an answer the engines degraded is never cached)
+# is topped up through the workers this many times; then Phase 3 goes on without them - never
+# searching from the NAT (owner 2026-12-15: the searches go through the workers' own IPs)
+MAX_TOPUPS = 2
 _SKEW_S = 300
 _ROW_TTL_S = 30 * 86400
 _NAMES = {"#s": "status", "#r": "run"}  # reserved words in DynamoDB expressions
@@ -119,21 +123,34 @@ def _conditional(call: Any, **kwargs: Any) -> bool:
         raise
 
 
+def topups(row: Optional[Dict[str, Any]]) -> int:
+    """How many times the book's current fill was topped up (0 for a first fill)."""
+    return int(_num(row, "topups"))
+
+
 def begin_fill(
-    table: Any, book: str, run: str, seen: Optional[Dict[str, Any]], now: float
+    table: Any,
+    book: str,
+    run: str,
+    seen: Optional[Dict[str, Any]],
+    now: float,
+    topup: bool = False,
 ) -> bool:
     """Write the ``filling`` row, unless another writer changed it since ``seen`` was read
     (optimistic on the row's run and time: True when this run owns the fill). The book is put on
-    the active list first, so a fill is never left unwatched."""
+    the active list first, so a fill is never left unwatched. ``topup``: the searches a drained
+    fill's cache still lacks; the row counts it (``topups``) and keeps the first fill's start.
+    """
     _activate(table, book)
     item = {
         "cache_key": key(book),
         "book": book or "all",
         "status": FILLING,
         "run": run,
-        "created_at": int(now),
+        "created_at": int(_num(seen, "created_at") or now) if topup else int(now),
         "updated_at": int(now),
         "ttl": int(now + _ROW_TTL_S),
+        "topups": topups(seen) + 1 if topup else 0,
     }
     if seen is None:
         cond: Dict[str, Any] = {

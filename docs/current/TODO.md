@@ -780,6 +780,22 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
   the book's context (its sub-event places and dates) for place and unit image queries and for
   Grok's photo check (the book-scoped search context item); the cache key is the query text, so
   deploy only between Phase 3 runs and expect the image part of the next fill to be searched anew.
+- **TODO (owner 2026-12-15) [SEARCH · cost] A page visited once is never visited again.** Owner:
+  "once a page has been visited, there is no reason to visit it again". Today a page on an entity's
+  record or queued for review is never re-examined, but one only looked at (judged not relevant) is
+  skipped for 90 days (`url_registry.RETENTION_DAYS`, `_find_known` "looked_at") and then fetched
+  and Grok-checked again. Do: make "looked at" permanent per (entity, URL), keeping the 90-day
+  window only where the entity's context changed (a new alias or book: the verify key already
+  includes the context, `_verify_key`); fold into the 90-day soft-coding item below.
+- **TODO (owner 2026-12-15) [SEARCH · precision] Top 10 unique links per query, across engines.**
+  Owner: "top 10 unique links, so if bing returns 10 links but overlaps with google, it should keep
+  going until 10 is reached"; "the lower ranking by the search engine, the less relevancy". Today:
+  `openserp.results_per_query` 5 in `mode=any` (the first engine that answers; no cross-engine
+  merge). Do: `mode=balanced` (every approved engine, merged and de-duplicated by OpenSERP's
+  `DeduplicateResults`), limit 10, and the next result page while fewer than 10 unique links
+  remain (at most `max_result_pages`). Costs: about twice the Grok link checks, each engine asked
+  every query (block risk), and the search cache is keyed on the limit, so every search is sent
+  again: ship with the specific-image-queries item below, in one re-search.
 - **TODO (owner 2026-12-14) [CONFIG · soft-coding] Soft-code every 90-day window.** One setting
   exists, `enrichment.re_search_after_days` (default 90), but only `src/enrichment/enrichment_gate.py`
   reads it. The same 90 days is hard-coded in: `openserp_enrichment._openserp_recently_searched`

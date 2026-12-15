@@ -415,6 +415,8 @@ def test_a_drained_fill_runs_the_steps_and_the_run_end_closes_it(
     table, _sqs, _url = aws
     _planned(monkeypatch)
     _tree(tmp_path)
+    real_build = p.build_messages
+    monkeypatch.setattr(p, "build_messages", lambda *a, **k: [])  # every answer cached
     now = time.time()
     table.put_item(
         Item={
@@ -429,7 +431,98 @@ def test_a_drained_fill_runs_the_steps_and_the_run_end_closes_it(
     monkeypatch.setattr(p, "_clients", lambda config: (table, None))
     p.close("B", ON)
     assert drain.read(table, "B")["status"] == drain.DONE
+    monkeypatch.setattr(p, "build_messages", real_build)
     assert _decide(tmp_path, aws) == p.WAIT  # the next run fills again
+
+
+def _drained(table, now, topups=0):
+    table.put_item(
+        Item={
+            "cache_key": drain.key("B"),
+            "book": "B",
+            "status": drain.DRAINED,
+            "drained_at": int(now),
+            "updated_at": int(now),
+            "created_at": int(now) - 3600,
+            "run": "r0",
+            "topups": topups,
+        }
+    )
+
+
+def test_a_drained_fill_missing_searches_is_topped_up_through_the_workers(
+    tmp_path, aws, monkeypatch, caplog
+):
+    """Owner 2026-12-15: what the cache lacks goes through the workers' IPs, never the NAT."""
+    table, sqs, url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path, 2)
+    now = time.time()
+    _drained(table, now)
+    assert _decide(tmp_path, aws, now=now) == p.WAIT
+    row = drain.read(table, "B")
+    assert row["status"] == drain.DRAINING and row["topups"] == 1
+    assert row["created_at"] == int(now) - 3600  # the first fill's start is kept
+    assert "OBSERV phase3.openserp_topup" in caplog.text and "topup=1" in caplog.text
+    attrs = sqs.get_queue_attributes(
+        QueueUrl=url, AttributeNames=["ApproximateNumberOfMessages"]
+    )["Attributes"]
+    assert attrs["ApproximateNumberOfMessages"] == "2"
+
+
+def test_after_its_last_top_up_a_drained_fill_is_used_as_it_is(
+    tmp_path, aws, monkeypatch, caplog
+):
+    table, sqs, url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path, 2)
+    now = time.time()
+    _drained(table, now, topups=drain.MAX_TOPUPS)
+    assert _decide(tmp_path, aws, now=now) == p.USED  # bounded: no endless refill
+    assert "OBSERV phase3.openserp_topups_used" in caplog.text
+    attrs = sqs.get_queue_attributes(
+        QueueUrl=url, AttributeNames=["ApproximateNumberOfMessages"]
+    )["Attributes"]
+    assert attrs["ApproximateNumberOfMessages"] == "0"
+
+
+def test_a_used_fill_never_searches_from_the_nat(monkeypatch):
+    import src.enrichment.openserp_enrichment as oe
+
+    sent = []
+    monkeypatch.setattr(
+        "src.utils.fetch_provenance.recorded_fetch", lambda *a, **k: sent.append(1)
+    )
+    oe.block_live_search(True)
+    try:
+        with pytest.raises(oe._SearchBlocked):
+            oe._live_search("q", "http://o", 5, 0, {"rate_limit_seconds": 0})
+        assert sent == [] and oe.skipped_live_searches() == 1
+    finally:
+        oe.block_live_search(False)
+    assert oe.skipped_live_searches() == 0
+
+
+def test_phase3_blocks_live_searches_only_on_a_used_fill(monkeypatch, tmp_path):
+    import types
+
+    import phase3_enrich_data as P
+    import src.enrichment.openserp_enrichment as oe
+
+    seen = []
+    monkeypatch.setattr(oe, "block_live_search", lambda b: seen.append(b))
+    monkeypatch.setattr(oe, "reset_metrics", lambda: None)
+    monkeypatch.setattr(oe, "write_metrics", lambda d: None)
+    monkeypatch.setattr(P, "_update_lock_status", lambda s: None)
+    monkeypatch.setattr(P, "_run_openserp_entity_steps", lambda *a: 0)
+    monkeypatch.setattr(P, "_run_openserp_map_steps", lambda *a: 0)
+    for decision in (p.USED, p.RUN):
+        monkeypatch.setattr(P, "_openserp_fill_decision", lambda a, c, d=decision: d)
+        monkeypatch.setattr(P, "_openserp_waits_for_workers", lambda: False)
+        P._run_openserp_enrichment(
+            types.SimpleNamespace(output_dir=tmp_path), {}, None, None
+        )
+    assert seen == [True, False, False, False]  # set, then lifted at the group's end
 
 
 def test_an_old_drained_fill_is_filled_again(tmp_path, aws, monkeypatch):
@@ -548,3 +641,62 @@ def test_the_worker_caches_in_the_shared_table(monkeypatch, tmp_path):
     assert w.main() == 0
     aws_cfg = cfg.load_config(path)["aws"]
     assert aws_cfg["enabled"] is True and aws_cfg["cache_table"] == "dev-wwii-api-cache"
+
+
+def test_an_entity_with_a_blocked_search_is_never_stamped_searched(
+    monkeypatch, tmp_path
+):
+    """Even with other queries' results: the blocked one is the next fill's, so the entity must
+    stay unsearched; no OpenSERP-outage count either (it is not one)."""
+    import src.enrichment.openserp_enrichment as oe
+
+    counted = []
+    monkeypatch.setattr(oe, "_count_unavailable_run", lambda t: counted.append(t))
+    trace = {
+        "queries": [
+            {"query": "a", "status": "results", "results": 5},
+            {"query": "b", "status": "blocked", "results": 0},
+        ],
+        "verdicts": [{"verdict": "NO"}],
+    }
+    assert oe.search_outcome(trace, changed=False) == "unavailable"
+    assert oe._settle(tmp_path, trace, changed=False) is False and counted == []
+    trace["queries"] = [
+        {"query": "b", "status": "error", "results": 0}
+    ]  # a real outage
+    oe._settle(tmp_path, trace, changed=False)
+    assert len(counted) == 1
+
+
+def test_the_prefetch_traces_a_blocked_search_as_blocked(monkeypatch):
+    import src.enrichment.openserp_enrichment as oe
+
+    traced = []
+    monkeypatch.setattr(oe, "_breaker_is_open", lambda: False)
+    monkeypatch.setattr(oe, "_trace_query", lambda q, st, count=0: traced.append(st))
+
+    def blocked(*a):
+        raise oe._SearchBlocked("q")
+
+    monkeypatch.setattr(oe, "_search_answer", blocked)
+    assert oe.prefetch_search("q", "http://o") == []
+    assert traced == ["blocked"]
+
+
+@pytest.mark.parametrize("failure", ["send", "mark", "race"])
+def test_a_top_up_that_cannot_go_out_uses_the_cache_never_the_nat(
+    tmp_path, aws, monkeypatch, failure
+):
+    table, _sqs, _url = aws
+    _planned(monkeypatch)
+    _tree(tmp_path, 2)
+    now = time.time()
+    _drained(table, now)
+    if failure == "send":
+        monkeypatch.setattr(p, "enqueue", lambda *a: 0)
+    elif failure == "mark":
+        monkeypatch.setattr(p, "_mark_draining", lambda *a: None)
+    else:
+        monkeypatch.setattr(drain, "begin_fill", lambda *a, **k: False)
+        monkeypatch.setattr(p, "_after_lost_race", lambda *a: p.RUN)
+    assert _decide(tmp_path, aws, now=now) == p.USED

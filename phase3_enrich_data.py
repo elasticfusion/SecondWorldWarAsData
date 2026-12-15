@@ -513,7 +513,13 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
     openserp_url = config.get("external_maps", {}).get(
         "openserp_url", "http://localhost:7001"
     )
-    _openserp_fill_decision(args, config)
+    decision = _openserp_fill_decision(args, config)
+    from phase3_enqueue_openserp import USED
+    from src.enrichment import openserp_enrichment as _oe
+
+    # a used fill: what the cache lacks was topped up through the workers; never searched from
+    # the NAT here (its one IP gets blocked; owner 2026-12-15)
+    _oe.block_live_search(decision == USED)
     if _openserp_waits_for_workers():
         # the whole group runs in the resumed run (the map steps too: one OpenSERP pass); the
         # metrics are written by the run that searches
@@ -525,6 +531,8 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
             args, config, grok_client, run_step, openserp_url
         )
     finally:
+        _say_skipped_live_searches()
+        _oe.block_live_search(False)  # later steps / passes decide again
         # Durable OpenSERP effectiveness/health metrics -> output/metrics/openserp_metrics.json,
         # also when a step's batch round stops the run mid-group (the resumed run resets them)
         try:
@@ -537,6 +545,24 @@ def _run_openserp_enrichment(args, config, grok_client, run_step) -> int:
                 reason=type(e).__name__,
             )
     return enriched
+
+
+def _say_skipped_live_searches() -> None:
+    """The searches a used fill's cache lacked and this run did not send from the NAT."""
+    from src.enrichment import openserp_enrichment as _oe
+
+    skipped = _oe.skipped_live_searches()
+    if skipped:
+        observe_warn(
+            "phase3",
+            "openserp_live_searches_skipped",
+            skipped=skipped,
+            book=_fill_book(),
+            note="the worker fill was topped up its maximum times and the cache still lacks "
+            "these searches (each answer the engines degraded is never cached); their "
+            "entities stay unsearched and the book's next fill asks them again. Many: check "
+            "the worker service's log (/ecs/<env>-wwii-openserp-worker) for blocked engines",
+        )
 
 
 def _run_document_link_steps(args, config, grok_client, run_step) -> int:

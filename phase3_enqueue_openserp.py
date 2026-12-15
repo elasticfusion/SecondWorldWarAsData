@@ -36,6 +36,7 @@ ENTITY_DIRS = ("people", "equipment", "people_groups", "places")
 # WAIT: the workers search this book. RUN: the steps run now. USED: they run on a drained (or a
 # stale, taken-over) fill, which the run's clean end closes (``close``).
 WAIT, RUN, USED = "wait", "run", "used"
+TOPUP = "topup"  # internal to ``decide``: a drained fill whose cache lacks searches
 
 
 def workers_enabled(config: Dict[str, Any]) -> bool:
@@ -153,7 +154,8 @@ def _fill_failed(table: Any, book: str, run: str, sent: int, planned: int) -> st
         sent=sent,
         planned=planned,
         note="the search messages could not be handed to the workers; Phase 3 sends the "
-        "searches itself. Check the task role's sqs:SendMessage on the openserp-work queue",
+        "searches itself (a top-up: it uses the cached answers instead, never the NAT). "
+        "Check the task role's sqs:SendMessage on the openserp-work queue",
     )
     return RUN
 
@@ -199,7 +201,8 @@ def _observe_unmarked(
         planned=planned,
         note="DynamoDB failed marking the fill row draining, so the autoscaler will not scale "
         f"workers for the {sent} queued messages; {closed} and Phase 3 now runs the "
-        "searches itself (answers the workers cache later replay free). Check the task "
+        "searches itself (a top-up: it uses the cached answers instead, never the NAT; "
+        "answers the workers cache later replay free). Check the task "
         "role's dynamodb:UpdateItem on the cache table",
     )
 
@@ -214,7 +217,8 @@ def _observe_fill(book: str, sent: int, messages: List[Dict[str, Any]]) -> None:
             book=book,
             sent=sent,
             planned=len(messages),
-            note="some search messages were not sent; Phase 3 sends those searches itself",
+            note="some search messages were not sent; the next top-up of this fill sends those "
+            "searches (Phase 3 never sends them from the NAT on a used fill)",
         )
     observe(
         "phase3",
@@ -238,18 +242,38 @@ def _existing_fill(drain: Any, book: str, row: Any, now: float) -> str:
         observe("phase3", "openserp_waits_for_workers", book=book, status="ok")
         return WAIT
     if drain.usable_drained(row, now):
-        return USED
+        return _topup_or_used(drain, book, row)
     if drain.stale_drain(row, now):  # the autoscaler alerted
         observe_warn(
             "phase3",
             "openserp_fill_stale",
             book=book,
             note="the workers made no progress on this book's searches for "
-            f"{drain.STALE_SECONDS // 3600} h; Phase 3 sends them itself (slower). Check the "
-            "worker service's logs",
+            f"{drain.STALE_SECONDS // 3600} h; Phase 3 goes on with what the cache holds (it "
+            "never searches from the NAT) and the rest stay unsearched. Check the worker "
+            "service's logs",
         )
         return USED
     return ""
+
+
+def _topup_or_used(drain: Any, book: str, row: Any) -> str:
+    """A drained fill: TOPUP while the cache still lacks some of its searches and the fill was
+    topped up fewer than ``MAX_TOPUPS`` times (``decide`` then sends only the missing ones), else
+    USED. A used fill never searches from the NAT (``openserp_enrichment.block_live_search``).
+    """
+    from src.utils.observe import observe
+
+    if drain.topups(row) < drain.MAX_TOPUPS:
+        return TOPUP
+    observe(
+        "phase3",
+        "openserp_topups_used",
+        book=book,
+        topups=drain.topups(row),
+        status="ok",
+    )
+    return USED
 
 
 def _send_and_mark(
@@ -301,16 +325,32 @@ def decide(
     table, sqs = clients or _clients(config)
     row = drain.read(table, book)
     early = _existing_fill(drain, book, row, now)
-    if early:
+    if early and early != TOPUP:
         return early
     messages = build_messages(output_root, book, run, max_items)
     if not messages:
-        return RUN
+        return USED if early else RUN  # every answer cached: the steps replay them
     if not drain.begin_fill(
-        table, book, run, row, now
+        table, book, run, row, now, topup=bool(early)
     ):  # another writer got there first
-        return _after_lost_race(drain, table, book, now)
-    return _send_and_mark(drain, table, sqs, queue_url, book, run, messages)
+        lost = _after_lost_race(drain, table, book, now)
+        return USED if early and lost == RUN else lost
+    if early:
+        from src.utils.observe import observe
+
+        observe(
+            "phase3",
+            "openserp_topup",
+            book=book,
+            topup=drain.topups(row) + 1,
+            entities=len(messages),
+            searches=sum(len(m["searches"]) for m in messages),
+            status="ok",
+        )
+    decision = _send_and_mark(drain, table, sqs, queue_url, book, run, messages)
+    # a top-up that could not go out: the first fill's cached answers are used as they are
+    # (RUN would search from the NAT); the next run fills again
+    return USED if early and decision == RUN else decision
 
 
 def close(book: str, config: Dict[str, Any]) -> None:

@@ -195,6 +195,8 @@ _METRIC_KEYS = (
     "verify_batch_failed",
     # entities whose next search goes one result page deeper (paging)
     "pages_deeper",
+    # searches the cache lacked on a used worker fill: not sent from the NAT (block_live_search)
+    "live_search_skipped",
     "queries_cached",  # searches answered from the search-response cache (no query sent)
     "queries_cache_unusable",  # a cached answer of the wrong shape (asked again)
     # Google /goto "please wait" (search_redirect.NOT_READY): answers held for the second pass
@@ -776,6 +778,9 @@ def prefetch_search(
     except _SearchFailed:
         _trace_query(query, "error")
         return []
+    except _SearchBlocked:
+        _trace_query(query, "blocked")  # the next worker fill asks it
+        return []
     if deferrable and (still or _is_held(source, key)):
         _defer_entity(query)
     return _returned(query, mapped, cached=not asked)
@@ -825,6 +830,43 @@ def _returned(
     return mapped
 
 
+_LIVE = {"blocked": False, "skipped": 0}
+_LIVE_LOCK = threading.Lock()
+
+
+class _SearchBlocked(Exception):
+    """A search the cache lacks on a used worker fill: not sent from the NAT (``block_live_search``)."""
+
+
+def block_live_search(blocked: bool) -> None:
+    """Phase 3 on a used worker fill (owner 2026-12-15): a search the cache lacks is NOT sent
+    from here - this task's searches leave through the NAT, whose one IP the engines block (the
+    workers have their own). The query is traced ``blocked``: its entity is NOT stamped searched
+    (``search_outcome`` -> unavailable, even with other results), so the next fill asks it again;
+    ``skipped_live_searches`` counts them. Turning it off resets the count."""
+    with _LIVE_LOCK:
+        _LIVE["blocked"] = bool(blocked)
+        if not blocked:
+            _LIVE["skipped"] = 0
+
+
+def _refuse_if_blocked(query: str) -> None:
+    """``_SearchBlocked`` (counted) when live searches are blocked: nothing is sent, so it is
+    neither the breaker's nor a failure."""
+    with _LIVE_LOCK:
+        blocked = _LIVE["blocked"]
+        if blocked:
+            _LIVE["skipped"] += 1
+    if blocked:
+        _metric("live_search_skipped")
+        raise _SearchBlocked(query[:60])
+
+
+def skipped_live_searches() -> int:
+    with _LIVE_LOCK:
+        return int(_LIVE["skipped"])
+
+
 def _live_search(
     query: str,
     openserp_url: str,
@@ -840,6 +882,7 @@ def _live_search(
     """
     import time
 
+    _refuse_if_blocked(query)
     _metric("queries_issued")
     try:
         time.sleep(cfg.get("rate_limit_seconds", 5))
@@ -1367,7 +1410,9 @@ def commit_paging(trace: Dict[str, Any]) -> None:
     a failed one (nothing reaches here), and not when a query errored (the cursor stays).
     """
     p = trace.get("paging") or {}
-    if "start" not in p or any(q["status"] == "error" for q in trace["queries"]):
+    if "start" not in p or any(
+        q["status"] in ("error", "blocked") for q in trace["queries"]
+    ):
         return
     limit, pages = _paging_limits()
     nxt, why = _next_page_start(p, limit, pages)
@@ -1431,6 +1476,12 @@ def _model_for(grok_client: Any, cache_type: str) -> str:
         return ""
 
 
+def _not_searched(statuses: set) -> bool:
+    """A search was left to the workers (blocked: never stamped, even with other results), or
+    part of it did not happen and nothing came back."""
+    return "blocked" in statuses or ("error" in statuses and "results" not in statuses)
+
+
 def search_outcome(trace: Dict[str, Any], changed: bool) -> str:
     """found | unavailable | empty | excluded | rejected | nothing_new for one entity's search.
 
@@ -1442,8 +1493,8 @@ def search_outcome(trace: Dict[str, Any], changed: bool) -> str:
     if changed:
         return "found"
     statuses = {q["status"] for q in trace["queries"]}
-    if "error" in statuses and "results" not in statuses:
-        return "unavailable"  # part of the search did not happen and nothing came back
+    if _not_searched(statuses):
+        return "unavailable"
     if not trace["queries"] or statuses <= {"empty"}:
         return "empty"
     verdicts = trace["verdicts"]
@@ -1561,7 +1612,10 @@ def _settle(output_root: Path, trace: Dict[str, Any], changed: bool) -> bool:
     outcome = search_outcome(trace, changed)
     if outcome == "unavailable":
         _metric("entities_unavailable")
-        _count_unavailable_run(trace)
+        if not any(q["status"] == "blocked" for q in trace["queries"]):
+            _count_unavailable_run(
+                trace
+            )  # an OpenSERP outage; a blocked one is the fill's
         return False
     if outcome in ("empty", "excluded", "rejected"):
         _record_miss(output_root, trace, outcome)
