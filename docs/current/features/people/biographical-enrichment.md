@@ -110,21 +110,53 @@ Up to 5 URLs validated per person.
 
 ## Merging Logic
 
-**Simple fields** (only added if empty): `birth_date`, `birth_place`, `death_date`, `death_place`, `nationality`, `nationality_served`, `role_type`, `primary_group_id`, `biographical_details`
+Owner 2026-12-15: "We should capture all data in Grokipedia and Wikipedia. If there are
+disagreements, we leave that to the user ... DO NOT RESOLVE CONFLICTS, simply record the data"
+(`src/extraction/biography_sources.py`).
 
-**List fields** (merged, deduplicated): `ranks`, `units_served`, `education`, `military_awards`, `aliases`
-
-**Family**: Adds spouse if missing, merges children without duplicates.
-
-**Source tracking**: Each source adds an entry to `biography_sources`:
+**Every source is recorded.** Each source that answers has one `biography_sources` entry (asked
+again: the entry for the same source and page is replaced):
 ```json
 {
   "source": "Wikipedia",
-  "page": null,
-  "confidence": 0.8,
-  "fields_sourced": ["birth_date", "ranks"]
+  "page": "https://en.wikipedia.org/w/index.php?title=Albert_Speer&oldid=1389607229",
+  "confidence": 0.9,
+  "confidence_basis": "exact title match; military-relevant extract",
+  "fields_sourced": ["birth_date", "birth_place", "death_date", "group_affiliations"],
+  "fields_set": ["birth_place", "group_affiliations"],
+  "values": {"birth_date": "1905-03-19", "...": "the source's whole answer"},
+  "differs_from": {"birth_date": "Grokipedia", "death_date": "Grokipedia"}
 }
 ```
+`values` holds only the fields the prompt asks for (Grok's JSON comes from untrusted page text);
+`fields_set` are the top-level fields this source was first to set; `differs_from` names, per
+field, the source whose first-recorded top-level value this one disagrees with (`record` = the
+book's own text or a record from before `fields_set`). A date and its year are not a difference.
+
+**Top-level fields** keep the first value recorded (never overwritten): simple fields
+(`BIO_SIMPLE_FIELDS`) are filled when empty; list fields (`ranks`, `units_served`, `education`,
+`military_awards`, `aliases`) are the union; family adds a missing spouse and new children.
+
+**Group affiliations** a source states (party, armed service, government body, paramilitary,
+organisation; `prompts/biography.yaml`) are added only with the source's own sentence (`evidence`),
+the `source` and its `source_page`, and are merged with `people._merge_group_affiliations`. When
+people are linked to groups, an affiliation finds its group under its name, native name or an
+abbreviation; a stated one with no group creates a provisional one (`_create_provisional_group`,
+the unit path's creator; group type from `group_kind`, the sentence and page in its description,
+the other names as aliases). A title-implied membership never creates a group.
+
+**Each source is asked on its own** (`biographical_profile.biography_lookups`: per source
+`asked_at`, `result` found / not_found / failed, `page`). A source that answered is not asked again;
+a miss is asked again after `enrichment.re_search_after_days` (`enrichment_gate.should_re_search`);
+a failure (outage) next run, and it never stamps `not_found`. A record from before per-source
+lookups counts a source listed in `biography_sources` as answered, so a person found by one source
+is asked of the other (Andrew B. Cunningham).
+
+**Text read.** Wikipedia is fetched as the whole article (not the lead section; cached as
+`wikipedia_article`, up to 200,000 characters); the extraction reads the first
+`enrichment.biography_text_chars` (default 30,000) of each source.
+
+**Award citations** run for every person with an award after the lookups, whatever they found.
 
 ---
 

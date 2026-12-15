@@ -55,6 +55,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.31",
         "2.32",
         "2.33",
+        "2.34",
     ],
     "people_groups": [
         "2.24",

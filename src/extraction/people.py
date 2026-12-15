@@ -493,6 +493,17 @@ class GroupAffiliation(BaseModel):
     source_title: Optional[str] = Field(
         default=None, description="The title/honorific the membership was implied from"
     )
+    # --- Stated membership from a biography source (2.34) ---
+    role: Optional[str] = None  # "member", "Reich Minister", "officer"
+    from_date: Optional[str] = Field(default=None, alias="from")
+    to_date: Optional[str] = Field(default=None, alias="to")
+    native_name: Optional[str] = (
+        None  # "Nationalsozialistische Deutsche Arbeiterpartei"
+    )
+    abbreviations: list[str] = Field(default_factory=list)  # "NSDAP", "Nazi Party"
+    evidence: Optional[str] = None  # the source's own sentence that states it
+    source: Optional[str] = None  # "Wikipedia" / "Grokipedia"
+    source_page: Optional[str] = None  # the page the sentence is on
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -530,6 +541,12 @@ class BiographySource(BaseModel):
     EventID: Optional[str] = None
     Sub_eventID: Optional[str] = None
     BibliographyID: Optional[str] = None
+    # 2.34 (owner 2026-12-15: "capture all data ... DO NOT RESOLVE CONFLICTS"): everything this
+    # source said, the fields it was first to set at the top level, and per field the source whose
+    # (first-recorded) top-level value it disagrees with
+    values: Optional[dict] = None
+    fields_set: list[str] = Field(default_factory=list)
+    differs_from: Optional[dict] = None
 
     model_config = {"populate_by_name": True}
 
@@ -593,6 +610,9 @@ class BiographicalProfile(BaseModel):
     family: Optional[Family] = None
     aliases: list[str] = Field(default_factory=list)
     biography_sources: list[BiographySource] = Field(default_factory=list)
+    # 2.34: per external source, when it was last asked and what came back (found / not_found /
+    # failed, with the page): an answered source is not asked again, a miss after the window
+    biography_lookups: Optional[dict] = None
     biographical_details: Optional[str] = None
 
     @field_validator(*BIO_TEXT_FIELDS, mode="before")
@@ -913,6 +933,28 @@ def _merge_group_affiliations(existing: list, new: list) -> list:
     return merged
 
 
+def _better_lookup(have: Any, lk: Dict[str, Any]) -> bool:
+    """``lk`` replaces ``have``: nothing yet, or ``have`` did not answer and ``lk`` answered or
+    is later."""
+    if have is None:
+        return True
+    if have.get("result") == "found":
+        return False
+    later = str(lk.get("asked_at") or "") > str(have.get("asked_at") or "")
+    return lk.get("result") == "found" or later
+
+
+def _merge_biography_lookups(a: Any, b: Any) -> Dict[str, Any]:
+    """Per source, the lookup that answered (found) else the latest one: a merged record keeps
+    every source's lookup, so an answered source is not asked again."""
+    out: Dict[str, Any] = {}
+    for got in (x for x in (a, b) if isinstance(x, dict)):
+        for source, lk in got.items():
+            if isinstance(lk, dict) and _better_lookup(out.get(source), lk):
+                out[source] = dict(lk)
+    return out
+
+
 def _merge_bio_lists(existing_bio: Dict[str, Any], new_bio: Dict[str, Any]) -> None:
     """Merge the deduplicated list fields + family + missing scalars of a biographical
     profile, mutating ``existing_bio`` in place (both bios known to be present)."""
@@ -943,6 +985,11 @@ def _merge_bio_lists(existing_bio: Dict[str, Any], new_bio: Dict[str, Any]) -> N
         existing_bio.get("biography_sources", []),
         new_bio.get("biography_sources", []),
     )
+    lookups = _merge_biography_lookups(
+        existing_bio.get("biography_lookups"), new_bio.get("biography_lookups")
+    )
+    if lookups:
+        existing_bio["biography_lookups"] = lookups
 
     # Merge family
     new_family = new_bio.get("family")

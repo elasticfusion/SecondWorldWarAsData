@@ -96,6 +96,26 @@ PEOPLE_OUTPUT_SCHEMA = {
                             # mention). NOT filled at extraction: the extractor sees no footnote
                             # markers, so the model must not guess a BibliographyID.
                             "BibliographyID": ulid_field(nullable=True),
+                            # 2.34: the source's whole answer; the fields it set first; per field
+                            # the source whose top-level value it disagrees with (recorded, never
+                            # resolved: owner 2026-12-15)
+                            "values": {"type": ["object", "null"]},
+                            "fields_set": {"type": ["array", "null"]},
+                            "differs_from": {"type": ["object", "null"]},
+                        },
+                    },
+                },
+                # 2.34: per source ("Grokipedia", "Wikipedia"): last asked, result, page
+                "biography_lookups": {
+                    "type": ["object", "null"],
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["asked_at", "result"],
+                        "properties": {
+                            "asked_at": {"type": "string"},
+                            "result": {"enum": ["found", "not_found", "failed"]},
+                            "page": make_nullable("string"),
                         },
                     },
                 },
@@ -135,6 +155,15 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "check_answer": make_nullable("string"),
                             "check_model": make_nullable("string"),
                             "check_request_id": make_nullable("string"),
+                            # 2.34: a membership a biography source states, with its sentence
+                            "role": make_nullable("string"),
+                            "from": make_nullable("string"),
+                            "to": make_nullable("string"),
+                            "native_name": make_nullable("string"),
+                            "abbreviations": {"type": ["array", "null"]},
+                            "evidence": make_nullable("string"),
+                            "source": make_nullable("string"),
+                            "source_page": make_nullable("string"),
                         },
                     },
                 },

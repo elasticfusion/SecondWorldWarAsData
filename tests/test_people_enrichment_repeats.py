@@ -7,13 +7,31 @@ from unittest import mock
 from src.extraction import enrich_biographies as E
 
 
-def test_an_enriched_person_is_skipped_even_without_a_birth_date():
+def test_an_enriched_person_is_skipped_once_every_source_answered():
+    answered = {"asked_at": "2026-12-01", "result": "found"}
     assert E._is_already_enriched(
         {
             "enrichment_status": "enriched",
-            "biographical_profile": {"ranks": ["General"]},
+            "biographical_profile": {
+                "ranks": ["General"],
+                "biography_lookups": {"Grokipedia": answered, "Wikipedia": answered},
+            },
         }
     )
+
+
+def test_an_enriched_person_is_asked_of_the_source_that_never_was():
+    """Owner 2026-12-15 (Andrew B. Cunningham): a person found by one source is asked of the
+    other; a record from before per-source lookups counts a listed source as answered.
+    """
+    person = {
+        "enrichment_status": "enriched",
+        "biographical_profile": {"biography_sources": [{"source": "Wikipedia"}]},
+    }
+    assert not E._is_already_enriched(person)
+    from src.extraction.biography_sources import sources_to_ask
+
+    assert sources_to_ask(person) == ["Grokipedia"]
 
 
 def test_a_person_not_yet_enriched_is_not_skipped():

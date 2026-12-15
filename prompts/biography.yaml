@@ -39,6 +39,9 @@ schema: |
       "spouse": "Name or null",
       "children": ["Child1", "Child2"]
     },
+    "group_affiliations": [
+      {"group": "National Socialist German Workers' Party", "native_name": "Nationalsozialistische Deutsche Arbeiterpartei", "abbreviations": ["NSDAP", "Nazi Party"], "group_kind": "party", "role": "member", "from": "1931", "to": "1945", "evidence": "the sentence of the text that states it"}
+    ],
     "aliases": ["Nickname1", "Nickname2"],
     "biographical_details": "Brief summary",
     "references": ["Unit name", "Organization name", "Related person"],
@@ -51,4 +54,5 @@ rules:
   - Use ISO 8601 dates (YYYY-MM-DD) where possible, partial dates acceptable (YYYY, YYYY-MM)
   - Nationality should be the country name, not code
   - role_type values: military_leader, political_leader, military_personnel, civilian
+  - group_affiliations - every political party, armed service (e.g. Royal Navy, Waffen-SS), government body, paramilitary or civilian organisation the text says the person belonged to or served in; NOT military units (those go in units_served). group is its usual English name; native_name its name in its own language when the text gives it or it is well known; group_kind one of party, armed_service, government, paramilitary, civilian_org; evidence is the text's own sentence, copied exactly
   - Return empty object {} if no biographical data can be extracted
