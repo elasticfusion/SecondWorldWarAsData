@@ -75,6 +75,46 @@ def summary(counts: Mapping[str, int]) -> str:
     )
 
 
+def count_batch(batch_id: str, api_key: str) -> Dict[str, int]:
+    """Count a batch retrieved before this tracking existed (``scripts/batch_verdicts.py
+    --count``): its results are fetched from xAI again (free: retrieval is not billed) and paired
+    with its requests by THEIR ids (strict: deliberately stricter than the retrieve, which may
+    pair some kinds by position - a count is never built on a guessed pairing), from its
+    ``metrics#<id>`` row. Raises ValueError (nothing recorded) when the batch is not settled yet
+    (its results would be partial), its requests are unknown (no metrics row), its results cannot
+    all be paired with them, or it holds no yes/no link checks."""
+    from src.utils.batch_api import (
+        align_by_request_id,
+        alignment_degraded,
+        map_results_positionally,
+        retrieve_results_ordered,
+    )
+    from src.utils.job_queue import SETTLED_STATUSES, job_statuses, submitted_pairs
+
+    status = job_statuses([batch_id]).get(batch_id, "")
+    if status not in SETTLED_STATUSES:
+        raise ValueError(
+            f"the batch is {status or 'not on record'}, not answered: count it once it is "
+            "retrieved (its results would be partial)"
+        )
+    submitted = submitted_pairs(batch_id)
+    if not submitted:
+        raise ValueError(f"no metrics#{batch_id} row: its requests are unknown")
+    ordered = retrieve_results_ordered(api_key, batch_id)
+    ordered = align_by_request_id(submitted, ordered, batch_id=batch_id, strict=True)
+    if alignment_degraded(ordered):
+        raise ValueError(
+            "its results cannot all be paired with its requests (ids missing or unalignable): "
+            "not counted"
+        )
+    counts = tally(
+        map_results_positionally(submitted, ordered, batch_id=batch_id).mapped
+    )
+    if not counts["answers"]:
+        raise ValueError("it holds no YES/NO link checks: nothing to count")
+    return counts
+
+
 def record(batch_id: str, counts: Mapping[str, int], table: Any = None) -> None:
     """Write the counts on the batch's job row and log them (``OBSERV batch.verdicts``). A batch
     with no yes/no answers is not recorded. A failed write only logs (the answers are cached

@@ -1380,6 +1380,9 @@ def new_rounds(config: dict):
     )
 
 
+_FIRED_NAMES: dict = {}  # batch id -> name, of the batches this process fired
+
+
 def fire_round(
     grok_client, rounds, label: str = "", fired: Optional[list] = None
 ) -> list:
@@ -1407,9 +1410,10 @@ def fire_round(
     fired = [] if fired is None else fired
     handed: list = []
 
-    def to_poller(batch_id: str) -> None:
+    def to_poller(batch_id: str, batch_name: str = "") -> None:
         handed.append(batch_id)
         fired.append(batch_id)
+        _FIRED_NAMES[batch_id] = batch_name  # the hand-off names the batch it leaves
         update_job_status(
             batch_id, "pending"
         )  # the poller's now, not when this task ends
@@ -1583,7 +1587,7 @@ def _run_batch_rounds(
             )
         still = wait_for_fired(step_batches.fired, wait_minutes)
         if still:
-            pending = BatchPending(still[-1], "")
+            pending = BatchPending(still[-1], _FIRED_NAMES.get(still[-1], ""))
             return enriched, _stopped_early(
                 args, enriched, source_stats, pending, rounds, still
             )

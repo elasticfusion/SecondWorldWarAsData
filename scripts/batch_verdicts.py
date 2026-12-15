@@ -4,6 +4,9 @@
     AWS_PROFILE=wwii CACHE_TABLE=dev-wwii-api-cache python3 scripts/batch_verdicts.py
     AWS_PROFILE=wwii CACHE_TABLE=dev-wwii-api-cache python3 scripts/batch_verdicts.py --book USA-E-XChannel --days 3
 
+    # a batch retrieved before the counting existed: fetch its results again (free) and count
+    AWS_PROFILE=wwii CACHE_TABLE=dev-wwii-api-cache GROK_API_KEY=... python3 scripts/batch_verdicts.py --count <batch_id>
+
 One line per batch whose answers were retrieved (counted by ``src/utils/verdict_tally`` when the
 batch is retrieved), newest first, then the total. Read only; it scans every page of the cache
 table (as the poller's job listing does), so run it now and then, not in a loop.
@@ -63,11 +66,43 @@ def report(items: list) -> str:
     return "\n".join(lines)
 
 
+def _count(batch_ids: list) -> int:
+    """Count each batch from its xAI results (free) and write the counts on its job row."""
+    from src.utils.verdict_tally import count_batch, record
+
+    key = os.environ.get("GROK_API_KEY", "")
+    if not key:
+        print(
+            "ERROR: --count needs GROK_API_KEY to read the batch results (reading is free)",
+            file=sys.stderr,
+        )
+        return 2
+    failed = 0
+    for batch_id in batch_ids:
+        try:
+            counts = count_batch(batch_id, key)
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - operator tool: say it, go on with the next
+            print(f"ERROR {batch_id}: {type(e).__name__}: {e}", file=sys.stderr)
+            failed += 1
+            continue
+        record(batch_id, counts)
+        print(f"{batch_id}: {summary(counts)}")
+    return 1 if failed else 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--book", default="", help="one book (default: every book)")
     ap.add_argument(
         "--days", type=float, default=7.0, help="batches submitted within (7)"
+    )
+    ap.add_argument(
+        "--count",
+        metavar="BATCH_ID",
+        nargs="+",
+        help="count these batches from xAI (free) and record them, then report",
     )
     args = ap.parse_args(argv)
     if not os.environ.get("CACHE_TABLE"):
@@ -75,6 +110,9 @@ def main(argv=None) -> int:
             "ERROR: set CACHE_TABLE=<env>-wwii-api-cache (and AWS credentials)",
             file=sys.stderr,
         )
+        return 2
+    rc = _count(args.count) if args.count else 0  # 0 ok, 1 a batch failed, 2 no key
+    if rc == 2:
         return 2
     try:
         from src.utils.aws_clients import get_dynamo_table
@@ -93,7 +131,7 @@ def main(argv=None) -> int:
         if items
         else "No retrieved batch with YES/NO counts in that window."
     )
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

@@ -8760,12 +8760,9 @@ def _submitted_from_dynamo_metrics(batch_id: str) -> list:
     metrics file reached S3 (the background sync runs every 2 min). [] when not found.
     """
     try:
-        from src.utils.job_queue import _get_table
+        from src.utils.job_queue import submitted_pairs
 
-        item = (
-            _get_table().get_item(Key={"cache_key": f"metrics#{batch_id}"}).get("Item")
-        )
-        metrics = json.loads((item or {}).get("response") or "{}")
+        pairs = submitted_pairs(batch_id)
     except (
         Exception
     ) as e:  # noqa: BLE001 - a fallback: the caller reports nothing mapped
@@ -8777,11 +8774,6 @@ def _submitted_from_dynamo_metrics(batch_id: str) -> list:
             err=e,
         )
         return []
-    pairs = [
-        (p[0], p[1] if len(p) > 1 else "default")
-        for p in metrics.get("submitted_request_ids") or []
-        if isinstance(p, (list, tuple)) and p
-    ]
     if pairs:
         observe(
             "batch",

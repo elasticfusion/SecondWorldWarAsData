@@ -1066,7 +1066,7 @@ class GrokClient:
         self._awaiting_ids.clear()
 
     def fire_batch(
-        self, batch_name: str, on_fired: Optional[Callable[[str], None]] = None
+        self, batch_name: str, on_fired: Optional[Callable[..., None]] = None
     ) -> list:
         """Submit everything collected WITHOUT waiting for the answers, then go on collecting
         (owner 2026-12-14: as requests accumulate, more batches go out while earlier ones are
@@ -1075,7 +1075,7 @@ class GrokClient:
         request ids are remembered (``_awaiting_ids``), so this process never queues them again.
         Fewer than ``batch.min_requests`` are answered live (as ``submit_batch``). Returns the
         ids of the batches handed off (an answer already in when it was checked is cached
-        here and not among them). ``on_fired(batch_id)`` is called as EACH is handed off, before
+        here and not among them). ``on_fired(batch_id, batch_name)`` is called as EACH is handed off, before
         the next part is submitted: a later part failing (an outage, the credit gate) never
         leaves an earlier, paid one unrecorded."""
         from src.utils.batch_api import BatchCollector
@@ -1090,7 +1090,7 @@ class GrokClient:
                 handed.append(stop.batch_id)
                 self._awaiting_ids.update(r.request_id for r in part.requests)
                 if on_fired is not None:
-                    on_fired(stop.batch_id)
+                    on_fired(stop.batch_id, stop.batch_name)
 
             if split.parts:
                 self._submit_parts(split.parts, batch_name, 0.0, on_pending=keep_going)

@@ -117,6 +117,21 @@ LIVE_STATUSES = ("pending", "ready", "in_task")
 LIVE_MAX_AGE_S = 36 * 3600
 
 
+def submitted_pairs(batch_id: str) -> list:
+    """The batch's submitted (request_id, cache_type) pairs, in submission order, from its
+    DynamoDB ``metrics#<id>`` copy (``grok_client._save_metrics``); [] when there is none.
+    Raises on a read failure (the caller decides)."""
+    import json
+
+    item = _get_table().get_item(Key={"cache_key": f"metrics#{batch_id}"}).get("Item")
+    metrics = json.loads((item or {}).get("response") or "{}")
+    return [
+        (p[0], p[1] if len(p) > 1 else "default")
+        for p in metrics.get("submitted_request_ids") or []
+        if isinstance(p, (list, tuple)) and p
+    ]
+
+
 SETTLED_STATUSES = ("retrieved", "failed", "complete")  # nothing more comes back for it
 
 

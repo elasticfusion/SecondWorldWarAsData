@@ -43,7 +43,7 @@ class FireGrok:
         self.batch_mode = True
         batch_id = f"batch-{len(self.submitted)}"
         if on_fired is not None:
-            on_fired(batch_id)
+            on_fired(batch_id, batch_name)
         return [batch_id]
 
     def forget_awaiting(self):
@@ -213,6 +213,9 @@ def test_batches_not_answered_in_time_are_all_left_to_the_poller(tmp_path, monke
     assert stop == HANDED_OFF_EXIT
     assert results["fired_batches"] == ["batch-1", "batch-2"]
     assert results["pending_batch"] == "batch-2"
+    assert (
+        round_of(results["pending_batch_name"]) == 2
+    )  # named: the log shows its round
 
 
 def test_the_round_cap_still_guards_against_a_runaway(tmp_path):
