@@ -404,6 +404,10 @@ class MilitaryAward(BaseModel):
     # Per-source attempt log (source/outcome/error-with-URL/attempted_date) so a later
     # run knows what was tried + why it failed (no blind re-hammering). Optional.
     sourcing_attempts: Optional[list] = None
+    # 2.35: the book's award list that names the person (src/extraction/award_lists: EventID,
+    # Sub_eventID, book, heading, line) and "(P)" on that line
+    listed_in: Optional[dict] = None
+    posthumous: Optional[bool] = None
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -1383,6 +1387,7 @@ def _update_existing_person(
         copy.deepcopy(snapshot), copy.deepcopy(person), name, person_id
     )
     before = copy.deepcopy(view)
+    _add_list_awards(view)  # before enrichment: its award-citation lookup sees them
     _enrich_person_phase2(view, grok_client, prefetched=prefetched)
 
     with locked_json(person_file) as (fresh, save):
@@ -1395,6 +1400,13 @@ def _update_existing_person(
             return False
         # a refused save is alerted centrally (file_lock update_refused): not counted as updated
         return bool(save(merged))
+
+
+def _add_list_awards(person: dict) -> None:
+    """The awards the book's award lists give this person (src/extraction/award_lists)."""
+    from src.extraction.award_lists import add_list_awards
+
+    add_list_awards(person)
 
 
 def _create_new_person(
@@ -1416,6 +1428,7 @@ def _create_new_person(
     """
     filename = _name_to_filename(name, person_id)
     person_file = people_dir / filename
+    _add_list_awards(person)  # before enrichment: its award-citation lookup sees them
     _enrich_person_phase2(person, grok_client, prefetched=prefetched)
     normalize_bio_text_fields(
         person

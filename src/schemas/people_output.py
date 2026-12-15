@@ -65,6 +65,9 @@ PEOPLE_OUTPUT_SCHEMA = {
                             # the storage path of the preserved copy.
                             "retrieved_date": make_nullable("string"),
                             "preserved_path": make_nullable("string"),
+                            # 2.35: the book's award list naming the person, "(P)" posthumous
+                            "listed_in": {"type": ["object", "null"]},
+                            "posthumous": {"type": ["boolean", "null"]},
                         },
                     },
                 },
