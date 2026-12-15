@@ -23,6 +23,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.dedup.rank_grades import is_rank_word, strip_rank
 from src.utils.observe import observe, observe_warn_counted
 
 # a heading is an award list: "Recipients of the ...", or a "list" / "roll" of people "awarded"
@@ -139,22 +140,14 @@ def _holds(words: List[str], want: List[str]) -> bool:
     )
 
 
-# rank words and their abbreviations (an entry's rank is not part of the name)
-_RANKS = frozenset(
-    """pvt pfc pv2 cpl sgt ssgt s/sgt tsgt t/sgt msgt m/sgt 1st 2d 2nd 3d lt lieut lieutenant
-    capt captain maj major col colonel brig gen general adm admiral cdr comdr cmdr ens rear vice
-    wo cwo flight officer sp tec t/3 t/4 t/5 private corporal sergeant hptm oblt fw uffz ltc
-    sp4 sp5 mr dr rev""".split()
-)
-
-
 def _first_given_initial(rest: str) -> Optional[str]:
     """The initial of the first word after the rank in an entry ("Capt. Robert D." -> "r")."""
-    for raw in rest.split():
-        w = raw.strip(".,").casefold()
-        if not w or w in _RANKS or not w[0].isalpha():
-            continue
-        return w[0]
+    words = [w.strip(".,") for w in rest.split() if w.strip(".,")]
+    for w in strip_rank(words + ["_"])[
+        :-1
+    ]:  # "_" keeps strip_rank from stopping at the end
+        if w[0].isalpha() and not is_rank_word(w):
+            return w[0].casefold()
     return None
 
 
@@ -162,7 +155,7 @@ def _one_name_matches(name: Any, want: List[str], initial: Optional[str]) -> boo
     words = _words(name) if isinstance(name, str) else []
     if not _holds(words, want):
         return False
-    given = [w for w in words if w not in want and w.strip(".") not in _RANKS]
+    given = [w for w in words if w not in want and not is_rank_word(w)]
     # a surname-only record ("Arnold") has no first name to check: its own mention's line is
     # matched on the surname alone (the award cites that line)
     return not given or (initial is not None and given[0][0] == initial)

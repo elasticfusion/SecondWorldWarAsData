@@ -313,7 +313,7 @@
         ]
       },
       {
-        "confidence": 1.885714,
+        "confidence": 2.185714,
         "people": [
           {
             "PersonID": "0PE00100000000000000000000",
@@ -332,6 +332,7 @@
           }
         ],
         "reasons": [
+          "Compatible rank",
           "German transliteration variant",
           "Mention proximity (radius=3w, +0.40)",
           "Name similarity: 0.71",
@@ -340,7 +341,7 @@
         ]
       },
       {
-        "confidence": 1.931765,
+        "confidence": 2.231765,
         "people": [
           {
             "PersonID": "0PE00050000000000000000000",
@@ -351,63 +352,15 @@
             "PersonID": "0PE00060000000000000000000",
             "filename": "walter_b_smith.json",
             "name": "Walter B. Smith"
-          },
-          {
-            "PersonID": "0PE00130000000000000000000",
-            "filename": "john_smith.json",
-            "name": "John Smith"
           }
         ],
         "reasons": [
-          "Mention proximity (radius=2w, +0.62)",
+          "Compatible rank",
           "Mention proximity (radius=3w, +0.62)",
           "Middle name/initial variant",
           "Name similarity: 0.82",
           "Same last name: smith",
           "Surname rarity[USA]×0.40"
-        ]
-      },
-      {
-        "confidence": 2.148276,
-        "people": [
-          {
-            "PersonID": "0PE00160000000000000000000",
-            "filename": "leonard_t_gerow.json",
-            "name": "Leonard T. Gerow"
-          },
-          {
-            "PersonID": "0PE00170000000000000000000",
-            "filename": "leonard_gerow.json",
-            "name": "Leonard Gerow"
-          }
-        ],
-        "reasons": [
-          "Mention proximity (radius=2w, +0.80)",
-          "Middle name/initial variant",
-          "Name similarity: 0.90",
-          "Same last name: gerow"
-        ]
-      },
-      {
-        "confidence": 2.34,
-        "people": [
-          {
-            "PersonID": "0PE00230000000000000000000",
-            "filename": "norman_cota.json",
-            "name": "Norman Cota"
-          },
-          {
-            "PersonID": "0PE00240000000000000000000",
-            "filename": "norman_d_cota.json",
-            "name": "Norman D. Cota"
-          }
-        ],
-        "reasons": [
-          "Mention proximity (radius=2w, +0.80)",
-          "Middle name/initial variant",
-          "Name similarity: 0.88",
-          "Shared biographical data",
-          "Shared unit [regiment] via designation (+0.10)"
         ]
       },
       {
@@ -433,7 +386,52 @@
         ]
       },
       {
-        "confidence": 2.554545,
+        "confidence": 2.448276,
+        "people": [
+          {
+            "PersonID": "0PE00160000000000000000000",
+            "filename": "leonard_t_gerow.json",
+            "name": "Leonard T. Gerow"
+          },
+          {
+            "PersonID": "0PE00170000000000000000000",
+            "filename": "leonard_gerow.json",
+            "name": "Leonard Gerow"
+          }
+        ],
+        "reasons": [
+          "Compatible rank",
+          "Mention proximity (radius=2w, +0.80)",
+          "Middle name/initial variant",
+          "Name similarity: 0.90",
+          "Same last name: gerow"
+        ]
+      },
+      {
+        "confidence": 2.64,
+        "people": [
+          {
+            "PersonID": "0PE00230000000000000000000",
+            "filename": "norman_cota.json",
+            "name": "Norman Cota"
+          },
+          {
+            "PersonID": "0PE00240000000000000000000",
+            "filename": "norman_d_cota.json",
+            "name": "Norman D. Cota"
+          }
+        ],
+        "reasons": [
+          "Compatible rank",
+          "Mention proximity (radius=2w, +0.80)",
+          "Middle name/initial variant",
+          "Name similarity: 0.88",
+          "Shared biographical data",
+          "Shared unit [regiment] via designation (+0.10)"
+        ]
+      },
+      {
+        "confidence": 2.854545,
         "people": [
           {
             "PersonID": "0PE00190000000000000000000",
@@ -452,6 +450,7 @@
           }
         ],
         "reasons": [
+          "Compatible rank",
           "Mention proximity (radius=2w, +0.70)",
           "Mention proximity (radius=3w, +0.70)",
           "Middle name/initial variant",
@@ -487,6 +486,8 @@
           }
         ],
         "reasons": [
+          "Compatible rank",
+          "Initials match",
           "Mention proximity (radius=2w, +0.70)",
           "Mention proximity (radius=3w, +0.70)",
           "Middle name/initial variant",

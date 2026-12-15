@@ -61,6 +61,16 @@ _DEFAULTS: Dict[str, Any] = {
     # Rank difference interacts with proximity: a DIFFERENT rank-set in tight proximity
     # is a mild negative (likely two people seen together); across wide separation it is
     # near-neutral (promotion over time is plausible). Dampen, never veto.
+    # Rank as a signal of its own (owner 2026-12-15; src/dedup/rank_grades): the closest grades
+    # of the two records. Far apart -> strong negative (two people), close -> small positive.
+    "rank_signal": {
+        "wide_gap": 4,
+        "wide_penalty": -1.5,
+        "close_gap": 1,
+        "close_bonus": 0.3,
+    },
+    # Two candidates within this score of each other for one bare surname: a tie (no pick).
+    "tie_margin": 0.1,
     "rank_proximity": {
         "enabled": True,
         "tight_penalty": -0.6,  # different rank-set + tight proximity
@@ -125,6 +135,8 @@ class DedupConfig:
     commonness: Dict[str, Any]
     surname_frequency: Dict[str, Any] = field(default_factory=dict)
     rank_proximity: Dict[str, Any] = field(default_factory=dict)
+    rank_signal: Dict[str, Any] = field(default_factory=dict)
+    tie_margin: float = 0.1
     shared_unit: Dict[str, Any] = field(default_factory=dict)
     different_surname_weight: float = -5.0
     surname_variant_ratio: float = 0.8
@@ -186,6 +198,8 @@ def load_dedup_config(config: Dict[str, Any] | None = None) -> DedupConfig:
         rank_proximity=_merge(
             people.get("rank_proximity", {}), _DEFAULTS["rank_proximity"]
         ),
+        rank_signal=_merge(people.get("rank_signal", {}), _DEFAULTS["rank_signal"]),
+        tie_margin=_num(people.get("tie_margin"), _DEFAULTS["tie_margin"]),
         shared_unit=_merge_shared_unit(people.get("shared_unit", {})),
         different_surname_weight=_num(
             people.get("different_surname_weight"),

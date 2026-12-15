@@ -152,8 +152,17 @@ def _normalize_branch(branch: str) -> str:
         "U.S Air Force": "U.S. Air Force",
         "US Marine Corps": "U.S. Marine Corps",
         "U.S Marine Corps": "U.S. Marine Corps",
+        # owner 2026-12-15 (Barton): one rank was recorded twice, once per spelling
+        "United States Army": "U.S. Army",
+        "United States Navy": "U.S. Navy",
+        "United States Army Air Forces": "U.S. Army Air Forces",
+        "US Army Air Forces": "U.S. Army Air Forces",
+        "USAAF": "U.S. Army Air Forces",
+        "United States Marine Corps": "U.S. Marine Corps",
+        "USMC": "U.S. Marine Corps",
+        "United States Air Force": "U.S. Air Force",
     }
-    return branch_map.get(branch, branch)
+    return branch_map.get((branch or "").strip(), branch)
 
 
 @lru_cache(maxsize=1000)
