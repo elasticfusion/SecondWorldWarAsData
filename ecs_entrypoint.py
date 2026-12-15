@@ -2086,6 +2086,23 @@ def _heartbeat_for(
     ).tick
 
 
+def _run_child_watched(phase_script: str, cmd: list, env: dict) -> Any:
+    """Run the phase child with the xAI balance watched (``_start_balance_monitor``) and its
+    funds-stop file named in its environment: every launch that spends - a run, a submit-only
+    run, a retrieve re-run (TODO: the last two had no monitor or no stop file) - stops at the
+    floor the same way."""
+    from src.utils import grok_models
+
+    funds_stop = _funds_stop_file()
+    env[grok_models.FUNDS_STOP_ENV] = str(funds_stop)
+    monitor = _start_balance_monitor(phase_script, funds_stop)
+    try:
+        return _run_child(cmd, env=env)
+    finally:
+        if monitor is not None:
+            monitor.stop()
+
+
 def _start_balance_monitor(phase_script: str, stop_file: Optional[Path] = None):
     """During a Grok phase, read the xAI balance every ``balance_check_minutes``: a warning every
     hour while it is at or under ``credit_warn_usd`` ($50), and under ``credit_floor_usd`` ($25)
@@ -2595,16 +2612,7 @@ def run_phase(phase_script: str, extra_args: list) -> None:
 
     _phase_start = _time.monotonic()
     _av_snapshot()
-    from src.utils import grok_models
-
-    funds_stop = _funds_stop_file()
-    env[grok_models.FUNDS_STOP_ENV] = str(funds_stop)
-    balance_monitor = _start_balance_monitor(phase_script, funds_stop)
-    try:
-        result = _run_child(cmd, env=env)
-    finally:
-        if balance_monitor is not None:
-            balance_monitor.stop()
+    result = _run_child_watched(phase_script, cmd, env)
     _phase_duration = _time.monotonic() - _phase_start
 
     sync.stop()
@@ -2663,6 +2671,7 @@ def _fail_run(
         _notify_failure(phase_script, returncode, next_step)
         _final_sync_failed_phase(phase_script)
         _audit_failed_phase2(phase_script, returncode)
+        _audit_failed_phase3(phase_script, returncode)
     finally:
         # every phase, Phase 3 too (owner decision D10, task 1.3), even if a step above
         # raised: the book is still queued (src/utils/pending_queue) and the reconcile's
@@ -3800,7 +3809,20 @@ def _download_s3_file(s3, key: str, *, optional: Union[bool, str] = False) -> No
         raise ValueError(
             f"_download_s3_file optional must be False|True|'warn': {optional!r}"
         )
-    local = WORKDIR / key
+    local = _download_target(WORKDIR, key)
+    # an unsafe key (``..`` / absolute) is never written outside the work dir
+    if local is None:
+        if not optional and key and not key.endswith("/"):
+            # a REQUIRED file (from a listing or manifest) was not downloaded: the run goes on
+            # without it, so this is an error, not the warning _download_target already said
+            observe_error(
+                "download",
+                "unsafe_required_key",
+                key=key[:200],
+                note="a required input was skipped because its S3 key resolves outside the "
+                "work dir; the phase runs without it. Inspect and fix the key in the bucket",
+            )
+        return
     local.parent.mkdir(parents=True, exist_ok=True)
     try:
         s3.download_file(BUCKET, key, str(local))
@@ -4010,6 +4032,42 @@ def _audit_failed_phase2(phase_script: str, returncode: int) -> None:
     referential audit (call AFTER _final_sync). No-op for other phases. Never raises."""
     if "phase2" in phase_script:
         _post_sync_referential_enforce(f"Phase 2 (post-sync, failed rc={returncode})")
+
+
+def _audit_failed_phase3(phase_script: str, returncode: int) -> None:
+    """A FAILED Phase 3 skips the post-sync checks of a finished run, but its partial writes are
+    uploaded: run the post-sync referential repair and audit on them too (call AFTER
+    ``_final_sync``), and stamp the book's queue row with the failed run (``last_failed_at``,
+    ``last_failed_rc``) - the record that says its Phase 3 is incomplete. No-op for other phases.
+    Never raises."""
+    if "phase3" not in phase_script:
+        return
+    _post_sync_referential_enforce(f"Phase 3 (post-sync, failed rc={returncode})")
+    book = os.environ.get("BOOK_NAME", "")
+    try:
+        from src.utils import pending_queue
+
+        stamped = bool(book) and pending_queue.record_failed_run(
+            _cache_table(), book, returncode
+        )
+        observe(
+            "phase3",
+            "failed_run_recorded",
+            status="ok",
+            book=book or "-",
+            returncode=returncode,
+            stamped=stamped,
+        )
+    except Exception as e:  # noqa: BLE001 - the failure alert already went out
+        observe_warn(
+            "phase3",
+            "failed_run_not_recorded",
+            book=book or "-",
+            error=type(e).__name__,
+            note="the failed Phase 3 run was not stamped on the book's queue row "
+            "(last_failed_at / last_failed_rc); its failure alert names it. Check the task "
+            "role's dynamodb:UpdateItem on the cache table",
+        )
 
 
 def _post_sync_referential_enforce(phase_label: str) -> None:
@@ -8117,7 +8175,7 @@ def run_submit_only(
     logger.info("Running (submit-only): %s", " ".join(cmd))
     env = os.environ.copy()
     env["PIPELINE_PHASE"] = Path(phase_script).stem
-    result = _run_child(cmd, env=env)
+    result = _run_child_watched(phase_script, cmd, env)
 
     sync.stop()
 
@@ -8999,13 +9057,8 @@ def run_retrieve_only(phase_script: str, extra_args: list, batch_id: str) -> Non
         phase_script, _rerun_args(extra_args, resume)
     )
     logger.info("Re-running with cached results: %s", " ".join(cmd))
-    # a resumed Phase 3 spends again: watch the balance as run_phase does
-    monitor = _start_balance_monitor(phase_script) if "phase3" in phase_script else None
-    try:
-        result = _run_child(cmd, env=env)
-    finally:
-        if monitor is not None:
-            monitor.stop()
+    # a resumed run spends again: watch the balance as run_phase does
+    result = _run_child_watched(phase_script, cmd, env)
     sync.stop()
     if resume:
         # already marked retrieved; on failure it is marked failed in settle

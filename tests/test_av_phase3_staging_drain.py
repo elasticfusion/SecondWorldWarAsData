@@ -19,6 +19,11 @@ def test_sync_up_excludes_files_subdir_by_path(monkeypatch):
         "_s3_client",
         lambda: type("S", (), {"upload_file": lambda s, p, b, k: up.append(k)})(),
     )
+    # a map record is a shared record (conditional, locked upload in DynamoDB): this test is about
+    # the files/ exclusion, so it takes the plain upload (and never reaches a real table)
+    monkeypatch.setattr(
+        "src.utils.shared_record_upload.is_shared_record", lambda key: False
+    )
     d = Path(tempfile.mkdtemp()) / "maps"
     (d / "files").mkdir(parents=True)
     (d / "map1.json").write_text("{}")

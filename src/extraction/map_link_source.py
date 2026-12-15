@@ -770,15 +770,25 @@ def _link_persisted_map(
         persist_delta(map_file, snapshot, rec, map_file.parent.name)
 
 
+# one client per process (TODO 1093: one was built per map, and in ECS each construction preloads
+# the whole cache table)
+_VISION_CLIENT: Dict[str, Any] = {}
+
+
 def _grok_client_for_vision():
-    """Best-effort grok client for the tier-3 vision backstop. None -> deterministic tiers only
-    (vision skipped). Fail-safe."""
+    """Best-effort grok client for the tier-3 vision backstop, built once per process. None ->
+    deterministic tiers only (vision skipped). Fail-safe: a failed build is retried next time.
+    """
+    if "client" in _VISION_CLIENT:
+        return _VISION_CLIENT["client"]
     try:
         from src.grok_client import GrokClient
 
-        return GrokClient(Path("cache/api"), batch_mode=False)
+        client = GrokClient(Path("cache/api"), batch_mode=False)
     except Exception:  # noqa: BLE001
         return None
+    _VISION_CLIENT["client"] = client
+    return client
 
 
 def _stamp_book(references: List[Dict[str, Any]], book: str) -> List[Dict[str, Any]]:

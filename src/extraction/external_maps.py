@@ -462,7 +462,9 @@ def _rebuild_index(output_dir: Path) -> None:
 
 def main():
     """Run external maps import process."""
-    project_root = Path(__file__).parent.parent
+    project_root = (
+        Path(__file__).resolve().parents[2]
+    )  # src/extraction/ -> the repo root
     yaml_path = project_root / "external_maps.yaml"
 
     if not yaml_path.exists():
@@ -472,7 +474,6 @@ def main():
         return
 
     output_dir = project_root / "output" / "external_maps"
-    events_dir = project_root / "output" / "events"
     places_dir = project_root / "output" / "places"
     dates_dir = project_root / "output" / "dates"
 
@@ -481,7 +482,7 @@ def main():
     logger.info("=" * 60)
 
     try:
-        imported = import_maps(yaml_path, output_dir, events_dir, places_dir, dates_dir)
+        imported = import_maps(yaml_path, output_dir, places_dir, dates_dir)
         logger.info(f"\n{'=' * 60}")
         logger.info(f"✓ Imported {imported} external maps")
         logger.info(f"{'=' * 60}")

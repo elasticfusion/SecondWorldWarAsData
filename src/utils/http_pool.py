@@ -29,12 +29,24 @@ class _CallerHandlesRateLimitRetry(Retry):
     RETRY_AFTER_STATUS_CODES = frozenset({413})
 
 
+MAX_RETRY_AFTER_S = 60.0  # a server's Retry-After is honoured up to this (TODO G2)
+
+
+class _CappedRetry(Retry):
+    """The rate-limit-aware Retry, with a server's Retry-After capped at ``MAX_RETRY_AFTER_S``:
+    urllib3 sleeps it as given (``Retry-After: 3600`` x 3 held a thread for 3 hours)."""
+
+    def get_retry_after(self, response):  # type: ignore[override]
+        after = super().get_retry_after(response)
+        return None if after is None else min(float(after), MAX_RETRY_AFTER_S)
+
+
 def _build_session(retry_rate_limited: bool) -> requests.Session:
     session = requests.Session()
     # Retries are POLITE: exponential backoff AND honor the server's Retry-After header
     # (respect_retry_after_header).
     statuses = [429, 500, 502, 503, 504] if retry_rate_limited else [500, 502, 504]
-    retry_cls = Retry if retry_rate_limited else _CallerHandlesRateLimitRetry
+    retry_cls = _CappedRetry if retry_rate_limited else _CallerHandlesRateLimitRetry
     # urllib3 2.x (pinned, requirements.txt): the old ``method_whitelist`` spelling is gone
     retry_strategy = retry_cls(
         total=3,

@@ -235,7 +235,10 @@ def test_no_base_keeps_what_is_filled_in_and_inputs_do_not_change():
         ("output/people/index.json", True),
         ("output/bibliography/bib_abc.json", True),
         ("output/places/x.json", True),
-        ("output/maps/x.json", False),
+        # maps and supplemental too (TODO gap 28: concurrent book tasks append to them)
+        ("output/maps/x.json", True),
+        ("output/supplemental/book.json", True),
+        ("output/maps/files/x.png", False),  # a map image is a plain upload
         ("output/people/sub/x.json", False),
         ("output/people/x.json.lock", False),
         ("output/people/.x.json", False),
@@ -814,3 +817,28 @@ def test_a_list_merged_with_no_base_says_so(aws, tmp_path, caplog):
         {"q": 1},
         {"q": 2},
     ]
+
+
+def test_two_maps_with_different_map_ids_on_one_file_are_not_merged():
+    with pytest.raises(sru.NotMergeable):
+        sru._check_same_entity({"MapID": "01A"}, {"MapID": "01B"})
+    sru._check_same_entity({"MapID": "01A"}, {"MapID": "01A"})
+    sru._check_same_entity({"materials": []}, {"materials": []})  # supplemental: no id
+
+
+def test_a_map_reference_two_tasks_appended_keeps_both():
+    """The overwrite gap 28 closed: each task's appended reference survives the merge."""
+    from src.utils.record_merge import merge_records
+
+    base = {"MapID": "01A", "references": [{"ReferenceID": "r1"}]}
+    stored = {
+        "MapID": "01A",
+        "references": [{"ReferenceID": "r1"}, {"ReferenceID": "r2"}],
+    }
+    ours = {
+        "MapID": "01A",
+        "references": [{"ReferenceID": "r1"}, {"ReferenceID": "r3"}],
+    }
+    merged, conflicts = merge_records(base, stored, ours)
+    assert [r["ReferenceID"] for r in merged["references"]] == ["r1", "r2", "r3"]
+    assert conflicts == []

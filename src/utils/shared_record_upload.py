@@ -1,7 +1,8 @@
 """Upload a shared entity record without overwriting another task's change to it (D27).
 
 Phase tasks for different books may run at once. A record several books mention (a person, unit,
-place, equipment or bibliography record, and each directory's ``index.json``) is edited on each
+place, equipment, bibliography, map or supplemental record, and each directory's ``index.json``) is
+edited on each
 task's local copy and uploaded whole, so the later upload used to win. Now:
 
   1. the record's lock is taken (``record_lock``): one writer at a time;
@@ -38,8 +39,19 @@ from src.utils.record_merge import merge_records
 
 logger = logging.getLogger(__name__)
 
+# maps and supplemental too (TODO gap 28): a map's references and a book's supplemental
+# materials are appended by several book tasks (a map image file, output/maps/files/..., is one
+# level deeper and stays a plain upload)
 SHARED_RECORD_DIRS = frozenset(
-    {"people", "people_groups", "places", "equipment", "bibliography"}
+    {
+        "people",
+        "people_groups",
+        "places",
+        "equipment",
+        "bibliography",
+        "maps",
+        "supplemental",
+    }
 )
 ATTEMPTS = 3
 QUARANTINE_PREFIX = "needs-review/conflicting-shared-records/"
@@ -47,7 +59,14 @@ MAX_MERGE_BYTES = (
     50_000_000  # both copies together: more is not merged (alerted), memory-bound
 )
 # the id field that says which entity a record is: two records with different ones are not one
-PRIMARY_IDS = ("PersonID", "GroupID", "PlaceID", "EquipmentID", "BibliographyID")
+PRIMARY_IDS = (
+    "PersonID",
+    "GroupID",
+    "PlaceID",
+    "EquipmentID",
+    "BibliographyID",
+    "MapID",
+)  # a supplemental container has no id of its own (its materials carry MaterialID)
 
 
 class RecordConflict(RecordLockTimeout):

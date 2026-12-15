@@ -460,6 +460,24 @@ def record_failed_steps(table: Any, book: str, steps: List[str]) -> None:
     )
 
 
+def record_failed_run(table: Any, book: str, returncode: int) -> bool:
+    """Stamp the book's queue row with its last failed Phase 3 run (``last_failed_at``,
+    ``last_failed_rc``): the record that says its Phase 3 is incomplete. A finished book (no row)
+    is not stamped: False."""
+    try:
+        table.update_item(
+            Key={"cache_key": row_key("enrich", book)},
+            UpdateExpression="SET last_failed_at = :t, last_failed_rc = :rc",
+            ConditionExpression="attribute_exists(cache_key)",
+            ExpressionAttributeValues={":t": int(time.time()), ":rc": int(returncode)},
+        )
+    except Exception as e:  # noqa: BLE001 - only "no row" is expected here
+        if _condition_failed(e):
+            return False
+        raise
+    return True
+
+
 def failed_steps(table: Any, book: str) -> List[str]:
     """The steps that failed in the book's last run ([] if none recorded)."""
     item = table.get_item(Key={"cache_key": row_key("enrich", book)}).get("Item") or {}

@@ -40,7 +40,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
@@ -553,6 +553,23 @@ def allow(url: str, reason: str, who: str = "operator") -> bool:
 
 # a kept page is nh3 output: every attribute value is double-quoted, ``"`` inside it escaped
 _LINK_ATTR_RE = re.compile(r'\s(href|src)="([^"]*)"')
+# a start tag of that output (a quoted value may hold ``>``): link attributes are only read inside
+# one, never from the page's text (``foo href="x"`` written in a paragraph is not a link)
+_START_TAG_RE = re.compile(r'<[A-Za-z][^\s/>]*(?:\s+[^\s"=<>/]+(?:="[^"]*")?)*\s*/?>')
+
+
+def _link_attrs(page: str) -> List["re.Match[str]"]:
+    """The ``href`` / ``src`` attributes of the page's tags (not of its text)."""
+    return [
+        m
+        for tag in _START_TAG_RE.finditer(page or "")
+        for m in _LINK_ATTR_RE.finditer(tag.group(0))
+    ]
+
+
+def _sub_link_attrs(page: str, repl: Callable[["re.Match[str]"], str]) -> str:
+    """``page`` with ``repl`` applied to each link attribute of its tags (text untouched)."""
+    return _START_TAG_RE.sub(lambda t: _LINK_ATTR_RE.sub(repl, t.group(0)), page or "")
 
 
 # a web scheme followed by any number of slashes (backslashes are slashes by then): a browser
@@ -615,7 +632,7 @@ def strip_flagged_links(page: str, page_url: str = "") -> Tuple[str, int]:
     ):  # the check is off: the page is kept as it is (the open-source lists
         return page, 0  # check its links even without a Google key, D29)
     targets: Dict[str, None] = {}  # insertion-ordered set
-    for m in _LINK_ATTR_RE.finditer(page or ""):
+    for m in _link_attrs(page):
         target = _target(m.group(2), page_url)
         if target and target != _UNREADABLE:
             targets.setdefault(target, None)
@@ -645,7 +662,7 @@ def strip_flagged_links(page: str, page_url: str = "") -> Tuple[str, int]:
         counts["unreadable" if target == _UNREADABLE else "flagged"] += 1
         return ""
 
-    out = _LINK_ATTR_RE.sub(drop, page or "")
+    out = _sub_link_attrs(page, drop)
     if counts["unreadable"]:
         observe(
             "link_safety",

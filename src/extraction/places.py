@@ -579,7 +579,7 @@ def _find_or_create_place(
         # Still absent under the lock -> we are the creator. Persist the record, then register
         # it in the locked index before releasing (so the next waiter sees it).
         filename = _new_place_filename(place_name, place_data["PlaceID"], places_dir)
-        if not write_json_with_lock(places_dir / filename, place_data):
+        if not write_json_with_lock(places_dir / filename, place_data, entity="places"):
             # the schema guard refused the record: never index a file that does not exist
             raise RuntimeError(
                 f"place record for {place_name!r} was refused by its schema"

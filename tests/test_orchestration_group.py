@@ -12,11 +12,13 @@ from unittest import mock
 
 import pytest
 
+from src.utils.batch_api import BatchPending
+
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
 
 # --- #1 credit released on poll/retrieve failure -------------------------------------------
-def test_credit_released_on_poll_or_retrieve_failure():
+def test_a_billed_batch_whose_poll_fails_keeps_its_reservation():
     import src.grok_client as gc
     from src.utils.batch_api import BatchCollector, BatchRequest
 
@@ -47,11 +49,10 @@ def test_credit_released_on_poll_or_retrieve_failure():
             "src.utils.batch_api.poll_batch", side_effect=RuntimeError("poll boom")
         ),
     ):
-        with pytest.raises(RuntimeError):
+        with pytest.raises(BatchPending):
             client.submit_batch(batch_name="t")
-    assert (
-        released["n"] == 1
-    ), "credit reservation was NOT released on poll failure (leak)"
+    # submitted = billed (TODO G2): handed to the poller, the reservation stays
+    assert released["n"] == 0, "a billed batch's reservation went back to the budget"
 
 
 def _mk_batch_client():
@@ -72,7 +73,7 @@ def _mk_batch_client():
     return client
 
 
-def test_credit_released_on_retrieve_failure():
+def test_a_billed_batch_whose_retrieve_fails_keeps_its_reservation():
     client = _mk_batch_client()
     released = {"n": 0}
     with (
@@ -88,9 +89,29 @@ def test_credit_released_on_retrieve_failure():
             side_effect=RuntimeError("retrieve boom"),
         ),
     ):
+        with pytest.raises(BatchPending):
+            client.submit_batch(batch_name="t")
+    # submitted = billed (TODO G2): handed to the poller, the reservation stays
+    assert released["n"] == 0, "a billed batch's reservation went back to the budget"
+
+
+def test_credit_released_when_the_submit_itself_fails():
+    """Nothing was created at xAI: the reservation goes back (the leak the tests above guarded)."""
+    client = _mk_batch_client()
+    released = {"n": 0}
+    with (
+        mock.patch("src.utils.credit_gate.reserve", return_value=True),
+        mock.patch(
+            "src.utils.credit_gate.release",
+            side_effect=lambda *a, **k: released.__setitem__("n", released["n"] + 1),
+        ),
+        mock.patch(
+            "src.utils.batch_api.submit_batch", side_effect=RuntimeError("submit boom")
+        ),
+    ):
         with pytest.raises(RuntimeError):
             client.submit_batch(batch_name="t")
-    assert released["n"] == 1, "reservation not released on RETRIEVE failure (leak)"
+    assert released["n"] == 1
 
 
 def test_credit_not_released_on_success():

@@ -1458,6 +1458,27 @@ class GrokClient:
             credit_gate.release(est_cost, config=self._config)
             raise
         except (Exception, grok_models.GrokModelUnavailable) as _batch_exc:
+            from src.utils.batch_api import BatchSubmissionError
+
+            if submitted_id and not isinstance(
+                _batch_exc, (BatchSubmissionError, grok_models.GrokModelUnavailable)
+            ):
+                # failed AFTER xAI accepted the batch (a poll / retrieve / mapping error): it is
+                # billed, so its reservation stays and the poller retrieves it (TODO G2: the
+                # reservation used to go back to the budget for a batch still being paid for).
+                # Not for a deliberate stop (GrokModelUnavailable: the wrong model answered, its
+                # answers are not used) or a batch xAI refused (BatchSubmissionError: not billed):
+                # those are released and the job marked failed below
+                observe_error(
+                    "batch",
+                    "failed_after_submit",
+                    batch=submitted_id,
+                    error=type(_batch_exc).__name__,
+                    note="the batch was submitted (billed), then this task failed before "
+                    "reading its answers: handed to the batch poller, which retrieves it and "
+                    "resumes the book; nothing is resubmitted. The error's own log line says why",
+                )
+                self._hand_off(submitted_id, batch_name, count, jsonl_path)
             credit_gate.release(est_cost, config=self._config)
             observe_warn(
                 "credit",
@@ -1468,8 +1489,6 @@ class GrokClient:
                 note="The batch failed before it was answered, so its reservation went back "
                 "to the budget; the failure itself is reported where it is raised",
             )
-            from src.utils.batch_api import BatchSubmissionError
-
             if isinstance(
                 _batch_exc, (grok_models.GrokModelUnavailable, BatchSubmissionError)
             ):

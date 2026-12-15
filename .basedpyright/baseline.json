@@ -308,16 +308,6 @@
                 }
             }
         ],
-        "./src/extraction/external_maps.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 78,
-                    "endColumn": 87,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./src/extraction/fetch_endnotes.py": [
             {
                 "code": "reportCallIssue",

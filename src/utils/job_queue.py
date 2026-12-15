@@ -4,7 +4,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
-from src.utils.observe import observe
+from src.utils.observe import observe_error
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +173,17 @@ def latest_round(table, phase: str, book: str) -> int:
     return best
 
 
+def _expired(ttl, now: float) -> bool:
+    """A row's ``ttl`` has passed. No ttl, 0 or one that is not a number is NOT expired (TODO G2:
+    it was, so a live batch row stopped blocking a relaunch that would pay for it twice); the
+    row's age (``LIVE_MAX_AGE_S``) still bounds it."""
+    try:
+        value = float(ttl)
+    except (TypeError, ValueError):
+        return False
+    return 0 < value < now
+
+
 def live_batch_for(table, phase: str, book: Optional[str]) -> Optional[str]:
     """The id of a batch of ``phase`` for ``book`` (any book when None) that is still being
     answered or waiting to be retrieved (pending / ready / in_task) and younger than
@@ -202,7 +213,7 @@ def live_batch_for(table, phase: str, book: Optional[str]) -> Optional[str]:
         values=values,
     ):
         age = now - float(item.get("submitted_at", 0) or 0)
-        if age > LIVE_MAX_AGE_S or float(item.get("ttl", now + 1) or 0) < now:
+        if age > LIVE_MAX_AGE_S or _expired(item.get("ttl"), now):
             _report_stale_live(item, age)
             continue
         return str(item.get("batch_id", "")) or "?"
@@ -361,10 +372,15 @@ def mark_in_task(batch_id: str, status: str) -> None:
             ExpressionAttributeValues={":status": status},
         )
     except Exception as e:  # noqa: BLE001
-        observe(
+        # the row stays in_task: after IN_TASK_ADOPT_SECONDS the poller adopts it and the batch
+        # is retrieved a second time (TODO G2: this was a bare warning)
+        observe_error(
             "batch",
             "in_task_update_failed",
-            status="warn",
             batch=batch_id,
-            err=e,
+            wanted=status,
+            err=type(e).__name__,
+            note=f"batch_job#{batch_id} could not be set to {status!r} and stays in_task: the "
+            "poller will adopt and retrieve it again. Set its status by hand "
+            "(job_queue.update_job_status) and check dynamodb:UpdateItem on the cache table",
         )
