@@ -34,6 +34,17 @@ _MONTHS = (
     "january february march april may june july august september october november december"
 ).split()
 _MIN_LABEL_CHARS = 3
+
+
+def fold_text(text: Any) -> str:
+    """Lowercase, accents removed, markdown emphasis dropped: how a caption is compared with a
+    name ("LA FIERE CAUSEWAY" names la Fière Causeway)."""
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(text or "").replace("*", ""))
+    return "".join(c for c in raw if not unicodedata.combining(c)).lower()
+
+
 _AMBIGUOUS_MIN_IMAGES = (
     10  # fewer images than this: a high ambiguous ratio is not a finding
 )
@@ -346,6 +357,8 @@ class _LinkIndex:
         self.kind = kind
         self._id_key = id_key
         self._by_sub_event: Optional[Dict[str, Dict[str, Tuple[str, Any]]]] = None
+        # entity id -> every name a caption may use for it (a place's aliases too)
+        self._names: Dict[str, "list[str]"] = {}
         self._built_sig: Tuple[int, int] = (0, 0)
         self.builds = 0
         self.rebuilds = 0
@@ -368,6 +381,10 @@ class _LinkIndex:
             if data is None:
                 continue
             entity_id = data.get(self._id_key)
+            if entity_id and self.kind == "place":
+                from src.extraction.places import _record_names
+
+                self._names[entity_id] = _record_names(data)
             for m in data.get("event_mentions") or []:
                 seid = m.get("Sub_eventID")
                 if not (seid and entity_id):
@@ -400,14 +417,20 @@ class _LinkIndex:
             self._by_sub_event = self._build()
         return self._by_sub_event.get(sub_event_id) or {}
 
-    def _label_forms(self, label: Any) -> "list[str]":
-        """The texts a caption could use for a candidate's label (lowercase)."""
-        text = str(label or "").strip().lower()
-        if len(text) < _MIN_LABEL_CHARS:
-            return (
-                []
-            )  # too short to name anything ("A", "of"): never matched in a caption
-        forms = [text]
+    def _label_forms(self, label: Any, entity_id: str = "") -> "list[str]":
+        """The texts a caption could use for a candidate (lowercase, accents folded: a caption
+        prints "LA FIERE" for la Fière): its label and, for a place, its aliases."""
+        names = [str(label or "")] + list(self._names.get(entity_id) or [])
+        forms = []
+        for name in names:
+            text = fold_text(name).strip()
+            if len(text) >= _MIN_LABEL_CHARS and text not in forms:
+                forms.append(
+                    text
+                )  # a shorter one ("A", "of") names nothing: never matched
+        if not forms:
+            return []
+        text = forms[0]
         m = _ISO_DAY.match(text) if self.kind == "date" else None
         if m:
             y, mo, d = m.group(1), int(m.group(2)), int(m.group(3))
@@ -417,16 +440,56 @@ class _LinkIndex:
         return forms
 
     def _named_in(self, cands: Dict[str, Tuple[str, Any]], text: str) -> list:
-        """The candidates whose label the image's own text names."""
-        low = (text or "").lower()
+        """The candidates the image's own text names, as ``(candidate, position, form)``: where
+        the earliest of its names stands in the text, and that name."""
+        low = fold_text(text)
         found = []
         for cand in cands.values():
-            if any(
-                re.search(rf"(?<!\w){re.escape(f)}(?!\w)", low)
-                for f in self._label_forms(cand[1])
-            ):
-                found.append(cand)
+            hits = [
+                (m.start(), f)
+                for f in self._label_forms(cand[1], cand[0])
+                for m in [re.search(rf"(?<!\w){re.escape(f)}(?!\w)", low)]
+                if m
+            ]
+            if hits:
+                pos, form = min(hits)
+                found.append((cand, pos, form))
         return found
+
+    @staticmethod
+    def _subject(named: list, text: str) -> list:
+        """Of several named candidates, the one the image is OF: a name inside a longer named one
+        is that one ("la fiere" in "la fiere causeway"); then the only one in the caption's LEAD
+        sentence ("LA FIERE CAUSEWAY. Merderet River is in foreground." is the causeway). Two in
+        one sentence ("Troops at Bastogne and Houffalize") stay ambiguous."""
+        forms = [n[2] for n in named]
+        kept = [n for n in named if not any(_inside_form(n[2], f) for f in forms)]
+        if len(kept) > 1:
+            kept = _only_in_lead(kept, text)
+        return [n[0] for n in kept]
+
+    def link_with_basis(
+        self, sub_event_id: str, text: str = ""
+    ) -> Tuple[Optional[str], Optional[Any], Optional[str]]:
+        """(entity id, label, basis) - basis ``caption`` (the text names it) or ``sub_event_only``
+        (the sub-event mentions only this one); (None, None, None) for none or ambiguous.
+        """
+        cands = self._candidates(sub_event_id)
+        if not cands:
+            self.stats["none"] += 1
+            return None, None, None
+        basis = "sub_event_only"
+        named = self._subject(self._named_in(cands, text), text) if text else []
+        if len(cands) > 1 or named:
+            basis = "caption"
+            if len(named) != 1:
+                self.stats["ambiguous"] += 1
+                return None, None, None
+            cands = {named[0][0]: named[0]}
+        for entity_id, label in cands.values():
+            self.stats["linked"] += 1
+            return entity_id, label, basis
+        return None, None, None  # pragma: no cover - cands is non-empty here
 
     def link(
         self, sub_event_id: str, text: str = ""
@@ -434,21 +497,47 @@ class _LinkIndex:
         """(entity id, label) of the entity this image belongs to; (None, None) for none.
 
         One candidate: it. Several (a sub-event usually mentions several places and dates): the one
-        the image's own ``text`` (caption / alt text) names, when it names exactly one; otherwise
-        none (ambiguous: linked to none, counted in the end-of-run summary)."""
-        cands = self._candidates(sub_event_id)
-        if not cands:
-            self.stats["none"] += 1
-            return None, None
-        if len(cands) > 1:
-            cands = {c[0]: c for c in self._named_in(cands, text)} if text else {}
-            if len(cands) != 1:
-                self.stats["ambiguous"] += 1
-                return None, None
-        for entity_id, label in cands.values():
-            self.stats["linked"] += 1
-            return entity_id, label
-        return None, None  # pragma: no cover - cands is non-empty here
+        the image's own ``text`` (caption / alt text) is OF (``_subject``); otherwise none
+        (ambiguous: linked to none, counted in the end-of-run summary)."""
+        entity_id, label, _basis = self.link_with_basis(sub_event_id, text)
+        return entity_id, label
+
+
+# a full stop after one of these does not end a sentence ("Gen. Bradley at Isigny.")
+_ABBREVIATIONS = ("u.s", "gen", "lt", "col", "maj", "capt", "mt", "st", "sgt", "cpt")
+_SENTENCE_END = re.compile(r"\.\s+(?=[A-Z])")
+
+
+def _inside_form(form: str, longer: str) -> bool:
+    """``form`` appears in ``longer`` as a whole-word sequence ("la fiere" in "la fiere
+    causeway", not "aix" in "aixe")."""
+    return (
+        form != longer
+        and re.search(rf"(?<!\w){re.escape(form)}(?!\w)", longer) is not None
+    )
+
+
+def _lead_end(text: str) -> int:
+    """Length (in folded characters) of the caption's lead sentence: up to the first full stop
+    followed by a capital, ignoring a stop that ends an abbreviation. Found on the ORIGINAL text
+    (the capital is needed), then measured folded: folding works per character, so the folded
+    prefix is the prefix of the folded text and positions stay consistent."""
+    raw = str(text or "")
+    for m in _SENTENCE_END.finditer(raw):
+        word = re.search(r"(\w+(?:\.\w+)*)$", raw[: m.start()])
+        if word and (
+            word.group(1).lower() in _ABBREVIATIONS or len(word.group(1)) == 1
+        ):
+            continue  # an abbreviation or an initial ("Omar N. Bradley")
+        return len(fold_text(raw[: m.start()]))
+    return len(fold_text(raw))
+
+
+def _only_in_lead(named: list, text: str) -> list:
+    """The one named candidate in the caption's lead sentence, else all of them (ambiguous)."""
+    lead = _lead_end(text)
+    in_lead = [n for n in named if n[1] < lead]
+    return in_lead if len(in_lead) == 1 else named
 
 
 def report_links(*indexes: "_LinkIndex") -> None:

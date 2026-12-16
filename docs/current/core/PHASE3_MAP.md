@@ -70,7 +70,7 @@ group; equipment_images; noaa_weather.
 | 2 | `places`, `link_parent_places`, then `geocode` | Grok hierarchy and names, parent linking, geocoding cascade. `geocode` is recorded in `source_stats` directly (`P3:223`, `:236`), not through `_run_step` | not `--people-only` |
 | 3 | `bibliography` | `enrich_bibliography`: alt-title expansion; ISBN, copyright and archive-URL checks are off in `config.yaml` | not `--people-only` |
 | 4 | `bibliography_resolve` | `resolve_bibliography_dir` | not `--people-only` |
-| 5 | `in_doc_map_links`, `image_map_vision`, `map_features` (D23) | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
+| 5 | `in_doc_map_links`, `image_map_vision`, `image_date_place`, `map_features` (D23) | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
 | 6 | `openserp_people`, `openserp_equipment`, `openserp_groups`, `openserp_places`, `openserp_source_sections`, `openserp_external_maps`, `image_person_link`, `link_asset_review`, `image_place_link`, `intra_corpus_links`, `event_provenance_stamp` | `_run_openserp_enrichment` (`P3:269`) | not `--people-only` and `supplemental_material.use_openserp` (true in `config.yaml`). The last five are not searches (section 6, gap 3) |
 | 7 | `equipment_images` | `_resolve_equipment_images`: candidates confirmed by Grok vision | not `--people-only`; not gated by `use_openserp` |
 | 8 | `noaa_weather` | NOAA GHCND observations | `api.noaa_api_token` non-empty and `output/weather` exists (`P3:945`) |
@@ -237,7 +237,7 @@ scaled to 0 only if no other book is pending in either queue (`EP:2537`) and `_o
 | places | `enrich_all_places`; `link_parent_place_ids`; geocode cascade; `openserp_places`; `image_place_link` | Grok; Nominatim; elevation (DEM); OpenSERP | hierarchy: only if `hierarchy.continent` or `hierarchy.country` is missing (`enrich_places.py:447`); `not_found` retried after 180 days. Geocode: skipped if it has coordinates, was already attempted, or has a non-geocodable name. OpenSERP: 90-day marker | `hierarchy`, `historical_names`, `enrichment_status`, `last_enrichment_search` (no `_source` stamp); coordinates with geocode provenance, `geocode_low_confidence`, optional `elevation_m`; `images[]`, `web_results[]`; marker |
 | bibliography | `enrich_bibliography`; `resolve_bibliography_dir` | NARA, OpenSERP, Archive.org, Gutenberg, Grok | entry with `resource_urls` is `resolved` and short-circuited (`bibliography_resolver.py:180`) | `citation.alt_title`, `search_status`, `resource_urls`, `source_metadata.findings`, `archive_reference_number`; review queue `bibliography/review_queue.json` |
 | maps | `in_doc_map_links`; `image_map_vision`; `map_features` + `map_feature_coordinates` (D23); `openserp_external_maps` (off) | Grok vision; OpenSERP | Map entities URL-keyed; `map_vision_checked_at` stamped once decided; `features_provenance` once the interior is read; external maps only if `external_maps.enabled` (false) | Map entities (`is_map`, footprints, links); `output/map_features/<MapID>.json` (GeoJSON) + `map_mentions` on places, people_groups, dates; `output/external_maps/` |
-| images | `image_map_vision`; `image_person_link`; `image_place_link` | Grok vision; captions | `map_check=pending_vision` images; undecided images stay pending | `map_check`, `is_map`, links to people and places |
+| images | `image_map_vision`; `image_date_place`; `image_person_link`; `image_place_link` | Grok vision; captions; sub-event paragraphs and dates | `map_check=pending_vision` images; undecided images stay pending; a stronger `date_basis` is never replaced | `map_check`, `is_map`, `date_in_image`, `PlaceID`/`DateID` with `place_basis`/`date_basis`, links to people and places |
 | equipment | `openserp_equipment`; `equipment_images` | OpenSERP; Grok vision | OpenSERP: `record_scope == SPECIFIC` only, no existing `images`, 90-day marker (generic records are never searched and never stamped). `equipment_images`: stamped records skipped | `images[]` (up to 3 candidates per search call); after vision, verified images with `vision_check`, `needs_review` |
 | source_section | `openserp_source_sections` | OpenSERP | needs `operation.name`; 90-day marker | `primary_sources[]` (max 5 per run) with `type`; marker |
 | events, sub-events | `event_provenance_stamp` | none | already stamped | `SourceSectionID` |
@@ -614,7 +614,18 @@ it and the next Phase 3 moves it again.
   `max_recycled_per_doc` (50), to feed the map back as a source document.
 - `image_map_vision`: Phase 2 marks images on non-ibiblio hosts `map_check=pending_vision`. Here Grok
   vision decides map or not; a map becomes a Map entity linked both ways. An undecided image stays pending
-  and one alert covers the leftovers.
+  and one alert covers the leftovers. A failed vision CALL (no answer) is not an attempt
+  (`map_vision_call_failures`, at 5 runs the image goes to a person); an image handed to a person
+  although Grok never answered for it is given back to vision once (`map_vision_released_at`). The
+  same request asks for a date WRITTEN in the image, kept verbatim as `date_in_image`.
+- `image_date_place` (no Grok, owner 2026-12-16): fills each document image's place and the date of
+  the ACTION it illustrates (not when the photo was taken: `dateCreated`). Date order, recorded in
+  `date_basis`: caption (names a sub-event date, or D-Day / D plus N / H Hour resolved by the book's own
+  date mention with those words) > image_text (`date_in_image`) > nearby_text (the dated paragraph of
+  the sub-event closest to the figure) > sub_event_range > event_range; the Date entity is linked
+  (`DateID`) with `date_source_text` and `date_paragraph`. The place is the one the caption names
+  among its sub-event's places (accents folded, aliases, the most specific, the lead sentence), else
+  the sub-event's only place (`place_basis`).
 - Non-search steps inside the OpenSERP function (they sit in section 3.11's function): `image_person_link`
   (`images.link_people`, caption-driven; makes no Grok request, because it calls
   `ImageCaptioner.caption(None, ...)`), `link_asset_review` (`links.review_external`, relevancy gate,

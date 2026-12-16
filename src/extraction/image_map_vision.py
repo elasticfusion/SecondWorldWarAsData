@@ -136,21 +136,49 @@ def _persist_as_map(
     return Path(filename).stem if filename else None
 
 
+class VisionCallFailed(Exception):
+    """The vision call itself failed (our code, the client, the API): Grok gave no answer, so it
+    is not one of the image's vision attempts (owner 2026-12-16: 92 images were handed to a person
+    after three runs in which a code error stopped every call)."""
+
+
 def _decide(rec: Dict[str, Any], output_root: Path, grok_client):
-    """(is_map, classification, description). Reuses a Phase 2 vision caption verdict when one
-    exists (no second Grok call); otherwise asks vision. is_map None = undecided."""
+    """(is_map, classification, description, date_written). Reuses a Phase 2 vision caption
+    verdict when one exists (no second Grok call); otherwise asks vision. is_map None = Grok
+    answered but did not decide; a failed call raises ``VisionCallFailed``."""
     stored = verdict_from_classification(
         str(rec.get("caption_method") or ""),
         str(rec.get("vision_classification") or ""),
     )
     if stored is not None:
-        return stored, rec.get("vision_classification"), ""
-    is_map, caption = vision_is_map(
-        _image_bytes(rec, output_root), _context(rec), grok_client
-    )
-    if is_map is None or caption is None:
-        return None, None, ""
-    return is_map, caption.classification, caption.description
+        return stored, rec.get("vision_classification"), "", ""
+    return _ask_vision(rec, output_root, grok_client)
+
+
+def _ask_vision(rec: Dict[str, Any], output_root: Path, grok_client):
+    """The vision call of ``_decide`` (same return)."""
+    # no client: nothing was asked of Grok, so it is not an attempt (owner 2026-12-16). No bytes
+    # from a DEAD link (404 - a transient outage raised ImageHostUnavailable above) IS an attempt:
+    # the image can never be read, so after the attempt cap it goes to a person
+    if grok_client is None:
+        raise VisionCallFailed()
+    image = _image_bytes(rec, output_root)
+    if image is None:
+        return None, None, "", ""
+    is_map, caption = vision_is_map(image, _context(rec), grok_client)
+    if caption is not None and getattr(caption, "method", "") == "error":
+        raise VisionCallFailed()
+    if caption is None:
+        return None, None, "", ""
+    written = str(getattr(caption, "date_written", "") or "")
+    if is_map is None:
+        return (
+            None,
+            None,
+            "",
+            written,
+        )  # answered, not decided: the written date still counts
+    return is_map, caption.classification, caption.description, written
 
 
 # After this many undecided vision attempts the image is handed to a human (needs_review) instead
@@ -158,6 +186,8 @@ def _decide(rec: Dict[str, Any], output_root: Path, grok_client):
 MAX_VISION_ATTEMPTS = 3
 # Phase 3 runs in which the image host did not answer before the image goes to a human
 MAX_HOST_UNAVAILABLE_RUNS = 5
+# Phase 3 runs in which the vision CALL failed (no answer) before the image goes to a human
+MAX_VISION_CALL_FAILURES = 5
 
 
 def _to_person(rec: Dict[str, Any]) -> str:
@@ -170,14 +200,47 @@ def _to_person(rec: Dict[str, Any]) -> str:
     return "needs_human"
 
 
+def _keep_date_written(rec: Dict[str, Any], text: str) -> None:
+    """A date written in the image, verbatim (src/extraction/image_date_place links it)."""
+    if text and not rec.get("date_in_image"):
+        rec["date_in_image"] = {"text": text, "source": "grok_vision"}
+
+
+def release_uncalled(rec: Dict[str, Any]) -> bool:
+    """ONCE per image: an image handed to a person although Grok never answered for it (no vision
+    classification recorded: every attempt was a failed call, the 2026-12-11/12 code error) is
+    given back to vision. ``map_vision_released_at`` makes it once, so an image Grok truly cannot
+    decide is not re-asked for ever."""
+    if not (
+        rec.get("map_check") == MAP_CHECK_PENDING
+        and rec.get("map_vision_needs_human")
+        and not rec.get("vision_classification")
+        and rec.get("caption_method") != "grok-vision"
+        and not rec.get("map_vision_released_at")
+    ):
+        return False
+    rec["map_vision_needs_human"] = False
+    rec["map_vision_attempts"] = 0
+    rec["map_vision_call_failures"] = 0
+    rec["host_unavailable_runs"] = 0
+    # needs_review came from the hand-over unless the captioner ran (caption_confidence set: it
+    # may have flagged the image for its own reason, which stays)
+    if rec.get("caption_confidence") is None:
+        rec["needs_review"] = False
+    rec["map_vision_released_at"] = utc_now_iso()
+    return True
+
+
 def _vision_step(rec: Dict[str, Any], output_root: Path, grok_client) -> str:
     """Decide a pending image's map-vs-image. Returns 'map' | 'not_map' | 'undecided' |
-    'needs_human' (attempt cap reached)."""
+    'needs_human' (attempt cap reached) | 'host_unavailable' | 'call_failed'."""
     attempts = int(rec.get("map_vision_attempts") or 0)
     if attempts >= MAX_VISION_ATTEMPTS:
         return _to_person(rec)
     try:
-        is_map, classification, description = _decide(rec, output_root, grok_client)
+        is_map, classification, description, date_written = _decide(
+            rec, output_root, grok_client
+        )
     except ImageHostUnavailable as e:
         # an outage must not use up the image's vision attempts: retried next run - but a host
         # that never answers (or answers 503 on purpose) must not keep the image pending for
@@ -185,18 +248,40 @@ def _vision_step(rec: Dict[str, Any], output_root: Path, grok_client) -> str:
         from src.utils import service_outage
 
         service_outage.failed("image_host", "map_vision_fetch", str(e))
-        runs = int(rec.get("host_unavailable_runs") or 0) + 1
-        rec["host_unavailable_runs"] = runs
-        if runs >= MAX_HOST_UNAVAILABLE_RUNS:
-            return _to_person(rec)
-        return "host_unavailable"
+        return _no_answer(
+            rec, "host_unavailable_runs", MAX_HOST_UNAVAILABLE_RUNS, "host_unavailable"
+        )
+    except VisionCallFailed:
+        return _no_answer(
+            rec, "map_vision_call_failures", MAX_VISION_CALL_FAILURES, "call_failed"
+        )
+    _keep_date_written(rec, date_written)
     if is_map is None:
         rec["map_vision_attempts"] = attempts + 1
         return "undecided"
+    return _stamp_verdict(rec, is_map, classification, description)
+
+
+def _no_answer(rec: Dict[str, Any], counter: str, cap: int, outcome: str) -> str:
+    """A run with no Grok answer (host down, call failed) is not an attempt: counted on its own
+    ``counter``, and at ``cap`` runs the image goes to a person (never pending for ever).
+    """
+    runs = int(rec.get(counter) or 0) + 1
+    rec[counter] = runs
+    return _to_person(rec) if runs >= cap else outcome
+
+
+def _stamp_verdict(
+    rec: Dict[str, Any], is_map: bool, classification: Any, description: str
+) -> str:
     rec["is_map"] = is_map
     rec["map_vision_checked_at"] = utc_now_iso()
     rec["map_check_basis"] = "grok_vision"
     rec["vision_classification"] = classification
+    if rec.get("map_vision_released_at") and rec.get("caption_confidence") is None:
+        rec["needs_review"] = (
+            False  # the captioner never ran: the hand-over was the only reason
+        )
     if description and not rec.get("description"):
         rec["description"] = description
     if not is_map:
@@ -271,9 +356,11 @@ def _resolve_file(
     rec = load_record(f, "image_map_vision")  # corrupt: alerted, the book is held
     if rec is None:
         return "unreadable"
+    snapshot = copy.deepcopy(rec)
+    if release_uncalled(rec):
+        observe("images", "map_vision_released", status="ok", image=f.name)
     if not _needs_resolution(rec):
         return None
-    snapshot = copy.deepcopy(rec)
     try:
         outcome = _resolve_one(rec, output_root, grok_client, download)
     except BatchModeCollecting:
@@ -337,6 +424,13 @@ _ALERTS = {
         f"vision could not decide after {MAX_VISION_ATTEMPTS} attempts; these images are marked "
         "needs_review — open each and set map_check to map or not_map by hand",
     ),
+    "call_failed": (
+        "map_vision_call_failed",
+        "the Grok vision CALL failed for these images (see images.caption_failed lines for the "
+        "error and where it was raised), so no vision attempt was used. Fix the error, then "
+        f"re-run Phase 3 for the book; after {MAX_VISION_CALL_FAILURES} such runs an image goes "
+        "to needs_review",
+    ),
     "host_unavailable": (
         "map_vision_host_unavailable",
         "image hosts did not answer for these images (see image_host.unavailable lines for the "
@@ -365,6 +459,7 @@ def _report(counts: Dict[str, int]) -> None:
         persist_failed=counts["persist_failed"],
         unreadable=counts["unreadable"],
         host_unavailable=counts["host_unavailable"],
+        call_failed=counts["call_failed"],
     )
     for key, (event, note) in _ALERTS.items():
         if counts[key]:
@@ -388,6 +483,7 @@ def resolve_pending(
             "persist_failed",
             "unreadable",
             "host_unavailable",
+            "call_failed",
         )
     }
     images_dir = output_root / "images"
