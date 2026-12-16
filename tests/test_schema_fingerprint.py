@@ -40,7 +40,7 @@ EXPECTED = {
     "places": ("2.37", "9e2ccb60028ab1f0"),
     "people": ("2.37", "7a8b74b6e5d5d596"),
     "people_groups": ("2.35", "38b203d09abd43ef"),
-    "equipment": ("2.33", "40aef302d0402010"),
+    "equipment": ("2.34", "3f3b4daafb66b64b"),
     "weather": ("2.30", "7f340464f38db6ac"),
     "logistics": ("2.27", "9b7a5946ed723df2"),
     "casualties": ("2.28", "1cb30604ba96e5d1"),

@@ -53,7 +53,7 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "places": "2.37",  # 2.37 mention language/translated; 2.35 geocode provenance (geocoded_at/query/model/request_id/OSM id+ODbL)
     "people": "2.37",  # 2.37 mention language/translated, no record source_language; 2.36 biography_sources language/translated/original_excerpt/identity_check (Wikidata, native-language Wikipedia); 2.35 military_awards listed_in/posthumous; 2.34 biography_sources values/fields_set/differs_from, biography_lookups, stated affiliations; 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
     "people_groups": "2.35",  # 2.35 mention language/translated, no record source_language; 2.33 unit_patch provenance, _provenance
-    "equipment": "2.33",
+    "equipment": "2.34",  # 2.34 mention component/component_name/attribution (ammunition is a component)
     "weather": "2.30",  # 2.28 quote_status/window on unquoted observations; 2.29 mention Sub_eventID
     "logistics": "2.27",
     "casualties": "2.28",

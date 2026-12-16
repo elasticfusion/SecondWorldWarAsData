@@ -36,6 +36,19 @@ prompt_template: |
      word "equipment"/"materiel"/"weapons" alone as an item unless the text gives no more specific
      noun in that span.
 
+  2d. A CAPACITY or WEIGHT CLASS describes another item - do NOT list it as an item of its own:
+     "an LCT designed to carry three 40-ton tanks" is about the LCT (list "LCT"); "a 10-ton bridge"
+     / "40-ton" is a class qualifier. List the carried or classed thing only when the sentence is
+     about IT (its use, its loss, its numbers), and then by its plain name ("tanks").
+  2e. ONE item per entry. Never join two items in one name with "/", "or" or "and"
+     ("105-mm howitzer or gun", "105-mm howitzer / 150-mm howitzer"): one entry for each, each
+     with the same quote.
+  2f. The `name` must be words of the `original_text`, and the `original_text` must be the sentence
+     that NAMES the item - not a neighbouring sentence it was inferred from. When only the
+     surrounding text names it, quote the sentence that refers to it ("the ships") and give that
+     phrase as the name.
+  2g. AMMUNITION ("105-mm high explosive", "88-mm shells", "2,500 rounds") is listed as written; a
+     later pass records it as a component of the weapon that fires it.
   3. If the text gives only a GENERIC type (just "machine gun", "mine", "barbed wire"), list the
      generic type — generic references ARE valid, do NOT drop them.
   4. ONE entry per distinct item mention. Conjunction lists ("rifles, grenades, mortars") become

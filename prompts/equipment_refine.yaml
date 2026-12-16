@@ -32,7 +32,20 @@ prompt_template: |
     "NOT_EQUIPMENT_FORMATION" at the START of context so it can be routed out of equipment. Do NOT
     fabricate equipment attributes for it.
   - country_of_origin: ISO-3166-1 alpha-3 of who DESIGNED/MANUFACTURED it (stable: a Sherman is
-    always USA even when a British unit operates it).
+    always USA even when a British unit operates it). CALIBERS OVERLAP between nations: a bare
+    "105-mm" or "75-mm" is the design of the nation whose gun it is in THIS context (a German
+    "88-mm" is DEU; a US "75-mm howitzer" is USA); the Germans also fired CAPTURED French, Russian
+    and some US/British guns - the origin is the design (FRA, SUN, ...), the operator is DEU, and
+    captured=true. A GENERIC class word with no model or caliber ("artillery", "mines", "aircraft",
+    "tanks") has NO design origin: set country_of_origin null and give operating_country (it is
+    that operator's: "German artillery" and "American artillery" are different records).
+  - AMMUNITION ("105-mm high explosive", "88-mm shells", "rounds") is a COMPONENT of the weapon
+    designed to fire it, not an item: set common_name to that WEAPON ("105-mm howitzer", "88-mm
+    gun" - from the caliber, the operator and the context; just the caliber, "105-mm", when the
+    class is not stated), component "ammunition" and component_name the ammunition AS WRITTEN.
+  - A CAPACITY or WEIGHT CLASS is not an item ("three 40-ton tanks" an LCT carries): if the given
+    item is only that, set common_name to the craft or thing whose capacity it states (from the
+    quote) and component null.
   - operating_country: ISO-3166-1 alpha-3 of who was USING it in this mention (may differ; set
     captured=true only when used AGAINST its origin). If unstated, resolve by this precedence:
       (1) explicit statement > (2) operational role — DEFENSIVE emplacements (mine/wire/obstacle/
@@ -98,6 +111,8 @@ schema: |
         "country_of_origin": "USA",
         "operating_country": "USA",
         "captured": false,
+        "component": null,
+        "component_name": null,
         "presence": "present",
         "absence_reason": null,
         "quantity": null,
