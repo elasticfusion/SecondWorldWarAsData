@@ -27,7 +27,6 @@ def _env(monkeypatch):
         "src.utils.search_cache.cache_result",
         lambda k, n, v, **kw: cached.update({n: v}),
     )
-    monkeypatch.setattr(eb, "_store_wikipedia_image", lambda *a, **k: None)
     warns = []
     monkeypatch.setattr(
         eb, "observe_warn_counted", lambda scope, event, **kw: warns.append((event, kw))
@@ -73,13 +72,6 @@ def test_name_mismatched_direct_hit_rejected(_env):
     out = eb._handle_wikipedia_200("Omar Bradley", _data(title="John Smith"), 5)
     assert out is None
     assert warns[0][1]["key"] == ("name_mismatch",)
-
-
-def test_rejected_hit_does_not_store_photo(monkeypatch, _env):
-    stored = []
-    monkeypatch.setattr(eb, "_store_wikipedia_image", lambda *a: stored.append(a))
-    eb._handle_wikipedia_200("Omar Bradley", _data(title="John Smith"), 5)
-    assert stored == []
 
 
 def test_merge_cites_wikipedia_page_and_records_the_whole_answer():

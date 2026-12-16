@@ -276,7 +276,10 @@ def test_award_citations_run_when_no_biography_is_found(
     saved = json.loads(f.read_text())
     assert saved["enrichment_status"] == "not_found"
     # no Wikipedia page: no Wikidata item either, both recorded as not found (no request)
-    assert set(saved["biographical_profile"]["biography_lookups"]) == set(bs.SOURCES)
+    # (no article, so no lead image to ask for either: the photo source is not asked)
+    assert set(saved["biographical_profile"]["biography_lookups"]) == set(
+        bs.SOURCES
+    ) - {bs.PHOTO}
 
 
 # ---- the whole Wikipedia article ---------------------------------------------------------------

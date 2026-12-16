@@ -24,10 +24,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
-from src.utils.entity_records import merge_map_mentions, merge_mentions
+from src.utils.entity_records import merge_images, merge_map_mentions, merge_mentions
 from src.dedup.rank_grades import fuller_name
 from src.utils.entity_records import has_source_link
 from src.utils.observe import observe, observe_error, observe_warn_counted
+
+# (entity directory, merged-away id, survivor id, the merged-away record's images[])
+PhotoMove = Tuple[str, str, str, List[Dict[str, Any]]]
 
 logger = logging.getLogger(__name__)
 
@@ -777,6 +780,7 @@ def _merge_one_person_secondary(
     primary_id: str,
     primary_person: Dict,
     output_root: Path,
+    photo_moves: List[PhotoMove],
 ) -> Tuple[Dict, bool]:
     """Process one secondary person merge into primary_data — CRASH-ATOMIC ordering.
 
@@ -849,6 +853,7 @@ def _merge_one_person_secondary(
     secondary_file.unlink()
     _notify_deletion(secondary_file)
     _note_manifest_move("people", secondary_file.name, primary_person["filename"])
+    _queue_photo_move(photo_moves, secondary_data, "people", secondary_id, primary_id)
 
     if _refs_resolvable("people", secondary_id, primary_id, "PersonID"):
         update_event_refs(output_root, secondary_id, primary_id, "people")
@@ -858,10 +863,38 @@ def _merge_one_person_secondary(
     return candidate, True
 
 
-def do_merge(people_dir: Path, people: List[Dict], primary_idx: int) -> Optional[str]:
+def do_merge(
+    people_dir: Path,
+    people: List[Dict],
+    primary_idx: int,
+    photo_moves: Optional[List[PhotoMove]] = None,
+) -> Optional[str]:
     """Merge secondary people into primary. Returns the primary's name when EVERY secondary merged;
     None when the primary could not be used (said by ``load_for_merge``; nothing merged) or a
     secondary was left out (missing, unusable, or its write blocked; each said), as merge_generic.
+
+    The merged-away people's photo records are repointed to the survivor AFTER the merge is real:
+    when ``photo_moves`` is given the moves are appended to it for the caller to apply
+    (``apply_photo_moves``) once its own commit (the S3 upload) has happened; otherwise they are
+    applied here, after the local merge completes.
+    """
+    if photo_moves is not None:
+        return do_merge_deferred(people_dir, people, primary_idx, photo_moves)
+    moves: List[PhotoMove] = []
+    name = do_merge_deferred(people_dir, people, primary_idx, moves)
+    apply_photo_moves(moves)
+    return name
+
+
+def do_merge_deferred(
+    people_dir: Path,
+    people: List[Dict],
+    primary_idx: int,
+    photo_moves: List[PhotoMove],
+) -> Optional[str]:
+    """``do_merge`` that only COLLECTS the photo moves into ``photo_moves`` and never applies them
+    (no photo-record lock is taken). The dedup UI Lambda calls this and queues the moves (D27);
+    keeping ``apply_photo_moves`` out of its call graph keeps record locks out of the Lambda.
     """
     primary_person = people[primary_idx]
     primary_data = load_for_merge(people_dir / primary_person["filename"], "people")
@@ -871,12 +904,19 @@ def do_merge(people_dir: Path, people: List[Dict], primary_idx: int) -> Optional
     primary_id = primary_data.get("PersonID", "")
     output_root = people_dir.parent
     merged_count = 0
+    moves = photo_moves
 
     for i, person in enumerate(people):
         if i == primary_idx:
             continue
         primary_data, merged = _merge_one_person_secondary(
-            people_dir, person, primary_data, primary_id, primary_person, output_root
+            people_dir,
+            person,
+            primary_data,
+            primary_id,
+            primary_person,
+            output_root,
+            moves,
         )
         if merged:
             merged_count += 1
@@ -913,6 +953,7 @@ def merge_generic(
     aliases = primary_data.get("aliases", []) or []
     primary_file = entity_dir / primary["filename"]
     merged = 0
+    moves: List[PhotoMove] = []
 
     for i, p in enumerate(people):
         if i == primary_idx:
@@ -926,8 +967,10 @@ def merge_generic(
             aliases,
             id_field,
             name_fields,
+            moves,
         ):
             merged += 1
+    apply_photo_moves(moves)  # after every secondary's merge is real (written, retired)
 
     # The merged primary is persisted crash-atomically INSIDE the loop (before each secondary is
     # deleted), so no end-of-loop write is needed. If nothing merged the primary was unchanged.
@@ -946,6 +989,7 @@ def _merge_one_secondary(
     aliases: List,
     id_field: str,
     name_fields: tuple,
+    photo_moves: List[PhotoMove],
 ) -> bool:
     """Merge one secondary entity file into the primary — CRASH-ATOMIC ordering: union its
     event_mentions (entity_records.merge_mentions) + alias, WRITE+VALIDATE the primary FIRST, and only on a
@@ -976,12 +1020,14 @@ def _merge_one_secondary(
     _mentions_snapshot = list(primary_mentions)
     _aliases_snapshot = list(aliases)
     _map_mentions_snapshot = copy.deepcopy(primary_data.get("map_mentions"))
+    _images_snapshot = copy.deepcopy(primary_data.get("images"))
     _absorb_secondary_fields(
         secondary, primary_mentions, aliases, name_fields, own_names(primary_data)
     )
     merge_map_mentions(
         primary_data, secondary
     )  # maps that show the secondary show the primary
+    merge_images(primary_data, secondary)  # its photos must not be lost with its file
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it lands do we repoint
     # refs / delete the secondary — a blocked or crashed write must never lose the secondary.
@@ -1003,6 +1049,10 @@ def _merge_one_secondary(
             primary_data.pop("map_mentions", None)
         else:
             primary_data["map_mentions"] = _map_mentions_snapshot
+        if _images_snapshot is None:
+            primary_data.pop("images", None)
+        else:
+            primary_data["images"] = _images_snapshot
         _discard_merge_record(f, primary_file)
         return False
 
@@ -1024,7 +1074,45 @@ def _merge_one_secondary(
     f.unlink()
     _notify_deletion(f)
     _note_manifest_move(entity_dir.name, f.name, primary_file.name)
+    _queue_photo_move(photo_moves, secondary, entity_dir.name, old_id, new_id)
     return True
+
+
+def _queue_photo_move(
+    moves: List[PhotoMove], secondary: Dict, entity_type: str, old_id: str, new_id: str
+) -> None:
+    """Note that the merged-away record's photos now depict the survivor; applied by
+    ``apply_photo_moves`` once the merge is committed (never before)."""
+    if secondary.get("images"):
+        moves.append((entity_type, old_id, new_id, list(secondary["images"])))
+
+
+def apply_photo_moves(moves: List[PhotoMove]) -> int:
+    """Repoint the photo records of merged-away entities to their survivors
+    (``photo_records.repoint``). Called only after the merge is committed. A failure is said and
+    never undoes or blocks the merge: the survivor already holds the photos in its ``images[]``,
+    and a re-run of ``scripts/repair_photo_records.py`` (or the next merge) moves the record.
+    Returns the records changed."""
+    from src.utils import photo_records
+
+    changed = 0
+    for entity_type, old_id, new_id, entries in moves:
+        try:
+            changed += photo_records.repoint(entries, entity_type, old_id, new_id)
+        except Exception as e:  # noqa: BLE001 - the merge is real; said below
+            observe_error(
+                "dedup",
+                "photo_repoint_failed",
+                entity=entity_type,
+                old=old_id,
+                new=new_id,
+                err=type(e).__name__,
+                note="the merge is complete but the merged-away record's photo records still "
+                "name its old id in depicts; check s3:GetObject/PutObject on "
+                "output/photos/records/ and the reclock# DynamoDB rows, then re-run the merge "
+                "or scripts/repair_photo_records.py",
+            )
+    return changed
 
 
 def _index_secondary_name(

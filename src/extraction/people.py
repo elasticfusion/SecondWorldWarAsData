@@ -1019,6 +1019,10 @@ def _merge_person(
     """Merge new person data into existing person record."""
     # Add new event mentions (deduplicate by Sub_eventID)
     _merge_event_mentions(existing, new_person)
+    # the merged-away record's photos (its file is deleted: they would lose their only record)
+    from src.utils.entity_records import merge_images
+
+    merge_images(existing, new_person)
 
     # Merge biographical profile if new data is more complete
     new_bio = new_person.get("biographical_profile")

@@ -6,6 +6,7 @@ image records (and the historical extraction-time image schema did not match rea
 this closes that gap so image records are version-gated like every other entity.
 """
 
+from src.schemas.photo_fields import DEPICTS_ITEM
 from src.schemas import (
     METADATA_PROPERTIES,
     entity_version,
@@ -51,6 +52,11 @@ IMAGES_OUTPUT_SCHEMA = {
         "caption_confidence": {"type": ["number", "null"]},
         "caption_method": make_nullable("string"),
         "needs_review": {"type": ["boolean", "null"]},
+        # Who the figure depicts (2.34, src/extraction/image_person_link): every person its caption
+        # names that matched a people record, with the caption's left-to-right position, and the
+        # captioned names that matched none (an actionable list, never dropped)
+        "depicts": {"type": ["array", "null"], "items": DEPICTS_ITEM},
+        "unmatched_names": {"type": ["array", "null"], "items": {"type": "string"}},
         # Captioner's own map/photo/diagram verdict (kept so it is not silently discarded).
         "vision_classification": make_nullable("string"),
         # Map-vs-image decision (2.28, src/extraction/media_classify). map_check: not_map | map |

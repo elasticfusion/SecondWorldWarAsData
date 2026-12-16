@@ -23,4 +23,6 @@ rules:
   - "no: the image shows something else (another person, place, model or era), or is not a photograph or illustration of the subject at all (a logo, an advertisement, a map of somewhere else, a book cover, text)."
   - "unsure: the image may show the subject but nothing visible settles it."
   - "period_photo is one of: yes, no, unsure. yes only for a photograph taken during the war; no for a later photograph (a museum piece, a reenactment, a modern view), a painting, a drawing or a render."
+  - "For a person, the photo is relevant (yes) only when the caption or page title names that person by SURNAME (or full name) AND the image is consistent with it. A first name or initials alone (\"William\", \"Cpl. William D.\") does not identify anyone: answer unsure, never yes. Never identify a person from their face."
+  - "period_photo no: a photograph or image you can see was made after 1945 (colour modern photography, a museum display, a reenactment, a statue, a painting, a render). Use unsure only when nothing in the image dates it; do not guess yes."
   - "Describe in reason what is visible that decided it; never invent details that are not in the image."

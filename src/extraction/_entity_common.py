@@ -314,7 +314,11 @@ def save_processed_registry(entity_dir: Path, entity: str, updates: dict) -> boo
 
 
 def build_image_entry(
-    url: str, caption: str, book: str, source_section_id: Optional[str]
+    url: str,
+    caption: str,
+    book: str,
+    source_section_id: Optional[str],
+    extra: Optional[dict] = None,
 ) -> dict:
     """Construct a schema-valid entity image entry with durable ULID attribution.
 
@@ -329,7 +333,42 @@ def build_image_entry(
     }
     if source_section_id:
         entry["SourceSectionID"] = source_section_id  # durable ULID attribution
+    if extra:  # e.g. a book figure's ImageID, stored path, licence and its evidence
+        entry.update({k: v for k, v in extra.items() if v is not None})
     return entry
+
+
+def _complete_entry(have: dict, extra: Optional[dict]) -> bool:
+    """Give an entry linked before ``extra`` existed what it lacks (never overwriting a value);
+    True when something was added."""
+    missing = {
+        k: v for k, v in (extra or {}).items() if v is not None and have.get(k) is None
+    }
+    have.update(missing)
+    return bool(missing)
+
+
+def _upserted_images(
+    rec: dict,
+    url: str,
+    caption: str,
+    book: str,
+    source_section_id: Optional[str],
+    extra: Optional[dict],
+) -> Optional[list]:
+    """The record's ``images`` with the entry for ``url`` added (or completed from ``extra``), or
+    None when it is linked already and has everything."""
+    images = rec.get("images")
+    if not isinstance(images, list):
+        images = []
+    have = next(
+        (e for e in images if isinstance(e, dict) and e.get("url") == url), None
+    )
+    if have is None:
+        images.append(build_image_entry(url, caption, book, source_section_id, extra))
+    elif not _complete_entry(have, extra):
+        return None
+    return images
 
 
 def append_entity_image(
@@ -339,6 +378,7 @@ def append_entity_image(
     caption: str,
     book: str,
     source_section_id: Optional[str] = None,
+    extra: Optional[dict] = None,
 ) -> bool:
     """Append a document-sourced image entry ({url,title,source,SourceSectionID}; dedup by url)
     to an entity record's images[] under a LOCKED read-modify-write, so a concurrent linker (or
@@ -351,12 +391,9 @@ def append_entity_image(
     with locked_json(entity_file) as (rec, save):
         if not isinstance(rec, dict) or not rec:
             return False  # missing/non-dict record: nothing to append to
-        images = rec.get("images")
-        if not isinstance(images, list):
-            images = []
-        if any(isinstance(e, dict) and e.get("url") == url for e in images):
-            return False  # already linked (dedup by url)
-        images.append(build_image_entry(url, caption, book, source_section_id))
+        images = _upserted_images(rec, url, caption, book, source_section_id, extra)
+        if images is None:
+            return False  # already linked (dedup by url) and nothing to add
         rec["images"] = images
         if not save(rec):
             observe_warn(

@@ -7,7 +7,6 @@ import io
 
 import pytest
 
-import src.extraction.enrich_biographies as EB
 from src.enrichment import groups_wikipedia as GW
 from src.enrichment import portrait_check as pc
 from src.grok_client import BatchModeCollecting
@@ -48,13 +47,7 @@ class FakeGrok:
 @pytest.fixture(autouse=True)
 def _clean():
     observe.reset_counted_warnings()
-    EB._wikipedia_images.clear()
-    EB._portrait_contexts.clear()
-    EB._portrait_pending.clear()
     yield
-    EB._wikipedia_images.clear()  # nothing leaks into the next test file
-    EB._portrait_contexts.clear()
-    EB._portrait_pending.clear()
 
 
 # --- the time clause ---------------------------------------------------------------------------
@@ -431,104 +424,3 @@ def test_prompt_schema_example_is_neutral():
     p = render_prompt("portrait_check", subject="X", time_clause="")
     example = [ln for ln in p.splitlines() if ln.strip().startswith('{"verdict"')][0]
     assert not any(w in example for w in ("1944", "general", "him", "uniform"))
-
-
-# --- people (portraits) ------------------------------------------------------------------------
-
-
-class _Storage:
-    def __init__(self):
-        self.saved = {}
-
-    def exists(self, p):
-        return p in self.saved
-
-    def write_bytes(self, p, d):
-        self.saved[p] = d
-
-
-class _Resp:
-    status_code = 200
-    content = _png()
-    headers = {"Content-Type": "image/png"}
-
-
-def _person_env(monkeypatch):
-    fs = _Storage()
-    monkeypatch.setattr(EB, "_award_storage", lambda: fs)
-    monkeypatch.setattr(EB, "_fetch_image_license", lambda fn: "PD")
-    import src.utils.url_hygiene as uh
-
-    monkeypatch.setattr(uh, "safe_get", lambda url, **k: _Resp())
-    return fs
-
-
-PAGE = {
-    "query": {
-        "pages": {
-            "1": {
-                "original": {"source": "https://upload.wikimedia.org/p.png"},
-                "pageimage": "p.png",
-            }
-        }
-    }
-}
-
-
-@pytest.mark.parametrize(
-    "answer,kept", [("YES", True), ("UNKNOWN", True), ("NO", False)]
-)
-def test_person_portrait_verdicts(monkeypatch, answer, kept):
-    fs = _person_env(monkeypatch)
-    g = FakeGrok(answer)
-    EB._portrait_contexts["Jane Roe"] = (g, "1944")
-    EB._store_wikipedia_image("Jane Roe", PAGE)
-    info = EB.get_wikipedia_image("Jane Roe")
-    assert len(g.calls) == 1 and "around 1944" in g.calls[0]["prompt"]
-    if kept:
-        assert info["portrait_check"]["verdict"] == answer
-        assert info["portrait_check"]["request_id"] == "abcdef0123456789"
-        assert fs.saved  # preserved
-    else:
-        assert info is None and not fs.saved  # thrown away: nothing stored
-        assert observe.counted_warning_totals("portrait_check", "image_discarded")
-
-
-def test_person_batch_queue_is_collected_not_stored(monkeypatch):
-    fs = _person_env(monkeypatch)
-    EB._portrait_contexts["Jane Roe"] = (FakeGrok(exc=BatchModeCollecting()), None)
-    EB._store_wikipedia_image("Jane Roe", PAGE)
-    assert EB.get_wikipedia_image("Jane Roe") is None and not fs.saved
-    assert "Jane Roe" in EB._portrait_pending
-
-
-def test_run_enrichment_steps_sets_context_and_raises_when_queued(monkeypatch):
-    seen = {}
-
-    def fake_search(name, source, fn, bio, client):
-        seen["ctx"] = EB._portrait_contexts.get(name)
-        EB._portrait_pending.add(name)
-        return False
-
-    monkeypatch.setattr(EB, "_search_and_enrich", fake_search)
-    g = FakeGrok()
-    person = {"event_mentions": [{"book": "USA-E-XChannel"}]}
-    with pytest.raises(BatchModeCollecting):
-        EB._run_enrichment_steps("Jane Roe", {}, g, False, person)
-    assert seen["ctx"] == (g, "1944")
-    assert "Jane Roe" not in EB._portrait_contexts and not EB._portrait_pending
-
-
-def test_person_portrait_is_checked_even_when_storage_is_unavailable(monkeypatch):
-    _person_env(monkeypatch)
-    monkeypatch.setattr(EB, "_award_storage", lambda: None)
-    g = FakeGrok("NO")
-    EB._portrait_contexts["Jane Roe"] = (g, "1944")
-    EB._store_wikipedia_image("Jane Roe", PAGE)
-    assert len(g.calls) == 1  # asked despite no storage
-    assert EB.get_wikipedia_image("Jane Roe") is None  # the NO is honoured
-    g2 = FakeGrok("YES")
-    EB._portrait_contexts["Jane Roe"] = (g2, "1944")
-    EB._store_wikipedia_image("Jane Roe", PAGE)
-    info = EB.get_wikipedia_image("Jane Roe")
-    assert info["portrait_check"]["verdict"] == "YES" and "preserved_path" not in info

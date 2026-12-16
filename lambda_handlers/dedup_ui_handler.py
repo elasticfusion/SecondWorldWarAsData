@@ -19,7 +19,11 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
-from src.utils.entity_records import merge_map_mentions, merge_mentions  # noqa: E402
+from src.utils.entity_records import (  # noqa: E402
+    merge_images,
+    merge_map_mentions,
+    merge_mentions,
+)
 from src.utils.aws_clients import (  # noqa: E402
     cache_table_name,
     data_bucket,
@@ -760,6 +764,9 @@ def _merge_generic_files(entity_type, people, primary_index, storage):
         merge_map_mentions(
             primary_data, secondary
         )  # the maps that show it show the survivor
+        merge_images(
+            primary_data, secondary
+        )  # its photos must not be lost with its file
     # Write the merged primary FIRST: only once it holds the secondaries' mentions are their refs
     # repointed and their files deleted (a failed write leaves every secondary intact).
     primary_data["event_mentions"] = primary_mentions
@@ -793,6 +800,7 @@ def _retire_absorbed(
     """Repoint each absorbed secondary's refs, store its merge pointer, then delete it. Returns how
     many were retired (deleted); one kept is said and makes the merge partial."""
     from src.dedup.merge import store_merge_pointer
+    from src.utils.photo_pending import queue_moves
     from src.utils.book_manifest import note_move
 
     retired = 0
@@ -804,18 +812,41 @@ def _retire_absorbed(
             continue  # kept until its pointer is stored (id_aliases logged the error)
         try:
             storage.delete(f"{prefix}/{p['filename']}")
-            retired += 1
-            note_move(prefix.split("/")[-1], p["filename"], primary_filename)
         except Exception as e:  # noqa: BLE001 - kept; the merge is reported partial
-            observe(
-                "dedup_ui",
-                "retire_failed",
-                status="warn",
-                file=str(p.get("filename", ""))[:120],
-                error=type(e).__name__,
-                note="the merged record was not deleted; the group stays in the report: retry the merge",
-            )
+            _retire_failed(p, e)
+            continue
+        retired += 1
+        # the merge is real (primary written, secondary deleted): QUEUE the photo-record move
+        # right away, outside any try that can fail for another reason (the Lambda never takes
+        # record locks, D27; a phase task applies it)
+        queue_moves(
+            [
+                (
+                    prefix.split("/")[-1],
+                    secondary_id,
+                    primary_id,
+                    secondary.get("images") or [],
+                )
+            ]
+        )
+        try:
+            note_move(prefix.split("/")[-1], p["filename"], primary_filename)
+        except Exception as e:  # noqa: BLE001 - the merge and the queued move stand
+            _retire_failed(p, e)
     return retired
+
+
+def _retire_failed(p, e):
+    """Say a merged record could not be retired (or its move noted); the group stays reported."""
+    observe(
+        "dedup_ui",
+        "retire_failed",
+        status="warn",
+        file=str(p.get("filename", ""))[:120],
+        error=type(e).__name__,
+        note="the merged record was not deleted or its move was not noted; the group stays in "
+        "the report: retry the merge",
+    )
 
 
 def _load_group_for_merge(storage, prefix, people, primary_index):
@@ -1104,7 +1135,8 @@ def _merge_people_files(people, primary_index, storage):
             for i, p in enumerate(available)
             if i != prim_idx
         ]
-        refused = _merge_people_in_temp(people_dir, available, prim_idx)
+        photo_moves: list = []
+        refused = _merge_people_in_temp(people_dir, available, prim_idx, photo_moves)
         if refused is not None:
             return refused
         # Rebase every event sub-event people[] ref from each merged-away PersonID -> primary
@@ -1113,6 +1145,11 @@ def _merge_people_files(people, primary_index, storage):
         for old_id in secondary_ids:
             _rebase_event_refs_storage(storage, old_id, primary_id, "people")
         _upload_merged(available, prim_idx, people_dir, storage)
+        # the merge is real only now (uploaded, secondaries deleted): QUEUE the photo-record moves
+        # (the Lambda never takes record locks, D27; a phase task applies them)
+        from src.utils.photo_pending import queue_moves
+
+        queue_moves(photo_moves)
     return None
 
 
@@ -1145,13 +1182,14 @@ def _stage_people_index(tmpdir, storage):
     (tmpdir / "output").mkdir(exist_ok=True)
 
 
-def _merge_people_in_temp(people_dir, available, prim_idx):
+def _merge_people_in_temp(people_dir, available, prim_idx, photo_moves):
     """Run the people merge on the temp copies: None when every record merged, else the response
-    (nothing is uploaded, so S3 is unchanged)."""
-    from src.dedup.merge import do_merge as do_merge_people
+    (nothing is uploaded, so S3 is unchanged). The photo-record moves are collected in
+    ``photo_moves`` (never applied here) and queued after the upload (D27)."""
+    from src.dedup.merge import do_merge_deferred as do_merge_people
 
     try:
-        if do_merge_people(people_dir, available, prim_idx) is None:
+        if do_merge_people(people_dir, available, prim_idx, photo_moves) is None:
             return _json_response(
                 422,
                 {

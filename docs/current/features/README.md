@@ -18,6 +18,7 @@ This directory contains comprehensive documentation for all extraction features 
   (`windows.settle`); an item whose quote is not in the source is dropped with `quote_unsupported`.
 - **Batch mode (default):** requests are collected per round and sent through the xAI batch API
   ([batch_processing/README.md](batch_processing/README.md)).
+- **Photos** (one store, one record per file, provenance both ways): [photos.md](photos.md).
 - **Schema versions are per entity** (`src/schemas/__init__.py` `ENTITY_SCHEMA_VERSIONS`).
 
 ### Current Entity Counts (across all processed books)

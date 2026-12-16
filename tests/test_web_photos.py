@@ -1491,3 +1491,125 @@ def test_a_budget_spent_on_the_last_query_is_still_counted(monkeypatch):
     assert oe.find_entity_photos(SUBJECT, ["only"], "u", object(), [], 2) == []
     assert oe.get_metrics()["photos_budget_spent"] == 1
     oe.reset_metrics()
+
+
+# --- provenance, licence evidence, period, identity (owner findings B-E) --------------------------
+
+PERSON = wp.Subject(
+    entity_key="people#01HPRSN0000000000000000000",
+    text_context="Photo of Wesley R. Ross WWII",
+    subject="Wesley R. Ross",
+    what_counts="a photograph of Wesley R. Ross",
+    person_name="Wesley R. Ross",
+)
+PERSON_PAGE = "https://www.dvidshub.net/news/9106146/bridge"
+
+
+def _person_web(monkeypatch, caption, title="DVIDS - News"):
+    html = (
+        f"<html><head><title>{title}</title></head><body><figure>"
+        '<img src="https://img.example.org/sherman1.png" alt="x">'
+        f"<figcaption>{caption}</figcaption></figure></body></html>"
+    )
+    monkeypatch.setattr(
+        "src.utils.url_hygiene.fetch_text_safe",
+        lambda url, **k: (html, 200),
+    )
+
+
+def _person_result(page=PERSON_PAGE):
+    return {**_result(1), "title": "Photo", "page_url": page}
+
+
+def test_a_person_photo_needs_the_surname_in_the_caption_or_page(web, monkeypatch):
+    images, _ = web
+    images["https://img.example.org/sherman1.png"] = _png()
+    _person_web(monkeypatch, "Pfc. Wesley, 1944, with a minefield sketch")
+    grok = _Grok()
+    assert wp.find_photos([_person_result()], PERSON, grok, [], 3) == []
+    assert grok.vision_asked == []  # refused before any vision cost
+    assert oe.get_metrics()["photos_identity_unnamed"] == 1
+    # the decision is recorded: the URL is not fetched again for this person
+    assert (
+        wp.decision_for("https://img.example.org/sherman1.png", PERSON.entity_key)[
+            "verdict"
+        ]
+        == "no"
+    )
+
+
+def test_a_person_photo_naming_the_surname_is_kept_with_its_record(web, monkeypatch):
+    from src.utils import photo_records
+
+    images, _ = web
+    images["https://img.example.org/sherman1.png"] = _png()
+    _person_web(monkeypatch, "Wesley R. Ross receives the Medal of Honor, 1944")
+    grok = _Grok(vision=[{"relevant": "yes", "period_photo": "yes", "reason": "a man"}])
+    (photo,) = wp.find_photos([_person_result()], PERSON, grok, [], 3)
+    assert photo["licence_evidence"] == {
+        "basis": "us_government",
+        "source_domain": "www.dvidshub.net",
+    }
+    assert photo["copyright_status"] == "assumed_public_domain"  # the owner rule stays
+    record = photo_records.read_record(photo["sha256"])
+    assert record["PhotoID"] == photo["PhotoID"]
+    assert record["source_page_url"] == PERSON_PAGE and record["url"] == photo["url"]
+    assert record["depicts"] == [
+        {
+            "PersonID": "01HPRSN0000000000000000000",
+            "name_as_captioned": "Wesley R. Ross",
+            "position": None,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "period,kept,flagged",
+    [("yes", True, False), ("unsure", True, True), ("no", False, False)],
+)
+def test_the_period_flag_decides_what_is_kept(web, period, kept, flagged):
+    images, _ = web
+    images["https://img.example.org/sherman1.png"] = _png()
+    grok = _Grok(vision=[{"relevant": "yes", "period_photo": period, "reason": "tank"}])
+    photos = wp.find_photos([_result(1)], SUBJECT, grok, [], 3)
+    assert bool(photos) is kept
+    if kept:
+        assert bool(photos[0].get("needs_review")) is flagged
+        assert photos[0]["period_photo"] == period
+    else:  # a "no" is recorded, so the URL is not fetched again for this entity
+        assert wp.decision_for(_result(1)["url"], SUBJECT.entity_key)["verdict"] == "no"
+
+
+def test_a_result_whose_page_is_its_own_image_is_skipped_unless_a_page_is_derivable(
+    web,
+):
+    images, fetched = web
+    lost = {**_result(1), "page_url": _result(1)["url"]}
+    assert wp.find_photos([lost], SUBJECT, _Grok(), [], 3) == []
+    assert fetched == [] and oe.get_metrics()["photos_no_page"] == 1
+
+
+def test_real_page_url_derives_a_commons_file_page():
+    img = "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Ike.jpg/320px-Ike.jpg"
+    assert (
+        wp.real_page_url(img, img) == "https://commons.wikimedia.org/wiki/File:Ike.jpg"
+    )
+    assert wp.real_page_url(img, "https://x.org/p") == "https://x.org/p"
+    assert wp.real_page_url("https://a.org/i.jpg", "") is None
+
+
+@pytest.mark.parametrize(
+    "caption,name,named",
+    [
+        ("SSG William D. Owens, 505th", "William D. Owens", True),
+        ("Cpl. William D.", "William D. Owens", False),
+        ("SSG William", "William D. Owens", False),
+        ("Wesley and the minefield sketch", "Wesley R. Ross", False),
+        ("Ross Wesley", "Wesley R. Ross", True),
+        ("General Bradley", "Bradley", True),
+        ("Café Müller photo", "Karl Muller", True),
+        ("Owens-Brockway glass", "William Owens Jr.", True),
+    ],
+)
+def test_names_person_requires_the_surname(caption, name, named):
+    assert wp.names_person(caption, name) is named

@@ -391,6 +391,14 @@ def weather_id(weather_key: str) -> str:
     return _ulid_from_key(json.dumps(["weather", _SCHEMA, str(weather_key)]))
 
 
+def photo_id(sha256: str) -> str:
+    """Deterministic ``PhotoID`` (ULID) of a stored photo file, from its tagged checksum
+    (``sha256:<hex>``): the same bytes are the same photo record on every run."""
+    import json
+
+    return _ulid_from_key(json.dumps(["photo", _SCHEMA, str(sha256)]))
+
+
 def chapter_image_id(book: str, event_id: Optional[str], url: str) -> str:
     """Deterministic ``ImageID`` (ULID) of one image printed in one chapter: the same image (its
     URL - for a book's own figure, its ``_figures/files/`` key) in the same chapter (its EventID)

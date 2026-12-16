@@ -1547,7 +1547,9 @@ Resources:
                 Action: s3:ListBucket
                 Resource: !Sub arn:aws:s3:::${DataBucketName}
               - Sid: S3Write
-                # entity records and event files (ref repointing), merge snapshots, review status
+                # entity records and event files (ref repointing), merge snapshots, review status,
+                # photo moves QUEUED for a phase task (a merge repoints a merged-away entity's
+                # photos to the survivor); the Lambda never writes the records or takes their locks
                 Effect: Allow
                 Action: s3:PutObject
                 Resource:
@@ -1556,6 +1558,7 @@ Resources:
                   - !Sub arn:aws:s3:::${DataBucketName}/output/people_groups/*
                   - !Sub arn:aws:s3:::${DataBucketName}/output/equipment/*
                   - !Sub arn:aws:s3:::${DataBucketName}/output/content/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/photos/pending_moves/*
                   - !Sub arn:aws:s3:::${DataBucketName}/dedup/*
               - Sid: S3DeleteMergedRecords
                 # a merge deletes the secondary record file; a reclassify moves a file

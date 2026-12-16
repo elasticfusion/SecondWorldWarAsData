@@ -580,6 +580,8 @@ def _run_document_link_steps(args, config, grok_client, run_step) -> int:
             "image_person_link",
             lambda: _link_images_to_people(out, grok_client),
         )
+    # photo-record moves the dedup UI queued (it never takes record locks, D27): applied here
+    enriched += run_step("photo_pending_moves", lambda: _drain_photo_moves(out))
     # M4: follow ALL links in parsed docs -> recognize media type -> relevancy-gate -> enqueue for
     # HUMAN review (no auto-ingestion). Gated by links.review_external (default on).
     if config.get("links", {}).get("review_external", True):
@@ -719,6 +721,14 @@ def _warn_no_parsed_docs(out) -> None:
         ),
         out=str(out),
     )
+
+
+def _drain_photo_moves(out) -> int:
+    """Apply (under the record locks) and delete the photo moves the dedup UI queued
+    (``src/utils/photo_pending``). Returns the count applied."""
+    from src.utils.photo_pending import drain, output_entity_exists
+
+    return drain(output_entity_exists(out), output_root=out)["applied"]
 
 
 def _link_images_to_people(out, grok_client) -> int:
