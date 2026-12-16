@@ -7,6 +7,7 @@ generic casualties, and prisoners of war.
 
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -617,16 +618,50 @@ _QUALIFIER_PATTERNS = [
 ]
 
 
+_COUNT_QUALIFIERS = frozenset(
+    {"exact", "approximately", "greater_than", "less_than", "unknown"}
+)
+
+
+def _normalize_count_dict(value: Dict[str, Any]) -> Dict[str, Any]:
+    """A count in the shape the prompt asks for, ``{"value": 45, "qualifier": "exact"}``. Every
+    casualty count was read as 0 / unknown before 2026-12-16 (the dict fell through to the
+    "not a number" case), so the stored counts of every casualty were zero. A null or missing
+    value is still 0 / unknown; a qualifier the schema does not know is read from the number.
+    """
+    number = _normalize_count_value(value.get("value"))
+    qualifier = str(value.get("qualifier") or "").strip().lower()
+    if qualifier in _COUNT_QUALIFIERS and number["qualifier"] != "unknown":
+        number["qualifier"] = qualifier
+    return number
+
+
+_UNKNOWN_COUNT = {"value": 0, "qualifier": "unknown"}
+
+
 def _normalize_count_value(value):
     """Normalize a single count value to {value, qualifier}."""
+    if isinstance(value, dict):
+        return _normalize_count_dict(value)
+    if isinstance(value, bool):
+        return dict(_UNKNOWN_COUNT)
     if isinstance(value, (int, float)):
+        # a count is a whole number of men: NaN / Infinity (json.loads accepts them) and a negative
+        # number are not one - unknown, never a crash that drops the casualty
+        if not math.isfinite(value) or value < 0:
+            return dict(_UNKNOWN_COUNT)
         return {"value": int(value), "qualifier": "exact"}
     if not isinstance(value, str):
-        return {"value": 0, "qualifier": "unknown"}
+        return dict(_UNKNOWN_COUNT)
+    return _normalize_count_text(value)
 
+
+def _normalize_count_text(value: str) -> Dict[str, Any]:
+    """A count written in words or digits ("about 120", "more than 10", "1,259")."""
     text = value.strip().lower()
-    nums = _COUNT_RE.findall(text)
-    number = int(nums[0].replace(",", "")) if nums else 0
+    nums = [n for n in _COUNT_RE.findall(text) if n.replace(",", "")]
+    # at most 12 digits: a longer run is not a count of men, and int() refuses a huge digit string
+    number = int(nums[0].replace(",", "")[:12]) if nums else 0
 
     for check, qualifier in _QUALIFIER_PATTERNS:
         if check(text):
@@ -634,7 +669,7 @@ def _normalize_count_value(value):
 
     if number:
         return {"value": number, "qualifier": "approximately"}
-    return {"value": 0, "qualifier": "unknown", "original_text": value}
+    return {**_UNKNOWN_COUNT, "original_text": value}
 
 
 def _normalize_counts(count):
@@ -745,6 +780,37 @@ def _validate_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             dropped=dropped,
         )
     return valid
+
+
+def _stated(count: Any, key: str) -> int:
+    entry = count.get(key) if isinstance(count, dict) else None
+    value = entry.get("value") if isinstance(entry, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _classify_pow(casualty: Dict[str, Any]) -> None:
+    """Prisoners of war are their own kind of record, distinct from killed / wounded / missing
+    (owner 2026-12-16): ``type: pow`` with ``count.captured`` the prisoners taken. A record Grok
+    typed ``casualties`` whose only stated number is ``captured`` is a POW record (Grok copied the
+    example's type): the type is derived from Grok's own count and logged. A POW record carries no
+    ``total``: prisoners never add to a casualty total."""
+    count = casualty.get("count")
+    if not isinstance(count, dict):
+        return
+    if (
+        casualty.get("type") == "casualties"
+        and _stated(count, "captured") > 0
+        and not any(_stated(count, k) for k in ("killed", "wounded", "missing"))
+    ):
+        casualty["type"] = "pow"
+        observe_info(
+            "casualties",
+            "pow_type_derived",
+            id=str(casualty.get("CasualtyID"))[:30],
+            captured=_stated(count, "captured"),
+        )
+    if casualty.get("type") == "pow":
+        count.pop("total", None)
 
 
 def _resolve_casualty_date(
@@ -930,9 +996,9 @@ def _init_casualty_record(
     paragraph_number: Optional[int],
 ) -> Dict[str, Any]:
     """Build the base casualty record (id, clamped side, source) before enrichment."""
-    return {
+    record: Dict[str, Any] = {
         "CasualtyID": new_ulid(),
-        "type": casualty_data.get("type") or "casualties",
+        "type": str(casualty_data.get("type") or "casualties").strip().lower(),
         "side": _known(casualty_data.get("side"), VALID_SIDES, "unknown"),
         "description": casualty_data.get("description") or "",
         "source": {
@@ -943,6 +1009,21 @@ def _init_casualty_record(
             "paragraph_number": paragraph_number,
         },
     }
+    nationality = _nationality(casualty_data.get("nationality"))
+    if (
+        nationality
+    ):  # who SUFFERED it (Grok gave it; the record kept none before 2026-12-16)
+        record["nationality"] = nationality
+    return record
+
+
+_ISO3 = re.compile(r"^[A-Z]{3}$")
+
+
+def _nationality(value: Any) -> Optional[str]:
+    """An ISO 3166-1 alpha-3 code ("USA", "DEU"), else None (a country name is not guessed)."""
+    code = value.strip().upper() if isinstance(value, str) else ""
+    return code if _ISO3.match(code) else None
 
 
 def _attach_logistics(
@@ -1009,6 +1090,7 @@ def _build_casualty(
 
     if "count" in casualty_data:
         casualty["count"] = _normalize_counts(casualty_data["count"])
+    _classify_pow(casualty)
 
     date = _resolve_casualty_date(casualty_data, dates_index, fallback_year)
     if date:
