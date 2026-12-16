@@ -20,7 +20,9 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, Iterable, List, Optional
 
-SOURCES = ("Grokipedia", "Wikipedia")
+# Wikidata and the native-language article come from the English Wikipedia page's item, so they
+# are asked after it (src/extraction/biography_wikidata.py)
+SOURCES = ("Grokipedia", "Wikipedia", "Wikidata", "Wikipedia (native language)")
 FOUND, NOT_FOUND, FAILED = "found", "not_found", "failed"
 # the biography fields an answer may record (prompts/biography.yaml); anything else in Grok's JSON
 # (it comes from untrusted page text) is not kept. references / source_urls are followed or queued,
@@ -106,6 +108,11 @@ def _listed(bio_profile: Dict[str, Any], source: str) -> bool:
 def _due(source: str, person: Dict[str, Any], bio_profile: Dict[str, Any]) -> bool:
     from src.enrichment.enrichment_gate import should_re_search
 
+    if source == "Wikipedia (native language)":
+        from src.extraction.biography_wikidata import native_enabled
+
+        if not native_enabled():
+            return False  # switched off: not asked, nothing recorded
     lk = lookups(bio_profile).get(source)
     if lk is None:  # never asked under per-source lookups
         if _listed(bio_profile, source):
@@ -222,9 +229,11 @@ def source_entry(
     diffs = _differences(before, values, simple_fields)
     if diffs:
         entry["differs_from"] = diffs
-    for key in ("page_title", "retrieved_at"):
+    for key in ("page_title", "retrieved_at", "language", "original_excerpt"):
         if prov.get(key):
             entry[key] = prov[key]
+    if prov.get("translated"):
+        entry["translated"] = True  # the values are an English rendering of the page
     return entry
 
 

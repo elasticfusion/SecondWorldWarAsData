@@ -14,7 +14,15 @@ def test_an_enriched_person_is_skipped_once_every_source_answered():
             "enrichment_status": "enriched",
             "biographical_profile": {
                 "ranks": ["General"],
-                "biography_lookups": {"Grokipedia": answered, "Wikipedia": answered},
+                "biography_lookups": {
+                    s: answered
+                    for s in (
+                        "Grokipedia",
+                        "Wikipedia",
+                        "Wikidata",
+                        "Wikipedia (native language)",
+                    )
+                },
             },
         }
     )
@@ -31,7 +39,9 @@ def test_an_enriched_person_is_asked_of_the_source_that_never_was():
     assert not E._is_already_enriched(person)
     from src.extraction.biography_sources import sources_to_ask
 
-    assert sources_to_ask(person) == ["Grokipedia"]
+    assert sources_to_ask(person)[:1] == [
+        "Grokipedia"
+    ] and "Wikipedia" not in sources_to_ask(person)
 
 
 def test_a_person_not_yet_enriched_is_not_skipped():

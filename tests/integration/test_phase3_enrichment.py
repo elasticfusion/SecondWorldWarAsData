@@ -49,7 +49,19 @@ def enriched_person(people_dir):
         "PersonID": "01ENRH234567890123456789AB",
         "name": "Dwight D. Eisenhower",
         "enrichment_status": "enriched",
-        "biographical_profile": {"nationality": "American"},
+        "biographical_profile": {
+            "nationality": "American",
+            # every source answered (2.34 per-source lookups; 2.36 adds the Wikidata ones)
+            "biography_lookups": {
+                s: {"asked_at": "2026-12-01", "result": "found"}
+                for s in (
+                    "Grokipedia",
+                    "Wikipedia",
+                    "Wikidata",
+                    "Wikipedia (native language)",
+                )
+            },
+        },
         "event_mentions": [],
     }
     f = people_dir / "eisenhower.json"

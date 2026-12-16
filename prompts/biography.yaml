@@ -58,4 +58,5 @@ rules:
   - ranks - every military rank the text names, for any service or country, not only US ones (examples only, never copy them - "Admiral of the Fleet" with branch "Royal Navy", "Generalleutnant" with branch "Heer"), each with its date and branch when the text gives them
   - units_served - every unit, ship, fleet, command or headquarters the text says the person served in or commanded (examples only, never copy them - "Mediterranean Fleet", a destroyer by name), with from / to when the text gives them
   - education - every school, academy, college or training ship the text names (examples only, never copy them - "Stubbington House School", "Britannia")
+  - Write every value in English whatever the language of the text (biographical_details translated; names as the text spells them), except native_name, evidence and the rank titles, which keep the text's own words
   - Return empty object {} if no biographical data can be extracted

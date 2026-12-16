@@ -482,15 +482,20 @@ def _match_grokipedia_page(
     return None
 
 
-def _build_wikipedia_request(person_name: str) -> tuple[str, dict]:
-    """Build Wikipedia API request parameters. Returns (url, params)."""
+def _build_wikipedia_request(
+    person_name: str, api_url: Optional[str] = None
+) -> tuple[str, dict]:
+    """Build Wikipedia API request parameters (English Wikipedia unless ``api_url`` names
+    another language's API). Returns (url, params). The page's Wikidata item comes back in
+    ``pageprops`` (no extra request)."""
     from src.utils.wikimedia_client import WIKIPEDIA_API
 
-    api_url = WIKIPEDIA_API
+    api_url = api_url or WIKIPEDIA_API
     params = {
         "action": "query",
         "titles": person_name,
-        "prop": "extracts|pageimages|info",
+        "prop": "extracts|pageimages|info|pageprops",
+        "ppprop": "wikibase_item",
         "inprop": "url",
         # the whole article (not exintro, the lead section only: Barton's was 648 characters)
         "explaintext": "True",
@@ -996,12 +1001,14 @@ def _wikipedia_match(person_name: str, title: str, via: str) -> "tuple[float, st
     return _CONF_SURNAME, "surname-only title match; military-relevant"
 
 
-def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
-    """Remember which page (title, permalink, revision) the accepted text came from; returns
-    the recorded metadata (callers use it instead of re-reading the shared dict)."""
+def wikipedia_page_meta(page: dict, base: str = "") -> dict:
+    """A Wikipedia API page's title, permalink (``base``: the wiki's root, English by default),
+    revision, retrieval date and Wikidata item (when the page has one)."""
     from urllib.parse import quote
 
-    page = _extract_page(data) or {}
+    from src.extraction.wikidata_person import valid_qid
+
+    base = base or _WIKI_PAGE_URL
     title = str(page.get("title") or "")
     try:
         revision: Optional[int] = int(page.get("lastrevid"))  # type: ignore[arg-type]
@@ -1010,18 +1017,28 @@ def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
     slug = quote(title.replace(" ", "_"), safe="_-.,()'")
     url: Optional[str] = None  # no title, no citation to nowhere
     if title.strip():
-        url = f"{_WIKI_PAGE_URL}wiki/{slug}"
+        url = f"{base}wiki/{slug}"
         if revision:
-            url = f"{_WIKI_PAGE_URL}w/index.php?title={slug}&oldid={revision}"
-    confidence, basis = _wikipedia_match(person_name, title, via)
-    meta = {
+            url = f"{base}w/index.php?title={slug}&oldid={revision}"
+    meta: Dict[str, Any] = {
         "title": title,
         "url": url,
         "revision": revision,
         "retrieved_at": utc_today_iso(),
-        "confidence": confidence,
-        "confidence_basis": basis,
     }
+    qid = (page.get("pageprops") or {}).get("wikibase_item")
+    if valid_qid(qid):
+        meta["wikidata"] = qid
+    return meta
+
+
+def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
+    """Remember which page (title, permalink, revision, Wikidata item) the accepted text came
+    from; returns the recorded metadata (callers use it instead of re-reading the shared dict).
+    """
+    meta = wikipedia_page_meta(_extract_page(data) or {})
+    confidence, basis = _wikipedia_match(person_name, meta["title"], via)
+    meta.update(confidence=confidence, confidence_basis=basis)
     with _bio_cache_lock:
         _wikipedia_pages[person_name] = meta
     return meta
@@ -1048,10 +1065,13 @@ def _valid_wikipedia_meta(meta: Any) -> bool:
     strs = [meta.get(k) for k in ("title", "url", "retrieved_at", "confidence_basis")]
     if not all(isinstance(v, str) and v for v in strs):
         return False
+    from src.extraction.wikidata_person import valid_qid
+
     return (
         meta["url"].startswith(_WIKI_PAGE_URL)
         and _valid_revision(meta.get("revision"))
         and _valid_confidence(meta.get("confidence"))
+        and ("wikidata" not in meta or valid_qid(meta["wikidata"]))
     )
 
 
@@ -1150,6 +1170,9 @@ _PRIVATE_SOURCE_KEYS = (
     "_confidence",
     "_confidence_basis",
     "_source_text",  # the text the answer was extracted from (affiliation sentences are checked)
+    "_language",  # the language of that text (en, de, ...); none for structured data
+    "_translated",  # the answer is an English rendering of a text in another language
+    "_original_excerpt",  # the start of a translated text, in its own language
 )
 
 
@@ -1475,7 +1498,9 @@ def _attach_source_meta(
         data["_retrieved_at"] = meta.get("retrieved_at")
         data["_confidence"] = meta.get("confidence")
         data["_confidence_basis"] = meta.get("confidence_basis")
+        data["_language"] = "en"
         return
+    data["_language"] = "en"  # Grokipedia is English
     page = _source_page_url(person_name, source_name)
     if page:
         data["_source_url"] = page
@@ -1698,6 +1723,11 @@ def _run_enrichment_steps(
                     )
                     or added
                 )
+        # Wikidata (facts, identity check) and the native-language article, from the
+        # Wikipedia page's item: TODO items 6 and 10
+        from src.extraction.biography_wikidata import wikidata_steps
+
+        added = wikidata_steps(person_name, bio_profile, grok_client, due) or added
         with _bio_cache_lock:
             queued = person_name in _portrait_pending
         if (
@@ -1939,9 +1969,7 @@ def _pop_source_provenance(enrichment: Dict[str, Any]) -> Dict[str, Any]:
     (Grokipedia article / Wikipedia permalink) is accepted; a missing/invalid confidence falls
     back to the documented default with its basis recorded."""
     page = enrichment.pop("_source_url", None)
-    if not (
-        isinstance(page, str) and page.startswith((_GROKIPEDIA_PAGE, _WIKI_PAGE_URL))
-    ):
+    if not _citable_page(page):
         page = None
     confidence = enrichment.pop("_confidence", None)
     basis = enrichment.pop("_confidence_basis", None)
@@ -1950,13 +1978,33 @@ def _pop_source_provenance(enrichment: Dict[str, Any]) -> Dict[str, Any]:
             _DEFAULT_EXTERNAL_CONFIDENCE,
             "default for an external source",
         )
+    language = enrichment.pop("_language", None)
+    excerpt = enrichment.pop("_original_excerpt", None)
     return {
         "page": page,
         "page_title": enrichment.pop("_page_title", None),
         "retrieved_at": enrichment.pop("_retrieved_at", None),
         "confidence": confidence,
         "confidence_basis": basis,
+        "language": language if isinstance(language, str) else None,
+        "translated": enrichment.pop("_translated", None) is True,
+        "original_excerpt": str(excerpt)[:_EXCERPT_CHARS] if excerpt else None,
     }
+
+
+_EXCERPT_CHARS = 500  # a translated source's own words kept with its entry
+_OTHER_WIKIPEDIA = re.compile(r"^https://[a-z]{2,3}\.wikipedia\.org/")
+
+
+def _citable_page(page: Any) -> bool:
+    """A page URL this module builds: a Grokipedia article, a Wikipedia permalink (English or
+    another language's), a Wikidata item."""
+    from src.extraction.wikidata_person import WIKIDATA_PAGE
+
+    return isinstance(page, str) and (
+        page.startswith((_GROKIPEDIA_PAGE, _WIKI_PAGE_URL, WIKIDATA_PAGE))
+        or bool(_OTHER_WIKIPEDIA.match(page))
+    )
 
 
 def _merge_enrichment(

@@ -156,13 +156,19 @@ def test_a_source_with_no_values_records_nothing():
 # ---- per-source lookups -------------------------------------------------------------------------
 
 
+def _pages(sources):
+    """The page sources among ``sources`` (Wikidata and the native-language article come from
+    the Wikipedia page's item: tests/test_biography_wikidata.py)."""
+    return [x for x in sources if x in ("Grokipedia", "Wikipedia")]
+
+
 def test_a_legacy_enriched_record_is_asked_of_the_missing_source_only():
     cunningham = {
         "name": "Andrew B. Cunningham",
         "enrichment_status": "enriched",
         "biographical_profile": {"biography_sources": [{"source": "Wikipedia"}]},
     }
-    assert bs.sources_to_ask(cunningham) == ["Grokipedia"]
+    assert _pages(bs.sources_to_ask(cunningham)) == ["Grokipedia"]
 
 
 def test_an_answered_source_is_not_asked_again_and_a_miss_waits_its_window(monkeypatch):
@@ -179,9 +185,9 @@ def test_an_answered_source_is_not_asked_again_and_a_miss_waits_its_window(monke
             }
         }
 
-    assert bs.sources_to_ask(lookups("not_found", False)) == []
-    assert bs.sources_to_ask(lookups("not_found", True)) == ["Wikipedia"]
-    assert bs.sources_to_ask(lookups("failed", False)) == ["Wikipedia"]
+    assert _pages(bs.sources_to_ask(lookups("not_found", False))) == []
+    assert _pages(bs.sources_to_ask(lookups("not_found", True))) == ["Wikipedia"]
+    assert _pages(bs.sources_to_ask(lookups("failed", False))) == ["Wikipedia"]
 
 
 def test_a_legacy_not_found_record_waits_its_window(monkeypatch):
@@ -189,11 +195,11 @@ def test_a_legacy_not_found_record_waits_its_window(monkeypatch):
     monkeypatch.setattr(
         "src.enrichment.enrichment_gate.should_re_search", lambda d: False
     )
-    assert bs.sources_to_ask(person) == []
+    assert _pages(bs.sources_to_ask(person)) == []
     monkeypatch.setattr(
         "src.enrichment.enrichment_gate.should_re_search", lambda d: True
     )
-    assert bs.sources_to_ask(person) == ["Grokipedia", "Wikipedia"]
+    assert _pages(bs.sources_to_ask(person)) == ["Grokipedia", "Wikipedia"]
 
 
 @pytest.fixture
@@ -251,7 +257,7 @@ def test_a_miss_and_an_outage_are_recorded_apart(monkeypatch, no_extras):
     assert got["Wikipedia"]["result"] == "not_found"
     # an outage is not a miss: the person is not stamped not_found
     assert "enrichment_status" not in person and "last_enrichment_search" not in person
-    assert bs.sources_to_ask(person) == ["Grokipedia"]  # asked next run
+    assert _pages(bs.sources_to_ask(person)) == ["Grokipedia"]  # asked next run
 
 
 def test_award_citations_run_when_no_biography_is_found(
@@ -269,10 +275,8 @@ def test_award_citations_run_when_no_biography_is_found(
     assert no_extras == ["Robert D. Rae"]
     saved = json.loads(f.read_text())
     assert saved["enrichment_status"] == "not_found"
-    assert set(saved["biographical_profile"]["biography_lookups"]) == {
-        "Grokipedia",
-        "Wikipedia",
-    }
+    # no Wikipedia page: no Wikidata item either, both recorded as not found (no request)
+    assert set(saved["biographical_profile"]["biography_lookups"]) == set(bs.SOURCES)
 
 
 # ---- the whole Wikipedia article ---------------------------------------------------------------

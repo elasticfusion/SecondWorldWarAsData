@@ -105,10 +105,20 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "values": {"type": ["object", "null"]},
                             "fields_set": {"type": ["array", "null"]},
                             "differs_from": {"type": ["object", "null"]},
+                            # 2.36: the language of the source's text (en, de, ...; none for
+                            # Wikidata's structured facts); a translated answer (values in
+                            # English) keeps the start of its own text; an entry whose birth /
+                            # death year disagrees with Wikidata's is flagged (recorded, never
+                            # removed): TODO items 6, 10
+                            "language": make_nullable("string"),
+                            "translated": {"type": ["boolean", "null"]},
+                            "original_excerpt": make_nullable("string"),
+                            "identity_check": {"type": ["object", "null"]},
                         },
                     },
                 },
-                # 2.34: per source ("Grokipedia", "Wikipedia"): last asked, result, page
+                # 2.34: per source ("Grokipedia", "Wikipedia"; 2.36 "Wikidata", "Wikipedia
+                # (native language)"): last asked, result, page
                 "biography_lookups": {
                     "type": ["object", "null"],
                     "additionalProperties": {

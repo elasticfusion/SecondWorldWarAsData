@@ -133,6 +133,7 @@ enrichment:
   re_search_after_days: 180            # Re-search less frequently
   award_citations: false               # Hall of Valor etc. award citations (env AWARD_CITATIONS_ENABLED overrides)
   biography_text_chars: 30000           # how much of a Grokipedia / Wikipedia text the biography extraction reads (1000-200000; whole Wikipedia articles since 2026-12-15)
+  native_wikipedia: true                 # also extract the native-language Wikipedia article (Wikidata sitelink) of a person whose citizenship is not English-speaking: one Grok request each (2026-12-16)
 
 extraction:
   window_paragraphs: 3                 # people/groups/places/equipment discovery: paragraphs per request (env WINDOW_PARAGRAPHS)

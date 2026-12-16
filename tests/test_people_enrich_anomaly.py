@@ -75,7 +75,15 @@ def test_serial_path_counts_an_already_enriched_person(monkeypatch):
             "name": "A",
             "enrichment_status": "enriched",
             "biographical_profile": {
-                "biography_lookups": {"Grokipedia": answered, "Wikipedia": answered}
+                "biography_lookups": {
+                    s: answered
+                    for s in (
+                        "Grokipedia",
+                        "Wikipedia",
+                        "Wikidata",
+                        "Wikipedia (native language)",
+                    )
+                }
             },
         },
         object(),
