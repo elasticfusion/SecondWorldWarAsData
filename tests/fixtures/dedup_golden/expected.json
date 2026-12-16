@@ -11,7 +11,7 @@
     }
   },
   "equipment": {
-    "duplicate_groups": 5,
+    "duplicate_groups": 6,
     "duplicates": [
       {
         "confidence": 0.6,
@@ -44,26 +44,6 @@
             "EquipmentID": "0EQ00110000000000000000000",
             "filename": "50_cal_mg.json",
             "name": "50 cal machine gun"
-          }
-        ],
-        "reasons": [
-          "name_contained",
-          "name_similarity=1.00",
-          "same_category"
-        ]
-      },
-      {
-        "confidence": 0.8,
-        "people": [
-          {
-            "EquipmentID": "0EQ00120000000000000000000",
-            "filename": "155mm_howitzer_a.json",
-            "name": "155-mm howitzer"
-          },
-          {
-            "EquipmentID": "0EQ00130000000000000000000",
-            "filename": "155mm_howitzer_b.json",
-            "name": "155mm howitzer"
           }
         ],
         "reasons": [
@@ -110,6 +90,44 @@
           "name_contained",
           "name_similarity=1.00",
           "same_category"
+        ]
+      },
+      {
+        "confidence": 0.95,
+        "people": [
+          {
+            "EquipmentID": "0EQ00120000000000000000000",
+            "filename": "155mm_howitzer_a.json",
+            "name": "155-mm howitzer"
+          },
+          {
+            "EquipmentID": "0EQ00130000000000000000000",
+            "filename": "155mm_howitzer_b.json",
+            "name": "155mm howitzer"
+          }
+        ],
+        "reasons": [
+          "same_caliber",
+          "same_origin"
+        ]
+      },
+      {
+        "confidence": 0.95,
+        "people": [
+          {
+            "EquipmentID": "0EQ00140000000000000000000",
+            "filename": "88mm_gun.json",
+            "name": "88-mm gun"
+          },
+          {
+            "EquipmentID": "0EQ00150000000000000000000",
+            "filename": "88mm_flak.json",
+            "name": "88mm Flak"
+          }
+        ],
+        "reasons": [
+          "same_caliber",
+          "same_origin"
         ]
       }
     ],

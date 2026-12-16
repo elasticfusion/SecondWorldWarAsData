@@ -6,7 +6,7 @@ import logging
 import sys
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -26,7 +26,9 @@ def _normalize(name: str) -> str:
     """Normalize equipment name for comparison."""
     import re
 
-    name = name.lower().strip()
+    from src.extraction.equipment_naming import expand_abbreviations
+
+    name = expand_abbreviations(name).strip()  # AT = antitank, SP = self-propelled ...
     # Strip leading dots: ".50-caliber" -> "50-caliber"
     name = re.sub(r"^\.(\d)", r"\1", name)
     # Normalize "50-caliber" / "50 caliber" -> "50 cal"
@@ -146,6 +148,82 @@ def _any_captured(item: Dict) -> bool:
     return bool(item.get("captured"))
 
 
+def _caliber_verdict(
+    item1: Dict, item2: Dict, name1: str, name2: str
+) -> Optional[tuple]:
+    """Two names that both state a caliber: the CALIBER with the weapon class and the COUNTRY OF
+    ORIGIN decide (owner 2026-12-16: calibers overlap between nations, and a nation fires another's
+    captured guns - the operator is per mention). ``(confidence, reasons, best_match)``, or None
+    when a name states no caliber (the name similarity decides)."""
+    from src.extraction.equipment_naming import (
+        INCOMPATIBLE,
+        LOOSE_CLASS,
+        same_type,
+    )
+
+    verdict = same_type(name1, name2)
+    if verdict is None:
+        return None
+    if verdict == INCOMPATIBLE:
+        return 0.0, [], 0.0
+    return _origin_verdict(item1, item2, verdict == LOOSE_CLASS)
+
+
+def _origin_verdict(item1: Dict, item2: Dict, loose: bool) -> tuple:
+    """Same caliber: the origins decide. Two designs (American vs German 75-mm) are not one."""
+    o1, o2 = item1.get("country_of_origin") or "", item2.get("country_of_origin") or ""
+    reasons = ["same_caliber"]
+    if o1 and o2 and o1 != o2:
+        return _differing_origins(item1, item2, reasons)
+    if loose:
+        return 0.6, reasons + ["class_or_design_differs_review"], 0.9
+    if o1 and o2:
+        return 0.95, reasons + ["same_origin"], 0.9
+    return 0.8, reasons + ["origin_unknown_on_one_side"], 0.9
+
+
+def _differing_origins(item1: Dict, item2: Dict, reasons: list) -> tuple:
+    if not (_any_captured(item1) or _any_captured(item2)):
+        return 0.0, [], 0.0
+    # a mention flags captured use: one origin may be the captor's
+    return 0.6, reasons + ["origins_differ_captured_use_flagged"], 0.9
+
+
+def _names_veto(name1: str, name2: str) -> bool:
+    """The names alone say two items: leading numbers differ ("105 mm" vs "155 mm"), or two
+    operators' records ("German artillery" / "American artillery")."""
+    import re
+
+    num1, num2 = re.match(r"(\d+)", name1), re.match(r"(\d+)", name2)
+    if num1 and num2 and num1.group(1) != num2.group(1):
+        return True
+    return _owners_differ(name1, name2)
+
+
+def _owners_differ(name1: str, name2: str) -> bool:
+    """Both names state a NATION and they are not the same one: the generic records split by
+    operator (owner 2026-12-16) are never one item. Synonyms are one nation ("US" / "American",
+    "Russian" / "Soviet"); a side ("Allied", "enemy") is not a nation, so it vetoes nothing.
+    """
+    import re
+
+    from src.extraction.equipment_naming import nation_of_word
+
+    def nations(name: str) -> set:
+        found = (nation_of_word(t) for t in re.findall(r"[a-z.]+", name.lower()))
+        return {n for n in found if n}
+
+    a, b = nations(name1), nations(name2)
+    return bool(a and b and a != b)
+
+
+def _origins_veto(item1: Dict, item2: Dict) -> bool:
+    o1, o2 = item1.get("country_of_origin", ""), item2.get("country_of_origin", "")
+    return bool(
+        o1 and o2 and o1 != o2 and not (_any_captured(item1) or _any_captured(item2))
+    )
+
+
 def _score_pair(item1: Dict, item2: Dict) -> tuple:
     """Score a pair of equipment items. Returns (confidence, reasons, best_match)."""
     import re
@@ -153,25 +231,22 @@ def _score_pair(item1: Dict, item2: Dict) -> tuple:
     name1 = item1.get("common_name", item1.get("name", ""))
     name2 = item2.get("common_name", item2.get("name", ""))
 
-    # Reject if leading numbers differ (e.g., "105 mm" vs "155 mm")
-    num1 = re.match(r"(\d+)", name1)
-    num2 = re.match(r"(\d+)", name2)
-    if num1 and num2 and num1.group(1) != num2.group(1):
+    if _names_veto(name1, name2):
         return 0.0, [], 0.0
+
+    verdict = _caliber_verdict(item1, item2, name1, name2)
+    if verdict is not None:
+        return verdict
 
     # Veto on COUNTRY OF ORIGIN only (the equipment type's design/manufacture origin,
     # a stable identity property). We must NOT veto on who was *using* it: the British
     # used US-origin Shermans and the Germans used captured US/FR gear — those are the
     # SAME equipment type (same origin) and must stay ONE record. Operator lives on the
     # mention (operating_country / captured), never on this identity veto.
-    origin1 = item1.get("country_of_origin", "")
-    origin2 = item2.get("country_of_origin", "")
-    if origin1 and origin2 and origin1 != origin2:
-        # Genuine different origins (US M4 vs German Panther) -> veto, UNLESS one record
-        # is flagged as captured-and-used-against-origin on any mention (defensive: a
-        # mislabeled origin that actually reflects a captor).
-        if not (_any_captured(item1) or _any_captured(item2)):
-            return 0.0, [], 0.0
+    # Genuine different origins (US M4 vs German Panther) -> veto, UNLESS a mention is flagged
+    # captured (defensive: a mislabeled origin that actually reflects a captor).
+    if _origins_veto(item1, item2):
+        return 0.0, [], 0.0
 
     confidence = 0.0
     reasons = []

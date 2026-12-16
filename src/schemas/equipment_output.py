@@ -300,6 +300,13 @@ EQUIPMENT_OUTPUT_SCHEMA = {
             # origin=USA. The dedup veto keys on ORIGIN only, never operator.
             operating_country=make_nullable("string"),
             captured={"type": ["boolean", "null"]},
+            # 2.34: ammunition is a COMPONENT of the weapon designed to fire it: a mention of
+            # that weapon with component "ammunition" and the ammunition as written. attribution
+            # "context": the quote does not name the item (it is attached from the surrounding
+            # text): recorded, never removed (equipment review 2026-12-16).
+            component=make_nullable("string"),
+            component_name=make_nullable("string"),
+            attribution=make_nullable("string"),
             # Per-mention quantity: exact int + verbatim phrase. "10 Shermans"
             # -> quantity 10, quantity_text "10". "several Shermans" ->
             # quantity null, quantity_text "several" (vague counts preserved,

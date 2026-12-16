@@ -304,6 +304,17 @@ class EquipmentExtraction(BaseModel):
             "German-operated captured US M10). Per-mention."
         ),
     )
+    component: Optional[str] = Field(
+        default=None,
+        description=(
+            "'ammunition' when this mention is the AMMUNITION of the weapon named by common_name "
+            "(a component of the weapon designed to fire it). Per-mention."
+        ),
+    )
+    component_name: Optional[str] = Field(
+        default=None,
+        description="The ammunition as written ('105-mm. high explosive'). Per-mention.",
+    )
     quantity: Optional[int] = Field(
         default=None,
         description=(
@@ -2986,6 +2997,14 @@ def _build_mention(
     return mention
 
 
+def _copy_component(mention: Dict[str, Any], eq: EquipmentExtraction) -> None:
+    """Ammunition is a component of the weapon that fires it (owner 2026-12-16)."""
+    if eq.component:
+        mention["component"] = eq.component
+        if eq.component_name:
+            mention["component_name"] = eq.component_name
+
+
 def _populate_mention_fields(
     mention: Dict[str, Any],
     eq: EquipmentExtraction,
@@ -3006,6 +3025,7 @@ def _populate_mention_fields(
         mention["operating_country"] = eq.operating_country
     if eq.captured:
         mention["captured"] = True
+    _copy_component(mention, eq)
     # Per-mention quantity: exact number AND/OR the verbatim count phrase.
     if eq.quantity is not None:
         mention["quantity"] = eq.quantity
@@ -3310,7 +3330,66 @@ def _prepare_equipment_item(
     # SOURCE-RECHECK: recover the record's missing country_of_origin (the dedup veto) and
     # category from the retained original_text BEFORE merge/dedup.
     _recheck_equipment_fields(equipment_data, mention, grok_client)
+    _apply_naming_rules(equipment_data, mention)
     return eq, mention, equipment_data
+
+
+def _apply_naming_rules(
+    equipment_data: Dict[str, Any], mention: Dict[str, Any]
+) -> None:
+    """Owner 2026-12-16 (equipment review), deterministic, before the record is matched:
+
+    * AMMUNITION is a component of the weapon designed to fire it: "88-mm. shells" is a mention
+      of the 88-mm weapon (``component: ammunition``, the ammunition as written kept), not an item;
+    * a GENERIC item named by a class word only ("artillery", "mines") has no design origin and is
+      its OPERATOR's, from the context: "German artillery" and "American artillery" are two records.
+    """
+    from src.extraction import equipment_naming as naming
+    from src.extraction.equipment_identity import GENERIC, deterministic_scope
+
+    name = equipment_data.get("common_name") or ""
+    if naming.is_ammunition(name) and naming.bare_caliber(name):
+        mention.setdefault("component", "ammunition")
+        mention.setdefault("component_name", name)
+        weapon = naming.bare_caliber(name) or name
+        _rename(equipment_data, name, weapon)
+        return
+    if naming.is_conjunction(name):
+        observe_info(
+            "equipment",
+            "conjunction_name",
+            name=name[:60],
+            note="two items in one name: the extraction prompt asks for one entry each",
+        )
+    scope = deterministic_scope(
+        name,
+        equipment_data.get("category"),
+        _is_alias_name(name),
+        _GENERIC_EQUIPMENT_WORDS,
+        equipment_data.get("subcategory"),
+    )
+    if scope != GENERIC or any(c.isdigit() for c in name):
+        return
+    equipment_data["identity_scope"] = GENERIC
+    equipment_data.pop("country_of_origin", None)  # a class word has no design origin
+    _rename(
+        equipment_data,
+        name,
+        naming.qualify_generic(name, mention.get("operating_country")),
+    )
+
+
+def _rename(equipment_data: Dict[str, Any], old: str, new: str) -> None:
+    """``new`` is the record's name (and its bare technical_identifier: the matcher reads it before
+    the name); the name as written stays findable as an alternate."""
+    if not new or new == old:
+        return
+    equipment_data["common_name"] = new
+    if (equipment_data.get("technical_identifier") or "") in ("", old):
+        equipment_data["technical_identifier"] = new
+    alternates = equipment_data.setdefault("alternate_names", [])
+    if old and old not in alternates:
+        alternates.append(old)
 
 
 def _link_record_level(
