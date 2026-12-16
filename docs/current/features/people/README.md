@@ -37,7 +37,6 @@ Each file contains a single person:
 {
   "PersonID": "01ULID...",
   "name": "Dwight D. Eisenhower",
-  "source_language": "English",
   "biographical_profile": {
     "birth_date": "1890-10-14",
     "death_date": "1969-03-28",

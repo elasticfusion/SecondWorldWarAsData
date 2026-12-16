@@ -661,7 +661,6 @@ class Person(BaseModel):
         description="server-minted (required on the stored record); LLM must NOT supply it",
     )
     name: str
-    source_language: str = "English"
     biographical_profile: Optional[BiographicalProfile] = None
     event_mentions: list[PersonEventMention] = Field(default_factory=list)
 

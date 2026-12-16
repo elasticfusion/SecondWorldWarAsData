@@ -663,6 +663,27 @@ def _repair_schema_version(
 _LEGACY_ID_CLOSED_ENTITIES = frozenset({"bibliography", "images", "maps"})
 
 
+def _say_dropped_language(entity_type: str, filepath: Path, value: Any) -> None:
+    """A dropped source_language other than the constant "English" may have been a real signal
+    (Grok naming the person's or group's language): say it, never silently."""
+    if value in (None, "", "English"):
+        return
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "write_json",
+        "record_language_dropped",
+        key=(entity_type, str(value)[:20]),
+        every=50,
+        entity=entity_type,
+        file=filepath.name,
+        value=str(value)[:40],
+        note='a person / group record\'s source_language other than "English" was dropped '
+        "(the record carries none since people 2.37 / people_groups 2.35; a mention has its own "
+        "language). If such values carry meaning, record them on the mention or as a fact",
+    )
+
+
 def _prepare_record(entity_type: str, filepath: Path, data: Dict[str, Any]) -> None:
     """The guard's in-place preparation before the schema check: drop legacy mention ids (and
     report empty references), attach the advisory semantic flags, and de-duplicate result lists.
@@ -674,6 +695,13 @@ def _prepare_record(entity_type: str, filepath: Path, data: Dict[str, Any]) -> N
         from src.schemas.version_steps import drop_mention_ids
 
         drop_mention_ids(data)
+    # item 9: a person or group is written without the constant source_language every extractor
+    # (and the extraction examples) put there - one rule, here, for every writer
+    from src.schemas.version_steps import NO_RECORD_LANGUAGE, drop_source_language
+
+    if entity_type in NO_RECORD_LANGUAGE:
+        _say_dropped_language(entity_type, filepath, data.get("source_language"))
+        drop_source_language(data)
     try:
         empty = _repair_empty_ulids(data)
         if empty:

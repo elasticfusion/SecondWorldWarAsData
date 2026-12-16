@@ -1170,7 +1170,7 @@ _PRIVATE_SOURCE_KEYS = (
     "_confidence",
     "_confidence_basis",
     "_source_text",  # the text the answer was extracted from (affiliation sentences are checked)
-    "_language",  # the language of that text (en, de, ...); none for structured data
+    "_language",  # the language of that text (English, German, ...); none for structured data
     "_translated",  # the answer is an English rendering of a text in another language
     "_original_excerpt",  # the start of a translated text, in its own language
 )
@@ -1498,9 +1498,9 @@ def _attach_source_meta(
         data["_retrieved_at"] = meta.get("retrieved_at")
         data["_confidence"] = meta.get("confidence")
         data["_confidence_basis"] = meta.get("confidence_basis")
-        data["_language"] = "en"
+        data["_language"] = "English"
         return
-    data["_language"] = "en"  # Grokipedia is English
+    data["_language"] = "English"  # Grokipedia is English
     page = _source_page_url(person_name, source_name)
     if page:
         data["_source_url"] = page

@@ -1,6 +1,6 @@
 """Strict output schema for groups files (output/people_groups/*.json)."""
 
-from src.schemas._common import event_mentions_field
+from src.schemas._common import MENTION_LANGUAGE, event_mentions_field
 from src.schemas import (
     MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
@@ -30,6 +30,8 @@ GROUPS_OUTPUT_SCHEMA = {
         "common_name": make_nullable("string"),
         "name": make_nullable("string"),
         "group_type": make_nullable("string"),
+        # DEPRECATED (2.35): no longer written (a constant "English"; see people 2.37); still
+        # accepted so a stored record from before stays valid
         "source_language": make_nullable("string"),
         "nationality": make_nullable("string"),
         "country_of_origin": make_nullable("string"),
@@ -126,6 +128,7 @@ GROUPS_OUTPUT_SCHEMA = {
             "context",
             "original_text",
             "role_in_event",
+            **MENTION_LANGUAGE,  # 2.35
         ),
         "enrichment_status": enum_field(
             ["enriched", "not_found", "ambiguous"], nullable=True

@@ -23,6 +23,9 @@ PEOPLE_OUTPUT_SCHEMA = {
         **METADATA_PROPERTIES,
         "PersonID": ulid_field(),
         "name": {"type": "string", "minLength": 1},
+        # DEPRECATED (2.37): no longer written - a constant "English" said nothing; the write
+        # guard and version_steps.drop_source_language drop it; a mention has its own language
+        # (MENTION_LANGUAGE). Still accepted so a stored record from before stays valid.
         "source_language": make_nullable("string"),
         "rank": make_nullable("string"),
         "nationality": make_nullable("string"),
@@ -105,7 +108,7 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "values": {"type": ["object", "null"]},
                             "fields_set": {"type": ["array", "null"]},
                             "differs_from": {"type": ["object", "null"]},
-                            # 2.36: the language of the source's text (en, de, ...; none for
+                            # 2.36: the language of the source's text (English, German, ...; none for
                             # Wikidata's structured facts); a translated answer (values in
                             # English) keeps the start of its own text; an entry whose birth /
                             # death year disagrees with Wikidata's is flagged (recorded, never

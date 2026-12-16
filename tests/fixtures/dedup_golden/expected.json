@@ -572,7 +572,7 @@
         "1st_infantry_division.json": {
           "GroupID": "0PK00610000000000000000000",
           "_last_updated": "<stamped>",
-          "_schema_version": "2.34",
+          "_schema_version": "2.35",
           "aliases": [
             "Big Red One"
           ],
@@ -584,8 +584,7 @@
           ],
           "group_name": "1st Infantry Division",
           "group_type": "military_unit",
-          "name": "1st Infantry Division",
-          "source_language": "English"
+          "name": "1st Infantry Division"
         },
         "2nd_armored_division.json": {
           "GroupID": "0GR00630000000000000000000",
@@ -607,14 +606,13 @@
         "panzer_lehr.json": {
           "GroupID": "0PK00620000000000000000000",
           "_last_updated": "<stamped>",
-          "_schema_version": "2.34",
+          "_schema_version": "2.35",
           "aliases": [],
           "country_of_origin": "",
           "event_mentions": [],
           "group_name": "Panzer Lehr",
           "group_type": "military_unit",
-          "name": "Panzer Lehr",
-          "source_language": "English"
+          "name": "Panzer Lehr"
         }
       },
       "places": {
@@ -645,8 +643,7 @@
     "event_mentions": [],
     "group_name": "1st Infantry Division",
     "group_type": "military_unit",
-    "name": "1st Infantry Division",
-    "source_language": "English"
+    "name": "1st Infantry Division"
   },
   "related_groups": [
     {

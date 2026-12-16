@@ -308,7 +308,7 @@ def _record_native(
         _confidence=_wikipedia_confidence(person_name, bio_profile),
         _confidence_basis=f"the {lang} sitelink of {_BASIS}",
         _source_text=text[:chars],
-        _language=lang,
+        _language=wd.language_name(lang),
         _translated=True,
         _original_excerpt=wd.clean(text, 500),
     )

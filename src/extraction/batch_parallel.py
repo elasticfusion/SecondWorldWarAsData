@@ -2332,7 +2332,6 @@ def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
             "group_name": obj.get("group_name") or obj.get("name"),
             "group_type": "military_unit",
             "nationality": obj.get("country"),
-            "source_language": "English",
         },
         id_field="GroupID",
         sub_event_key="peoplegroups",
@@ -2387,7 +2386,6 @@ def _people_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
         ),
         make_record=lambda obj: {
             "name": _strip_rank(obj.get("name", "")),
-            "source_language": "English",
             "rank": obj.get("rank"),
             "nationality": obj.get("country"),
         },

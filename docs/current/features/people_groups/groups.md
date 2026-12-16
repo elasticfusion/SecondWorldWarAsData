@@ -13,7 +13,6 @@
   "group_name": "XIX Army Corps",
   "group_type": "military_unit",
   "military_hierarchy": "corps",
-  "source_language": "English",
   "country_of_origin": "DEU",
   "alliance_membership": ["Axis Powers"],
   "common_name": "XIX Corps",
@@ -73,7 +72,7 @@
 **Current Phase-2 path (changed since this design):** units are discovered over fixed 3-paragraph windows of the raw parsed text
 (`batch_parallel._extract_people_groups`, cache type `peoplegroups`). The request asks for each unit's `name`, `type`, `country` (ISO alpha-3), `context`
 and a verbatim `original_text`; it does **not** ask for members. Each item is settled against the source (`windows.settle`) and attributed to the real
-sub-event. A new record is `{name, group_name, group_type: "military_unit", nationality, source_language}` plus a minted `GroupID` and the mention.
+sub-event. A new record is `{name, group_name, group_type: "military_unit", nationality}` plus a minted `GroupID` and the mention.
 Individual ships are equipment, not units. `members[]` is filled only by person linking
 (`enrich_biographies._link_person_to_groups`), not by the extraction request. That linker runs from `enrich_all_people`, which `phase3_enrich_data.py` no longer calls (module CLI and tests only), so a pipeline run leaves `members[]` empty unless the older per-sub-event path supplied it. The older per-sub-event path (`people_groups.extract_people_groups`,
 `prompts/people_groups.yaml`) does ask for `members`, and `people_groups._merge_group` still merges them by PersonID.

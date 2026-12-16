@@ -127,7 +127,6 @@ def _new_person_dict(link: Any, notes: Optional[str] = None) -> Dict[str, Any]:
     person: Dict[str, Any] = {
         "PersonID": new_ulid(),
         "name": link.name,
-        "source_language": "English",
         "biographical_profile": _oob_biographical_profile(link),
         "event_mentions": [],
     }

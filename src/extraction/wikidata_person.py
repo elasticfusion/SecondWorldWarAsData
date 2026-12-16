@@ -94,6 +94,40 @@ COUNTRY_LANGUAGE = {
 }
 
 
+# a Wikipedia language code -> its English name: the ONE vocabulary of a recorded language is the
+# name ("German"), as the Phase 0 translation markers and mentions write it
+LANGUAGE_NAMES = {
+    "en": "English",
+    "de": "German",
+    "it": "Italian",
+    "fr": "French",
+    "ja": "Japanese",
+    "ru": "Russian",
+    "pl": "Polish",
+    "nl": "Dutch",
+    "hu": "Hungarian",
+    "cs": "Czech",
+    "sk": "Slovak",
+    "ro": "Romanian",
+    "bg": "Bulgarian",
+    "sr": "Serbian",
+    "hr": "Croatian",
+    "fi": "Finnish",
+    "no": "Norwegian",
+    "da": "Danish",
+    "sv": "Swedish",
+    "el": "Greek",
+    "zh": "Chinese",
+    "es": "Spanish",
+    "pt": "Portuguese",
+}
+
+
+def language_name(code: str) -> str:
+    """The English name of a Wikipedia language code (the code itself when not known)."""
+    return LANGUAGE_NAMES.get(code, code)
+
+
 def item_url(qid: str, revision: Optional[int] = None) -> str:
     """The item's page (its permalink when the revision is known)."""
     if revision:

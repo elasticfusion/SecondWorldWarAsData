@@ -205,7 +205,7 @@ def test_wikidata_and_the_native_article_are_recorded_as_sources(speer):
     assert data["page"].startswith("https://www.wikidata.org/w/index.php?title=Q60045")
     assert data["values"]["nationality"] == "Germany" and "language" not in data
     native = by["Wikipedia (native language)"]
-    assert native["language"] == "de" and native["translated"] is True
+    assert native["language"] == "German" and native["translated"] is True
     assert native["original_excerpt"].startswith("Berthold Konrad")
     assert native["page"].startswith("https://de.wikipedia.org/")
     assert speer == ["Wikipedia (de)"]  # one Grok request, for the German text
