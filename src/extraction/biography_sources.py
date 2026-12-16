@@ -105,6 +105,17 @@ def _listed(bio_profile: Dict[str, Any], source: str) -> bool:
     )
 
 
+def _recorded_whole(bio_profile: Dict[str, Any], source: str) -> bool:
+    """The source has an entry that holds its whole answer (``values``: recorded since people
+    2.34). An entry without one was made by the first extraction prompt, which asked for no
+    ranks / units / schools of other countries and no group affiliations (the Cunningham case):
+    that source is asked once more, and the new entry replaces it."""
+    return any(
+        isinstance(s, dict) and s.get("source") == source and "values" in s
+        for s in bio_profile.get("biography_sources") or []
+    )
+
+
 def _due(source: str, person: Dict[str, Any], bio_profile: Dict[str, Any]) -> bool:
     from src.enrichment.enrichment_gate import should_re_search
 
@@ -116,7 +127,9 @@ def _due(source: str, person: Dict[str, Any], bio_profile: Dict[str, Any]) -> bo
     lk = lookups(bio_profile).get(source)
     if lk is None:  # never asked under per-source lookups
         if _listed(bio_profile, source):
-            return False  # it answered before (a record from before lookups)
+            # it answered before (a record from before lookups): not asked again, unless its
+            # entry predates the recorded whole answer (the extraction was incomplete)
+            return not _recorded_whole(bio_profile, source)
         if person.get("enrichment_status") == "not_found":
             return should_re_search(person)  # both missed at last_enrichment_search
         return (
@@ -184,21 +197,28 @@ def _first_setter(bio_profile: Dict[str, Any], field: str) -> str:
 
 
 def _differences(
-    before: Dict[str, Any], values: Dict[str, Any], simple_fields: Iterable[str]
+    before: Dict[str, Any],
+    values: Dict[str, Any],
+    simple_fields: Iterable[str],
+    source: str = "",
 ) -> Dict[str, str]:
     """Per single-value field: the source whose first-recorded value ``values`` disagrees with."""
     out: Dict[str, str] = {}
     for field in simple_fields:
         have, said = before.get(field), values.get(field)
         if _has_value(have) and _has_value(said) and not _same(have, said):
-            out[field] = _first_setter(before, field)
+            setter = _first_setter(before, field)
+            if setter != source:  # a source asked again does not differ from itself
+                out[field] = setter
     spouse, said_spouse = _spouse(before), _spouse(values)
     if (
         _has_value(spouse)
         and _has_value(said_spouse)
         and not _same(spouse, said_spouse)
     ):
-        out["family.spouse"] = _first_setter(before, "family")
+        setter = _first_setter(before, "family")
+        if setter != source:
+            out["family.spouse"] = setter
     return out
 
 
@@ -226,7 +246,7 @@ def source_entry(
         "fields_set": sorted(k for k in values if after.get(k) != before.get(k)),
         "values": copy.deepcopy(values),
     }
-    diffs = _differences(before, values, simple_fields)
+    diffs = _differences(before, values, simple_fields, source)
     if diffs:
         entry["differs_from"] = diffs
     for key in ("page_title", "retrieved_at", "language", "original_excerpt"):
@@ -241,16 +261,34 @@ def put_entry(bio_profile: Dict[str, Any], entry: Dict[str, Any]) -> None:
     """Add the entry, replacing an earlier one from the same source and page (asked again). An
     answered source is not asked again today (``sources_to_ask``); if one ever is, its new
     ``fields_set`` is measured against a profile that already holds its values."""
-    keep = [
-        s
-        for s in bio_profile.get("biography_sources") or []
-        if not (
-            isinstance(s, dict)
-            and s.get("source") == entry["source"]
-            and s.get("page") == entry.get("page")
-        )
-    ]
-    bio_profile["biography_sources"] = [*keep, entry]
+    sources: List[Any] = list(bio_profile.get("biography_sources") or [])
+    same = [i for i, s in enumerate(sources) if _same_page(s, entry)]
+    # the fields the replaced entry was the first to set stay credited to it (an older entry
+    # lists them as fields_sourced, which counts as set: its semantic before fields_set existed):
+    # the new one is measured against a profile that already holds them
+    carried = {f for i in same for f in _set_by(sources[i])}
+    entry["fields_set"] = sorted({*(entry.get("fields_set") or []), *carried})
+    if same:  # in the replaced entry's place: the order is who set a field first
+        sources[same[0]] = entry
+        sources = [s for i, s in enumerate(sources) if i not in same[1:]]
+    else:
+        sources.append(entry)
+    bio_profile["biography_sources"] = sources
+
+
+def _same_page(existing: Any, entry: Dict[str, Any]) -> bool:
+    return (
+        isinstance(existing, dict)
+        and existing.get("source") == entry["source"]
+        and existing.get("page") == entry.get("page")
+    )
+
+
+def _set_by(entry: Dict[str, Any]) -> List[str]:
+    named = (
+        entry["fields_set"] if "fields_set" in entry else entry.get("fields_sourced")
+    )
+    return [f for f in named or [] if isinstance(f, str)]
 
 
 def answer_values(enrichment: Dict[str, Any]) -> Dict[str, Any]:

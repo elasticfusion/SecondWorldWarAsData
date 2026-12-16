@@ -34,7 +34,9 @@ def test_an_enriched_person_is_asked_of_the_source_that_never_was():
     """
     person = {
         "enrichment_status": "enriched",
-        "biographical_profile": {"biography_sources": [{"source": "Wikipedia"}]},
+        "biographical_profile": {
+            "biography_sources": [{"source": "Wikipedia", "values": {"rank": "x"}}]
+        },
     }
     assert not E._is_already_enriched(person)
     from src.extraction.biography_sources import sources_to_ask
