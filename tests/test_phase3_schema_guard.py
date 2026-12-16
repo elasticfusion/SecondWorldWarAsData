@@ -8,42 +8,45 @@ from pathlib import Path
 from unittest import mock
 
 
-def test_noaa_enrich_routes_through_write_guard(tmp_path, monkeypatch):
-    import src.enrichment.noaa_weather as N
+def _item(provider="noaa_cdo"):
+    return {
+        "provider": provider,
+        "status": "ok",
+        "date": "1944-12-16",
+        "fetched_at": "2026-12-16T00:00:00+00:00",
+        "query": {},
+    }
+
+
+def test_observations_route_through_write_guard(tmp_path, monkeypatch):
+    from src.enrichment import weather_observations as wo
+    from tests.weather_fixtures import weather_record
 
     wf = tmp_path / "w.json"
-    wf.write_text(
-        json.dumps({"WeatherID": "01HX7YZABCDEFGHJKMNPQRSTVW", "date": "1944-12-16"})
-    )
-    monkeypatch.setattr(
-        N, "_load_enrichable_weather", lambda f: ({"x": 1}, 50.0, 6.0, "1944-12-16")
-    )
-    monkeypatch.setattr(N, "find_nearest_station", lambda *a, **k: {"id": "ST1"})
-    monkeypatch.setattr(N, "fetch_noaa_weather", lambda *a, **k: {"temp": -5})
+    wf.write_text(json.dumps(weather_record()))
     calls = {}
 
     def _guard(f, before, after, scope):
         calls["after"] = after
         return True
 
-    monkeypatch.setattr(N, "persist_delta", _guard)
-    assert N._enrich_weather_file(wf, "token") is True
+    monkeypatch.setattr("src.utils.record_delta.persist_delta", _guard)
+    assert wo._write(wf, [_item()]) is True
     # routed through the locked delta writer (and so the guard), carrying the observation
-    assert calls["after"]["noaa_observed"] == {"temp": -5}
+    assert [i["provider"] for i in calls["after"]["observations"]] == ["noaa_cdo"]
+    assert calls["after"]["source_type"] == "hybrid"  # narrative + provider data
 
 
-def test_noaa_enrich_blocked_write_returns_false(tmp_path, monkeypatch):
-    import src.enrichment.noaa_weather as N
+def test_blocked_observation_write_returns_false(tmp_path, monkeypatch):
+    from src.enrichment import weather_observations as wo
+    from tests.weather_fixtures import weather_record
 
+    wf = tmp_path / "w.json"
+    wf.write_text(json.dumps(weather_record()))
     monkeypatch.setattr(
-        N, "_load_enrichable_weather", lambda f: ({"x": 1}, 50.0, 6.0, "1944-12-16")
+        "src.utils.record_delta.persist_delta", lambda f, before, after, scope: False
     )
-    monkeypatch.setattr(N, "find_nearest_station", lambda *a, **k: {"id": "ST1"})
-    monkeypatch.setattr(N, "fetch_noaa_weather", lambda *a, **k: {"temp": -5})
-    monkeypatch.setattr(N, "persist_delta", lambda f, before, after, scope: False)
-    assert (
-        N._enrich_weather_file(tmp_path / "w.json", "token") is False
-    )  # blocked -> not enriched
+    assert wo._write(wf, [_item()]) is False  # blocked -> not written
 
 
 def test_bibliography_save_routes_through_guard(tmp_path, monkeypatch):

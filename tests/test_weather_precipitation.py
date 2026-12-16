@@ -26,6 +26,7 @@ def test_narrative_and_scientific_coexist_non_redundant():
     rec = {
         "WeatherID": UL,
         "date": "1944-12-15",
+        "DateID": UL,
         "location": {
             "place_name": "St. Vith",
             "PlaceID": UL,
@@ -59,6 +60,7 @@ def test_vague_narrative_keeps_text_only():
     rec = {
         "WeatherID": UL,
         "date": "1944-12-15",
+        "DateID": UL,
         "location": {"place_name": "x"},
         "source_type": "extracted",
         "extracted_data": {
@@ -95,6 +97,7 @@ def test_noaa_full_ghcnd_element_set():
     rec = {
         "WeatherID": UL,
         "date": "1944-06-22",
+        "DateID": UL,
         "location": {"place_name": "Carentan"},
         "source_type": "api_only",  # no narrative mention — the quiet/benign-day baseline
         "noaa_observed": {
@@ -148,6 +151,7 @@ def test_noaa_absorbs_all_elements_nothing_dropped(monkeypatch):
         {
             "WeatherID": UL,
             "date": "1944-12-15",
+            "DateID": UL,
             "location": {"place_name": "x"},
             "source_type": "api_only",
             "noaa_observed": obs,

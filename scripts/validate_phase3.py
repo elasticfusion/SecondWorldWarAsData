@@ -223,6 +223,11 @@ def _places_with_coords(root: Path) -> int:
     return n
 
 
+def _weather_observed(r: Dict[str, Any]) -> bool:
+    """A weather record with any provider answer (``observations``, or the earlier block)."""
+    return bool(r.get("observations") or r.get("noaa_observed"))
+
+
 def check_coverage_floors(root: Path, rep: Report, strict: bool) -> None:
     emit = rep.fail if strict else rep.warn
     total_places = len(_entity_files(root, "output/places/*.json"))
@@ -245,8 +250,8 @@ def check_coverage_floors(root: Path, rep: Report, strict: bool) -> None:
         (
             "weather",
             "output/weather/*.json",
-            "noaa_observed",
-            lambda r: bool(r.get("noaa_observed")),
+            "observations (or the earlier noaa_observed)",
+            _weather_observed,
         ),
     ):
         files = _entity_files(root, glob)

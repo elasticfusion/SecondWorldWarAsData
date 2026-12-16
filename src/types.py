@@ -21,6 +21,7 @@ class Dates(TypedDict):
     _schema_version: NotRequired[str]
     _last_updated: NotRequired[str]
     map_mentions: NotRequired[Union[List, None]]
+    weather_mentions: NotRequired[Union[List, None]]
     quality_flags: NotRequired[Union[List, None]]
     DateID: str
     date_start: str
@@ -50,6 +51,7 @@ class Places(TypedDict):
     _schema_version: NotRequired[str]
     _last_updated: NotRequired[str]
     map_mentions: NotRequired[Union[List, None]]
+    weather_mentions: NotRequired[Union[List, None]]
     quality_flags: NotRequired[Union[List, None]]
     PlaceID: str
     current_name: NotRequired[Union[str, None]]
@@ -218,13 +220,21 @@ class Weather(TypedDict):
     _last_updated: NotRequired[str]
     WeatherID: str
     date: str
-    DateID: NotRequired[Union[str, None]]
+    date_end: NotRequired[Union[str, None]]
+    DateID: str
+    date_basis: NotRequired[Union[str, None]]
+    date_source_text: NotRequired[Union[str, None]]
+    forecast_for: NotRequired[Union[str, None]]
     time_source: NotRequired[Union[str, None]]
+    time_source_basis: NotRequired[Union[str, None]]
+    time_source_text: NotRequired[Union[str, None]]
+    altitude: NotRequired[Union[Dict[str, Any], None]]
     location: Dict[str, Any]
     source_type: str
     extracted_data: NotRequired[Union[Dict[str, Any], None]]
     api_data: NotRequired[Union[Dict[str, Any], None]]
     noaa_observed: NotRequired[Union[Dict[str, Any], None]]
+    observations: NotRequired[Union[List, None]]
     event_mentions: NotRequired[Union[List, None]]
     enrichment_status: NotRequired[Union[str, None]]
     last_enrichment_search: NotRequired[Union[str, None]]

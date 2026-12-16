@@ -6955,6 +6955,36 @@ priority order; fix each via branch→gate→concurrent code+security reviews (b
 Phase 3 items of this section moved into the "Phase 3 work order" at the top (2026-11-17);
 what is left here is not part of a Phase 3 test group.
 
+### 2.0 Weather providers, dates and links (owner 2026-12-16, branch fix/weather) - status
+
+Built (tests `tests/test_weather_*.py`, `tests/test_ghcnd_pinned.py`; not yet validated on a run): every
+provider's answer in `observations` (pinned GHCN-Daily / NOAA API / Open-Meteo archive), coordinates from
+the PlaceID after geocoding, `date` + `DateID` required with `date_basis`, `forecast_for`, whose clock /
+wind / temperature / altitude from the words, `weather_mentions` back-links on places and dates. Left:
+
+- **[TODO] Run `scripts/pin_ghcnd.py --apply`** (an S3 write the owner approves). Until it is pinned,
+  `ghcnd.not_pinned` is warned once per run and only the NOAA API (with a token) and Open-Meteo answer.
+- **[TODO] Open-Meteo licence before the paid API tier**: the free Open-Meteo API is for NON-COMMERCIAL
+  use (https://open-meteo.com/en/terms). The `open_meteo_archive` observations may not be served by a
+  paid API tier until the licence is resolved (a paid Open-Meteo plan, or drop / separate those items
+  from the commercial output). This client already keeps to the politeness limits (<= 1 request/s, a
+  descriptive User-Agent, `Retry-After` honoured).
+- **[TODO] NOAA 20th Century Reanalysis** (a third gridded dataset for 1940-1945) is not implemented.
+- **[TODO] UK Met Office Daily Weather Reports** are scans, not an API: they need OCR/ingestion as a
+  narrative-or-structured source, then an `observations` provider item with the page as its `url`.
+- **[TODO] "Actual weather for comparison" on forecasts**: a forecast carries no provider data today;
+  asking the providers for its `forecast_for` day is cheap once wanted (`select_wanted`).
+- **[TODO] Switch `weather_context` to the shared `date_context`** (fix/logistics, fix/images-date-place)
+  after those merge; the local helper is the minimal form (same bases, over the same Date entities).
+- **[TODO] Author nationality in the book metadata**: `weather_text.infer_source_side` reads the series /
+  slug ("UNITED STATES ARMY ..." -> Allied); an unknown side leaves `time_source` empty.
+- **[TODO] A forecast's `same_sentence` date is often its target day**, not when it was made (the Stagg
+  forecast "... until Tuesday morning"): the made-date needs the book's own sentence or a human review.
+- **[TODO] Places the context cannot name** (a sub-event with several places and a quote naming none:
+  Southwick House / Portsmouth / Normandy) stay empty; a unit's location (`people_groups`) could pick one.
+- **[TODO] Phase 1 paragraph fix** (another branch) restores the truncated Stagg quote
+  ("Winds then of 25 to ..."): re-run Phase 2 weather after it so the wind speed can be read.
+
 ### 2.1 OpenSERP redesign (the measured CPU bottleneck — 98.7%)
 
 - **[TODO · UI · owner 2026-11-08] What the site may SHOW depends on the source's copyright

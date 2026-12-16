@@ -11,6 +11,54 @@ from src.schemas import (
 )
 
 WIND_SPEED_UNITS = ["knots", "mph", "kmh", "ms", "beaufort"]
+# 2.31: how the record's date was found (src/extraction/weather_context): ``stated`` = the
+# statement's own date; the others come from the sub-event / event context. ``interval_match``:
+# the statement's own date, linked to a Date entity that only COVERS that day (a resolved interval),
+# not one that starts on it.
+DATE_BASES = [
+    "stated",
+    "interval_match",
+    "same_sentence",
+    "same_paragraph",
+    "nearby_text",
+    "sub_event_range",
+    "event_range",
+]
+# 2.31: every provider's answer for the place and day, one item each, never merged or chosen
+# between (``src/enrichment/weather_observations``).
+OBSERVATION_PROVIDERS = ["ghcnd_pinned", "noaa_cdo", "open_meteo_archive"]
+_OBSERVATION_ITEM = {
+    "type": "object",
+    "required": ["provider", "status", "date", "fetched_at", "query"],
+    "additionalProperties": False,
+    "properties": {
+        "provider": enum_field(OBSERVATION_PROVIDERS),
+        "status": enum_field(["ok", "no_data"]),
+        "data_type": enum_field(["observed", "reanalysis"], nullable=True),
+        # the dataset and its version (GHCN-Daily pin version; ERA5 via Open-Meteo)
+        "dataset": make_nullable("string"),
+        "version": make_nullable("string"),
+        "date": {"type": "string"},
+        "fetched_at": {"type": "string"},
+        "url": make_nullable("string"),
+        # what was asked: the place's PlaceID, the coordinates used and the day
+        "query": {"type": "object"},
+        # GHCN / NOAA: the station that answered (id, name, coordinates, distance from the place,
+        # bearing, 16-point direction); ``far_station`` = farther than weather.ghcnd_max_station_km:
+        # recorded, never shown as the place's own weather
+        "station": {"type": ["object", "null"]},
+        "far_station": {"type": ["boolean", "null"]},
+        "element_stations": {"type": ["object", "null"]},
+        # reanalysis: the model grid point the values are for
+        "grid_point": {"type": ["object", "null"]},
+        "values": {"type": ["object", "null"]},
+        "raw": {"type": ["object", "null"]},
+        "reason": make_nullable("string"),
+    },
+}
+ALTITUDE_UNITS = ["feet", "meters"]
+ALTITUDE_BASES = ["ground_level_assumed", "stated"]
+TIME_SOURCE_BASES = ["stated", "inferred_from_source"]
 
 # Text-as-written condition fields (+ stated wind numbers), shared by extracted_data and each
 # event mention so every mention keeps its OWN evidence.
@@ -43,16 +91,45 @@ WEATHER_OUTPUT_SCHEMA = {
     "version": entity_version("weather"),
     "title": "Weather Output File",
     "type": "object",
-    "required": ["WeatherID", "date", "location", "source_type"],
+    "required": ["WeatherID", "date", "DateID", "location", "source_type"],
     "additionalProperties": False,
     "properties": {
         **METADATA_PROPERTIES,
         "WeatherID": ulid_field(),
-        "date": {"type": "string"},  # Allows YYYY-MM-DD, YYYY-MM, and date ranges
-        "DateID": ulid_field(nullable=True),
-        # Carried from the linked date record (German/Allied/Zulu/Local); the weather date
-        # is interpreted in this zone.
+        # 2.31: REQUIRED. YYYY-MM-DD (or YYYY-MM): never empty. A range (sub_event_range /
+        # event_range basis) is ``date`` .. ``date_end``.
+        "date": {"type": "string", "minLength": 4},
+        "date_end": make_nullable("string"),
+        # 2.31: REQUIRED. The Date entity ``date`` belongs to; ``date_basis`` says how it was found
+        # and ``date_source_text`` is the verbatim text of that Date entity (null: the statement's
+        # own date, or a range).
+        "DateID": ulid_field(),
+        "date_basis": enum_field(DATE_BASES, nullable=True),
+        "date_source_text": make_nullable("string"),
+        # 2.31: a forecast's TARGET date, when the text states it (``date`` is when it was made)
+        "forecast_for": make_nullable("string"),
+        # 2.31: whose clock the times are in (German / Allied / Zulu / Local). Set ONLY from the
+        # statement's own words (basis "stated", the words in ``time_source_text``) or, failing
+        # that, the side of the source document (basis "inferred_from_source"); never copied from
+        # a date record and never guessed.
         "time_source": make_nullable("string"),
+        "time_source_basis": enum_field(TIME_SOURCE_BASES, nullable=True),
+        "time_source_text": make_nullable("string"),
+        # 2.31: height of the observation. Ground / sea: ground level assumed (basis
+        # "ground_level_assumed"); an AIR observation: only a height the text states (basis
+        # "stated", the words in ``text``), else null (never assumed).
+        "altitude": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "value": make_nullable("number"),
+                # the upper end of a stated range ("10,000 to 12,000 feet"); null otherwise
+                "value_high": make_nullable("number"),
+                "unit": enum_field(ALTITUDE_UNITS, nullable=True),
+                "basis": enum_field(ALTITUDE_BASES),
+                "text": make_nullable("string"),
+            },
+        },
         "location": {
             "type": "object",
             "required": ["place_name"],
@@ -60,6 +137,11 @@ WEATHER_OUTPUT_SCHEMA = {
             "properties": {
                 "place_name": {"type": "string"},
                 "PlaceID": {"type": ["string", "null"]},
+                # 2.31: how the place was found: ``stated`` (the statement's name resolved to a
+                # place), ``quote`` (a place of its sub-event the quote names) or ``sub_event_only``
+                "place_basis": enum_field(
+                    ["stated", "quote", "sub_event_only"], nullable=True
+                ),
                 # null = not yet geocoded (honest) rather than a fake 0.0 sentinel.
                 # Coordinates are owned/populated by the places geocoding subsystem.
                 "latitude": {"type": ["number", "null"]},
@@ -77,6 +159,10 @@ WEATHER_OUTPUT_SCHEMA = {
                     "type": ["string", "null"],
                     "enum": ["C", "F", None],
                 },
+                # 2.31: the temperature as the text states it ("bitterly cold", "below
+                # freezing", "40 degrees"); ``temperature`` / ``temperature_unit`` are read from it
+                # only when it states a number and a unit
+                "temperature_text": make_nullable("string"),
                 "measurement_system": make_nullable("string"),
                 # NARRATIVE precipitation as the SOURCE states it (distinct from the
                 # scientific noaa_observed measurement — both are kept, non-redundant).
@@ -160,6 +246,10 @@ WEATHER_OUTPUT_SCHEMA = {
                 "data_type": enum_field(["observed"]),
             },
         },
+        # 2.31: what each provider answered for this place and day (observed records only; see
+        # ``OBSERVATION_PROVIDERS``). ``api_data`` / ``noaa_observed`` above are the earlier
+        # single-provider blocks: no longer written, kept readable.
+        "observations": {"type": ["array", "null"], "items": _OBSERVATION_ITEM},
         "event_mentions": event_mentions_field(
             "EventID",
             # ONE spelling across entities (weather 2.29; was ``Sub-eventID``, which the
@@ -177,6 +267,7 @@ WEATHER_OUTPUT_SCHEMA = {
             observation_type=enum_field(
                 ["observed", "forecast", "planning_requirement"], nullable=True
             ),
+            temperature_text=make_nullable("string"),
             **_CONDITION_FIELDS,
             **_QUOTE_PROVENANCE,
         ),

@@ -44,31 +44,29 @@ def test_bibliography_summary_no_anomaly_when_enriched(tmp_path, monkeypatch, ca
     assert "bibliography.anomaly" not in msgs
 
 
-def test_weather_summary_and_anomaly(tmp_path, monkeypatch, caplog):
-    import src.enrichment.noaa_weather as N
+def test_weather_observations_summary_names_each_providers_counts(
+    tmp_path, monkeypatch, caplog
+):
+    """One machine-parseable line: records asked, written, and each provider's counts."""
+    import src.enrichment.weather_observations as wo
 
-    _mk(tmp_path, "w1.json", {"WeatherID": "a", "date": "1944-12-16"})
-    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t, *a: False)
-    monkeypatch.setattr(N, "_request_count", 5, raising=False)
-    with caplog.at_level(logging.INFO):
-        N.enrich_weather_with_noaa(tmp_path, "token")
-    msgs = "\n".join(r.getMessage() for r in caplog.records)
-    assert "OBSERV weather.summary status=ok scanned=1 enriched=0 api_calls=5" in msgs
-    assert (
-        "OBSERV weather.anomaly status=error kind=zero_enriched scanned=1 enriched=0"
-        in msgs
+    monkeypatch.setattr("src.utils.aws_clients.s3_and_bucket", lambda: (None, ""))
+    from tests.weather_fixtures import weather_record
+
+    rec = weather_record(
+        location={
+            "place_name": "x",
+            "PlaceID": None,
+            "latitude": 49.4,
+            "longitude": -1.0,
+        }
     )
-
-
-def test_weather_no_anomaly_when_no_api_calls(tmp_path, monkeypatch, caplog):
-    """All files legitimately skipped (no API exercised) -> summary but NO anomaly."""
-    import src.enrichment.noaa_weather as N
-
-    _mk(tmp_path, "w1.json", {"WeatherID": "a"})
-    monkeypatch.setattr(N, "_enrich_weather_file", lambda f, t, *a: False)
-    monkeypatch.setattr(N, "_request_count", 0, raising=False)
+    _mk(tmp_path, "w1.json", rec)
+    monkeypatch.setattr(
+        wo, "fetch_open_meteo", lambda w: None
+    )  # an outage: nothing recorded
     with caplog.at_level(logging.INFO):
-        N.enrich_weather_with_noaa(tmp_path, "token")
+        assert wo.enrich_weather_observations(tmp_path, "", 0, True) == 0
     msgs = "\n".join(r.getMessage() for r in caplog.records)
-    assert "OBSERV weather.summary status=ok scanned=1 enriched=0 api_calls=0" in msgs
-    assert "weather.anomaly" not in msgs
+    assert "OBSERV weather.observations status=ok asked=1 written=0" in msgs
+    assert "open_meteo_archive_ok=0" in msgs

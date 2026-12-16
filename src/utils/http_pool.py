@@ -1,7 +1,7 @@
 """HTTP connection pooling for improved performance."""
 
 import threading
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -10,7 +10,7 @@ from urllib3.util.retry import Retry
 # The shared sessions with connection pooling, keyed by ``retry_rate_limited``. The two variants
 # share one configuration and differ only in whether the transport retries rate limits (429/503)
 # itself (see get_session). Built once, under a lock (two threads must not build two pools).
-_sessions: Dict[bool, requests.Session] = {}
+_sessions: Dict[Tuple[bool, bool], requests.Session] = {}
 _sessions_lock = threading.Lock()
 
 # Idempotent methods only. POST is never retried by the transport: a POST can be a BILLED call
@@ -41,15 +41,21 @@ class _CappedRetry(Retry):
         return None if after is None else min(float(after), MAX_RETRY_AFTER_S)
 
 
-def _build_session(retry_rate_limited: bool) -> requests.Session:
+def _build_session(
+    retry_rate_limited: bool, retry_server_errors: bool = True
+) -> requests.Session:
     session = requests.Session()
     # Retries are POLITE: exponential backoff AND honor the server's Retry-After header
     # (respect_retry_after_header).
     statuses = [429, 500, 502, 503, 504] if retry_rate_limited else [500, 502, 504]
+    if (
+        not retry_server_errors
+    ):  # single attempt: no status is retried, so none raises RetryError
+        statuses = []
     retry_cls = _CappedRetry if retry_rate_limited else _CallerHandlesRateLimitRetry
     # urllib3 2.x (pinned, requirements.txt): the old ``method_whitelist`` spelling is gone
     retry_strategy = retry_cls(
-        total=3,
+        total=3 if retry_server_errors else 0,
         backoff_factor=1,
         status_forcelist=statuses,
         allowed_methods=_RETRY_METHODS,
@@ -70,7 +76,9 @@ def _build_session(retry_rate_limited: bool) -> requests.Session:
     return session
 
 
-def get_session(retry_rate_limited: bool = True) -> requests.Session:
+def get_session(
+    retry_rate_limited: bool = True, retry_server_errors: bool = True
+) -> requests.Session:
     """
     Get or create a global requests session with connection pooling.
 
@@ -81,14 +89,25 @@ def get_session(retry_rate_limited: bool = True) -> requests.Session:
     lookup costs 180 s), then raises RetryError, so the caller cannot tell "rate limited" from
     "failed".
 
+    ``retry_server_errors=False`` (with ``retry_rate_limited=False``) makes every request a single
+    attempt: use :func:`single_attempt_session` when the caller counts each HTTP request against a
+    quota or a politeness limit.
+
     Returns:
         Configured requests.Session with connection pooling
     """
-    key = bool(retry_rate_limited)
+    key = (bool(retry_rate_limited), bool(retry_server_errors))
     with _sessions_lock:
         if key not in _sessions:
-            _sessions[key] = _build_session(retry_rate_limited=key)
+            _sessions[key] = _build_session(*key)
         return _sessions[key]
+
+
+def single_attempt_session() -> requests.Session:
+    """A pooled session that never retries: one call is one HTTP request, so a caller that meters
+    requests (NOAA's per-run cap, Open-Meteo's interval) sees every attempt and owns every retry,
+    429 included."""
+    return get_session(retry_rate_limited=False, retry_server_errors=False)
 
 
 def close_session() -> None:

@@ -55,25 +55,74 @@ class _Body:
         return self._b.read(n)
 
 
+def _etag(data):
+    import hashlib
+
+    return '"' + hashlib.md5(data).hexdigest() + '"'  # noqa: S324 - a test ETag
+
+
+def _sha256_b64(data):
+    import base64
+    import hashlib
+
+    return base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
 class FakeS3:
     def __init__(self, objects):
         self.objects = objects
 
-    def get_object(self, Bucket, Key):
+    def _missing(self):
+        err = Exception("missing")
+        err.response = {"Error": {"Code": "NoSuchKey"}}  # type: ignore[attr-defined]
+        return err
+
+    def get_object(self, Bucket, Key, IfMatch=None):
         if Key not in self.objects:
-            err = Exception("missing")
-            err.response = {"Error": {"Code": "NoSuchKey"}}  # type: ignore[attr-defined]
+            raise self._missing()
+        if IfMatch and IfMatch != _etag(self.objects[Key]):
+            err = Exception("changed")
+            err.response = {"Error": {"Code": "PreconditionFailed"}}  # type: ignore[attr-defined]
             raise err
         return {"Body": _Body(self.objects[Key])}
 
+    def head_object(self, Bucket, Key, ChecksumMode=None):
+        if Key not in self.objects:
+            raise self._missing()
+        data = self.objects[Key]
+        return {
+            "ContentLength": len(data),
+            "ChecksumSHA256": _sha256_b64(data),
+            "ETag": _etag(data),
+        }
 
-def _pinned_objects(years=(1944,)):
-    cur = {"version": "3.35-test", "years": list(years)}
-    return {
+
+def manifest_for(version, objects, with_checksum=True):
+    """MANIFEST.json bytes for the pinned ``objects`` of ``version`` (as scripts/pin_ghcnd.py)."""
+    prefix = f"{g.PIN_PREFIX}/{version}/"
+    entries = []
+    for key, data in sorted(objects.items()):
+        if key.startswith(prefix) and not key.endswith("MANIFEST.json"):
+            entry = {"key": key, "bytes": len(data), "etag": _etag(data)}
+            if with_checksum:
+                entry["checksum_sha256"] = _sha256_b64(data)
+            entries.append(entry)
+    return json.dumps({"version": version, "objects": entries}).encode()
+
+
+def _pinned_objects(years=(1944,), version="3.35-test", manifest=True):
+    """A pinned copy (with a verifiable MANIFEST.json unless ``manifest`` is False)."""
+    cur = {"version": version, "years": list(years)}
+    objects = {
         f"{g.PIN_PREFIX}/CURRENT.json": json.dumps(cur).encode(),
-        f"{g.PIN_PREFIX}/3.35-test/ghcnd-stations.txt": STATIONS_TXT.encode(),
-        g.year_key("3.35-test", 1944): _csv_gz(ROWS),
+        f"{g.PIN_PREFIX}/{version}/ghcnd-stations.txt": STATIONS_TXT.encode(),
+        g.year_key(version, 1944): _csv_gz(ROWS),
     }
+    if manifest:
+        objects[f"{g.PIN_PREFIX}/{version}/MANIFEST.json"] = manifest_for(
+            version, objects
+        )
+    return objects
 
 
 def test_parse_stations_skips_malformed():
@@ -108,11 +157,26 @@ def test_observed_uses_closest_station_per_element_with_units():
     assert obs["source_url"].endswith("/1944.csv.gz")
     assert "temperature_low_c" not in obs  # the flagged value never reached it
     assert obs["raw_elements"]["TMAX"] == -25  # as GHCN-Daily states it (tenths)
+    # the nearest element's station is local at 500 km; PRCP's (>100 km) is far at a 50 km cap
+    assert obs["far_station"] is False
+    far = g.build_observed(
+        rows["19441216"], stations, *BASTOGNE, "1944-12-16", "v1", 50.0
+    )
+    assert far["far_station"] is True
+    assert far["element_stations"]["PRCP"]["far_station"] is True
+    assert far["element_stations"]["TMAX"]["far_station"] is False
+    # recorded as the weather record's provider item, which validates against the schema
+    from src.enrichment import weather_observations as wo
+
+    want = wo.Want(Path("w.json"), *BASTOGNE, "1944-12-16", None, frozenset())
+    item = wo._ghcnd_item(far, want, "v1")
+    assert item["far_station"] is True and item["station"]["id"] == "NEAR0000001"
+    assert item["values"]["temperature_high_c"] == -2.5 and item["raw"]["TMAX"] == -25
     jsonschema.validate(
-        {"noaa_observed": obs},
+        {"observations": [item]},
         {
             "type": "object",
-            "properties": {"noaa_observed": SCHEMA["properties"]["noaa_observed"]},
+            "properties": {"observations": SCHEMA["properties"]["observations"]},
         },
     )
 
@@ -142,103 +206,149 @@ def test_pin_load_absent_corrupt_and_present(monkeypatch):
     assert pin and pin.version == "3.35-test" and pin.years == {1944}
 
 
-def _weather_file(tmp_path, name, date, lat, lon, observed=None):
+def _weather_file(tmp_path, name, date, lat, lon, observations=None):
+    from tests.weather_fixtures import weather_record
+
     d = tmp_path / "weather"
     d.mkdir(exist_ok=True)
-    rec = {"date": date, "location": {"latitude": lat, "longitude": lon}}
-    if observed:
-        rec["noaa_observed"] = observed
+    rec = weather_record(
+        date=date,
+        location={
+            "place_name": "x",
+            "PlaceID": None,
+            "latitude": lat,
+            "longitude": lon,
+        },
+    )
+    if observations:
+        rec["observations"] = observations
     f = d / name
     f.write_text(json.dumps(rec))
     return f
 
 
-@pytest.fixture
-def stamped(monkeypatch):
-    out = {}
-
-    def fake_write(f, before, after, scope):
-        out[f.name] = after["noaa_observed"]
-        return True
-
-    import src.utils.record_delta as rd
-
-    monkeypatch.setattr(rd, "persist_delta", fake_write)
-    monkeypatch.setattr(
-        "src.utils.entity_records.load_record",
-        lambda f, *_a, **_k: json.loads(f.read_text()),
-    )
-    return out
+def _have(provider, version):
+    return {
+        "provider": provider,
+        "version": version,
+        "status": "ok",
+        "date": "1944-12-16",
+        "fetched_at": "2026-12-16T00:00:00+00:00",
+        "query": {},
+    }
 
 
-def test_enrich_pinned_stamps_redoes_api_and_skips_unpinned(tmp_path, stamped):
+def _run(tmp_path, pin, max_items=0):
+    from src.enrichment import weather_observations as wo
+
+    wanted, _skips, _ = wo.select_wanted(tmp_path / "weather", max_items)
+    out: dict = {}
+    return wo.run_ghcnd(wanted, pin, out), out
+
+
+def test_run_ghcnd_records_each_answer_skips_done_and_unpinned(tmp_path):
     _weather_file(tmp_path, "a.json", "1944-12-16", *BASTOGNE)
-    _weather_file(
-        tmp_path, "b.json", "1944-12-16", *BASTOGNE, observed={"source": "noaa_cdo"}
-    )
     _weather_file(
         tmp_path,
         "c.json",
         "1944-12-16",
         *BASTOGNE,
-        observed={"source": "noaa_ghcnd_pinned", "ghcnd_version": "3.35-test"},
+        observations=[_have("ghcnd_pinned", "3.35-test")],
     )
     _weather_file(tmp_path, "d.json", "1943-01-01", *BASTOGNE)  # year not pinned
     _weather_file(tmp_path, "e.json", "1944-12-18", *BASTOGNE)  # no rows that day
     pin = g.PinnedCopy.load(FakeS3(_pinned_objects()), "b")
-    enriched, no_data = g.enrich_weather_pinned(tmp_path / "weather", pin, 0)
-    assert (enriched, no_data) == (2, 1)
-    assert set(stamped) == {"a.json", "b.json"}
+    counts, out = _run(tmp_path, pin)
+    assert counts == {"ok": 1, "no_data": 1, "year_not_pinned": 1, "skipped_done": 1}
+    by = {p.name: items[0] for p, items in out.items()}
+    assert by["a.json"]["status"] == "ok" and by["a.json"]["version"] == "3.35-test"
+    # the day nobody recorded is RECORDED as an answer (so it is not asked again), with why
+    assert (
+        by["e.json"]["status"] == "no_data"
+        and "no pinned station" in by["e.json"]["reason"]
+    )
 
 
-def test_unreadable_year_alerts_and_continues(tmp_path, stamped, monkeypatch):
+def test_an_older_pinned_version_is_asked_again_and_both_are_kept(tmp_path):
+    _weather_file(
+        tmp_path,
+        "old.json",
+        "1944-12-16",
+        *BASTOGNE,
+        observations=[_have("ghcnd_pinned", "older")],
+    )
+    pin = g.PinnedCopy.load(FakeS3(_pinned_objects()), "b")
+    counts, out = _run(tmp_path, pin)
+    assert counts["ok"] == 1 and counts["skipped_done"] == 0
+    from src.enrichment import weather_observations as wo
+
+    assert wo._write(
+        tmp_path / "weather" / "old.json", out[tmp_path / "weather" / "old.json"]
+    )
+    versions = [
+        i["version"]
+        for i in json.loads((tmp_path / "weather" / "old.json").read_text())[
+            "observations"
+        ]
+    ]
+    assert versions == ["older", "3.35-test"]  # never replaced, never merged
+
+
+def test_unreadable_year_alerts_and_continues(tmp_path, monkeypatch):
     warned = []
-    monkeypatch.setattr(g, "observe_warn", lambda *a, **k: warned.append(a[1]))
+    import src.enrichment.weather_observations as wo
+
+    monkeypatch.setattr(wo, "observe_warn", lambda *a, **k: warned.append(a[1]))
     objs = _pinned_objects(years=(1944, 1945))  # 1945 listed but missing
     _weather_file(tmp_path, "a.json", "1944-12-16", *BASTOGNE)
     _weather_file(tmp_path, "z.json", "1945-01-02", *BASTOGNE)
     pin = g.PinnedCopy.load(FakeS3(objs), "b")
-    assert g.enrich_weather_pinned(tmp_path / "weather", pin, 0)[0] == 1
+    counts, _out = _run(tmp_path, pin)
+    assert counts["ok"] == 1
     assert warned == ["year_unreadable"]
 
 
-def test_observed_without_pin_or_key_skips(tmp_path, monkeypatch):
-    monkeypatch.setattr(g, "_bucket_client", lambda: (None, ""))
-    seen = []
-    monkeypatch.setattr(g, "observe", lambda *a, **k: seen.append(a[:2]))
-    assert g.enrich_weather_observed(tmp_path, "", 0) == 0
-    assert seen == [("phase3", "noaa_skipped")]
+def test_no_pin_warns_once_with_the_action_and_the_other_providers_still_run(
+    tmp_path, monkeypatch
+):
+    import src.enrichment.weather_observations as wo
+    from src.utils import observe as ob
 
-
-def test_observed_with_key_and_no_pin_warns_then_uses_api(tmp_path, monkeypatch):
-    monkeypatch.setattr(g, "_bucket_client", lambda: (FakeS3({}), "b"))
+    _weather_file(tmp_path, "a.json", "1944-12-16", *BASTOGNE)
+    monkeypatch.setattr(
+        "src.utils.aws_clients.s3_and_bucket", lambda: (FakeS3({}), "b")
+    )
     warned = []
-    monkeypatch.setattr(g, "observe_warn", lambda *a, **k: warned.append(a[1]))
-    calls = []
-    import src.enrichment.noaa_weather as nw
-
-    def fake_api(d, t, n, skip_years=frozenset()):
-        calls.append(skip_years)
-        return 4
-
-    monkeypatch.setattr(nw, "enrich_weather_with_noaa", fake_api)
-    assert g.enrich_weather_observed(tmp_path, "tok", 0) == 4
-    assert warned == ["not_pinned"] and calls == [frozenset()]
-
-
-def test_pinned_years_are_skipped_by_the_api_pass(tmp_path, monkeypatch):
-    monkeypatch.setattr(g, "_bucket_client", lambda: (FakeS3(_pinned_objects()), "b"))
-    monkeypatch.setattr(g, "enrich_weather_pinned", lambda *a: (3, 0))
-    import src.enrichment.noaa_weather as nw
-
+    monkeypatch.setattr(
+        ob, "observe_warn", lambda scope, event, **k: warned.append((event, k["note"]))
+    )
+    ob._counts.clear()
     seen = {}
     monkeypatch.setattr(
-        nw,
-        "enrich_weather_with_noaa",
-        lambda d, t, n, skip_years=frozenset(): seen.update(skip=skip_years, n=n) or 1,
+        wo,
+        "run_open_meteo",
+        lambda wanted, out: seen.setdefault("om", len(wanted)) and {},
     )
-    assert g.enrich_weather_observed(tmp_path, "tok", 5) == 4
-    assert seen == {"skip": frozenset({"1944"}), "n": 2}
+    for _ in range(2):  # a second pass in the same run: still ONE warning
+        wo.enrich_weather_observations(tmp_path / "weather", "", 0, True)
+    not_pinned = [w for w in warned if w[0] == "not_pinned"]
+    assert len(not_pinned) == 1 and "pin_ghcnd.py --apply" in not_pinned[0][1]
+    assert seen == {"om": 1}  # Open-Meteo ran although the pin is missing
+
+
+def test_no_bucket_says_to_set_it(tmp_path, monkeypatch):
+    import src.enrichment.weather_observations as wo
+    from src.utils import observe as ob
+
+    _weather_file(tmp_path, "a.json", "1944-12-16", *BASTOGNE)
+    monkeypatch.setattr("src.utils.aws_clients.s3_and_bucket", lambda: (None, ""))
+    warned = []
+    monkeypatch.setattr(
+        ob, "observe_warn", lambda scope, event, **k: warned.append((event, k["note"]))
+    )
+    ob._counts.clear()
+    wo.enrich_weather_observations(tmp_path / "weather", "", 0, False)
+    assert [w for w in warned if w[0] == "not_pinned" and "S3_BUCKET" in w[1]]
 
 
 def test_pin_script_plan_and_years():
@@ -271,10 +381,19 @@ def test_pin_script_dry_run_copies_nothing(monkeypatch, capsys):
                 raise _no_such_key()
             return {"Body": _Body(b"3.35-x\n")}
 
-        def copy(self, *a, **k):
+        def copy(self, src, bucket, key, **k):
             calls.append("copy")
+            self.have.add(key)
+
+        have: set = set()
 
         def head_object(self, **k):
+            if k["Key"].endswith("MANIFEST.json") or (
+                k["Key"].startswith("reference/")
+                and k["Key"] not in self.have
+                and "ChecksumMode" not in k
+            ):
+                raise _no_such_key()
             return {"ContentLength": 7}
 
         def put_object(self, **k):
@@ -287,6 +406,86 @@ def test_pin_script_dry_run_copies_nothing(monkeypatch, capsys):
     assert calls == []
     assert p.main(["--years", "1944", "--apply"]) == 0
     assert calls.count("copy") == 4 and calls[-2:] == ["put", "put"]
+
+
+def test_pin_copies_only_absent_data_objects_unless_forced():
+    import scripts.pin_ghcnd as p
+
+    class S3:
+        def __init__(self, have):
+            self.have, self.copied = set(have), []
+
+        def head_object(self, **k):
+            if k["Key"] not in self.have and "ChecksumMode" not in k:
+                raise _no_such_key()
+            return {"ContentLength": 7, "ETag": "e"}
+
+        def copy(self, src, bucket, key, **k):
+            self.copied.append(key)
+
+    kept = S3({"dst"})  # a concurrent pin already wrote it
+    entry = p.copy_one(kept, "bkt", "src", "dst", None, False)
+    assert kept.copied == [] and entry["key"] == "dst" and entry["bytes"] == 7
+    fresh = S3(set())
+    p.copy_one(fresh, "bkt", "src", "dst", None, False)
+    assert fresh.copied == ["dst"]
+    forced = S3({"dst"})
+    p.copy_one(forced, "bkt", "src", "dst", None, True)
+    assert forced.copied == ["dst"]
+
+
+def test_an_already_pinned_version_is_refused_before_any_data_object_is_copied(
+    monkeypatch,
+):
+    import boto3
+
+    import scripts.pin_ghcnd as p
+
+    monkeypatch.setenv("S3_BUCKET", "bkt")
+    calls = []
+
+    class C:
+        def get_object(self, **k):
+            if k["Key"].endswith("CURRENT.json"):
+                raise _no_such_key()
+            return {"Body": _Body(b"3.35-x\n")}
+
+        def head_object(self, **k):
+            return {"ContentLength": 7}  # everything exists, MANIFEST.json included
+
+        def copy(self, *a, **k):
+            calls.append("copy")
+
+        def put_object(self, **k):
+            calls.append("put")
+
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: C())
+    assert p.main(["--years", "1944", "--apply"]) == 4
+    assert calls == []
+
+
+PROSE = (
+    "The current version of GHCN Daily is 3.35-upd-2026121518 (i.e, an update that started at "
+    "2026121518 [yyyymmddhh] UTC; ...), created by appending recently available data updates to "
+    "the last fully reprocessed version: 3.35-por-2026120423."
+)
+
+
+def test_read_version_takes_the_first_token_of_noaas_prose_and_the_old_bare_form():
+    import scripts.pin_ghcnd as p
+
+    class C:
+        def __init__(self, body):
+            self.body = body
+
+        def get_object(self, **k):
+            return {"Body": _Body(self.body)}
+
+    assert p.read_version(C(PROSE.encode())) == "3.35-upd-2026121518"
+    assert p.read_version(C(b"3.35-upd-2026112718\n")) == "3.35-upd-2026112718"
+    assert p.read_version(C(b"v1")) == "v1"  # the old bare form: any valid version
+    with pytest.raises(ValueError, match="unusable GHCND version"):
+        p.read_version(C(b"No version here, sorry."))
 
 
 def test_read_version_rejects_path_tricks():
@@ -327,41 +526,25 @@ def test_pin_rejects_unsafe_version_and_years():
     assert g.PinnedCopy.load(wild, "b") is None
 
 
-def test_older_pinned_version_is_redone_but_current_is_not(tmp_path, stamped):
-    _weather_file(
-        tmp_path,
-        "old.json",
-        "1944-12-16",
-        *BASTOGNE,
-        observed={"source": "noaa_ghcnd_pinned", "ghcnd_version": "older"},
-    )
-    _weather_file(
-        tmp_path,
-        "cur.json",
-        "1944-12-16",
-        *BASTOGNE,
-        observed={"source": "noaa_ghcnd_pinned", "ghcnd_version": "3.35-test"},
-    )
-    pin = g.PinnedCopy.load(FakeS3(_pinned_objects()), "b")
-    assert g.enrich_weather_pinned(tmp_path / "weather", pin, 0) == (1, 0)
-    assert set(stamped) == {"old.json"}
-
-
-def test_max_items_caps_the_pinned_pass(tmp_path, stamped):
+def test_max_items_caps_the_records_asked(tmp_path):
     for n in "abc":
         _weather_file(tmp_path, f"{n}.json", "1944-12-16", *BASTOGNE)
     pin = g.PinnedCopy.load(FakeS3(_pinned_objects()), "b")
-    assert g.enrich_weather_pinned(tmp_path / "weather", pin, 2)[0] == 2
+    counts, _out = _run(tmp_path, pin, max_items=2)
+    assert counts["ok"] == 2
 
 
-def test_stations_table_unreadable_alerts_once(tmp_path, stamped, monkeypatch):
+def test_stations_table_unreadable_alerts_once(tmp_path, monkeypatch):
+    import src.enrichment.weather_observations as wo
+
     warned = []
-    monkeypatch.setattr(g, "observe_warn", lambda *a, **k: warned.append(a[1]))
+    monkeypatch.setattr(wo, "observe_warn", lambda *a, **k: warned.append(a[1]))
     objs = _pinned_objects()
     del objs[f"{g.PIN_PREFIX}/3.35-test/ghcnd-stations.txt"]
     _weather_file(tmp_path, "a.json", "1944-12-16", *BASTOGNE)
     pin = g.PinnedCopy.load(FakeS3(objs), "b")
-    assert g.enrich_weather_pinned(tmp_path / "weather", pin, 0) == (0, 0)
+    counts, out = _run(tmp_path, pin)
+    assert counts["ok"] == 0 and out == {}
     assert warned == ["stations_unreadable"]
 
 
@@ -424,3 +607,163 @@ def test_streaming_reader_handles_small_chunks():
     raw = _csv_gz(ROWS)
     rows = g.read_year_rows(io.BufferedReader(g._Raw(Small(raw))), {"19441216"})
     assert "TMAX" in rows["19441216"]
+
+
+# ---- the pin's integrity fails closed -----------------------------------------------------------
+
+
+def _errors(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        g, "observe_error", lambda s, e, **k: seen.append((e, k["note"]))
+    )
+    return seen
+
+
+def _used(objs, version="3.35-test"):
+    """(stations read, errors) for a pin over ``objs``."""
+    pin = g.PinnedCopy.load(FakeS3(objs), "b")
+    try:
+        return len(pin.stations), None
+    except g.PinVerifyError as exc:
+        return None, exc
+
+
+def test_a_pin_without_a_manifest_checksum_is_refused(monkeypatch):
+    seen = _errors(monkeypatch)
+    no_manifest = _pinned_objects(manifest=False)
+    stations, err = _used(no_manifest)
+    assert stations is None and err is not None
+    assert (
+        seen[0][0] == "pin_unverified_refused" and "pin_ghcnd.py --apply" in seen[0][1]
+    )
+    objs = _pinned_objects()
+    key = f"{g.PIN_PREFIX}/3.35-test/MANIFEST.json"
+    objs[key] = manifest_for("3.35-test", objs, with_checksum=False)  # etag only
+    assert _used(objs)[0] is None
+
+
+def test_the_legacy_path_needs_the_flag_and_a_version_from_before_the_cutoff(
+    monkeypatch,
+):
+    seen = _errors(monkeypatch)
+    old = "3.35-upd-2026120104"
+    objs = _pinned_objects(version=old, manifest=False)
+    assert _used(objs)[0] is None  # no flag: refused
+    monkeypatch.setattr(g, "_weather_setting", lambda name: True)
+    assert _used(objs)[0] == 2  # explicit opt-in: a pre-checksum pin is used
+    newer = "3.36-upd-2027010104"
+    assert _used(_pinned_objects(version=newer, manifest=False))[0] is None
+    assert _used(_pinned_objects(manifest=False))[0] is None  # no date in "3.35-test"
+    assert [e for e, _ in seen].count("pin_unverified_refused") == 3
+
+
+def test_a_flag_that_is_not_true_does_not_open_the_legacy_path(monkeypatch):
+    monkeypatch.setattr(g, "_weather_setting", lambda name: "yes")
+    assert g.allow_unverified_pin() is False
+    monkeypatch.setattr(g, "_weather_setting", lambda name: None)
+    assert g.allow_unverified_pin() is False
+    assert g.version_date("3.35-upd-2026121518") == "2026-12-15"
+    assert g.version_date("3.35-test") is None
+
+
+def test_a_manifest_with_only_the_checksum_pins_the_read_to_the_etag(monkeypatch):
+    objs = _pinned_objects()
+    prefix = f"{g.PIN_PREFIX}/3.35-test/"
+    entries = [
+        {"key": k, "bytes": len(v), "checksum_sha256": _sha256_b64(v)}
+        for k, v in objs.items()
+        if k.startswith(prefix)
+    ]
+    objs[prefix + "MANIFEST.json"] = json.dumps({"objects": entries}).encode()
+    fake = FakeS3(objs)
+    pin = g.PinnedCopy.load(fake, "b")
+    assert len(pin.stations) == 2
+    key = prefix + "ghcnd-stations.txt"
+    assert pin._etags[key] == _etag(objs[key])  # the ETag seen at verification
+    seen = _errors(monkeypatch)
+    objs[key] = b"swapped after verification"  # the read is refused (412), not used
+    pin._stations = None
+    with pytest.raises(g.PinVerifyError):
+        pin.stations
+    assert seen[-1][0] == "pin_mismatch"
+
+
+def test_a_checksum_that_differs_is_refused(monkeypatch):
+    seen = _errors(monkeypatch)
+    objs = _pinned_objects()
+    key = f"{g.PIN_PREFIX}/3.35-test/ghcnd-stations.txt"
+    objs[key] = b"tampered"
+    assert _used(objs)[0] is None and seen[0][0] == "pin_mismatch"
+
+
+# ---- the pin script never overwrites a pinned version, and watches its source ----------------------
+
+
+class _PinClient:
+    """One client for the public bucket and ours (as in the tests above)."""
+
+    def __init__(self, pinned=False, drift=False):
+        self.pinned, self.drift, self.calls, self.puts, self.heads = (
+            pinned,
+            drift,
+            [],
+            [],
+            0,
+        )
+
+    def get_object(self, **k):
+        if k["Key"].endswith("CURRENT.json"):
+            raise _no_such_key()
+        return {"Body": _Body(b"3.35-x\n")}
+
+    def head_object(self, **k):
+        if k["Key"].endswith("MANIFEST.json"):
+            if self.pinned:
+                return {"ContentLength": 1}
+            raise _no_such_key()
+        if k["Bucket"] == "noaa-ghcn-pds":
+            self.heads += 1
+            etag = '"b"' if self.drift and self.heads % 2 == 0 else '"a"'
+            return {"ETag": etag, "ContentLength": 7}
+        return {"ContentLength": 7, "ETag": '"c"', "ChecksumSHA256": "x"}
+
+    def copy(self, *a, **k):
+        self.calls.append("copy")
+
+    def put_object(self, **k):
+        self.puts.append(k)
+
+
+def _pin(monkeypatch, client, argv):
+    import boto3
+    import scripts.pin_ghcnd as p
+
+    monkeypatch.setenv("S3_BUCKET", "bkt")
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: client)
+    return p.main(argv)
+
+
+def test_an_already_pinned_version_is_not_overwritten_without_force(monkeypatch):
+    c = _PinClient(pinned=True)
+    assert _pin(monkeypatch, c, ["--years", "1944", "--apply"]) == 4
+    assert c.calls == [] and c.puts == []
+    assert _pin(monkeypatch, c, ["--years", "1944", "--apply", "--force"]) == 0
+    manifest = [x for x in c.puts if x["Key"].endswith("MANIFEST.json")][0]
+    assert "IfNoneMatch" not in manifest  # --force overwrites on purpose
+
+
+def test_a_new_manifest_is_written_only_if_none_exists(monkeypatch):
+    c = _PinClient()
+    assert _pin(monkeypatch, c, ["--years", "1944", "--apply"]) == 0
+    manifest = [x for x in c.puts if x["Key"].endswith("MANIFEST.json")][0]
+    assert manifest["IfNoneMatch"] == "*"
+    current = [x for x in c.puts if x["Key"].endswith("CURRENT.json")][0]
+    assert "IfNoneMatch" not in current  # CURRENT.json moves on purpose
+    assert json.loads(manifest["Body"])["objects"][0]["source_etag"] == '"a"'
+
+
+def test_a_source_that_changes_during_the_copy_aborts_the_pin(monkeypatch):
+    c = _PinClient(drift=True)
+    assert _pin(monkeypatch, c, ["--years", "1944", "--apply"]) == 1
+    assert c.puts == []  # nothing activated

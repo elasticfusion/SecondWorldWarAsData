@@ -1,25 +1,26 @@
 """NOAA CDO API integration for weather enrichment.
 
-Fetches observed weather data from NOAA's Climate Data Online (CDO) API
-to supplement/validate Open-Meteo modeled data.
+Fetches observed weather data from NOAA's Climate Data Online (CDO) API. It is one of the providers
+whose answer ``src/enrichment/weather_observations`` records on a weather record, next to the
+pinned GHCN-Daily copy and the Open-Meteo archive (never merged with them).
 
-API limits: 5 requests/second, 10,000 requests/day.
+API limits: 5 requests/second, 10,000 requests/day. The step counts its calls per run
+(``calls_this_run``) and stops before ``max_calls_per_run()`` (config ``weather.noaa_max_calls_per_run``,
+default ``DEFAULT_MAX_CALLS_PER_RUN``), so one run never uses the whole day's quota.
 """
 
 import json
 import logging
+import math
 import time
 import threading
-from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlencode
 
-from src.utils.observe import (
-    observe,
-    observe_anomaly,
-    observe_error,
-    observe_warn_counted,
-)
-from src.utils.record_delta import persist_delta, snapshot
+from src.utils.observe import observe_error, observe_warn_counted
+
+# longest pause a NOAA 429 Retry-After may impose on the step (longer: wait this, then the breaker)
+MAX_429_WAIT = 120
 
 logger = logging.getLogger(__name__)
 
@@ -72,14 +73,77 @@ _ANSWER_STATUSES = (
 _breaker_lock = threading.Lock()
 _fail_streak = 0
 _halted: Optional[str] = None  # why NOAA calls stopped for this run (None: running)
+_transient_total = (
+    0  # transient failures this process (a caller tells a miss from an outage)
+)
+_bad_requests = (
+    0  # HTTP 400 answers this process (a permanent "no", not a station miss)
+)
+_cap = 5_000  # the run's cap, set by reset_run_state
+_calls = (
+    0  # requests made since reset_run_state (the daily quota is per day, ours per run)
+)
+DAILY_QUOTA = 10_000  # NOAA CDO: requests per day per token
+DEFAULT_MAX_CALLS_PER_RUN = (
+    5_000  # half the day's quota: another run the same day still works
+)
+CALLS_PER_RECORD = 3  # two station searches and one data call
 
 
 def reset_run_state() -> None:
     """Start of a run: NOAA calls allowed again, failure streak cleared."""
-    global _fail_streak, _halted
+    global _fail_streak, _halted, _calls, _cap
+    cap = max_calls_per_run()  # config read once per run, outside the lock
     with _breaker_lock:
         _fail_streak = 0
         _halted = None
+        _calls = 0
+        _cap = cap
+
+
+def transient_failures() -> int:
+    """How many transient failures (429 / 5xx / network) this process has seen: a lookup that
+    returned nothing while this grew was an outage, not an answer."""
+    return _transient_total
+
+
+def bad_requests() -> int:
+    """How many HTTP 400 answers this process has seen (the request itself was refused)."""
+    return _bad_requests
+
+
+def calls_this_run() -> int:
+    """NOAA requests made since :func:`reset_run_state`."""
+    return _calls
+
+
+def max_calls_per_run() -> int:
+    """The per-run call cap: config ``weather.noaa_max_calls_per_run`` (1..``DAILY_QUOTA``), else
+    ``DEFAULT_MAX_CALLS_PER_RUN``. A bad value alerts and the default applies."""
+    try:
+        from src.utils.config import load_config
+
+        raw = (load_config().get("weather") or {}).get("noaa_max_calls_per_run")
+    except Exception:  # noqa: BLE001 - the default cap still applies
+        raw = None
+    if raw is None:
+        return DEFAULT_MAX_CALLS_PER_RUN
+    if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= DAILY_QUOTA:
+        return raw
+    observe_warn_counted(
+        "noaa",
+        "bad_max_calls",
+        key=(str(raw),),
+        note=f"weather.noaa_max_calls_per_run must be a whole number from 1 to {DAILY_QUOTA}; "
+        f"using {DEFAULT_MAX_CALLS_PER_RUN}. Fix config.yaml",
+        value=str(raw)[:20],
+    )
+    return DEFAULT_MAX_CALLS_PER_RUN
+
+
+def quota_left(cap: Optional[int] = None) -> int:
+    """Calls still allowed this run under ``cap`` (default: the cap read at run start)."""
+    return (cap if cap is not None else _cap) - _calls
 
 
 def halted() -> Optional[str]:
@@ -89,8 +153,9 @@ def halted() -> Optional[str]:
 
 def _halt(reason: str, note: str, **fields: Any) -> None:
     """Stop the step for this run and alert once (first caller wins)."""
-    global _halted
+    global _halted, _transient_total
     with _breaker_lock:
+        _transient_total += 1  # an outage (a caller tells it from a miss)
         if _halted is not None:
             return
         _halted = reason
@@ -107,10 +172,11 @@ def _note_transient(reason: str, **fields: Any) -> None:
     """Count one transient failure; open the breaker at BREAKER_AFTER in a row."""
     from src.utils import service_outage
 
-    global _fail_streak
+    global _fail_streak, _transient_total
     service_outage.failed("noaa", "request", reason)
     with _breaker_lock:
         _fail_streak += 1
+        _transient_total += 1
         streak = _fail_streak
     if streak >= BREAKER_AFTER:
         _halt(
@@ -123,6 +189,57 @@ def _note_transient(reason: str, **fields: Any) -> None:
         )
 
 
+def _reserve_call() -> bool:
+    """Take one call from the run's quota; False (counted as transient) when the cap is spent."""
+    global _calls, _transient_total
+    with _breaker_lock:
+        if quota_left() <= 0:
+            _transient_total += 1  # not an answer: the caller records nothing
+            return False
+        _calls += 1
+        return True
+
+
+def _answer_body(resp: Any, endpoint: str):  # -> dict | TRANSIENT sentinel
+    """The JSON object of a 200 answer; anything else (maintenance page, too large, a list) is an
+    outage."""
+    from src.utils import service_outage
+    from src.utils.fetch_provenance import capped_json
+    from src.utils.search_cache import TRANSIENT
+
+    import requests
+
+    try:
+        body = capped_json(resp)
+    except (ValueError, requests.RequestException):
+        # a 200 maintenance / proxy page, too large, or the connection dropped while the streamed
+        # body was read (the body is read after recorded_fetch returns): an outage, re-asked later
+        _note_transient("bad_body", endpoint=endpoint)
+        return TRANSIENT
+    if not isinstance(body, dict):  # a list / string is not a CDO answer
+        _note_transient("bad_body", endpoint=endpoint)
+        return TRANSIENT
+    _note_success()
+    service_outage.ok("noaa")
+    return body
+
+
+def _note_bad_request(endpoint: str, status: int) -> None:
+    global _bad_requests
+    with _breaker_lock:
+        _bad_requests += 1
+    observe_warn_counted(
+        "noaa",
+        "bad_request",
+        key=(endpoint, "400"),
+        endpoint=endpoint,
+        http_status=status,
+        note="NOAA rejected our request as malformed (bad extent/date/station id); "
+        "it is a miss for that item, not an outage. Fix the parameters built for the "
+        "endpoint named",
+    )
+
+
 def _get(
     endpoint: str, token: str, params: Dict
 ):  # -> dict | None | TRANSIENT sentinel
@@ -133,18 +250,21 @@ def _get(
     400/404 are ANSWERS about our request / the station (None: a miss; the request is named in a
     counted warning for 400), never counted toward the breaker.
 
-    Module state (``_halted``, ``_fail_streak``) lives for the process: ``enrich_weather_with_noaa``
+    Module state (``_halted``, ``_fail_streak``) lives for the process: ``weather_observations.run_noaa``
     resets it at run start; any other caller of ``find_nearest_station`` / ``fetch_noaa_weather``
     must call :func:`reset_run_state` first, or a breaker opened earlier stays open.
     """
+    from src.utils.fetch_provenance import close_response
     from src.utils.search_cache import TRANSIENT
 
-    if _halted is not None:
-        return TRANSIENT
+    if _halted is not None or not _reserve_call():
+        return TRANSIENT  # halted, or the cap stopped the step (run_noaa says so once)
     _rate_limit()
     try:
         from src.utils.fetch_provenance import STRUCTURED, recorded_fetch
+        from src.utils.http_pool import single_attempt_session
 
+        # never follow a redirect: the token header would go with it to another host
         resp = recorded_fetch(
             "noaa",
             f"{BASE_URL}/{endpoint}",
@@ -153,23 +273,31 @@ def _get(
             params=params,
             headers={"token": token},
             timeout=30,
+            allow_redirects=False,
+            stream=True,
+            # one HTTP request per call: each is counted against the run's cap, a 429 reaches the
+            # branch below, and a 5xx is the breaker's to count (no hidden transport retries)
+            session=single_attempt_session(),
             result_summary_fn=lambda r: f"status={r.status_code} endpoint={endpoint}",
         )
     except Exception as e:
         _note_transient("fetch_error", endpoint=endpoint, err=str(e)[:80])
         return TRANSIENT
+    try:
+        return _answer_for_status(resp, endpoint)
+    finally:
+        close_response(
+            resp
+        )  # every status: a streamed body is never left holding its socket
+
+
+def _answer_for_status(resp: Any, endpoint: str):  # -> dict | None | TRANSIENT sentinel
+    """What a NOAA response means (see :func:`_get`)."""
+    from src.utils.search_cache import TRANSIENT
+
     status = resp.status_code
     if status == 200:
-        from src.utils import service_outage
-
-        try:
-            body = resp.json()
-        except ValueError:  # a 200 maintenance / proxy page: an outage, never an answer
-            _note_transient("bad_body", endpoint=endpoint)
-            return TRANSIENT
-        _note_success()
-        service_outage.ok("noaa")
-        return body
+        return _answer_body(resp, endpoint)
     if status in _AUTH_STATUSES:
         from src.utils import service_outage
 
@@ -182,22 +310,21 @@ def _get(
             http_status=status,
         )
         return TRANSIENT
+    if 300 <= status < 400:  # never followed (the token must not leave NOAA): an outage
+        _note_transient(f"redirect_{status}", endpoint=endpoint, http_status=status)
+        return TRANSIENT
     if status in _ANSWER_STATUSES:
         if status == 400:
-            observe_warn_counted(
-                "noaa",
-                "bad_request",
-                key=(endpoint, "400"),
-                endpoint=endpoint,
-                http_status=status,
-                note="NOAA rejected our request as malformed (bad extent/date/station id); "
-                "it is a miss for that item, not an outage. Fix the parameters built for the "
-                "endpoint named",
-            )
+            _note_bad_request(endpoint, status)
         return None
     if status == 429:
-        logger.warning("NOAA rate limit hit, pausing 60s")
-        time.sleep(60)
+        from src.utils.retry_after import retry_after_seconds
+
+        wait = min(
+            retry_after_seconds(getattr(resp, "headers", None), 60) or 60, MAX_429_WAIT
+        )
+        logger.warning("NOAA rate limit hit, pausing %ss", wait)
+        time.sleep(wait)
     _note_transient(f"http_{status}", endpoint=endpoint, http_status=status)
     return TRANSIENT
 
@@ -205,9 +332,10 @@ def _get(
 def _station_from_results(data: Optional[Dict]) -> Optional[Dict[str, Any]]:
     """Pick the first usable station from a CDO stations response, keeping its
     resolved provenance (code + human-readable name + coordinates)."""
-    if not data or not data.get("results"):
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
         return None
-    r = data["results"][0]
+    r = results[0]
     if not r.get("id"):
         return None
     return {
@@ -326,13 +454,14 @@ def fetch_noaa_weather(
 
     if data is TRANSIENT:
         return None  # NOAA outage/429 — don't negative-cache the station-date
-    if not data or not data.get("results"):
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not results:
         cache_result(
             "noaa_data", cache_key, None
         )  # genuine no-observations -> negative-cache
         return None
 
-    obs = _parse_noaa_observations(data["results"])
+    obs = _parse_noaa_observations(results)
     obs["station_id"] = station_id  # GHCND code, preserved
     obs["station_name"] = station_name  # resolved human-readable place
     obs["station_latitude"] = station_lat
@@ -343,8 +472,13 @@ def fetch_noaa_weather(
     dist = haversine_km_opt(place_lat, place_lon, station_lat, station_lon)
     obs["station_distance_km"] = round(dist, 1) if dist is not None else None
     obs["source"] = "noaa_cdo"
-    obs["source_url"] = (
-        f"https://www.ncei.noaa.gov/cdo-web/api/v2/data?datasetid=GHCND&stationid={station_id}&startdate={date}&enddate={date}"
+    obs["source_url"] = f"{BASE_URL}/data?" + urlencode(
+        {
+            "datasetid": DATASET,
+            "stationid": station_id,
+            "startdate": date,
+            "enddate": date,
+        }
     )
     obs["data_type"] = "observed"
 
@@ -352,149 +486,32 @@ def fetch_noaa_weather(
     return obs
 
 
+def number_or_none(value: Any) -> Optional[float]:
+    """A finite float, else None (a string, a bool, NaN or infinity is not a measurement)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _parse_noaa_observations(results) -> Dict[str, Any]:
     """Turn a NOAA CDO data 'results' list into the obs dict: named canonical fields for mapped
-    datatypes, plus ALL raw elements preserved under raw_elements. Extracted to keep
-    fetch_noaa_weather below the C gate."""
+    datatypes, plus ALL raw elements preserved under raw_elements. Each value is a number or None;
+    an item that is not an object is skipped. Extracted to keep fetch_noaa_weather below the C
+    gate."""
     obs: Dict[str, Any] = {}
     raw_elements: Dict[str, Any] = {}
     for r in results:
+        if not isinstance(r, dict):
+            continue
         dtype = r.get("datatype", "")
-        value = r.get("value")
+        value = number_or_none(r.get("value"))
         if dtype in DATATYPE_MAP:
             obs[DATATYPE_MAP[dtype]] = value  # named canonical field
-        if dtype:
+        if dtype and isinstance(dtype, str):
             raw_elements[dtype] = value  # absorb EVERY element (nothing dropped)
     obs["raw_elements"] = raw_elements
     return obs
-
-
-def _warn_zero_enriched(scanned: int, enriched: int) -> None:
-    """Anomaly: files scanned, none enriched despite API calls (unless the run was halted, which
-    has already alerted its own cause)."""
-    if not (scanned > 0 and enriched == 0 and _request_count > 0) or _halted:
-        return
-    observe_anomaly(
-        "weather",
-        "zero_enriched",
-        scanned=scanned,
-        enriched=0,
-        api_calls=_request_count,
-        note="no record was enriched despite NOAA API calls; the station lookup or "
-        "observation fetch is likely failing. Check the NOAA API and re-run weather",
-    )
-
-
-def enrich_weather_with_noaa(
-    weather_dir: Path,
-    token: str,
-    max_items: int = 0,
-    skip_years: frozenset = frozenset(),
-) -> int:
-    """Enrich weather files with NOAA observed data. Returns count enriched. Years in
-    ``skip_years`` (answered by the pinned GHCN-Daily copy) are left alone."""
-    if not token:
-        return 0
-
-    reset_run_state()
-    enriched = 0
-    scanned = 0
-    for f in sorted(weather_dir.glob("*.json")):
-        if f.name == "index.json":
-            continue
-        if max_items and enriched >= max_items:
-            break
-        if _halted is not None:
-            break  # auth failure / outage breaker: no more calls this run (alerted once)
-        scanned += 1
-        if _enrich_weather_file(f, token, skip_years):
-            enriched += 1
-
-    logger.info(
-        "NOAA weather enrichment: %d files enriched (API calls: %d)",
-        enriched,
-        _request_count,
-    )
-    # Q2 coverage observability: machine-parseable rollup + anomaly. Weather is heavily gated
-    # (skips already-noaa / zero-coords / pre-1940), so enriched < scanned is NORMAL; the anomaly
-    # fires only when files were scanned but zero enriched AND the API was exercised (a sign the
-    # NOAA endpoint/station lookup is failing rather than every file being legitimately skipped).
-    observe(
-        "weather",
-        "summary",
-        status="ok",
-        scanned=scanned,
-        enriched=enriched,
-        api_calls=_request_count,
-    )
-    _warn_zero_enriched(scanned, enriched)
-    return enriched
-
-
-def _place_and_date(data):
-    """(lat, lon, date) when the record has a real location and a usable date, else None."""
-    loc = data.get("location", {})
-    lat = loc.get("latitude", 0.0)
-    lon = loc.get("longitude", 0.0)
-    # A missing OR 0.0 coordinate on EITHER axis is an un-geocoded placeholder, not a real
-    # location. ETO places are never at the equator/prime-meridian, so treat a lone 0.0 (e.g. a
-    # missing `latitude` key defaulting to 0.0 paired with a real longitude) as un-geocoded —
-    # otherwise NOAA is queried at a bogus (0.0, lon) point and returns a spurious station.
-    if not lat or not lon:
-        return None
-    # Weather files store the date under "date" (not "date_start"); tolerate legacy.
-    date = data.get("date") or data.get("date_start") or ""
-    if not date or date < "1940-01-01":
-        return None
-    return lat, lon, date
-
-
-def _load_enrichable_weather(f, redo=None):
-    """Load + gate a weather file. Returns (data, lat, lon, date) or None when it must be skipped.
-
-    Mirrors the original skip conditions exactly: parse-fail, already-noaa, zero-coords,
-    pre-1940/missing date -> skip (None)."""
-    from src.utils.entity_records import load_record
-
-    data = load_record(
-        f, "noaa_weather"
-    )  # corrupt: alerted, the book is held at the end
-    if data is None:
-        return None
-    have = data.get("noaa_observed")
-    # Already has NOAA data. ``redo(have)`` lets the pinned copy (D25-N) replace an earlier one.
-    if have and not (redo and redo(have)):
-        return None
-    placed = _place_and_date(data)
-    if placed is None:
-        return None
-    lat, lon, date = placed
-    return data, lat, lon, date
-
-
-def _enrich_weather_file(f, token, skip_years: frozenset = frozenset()) -> bool:
-    """Enrich one weather file with NOAA observed data. Returns True iff it was enriched; all skip
-    conditions (parse-fail, already-noaa, zero-coords, pre-1940/missing date, no station, no obs)
-    return False."""
-    loaded = _load_enrichable_weather(f)
-    if loaded is None:
-        return False
-    data, lat, lon, date = loaded
-    before = snapshot(data)
-    if date[:4] in skip_years:
-        return False  # the pinned copy owns this year
-    station = find_nearest_station(lat, lon, date, token)
-    if not station:
-        return False
-    obs = fetch_noaa_weather(station, date, token, place_lat=lat, place_lon=lon)
-    if not obs:
-        return False
-    data["noaa_observed"] = obs
-    # Only noaa_observed goes onto the record as it is now, under the file lock (the station and
-    # observation lookups took seconds; a whole-record write would undo a concurrent writer's
-    # update). The guard validates against the schema resolved from the file PATH
-    # (output/weather/); a refusal is alerted by the writer and the file counts as not enriched.
-    if not persist_delta(f, before, data, "noaa_weather"):
-        return False
-    logger.info("  NOAA enriched: %s (%s)", f.name, station.get("id"))
-    return True

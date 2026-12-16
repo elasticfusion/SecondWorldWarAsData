@@ -358,6 +358,7 @@ def recorded_fetch(
     session: Optional[requests.Session] = None,
     result_summary_fn=None,
     internal: bool = False,
+    allow_redirects: bool = True,
     **kwargs: Any,
 ) -> requests.Response:
     """Perform an external fetch through the single choke point, recording a fetch-provenance
@@ -378,6 +379,10 @@ def recorded_fetch(
     sidecar at localhost:7001, or the OpenSERP task's private IP), taken from the task's config or
     environment, never from fetched content. Such a host passes the gate; the cloud metadata and
     every other link-local address never do (``internal_endpoint_ok``).
+
+    ``allow_redirects=False``: a 3xx is returned, never followed. A call that carries a credential
+    in a header (the NOAA token) must use it: ``requests`` strips only ``Authorization`` when a
+    redirect leaves the host, so a custom token header would follow the redirect.
     """
     if session is None:
         from src.utils.http_pool import get_session
@@ -390,7 +395,10 @@ def recorded_fetch(
     # as a GATE (its normalized form is discarded — the real request keeps its query params).
     from src.utils.url_hygiene import clean_url
 
-    if not internal_endpoint_ok(endpoint) if internal else clean_url(endpoint) is None:
+    safe = (
+        internal_endpoint_ok(endpoint) if internal else clean_url(endpoint) is not None
+    )
+    if not safe:
         record_fetch_event(
             provider=provider,
             endpoint=endpoint,
@@ -405,11 +413,10 @@ def recorded_fetch(
         raise ValueError(f"recorded_fetch refused unsafe endpoint host: {endpoint}")
 
     if (
-        internal
+        internal or not allow_redirects
     ):  # our own service never redirects: a redirect must not leave the gate behind
         kwargs["allow_redirects"] = False
     start = time.monotonic()
-    resp: Optional[requests.Response] = None
     try:
         resp = session.request(method, endpoint, params=params, **kwargs)
     except (
@@ -429,13 +436,6 @@ def recorded_fetch(
         raise
 
     status = getattr(resp, "status_code", None)
-    outcome = HIT if (status is not None and 200 <= status < 300) else MISS
-    summary = None
-    if result_summary_fn is not None:
-        try:
-            summary = result_summary_fn(resp)
-        except Exception:  # noqa: BLE001 - summary is best-effort
-            summary = None
     record_fetch_event(
         provider=provider,
         endpoint=endpoint,
@@ -443,8 +443,71 @@ def recorded_fetch(
         http_method=method,
         request_params=params,
         http_status=status,
-        outcome=outcome,
-        result_summary=summary,
+        outcome=HIT if (status is not None and 200 <= status < 300) else MISS,
+        result_summary=_summary_of(result_summary_fn, resp),
         latency_ms=int((time.monotonic() - start) * 1000),
     )
     return resp
+
+
+def _summary_of(fn: Any, resp: Any) -> Optional[str]:
+    """The best-effort result summary (None when there is no ``fn`` or it fails)."""
+    if fn is None:
+        return None
+    try:
+        return fn(resp)
+    except Exception:  # noqa: BLE001 - summary is best-effort
+        return None
+
+
+#: Largest provider JSON body read (a daily weather answer is a few KB).
+MAX_JSON_BYTES = 2 * 1024 * 1024
+
+
+def _declared_too_large(resp: Any, max_bytes: int) -> bool:
+    """True when ``resp`` declares a Content-Length over ``max_bytes`` (an absent or unparsable
+    header declares nothing: the read is capped anyway)."""
+    declared = (getattr(resp, "headers", None) or {}).get("Content-Length")
+    try:
+        return declared is not None and int(declared) > max_bytes
+    except (TypeError, ValueError):
+        return False
+
+
+def capped_json(resp: Any, max_bytes: int = MAX_JSON_BYTES) -> Any:
+    """The JSON body of ``resp``, refusing one larger than ``max_bytes`` (declared by
+    Content-Length, or counted while reading via ``url_hygiene.stream_capped``, which also bounds
+    the read time: call ``recorded_fetch(..., stream=True)`` so an oversized body is never loaded).
+    Raises ``ValueError`` (too large / too slow / not JSON): callers treat it as an outage, never
+    as an answer. The response is always closed. A response object with no ``iter_content`` (a
+    test double) is read with ``.json()``."""
+    import json
+
+    from src.utils.url_hygiene import stream_capped
+
+    try:
+        if _declared_too_large(resp, max_bytes):
+            raise ValueError("response_too_large: Content-Length over the cap")
+        if not callable(getattr(resp, "iter_content", None)):
+            return resp.json()
+        body, why = stream_capped(resp, max_bytes)
+        if why != "ok":
+            raise ValueError(f"response_unreadable: {why} (cap {max_bytes} bytes)")
+        try:
+            return json.loads(body)
+        except (
+            RecursionError
+        ) as e:  # nesting deeper than the parser allows: not an answer
+            raise ValueError("response_unreadable: JSON nested too deeply") from e
+    finally:
+        close_response(resp)
+
+
+def close_response(resp: Any) -> None:
+    """Release a streamed response's connection (safe on a double or an already-closed one)."""
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - nothing to act on: the connection is gone
+            pass

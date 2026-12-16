@@ -241,7 +241,7 @@ scaled to 0 only if no other book is pending in either queue (`EP:2537`) and `_o
 | equipment | `openserp_equipment`; `equipment_images` | OpenSERP; Grok vision | OpenSERP: `record_scope == SPECIFIC` only, no existing `images`, 90-day marker (generic records are never searched and never stamped). `equipment_images`: stamped records skipped | `images[]` (up to 3 candidates per search call); after vision, verified images with `vision_check`, `needs_review` |
 | source_section | `openserp_source_sections` | OpenSERP | needs `operation.name`; 90-day marker | `primary_sources[]` (max 5 per run) with `type`; marker |
 | events, sub-events | `event_provenance_stamp` | none | already stamped | `SourceSectionID` |
-| weather | `noaa_weather` | NOAA CDO | `noaa_observed` present, zero coordinates or pre-1940 date are skipped | `noaa_observed` |
+| weather | `weather_repairs`, `noaa_weather`, `weather_links` | pinned GHCN-Daily (S3), NOAA CDO (token), Open-Meteo archive | forecasts / planning requirements, range-dated and coordinate-less records are not asked; a provider's `(provider, version)` already in `observations` is not asked again | `observations[]`; `weather_mentions` on places and dates; repaired `location` / `date` / `time_source` / `altitude` |
 | dates, logistics, casualties, supplemental | none (counted and integrity-checked only) | none | n/a | none |
 | map_features | `map_features` (Grok vision: legend + 1 or 4 tile calls per map, once) then `map_feature_coordinates` (after the late geocode) | Grok vision; the places' coordinates | maps with a `depicted` verdict, legible, no `features_provenance` | `output/map_features/<MapID>.json`; `map_mentions` on the places, units and dates it names |
 
@@ -631,12 +631,17 @@ candidates, and each needs a Grok vision verdict (`vision_verification`), up to 
 (3). Three undecided answers mark `needs_review` and stop calls; five failed downloads do the same.
 Generic records are cleaned. See [EQUIPMENT_MEDIA_INTEGRATION.md](../features/equipment/EQUIPMENT_MEDIA_INTEGRATION.md).
 
-### 4.6 NOAA weather (`noaa_weather.py`)
+### 4.6 Weather (`weather_repairs.py`, `weather_observations.py`)
 
-Finds the nearest GHCND station for a weather record's coordinates and date and writes `noaa_observed`.
-`config.yaml` ships `api.noaa_api_token: ""` and no environment variable or secret supplies it, so the step
-never runs and logs nothing (`P3:945`). `validate_phase3` still raises a P3-B4 warning when weather records
-exist and none has `noaa_observed` (`validate_phase3.py:172-208`), on every run.
+After the late geocode (`_weather_steps`): `weather_repairs` re-derives each stored weather record from
+what it holds (coordinates from its PlaceID, wind / temperature words, whose clock, altitude, a date +
+DateID from the context; undatable records are listed in `output/weather/.needs_date.json`, one warning),
+`noaa_weather` asks EVERY provider for each observed single-day record with coordinates and stores each
+answer in `observations` (`ghcnd_pinned` from the pinned S3 copy first; `noaa_cdo` only with
+`api.noaa_api_token`; `open_meteo_archive` when `weather.fetch_api_data`), and `weather_links` writes
+`weather_mentions` on the places and dates. A missing pin is ONE `ghcnd.not_pinned` warning per run (run
+`scripts/pin_ghcnd.py --apply`); the other providers still run. A missing NOAA token is an
+`observe_info`. See [the weather README](../features/weather/README.md).
 
 ---
 

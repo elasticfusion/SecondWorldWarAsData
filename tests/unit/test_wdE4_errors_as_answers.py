@@ -71,25 +71,21 @@ def test_noaa_success_resets_streak(monkeypatch):
 
 
 def test_noaa_enrich_loop_stops_when_halted(tmp_path, monkeypatch):
-    import json
+    from pathlib import Path
 
-    for i in range(4):
-        (tmp_path / f"w{i}.json").write_text(
-            json.dumps(
-                {
-                    "date": "1944-12-15",
-                    "location": {"latitude": 50.0, "longitude": 5.0},
-                }
-            )
-        )
+    from src.enrichment import weather_observations as wo
+
+    wanted = [
+        wo.Want(Path(f"w{i}.json"), 50.0, 5.0, "1944-12-15", None, frozenset())
+        for i in range(4)
+    ]
     calls = _patch_fetch(monkeypatch, 401)
     monkeypatch.setattr(nw, "observe_error", MagicMock())
     monkeypatch.setattr("src.utils.search_cache.get_cached", lambda *a, **k: None)
     monkeypatch.setattr("src.utils.search_cache.cache_result", lambda *a, **k: None)
-    monkeypatch.setattr(
-        "src.utils.entity_records.load_record", lambda f, k: json.loads(f.read_text())
-    )
-    assert nw.enrich_weather_with_noaa(tmp_path, "tok") == 0
+    out: dict = {}
+    assert wo.run_noaa(wanted, "tok", out)["ok"] == 0
+    assert out == {}  # an auth outage records no answer
     assert len(calls) == 1
 
 

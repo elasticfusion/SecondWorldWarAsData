@@ -13,6 +13,7 @@ from src.schemas.weather_output import WEATHER_OUTPUT_SCHEMA
 SEID = "01M6W8ZCHP9A3NYBQSXBHDN9G3"
 SEID2 = "01M6W8ZCHP9A3NYBQSXBHDN9G5"
 EVENT_ID = "01M6W8ZCHP9A3NYBQSXBHDN9G4"
+DATE_ID = "01M6W8ZCHP9A3NYBQSXBHDN9GA"
 
 
 class _Grok:
@@ -41,7 +42,26 @@ class _WindowGrok(_Grok):
         }
 
 
-def _run(tmp_path, reply, monkeypatch):
+def _date_entity(tmp_path, day="1944-06-06"):
+    """The Date entity the weather dates link to (weather needs a date AND its DateID)."""
+    (tmp_path / "dates").mkdir(exist_ok=True)
+    (tmp_path / "dates" / "d.json").write_text(
+        json.dumps(
+            {
+                "DateID": DATE_ID,
+                "date_start": day,
+                "event_mentions": [
+                    {"EventID": EVENT_ID, "Sub_eventID": SEID, "original_text": "x1"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _run(tmp_path, reply, monkeypatch, dated=True):
+    if dated:
+        _date_entity(tmp_path)
     monkeypatch.setattr("src.utils.config.should_reprocess", lambda *_a: False)
     content = tmp_path / "content" / "B"
     content.mkdir(parents=True)
@@ -81,7 +101,7 @@ def _run(tmp_path, reply, monkeypatch):
     return [
         json.loads(f.read_text(encoding="utf-8"))
         for f in sorted(wdir.glob("*.json"))
-        if f.name not in ("index.json", ".processed_events.json")
+        if f.name != "index.json" and not f.name.startswith(".")
     ]
 
 
@@ -153,10 +173,31 @@ def test_every_mention_keeps_its_own_statement(tmp_path, monkeypatch):
     assert texts == {"Waters were choppy.", "The surf was heavy."}
 
 
-def test_an_undated_mention_is_kept(tmp_path, monkeypatch):
+def test_an_undated_mention_takes_its_date_from_the_context(tmp_path, monkeypatch):
     reply = {SEID: [_mention(date=None, weather_description="heavy seas")]}
     recs = _run(tmp_path, reply, monkeypatch)
     assert len(recs) == 1 and recs[0]["event_mentions"]
+    assert (recs[0]["date"], recs[0]["DateID"]) == ("1944-06-06", DATE_ID)
+    assert recs[0]["date_basis"] == "sub_event_range"
+
+
+def test_a_mention_with_no_date_anywhere_is_listed_not_written(tmp_path, monkeypatch):
+    reply = {SEID: [_mention(date=None, weather_description="heavy seas")]}
+    recs = _run(tmp_path, reply, monkeypatch, dated=False)
+    assert recs == []  # never written undated
+    review = json.loads((tmp_path / "weather" / ".needs_date.json").read_text())
+    (entry,) = review["review"]
+    assert entry["reason"] == "no_date_in_event" and entry["Sub_eventID"] == SEID
+    assert entry["statement"]["weather_description"] == "heavy seas"  # nothing lost
+
+
+def test_a_stated_day_without_a_date_entity_is_listed_not_written(
+    tmp_path, monkeypatch
+):
+    recs = _run(tmp_path, {SEID: [_mention()]}, monkeypatch, dated=False)
+    assert recs == []
+    review = json.loads((tmp_path / "weather" / ".needs_date.json").read_text())
+    assert review["review"][0]["reason"] == "no_date_entity"
 
 
 def test_records_validate_against_the_schema(tmp_path, monkeypatch):
@@ -186,14 +227,6 @@ def test_records_validate_against_the_schema(tmp_path, monkeypatch):
 )
 def test_observation_type_normalization(raw, expected):
     assert wc._observation_type(raw) == expected
-
-
-def test_no_archive_lookup_without_an_exact_date(monkeypatch):
-    called = []
-    monkeypatch.setattr(wc, "recorded_fetch", lambda *a, **k: called.append(a))
-    assert wc._fetch_weather_from_api("", 49.3, -0.8) is None
-    assert wc._fetch_weather_from_api("1944-06", 49.3, -0.8) is None
-    assert called == []
 
 
 # --- long sub-events are read in windows (XChannel-8: 143K / 83K-char sub-events) -------------
@@ -418,16 +451,14 @@ def test_a_wind_direction_alone_is_kept():
     assert wc._normalize_weather_mention({"wind_direction": "NW"}) is not None
 
 
-def test_undated_statements_of_different_events_get_their_own_records(tmp_path):
+def test_placeless_statements_of_different_events_get_their_own_records(tmp_path):
     index: dict = {}
     files = {
         wc._find_or_create_weather(
-            {"place_name": "the Channel", "date": None},
+            {"place_name": "", "date": "1944-06-06", "DateID": DATE_ID},
             tmp_path,
             index,
             tmp_path / "p",
-            False,
-            {},
             ev,
         )
         for ev in ("01M6W8ZCHP9A3NYBQSXBHDN9G4", "01M6W8ZCHP9A3NYBQSXBHDN9G6")
@@ -442,20 +473,21 @@ def test_filenames_use_the_random_ulid_tail(tmp_path, monkeypatch):
     monkeypatch.setattr(wc, "new_ulid", lambda: next(ids))
     index: dict = {}
     a = wc._find_or_create_weather(
-        {"place_name": "Omaha", "date": "1944-06-06"},
+        {"place_name": "Omaha", "date": "1944-06-06", "DateID": DATE_ID},
         tmp_path,
         index,
         tmp_path / "p",
-        False,
-        {},
     )
     b = wc._find_or_create_weather(
-        {"place_name": "Omaha", "date": "1944-06-06", "observation_type": "forecast"},
+        {
+            "place_name": "Omaha",
+            "date": "1944-06-06",
+            "DateID": DATE_ID,
+            "observation_type": "forecast",
+        },
         tmp_path,
         index,
         tmp_path / "p",
-        False,
-        {},
     )
     assert a != b and a.exists() and b.exists()
 
@@ -500,3 +532,31 @@ def test_a_placeholder_only_mention_is_dropped():
         wc._normalize_weather_mention({"sea_state_text": "<as written, or null>"})
         is None
     )
+
+
+def test_a_forecast_keeps_the_day_it_is_for_beside_the_day_it_was_made(
+    tmp_path, monkeypatch
+):
+    reply = {
+        SEID: [
+            _mention(
+                observation_type="forecast",
+                weather_description="clearing expected",
+                forecast_for="1944-06-07",
+                original_text="Stagg forecast a clearing.",
+            )
+        ]
+    }
+    (rec,) = _run(tmp_path, reply, monkeypatch)
+    assert (rec["date"], rec["date_basis"], rec["forecast_for"]) == (
+        "1944-06-06",
+        "stated",
+        "1944-06-07",
+    )
+    jsonschema_validate(rec)
+
+
+def jsonschema_validate(rec):
+    import jsonschema
+
+    jsonschema.validate(rec, WEATHER_OUTPUT_SCHEMA)

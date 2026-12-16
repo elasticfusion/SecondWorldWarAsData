@@ -3,11 +3,11 @@
 import logging
 import math
 import re
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import requests
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.extraction._entity_common import (
@@ -19,6 +19,13 @@ from src.extraction._entity_common import (
     persist_index,
     save_processed_registry,
 )
+from src.extraction.weather_context import (
+    alert_needs_date,
+    prune_review,
+    context_for_event,
+    write_review,
+)
+from src.extraction.weather_text import fill_text_fields, record_fields
 from src.extraction.starvation_signal import note_empty_fulltext_skip
 from src.grok_client import (
     BatchModeCollecting,
@@ -27,7 +34,6 @@ from src.grok_client import (
     for_chapter_book,
 )
 from src.utils.entity_records import add_event_mention, is_record_file
-from src.utils.fetch_provenance import STRUCTURED, recorded_fetch
 from src.utils.file_lock import write_json_with_lock
 from src.utils.ids import new_ulid
 from src.utils.json_io import RAISE, read_json
@@ -40,7 +46,6 @@ logger = logging.getLogger(__name__)
 
 # Schema version this module targets — derived from the central per-entity map.
 from src.schemas import entity_version as _entity_version
-from src.utils.clock import utc_now_iso
 
 SCHEMA_TARGET = _entity_version("weather")
 
@@ -128,38 +133,6 @@ def _exact_date(value: Any) -> str:
     return text if _EXACT_DATE.fullmatch(text) else ""
 
 
-def _fetch_weather_from_api(
-    date: str, lat: float, lon: float, timeout: int = 30
-) -> Optional[Dict[str, Any]]:
-    """Fetch historical weather from Open-Meteo API."""
-    if not _EXACT_DATE.fullmatch(date or ""):
-        return None  # undated / approximate: no day to ask the archive for
-    url = "https://archive-api.open-meteo.com/v1/archive"
-    params = {
-        "latitude": str(lat),
-        "longitude": str(lon),
-        "start_date": date,
-        "end_date": date,
-        "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,windspeed_10m_max,cloud_cover_mean",
-    }
-
-    try:
-        response = recorded_fetch(
-            "open-meteo",
-            url,
-            kind=STRUCTURED,
-            method="GET",
-            params=params,
-            timeout=timeout,
-            result_summary_fn=lambda r: f"status={r.status_code}",
-        )
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException as e:
-        logger.warning("  Failed to fetch weather from API: %s", e)
-        return None
-
-
 @lru_cache(maxsize=5000)
 def _normalize_weather_key(date: str, place_name: str) -> str:
     """Create normalized key for weather lookup."""
@@ -211,14 +184,14 @@ def _normalize_precip_type(ptype: Optional[str]) -> Optional[str]:
     return None
 
 
-def _build_date_id_lookup(dates_dir: Path) -> Dict[str, Dict[str, Any]]:
-    """Build date_start -> {DateID, resolved_earliest, resolved_latest, time_source} from
-    the dates directory. Carries the resolved interval + time_source so weather can link to
-    a date even when its own date isn't an exact string match (interval overlap)."""
-    lookup: Dict[str, Dict[str, Any]] = {}
+def date_records(dates_dir: Path) -> List[Dict[str, Any]]:
+    """The Date entities of ``dates_dir`` that have a ``date_start`` and a DateID, in file order
+    (sorted). An unreadable one is one counted warning with the action and is skipped.
+    """
+    out: List[Dict[str, Any]] = []
     if not dates_dir.exists():
-        return lookup
-    for f in dates_dir.glob("*.json"):
+        return out
+    for f in sorted(dates_dir.glob("*.json")):
         if not is_record_file(f):
             continue
         try:
@@ -234,39 +207,76 @@ def _build_date_id_lookup(dates_dir: Path) -> Dict[str, Dict[str, Any]]:
                 err=type(e).__name__,
             )
             continue
-        if data is None:  # merged away since the listing
+        if isinstance(data, dict) and data.get("date_start") and data.get("DateID"):
+            out.append(data)  # None: merged away since the listing
+    return out
+
+
+def _lookup_of(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """date_start -> {DateID, resolved_earliest, resolved_latest, time_source} of Date entities
+    (for the same start, the last in file order)."""
+    return {
+        d["date_start"]: {
+            "DateID": d["DateID"],
+            "resolved_earliest": d.get("resolved_earliest"),
+            "resolved_latest": d.get("resolved_latest"),
+            "time_source": d.get("time_source"),
+        }
+        for d in records
+    }
+
+
+def _build_date_id_lookup(dates_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """Build date_start -> {DateID, resolved_earliest, resolved_latest, time_source} from
+    the dates directory. Carries the resolved interval + time_source so weather can link to
+    a date even when its own date isn't an exact string match (interval overlap)."""
+    return _lookup_of(date_records(dates_dir))
+
+
+def _narrowest_covering(
+    date: str, date_lookup: Dict[str, Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    from datetime import datetime
+
+    best: Optional[tuple] = None
+    for rec in date_lookup.values():
+        lo, hi = rec.get("resolved_earliest"), rec.get("resolved_latest")
+        if not (lo and hi and lo[:10] <= date <= hi[:10]):
             continue
-        ds = data.get("date_start")
-        did = data.get("DateID")
-        if ds and did:
-            lookup[ds] = {
-                "DateID": did,
-                "resolved_earliest": data.get("resolved_earliest"),
-                "resolved_latest": data.get("resolved_latest"),
-                "time_source": data.get("time_source"),
-            }
-    return lookup
+        try:
+            width = (
+                datetime.fromisoformat(hi[:19]) - datetime.fromisoformat(lo[:19])
+            ).total_seconds()
+        except ValueError:
+            width = float("inf")
+        key = (width, str(rec["DateID"]))
+        if best is None or key < best[0]:
+            best = (key, rec)
+    return best[1] if best else None
+
+
+def resolve_date_match(
+    date: str, date_lookup: Dict[str, Dict[str, Any]]
+) -> tuple[Optional[str], Optional[str], bool]:
+    """``(DateID, time_source, exact)`` of a weather date: the Date entity whose ``date_start`` is
+    that day (``exact``), else the NARROWEST one whose resolved interval contains it (ties: lowest
+    DateID, so the answer never depends on file order). ``(None, None, False)`` when none.
+    """
+    hit = date_lookup.get(date)
+    if hit:
+        return hit["DateID"], hit.get("time_source"), True
+    rec = _narrowest_covering(date, date_lookup)
+    if rec:
+        return rec["DateID"], rec.get("time_source"), False
+    return None, None, False
 
 
 def _resolve_date_link(
     date: str, date_lookup: Dict[str, Dict[str, Any]]
 ) -> tuple[Optional[str], Optional[str]]:
-    """Resolve a weather date to (DateID, time_source). Exact date_start match first; else
-    a date record whose RESOLVED INTERVAL contains the weather date (so a weather day inside
-    an approximate 'early-1944-06' date record still links). Returns (None, None) if none.
-    """
-    exact = date_lookup.get(date)
-    if exact:
-        return exact["DateID"], exact.get("time_source")
-    # interval overlap: weather date (YYYY-MM-DD) within [resolved_earliest, resolved_latest]
-    probe = f"{date}T00:00:00"
-    for rec in date_lookup.values():
-        lo, hi = rec.get("resolved_earliest"), rec.get("resolved_latest")
-        if lo and hi and lo[:10] <= date <= hi[:10]:
-            return rec["DateID"], rec.get("time_source")
-        if lo and hi and lo <= probe <= hi:
-            return rec["DateID"], rec.get("time_source")
-    return None, None
+    """Resolve a weather date to (DateID, time_source): see ``resolve_date_match``."""
+    date_id, clock, _exact = resolve_date_match(date, date_lookup)
+    return date_id, clock
 
 
 def _lookup_coordinates(
@@ -340,30 +350,12 @@ def _match_place_id(place_name: str, name_to_id: Dict[str, str]) -> Optional[str
     return best if best_ratio >= 0.88 else None
 
 
-def _create_api_data_dict(api_response: dict) -> dict:
-    """Create API data dictionary from response."""
-    daily_data = api_response.get("daily", {})
-    return {
-        "provider": "open-meteo",
-        "data_type": "reanalysis",
-        "retrieved_at": utc_now_iso(),
-        "temperature_max_c": daily_data.get("temperature_2m_max", [None])[0],
-        "temperature_min_c": daily_data.get("temperature_2m_min", [None])[0],
-        "precipitation_mm": daily_data.get("precipitation_sum", [None])[0],
-        "windspeed_max_kmh": daily_data.get("windspeed_10m_max", [None])[0],
-        "cloud_cover_percent": daily_data.get("cloud_cover_mean", [None])[0],
-        "raw_response": api_response,
-    }
-
-
 def _update_existing_weather(
     weather_file: Path,
     weather_data: dict,
     mention: Dict[str, Any],
     place_name: str,
     places_dir: Path,
-    fetch_api: bool,
-    date: str,
 ) -> bool:
     """Update existing weather file if needed. Returns True if updated (written)."""
     import copy
@@ -371,14 +363,11 @@ def _update_existing_weather(
     from src.utils.record_delta import persist_delta
 
     snapshot = copy.deepcopy(weather_data)
-    updated_coords = _maybe_update_coordinates(
+    if _maybe_update_coordinates(
         weather_data, mention, place_name, places_dir, weather_file
-    )
-    updated_api = _maybe_fetch_api_data(weather_data, fetch_api, date, weather_file)
-
-    if updated_coords or updated_api:
-        # only what this step changed, onto the CURRENT record (the API call above took seconds:
-        # a mention another writer added meanwhile must survive); False = refused (alerted)
+    ):
+        # only what this step changed, onto the CURRENT record: a mention another writer added
+        # meanwhile must survive; False = refused (alerted)
         return persist_delta(
             weather_file, snapshot, weather_data, weather_file.parent.name
         )
@@ -419,29 +408,6 @@ def _has_coords(lat, lon) -> bool:
     ):  # a half-set pair is not a coordinate (never sent as "None")
         return False
     return not (lat == 0.0 and lon == 0.0)
-
-
-def _maybe_fetch_api_data(
-    weather_data: dict, fetch_api: bool, date: str, weather_file: Path
-) -> bool:
-    """Fetch API data if enabled and missing. Returns True if updated."""
-    if not fetch_api or weather_data.get("api_data") is not None:
-        return False
-    lat = weather_data["location"]["latitude"]
-    lon = weather_data["location"]["longitude"]
-    if not _has_coords(lat, lon):
-        return False
-    api_response = _fetch_weather_from_api(date, lat, lon)
-    if not api_response:
-        return False
-    weather_data["api_data"] = _create_api_data_dict(api_response)
-    # hybrid if we also have narrative extracted_data; api_only if the record is API-derived
-    # with no narrative weather statement.
-    weather_data["source_type"] = (
-        "hybrid" if weather_data.get("extracted_data") else "api_only"
-    )
-    logger.info("    Added API data to %s", weather_file.name)
-    return True
 
 
 def _weather_path(
@@ -490,8 +456,6 @@ def _create_new_weather_file(
     place_name: str,
     weather_dir: Path,
     places_dir: Path,
-    fetch_api: bool,
-    date_id_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
     weather_key: Optional[str] = None,
 ) -> Optional[tuple[Path, str]]:
     """Create new weather file. Returns (weather_file, filename), or None when the schema guard
@@ -516,34 +480,31 @@ def _create_new_weather_file(
         place_name, places_dir
     )
 
-    # Resolve DateID (exact date_start, else resolved-interval overlap) + time_source.
-    date_id, time_source = _resolve_date_link(date, date_id_lookup or {})
-
-    # Initialize weather data
+    # The date and its Date entity were settled by ``_settle_date`` (a record without one is never
+    # created). time_source / altitude are set with the first statement (``_add_event_mention``):
+    # the date record's time_source is NOT copied (it labels another sentence).
     weather_data: Dict[str, Any] = {
         "WeatherID": weather_id,
         "date": date,
-        "DateID": date_id,
-        "time_source": time_source,
+        "date_end": mention.get("date_end"),
+        "DateID": mention["DateID"],
+        "date_basis": mention.get("date_basis"),
+        "date_source_text": mention.get("date_source_text"),
+        "forecast_for": mention.get("forecast_for"),
+        "time_source": None,
         "location": {
             "place_name": place_name,
             "PlaceID": place_id,
+            "place_basis": mention.get("place_basis")
+            or ("stated" if place_id else None),
             "latitude": latitude,
             "longitude": longitude,
         },
         "source_type": "extracted",
         "extracted_data": None,
-        "api_data": None,
+        "observations": None,
         "event_mentions": [],
     }
-
-    # Fetch API data if enabled and coordinates available
-    if fetch_api and _has_coords(latitude, longitude):
-        api_response = _fetch_weather_from_api(date, latitude, longitude)
-        if api_response:
-            # created with no narrative yet -> api_only (a mention is added later as hybrid)
-            weather_data["source_type"] = "api_only"
-            weather_data["api_data"] = _create_api_data_dict(api_response)
 
     if not write_json_with_lock(weather_file, weather_data, entity="weather"):
         return (
@@ -567,11 +528,15 @@ def _weather_keys(
     # can't be resolved. Index entries created before this used the name key — tolerate
     # both on lookup.
     _lat, _lon, place_id, _c = _lookup_coordinates(place_name, places_dir)
+    if mention.get("date_end"):
+        date = (
+            f"{date}_to_{mention['date_end']}"  # a context range is not its first day
+        )
     name_key = _normalize_weather_key(date, place_name)
     weather_key = f"{date}_pid_{place_id}" if place_id else name_key
-    if not date and event_id:
-        # undated statements of DIFFERENT events never share one record (its extracted_data
-        # would describe an arbitrary one of them)
+    if not place_id and not place_name and event_id:
+        # statements of DIFFERENT events that name no place never share one record (its
+        # extracted_data would describe an arbitrary one of them)
         name_key, weather_key = (
             f"{name_key}_ev_{event_id}",
             f"{weather_key}_ev_{event_id}",
@@ -588,8 +553,6 @@ def _update_weather_record(
     mention: Dict[str, Any],
     place_name: str,
     places_dir: Path,
-    fetch_api: bool,
-    date: str,
 ) -> None:
     """Add a statement to an indexed weather record (an unreadable one raises; the per-event
     handler counts it; a missing one too)."""
@@ -608,7 +571,7 @@ def _update_weather_record(
     )
     if not skip:
         _update_existing_weather(
-            weather_file, weather_data, mention, place_name, places_dir, fetch_api, date
+            weather_file, weather_data, mention, place_name, places_dir
         )
 
 
@@ -617,18 +580,18 @@ def _find_or_create_weather(
     weather_dir: Path,
     index: Dict[str, str],
     places_dir: Path,
-    fetch_api: bool = True,
-    date_id_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
     event_id: str = "",
 ) -> Optional[Path]:
     """Find existing weather file or create new one, updating if needed. The index entry of a
     new record is saved at once (``persist_index``, read back), so a crash later in the run cannot
     leave the file without its index entry. None when the schema guard refused a new record.
     """
-    date = _exact_date(
-        mention.get("date")
-    )  # "" = undated: kept, never dropped for its date
-    mention["date"] = date
+    # settled by ``_settle_date``: an exact day, or the start of a context range (YYYY-MM-DD / YYYY-MM)
+    date = str(mention.get("date") or "")
+    if not mention.get("DateID"):
+        raise ValueError(
+            "a weather record is never made without its date (_settle_date)"
+        )
     place_name = _clean_text(mention.get("place_name")) or ""
 
     name_key, weather_key = _weather_keys(
@@ -647,9 +610,7 @@ def _find_or_create_weather(
             index[weather_key] = index[existing_key]
             persist_index(weather_dir / "index.json", {weather_key: index[weather_key]})
         weather_file = weather_dir / index[existing_key]
-        _update_weather_record(
-            weather_file, mention, place_name, places_dir, fetch_api, date
-        )
+        _update_weather_record(weather_file, mention, place_name, places_dir)
         return weather_file
 
     # Create new weather file
@@ -659,8 +620,6 @@ def _find_or_create_weather(
         place_name,
         weather_dir,
         places_dir,
-        fetch_api,
-        date_id_lookup,
         weather_key=weather_key,
     )
     if created is None:
@@ -679,6 +638,7 @@ def _extracted_data(mention: Dict[str, Any], book: str, author: str) -> Dict[str
         "description": mention.get("weather_description", ""),
         "temperature": _stated_number(mention.get("temperature"), allow_negative=True),
         "temperature_unit": _normalize_temp_unit(mention.get("temperature_unit")),
+        "temperature_text": _clean_text(mention.get("temperature_text")),
         "measurement_system": mention.get("measurement_system") or None,
         "precipitation_text": _clean_text(mention.get("precipitation_text")),
         "precipitation_amount": _stated_number(mention.get("precipitation_amount")),
@@ -710,6 +670,7 @@ def _mention_statement(mention: Dict[str, Any]) -> Dict[str, Any]:
         "weather_description": mention.get("weather_description") or None,
         "original_text": mention.get("original_text") or None,
         "observation_type": _observation_type(mention.get("observation_type")),
+        "temperature_text": _clean_text(mention.get("temperature_text")),
         **_quote_provenance(mention),
         **_condition_fields(mention),
     }
@@ -732,11 +693,14 @@ def _add_event_mention(
         # Add extracted data if not present. Specifics (temperature, precipitation
         # amount/unit/type) are populated ONLY when the SOURCE TEXT states them - the
         # prompt forbids inferring/inventing numbers. Unstated quantitative values come
-        # from the deterministic weather APIs in `api_data` (Open-Meteo/NOAA).
+        # from the weather providers in `observations` (Phase 3, every provider's answer).
         if not weather_data.get("extracted_data"):
             weather_data["extracted_data"] = _extracted_data(mention, book, author)
-            if weather_data.get("api_data"):
-                weather_data["source_type"] = "hybrid"
+            # whose clock / how high: from THIS statement's words and the source's side (Phase 3
+            # re-derives it with the linked units: weather_repairs)
+            weather_data.update(
+                record_fields(mention.get("original_text"), (series, book, author))
+            )
 
     _, added = add_event_mention(
         weather_file,
@@ -1162,6 +1126,18 @@ def _condition_fields(mention: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _complete_from_words(m: Dict[str, Any]) -> None:
+    """Clean the mention's stated numbers and fill the wind / temperature fields the model left
+    empty from the mention's OWN words (``weather_text.fill_text_fields``): "fifteen to twenty
+    knots from the northeast" -> 15 / 20 / knots / "from the northeast"; "40 degrees Fahrenheit"
+    -> 40 / F. A value the model gave is kept."""
+    m["temperature_text"] = _clean_text(m.get("temperature_text"))
+    m["temperature"] = _stated_number(m.get("temperature"), allow_negative=True)
+    m["temperature_unit"] = _normalize_temp_unit(m.get("temperature_unit"))
+    m.update(_condition_fields(m))
+    fill_text_fields(m)
+
+
 def _normalize_weather_mention(m: Any) -> Optional[Dict[str, Any]]:
     """Normalize one mention into canonical fields; return it, or None to drop."""
     if not isinstance(m, dict):
@@ -1182,6 +1158,7 @@ def _normalize_weather_mention(m: Any) -> Optional[Dict[str, Any]]:
     if not str(m.get("weather_description") or "").strip():
         m["weather_description"] = desc
     m["observation_type"] = _observation_type(m.get("observation_type"))
+    _complete_from_words(m)
     return m
 
 
@@ -1219,7 +1196,6 @@ def extract_weather_central(
     grok_client: GrokClient,
     places_dir: Path,
     parsed_file: Optional[Path] = None,
-    fetch_api: bool = False,
     max_retries: int = 3,
 ) -> Optional[Path]:
     """
@@ -1231,7 +1207,6 @@ def extract_weather_central(
         grok_client: Grok API client
         places_dir: Central places directory (for coordinate lookup)
         parsed_file: Path to parsed JSON (for book metadata)
-        fetch_api: Whether to fetch API data
         max_retries: Maximum retry attempts per sub-event
 
     Returns:
@@ -1317,8 +1292,8 @@ def extract_weather_central(
         weather_dir,
         index,
         places_dir,
-        fetch_api,
         date_id_lookup,
+        context_for_event(event_data, places_dir.parent),
         (event_name, event_id, book, author, series),
     )
 
@@ -1456,14 +1431,141 @@ def _build_places_name_index(places_dir: Path) -> Dict[str, str]:
         return {}
 
 
+def made_after_target(date: str, forecast_for: Optional[str]) -> bool:
+    """True for a forecast aimed at a day BEFORE the day it was made (impossible: never stored)."""
+    return bool(forecast_for) and date[:10] > str(forecast_for)[:10]
+
+
+def _settle_forecast(
+    mention: Dict[str, Any], ctx: Any, ids: tuple, stated: str
+) -> Optional[str]:
+    """Settle the made-date (``date``) and the target (``forecast_for``) of a forecast. A date in
+    its own sentence / paragraph is its TARGET, never the day it was made; the made-date is the
+    statement's own, else the nearby / sub-event / event dates (``choose_forecast_dates``).
+    """
+    from src.extraction.weather_context import choose_forecast_dates
+
+    event_id, sub_event_id = ids
+    target, made = choose_forecast_dates(
+        ctx,
+        event_id,
+        sub_event_id,
+        mention.get("original_text"),
+        mention.get("forecast_for"),
+    )
+    mention["forecast_for"] = mention.get("forecast_for") or target
+    if stated:
+        return (
+            None
+            if not made_after_target(stated, mention["forecast_for"])
+            else "forecast_before_made"
+        )
+    if made is None:
+        mention["date"] = ""
+        return "no_date_in_event"
+    mention.update(
+        date=made.date,
+        date_end=made.date_end,
+        DateID=made.date_id,
+        date_basis=made.basis,
+        date_source_text=made.source_text,
+    )
+    return (
+        "forecast_before_made"
+        if made_after_target(made.date, mention["forecast_for"])
+        else None
+    )
+
+
+def _settle_date(
+    mention: Dict[str, Any],
+    ctx: Any,
+    date_id_lookup: Dict[str, Dict[str, Any]],
+    ids: tuple,
+) -> Optional[str]:
+    """Give the mention a date and the DateID of its Date entity (owner 2026-12-16: both are
+    required on a weather record). Its own exact date first (``stated``; ``interval_match`` when
+    the Date entity only covers that day); else the context (``weather_context.choose_date``).
+    Returns None when settled, else why it cannot be (the caller parks the statement for review: it
+    is never dropped silently and never written undated).
+
+    A forecast's date is when it was MADE; the day it is a forecast for stays in ``forecast_for``
+    (``_settle_forecast``). A forecast aimed at a day before it was made is parked
+    (``forecast_before_made``).
+    """
+    from src.extraction.weather_context import choose_date
+
+    event_id, sub_event_id = ids
+    stated = _exact_date(mention.get("date"))
+    kind = _observation_type(mention.get("observation_type"))
+    forecast = kind == "forecast"
+    mention["forecast_for"] = (
+        _exact_date(mention.get("forecast_for")) or None if forecast else None
+    )
+    mention["date_end"] = mention["date_source_text"] = None
+    if stated:
+        date_id, _clock, exact = resolve_date_match(stated, date_id_lookup)
+        if not date_id:
+            return "no_date_entity"  # a stated day with no Date entity: re-run the dates step
+        mention.update(
+            date=stated,
+            DateID=date_id,
+            date_basis="stated" if exact else "interval_match",
+        )
+        return _settle_forecast(mention, ctx, ids, stated) if forecast else None
+    if forecast:
+        return _settle_forecast(mention, ctx, ids, "")
+    choice = choose_date(ctx, event_id, sub_event_id, mention.get("original_text"))
+    if choice is None:
+        mention["date"] = ""
+        return "no_date_in_event"
+    mention.update(
+        date=choice.date,
+        date_end=choice.date_end,
+        DateID=choice.date_id,
+        date_basis=choice.basis,
+        date_source_text=choice.source_text,
+    )
+    return None
+
+
+def _mention_key(sub_event_id: str, mention: Dict[str, Any]) -> str:
+    """The review-list key of a statement as the model gave it (taken BEFORE the date and place
+    are settled: settling fills ``forecast_for`` / ``place_name``, and a parked entry keeps the
+    key of the statement it was parked as)."""
+    from src.extraction.weather_context import statement_key
+
+    return statement_key(
+        {
+            "Sub_eventID": sub_event_id,
+            "observation_type": _observation_type(mention.get("observation_type")),
+            "place_name": mention.get("place_name"),
+            "forecast_for": mention.get("forecast_for"),
+            "original_text": mention.get("original_text"),
+        }
+    )
+
+
+def _settle_place(mention: Dict[str, Any], ctx: Any, sub_event_id: str) -> None:
+    """A mention that names no place takes the one its quote / its sub-event gives (``place_basis``)."""
+    from src.extraction.weather_context import choose_place
+
+    if _clean_text(mention.get("place_name")):
+        return
+    chosen = choose_place(ctx, sub_event_id, mention.get("original_text"))
+    if chosen:
+        mention["place_name"] = ctx.place_display.get(chosen["PlaceID"], "")
+        mention["place_basis"] = chosen["basis"]
+
+
 def _process_weather_mentions(
     sub_events: list,
     batch_results: Dict[str, Any],
     weather_dir: Path,
     index: Dict[str, str],
     places_dir: Path,
-    fetch_api: bool,
     date_id_lookup: Dict[str, Dict[str, Any]],
+    ctx: Any,
     meta: tuple,
 ) -> int:
     """Create/update weather files + mentions for a batch result. Returns count updated."""
@@ -1476,18 +1578,35 @@ def _process_weather_mentions(
         [se.get("Sub-eventID", "") for se in sub_events], batch_results, "weather"
     )
     updated = 0
+    parked: List[Dict[str, Any]] = []
+    written: set = set()
     for sub_event in sub_events:
         sub_event_id = sub_event.get("Sub-eventID", "")
         sub_event_name = sub_event.get("Sub-event_summary", "")
         for mention in batch_results.get(sub_event_id, []):
+            key = _mention_key(sub_event_id, mention)
+            why = _settle_date(mention, ctx, date_id_lookup, (event_id, sub_event_id))
+            if why:
+                parked.append(
+                    {
+                        "key": key,
+                        "reason": why,
+                        "EventID": event_id,
+                        "Sub_eventID": sub_event_id,
+                        "book": book,
+                        "original_text": mention.get("original_text"),
+                        "place_name": mention.get("place_name"),
+                        "observation_type": _observation_type(
+                            mention.get("observation_type")
+                        ),
+                        "forecast_for": mention.get("forecast_for"),
+                        "statement": mention,
+                    }
+                )
+                continue
+            _settle_place(mention, ctx, sub_event_id)
             weather_file = _find_or_create_weather(
-                mention,
-                weather_dir,
-                index,
-                places_dir,
-                fetch_api,
-                date_id_lookup,
-                event_id,
+                mention, weather_dir, index, places_dir, event_id
             )
             if weather_file is None:
                 observe_warn_counted(
@@ -1512,4 +1631,13 @@ def _process_weather_mentions(
                 series,
             )
             updated += 1
+            written.add(key)
+    if parked:
+        write_review(weather_dir, parked)
+        for reason, n in Counter(p["reason"] for p in parked).items():
+            observe("weather", "parked", status="parked", reason=reason, count=n)
+    prune_review(
+        weather_dir, statements=written
+    )  # a statement now written is not waiting
+    alert_needs_date(weather_dir)
     return updated
