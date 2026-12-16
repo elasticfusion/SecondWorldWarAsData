@@ -23,6 +23,9 @@ PEOPLE_OUTPUT_SCHEMA = {
         **METADATA_PROPERTIES,
         "PersonID": ulid_field(),
         "name": {"type": "string", "minLength": 1},
+        # DEPRECATED (2.37): no longer written - a constant "English" said nothing; the write
+        # guard and version_steps.drop_source_language drop it; a mention has its own language
+        # (MENTION_LANGUAGE). Still accepted so a stored record from before stays valid.
         "source_language": make_nullable("string"),
         "rank": make_nullable("string"),
         "nationality": make_nullable("string"),
@@ -65,6 +68,9 @@ PEOPLE_OUTPUT_SCHEMA = {
                             # the storage path of the preserved copy.
                             "retrieved_date": make_nullable("string"),
                             "preserved_path": make_nullable("string"),
+                            # 2.35: the book's award list naming the person, "(P)" posthumous
+                            "listed_in": {"type": ["object", "null"]},
+                            "posthumous": {"type": ["boolean", "null"]},
                         },
                     },
                 },
@@ -96,6 +102,36 @@ PEOPLE_OUTPUT_SCHEMA = {
                             # mention). NOT filled at extraction: the extractor sees no footnote
                             # markers, so the model must not guess a BibliographyID.
                             "BibliographyID": ulid_field(nullable=True),
+                            # 2.34: the source's whole answer; the fields it set first; per field
+                            # the source whose top-level value it disagrees with (recorded, never
+                            # resolved: owner 2026-12-15)
+                            "values": {"type": ["object", "null"]},
+                            "fields_set": {"type": ["array", "null"]},
+                            "differs_from": {"type": ["object", "null"]},
+                            # 2.36: the language of the source's text (English, German, ...; none for
+                            # Wikidata's structured facts); a translated answer (values in
+                            # English) keeps the start of its own text; an entry whose birth /
+                            # death year disagrees with Wikidata's is flagged (recorded, never
+                            # removed): TODO items 6, 10
+                            "language": make_nullable("string"),
+                            "translated": {"type": ["boolean", "null"]},
+                            "original_excerpt": make_nullable("string"),
+                            "identity_check": {"type": ["object", "null"]},
+                        },
+                    },
+                },
+                # 2.34: per source ("Grokipedia", "Wikipedia"; 2.36 "Wikidata", "Wikipedia
+                # (native language)"): last asked, result, page
+                "biography_lookups": {
+                    "type": ["object", "null"],
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["asked_at", "result"],
+                        "properties": {
+                            "asked_at": {"type": "string"},
+                            "result": {"enum": ["found", "not_found", "failed"]},
+                            "page": make_nullable("string"),
                         },
                     },
                 },
@@ -135,6 +171,15 @@ PEOPLE_OUTPUT_SCHEMA = {
                             "check_answer": make_nullable("string"),
                             "check_model": make_nullable("string"),
                             "check_request_id": make_nullable("string"),
+                            # 2.34: a membership a biography source states, with its sentence
+                            "role": make_nullable("string"),
+                            "from": make_nullable("string"),
+                            "to": make_nullable("string"),
+                            "native_name": make_nullable("string"),
+                            "abbreviations": {"type": ["array", "null"]},
+                            "evidence": make_nullable("string"),
+                            "source": make_nullable("string"),
+                            "source_page": make_nullable("string"),
                         },
                     },
                 },

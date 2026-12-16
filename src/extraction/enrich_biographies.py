@@ -18,7 +18,6 @@ from typing import Any, Dict, Optional
 
 import requests
 
-from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
 from src.extraction._entity_common import load_json_index
 from src.utils.record_delta import persist_delta
@@ -483,17 +482,22 @@ def _match_grokipedia_page(
     return None
 
 
-def _build_wikipedia_request(person_name: str) -> tuple[str, dict]:
-    """Build Wikipedia API request parameters. Returns (url, params)."""
+def _build_wikipedia_request(
+    person_name: str, api_url: Optional[str] = None
+) -> tuple[str, dict]:
+    """Build Wikipedia API request parameters (English Wikipedia unless ``api_url`` names
+    another language's API). Returns (url, params). The page's Wikidata item comes back in
+    ``pageprops`` (no extra request)."""
     from src.utils.wikimedia_client import WIKIPEDIA_API
 
-    api_url = WIKIPEDIA_API
+    api_url = api_url or WIKIPEDIA_API
     params = {
         "action": "query",
         "titles": person_name,
-        "prop": "extracts|pageimages|info",
+        "prop": "extracts|pageimages|info|pageprops",
+        "ppprop": "wikibase_item",
         "inprop": "url",
-        "exintro": "True",
+        # the whole article (not exintro, the lead section only: Barton's was 648 characters)
         "explaintext": "True",
         "redirects": "1",
         "piprop": "original",
@@ -881,7 +885,7 @@ def search_wikipedia(person_name: str, timeout: int = 30) -> Optional[str]:
 
     # the cache first: a cached answer costs no request, so it waits for no rate-limit slot (the
     # 5 s wait ran before it, under a lock - every repeat mention of a person paid it)
-    cached = get_cached("wikipedia", person_name)
+    cached = get_cached(_WIKI_CACHE, person_name)
     with _bio_cache_lock:
         _wikipedia_pages.pop(person_name, None)  # never carry a previous page forward
     if cached == "NOT_FOUND":
@@ -963,6 +967,12 @@ def _wikipedia_rate_limit() -> None:
         search_wikipedia._last_call = time.time()  # type: ignore[attr-defined]
 
 
+# the cache of a person's Wikipedia text: the WHOLE article since 2026-12-15 (TODO item 5; the
+# lead-section answers under "wikipedia" are not reused, so a person is fetched once in full)
+_WIKI_CACHE = "wikipedia_article"
+_WIKI_CACHE_BYTES = (
+    300_000  # under DynamoDB's 400 KB item limit, with the key and attributes
+)
 _WIKI_META_HEADER = "WIKI_META: "
 _WIKI_PAGE_URL = "https://en.wikipedia.org/"
 _CONF_EXACT_TITLE, _CONF_NAME_INITIAL, _CONF_SEARCH, _CONF_SURNAME = 0.9, 0.8, 0.7, 0.6
@@ -991,12 +1001,14 @@ def _wikipedia_match(person_name: str, title: str, via: str) -> "tuple[float, st
     return _CONF_SURNAME, "surname-only title match; military-relevant"
 
 
-def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
-    """Remember which page (title, permalink, revision) the accepted text came from; returns
-    the recorded metadata (callers use it instead of re-reading the shared dict)."""
+def wikipedia_page_meta(page: dict, base: str = "") -> dict:
+    """A Wikipedia API page's title, permalink (``base``: the wiki's root, English by default),
+    revision, retrieval date and Wikidata item (when the page has one)."""
     from urllib.parse import quote
 
-    page = _extract_page(data) or {}
+    from src.extraction.wikidata_person import valid_qid
+
+    base = base or _WIKI_PAGE_URL
     title = str(page.get("title") or "")
     try:
         revision: Optional[int] = int(page.get("lastrevid"))  # type: ignore[arg-type]
@@ -1005,18 +1017,28 @@ def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
     slug = quote(title.replace(" ", "_"), safe="_-.,()'")
     url: Optional[str] = None  # no title, no citation to nowhere
     if title.strip():
-        url = f"{_WIKI_PAGE_URL}wiki/{slug}"
+        url = f"{base}wiki/{slug}"
         if revision:
-            url = f"{_WIKI_PAGE_URL}w/index.php?title={slug}&oldid={revision}"
-    confidence, basis = _wikipedia_match(person_name, title, via)
-    meta = {
+            url = f"{base}w/index.php?title={slug}&oldid={revision}"
+    meta: Dict[str, Any] = {
         "title": title,
         "url": url,
         "revision": revision,
         "retrieved_at": utc_today_iso(),
-        "confidence": confidence,
-        "confidence_basis": basis,
     }
+    qid = (page.get("pageprops") or {}).get("wikibase_item")
+    if valid_qid(qid):
+        meta["wikidata"] = qid
+    return meta
+
+
+def _record_wikipedia_page(person_name: str, data: dict, via: str) -> dict:
+    """Remember which page (title, permalink, revision, Wikidata item) the accepted text came
+    from; returns the recorded metadata (callers use it instead of re-reading the shared dict).
+    """
+    meta = wikipedia_page_meta(_extract_page(data) or {})
+    confidence, basis = _wikipedia_match(person_name, meta["title"], via)
+    meta.update(confidence=confidence, confidence_basis=basis)
     with _bio_cache_lock:
         _wikipedia_pages[person_name] = meta
     return meta
@@ -1027,7 +1049,12 @@ def _pack_wikipedia(meta: dict, text: str) -> str:
     ALWAYS packed (``{}`` when no page is known), so an extract that itself starts with the
     header marker is only ever read as text, after the header line this function wrote.
     """
-    return f"{_WIKI_META_HEADER}{json.dumps(meta, sort_keys=True)}\n{text}"
+    header = f"{_WIKI_META_HEADER}{json.dumps(meta, sort_keys=True)}\n"
+    # a DynamoDB item holds at most 400 KB, and the longest articles run past it: the value is
+    # capped in BYTES (UTF-8), so non-Latin text cannot overflow it (a refused write counts as a
+    # DynamoDB outage, and enough of them stop the run)
+    room = max(0, _WIKI_CACHE_BYTES - len(header.encode("utf-8")))
+    return header + text.encode("utf-8")[:room].decode("utf-8", errors="ignore")
 
 
 def _valid_wikipedia_meta(meta: Any) -> bool:
@@ -1038,10 +1065,13 @@ def _valid_wikipedia_meta(meta: Any) -> bool:
     strs = [meta.get(k) for k in ("title", "url", "retrieved_at", "confidence_basis")]
     if not all(isinstance(v, str) and v for v in strs):
         return False
+    from src.extraction.wikidata_person import valid_qid
+
     return (
         meta["url"].startswith(_WIKI_PAGE_URL)
         and _valid_revision(meta.get("revision"))
         and _valid_confidence(meta.get("confidence"))
+        and ("wikidata" not in meta or valid_qid(meta["wikidata"]))
     )
 
 
@@ -1101,7 +1131,7 @@ def _handle_wikipedia_200(person_name: str, data: dict, timeout: int) -> Optiona
         if reason is None:
             _store_wikipedia_image(person_name, data)
             meta = _record_wikipedia_page(person_name, data, "direct")
-            cache_result("wikipedia", person_name, _pack_wikipedia(meta, content))
+            cache_result(_WIKI_CACHE, person_name, _pack_wikipedia(meta, content))
             return content
         observe_warn_counted(
             "enrich_biographies",
@@ -1125,10 +1155,10 @@ def _handle_wikipedia_200(person_name: str, data: dict, timeout: int) -> Optiona
         page_meta = _wikipedia_pages.get(person_name)
     if content:
         cache_result(
-            "wikipedia", person_name, _pack_wikipedia(page_meta or {}, content)
+            _WIKI_CACHE, person_name, _pack_wikipedia(page_meta or {}, content)
         )
     else:
-        cache_result("wikipedia", person_name, content)
+        cache_result(_WIKI_CACHE, person_name, content)  # "" / None: a genuine miss
     return content
 
 
@@ -1139,7 +1169,37 @@ _PRIVATE_SOURCE_KEYS = (
     "_retrieved_at",
     "_confidence",
     "_confidence_basis",
+    "_source_text",  # the text the answer was extracted from (affiliation sentences are checked)
+    "_language",  # the language of that text (English, German, ...); none for structured data
+    "_translated",  # the answer is an English rendering of a text in another language
+    "_original_excerpt",  # the start of a translated text, in its own language
 )
+
+
+_BIO_TEXT_CHARS_DEFAULT = 30000
+
+
+def _bio_text_chars() -> int:
+    """``enrichment.biography_text_chars`` (1000-200000, default 30000): how much of a source's
+    text the extraction reads (was 5000; a whole Wikipedia article runs to tens of thousands).
+    """
+    from src.utils.config import load_config
+
+    raw = (load_config().get("enrichment") or {}).get(
+        "biography_text_chars", _BIO_TEXT_CHARS_DEFAULT
+    )
+    if isinstance(raw, int) and not isinstance(raw, bool) and 1000 <= raw <= 200000:
+        return raw
+    observe_warn_counted(
+        "enrich_biographies",
+        "bad_biography_text_chars",
+        key=("biography_text_chars",),
+        every=500,
+        value=str(raw)[:20],
+        note=f"not a whole number from 1000 to 200000; using {_BIO_TEXT_CHARS_DEFAULT}. Fix "
+        "enrichment.biography_text_chars in config.yaml",
+    )
+    return _BIO_TEXT_CHARS_DEFAULT
 
 
 def extract_biographical_data(
@@ -1156,7 +1216,7 @@ def extract_biographical_data(
         "biography",
         person_name=person_name,
         source_name=source_name,
-        text=source_text[:5000],
+        text=source_text[: _bio_text_chars()],
     )
 
     # ONE billed call: a failure is not retried here (a retry with use_cache=False paid a second
@@ -1383,17 +1443,36 @@ def _search_and_enrich(
     bio_profile: Dict[str, Any],
     grok_client: GrokClient,
 ) -> bool:
-    """Search source and enrich if data found. Returns True if enriched."""
+    """Ask one source and record its answer and the lookup (found / not_found / failed, with
+    the page). Returns True when it gave data. A batch-collected extraction records nothing.
+    """
+    from src.extraction import biography_sources as bs
+    from src.utils.wikimedia_client import PEOPLE, lookup_was_transient
+
     logger.info("  Searching %s...", source_name)
+    today = utc_today_iso()
     text = search_func(person_name)
-
-    if text:
-        data = extract_biographical_data(person_name, text, source_name, grok_client)
-        if data:
-            _attach_source_meta(data, person_name, source_name)
-            return _merge_enrichment(bio_profile, data)
-
-    return False
+    data = (
+        extract_biographical_data(person_name, text, source_name, grok_client)
+        if text
+        else None
+    )
+    if lookup_was_transient(PEOPLE, person_name, data):
+        bs.record_lookup(bio_profile, source_name, bs.FAILED, None, today)
+        return False
+    if not data:
+        bs.record_lookup(bio_profile, source_name, bs.NOT_FOUND, None, today)
+        return False
+    _attach_source_meta(data, person_name, source_name)
+    data["_source_text"] = text[
+        : _bio_text_chars()
+    ]  # what Grok read: sentences are checked
+    page = _pop_source_provenance(dict(data))["page"]  # the validated page, as merged
+    added = _merge_enrichment(bio_profile, data)
+    bs.record_lookup(
+        bio_profile, source_name, bs.FOUND if added else bs.NOT_FOUND, page, today
+    )
+    return added
 
 
 def _attach_source_meta(
@@ -1419,7 +1498,9 @@ def _attach_source_meta(
         data["_retrieved_at"] = meta.get("retrieved_at")
         data["_confidence"] = meta.get("confidence")
         data["_confidence_basis"] = meta.get("confidence_basis")
+        data["_language"] = "English"
         return
+    data["_language"] = "English"  # Grokipedia is English
     page = _source_page_url(person_name, source_name)
     if page:
         data["_source_url"] = page
@@ -1444,7 +1525,7 @@ def _follow_references(bio_profile: Dict[str, Any], grok_client: GrokClient) -> 
     logger.info("  Following %d reference(s)...", len(references))
     enriched = False
     for data in search_references(references, grok_client):
-        enriched = _merge_enrichment(bio_profile, data) or enriched
+        enriched = _merge_enrichment(bio_profile, data, reference=True) or enriched
     return enriched
 
 
@@ -1599,7 +1680,7 @@ def _load_person_for_enrichment(person_file: Path) -> Optional[tuple]:
     if not person_name:
         return None
 
-    bio_profile = person_data.get("biographical_profile", {})
+    bio_profile = person_data.get("biographical_profile") or {}
     if _is_already_enriched(
         person_data
     ):  # the ONE gate (the in-place path uses it too)
@@ -1628,16 +1709,25 @@ def _run_enrichment_steps(
     with _bio_cache_lock:
         _portrait_contexts[person_name] = (grok_client, pc.year_range(person_data))
         _portrait_pending.discard(person_name)
+    from src.extraction import biography_sources as bs
+
+    due = bs.sources_to_ask(person_data)
+    searches = (("Grokipedia", search_grokipedia), ("Wikipedia", search_wikipedia))
     try:
-        added = _search_and_enrich(
-            person_name, "Grokipedia", search_grokipedia, bio_profile, grok_client
-        )
-        added = (
-            _search_and_enrich(
-                person_name, "Wikipedia", search_wikipedia, bio_profile, grok_client
-            )
-            or added
-        )
+        added = False
+        for source_name, search in searches:
+            if source_name in due:
+                added = (
+                    _search_and_enrich(
+                        person_name, source_name, search, bio_profile, grok_client
+                    )
+                    or added
+                )
+        # Wikidata (facts, identity check) and the native-language article, from the
+        # Wikipedia page's item: TODO items 6 and 10
+        from src.extraction.biography_wikidata import wikidata_steps
+
+        added = wikidata_steps(person_name, bio_profile, grok_client, due) or added
         with _bio_cache_lock:
             queued = person_name in _portrait_pending
         if (
@@ -1672,7 +1762,7 @@ def enrich_person_biography(
     logger.info("Enriching: %s", person_name)
 
     try:
-        enriched = _run_enrichment_steps(
+        added = _run_enrichment_steps(
             person_name, bio_profile, grok_client, search_references_flag, person_data
         )
     except BatchModeCollecting:
@@ -1682,50 +1772,22 @@ def enrich_person_biography(
         _find_not_stored(person_name, e)
         return False
 
-    from src.utils.wikimedia_client import PEOPLE, lookup_was_transient
-
-    if lookup_was_transient(PEOPLE, person_name, enriched):
-        # Wikipedia rate limited / blocked / unreachable: unknown, not "not found". Leave the record
-        # unstamped so the next run looks again (not_found would suppress it for 90 days).
-        return False
-
-    if not enriched:
-        logger.info("  No new data found")
-        person_data["enrichment_status"] = "not_found"
-        person_data["last_enrichment_search"] = utc_today_iso()
-        if not persist_delta(person_file, base, person_data, "people", entity="people"):
-            observe_warn_counted(
-                "enrich_biographies",
-                "not_found_not_written",
-                key=(getattr(person_file, "name", str(person_file)),),
-                file=getattr(person_file, "name", str(person_file)),
-                note="A person had no data found but the not_found stamp could not be written "
-                "(the write guard refused or the file is gone), so they are searched again next "
-                "run (a paid search). See the preceding write-guard alert",
-            )
-        return False
-
-    person_data["biographical_profile"] = bio_profile
-    person_data["enrichment_status"] = "enriched"
-    person_data["last_enrichment_search"] = utc_today_iso()
-
-    # Authoritative award citations (US personnel in an award context): fill
-    # verbatim citation text + provenance from Hall of Valor (direct, polite,
-    # cached) — preferred over the search-engine valor path. Fail-safe: any error
-    # leaves awards as-is. See AWARD_SOURCING.md.
-    _source_award_citations(person_data)
-
-    # Civilian group memberships implied by title/aliases (House/state/party). Born
-    # date-UNVERIFIED (point-in-time honorific); a deliberate, opt-in Grok temporal
-    # validation confirms them before they are asserted as fact. Fail-safe.
-    _derive_and_validate_title_memberships(person_data, grok_client)
-
+    enriched, changed = _finish_enrichment(
+        person_data, bio_profile, grok_client, bool(added)
+    )
+    if not changed:
+        return False  # an outage before any lookup was recorded: left as it was
     try:
         from src.extraction.people import (
             Person,
         )  # pylint: disable=import-outside-toplevel
 
-        Person(**person_data)
+        if (
+            person_data.get("enrichment_status") == "enriched"
+        ):  # as before: a lookup-only
+            Person(
+                **person_data
+            )  # update of a record with no data is not model-validated
     except Exception as e:
         observe_error(
             "biographies",
@@ -1740,8 +1802,38 @@ def enrich_person_biography(
 
     if not persist_delta(person_file, base, person_data, "people", entity="people"):
         return False  # refused (the guard alerted) or gone: not saved, not counted
-    logger.info("  ✅ Enriched %s", person_name)
-    return True
+    if enriched:
+        logger.info("  ✅ Enriched %s", person_name)
+    else:
+        logger.info("  No new data found")
+    return enriched
+
+
+def _finish_enrichment(
+    person_data: Dict[str, Any],
+    bio_profile: Dict[str, Any],
+    grok_client: Any,
+    added: bool = False,
+) -> "tuple[bool, bool]":
+    """After the due sources were asked (both entry points): the status from what has been
+    recorded (``enriched`` once any source answered; ``not_found`` only when none failed this
+    pass, so an outage is not taken for a miss), the search date, then the award citations for
+    every person with an award (whatever the biography lookups found: TODO item 12b) and the
+    title memberships. Returns (has biography data, the record changed)."""
+    from src.extraction import biography_sources as bs
+    from src.utils.wikimedia_client import PEOPLE, lookup_was_transient
+
+    person_data["biographical_profile"] = bio_profile
+    # an outage this pass (a failed lookup, or one flagged by any other step) is not a miss
+    flagged = lookup_was_transient(PEOPLE, person_data.get("name", ""), None)
+    status, stamped, asked = bs.stamp_status(person_data, bio_profile, added, flagged)
+    # Authoritative award citations (Hall of Valor ...): fail-safe, see AWARD_SOURCING.md
+    _source_award_citations(person_data)
+    if status == "enriched":
+        # Civilian group memberships implied by title/aliases (date-unverified; an opt-in Grok
+        # temporal validation confirms them). Fail-safe.
+        _derive_and_validate_title_memberships(person_data, grok_client)
+    return bool(added), stamped or asked
 
 
 def _is_already_enriched(person_data: Dict[str, Any]) -> bool:
@@ -1749,16 +1841,9 @@ def _is_already_enriched(person_data: Dict[str, Any]) -> bool:
     not_found). Mirrors the skip logic in ``_load_person_for_enrichment`` so the
     in-place and file-based paths gate identically.
     """
-    if person_data.get("enrichment_status") == "enriched":
-        return True  # enriched from what the sources had (even without a birth date / details)
-    bio_profile = person_data.get("biographical_profile") or {}
-    if bio_profile.get("birth_date") or bio_profile.get("biographical_details"):
-        return True
-    if person_data.get("enrichment_status") == "not_found" and not should_re_search(
-        person_data
-    ):
-        return True
-    return False
+    from src.extraction import biography_sources as bs
+
+    return not bs.sources_to_ask(person_data)
 
 
 def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool:
@@ -1790,7 +1875,7 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
     logger.info("Enriching (phase 2): %s", person_name)
 
     try:
-        enriched = _run_enrichment_steps(
+        added = _run_enrichment_steps(
             person_name,
             bio_profile,
             grok_client,
@@ -1804,30 +1889,7 @@ def enrich_person_from_sources(person_data: Dict[str, Any], grok_client) -> bool
         _find_not_stored(person_name, e)
         return False
 
-    from src.utils.wikimedia_client import PEOPLE, lookup_was_transient
-
-    if lookup_was_transient(PEOPLE, person_name, enriched):
-        # Wikipedia rate limited / blocked / unreachable: unknown, not "not found". Leave the record
-        # unstamped so the next run looks again (not_found would suppress it for 90 days).
-        return False
-
-    if not enriched:
-        person_data["enrichment_status"] = "not_found"
-        person_data["last_enrichment_search"] = utc_today_iso()
-        return True
-
-    person_data["biographical_profile"] = bio_profile
-    person_data["enrichment_status"] = "enriched"
-    person_data["last_enrichment_search"] = utc_today_iso()
-
-    # Authoritative award citations (opt-in via enrichment.award_citations). Fail-safe.
-    _source_award_citations(person_data)
-
-    # Title/alias-implied civilian memberships (date-unverified; opt-in Grok temporal
-    # validation via TITLE_MEMBERSHIP_VALIDATE). Fail-safe.
-    _derive_and_validate_title_memberships(person_data, grok_client)
-
-    return True
+    return _finish_enrichment(person_data, bio_profile, grok_client, bool(added))[1]
 
 
 def _merge_simple_fields(
@@ -1907,9 +1969,7 @@ def _pop_source_provenance(enrichment: Dict[str, Any]) -> Dict[str, Any]:
     (Grokipedia article / Wikipedia permalink) is accepted; a missing/invalid confidence falls
     back to the documented default with its basis recorded."""
     page = enrichment.pop("_source_url", None)
-    if not (
-        isinstance(page, str) and page.startswith((_GROKIPEDIA_PAGE, _WIKI_PAGE_URL))
-    ):
+    if not _citable_page(page):
         page = None
     confidence = enrichment.pop("_confidence", None)
     basis = enrichment.pop("_confidence_basis", None)
@@ -1918,45 +1978,115 @@ def _pop_source_provenance(enrichment: Dict[str, Any]) -> Dict[str, Any]:
             _DEFAULT_EXTERNAL_CONFIDENCE,
             "default for an external source",
         )
+    language = enrichment.pop("_language", None)
+    excerpt = enrichment.pop("_original_excerpt", None)
     return {
         "page": page,
         "page_title": enrichment.pop("_page_title", None),
         "retrieved_at": enrichment.pop("_retrieved_at", None),
         "confidence": confidence,
         "confidence_basis": basis,
+        "language": language if isinstance(language, str) else None,
+        "translated": enrichment.pop("_translated", None) is True,
+        "original_excerpt": str(excerpt)[:_EXCERPT_CHARS] if excerpt else None,
     }
 
 
-def _merge_enrichment(bio_profile: Dict[str, Any], enrichment: Dict[str, Any]) -> bool:
-    """Merge enrichment data into biographical profile.
+_EXCERPT_CHARS = 500  # a translated source's own words kept with its entry
+_OTHER_WIKIPEDIA = re.compile(r"^https://[a-z]{2,3}\.wikipedia\.org/")
 
-    Returns True if any new data was added.
+
+def _citable_page(page: Any) -> bool:
+    """A page URL this module builds: a Grokipedia article, a Wikipedia permalink (English or
+    another language's), a Wikidata item."""
+    from src.extraction.wikidata_person import WIKIDATA_PAGE
+
+    return isinstance(page, str) and (
+        page.startswith((_GROKIPEDIA_PAGE, _WIKI_PAGE_URL, WIKIDATA_PAGE))
+        or bool(_OTHER_WIKIPEDIA.match(page))
+    )
+
+
+def _merge_enrichment(
+    bio_profile: Dict[str, Any], enrichment: Dict[str, Any], reference: bool = False
+) -> bool:
+    """Record one source's answer (``biography_sources``: owner 2026-12-15, "DO NOT RESOLVE
+    CONFLICTS, simply record the data"): its whole answer in its own entry; top-level fields keep
+    the first value recorded (an empty one is filled), list fields are the union, stated group
+    affiliations are added citing the page (only when their sentence is in the text the source
+    gave). ``reference``: a page about ANOTHER entity the person's source points to (a unit, a
+    related person) - it only fills empty fields, as before; its answer, differences and
+    affiliations are not this person's. Returns True when the source gave any data.
     """
+    from src.extraction import biography_sources as bs
+    from src.extraction.people import BIO_SIMPLE_FIELDS
+
     source = enrichment.pop("_source", "Unknown")
     prov = _pop_source_provenance(enrichment)
-
+    source_text = str(enrichment.pop("_source_text", "") or "")
+    values = bs.answer_values(enrichment)
+    if not values:
+        return False
     before = copy.deepcopy(bio_profile)
-    modified = _merge_simple_fields(bio_profile, enrichment)
-    modified = _merge_list_fields(bio_profile, enrichment) or modified
-    modified = _merge_family(bio_profile, enrichment) or modified
+    _merge_simple_fields(bio_profile, enrichment)
+    _merge_list_fields(bio_profile, enrichment)
+    _merge_family(bio_profile, enrichment)
+    if reference:
+        return _record_reference(bio_profile, before, source, prov, enrichment)
+    _add_stated_affiliations(bio_profile, values, source, prov["page"], source_text)
+    entry = bs.source_entry(
+        before, bio_profile, source, prov, values, BIO_SIMPLE_FIELDS
+    )
+    bs.put_entry(bio_profile, entry)
+    if entry.get("differs_from"):
+        observe_info(
+            "biographies",
+            "sources_differ",
+            source=source,
+            fields=",".join(sorted(entry["differs_from"])),
+            note="recorded, not resolved: the entry's differs_from names the other source",
+        )
+    return True
 
-    if modified:
-        entry: Dict[str, Any] = {
-            "source": source,
-            "page": prov["page"],
-            "confidence": prov["confidence"],
-            "confidence_basis": prov["confidence_basis"],
-            # only the keys that actually changed the record, not everything Grok returned
-            "fields_sourced": [
-                k for k in enrichment if bio_profile.get(k) != before.get(k)
-            ],
-        }
-        for key in ("page_title", "retrieved_at"):
-            if prov[key]:
-                entry[key] = prov[key]
-        bio_profile.setdefault("biography_sources", []).append(entry)
 
-    return modified
+def _record_reference(bio_profile, before, source, prov, enrichment) -> bool:
+    """A followed reference's entry: the fields it filled, as before (no values / affiliations)."""
+    filled = [k for k in enrichment if bio_profile.get(k) != before.get(k)]
+    if not filled:
+        return False
+    entry: Dict[str, Any] = {
+        "source": source,
+        "page": prov["page"],
+        "confidence": prov["confidence"],
+        "confidence_basis": prov["confidence_basis"],
+        "fields_sourced": filled,
+        "fields_set": filled,
+    }
+    bio_profile.setdefault("biography_sources", []).append(entry)
+    return True
+
+
+def _add_stated_affiliations(bio_profile, values, source, page, source_text) -> None:
+    from src.extraction import biography_sources as bs
+    from src.extraction.people import _merge_group_affiliations
+
+    stated, dropped = bs.cite_affiliations(values, source, page, source_text)
+    if stated:
+        bio_profile["group_affiliations"] = _merge_group_affiliations(
+            bio_profile.get("group_affiliations", []), stated
+        )
+    if dropped:
+        observe_warn_counted(
+            "biographies",
+            "affiliations_not_recorded",
+            key=(source,),
+            every=50,
+            source=source,
+            dropped=dropped,
+            note="group affiliations Grok gave without a sentence found in the source's text "
+            "(or past the per-answer cap) were not recorded; they stay in the entry's values. "
+            "Many of these: check prompts/biography.yaml's evidence rule against the answers",
+        )
 
 
 _DEFAULT_EXTERNAL_CONFIDENCE = (
@@ -2059,9 +2189,18 @@ def _member_entry(
     }
     # Civilian memberships carry provenance so the group side knows an unverified
     # title membership is PROVISIONAL (not a confirmed member).
-    for extra in ("membership_kind", "date_verified", "implied_from_title"):
-        if extra in unit:
+    for extra in (
+        "membership_kind",
+        "date_verified",
+        "implied_from_title",
+        "source_page",
+    ):
+        if unit.get(extra) is not None:
             member[extra] = unit[extra]
+    if unit.get(
+        "source"
+    ):  # the biography source that states the membership (its page above)
+        member["stated_by"] = unit["source"]
     # A date-unverified membership is lower confidence on the group side.
     if unit.get("date_verified") is False and unit.get("implied_from_title"):
         member["confidence"] = 0.3
@@ -2131,7 +2270,12 @@ def _link_person_to_groups(
         person_data=person_data,
     )
     linked += _link_affiliations(
-        affiliations, group_index, people_groups_dir, person_id, person_name
+        affiliations,
+        group_index,
+        people_groups_dir,
+        person_id,
+        person_name,
+        person_data=person_data,
     )
     return linked
 
@@ -2187,7 +2331,10 @@ def _validate_and_canonicalize_unit(
         return None
 
 
-def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
+def _provisional_group_event_mentions(
+    person_data: Dict[str, Any],
+    context: str = "Unit membership derived from a person's service record",
+) -> list:
     """Carry the person's event/source lineage onto a minted group so the group is traceable
     back to WHERE it came from ("track the event source"). No mention id (owner D38); the
     EventID/Sub_eventID references are preserved verbatim (never re-minted)."""
@@ -2200,9 +2347,7 @@ def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
         # Build omitting falsy keys: the GROUPS event_mentions schema makes EventID NON-nullable,
         # while a person's EventID is nullable — so a None/absent reference must be OMITTED, never
         # written as null (the item has no `required` list, so omission is schema-valid).
-        item: Dict[str, Any] = {
-            "context": "Unit membership derived from a person's service record",
-        }
+        item: Dict[str, Any] = {"context": context}
         for key in (
             "EventID",
             "Event_Name",
@@ -2219,12 +2364,82 @@ def _provisional_group_event_mentions(person_data: Dict[str, Any]) -> list:
     return out
 
 
+def _unit_group_kind(unit_name: str, person_name: str) -> Dict[str, Any]:
+    """The provisional-group fields of a military unit minted from a person's units_served."""
+    return {
+        "group_type": "military_unit",
+        "context": "Unit membership derived from a person's service record",
+        "description": (
+            f"Military unit, provisionally created from the service record of "
+            f"{person_name or 'a person'} (source reference: \"{unit_name}\"). "
+            "Not yet independently extracted from a narrative source."
+        ),
+        "reason": (
+            "provisional: bootstrapped from a person's units_served (LLM-validated as a real "
+            f'formation, canonicalized from "{unit_name}"); awaiting narrative extraction / '
+            "dedup confirmation"
+        ),
+    }
+
+
+# a stated affiliation's group_kind -> the people_group's group_type
+# (prompts/people_groups.yaml's group_type vocabulary; it has no civilian type, so
+# civilian_organization is new)
+_AFFILIATION_GROUP_TYPES = {
+    "party": "political_party",
+    "armed_service": "military_unit",
+    "government": "government_organization",
+    "paramilitary": "military_unit",
+    "civilian_org": "civilian_organization",
+}
+
+
+def _affiliation_aliases(aff: Dict[str, Any]) -> list:
+    """A created group's other names: the native name and the abbreviations."""
+    names = [aff.get("native_name"), *(aff.get("abbreviations") or [])]
+    return [
+        n.strip()
+        for n in names
+        if isinstance(n, str) and len(n.strip()) >= 3 and n.strip() != aff.get("group")
+    ]
+
+
+def _affiliation_group_kind(aff: Dict[str, Any], person_name: str) -> Dict[str, Any]:
+    """The provisional-group fields of a group minted from a biography source's stated
+    affiliation: its sentence and page are the group's provenance."""
+    who = person_name or "a person"
+    source = aff.get("source") or "a biography source"
+    page = aff.get("source_page") or ""
+    at = f" ({page})" if page else ""
+    return {
+        "group_type": _AFFILIATION_GROUP_TYPES[str(aff.get("group_kind"))],
+        "context": f"Affiliation of {who} stated by {source}",
+        # the page's own sentence is kept as the name's provenance, not in the description (a
+        # later prompt reads descriptions)
+        "description": f"Created from {source}'s statement that {who} belonged to it{at}. "
+        "Not yet independently extracted from a narrative source.",
+        "provenance": {
+            "group_name": {
+                "sourced_from": "biography_affiliation",
+                "source": source,
+                "page": page or None,
+                "evidence": str(aff.get("evidence") or "")[:500],
+                "person": who,
+            }
+        },
+        "reason": f"provisional: created from a biography source's stated affiliation "
+        f"({source}{at}); awaiting narrative extraction / dedup confirmation",
+        "aliases": _affiliation_aliases(aff),
+    }
+
+
 def _create_provisional_group(
     unit_name: str,
     canon: Dict[str, str],
     group_index: Dict[str, str],
     people_groups_dir: Path,
     person_data: Dict[str, Any],
+    kind: Optional[Dict[str, Any]] = None,
 ) -> Optional[Path]:
     """Mint a PROVISIONAL military-unit people_group derived from a person's unit affiliation.
 
@@ -2242,26 +2457,23 @@ def _create_provisional_group(
 
         canonical = canon["canonical"]
         person_name = person_data.get("name", "")
-        ems = _provisional_group_event_mentions(person_data)
+        spec = kind or _unit_group_kind(unit_name, person_name)
+        ems = _provisional_group_event_mentions(person_data, spec["context"])
         first_em = ems[0] if ems else {}
         group: Dict[str, Any] = {
             "group_name": canonical,
             "name": canonical,
-            "group_type": "military_unit",
-            "description": (
-                f"Military unit, provisionally created from the service record of "
-                f"{person_name or 'a person'} (source reference: \"{unit_name}\"). "
-                "Not yet independently extracted from a narrative source."
-            ),
+            "group_type": spec["group_type"],
+            "description": spec["description"],
             "members": [],
             "event_mentions": ems,
             "enrichment_status": "ambiguous",
-            "enrichment_ambiguity_reason": (
-                "provisional: bootstrapped from a person's units_served (LLM-validated as a real "
-                f'formation, canonicalized from "{unit_name}"); awaiting narrative extraction / '
-                "dedup confirmation"
-            ),
+            "enrichment_ambiguity_reason": spec["reason"],
         }
+        if spec.get("aliases"):
+            group["aliases"] = list(spec["aliases"])
+        if spec.get("provenance"):
+            group["_provenance"] = spec["provenance"]
         if canon.get("echelon"):
             group["military_hierarchy"] = {"echelon": canon["echelon"]}
 
@@ -2301,6 +2513,7 @@ def _resolve_saved_group_path(
     """Resolve the path _save_group wrote (via index.json), update the in-memory index, and
     verify the file actually exists (a blocked write must NOT yield a phantom path)."""
     from src.extraction.people_groups import _name_to_filename
+    from src.utils.find_queue import clean_for_log
     from src.utils.text_utils import normalize_name
 
     index_file = people_groups_dir / "index.json"
@@ -2323,8 +2536,8 @@ def _resolve_saved_group_path(
     observe_info(
         "group",
         "provisional_created",
-        unit=unit_name,
-        canonical=canonical,
+        unit=clean_for_log(unit_name, 80),
+        canonical=clean_for_log(canonical, 80),
         derived_from_person=person_data.get("PersonID", ""),
     )
     return created_path
@@ -2408,12 +2621,48 @@ def _link_units(
     return linked
 
 
+def _affiliation_names(aff: Dict[str, Any]) -> list:
+    """The names a group affiliation is looked up by: its name and native name - not its
+    abbreviations (a short one, "SS" or "Army", would join the person to whichever group has that
+    name; they are kept as the created group's aliases)."""
+    names = [aff.get("group"), aff.get("native_name")]
+    return [n for n in names if isinstance(n, str) and n.strip()]
+
+
+def _affiliation_group_file(aff, group_index, people_groups_dir, person_data):
+    """The group of an affiliation: found under any of its names; else, for a membership a
+    biography source states (with its sentence), created (TODO item 3: "if need create a
+    People_Group"), when its kind is one the prompt names. A title-implied membership never
+    creates one."""
+    for name in _affiliation_names(aff):
+        found = _find_group_file_by_name(name, group_index, people_groups_dir)
+        if found:
+            return found
+    if (
+        person_data is None
+        or aff.get("implied_from_title")
+        or not aff.get("evidence")
+        or aff.get("group_kind") not in _AFFILIATION_GROUP_TYPES
+    ):
+        return None
+    canon = {"canonical": str(aff["group"]).strip(), "echelon": ""}
+    kind = _affiliation_group_kind(aff, person_data.get("name", ""))
+    return _create_provisional_group(
+        canon["canonical"], canon, group_index, people_groups_dir, person_data, kind
+    )
+
+
 def _link_affiliations(
-    affiliations, group_index, people_groups_dir, person_id, person_name
+    affiliations,
+    group_index,
+    people_groups_dir,
+    person_id,
+    person_name,
+    person_data=None,
 ) -> int:
-    """Link a person to civilian group memberships (legislature/state/party, incl. title-implied).
-    The membership's date_verified flag travels onto the member record (unverified title
-    membership -> PROVISIONAL member). Returns count linked."""
+    """Link a person to non-unit group memberships (party, armed service, government body,
+    organisation; title-implied ones too). The membership's date_verified flag travels onto the
+    member record (unverified -> PROVISIONAL member). Returns count linked."""
     linked = 0
     for aff in affiliations:
         if not isinstance(aff, dict):
@@ -2421,12 +2670,17 @@ def _link_affiliations(
         gname = aff.get("group", "")
         if not gname:
             continue
-        group_file = _find_group_file_by_name(gname, group_index, people_groups_dir)
+        group_file = _affiliation_group_file(
+            aff, group_index, people_groups_dir, person_data
+        )
         if not group_file:
             continue
         member = {
-            "role": "Member",
-            "from": aff.get("as_of_source_date"),
+            "role": aff.get("role") or "Member",
+            "from": aff.get("from") or aff.get("as_of_source_date"),
+            "to": aff.get("to"),
+            "source": aff.get("source"),
+            "source_page": aff.get("source_page"),
             "membership_kind": aff.get("group_kind"),
             "date_verified": bool(aff.get("date_verified")),
             "implied_from_title": bool(aff.get("implied_from_title")),
@@ -2434,16 +2688,23 @@ def _link_affiliations(
         if _add_member_to_group(group_file, person_id, person_name, member):
             linked += 1
             tag = "verified" if member["date_verified"] else "provisional"
-            logger.info("  Linked %s → %s [%s]", person_name, gname, tag)
+            from src.utils.find_queue import clean_for_log
+
+            logger.info(
+                "  Linked %s → %s [%s]", person_name, clean_for_log(gname, 80), tag
+            )
     return linked
 
 
 def _find_group_file_by_name(name, group_index, groups_dir):
-    """Find a group file for a civilian membership by exact case-insensitive name.
-    (Civilian org names are not unit-key resolvable; GroupID-based reconciliation is
-    handled by dedup/merge, not here.)"""
+    """Find a group file for a civilian membership by name (case-insensitive, or the index's
+    normalised form). (Civilian org names are not unit-key resolvable; GroupID-based
+    reconciliation is handled by dedup/merge, not here.)"""
+    from src.utils.text_utils import normalize_name
+
+    wanted = {(name or "").lower(), normalize_name(name or "")}
     for key, filename in group_index.items():
-        if key.lower() == (name or "").lower():
+        if key.lower() in wanted:
             p = groups_dir / filename
             if p.exists():
                 return p

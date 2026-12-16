@@ -15,6 +15,8 @@ from typing import List, Dict, Any, Set, Optional
 from difflib import SequenceMatcher
 
 from src.utils.entity_records import mention_sub_event
+from src.dedup.rank_grades import name_words, rank_signal
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 
@@ -714,6 +716,49 @@ def _check_middle_name_variant(
     return [], 0.0
 
 
+def _given_tokens(name: str) -> list[str]:
+    """The name's given words (its leading rank phrase and a suffix off, lower case, dots
+    dropped; "H.H." is two initials); the surname is not among them."""
+    parts: list[str] = []
+    for p in name.split():
+        parts.extend(x for x in re.split(r"\.(?=\w)", p.strip(",")) if x)
+    return name_words(" ".join(parts))[:-1]
+
+
+def _initials_stand_for(short: list[str], full: list[str]) -> bool:
+    """``short`` is all initials, ``full`` has at least one full given name, and the initials
+    are the first letters of ``full``'s given names, in order."""
+    if not short or not full or len(short) > len(full):
+        return False
+    if not all(len(t) == 1 for t in short) or all(len(t) == 1 for t in full):
+        return False
+    return [t[0] for t in full[: len(short)]] == short
+
+
+def _namesake_risk(name1: str, name2: str) -> bool:
+    """A rank gap means two people here: one name is a bare surname, or the first names
+    differ (John / Walter Smith). The same first name across a promotion (Lt. Col. and General
+    Dwight D. Eisenhower) is one person: no penalty."""
+    if _is_ambiguous_name(name1) or _is_ambiguous_name(name2):
+        return True
+    g1, g2 = _given_tokens(name1), _given_tokens(name2)
+    return bool(g1 and g2 and g1[0][0] != g2[0][0])
+
+
+def _check_initials(
+    name1: str, name2: str, last1: str, last2: str
+) -> tuple[list[str], float]:
+    """Initials that stand for the other name's given names ("R. D. Rae" / "Robert D. Rae",
+    same surname): a match signal (owner 2026-12-15, Capt. Robert D. Rae was never paired).
+    """
+    if last1 != last2:
+        return [], 0.0
+    g1, g2 = _given_tokens(name1), _given_tokens(name2)
+    if _initials_stand_for(g1, g2) or _initials_stand_for(g2, g1):
+        return ["Initials match"], 0.5
+    return [], 0.0
+
+
 def _middle_tokens(name: str) -> list[str]:
     """Core (non-suffix, len>1) tokens EXCLUDING first + last — i.e. middle names."""
     suffixes = {"jr.", "jr", "sr.", "sr", "ii", "iii", "iv"}
@@ -942,6 +987,7 @@ def _score_pair(
         _check_single_name(name1, name2, last1, last2, person1, person2),
         _check_unicode_variants(name1, name2),
         _check_middle_name_variant(name1, name2, last1, last2),
+        _check_initials(name1, name2, last1, last2),
         _check_event_overlap(person1, person2),
         alias,
         urls,
@@ -974,6 +1020,13 @@ def _score_pair(
         r, c = _proximity_and_rank_score(
             person1, person2, text_index, cfg, name1, name2, last1
         )
+        all_reasons.extend(r)
+        total_confidence += c
+
+    # Rank as a signal of its own (src/dedup/rank_grades): far-apart grades are two people when
+    # one name is a bare surname; not counted twice with the proximity rank penalty above
+    if not any(x.startswith("Rank differs") for x in all_reasons):
+        r, c = rank_signal(person1, person2, cfg, bare=_namesake_risk(name1, name2))
         all_reasons.extend(r)
         total_confidence += c
 
@@ -1262,7 +1315,7 @@ def _build_pairwise_matches(
                     raw_pairs.append((i, j, reasons, confidence))
 
     # Limit single-word names to their best match only
-    return _limit_single_name_matches(raw_pairs, people_data)
+    return _limit_single_name_matches(raw_pairs, people_data, cfg.tie_margin)
 
 
 def _is_ambiguous_name(name: str) -> bool:
@@ -1295,49 +1348,108 @@ def _is_ambiguous_name(name: str) -> bool:
     return len(non_title) <= 1
 
 
+TIE_REASON = "Tied best matches for a bare surname: merge with ONE of them, not all"
+
+
+def _ranked_candidates(
+    pairs: list[tuple[int, int, list[str], float]],
+    ambiguous_indices: set[int],
+) -> dict[int, list[tuple[int, int, list[str], float]]]:
+    """For each ambiguous person, its pairs with non-ambiguous names, best first."""
+    ranked: dict[int, list] = {}
+    for pair in pairs:
+        i, j, _reasons, _conf = pair
+        for idx, other in ((i, j), (j, i)):
+            if idx in ambiguous_indices and other not in ambiguous_indices:
+                ranked.setdefault(idx, []).append(pair)
+    for cands in ranked.values():
+        cands.sort(key=lambda p: p[3], reverse=True)
+    return ranked
+
+
 def _best_nonambiguous_match(
     pairs: list[tuple[int, int, list[str], float]],
     ambiguous_indices: set[int],
-) -> dict[int, tuple[int, int, list[str], float]]:
-    """For each ambiguous person, find their best match to a non-ambiguous name."""
+    margin: float = 0.1,
+) -> "tuple[dict[int, tuple[int, int, list[str], float]], dict[int, list]]":
+    """For each ambiguous person, (its best match to a non-ambiguous name, or its TIED best
+    matches when two or more score within ``margin`` of the best: no silent pick - owner
+    2026-12-15, "Arnold" was merged with the first file alphabetically)."""
     best: dict[int, tuple[int, int, list[str], float]] = {}
-    for pair in pairs:
-        i, j, reasons, confidence = pair
-        for idx, other in ((i, j), (j, i)):
-            if idx in ambiguous_indices and other not in ambiguous_indices:
-                if idx not in best or confidence > best[idx][3]:
-                    best[idx] = pair
-    return best
+    ties: dict[int, list] = {}
+    linked = {frozenset((i, j)) for i, j, _r, _c in pairs}
+    for idx, cands in _ranked_candidates(pairs, ambiguous_indices).items():
+        tied = [p for p in cands if cands[0][3] - p[3] < margin]
+        if len(tied) > 1 and not _one_person(idx, tied, linked):
+            ties[idx] = tied
+        else:
+            best[idx] = cands[0]
+    return best, ties
+
+
+def _one_person(idx: int, tied: list, linked: set) -> bool:
+    """The tied candidates match each other ("George Marshall" / "George C. Marshall"): they
+    are one person, not a choice - the best joins the group and the others follow by their own
+    match."""
+    others = [j if i == idx else i for i, j, _r, _c in tied]
+    return all(
+        frozenset((a, b)) in linked
+        for k, a in enumerate(others)
+        for b in others[k + 1 :]
+    )
 
 
 def _limit_single_name_matches(
     pairs: list[tuple[int, int, list[str], float]],
     people_data: List[Dict[str, Any]],
+    margin: float = 0.1,
 ) -> list[tuple[int, int, list[str], float]]:
     """For each ambiguous person, keep only their best match to a non-ambiguous name.
 
     Ambiguous names (e.g. "Marshall", "General Marshall") can match multiple
     different people. To prevent bridging, each ambiguous name only connects
-    to its best non-ambiguous match. Ambiguous-to-ambiguous pairs are dropped.
+    to its best non-ambiguous match. Ambiguous-to-ambiguous pairs are dropped. When the best
+    matches TIE, all of them are kept for review with ``TIE_REASON`` (and said): the reviewer
+    picks one.
     """
     ambiguous_indices = {
         i
         for i, p in enumerate(people_data)
         if "name" in p and _is_ambiguous_name(p["name"])
     }
-
     if not ambiguous_indices:
         return pairs
+    best, ties = _best_nonambiguous_match(pairs, ambiguous_indices, margin)
+    keep_ids = {id(p) for p in best.values()}
+    out = [p for p in pairs if _kept(p, ambiguous_indices, keep_ids)]
+    for idx, tied in ties.items():
+        _say_tie(people_data, idx, tied)
+        out.extend((i, j, [*reasons, TIE_REASON], conf) for i, j, reasons, conf in tied)
+    return out
 
-    best = _best_nonambiguous_match(pairs, ambiguous_indices)
-    best_pair_ids = {id(p) for p in best.values()}
 
-    return [
+def _kept(pair: tuple, ambiguous: set[int], keep_ids: set[int]) -> bool:
+    """A pair of two full names, or an ambiguous name's chosen best match."""
+    return (pair[0] not in ambiguous and pair[1] not in ambiguous) or id(
         pair
-        for pair in pairs
-        if (pair[0] not in ambiguous_indices and pair[1] not in ambiguous_indices)
-        or id(pair) in best_pair_ids
+    ) in keep_ids
+
+
+def _say_tie(people_data: List[Dict[str, Any]], idx: int, tied: list) -> None:
+    others = [
+        people_data[j if i == idx else i].get("name", "") for i, j, _r, _c in tied
     ]
+    observe_warn_counted(
+        "dedup",
+        "surname_tie",
+        key=("people",),
+        every=25,
+        name=str(people_data[idx].get("name", ""))[:60],
+        candidates="; ".join(str(o)[:60] for o in others),
+        note="a bare surname matched several people equally well, so no candidate was chosen; "
+        "the report lists them together with the tie reason - merge it with one of them (or "
+        "none) in the dedup review page",
+    )
 
 
 def _find_duplicate_groups(

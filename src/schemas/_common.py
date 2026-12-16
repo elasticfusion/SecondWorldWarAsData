@@ -78,6 +78,17 @@ def event_mentions_field(
     }
 
 
+# A mention's language (TODO "Biography provenance" item 9, owner: "A german book could easily
+# mention any american general"): the language of the text the mention's quote is in - its
+# chapter's paragraph (English, or the language a translated paragraph came from) - and whether
+# that paragraph is a translation. Filled by src/extraction/mention_repairs (no Grok). The entity
+# record itself carries no language.
+MENTION_LANGUAGE: Dict[str, Any] = {
+    "language": make_nullable("string"),
+    "translated": {"type": ["boolean", "null"]},
+}
+
+
 # The people mention (shared name kept for existing importers). It links a date through ``DateID``
 # (an entity id; no mention carries an id of its own, owner D38).
 EVENT_MENTIONS_SCHEMA = event_mentions_field(
@@ -96,6 +107,7 @@ EVENT_MENTIONS_SCHEMA = event_mentions_field(
         "date": make_nullable("string"),
         "position_at_event": make_nullable("string"),
         "life_event": make_nullable("string"),
+        **MENTION_LANGUAGE,  # people 2.37
     },
 )
 

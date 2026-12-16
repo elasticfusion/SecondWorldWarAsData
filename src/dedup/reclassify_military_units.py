@@ -63,7 +63,6 @@ def transform_place_to_group(data: dict) -> dict:
         "name": name,
         "group_name": name,
         "group_type": "military_unit",
-        "source_language": data.get("source_language", "English"),
         "country_of_origin": data.get("country_of_origin", ""),
         "event_mentions": data.get("event_mentions", []),
         "aliases": data.get("aliases", data.get("historical_names", [])),

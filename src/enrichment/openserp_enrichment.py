@@ -1673,18 +1673,37 @@ def _path_part(value: str, default: str) -> str:
     return safe if safe.strip(".") else default
 
 
-def miss_record(trace: Dict[str, Any], outcome: str) -> Dict[str, Any]:
-    """The review-log record of one empty / excluded / rejected search (the verdicts, with the
-    Grok prompt and model, only for a rejection)."""
-    return {
+_VERDICT_OUTCOMES = (
+    "rejected",
+    "found",
+    "nothing_new",
+)  # outcomes whose line keeps verdicts
+
+
+def miss_record(trace: Dict[str, Any], outcome: str, error: str = "") -> Dict[str, Any]:
+    """The review-log record of one entity's search, whatever its outcome (item 14): the
+    queries and their result counts, and the verdicts for an outcome that had some - with the
+    Grok prompt only for a rejection (it may need revising; the others would only repeat it).
+    """
+    record: Dict[str, Any] = {
         "outcome": outcome,
         "at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        **{
-            k: v
-            for k, v in trace.items()
-            if not (outcome != "rejected" and k == "verdicts")
-        },
+        **{k: v for k, v in trace.items() if k != "verdicts"},
     }
+    if outcome in _VERDICT_OUTCOMES:
+        record["verdicts"] = [
+            (
+                v
+                if outcome == "rejected"
+                else {k: x for k, x in v.items() if k != "prompt"}
+            )
+            for v in trace.get("verdicts") or []
+        ]
+    if error:
+        from src.utils.text_controls import mask_secrets
+
+        record["error"] = mask_secrets(error)[:200]
+    return record
 
 
 def _append_review(output_root: Path, kind: str, record: Dict[str, Any]) -> Path:
@@ -1698,10 +1717,13 @@ def _append_review(output_root: Path, kind: str, record: Dict[str, Any]) -> Path
     return path
 
 
-def _record_miss(output_root: Path, trace: Dict[str, Any], outcome: str) -> None:
-    """Append an empty / excluded / rejected search to the review log. Never raises (the search
-    result is already decided); a failed append is logged."""
-    record = miss_record(trace, outcome)
+def _record_outcome(
+    output_root: Path, trace: Dict[str, Any], outcome: str, error: str = ""
+) -> None:
+    """Append one entity's search outcome to the review log (``openserp_misses``; every outcome,
+    so what any entity's queries returned can be looked up). Never raises (the search result is
+    already decided); a failed append is logged."""
+    record = miss_record(trace, outcome, error)
     try:
         path = _append_review(output_root, "openserp_misses", record)
         _metric(f"review_{outcome}")
@@ -1758,17 +1780,17 @@ def _count_unavailable_run(trace: Dict[str, Any]) -> int:
 def _settle(output_root: Path, trace: Dict[str, Any], changed: bool) -> bool:
     """After one entity's search: True if it counts as searched (mark it), else False (OpenSERP
     was unavailable: leave it for the next run). Empty / excluded / rejected go to the review
-    log."""
+    log, every outcome - an outage too (its queries' statuses say what failed), but not a search
+    left to the workers' fill (blocked: its real outcome is logged when the fill's answers are
+    read; logging it each run would only repeat it)."""
     outcome = search_outcome(trace, changed)
     if outcome == "unavailable":
         _metric("entities_unavailable")
         if not any(q["status"] == "blocked" for q in trace["queries"]):
-            _count_unavailable_run(
-                trace
-            )  # an OpenSERP outage; a blocked one is the fill's
+            _record_outcome(output_root, trace, outcome)
+            _count_unavailable_run(trace)  # an OpenSERP outage
         return False
-    if outcome in ("empty", "excluded", "rejected"):
-        _record_miss(output_root, trace, outcome)
+    _record_outcome(output_root, trace, outcome)
     return True
 
 
@@ -1816,6 +1838,7 @@ def _search_entity(
         return None
     except VerifyFailed as e:
         _verify_failed(entity, name, e)
+        _record_outcome(output_root, trace, "verify_failed", str(e))
         return None
     except FindNotStored as e:
         observe_warn_counted(
@@ -1827,6 +1850,7 @@ def _search_entity(
             name=str(name)[:60],
             err=str(e)[:120],
         )
+        _record_outcome(output_root, trace, "not_stored", str(e))
         return None
     finally:
         _output_root.reset(root_token)
@@ -3593,12 +3617,43 @@ def _person_query_terms(data: Dict) -> str:
     return " ".join(terms)
 
 
+_MAX_QUERY_AWARDS = 2  # award names in the award query (more floods it)
+
+
 def person_queries(name: str, data: Dict, category: str) -> List[str]:
     """A person's people.yaml queries of ``category`` (web_results | portrait_images), sharpened
-    with the record's facts (``_person_query_terms``)."""
-    return _render_queries(
-        "people", category, name=name, facts=_person_query_terms(data)
+    with the record's facts (``_person_query_terms``), under the most complete name the record
+    knows ("Robert D. Rae", not "R. D. Rae"). A person with recorded awards also gets the
+    ``award_results`` queries ("Robert D. Rae Distinguished Service Cross"), with web results.
+    """
+    from src.dedup.rank_grades import fullest_name
+
+    full = fullest_name(name, data.get("aliases"))
+    queries = _render_queries(
+        "people", category, name=full, facts=_person_query_terms(data)
     )
+    awards = _award_names(data)
+    if category == "web_results" and awards:
+        queries += _render_queries(
+            "people", "award_results", name=full, awards=" ".join(awards)
+        )
+    if full != str(name) and category == "web_results":
+        _metric("query_name_completed")
+    return queries
+
+
+def _award_names(data: Dict) -> List[str]:
+    """The person's recorded award names (biographical_profile.military_awards), first ones
+    first, each once."""
+    from src.extraction.award_lists import awards_of
+
+    out: List[str] = []
+    for a in awards_of(data):
+        award = a.get("award") if isinstance(a, dict) else a
+        award = " ".join(str(award or "").split())
+        if award and award.casefold() not in {x.casefold() for x in out}:
+            out.append(award)
+    return out[:_MAX_QUERY_AWARDS]
 
 
 def equipment_image_queries(name: str, data: Dict) -> List[str]:

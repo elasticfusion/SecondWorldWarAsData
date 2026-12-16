@@ -367,7 +367,12 @@ _ENRICHED_ON_DISK = {
                 "source": "Grokipedia",
                 "confidence": 0.95,
                 "fields_sourced": ["birth_date"],
-            }
+            },
+            # both sources answered (owner 2026-12-15: one listed source only would ask the other)
+            {"source": "Wikipedia", "confidence": 0.9, "fields_sourced": []},
+            # and the Wikidata item's sources (2.36): every source answered
+            {"source": "Wikidata", "confidence": 0.9, "fields_sourced": []},
+            {"source": "Wikipedia (native language)", "fields_sourced": []},
         ],
     },
     "event_mentions": [

@@ -1477,14 +1477,17 @@ def _transform_schema(data, source_type, target_type):
     an empty or another type's ID) unless the record already carries one."""
     name = _record_name(data)
     mentions = data.get("event_mentions", [])
-    lang = data.get("source_language", "English")
     nation = data.get("nationality", data.get("country_of_origin", ""))
     source_pk = ENTITY_PK_AND_REFKEY[source_type][0]
     target_pk = ENTITY_PK_AND_REFKEY[target_type][0]
     out = {k: v for k, v in data.items() if k != source_pk}
     existing = data.get(target_pk)
     out[target_pk] = existing if isinstance(existing, str) and existing else new_ulid()
-    out.update({"name": name, "source_language": lang, "event_mentions": mentions})
+    out.update({"name": name, "event_mentions": mentions})
+    if target_type != "places":
+        out.pop(
+            "source_language", None
+        )  # a place's is its toponym's; people / groups have none
     if target_type == "groups":
         out.update(group_name=name, country_of_origin=nation)
         out.setdefault("group_type", "military_unit")

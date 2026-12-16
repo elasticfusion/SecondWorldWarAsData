@@ -609,7 +609,7 @@ def test_people_fallback_rate_limit_is_not_negative_cached(
     monkeypatch.setattr(EB, "_wikipedia_rate_limit", lambda: None)
     wire.script = [(200, None, _MISSING_PAGE), (429, "60", b"")]
     assert EB.search_wikipedia("Bertram H. Ramsay") is None
-    assert SC.get_cached("wikipedia", "Bertram H. Ramsay") != "NOT_FOUND"
+    assert SC.get_cached(EB._WIKI_CACHE, "Bertram H. Ramsay") != "NOT_FOUND"
     assert WC.lookup_was_transient(WC.PEOPLE, "Bertram H. Ramsay", None) is True
 
 
@@ -625,7 +625,7 @@ def test_people_genuine_miss_is_negative_cached(wire, real_cache, monkeypatch):
         (200, None, empty_search),
     ]
     assert EB.search_wikipedia("Private Nobody Xyzzy") is None
-    assert SC.get_cached("wikipedia", "Private Nobody Xyzzy") == "NOT_FOUND"
+    assert SC.get_cached(EB._WIKI_CACHE, "Private Nobody Xyzzy") == "NOT_FOUND"
     assert WC.lookup_was_transient(WC.PEOPLE, "Private Nobody Xyzzy", None) is False
 
 

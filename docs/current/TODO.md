@@ -249,6 +249,123 @@ questions are answered. Order: (1) episode record + `EpisodeIDs` on sub-events; 
 links; (3) scored matching (place + date + units / people), weaker matches to a review queue;
 (4) Grok confirms mid-score candidates. Later: an "undo" for a wrong link.
 
+## Work item: Biography provenance, identity and languages (owner 2026-12-15, data review of USA-E-XChannel)
+
+Found while the owner explored the S3 data of USA-E-XChannel after release 1.0. Owner decisions are
+quoted.
+
+**Status 2026-12-16:** items 1-12 and 14 are built (branch `fix/biography-provenance`, PR #776:
+07f41d12, 67b29ae2, ab238054, 901ca1b3, 77de9098, 37e7f83c, 5568a56b, 8b115f24), deployed to
+dev 2026-12-16; the data re-run follows on the owner's go (owner: no split of the earlier wrong merges, "this is a dev
+environment").
+
+- [ ] **OPEN - ABMC (item 13):** add the American Battle Monuments Commission database
+  (weremember.abmc.gov) as a source for US war dead buried or memorialised overseas, once the site
+  works again (owner 2026-12-15: "when it is back to working, we should include it"; re-asked
+  2026-12-16: "Add ABMC to the to-do list"). Check it is back before building; details in item 13.
+
+1. **Record every source's data; never resolve conflicts** (owner: "We should capture all data in
+   Grokipedia and Wikipedia. If there are disagreements, we leave that to the user ... DO NOT RESOLVE
+   CONFLICTS, simply record the data"). Today `enrich_biographies._merge_enrichment` only fills EMPTY
+   fields and adds a `biography_sources` entry only when it filled one, so the second source is lost:
+   Albert Speer's Wikipedia page (exact title, 0.9, born 1905, Nazi Party 1931) was fetched and dropped
+   because Grokipedia (`Albert_Speer_(born_1934)`, the son) had filled every field first; Raymond O.
+   Barton's Wikipedia entry is credited only `ranks` / `units_served`. Proposed (owner to confirm the
+   shape): each `biography_sources` entry carries its full answer (`values`); top-level fields keep the
+   first value recorded (never overwritten); a later differing value is noted (`differs_from`), not chosen.
+2. **Per-source lookups** (owner: "yes, the fix would seem correct"). `_is_already_enriched` skips a
+   person for good once `enriched` or holding a birth date / details, so a person found by one source
+   is never asked of the other (Andrew B. Cunningham: Wikipedia only, Grokipedia never re-asked).
+   Track each source per person (asked when, found + page / not found / failed); a source that answered
+   is not asked again, a source that missed is asked again after the staleness window.
+3. **Group affiliations** (owner: "Extract affiliation and if need create a People_Group, remember DRY").
+   0 of 533 people have one: `prompts/biography.yaml` never asks for party / organisation membership and
+   `_merge_list_fields` has no rule for it (only `title_memberships` fills the field). Extract them
+   (name, role, dates, the sentence) from every biography source, merge with
+   `people._merge_group_affiliations`, link / create the people group through the title-membership
+   path, each citing its source page. Speer: NSDAP (National Socialist German Workers' Party /
+   Nationalsozialistische Deutsche Arbeiterpartei); Cunningham: Royal Navy.
+4. **Units and ranks dropped by extraction**: Cunningham's Wikipedia text names the Royal Navy, the
+   Mediterranean Fleet, First Sea Lord and Admiral of the Fleet, yet his profile has no `units_served`
+   or `ranks`. Read his cached extraction answer to tell a prompt miss from a parse miss.
+   **Read 2026-12-15: a PROMPT miss.** The cached answer (DynamoDB api cache, rebuilt key of the
+   1.0 prompt + the cached Wikipedia intro, revision 1381998123, 1,856 chars) has no `ranks`,
+   `units_served` or `education`, though the text names Admiral of the Fleet, the Royal Navy, the
+   Mediterranean Fleet, a destroyer, Stubbington House School and the training ship Britannia; the
+   schema's examples were all US. Fixed in `prompts/biography.yaml` (rules for ranks of any
+   service, units / ships / fleets / commands, schools). Also: the `role_type values: ...` rule
+   was YAML-parsed as a mapping and sent to Grok as a Python dict; fixed there. The same defect is
+   in casualties, dates, logistics, people, people_groups and supplemental prompts: fixed
+   2026-12-16 (owner "fix them") centrally in `prompt_loader.rule_lines` (a mapping rule renders as
+   "Key: value"). This re-keys those prompts' cached Phase 1/2 extractions: the next run of a book
+   asks Grok again for them.
+5. **Full Wikipedia text**: `_build_wikipedia_request` asks `exintro` (the lead section only; Barton:
+   648 characters) and extraction cuts every source to 5,000 characters (`source_text[:5000]`). Fetch the
+   whole article and raise or chunk the limit.
+6. **Wrong-person matches**: `_match_grokipedia_page` takes the first slug with the surname and first
+   initial; a qualifier ("(born 1934)") and the person's era are not checked. Owner: record it (the
+   provenance shows the page); the matching itself is not to filter it out. Also found: "Gavin"
+   (born 1964), "Robert A. Ballard" (born 1942). Wikidata (item 10) gives a cheap identity check.
+7. **Dedup ties and rank** (Arnold): "Arnold" (General, 11 mentions) scored 1.30 against both
+   "Edgar L. Arnold" (Capt.) and "Henry H. Arnold" (Lt. Gen.); `_limit_single_name_matches` keeps one
+   best match and a tie goes to the first file alphabetically, so the general was merged with the
+   captain (both people dedup runs, 2026-11-16 and 2026-12-10) and never with Henry H. Arnold. Rank is
+   only used inside proximity scoring. Make rank a signal of its own (General ~ Lt. Gen.; General vs
+   Capt. strongly negative); a tie is never broken silently (review or the Grok check, with the reason).
+   Repair (when the owner says): split Capt. Edgar L. Arnold out; merge "Arnold" into Henry H. Arnold.
+8. **Merged record name and status** (Barton): a merge keeps the primary's `name` and file and adds the
+   other name to `aliases`, so "Raymond O. Barton" is an alias of "Barton". After a merge the record
+   takes the most complete name (the others stay aliases; the file name follows the name, the PersonID
+   is the identity); its `enrichment_status` is worked out from the merged record (Barton says
+   `not_found` while holding a full biography, so a bare "Barton" will be searched again). Normalise
+   branch names (U.S. Army = United States Army) so a rank is not recorded twice.
+9. **Language belongs to the source, not the record** (owner: "A german book could easily mention any
+   american general"). `source_language` is a constant "English" on people (`people.py:631`,
+   `batch_parallel.py`), the first mention's language on places (`places.py:878`), "English" on groups
+   (`enrich_groups.py:280`). Store the detected language on the book (Phase 0 `translation` detects it),
+   per mention (from its book; its own when it keeps original wording) and per external source; the
+   entity record has none (a derived list of languages if needed). Schema version bump.
+10. **Foreign-language sources and native-language Wikipedia** (owner: "we should declare the original
+    language? Do we ignore non-English findings? ... an excellent chance they might have an entry in
+    their native language wikipedia"). Today: people Wikipedia is English only (`WIKIPEDIA_API` is
+    en.wikipedia); Grokipedia is English only; OpenSERP searches are English and a non-English page is
+    summarised "in English" with no language recorded. Add: the original language on every biography
+    source and web find, an English summary marked as translated, a short original-language excerpt kept;
+    for people not from the US / UK / Canada, the native-language article through the person's Wikidata
+    item (sitelinks), extracted the same way; Wikidata's own structured facts (birth / death, "member
+    of political party", P102) as a source needing no Grok call, and as an identity check (item 6).
+11. **Scans offered (read-only, S3)**: every surname-only person record against its full-name candidates
+    (ties, rank conflicts, merged records whose name is shorter than an alias).
+12. **Awards and their citations** (Capt. Robert D. Rae, DSC). The owner's DuckDuckGo search "WWII
+    Capt. R. D. Rae" returns homeofheroes.com, sonsoflibertymuseum.org, tracesofwar.com and
+    valor.militarytimes.com (Hall of Valor) pages with his DSC and some biography; none reached the
+    pipeline (no URL-registry record) and his records have neither the award nor the citation.
+    (a) Awards from the book: `robert d rae.json` was made from Appendix I, the DSC recipients list
+    ("Rae, Capt. Robert D."), yet has no `military_awards`; every person in an award list gets that
+    award, citing the list's sub-event, with the (P) posthumous flag. (b) `_source_award_citations`
+    runs only inside a successful biography enrichment (both Rae records are `not_found`) and only
+    cites awards already recorded: run it for every person with an award, whatever the biography
+    lookups found. (c) Dedup: "R. D. Rae" (la Fiere causeway) and "Robert D. Rae" were never paired;
+    initials that agree with a full name, with the same rank and nationality, are a match signal.
+    (d) Search: "R. D. Rae" was searched on 2026-12-12 (the degraded-engine day); its two web queries
+    returned 5 results each and none reached Grok; "Robert D. Rae" has no search outcome recorded.
+    Queries use the most complete name and the person's known awards ("Robert D. Rae Distinguished
+    Service Cross"). A find still goes to the URL-review queue before it reaches the record.
+13. **Burial and memorial sources** (Lt. Col. William L. Turner, DSC (P)). The owner's DuckDuckGo search
+    "WWII William L. Turner" (5th link) returns project-legacy.org (veteran page with his burial plot);
+    the American Battle Monuments Commission (ABMC) database, weremember.abmc.gov (search
+    `https://weremember.abmc.gov/s?q=*&type=16&v=G&a=c`), was not working on 2026-12-15 - owner: "when
+    it is back to working, we should include it". Nothing in the code uses ABMC (only the NARA record
+    group listing). Add ABMC as a source for US war dead buried or memorialised overseas (cemetery,
+    plot, row, grave, date of death, unit, awards), first for people with a posthumous award or a
+    death in the book's period; add project-legacy.org pages as a known source. Each fact cites its
+    page; the site's terms and robots rules are checked first. His record is `not_found` with no award
+    (item 12(a): Appendix I lists "Turner, Lt. Col. William L. (P)").
+14. **Missing search outcomes** (observability): "William L. Turner" (searched 2026-12-13) and "Robert D.
+    Rae" have no line in `output/review/openserp_misses/`, so what their queries returned is unknown;
+    "R. D. Rae" has one. Every searched entity gets an outcome line (queries, results, verdicts, why
+    nothing was queued), whatever the outcome.
+
 ## Owner reminders
 
 - **Rule (owner 2026-12-08): shared code changed -> deploy-all, then re-run from the earliest

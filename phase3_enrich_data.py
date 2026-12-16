@@ -611,6 +611,21 @@ def _run_document_link_steps(args, config, grok_client, run_step) -> int:
     return enriched
 
 
+def _award_lists(out) -> int:
+    """Awards from the book's award lists (src/extraction/award_lists), each new one's citation
+    looked up (enrich_biographies._source_award_citations). Returns 0: the step's OBSERV line
+    counts the people changed."""
+    from src.extraction.award_lists import run
+    from src.extraction.enrich_biographies import (
+        _award_citations_enabled,
+        _source_award_citations,
+    )
+
+    # the citation lookup only when it is switched on (enrichment.award_citations)
+    run(out, cite=_source_award_citations if _award_citations_enabled() else None)
+    return 0
+
+
 def _label_sources(out) -> int:
     """D8/D9 sourcing labels on the bibliography records (src/extraction/source_label_step).
     Returns 0: labelling is not enrichment (its OBSERV line counts what changed)."""
@@ -1316,6 +1331,9 @@ def _run_enrichment_steps(
     # records (geocoding, images, merges, dropped photos). No Grok call; not an enrichment count.
     # D8/D9: each cited source's sourcing label first, so the link pass can list it on the
     # sub-events that cite it (and label each sub-event). Deterministic; no Grok call.
+    # Awards from the book's award lists (Appendix I: DSC recipients) for every person, and the
+    # citation looked up for each person given one. Deterministic (no Grok call).
+    _run_step("award_lists", lambda: _award_lists(args.output_dir))
     _run_step("source_labels", lambda: _label_sources(args.output_dir))
     _run_step("sub_event_links", lambda: _link_sub_events(args.output_dir))
 

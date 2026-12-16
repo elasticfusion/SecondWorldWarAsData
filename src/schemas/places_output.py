@@ -1,6 +1,6 @@
 """Strict output schema for places files (output/places/*.json)."""
 
-from src.schemas._common import event_mentions_field
+from src.schemas._common import MENTION_LANGUAGE, event_mentions_field
 from src.schemas import (
     MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
@@ -258,6 +258,7 @@ PLACES_OUTPUT_SCHEMA = {
             "date_context",
             "DateID",
             "nationality",
+            **MENTION_LANGUAGE,  # 2.37 (the record's source_language is the TOPONYM's language)
         ),
         "enrichment_status": enum_field(
             [

@@ -578,6 +578,16 @@ def test_biographies_unit_validation_lets_batch_collection_propagate():
         eb._validate_and_canonicalize_unit(Collect(), "4th Division")
 
 
+def _found(name, bio, *a, **k):
+    """The steps found data: a source answered (its lookup is recorded)."""
+    from src.utils.clock import utc_today_iso
+
+    bio["biography_lookups"] = {
+        "Grokipedia": {"asked_at": utc_today_iso(), "result": "found"}
+    }
+    return True
+
+
 def test_biographies_person_validation_failure_is_observe_error(caplog, tmp_path):
     from src.extraction import enrich_biographies as eb
 
@@ -589,7 +599,7 @@ def test_biographies_person_validation_failure_is_observe_error(caplog, tmp_path
         mock.patch.object(
             eb, "_load_person_for_enrichment", return_value=(person, "A B", {})
         ),
-        mock.patch.object(eb, "_run_enrichment_steps", return_value=True),
+        mock.patch.object(eb, "_run_enrichment_steps", side_effect=_found),
         mock.patch.object(eb, "_source_award_citations"),
         mock.patch.object(eb, "_derive_and_validate_title_memberships"),
         mock.patch(

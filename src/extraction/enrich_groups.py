@@ -277,9 +277,6 @@ def _promote_enrichment(data):
         if value and not data.get(key):
             data[key] = value
 
-    if not data.get("source_language"):
-        data["source_language"] = "English"
-
 
 def _maybe_source_recheck(data, grok_client) -> None:
     """SOURCE-FIRST gap-fill (env-gated, fail-safe): recover missing critical fields (nationality, CC

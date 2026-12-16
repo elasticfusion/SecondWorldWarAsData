@@ -69,8 +69,24 @@ def test_serial_path_counts_an_already_enriched_person(monkeypatch):
     monkeypatch.setattr(eb, "enrich_person_from_sources", lambda p, g: False)
     monkeypatch.setattr(people, "_observe_enrich_persisted", lambda *a, **k: None)
     people._reset_enrich_counts()
+    answered = {"asked_at": "2026-12-01", "result": "found"}
     people._enrich_person_phase2(
-        {"name": "A", "enrichment_status": "enriched"}, object()
+        {
+            "name": "A",
+            "enrichment_status": "enriched",
+            "biographical_profile": {
+                "biography_lookups": {
+                    s: answered
+                    for s in (
+                        "Grokipedia",
+                        "Wikipedia",
+                        "Wikidata",
+                        "Wikipedia (native language)",
+                    )
+                }
+            },
+        },
+        object(),
     )
     people._enrich_person_phase2({"name": "B"}, object())
     c = people._enrich_counts.get()

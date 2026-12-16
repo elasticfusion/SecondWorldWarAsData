@@ -43,6 +43,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.34",
         "2.35",
         "2.36",
+        "2.37",
     ],
     "people": [
         "2.24",
@@ -55,6 +56,10 @@ _HISTORY: Dict[str, List[str]] = {
         "2.31",
         "2.32",
         "2.33",
+        "2.34",
+        "2.35",
+        "2.36",
+        "2.37",
     ],
     "people_groups": [
         "2.24",
@@ -68,6 +73,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.32",
         "2.33",
         "2.34",
+        "2.35",
     ],
     "equipment": [
         "2.24",
@@ -187,6 +193,19 @@ def drop_mention_ids(record: Dict[str, Any]) -> Dict[str, Any]:
     return record
 
 
+# The entities whose record no longer carries ``source_language`` (people 2.37, people_groups 2.35):
+# it was a constant "English" (the extraction examples), whatever the book's language; a mention
+# has its own language now (``_common.MENTION_LANGUAGE``). A place keeps its own: the TOPONYM's.
+NO_RECORD_LANGUAGE = frozenset({"people", "people_groups"})
+
+
+def drop_source_language(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Pop the record's ``source_language`` (TODO "Biography provenance" item 9). Nothing is moved
+    or invented: the value was a constant, not something the text said."""
+    record.pop("source_language", None)
+    return record
+
+
 # (entity, from, to) -> transform for a FORWARD step that must reshape the record (most need none).
 # A transform takes a copy of the record and returns it; it never invents content.
 TRANSFORMS: Dict[Tuple[str, str, str], Callable[[Dict[str, Any]], Dict[str, Any]]] = {
@@ -203,6 +222,9 @@ TRANSFORMS: Dict[Tuple[str, str, str], Callable[[Dict[str, Any]], Dict[str, Any]
     ("bibliography", "2.40", "2.41"): drop_mention_ids,
     ("images", "2.31", "2.32"): drop_mention_ids,
     ("maps", "2.32", "2.33"): drop_mention_ids,
+    # item 9: the record's constant source_language is gone (2026-12-16)
+    ("people", "2.36", "2.37"): drop_source_language,
+    ("people_groups", "2.34", "2.35"): drop_source_language,
 }
 
 # (entity, from, to) -> the upgrade of a BREAKING step, run ONLY by the upgrade release

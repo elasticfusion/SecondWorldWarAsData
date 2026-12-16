@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
 from src.utils.entity_records import merge_map_mentions, merge_mentions
+from src.dedup.rank_grades import fuller_name
+from src.utils.entity_records import has_source_link
 from src.utils.observe import observe, observe_error, observe_warn_counted
 
 logger = logging.getLogger(__name__)
@@ -482,6 +484,39 @@ def load_person(people_dir: Path, filename: str) -> Dict:
         return json.load(f)
 
 
+def _take_fuller_name(person: Dict, other_name: Any) -> None:
+    old = person.get("name")
+    name = fuller_name(old, other_name)
+    if not name or name == old:
+        return
+    person["name"] = name
+    person["aliases"] = [a for a in person.get("aliases") or [] if a != name]
+    add_aliases(person, [old])  # the old name stays findable
+    observe(
+        "dedup",
+        "name_completed",
+        status="ok",
+        old=str(old)[:60],
+        new=name[:60],
+        note="the merged record takes the more complete name; the old one stays an alias",
+    )
+
+
+def _settle_status(person: Dict) -> None:
+    """``enriched`` when the merged record holds a sourced biography (a source answered, or the
+    record names its source), so a merged "not_found" does not send it to be searched again.
+    """
+    from src.extraction import biography_sources as bs
+
+    bio = person.get("biographical_profile")
+    if not isinstance(bio, dict) or person.get("enrichment_status") == "enriched":
+        return
+    # only with a source link (validate_phase3 P3-A5 / validate_provenance P3-A1): a birth date
+    # from the book's own text alone is not an enrichment
+    if bs.status_after(bio) == "enriched" or has_source_link(person):
+        person["enrichment_status"] = "enriched"
+
+
 def merge_people(primary: Dict, secondary: Dict) -> Dict:
     """Merge secondary person into primary."""
     return _merge_person(primary, secondary)
@@ -781,6 +816,11 @@ def _merge_one_person_secondary(
         candidate,
         [secondary_data.get("name"), *(secondary_data.get("aliases") or [])],
     )
+    # owner 2026-12-15 (Barton): the survivor carries the most complete name (the other stays an
+    # alias; the file and the PersonID are the record's identity and do not change), and its
+    # enrichment status follows what the merged record holds
+    _take_fuller_name(candidate, secondary_data.get("name"))
+    _settle_status(candidate)
 
     # Persist the merged primary FIRST (validated + crash-atomic). Only if it actually lands do we
     # destroy the secondary / repoint refs — so a blocked/crashed write never loses the secondary.

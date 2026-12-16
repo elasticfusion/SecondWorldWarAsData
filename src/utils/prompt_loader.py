@@ -4,7 +4,7 @@ import logging
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -81,7 +81,7 @@ def render_prompt(name: str, **kwargs: Any) -> str:
     # Append rules if present
     rules = tmpl.get("rules", [])
     if rules:
-        rules_text = "\n".join(f"- {r}" for r in rules)
+        rules_text = "\n".join(line for r in rules for line in rule_lines(r))
         prompt = prompt.rstrip() + "\n\n" + rules_text
 
     # SINGLE-PASS substitution: replace each {name} placeholder exactly once, left-to-right, so an
@@ -96,6 +96,27 @@ def render_prompt(name: str, **kwargs: Any) -> str:
 
     prompt = re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", _sub, prompt)
     return prompt
+
+
+def _entry_lines(key: Any, value: Any, indent: str) -> List[str]:
+    """One ``key: value`` of a mapping rule; a list or mapping value as indented sub-bullets."""
+    if isinstance(value, (list, dict)):
+        items = value if isinstance(value, list) else [value]
+        nested = [line for v in items for line in rule_lines(v, indent + "  ")]
+        return [f"{indent}- {key}:", *nested]
+    return [f"{indent}- {key}: {'' if value is None else value}".rstrip()]
+
+
+def rule_lines(rule: Any, indent: str = "") -> List[str]:
+    """A prompt rule as the bullet lines Grok reads. A YAML rule written ``- Key: value`` parses as
+    a MAPPING (and was sent as a Python dict, "{'Key': 'value'}"); it is written as the text its
+    author meant, "Key: value", and a nested list as indented sub-bullets (2026-12-16).
+    """
+    if isinstance(rule, dict):
+        return [line for k, v in rule.items() for line in _entry_lines(k, v, indent)]
+    if isinstance(rule, list):
+        return [line for v in rule for line in rule_lines(v, indent + "  ")]
+    return [f"{indent}- {rule}"]
 
 
 def get_system_prompt(name: str) -> Optional[str]:

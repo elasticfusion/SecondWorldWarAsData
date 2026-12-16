@@ -311,7 +311,9 @@ def _merge_existing_group(group_file: Path, group: dict, group_name: str) -> boo
         inject_metadata(merged)
         saved = bool(save(merged))
     if saved:
-        logger.info("    Updated: %s", group_name)
+        from src.utils.find_queue import clean_for_log
+
+        logger.info("    Updated: %s", clean_for_log(group_name, 80))
     return saved
 
 

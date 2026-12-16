@@ -14,6 +14,13 @@ no quote. Both are derived here, only when the answer is proven:
   the validator's matcher) - 19 of the 32 such records were; a paraphrase ("Batterie Hamburg
   surrendered 990 troops") is left and counted, and the validator still reports it.
 
+* a mention's ``language`` (people, places, people groups; TODO "Biography provenance" item 9,
+  owner: "A german book could easily mention any american general"): the language of the text its
+  quote is in - the chapter paragraph holding it (``quote_match.locate``) is English, or carries
+  the language Phase 0 translated it from (``translated_from``; then ``translated`` is true). A
+  quote not found in its chapter takes the chapter's language only when the whole chapter is one
+  language; otherwise it is left and counted.
+
 Idempotent; every changed record goes through its schema guard.
 """
 
@@ -34,13 +41,23 @@ _COUNTS = (
     "chapter_filled",
     "casualty_quote_from_description",
     "casualty_quote_not_verbatim",
+    "language_filled",
+    "language_unplaced",
+    "language_no_event",
+    "language_no_parsed",
     "write_failed",
 )
 # entity dir -> where its mentions are and which provenance fields their schema has
 _MENTION_FIELDS = {
     "equipment": ("event_mentions", ("book",)),
     "casualties": ("event_context", ("book", "chapter")),
+    # item 9: the mention schemas that have MENTION_LANGUAGE (people 2.37, places 2.37,
+    # people_groups 2.35)
+    "people": ("event_mentions", ("language",)),
+    "places": ("event_mentions", ("language",)),
+    "people_groups": ("event_mentions", ("language",)),
 }
+ENGLISH = "English"  # the language of every paragraph Phase 0 did not translate
 
 
 @dataclass
@@ -50,6 +67,8 @@ class EventFile:
     index: Any = (
         None  # the parsed chapter's paragraph index (quote_match), when present
     )
+    # paragraph absolute_number -> the language it was translated from (None: English text)
+    translated_from: Optional[Dict[int, Optional[str]]] = None
 
 
 def event_files(out: Path, book: Optional[str]) -> Dict[str, EventFile]:
@@ -80,9 +99,75 @@ def event_files(out: Path, book: Optional[str]) -> Dict[str, EventFile]:
             else None
         )
         found[str(event["EventID"])] = EventFile(
-            _book_of(Path(out), ef), chapter, index
+            _book_of(Path(out), ef), chapter, index, _translations(parsed)
         )
     return found
+
+
+def _translations(parsed: Any) -> Optional[Dict[int, Optional[str]]]:
+    """{paragraph number: the language it was translated from, or None} of a parsed chapter."""
+    if not isinstance(parsed, dict):
+        return None
+    out: Dict[int, Optional[str]] = {}
+    for p in parsed.get("paragraphs") or []:
+        try:
+            num = int(p.get("absolute_number"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        lang = p.get("translated_from")
+        out[num] = str(lang)[:40] if isinstance(lang, str) and lang.strip() else None
+    return out
+
+
+def _quoted_paragraphs(m: Dict[str, Any], ef: EventFile) -> List[int]:
+    """The chapter paragraphs holding the mention's quote ([] when it has none or it is not found)."""
+    from src.utils.quote_match import locate
+
+    quote = str(m.get("original_text") or "").strip()
+    return locate(quote, ef.index)[0] if quote and ef.index else []
+
+
+def mention_language(m: Dict[str, Any], ef: EventFile) -> Optional["tuple[str, bool]"]:
+    """(language, translated) of the text the mention's quote is in, or None when unknown: the
+    paragraphs holding the quote agree on one language, or (quote not found) the whole chapter is
+    one language."""
+    langs = ef.translated_from
+    if not langs:
+        return None  # the caller counts a chapter with no parsed paragraphs
+    found = _quoted_paragraphs(m, ef)
+    said = {langs[n] for n in found if n in langs} if found else set(langs.values())
+    if len(said) != 1:
+        return None
+    lang = said.pop()
+    if lang and "," in lang:
+        return None  # a paragraph marked from several languages: not one language
+    return (lang, True) if lang else (ENGLISH, False)
+
+
+def fill_language(
+    m: Dict[str, Any], events: Dict[str, EventFile], counts: Dict[str, int]
+) -> bool:
+    """Set the mention's missing ``language`` / ``translated``. True when changed."""
+    if str(m.get("language") or "").strip():
+        return False
+    event_id = str(m.get("EventID") or "")
+    ef = events.get(event_id)
+    if ef is None:
+        # a mention of ANOTHER book (a shared record, a book-scoped run) is that book's run's;
+        # only a mention with no EventID at all can never be placed
+        if not event_id:
+            counts["language_no_event"] += 1
+        return False
+    if not ef.translated_from:
+        counts["language_no_parsed"] += 1
+        return False
+    got = mention_language(m, ef)
+    if got is None:
+        counts["language_unplaced"] += 1
+        return False
+    m["language"], m["translated"] = got
+    counts["language_filled"] += 1
+    return True
 
 
 def _mentions(rec: Dict[str, Any], where: str) -> List[Dict[str, Any]]:
@@ -146,6 +231,8 @@ def _repair_record(
     changed = [
         fill_provenance(m, fields, events, counts) for m in _mentions(rec, where)
     ]
+    if "language" in fields:
+        changed += [fill_language(m, events, counts) for m in _mentions(rec, where)]
     if name == "casualties":
         changed.append(casualty_quote(rec, events, counts))
     if any(changed):
@@ -168,4 +255,31 @@ def repair_mentions(out: Path, book: Optional[str] = None) -> Dict[str, int]:
                 _repair_record(f, name, events, counts)
     fields: Dict[str, Any] = dict(counts)
     observe("mention_repairs", "repaired", status="ok", book=book or "", **fields)
+    _say_unplaced(book, counts)
     return counts
+
+
+def _say_unplaced(book: Optional[str], counts: Dict[str, int]) -> None:
+    """One actionable warning when mentions were left without a language."""
+    left = {
+        k: counts[k]
+        for k in ("language_unplaced", "language_no_event", "language_no_parsed")
+        if counts[k]
+    }
+    if not left:
+        return
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "mention_repairs",
+        "language_left_unset",
+        key=(book or "",),
+        every=1,  # one line per run of a book
+        book=book or "",
+        **left,
+        note="mentions left without a language: unplaced = the quote is not in its chapter (or "
+        "spans paragraphs of different languages) in a chapter of mixed languages; no_event = "
+        "the mention has no EventID (fix its producer); no_parsed = its chapter has no -parsed.json. Re-run "
+        "Phase 1 for a chapter with no parsed file; an unplaced quote is fixed by the quote "
+        "relocation (or by a person)",
+    )

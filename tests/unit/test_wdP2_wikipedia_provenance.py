@@ -82,7 +82,7 @@ def test_rejected_hit_does_not_store_photo(monkeypatch, _env):
     assert stored == []
 
 
-def test_merge_cites_wikipedia_page_and_lists_only_merged_fields():
+def test_merge_cites_wikipedia_page_and_records_the_whole_answer():
     profile = {"birth_date": "1893-02-12"}
     enrichment = {
         "_source": "Wikipedia",
@@ -97,8 +97,16 @@ def test_merge_cites_wikipedia_page_and_lists_only_merged_fields():
     }
     assert eb._merge_enrichment(profile, enrichment) is True
     entry = profile["biography_sources"][0]
-    assert profile["birth_date"] == "1893-02-12"
-    assert entry["fields_sourced"] == ["birth_place"]
+    assert profile["birth_date"] == "1893-02-12"  # the first value recorded stays
+    # owner 2026-12-15: every field the source gave is recorded; only birth_place was set by it;
+    # its other birth date is noted, not resolved; a key outside the prompt's fields is not kept
+    assert entry["fields_sourced"] == ["birth_date", "birth_place"]
+    assert entry["fields_set"] == ["birth_place"]
+    assert entry["values"] == {
+        "birth_date": "1900-01-01",
+        "birth_place": "Clark, Missouri",
+    }
+    assert entry["differs_from"] == {"birth_date": "record"}
     assert entry["page"].startswith("https://en.wikipedia.org/")
     assert entry["page_title"] == "Omar Bradley"
     assert entry["confidence"] == 0.9 and entry["confidence_basis"] == "exact title"

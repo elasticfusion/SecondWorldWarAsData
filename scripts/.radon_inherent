@@ -19,7 +19,7 @@ src/enrichment/places_grok_geocode.py::_toponym_from_prose 30cf7de6df8c1332424f0
 
 # --- moved unrefactored from scripts/ (SRC_SCRIPTS_SEPARATION.md PR 1, D4, 2026-11-06) ---
 src/dedup/find_duplicate_people.py::_shared_group_affiliation 43ae6f062ea4fe66d3fbcc9a60d1de6eef345638883fbe4048bbca472d5bbd40  # C19: moved unrefactored from scripts/; refactor tracked in TODO (D4); golden test guards behaviour
-src/dedup/find_duplicate_people.py::_build_pairwise_matches e7cfcee79fa08ad92ab3dac88db21adf014d182898497f54020a06557f74b173  # C17: moved unrefactored from scripts/; refactor tracked in TODO (D4); golden test guards behaviour
+src/dedup/find_duplicate_people.py::_build_pairwise_matches 47a9748c377b9a1df83c2cd7c162f51e6911dd9c365164cc5f3285252ebf57e2  # C17: moved unrefactored from scripts/; re-evaluated 2026-12-15 (one line: the configured tie margin is passed on) - still inherent; refactor tracked in TODO (D4); golden test guards behaviour
 src/dedup/find_duplicate_people.py::_has_shared_biographical_data 0012e41df6de234d1b67e992b8b3965baf88412f7a6843ccb1552cf1be584afb  # C14: moved unrefactored from scripts/; refactor tracked in TODO (D4); golden test guards behaviour
 src/dedup/find_duplicate_people.py::_person_units 45dd14c1e5557c633aac33770859fcf624ba7597659af555bb3315d4360daae7  # C14: moved unrefactored from scripts/; refactor tracked in TODO (D4); golden test guards behaviour
 src/dedup/find_duplicate_people.py::_check_event_overlap 68d57de61710ab27a86082bff7efedea9e0a923601d1ed3c421fab5b4388f2a0  # C14: moved unrefactored from scripts/; refactor tracked in TODO (D4); golden test guards behaviour

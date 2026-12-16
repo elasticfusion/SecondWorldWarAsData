@@ -50,9 +50,9 @@ from src.utils.clock import utc_today_iso
 ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "events": "2.28",  # 2.27 sub-event entity-link lists (D38); 2.28 source_label, cited_sources (D8/D9)
     "dates": "2.28",  # 2.28 D38: mention ids removed
-    "places": "2.36",  # 2.35 geocode provenance (geocoded_at/query/model/request_id/OSM id+ODbL)
-    "people": "2.33",  # 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
-    "people_groups": "2.34",  # 2.33 unit_patch provenance, _provenance
+    "places": "2.37",  # 2.37 mention language/translated; 2.35 geocode provenance (geocoded_at/query/model/request_id/OSM id+ODbL)
+    "people": "2.37",  # 2.37 mention language/translated, no record source_language; 2.36 biography_sources language/translated/original_excerpt/identity_check (Wikidata, native-language Wikipedia); 2.35 military_awards listed_in/posthumous; 2.34 biography_sources values/fields_set/differs_from, biography_lookups, stated affiliations; 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
+    "people_groups": "2.35",  # 2.35 mention language/translated, no record source_language; 2.33 unit_patch provenance, _provenance
     "equipment": "2.33",
     "weather": "2.30",  # 2.28 quote_status/window on unquoted observations; 2.29 mention Sub_eventID
     "logistics": "2.27",

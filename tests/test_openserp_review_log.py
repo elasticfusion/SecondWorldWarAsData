@@ -91,15 +91,56 @@ def test_openserp_unavailable_is_not_a_search(corpus, monkeypatch):
     _searching(monkeypatch, ("error", []))
     oe.enrich_places_with_openserp(corpus / "places", "http://serp", object())
     assert "openserp_searched" not in json.loads(f.read_text())
-    assert _review(corpus) == []
+    [rec] = _review(corpus)  # item 14: logged too, its query statuses say what failed
+    assert rec["outcome"] == "unavailable" and rec["queries"][0]["status"] == "error"
+    assert "verdicts" not in rec
     assert oe.get_metrics()["entities_unavailable"] == 1
 
 
-def test_a_found_or_nothing_new_result_is_not_logged(corpus, monkeypatch):
+def test_a_nothing_new_result_is_logged_with_its_verdicts(corpus, monkeypatch):
+    # item 14 (owner 2026-12-15): every searched entity gets an outcome line (Turner and Robert
+    # D. Rae were searched and marked, with no line: their outcomes were never logged)
     _place(corpus, "Bastogne", "01JD00000000000000000000P1")
     _searching(monkeypatch, ("results", ["YES"]))
     oe.enrich_places_with_openserp(corpus / "places", "http://serp", object())
-    assert _review(corpus) == []
+    [rec] = _review(corpus)
+    assert rec["outcome"] == "nothing_new"
+    assert rec["verdicts"][0]["verdict"] == "YES" and rec["verdicts"][0]["url"]
+    assert "prompt" not in rec["verdicts"][0]  # only a rejection keeps the prompt
+
+
+def test_a_found_result_is_logged(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOK_NAME", "Utah")
+    monkeypatch.setenv("ECS_TASK_ID", "t1")
+    trace = {"entity": "people", "name": "Robert D. Rae", "queries": [], "verdicts": []}
+    assert oe._settle(tmp_path, trace, True) is True
+    [rec] = _review(tmp_path)
+    assert rec["outcome"] == "found" and rec["name"] == "Robert D. Rae"
+
+
+@pytest.mark.parametrize(
+    "exc,outcome",
+    [(oe.VerifyFailed("no verdict"), "verify_failed"),
+     (oe.FindNotStored("table down"), "not_stored")],
+)  # fmt: skip
+def test_a_search_left_undone_is_logged_with_its_error(
+    tmp_path, monkeypatch, exc, outcome
+):
+    monkeypatch.setenv("BOOK_NAME", "Utah")
+    monkeypatch.setenv("ECS_TASK_ID", "t1")
+
+    def search():
+        oe._trace_query("Bastogne WWII", "results", 3)
+        raise exc
+
+    data = {"name": "Bastogne", "PlaceID": "01JD00000000000000000000P1"}
+    got = oe._search_entity(
+        "places", Path("b.json"), data, "Bastogne", tmp_path, search
+    )
+    assert got is None  # still unsearched: the next run asks again
+    [rec] = _review(tmp_path)
+    assert rec["outcome"] == outcome and str(exc) in rec["error"]
+    assert rec["queries"][0]["query"] == "Bastogne WWII"
 
 
 @pytest.mark.parametrize(
@@ -245,3 +286,13 @@ def test_the_review_path_cannot_leave_its_directory(
     path = oe._review_path(tmp_path)
     assert path.parent == tmp_path / "review" / "openserp_misses" / want_book
     assert ".." not in path.parts and "/" not in path.name
+
+
+def test_a_search_left_to_the_fill_is_not_logged_each_run(tmp_path, monkeypatch):
+    # blocked: the workers' fill answers it; its real outcome is logged when that is read
+    monkeypatch.setenv("BOOK_NAME", "Utah")
+    monkeypatch.setenv("ECS_TASK_ID", "t1")
+    trace = {"entity": "people", "name": "Rae", "queries": [], "verdicts": []}
+    trace["queries"].append({"query": "Rae WWII", "status": "blocked", "results": 0})
+    assert oe._settle(tmp_path, trace, False) is False
+    assert _review(tmp_path) == []
