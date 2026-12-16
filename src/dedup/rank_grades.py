@@ -237,3 +237,56 @@ def rank_signal(
     if gap <= int(weights.get("close_gap", _CLOSE_GAP)):
         return ["Compatible rank"], float(weights.get("close_bonus", 0.3))
     return [], 0.0
+
+
+def without_rank(name: str) -> str:
+    """The name with its leading rank phrase taken off ("Lt. Gen. Henry H. Arnold" -> "Henry H.
+    Arnold"; "General of the Army Dwight D. Eisenhower" -> "Dwight D. Eisenhower"): a rank is
+    point-in-time, not part of the name."""
+    return " ".join(strip_rank(name.split()))
+
+
+def fuller_name(current: Any, other: Any) -> str:
+    """``other`` (its rank taken off) when it names the same person more completely ("Raymond
+    O. Barton" for "Barton", "Henry H. Arnold" for "General Arnold", "Robert D. Rae" for "R. D.
+    Rae"): the same surname, ``current``'s given words found in ``other``'s in order (an initial
+    stands for a word it begins), and more words or an initial spelled out. Else ``current``.
+    """
+    have, more = name_words(current), name_words(other)
+    if have and more and have[-1] == more[-1] and _more_complete(have[:-1], more[:-1]):
+        return without_rank(str(other).strip())
+    return str(current or "")
+
+
+def _more_complete(have: list, more: list) -> bool:
+    """``have``'s given words are ``more``'s, in order (an initial matching a word it begins),
+    the FIRST ones matching each other ("D. Rae" is not "Robert D. Rae"; "J. Smith" not "Mary
+    Jane Smith"), and ``more`` says more: an extra word or a spelled-out initial."""
+    if have and not (more and _same_given(have[0], more[0])):
+        return False
+    rest = iter(more)
+    spelled = False
+    for h in have:
+        for m in rest:
+            if _same_given(h, m):
+                spelled = spelled or m != h
+                break
+        else:
+            return False
+    return len(more) > len(have) or spelled
+
+
+def _same_given(h: str, m: str) -> bool:
+    """``h`` is the given word ``m``, or its initial."""
+    return m == h or (len(h) == 1 and m.startswith(h))
+
+
+def fullest_name(name: Any, others: Any) -> str:
+    """The most complete of ``name`` and ``others`` (its aliases) that names the same person
+    (``fuller_name``, folded): "R. D. Rae" with alias "Capt. Robert D. Rae" -> "Robert D. Rae".
+    """
+    best = str(name or "")
+    for other in others or []:
+        if isinstance(other, str):
+            best = fuller_name(best, other)
+    return best

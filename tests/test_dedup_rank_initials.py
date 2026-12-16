@@ -283,3 +283,10 @@ def test_a_hyphenated_surname_is_not_a_rank():
     assert (
         M.fuller_name("Smith-Dorrien", "Horace Smith-Dorrien") == "Horace Smith-Dorrien"
     )
+
+
+def test_a_merge_spells_out_initials():
+    # R. D. Rae (la Fiere causeway) merged with Robert D. Rae (Appendix I) keeps the full name
+    person = {"name": "R. D. Rae", "aliases": []}
+    M._take_fuller_name(person, "Capt. Robert D. Rae")
+    assert person["name"] == "Robert D. Rae" and person["aliases"] == ["R. D. Rae"]

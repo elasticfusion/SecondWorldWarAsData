@@ -237,7 +237,8 @@ def _complete(have: Dict[str, Any], found: Dict[str, Any]) -> int:
     return changed
 
 
-def _awards_of(person: Dict[str, Any]) -> list:
+def awards_of(person: Dict[str, Any]) -> list:
+    """The person's biographical_profile.military_awards list ([] when it has none)."""
     bio = person.get("biographical_profile")
     awards = bio.get("military_awards") if isinstance(bio, dict) else None
     return awards if isinstance(awards, list) else []
@@ -246,7 +247,7 @@ def _awards_of(person: Dict[str, Any]) -> list:
 def _uncited_listed(person: Dict[str, Any]) -> bool:
     """A list award without its citation that was never looked up (an award that was tried
     keeps its sourcing_attempts log, which says why: no lookup again every run)."""
-    awards = _awards_of(person)
+    awards = awards_of(person)
     return any(
         isinstance(a, dict)
         and a.get("listed_in")

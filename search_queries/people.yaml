@@ -16,3 +16,10 @@ academic_sources:
 web_results:
   - '{name} {facts} WWII biography'
   - '{name} {facts} World War II military service'
+
+# a person with recorded awards (biographical_profile.military_awards): the award names find pages
+# the biography queries miss (museums, unit and memorial sites). Award-registry sites (Hall of
+# Valor, homeofheroes, ...) are dropped from these results as from every web query: the award
+# citation step (award_sources) fetches those itself
+award_results:
+  - '{name} {awards}'

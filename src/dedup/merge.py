@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
 from src.utils.entity_records import merge_map_mentions, merge_mentions
-from src.dedup.rank_grades import name_words, strip_rank
+from src.dedup.rank_grades import fuller_name
 from src.utils.entity_records import has_source_link
 from src.utils.observe import observe, observe_error, observe_warn_counted
 
@@ -482,28 +482,6 @@ def load_person(people_dir: Path, filename: str) -> Dict:
     """Load a person/entity file."""
     with open(people_dir / filename, "r", encoding="utf-8") as f:
         return json.load(f)
-
-
-def _without_rank(name: str) -> str:
-    """The name with its leading rank phrase taken off ("Lt. Gen. Henry H. Arnold" -> "Henry H.
-    Arnold"; "General of the Army Dwight D. Eisenhower" -> "Dwight D. Eisenhower"): a rank is
-    point-in-time, not part of the name."""
-    return " ".join(strip_rank(name.split()))
-
-
-def fuller_name(current: Any, other: Any) -> str:
-    """``other`` (its rank taken off) when it names the same person more completely ("Raymond
-    O. Barton" for "Barton", "Henry H. Arnold" for "General Arnold"): more name words, every one
-    of ``current``'s among them, the same surname. Else ``current``."""
-    have, more = name_words(current), name_words(other)
-    if (
-        len(more) > len(have)
-        and have
-        and set(have) <= set(more)
-        and have[-1] == more[-1]
-    ):
-        return _without_rank(str(other).strip())
-    return str(current or "")
 
 
 def _take_fuller_name(person: Dict, other_name: Any) -> None:
