@@ -252,7 +252,17 @@ links; (3) scored matching (place + date + units / people), weaker matches to a 
 ## Work item: Biography provenance, identity and languages (owner 2026-12-15, data review of USA-E-XChannel)
 
 Found while the owner explored the S3 data of USA-E-XChannel after release 1.0. Owner decisions are
-quoted; nothing is built yet. Data repair (re-running people) waits for the owner ("not yet").
+quoted.
+
+**Status 2026-12-16:** items 1-12 and 14 are built (branch `fix/biography-provenance`, PR #776:
+07f41d12, 67b29ae2, ab238054, 901ca1b3, 77de9098, 37e7f83c, 5568a56b, 8b115f24), deployed to
+dev 2026-12-16; the data re-run follows on the owner's go (owner: no split of the earlier wrong merges, "this is a dev
+environment").
+
+- [ ] **OPEN - ABMC (item 13):** add the American Battle Monuments Commission database
+  (weremember.abmc.gov) as a source for US war dead buried or memorialised overseas, once the site
+  works again (owner 2026-12-15: "when it is back to working, we should include it"; re-asked
+  2026-12-16: "Add ABMC to the to-do list"). Check it is back before building; details in item 13.
 
 1. **Record every source's data; never resolve conflicts** (owner: "We should capture all data in
    Grokipedia and Wikipedia. If there are disagreements, we leave that to the user ... DO NOT RESOLVE
