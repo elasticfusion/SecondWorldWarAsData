@@ -122,7 +122,10 @@ For each *.json in output/bibliography/:
         not a citation (narrative prose) -> not_citation
         otherwise route to a resolver (below)
     Apply result: resolved | reference_identified | not_found
-    not_citation records are moved to output/narrative_notes/ (verified before delete)
+    not_citation records: the footnote is confirmed in its chapter's notes-event (full text, provenance),
+        the record's id is dropped from the note and its narrative_notes pointer, then the record is
+        archived and deleted. No second prose record is written; if the footnote cannot be confirmed
+        the record stays and is alerted (relocate_note_unconfirmed)
     Write file back (schema-guarded; a blocked write raises and counts as an error)
 ```
 

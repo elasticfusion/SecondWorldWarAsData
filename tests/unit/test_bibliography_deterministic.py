@@ -49,15 +49,26 @@ def test_emits_record_per_citation_and_skips_stubs(tmp_path):
             "url": "http://x/#fn2",
             "text": "Ltr, Hodges to Gerow, 11 Sep 44.",
         },
-        {"number": 3, "url": "http://x/#fn3", "text": "Ibid."},  # stub -> skipped
+        {
+            "number": 3,
+            "url": "http://x/#fn3",
+            "text": "Ibid.",
+        },  # -> a mention of fn 2's record
     ]
     pf = _write_parsed(out, "footnotes", notes)
     stored = extract_bibliography_deterministic(
         pf, out, book="RoerDams", chapter="chapter3a"
     )
-    assert stored == 2  # the stub is skipped
+    assert stored == 2  # the Ibid. makes no record of its own
     files = _bib_files(out)
     assert len(files) == 2
+    ltr = next(
+        r
+        for r in (json.loads(f.read_text()) for f in files)
+        if r["mentions"][0]["reference_number"] == "2"
+    )
+    assert [m["reference_number"] for m in ltr["mentions"]] == ["2", "3"]
+    assert ltr["mentions"][1]["verbatim_reference"] == "Ibid."
     rec = json.loads(files[0].read_text())
     # Real citable provenance, no LLM.
     assert rec["mentions"][0]["book"] == "RoerDams"
@@ -296,8 +307,8 @@ def test_first_in_chapter_citation_is_not_a_backref(tmp_path):
 
 def test_expand_multidoc_notes_splits_on_semicolon_not_comma():
     """Green-book footnotes separate documents with ';' (comma is intra-citation). A
-    multi-doc note splits into one sub-note per document (number suffixed 3 -> 3b); a
-    single document with internal commas is NOT split."""
+    multi-doc note splits into one citation piece per document (the note keeps its number; the
+    piece is a, b); a single document with internal commas is NOT split."""
     from src.extraction.bibliography import _expand_multidoc_notes
 
     out = _expand_multidoc_notes(
@@ -310,7 +321,8 @@ def test_expand_multidoc_notes_splits_on_semicolon_not_comma():
             }
         ]
     )
-    assert [n["number"] for n in out] == [3, "3b"]
+    assert [n["number"] for n in out] == [3, 3]
+    assert [n["piece"] for n in out] == ["a", "b"]
     assert out[0]["text"].startswith("Interv with Thorson")
     assert out[1]["text"] == "Sylvan Diary, passim."
     # a single citation with internal commas must pass through unchanged (NOT split)

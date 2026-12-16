@@ -953,11 +953,11 @@ def _doc_citation_edges(doc, source_url: str, book: str, book_to_section) -> dic
 
 def _note_edges(fn, doc, source_url: str, book: str, book_to_section) -> dict:
     """One note's edges. A note citing several works is split exactly as Phase 2 splits it into
-    bibliography records (``bibliography._expand_multidoc_notes``: ``3``, ``3b`` ...), and each
-    part's links carry that part's number, so a link is matched to the record of the work it is
-    in. Each edge also carries the parsed chapter and book folder Phase 2 names mentions by.
+    bibliography records (``bibliography._expand_multidoc_notes``: pieces ``a``, ``b`` ...), and each
+    part's links carry that part's number (``bibliography.piece_reference``: ``3``, ``3b`` ...), so a
+    link is matched to the record of the work it is in. Each edge also carries the parsed chapter and book folder Phase 2 names mentions by.
     """
-    from src.extraction.bibliography import _expand_multidoc_notes
+    from src.extraction.bibliography import _expand_multidoc_notes, piece_reference
     from src.extraction.intra_corpus import process_doc_links
 
     out = {"edges": [], "anchors": 0, "cited": 0, "error": False}
@@ -968,7 +968,9 @@ def _note_edges(fn, doc, source_url: str, book: str, book_to_section) -> dict:
             part["text"], source_url, book, book_to_section=book_to_section, quiet=True
         )
         for e in s["edges"]:
-            e["reference_number"] = str(part.get("number", "")) or None
+            e["reference_number"] = (
+                piece_reference(part.get("number"), part.get("piece")) or None
+            )
             e["parsed_chapter"] = doc.get("_parsed_chapter")
             e["parsed_book"] = doc.get("_parsed_book")
         out["edges"] += s["edges"]

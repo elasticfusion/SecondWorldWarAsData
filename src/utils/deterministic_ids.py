@@ -208,6 +208,38 @@ def sub_event_id(
     )
 
 
+def footnote_id(
+    book: Optional[str],
+    chapter: Optional[str],
+    number: object,
+    ref_type: str = "footnote",
+) -> str:
+    """Deterministic id of ONE footnote/endnote of a chapter: the ``Sub-eventID`` of its notes-event
+    sub-event and (the same ULID) the ``NarrativeNoteID`` of its pointer record, so a bibliography
+    mention, the note and its pointer name one footnote by one id in every run.
+
+    Derived from the book's exact slug + the PARSED FILE's stem (``chapter`` = ``chapter4c01``,
+    ``chapter4a``: the value a bibliography mention names as its ``chapter``; never ``chapter_key``,
+    which is ``chapter4`` for every chunk / section file of the chapter, whose notes restart or
+    repeat) + the note's ``ref_type`` ("footnote" / "endnote") and number key (as printed: "26",
+    never a sub-note letter; ``"26#2"`` for the second note numbered 26 in one file, ``"#1"`` for a
+    note with no number). JSON-joined, so no part can make two identities collide."""
+    import json
+
+    return _ulid_from_key(
+        json.dumps(
+            [
+                "footnote",
+                _EVENT_SCHEMA,
+                str(book or ""),
+                _normalize_unicode(chapter),
+                str(ref_type or "footnote").strip().lower(),
+                str(number if number is not None else "").strip(),
+            ]
+        )
+    )
+
+
 def _normalize_ulid(value: Optional[str]) -> str:
     """Normalize a (possibly LLM-mangled) ULID for cosmetic near-match: lowercase + drop any
     non-alphanumeric chars. Recovers only COSMETIC noise (case, stray dashes/spaces/quotes).

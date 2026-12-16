@@ -44,12 +44,17 @@ instead of inventing one.
 | 3. Get the text for a chapter | `src/extraction/fetch_endnotes.fetch_endnote_texts` | Uses parser-captured `text` first (`_partition_footnotes`). Fetches the HTML notes page only for numbers with no text (older parses), grouping by page so each page is fetched once. |
 | 4. Resolve cross-references | `fetch_endnotes._resolve_cross_references` | Rewrites "cited in n. 5", "cited n. 5" and "see n. 5" in place as `[see n. 5: <text of note 5>]`, so the model sees the inherited sources. Runs before any prompt is built. |
 | 5. Put the text in the prompt | `supplemental._window_prompts` -> `_sub_event_prompt` -> `_build_ref_context` -> `fetch_endnotes.format_endnote_text_block` | Asks per 3-paragraph window of each sub-event's raw paragraphs (`windows.sub_event_windows`); a note is asked once per sub-event, in the first window whose paragraphs carry its marker (`_window_refs`). Adds an "Actual endnote/footnote text (from source document)" block listing each referenced note's text. |
-| 6. Split multi-work notes | `bibliography._expand_multidoc_notes` (deterministic, from `_store_notes` / `extract_bibliography_deterministic`) | Splits a note on `;` into one sub-note per work. Sub-notes are numbered `5`, `5b`, `5c` so each becomes a separate mention. The supplemental prompt also tells the model to split semicolon/period-delimited sources. |
+| 6. Split multi-work notes | `bibliography._expand_multidoc_notes` (deterministic, from `_store_notes` / `extract_bibliography_deterministic`) | Splits a note on `;` into one CITATION PIECE per work, for the bibliography only. The footnote stays one footnote: each piece keeps the number (`5`) and says which piece it is in `piece` (`a`, `b`, `c`); its mention carries the piece's own words. The notes-event keeps the whole note in one sub-event (`footnote_notes`). The supplemental prompt also tells the model to split semicolon/period-delimited sources. |
 
-Back-references inside the bibliography (`Ibid.`, `op. cit.`, short-title repeats)
-are resolved separately by `bibliography._resolve_back_reference`, and bare stubs
-(under 4 characters, or `Ibid.`-style with no antecedent) are skipped by
-`bibliography._is_stub_citation`.
+Back-references inside the bibliography: an `Ibid.` (bare, `*Ibid.*.`, or `Ibid., p. 47.`) is
+resolved by `bibliography._store_piece` to the works cited by the PREVIOUS footnote of the chapter
+and attached to their records as a mention (its own `reference_number`, `NoteSubEventID` and
+verbatim); it never makes a record of its own and is never merged across footnotes by its text.
+When the previous footnote cites nothing, it is left unlinked and counted
+(`OBSERV bib.ibid_unresolved`). `op. cit.` and short-title repeats are resolved by
+`bibliography._resolve_back_reference` (by title, within the chapter). Other bare stubs
+(under 4 characters, "See n. 5, above") are skipped by `bibliography.is_stub_citation` (markdown
+emphasis ignored).
 
 ## Rules to keep
 
@@ -72,6 +77,9 @@ sets `reference_number`, `reference_type` and `verbatim_reference` from the note
 (`_put_locator`, `_verbatim`: the note's own words for a citation that names its document; empty
 for prose items, `Ibid.` stubs, or notes with no text). `_observe_note_coverage` reports notes
 that no window asked. Items it cannot match are counted as not located (provenance check P2-Q2).
+When the item's title is not in the note's words ("MS # T-101" against "MSS # T-101"), the
+document identifier in the title (`T-101`) is looked for in the asked notes (`_holding_identifier`);
+one note holding it locates the item. `_put_locator` also sets `NoteSubEventID` (the note's id).
 
 ## Open issue
 
@@ -88,4 +96,6 @@ the source structure (marker style and where the definition lives) in every case
   the HTML fetch; malformed entries are skipped.
 - `tests/unit/test_bibliography_deterministic.py`: splits on semicolon, not comma;
   stub detection.
+- `tests/unit/test_footnote_notes.py`: one sub-event and pointer per footnote, footnote 65 whole,
+  Ibid linking, T-101 located, relocation, notes-event entity pass.
 - `tests/test_phase1_split_endnotes_and_hash.py`: split chapters still write endnote refs.

@@ -35,8 +35,8 @@ def test_main_refuses_a_bad_slug(capsys):
 def test_every_path_derives_the_same_v2_event_id(tmp_path):
     import json
 
+    from src.extraction import footnote_notes
     from src.extraction.events import _apply_deterministic_ids
-    from src.extraction.supplemental import _notes_event_id
     from src.extraction.windows import window_event
 
     doc = {k: v for k, v in DOC.items() if not k.startswith("_")}
@@ -44,23 +44,25 @@ def test_every_path_derives_the_same_v2_event_id(tmp_path):
     assert window_event(doc)["Event"]["EventID"] == expected
     resp = _apply_deterministic_ids({"Event": {"Sub-events": []}}, doc)
     assert resp["Event"]["EventID"] == expected
+    # the notes-event: the same book + chapter key, section "notes <file stem>" - and the window event the
+    # entity extractors are asked about carries it too
+    doc = {
+        **doc,
+        "paragraphs": [{"absolute_number": 1, "text": "x<sup>[1]</sup>"}],
+        "footnotes": [{"number": 1, "text": "A note.", "paragraph_number": 1}],
+    }
     (tmp_path / "chapter8full-parsed.json").write_text(json.dumps(doc))
-    meta = {}
-    notes = _notes_event_id(tmp_path / "chapter8full-event.json", meta, "chapter8full")
-    assert notes == event_id("USA-E-XChannel", "chapter8", "notes")
-    assert meta["book"] == "USA-E-XChannel"
-
-
-def test_notes_without_a_parsed_file_use_the_task_book_and_chapter_number(tmp_path):
-    from src.extraction.supplemental import _notes_event_id
-    from src.grok_client import current_book
-
-    token = current_book.set("USA-E-XChannel")
-    try:
-        got = _notes_event_id(tmp_path / "chapter8full-event.json", {}, "chapter8full")
-    finally:
-        current_book.reset(token)
-    assert got == event_id("USA-E-XChannel", "chapter8", "notes")
+    ev = tmp_path / "chapter8full-event.json"
+    ev.write_text(json.dumps({"Event": {"EventID": expected, "Sub-events": []}}))
+    notes_file = footnote_notes.write_chapter_notes(ev, tmp_path)
+    notes_id = event_id(
+        "USA-E-XChannel", "chapter8", footnote_notes.notes_section("chapter8full")
+    )
+    assert json.loads(notes_file.read_text())["Event"]["EventID"] == notes_id
+    assert (
+        window_event(footnote_notes.notes_parsed(notes_file))["Event"]["EventID"]
+        == notes_id
+    )
 
 
 class _S3:

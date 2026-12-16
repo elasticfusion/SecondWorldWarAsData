@@ -59,6 +59,32 @@ EVENTS_OUTPUT_SCHEMA = {
                             },
                             "Endnote_References": {"type": ["array", "null"]},
                             "Footnote_References": {"type": ["array", "null"]},
+                            # 2.29: a notes-event sub-event (one per footnote) says where its note
+                            # is and what it cites (src/extraction/footnote_notes)
+                            "source_reference": {
+                                "type": ["object", "null"],
+                                "properties": {
+                                    "reference_type": {"type": ["string", "null"]},
+                                    "reference_number": {
+                                        "type": ["string", "integer", "null"]
+                                    },
+                                    "kind": {
+                                        "type": ["string", "null"],
+                                        "enum": ["citation", "prose", "hybrid", None],
+                                    },
+                                    "source_EventID": ulid_field(nullable=True),
+                                    "source_Sub-eventID": ulid_field(nullable=True),
+                                    "paragraph_number": {"type": ["integer", "null"]},
+                                    "page_number": {"type": ["integer", "null"]},
+                                    "anchor_text": {"type": ["string", "null"]},
+                                    "BibliographyID": ulid_field(nullable=True),
+                                    "BibliographyIDs": {
+                                        "type": ["array", "null"],
+                                        "items": ulid_field(),
+                                    },
+                                    "source_url": {"type": ["string", "null"]},
+                                },
+                            },
                             # D38 (2026-12-06): the ids of every entity the sub-event mentions,
                             # one list per entity type (src/extraction/sub_event_links); "groups"
                             # is the old, never-written spelling of "peoplegroups"

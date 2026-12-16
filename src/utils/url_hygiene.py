@@ -238,6 +238,19 @@ def fetch_refusal(url: str) -> str:
     return _vet_fetch_target(url)[3]
 
 
+def http_url_or_none(url: object) -> Optional[str]:
+    """``url`` (stripped) when it is a string with an http/https scheme, else None.
+
+    Scheme filter only, NOT ``clean_url``: it does not normalise, vet the host or drop params. For
+    a URL a source document supplied that is stored as provenance and shown downstream (a
+    ``javascript:`` / ``data:`` / ``file:`` URL injected by a crafted document must never reach a
+    page or an export). A URL that is FETCHED goes through ``validated_fetch_url``."""
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    return url if url.lower().startswith(("http://", "https://")) else None
+
+
 def is_clean_url(url: str) -> bool:
     """True iff ``url`` is a well-formed, SSRF-safe http/https URL. Does NOT normalize."""
     return clean_url(url) is not None

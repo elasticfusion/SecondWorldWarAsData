@@ -222,3 +222,14 @@ def test_the_parsed_chapter_key_matches_phase2s_mention_chapter(tmp_path):
     (d / "chapter6full-parsed.json").write_text('{"book": "XChannel"}')
     (doc,) = P._load_parsed_docs(tmp_path)
     assert doc["_parsed_chapter"] == "chapter6full"
+
+
+def test_a_mention_with_a_piece_is_matched_by_the_pieces_note_number(tmp_path):
+    """A footnote citing several works is ONE footnote (number 3) with pieces a, b: the link in the
+    second work (note number "3b") marks the record whose mention is footnote 3, piece b.
+    """
+    first = _bib(tmp_path, "b1", [{**_mention("3"), "piece": "a"}])
+    second = _bib(tmp_path, "b2", [{**_mention("3"), "piece": "b"}])
+    assert bc.mark_held(tmp_path, [_link(number="3b")]) == 1
+    assert "held_in_corpus" in json.loads(second.read_text())
+    assert "held_in_corpus" not in json.loads(first.read_text())

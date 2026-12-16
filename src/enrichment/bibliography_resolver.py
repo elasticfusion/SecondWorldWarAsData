@@ -3879,9 +3879,38 @@ def _observe_resolved(f: Path, data: Dict[str, Any]) -> None:
         _summary_line_failed("resolved", e)
 
 
-def _narrative_note(data: Dict[str, Any]) -> Dict[str, Any]:
-    """The narrative_notes record for a not_citation bibliography record (text + provenance)."""
-    mention = (data.get("mentions") or [{}])[0]
+def _names_footnote(m: Dict[str, Any]) -> bool:
+    """True when a mention names a footnote: its book, chapter and note number are all set (the
+    chapter-bibliography prose a record can also come from names none)."""
+    return bool(
+        m.get("book")
+        and m.get("chapter")
+        and str(m.get("reference_number") or "").strip()
+    )
+
+
+def _footnote_unconfirmed(root: Path, m: Dict[str, Any], bib_id: str) -> bool:
+    """True when the footnote one mention names is NOT confirmed in its chapter's notes-event
+    (``footnote_notes.confirm_note`` cannot find or rebuild its full text)."""
+    from src.extraction.footnote_notes import confirm_note
+
+    ref_type = str(m.get("reference_type") or "")
+    return not confirm_note(
+        root,
+        m["book"],
+        m["chapter"],
+        str(m["reference_number"]).strip(),
+        bib_id,
+        ref_type if ref_type in ("footnote", "endnote") else "footnote",
+        str(m.get("NoteSubEventID") or ""),
+    )
+
+
+def _prose_note(data: Dict[str, Any], mentions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The pointer-less narrative_notes record of a not_citation record whose mentions name no
+    footnote (chapter-bibliography prose): its text and provenance as they were, ``origin``
+    ``bibliography_prose``."""
+    mention = (mentions or [{}])[0]
     return {
         "NarrativeNoteID": data.get("BibliographyID") or new_ulid(),
         "text": mention.get("verbatim_reference")
@@ -3893,41 +3922,114 @@ def _narrative_note(data: Dict[str, Any]) -> Dict[str, Any]:
         "reference_type": mention.get("reference_type"),
         "reference_number": mention.get("reference_number"),
         "source_url": mention.get("source_url"),
-        "mentions": data.get("mentions") or [],
-        "origin": "footnote_narrative",
+        "mentions": mentions,
+        "origin": "bibliography_prose",
         "_last_updated": data.get("_last_updated"),
     }
 
 
+def _keep_prose(f: Path, data: Dict[str, Any], mentions: List[Dict[str, Any]]) -> bool:
+    """Write the prose record of the mentions that name no footnote and read it back; True when it
+    landed (verify-before-delete: the bibliography record is removed only after). Idempotent: the
+    file takes the bibliography record's name."""
+    from src.utils.file_lock import write_json_with_lock
+
+    notes_dir = f.parent.parent / "narrative_notes"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    out = notes_dir / f.name
+    if not write_json_with_lock(
+        out, _prose_note(data, mentions), entity="narrative_notes"
+    ):
+        return False  # the schema guard refused (central update_refused alert): keep the record
+    if _narrative_note_written(out):
+        return True
+    observe_error(
+        "bibliography",
+        "relocate_unconfirmed",
+        note="narrative_notes write could not be read back; the bibliography record was "
+        "kept, check disk space/permissions under output/narrative_notes",
+        file=f.name,
+    )
+    return False
+
+
+def _narrative_note_written(out: Path) -> bool:
+    """Confirm the relocated narrative note exists + is valid JSON (verify-before-delete)."""
+    try:
+        return out.is_file() and isinstance(
+            json.loads(out.read_text(encoding="utf-8")), dict
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _unconfirmed_footnotes(
+    f: Path, mentions: List[Dict[str, Any]], bib_id: str
+) -> List[str]:
+    """``chapter:number`` of each footnote the mentions name that is not confirmed."""
+    return [
+        f"{m.get('chapter')}:{m.get('reference_number')}"
+        for m in mentions
+        if _names_footnote(m) and _footnote_unconfirmed(f.parent.parent, m, bib_id)
+    ]
+
+
+def _confirm_footnotes(f: Path, data: Dict[str, Any]) -> bool:
+    """True when this not_citation record may be removed: every footnote its mentions name is
+    confirmed in its chapter's notes-event (``footnote_notes.confirm_note``: the full text is there,
+    the record's id is dropped from the note and its pointer) and the prose of every mention that
+    names no footnote (chapter-bibliography prose: no reference number) is kept as a pointer-less
+    narrative note (expected, counted, no alert). Only a footnote missing from its notes-event is
+    an error: deleting the record could lose text."""
+    mentions = [m for m in data.get("mentions") or [] if isinstance(m, dict)]
+    unconfirmed = _unconfirmed_footnotes(
+        f, mentions, str(data.get("BibliographyID") or "")
+    )
+    if unconfirmed:
+        observe_error(
+            "bibliography",
+            "relocate_note_unconfirmed",
+            note="a not_citation record was not relocated: the footnote it was made from is not "
+            "in its chapter's notes-event, so deleting it could lose text; run Phase 2 for the "
+            "chapter (it writes every footnote's notes sub-event), then re-run Phase 3",
+            file=f.name,
+            notes=",".join(unconfirmed)[:200],
+        )
+        return False
+    prose = [m for m in mentions if not _names_footnote(m)]
+    return not (prose or not mentions) or _keep_prose_noted(f, data, prose)
+
+
+def _keep_prose_noted(
+    f: Path, data: Dict[str, Any], prose: List[Dict[str, Any]]
+) -> bool:
+    """``_keep_prose`` plus its counted OBSERV line (an expected situation: info, not a warning)."""
+    if not _keep_prose(f, data, prose):
+        return False
+    observe(
+        "bibliography",
+        "relocated_prose",
+        status="ok",
+        file=f.name,
+        mentions=len(prose),
+        note="no footnote named: kept as a narrative note (origin bibliography_prose)",
+    )
+    return True
+
+
 def _relocate_narrative_note(f: Path, data: Dict[str, Any]) -> None:
-    """Move a not_citation record out of output/bibliography/ into output/narrative_notes/.
+    """Remove a not_citation record from output/bibliography/ once its footnote is confirmed.
 
     These are narrative/factual footnotes (not bibliographic references) that the deterministic
-    capture pass stored as bibliography candidates. We preserve the footnote text + provenance
-    (book/chapter/footnote + source_url) as a narrative note and delete the misfiled bibliography
-    file. Fail-safe: a relocation error must never break resolution (the record stays put).
+    capture pass stored as bibliography candidates. Phase 2 already holds every footnote's full text
+    and provenance in its notes-event sub-event and its ``narrative_notes`` pointer record
+    (``footnote_notes``): no second prose record is made here. The footnote is confirmed there (its
+    text attached when missing, this record's id dropped from the note and its pointer), then the
+    misfiled bibliography file is archived and deleted. Fail-safe: a relocation error must never
+    break resolution (the record stays put).
     """
     try:
-        from src.utils.file_lock import write_json_with_lock
-
-        note = _narrative_note(data)
-        notes_dir = f.parent.parent / "narrative_notes"
-        notes_dir.mkdir(parents=True, exist_ok=True)
-        # Deterministic filename: reuse the bib file's stem so re-runs are idempotent.
-        out = notes_dir / f.name
-        if not write_json_with_lock(out, note, entity="narrative_notes"):
-            # the schema guard refused (central update_refused alert already raised): keep the record
-            return
-        # VERIFY the narrative note landed before removing the bibliography source - never delete
-        # the only copy on an unconfirmed write (HIGH#4).
-        if not _narrative_note_written(out):
-            observe_error(
-                "bibliography",
-                "relocate_unconfirmed",
-                note="narrative_notes write could not be read back; the bibliography record was "
-                "kept, check disk space/permissions under output/narrative_notes",
-                file=f.name,
-            )
+        if not _confirm_footnotes(f, data):
             return
         # S3 FIRST (see _archive_relocated_s3): the local copy is unlinked only after it succeeded.
         shards = sorted(f.parent.glob(f"{f.stem}__*.json"))
@@ -3941,7 +4043,7 @@ def _relocate_narrative_note(f: Path, data: Dict[str, Any]) -> None:
             "relocated_narrative",
             status="ok",
             file=f.name,
-            note="moved to narrative_notes/ (archived)",
+            note="footnote confirmed in its notes-event; record archived",
         )
     except Exception as e:  # noqa: BLE001 - relocation must never break the resolver
         observe_error(
@@ -3975,16 +4077,6 @@ def _archive_relocated_s3(f: Path, shards: List[Path]) -> bool:
             failed=",".join(failed)[:200],
         )
     return not failed
-
-
-def _narrative_note_written(out: Path) -> bool:
-    """Confirm the relocated narrative note exists + is valid JSON (verify-before-delete)."""
-    try:
-        return out.is_file() and isinstance(
-            json.loads(out.read_text(encoding="utf-8")), dict
-        )
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _s3_shard_names(stem: str) -> List[str]:

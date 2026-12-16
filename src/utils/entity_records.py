@@ -293,12 +293,19 @@ def _statement_fingerprint(m: Dict[str, Any]) -> str:
 def citation_identity(m: Dict[str, Any]) -> tuple:
     """What makes two bibliography mentions the same citation: the same note (event, sub-event,
     note number) - or, for a note without a number, the same quoted text (else every unnumbered
-    note of a sub-event would collapse into one and lose its text)."""
+    note of a sub-event would collapse into one and lose its text). A note citing several documents
+    ("65": pieces a, b) is told apart by its ``piece``."""
     from src.utils.quote_match import normalize
 
     number = str(m.get("reference_number") or "").strip()
     text = "" if number else normalize(m.get("verbatim_reference"))
-    return (str(m.get("EventID") or ""), mention_sub_event(m), number, text)
+    return (
+        str(m.get("EventID") or ""),
+        mention_sub_event(m),
+        number,
+        text,
+        str(m.get("piece") or ""),
+    )
 
 
 def note_identity(m: Dict[str, Any]) -> tuple:

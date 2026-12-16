@@ -48,6 +48,8 @@ def _setup(tmp_path, monkeypatch, s3):
     shard.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(br, "data_bucket", lambda: "bkt")
     monkeypatch.setattr(br, "get_s3", lambda: s3)
+    # these tests are about the S3 archive; the footnote confirmation has its own tests
+    monkeypatch.setattr(br, "_confirm_footnotes", lambda f, d: True)
     return f, data, shard
 
 
@@ -72,7 +74,7 @@ def test_relocate_s3_success_archives_then_unlinks(tmp_path, monkeypatch, observ
     f, data, shard = _setup(tmp_path, monkeypatch, s3)
     br._relocate_narrative_note(f, data)
     assert not f.exists() and not shard.exists()
-    assert (tmp_path / "narrative_notes" / "bib_abc.json").exists()
+    assert not (tmp_path / "narrative_notes").exists()  # no second (prose) record
     archived = {c.kwargs["Key"] for c in s3.copy_object.call_args_list}
     assert archived == {
         "relocated/bibliography/bib_abc.json",
@@ -147,18 +149,26 @@ def test_store_bibliography_entry_honours_refused_write(tmp_path, monkeypatch):
 
 def test_notes_event_refused_write_returns_none(tmp_path, monkeypatch):
     import src.utils.file_lock as fl
+    from src.extraction import footnote_notes as fnn
 
+    out = tmp_path / "output"
+    book = out / "content" / "b"
+    book.mkdir(parents=True)
+    (book / "chapter1-parsed.json").write_text(
+        json.dumps(
+            {
+                "book": "b",
+                "chapter_number": 1,
+                "paragraphs": [{"absolute_number": 1, "text": "x<sup>[1]</sup>"}],
+                "footnotes": [{"number": 1, "text": "text", "paragraph_number": 1}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev = book / "chapter1-event.json"
+    ev.write_text(json.dumps({"Event": {"EventID": ULID, "Sub-events": []}}))
     monkeypatch.setattr(fl, "write_json_with_lock", lambda *a, **k: False)
-    ev = tmp_path / "chapter1-event.json"
-    ev.write_text(json.dumps({"Event": {"book": "b"}}), encoding="utf-8")
-    item = {
-        "reference_type": "footnote",
-        "reference_number": 1,
-        "source_EventID": ULID,
-        "source_Sub-eventID": ULID,
-        "verbatim_reference": "text",
-    }
-    assert sup._write_notes_event(ev, [item]) is None
+    assert fnn.write_chapter_notes(ev, out) is None
 
 
 def test_append_to_file_keeps_concurrent_subevent(tmp_path, monkeypatch):

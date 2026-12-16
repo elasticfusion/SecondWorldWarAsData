@@ -6,13 +6,14 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.schemas import ULID_REGEX
 from src.utils.entity_records import citation_identity, load_record, merge_mentions
 from src.utils.deterministic_ids import bibliography_id, book_id
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.url_hygiene import http_url_or_none
 from src.utils.observe import (
     observe,
     observe_error,
@@ -36,19 +37,28 @@ _STUB_RE = re.compile(
 )
 
 
+def _plain_text(text: str) -> str:
+    """A note's words without markdown emphasis ("*Ibid.*." -> "Ibid.")."""
+    return (
+        re.sub(r"\s+", " ", (text or "").replace("*", " ")).strip().replace(" .", ".")
+    )
+
+
 def is_stub_citation(text: str) -> bool:
     """A citation fragment that is a bare cross-reference/stub (e.g. 'Ibid.',
     'See n. 5, above.') carries no standalone document identity — skip it."""
-    t = (text or "").strip()
+    t = _plain_text(text)
     if len(t) < 4:
         return True
     return bool(_STUB_RE.match(t))
 
 
-# `ibid`/`op. cit.` WITH trailing content (e.g. "Ibid., p. 47." or "Hodges, op. cit., 112.")
-# are NOT bare stubs — they point back to a fuller citation EARLIER IN THE SAME CHAPTER
-# (per the corpus rule: a shortened reference always refers to something in that chapter).
+# "Ibid., p. 47." (``ibid`` WITH trailing content): resolved by ``_store_piece``; a reference, not a work
+# (``_points_elsewhere``).
 _IBID_CONTENT_RE = re.compile(r"^\s*ibid\.?\s*[,.]", re.IGNORECASE)
+# `op. cit.` WITH trailing content (e.g. "Hodges, op. cit., 112.") is NOT a bare stub — it points
+# back to a fuller citation EARLIER IN THE SAME CHAPTER (per the corpus rule: a shortened reference
+# always refers to something in that chapter). "Ibid." is resolved by ``_store_piece``.
 _OPCIT_CONTENT_RE = re.compile(
     r"^\s*(?P<author>.+?),\s*op\.?\s*cit\.?\b", re.IGNORECASE
 )
@@ -73,16 +83,12 @@ def _resolve_back_reference(
         return None
     t = (verbatim or "").strip()
 
-    # 1. "Ibid., p. 47." -> the immediately preceding full citation in this chapter.
-    if _IBID_CONTENT_RE.match(t):
-        return works_so_far[-1]["title"]
-
-    # 2. "Hodges, op. cit., 112." -> most recent full citation by that author.
+    # 1. "Hodges, op. cit., 112." -> most recent full citation by that author.
     m = _OPCIT_CONTENT_RE.match(t)
     if m:
         return _resolve_opcit(m.group("author"), works_so_far)
 
-    # 3. Short-title repeat (e.g. "Irwin Diary.") -> an earlier full citation whose
+    # 2. Short-title repeat (e.g. "Irwin Diary.") -> an earlier full citation whose
     #    short-title matches. Only when the repeat is itself short (a single segment);
     #    a long multi-clause citation is a new work, not a repeat.
     return _resolve_short_title_repeat(t, works_so_far)
@@ -249,24 +255,72 @@ def collect_parsed_notes(parsed_file: Path) -> Optional[List[Dict[str, Any]]]:
             file=parsed_file.name,
         )
         return None
-    # Accept either key — footnotes (same-page) or endnotes (end-of-chapter).
+    return tag_parsed_notes(data, parsed_file)
+
+
+def _note_label(n: Dict[str, Any], array_label: str) -> str:
+    """The note's own label (Phase 1 records the SOURCE's ``kind`` per note, src/notes); the array
+    key is only the fallback for records written before notes carried a kind."""
+    kind = n.get("kind")
+    return kind if kind in ("footnote", "endnote") else array_label
+
+
+def _note_id(book: str, stem: str, label: str, number: str, nth: int) -> str:
+    """The ``footnote_id`` of the ``nth`` (1-based) note numbered ``number`` in file ``stem``: the
+    first numbered one by its number, any repeat or unnumbered one by number + ``#nth``; a repeat
+    or a missing number is warned once (``_observe_unnumbered_or_repeated``)."""
+    from src.utils.deterministic_ids import footnote_id
+
+    if number and nth == 1:
+        return footnote_id(book, stem, number, label)
+    _observe_unnumbered_or_repeated(book, stem, number)
+    return footnote_id(book, stem, f"{number}#{nth}", label)
+
+
+def tag_parsed_notes(data: Dict[str, Any], parsed_file: Path) -> List[Dict[str, Any]]:
+    """The footnotes/endnotes OF ONE PARSED FILE (``footnote_notes.owned_note_filter``: a chunk file
+    keeps only the notes anchored in its own paragraphs), each tagged with its ``_ref_type`` and
+    ``_note_id`` (``deterministic_ids.footnote_id`` over the file's stem: the id of the note's
+    notes-event sub-event, which every bibliography mention made from the note carries as
+    ``NoteSubEventID``). A repeated number of one file gets an occurrence id (``26#2``), a note
+    with no number ``#1``, ``#2``, ...: no note is dropped for its number.
+    """
+    from src.extraction.footnote_notes import file_stem, note_key, owned_note_filter
+
+    book = str(data.get("book") or "")
+    stem = file_stem(parsed_file)
+    owned = owned_note_filter(data, parsed_file)
+    seen: Dict[Tuple[str, str], int] = {}
     notes: List[Dict[str, Any]] = []
-    for key, ref_type in (("footnotes", "footnote"), ("endnotes", "endnote")):
+    # Accept either key - footnotes (same-page) or endnotes (end-of-chapter).
+    for key, array_label in (("footnotes", "footnote"), ("endnotes", "endnote")):
         listed = data.get(key)
         for n in listed if isinstance(listed, list) else []:
-            if isinstance(n, dict):
-                # Phase 1 records the SOURCE's own label per note (src/notes); the array key is
-                # only the fallback for records written before notes carried a kind.
-                kind = n.get("kind")
-                notes.append(
-                    {
-                        **n,
-                        "_ref_type": (
-                            kind if kind in ("footnote", "endnote") else ref_type
-                        ),
-                    }
-                )
+            if not isinstance(n, dict) or not owned(n):
+                continue
+            label = _note_label(n, array_label)
+            tagged = {**n, "_ref_type": label}
+            if book:
+                number = note_key(n.get("number"))
+                nth = seen[(label, number)] = seen.get((label, number), 0) + 1
+                tagged["_note_id"] = _note_id(book, stem, label, number, nth)
+            notes.append(tagged)
     return notes
+
+
+def _observe_unnumbered_or_repeated(book: str, stem: str, number: str) -> None:
+    """OBSERV warning (once per file + number): a note repeats a number of its file or has none."""
+    observe_warn_counted(
+        "bib",
+        "note_number_repeated" if number else "note_without_number",
+        key=(book, stem, number),
+        note="two notes of this file carry one number (or a note has none): both keep their text, "
+        "told apart by occurrence (26#2); check the file's note numbering (a restart inside one "
+        "file, or a notes section the parser merged) and re-run Phase 1 if it is wrong",
+        book=book[:60],
+        file=stem,
+        number=number,
+    )
 
 
 # Multi-document citation delimiter. GREEN BOOKS separate distinct documents in a single
@@ -282,13 +336,15 @@ def _expand_multidoc_notes(
     notes: List[Dict[str, Any]],
     delimiter: str = _GREENBOOK_DOC_DELIMITER,
 ) -> List[Dict[str, Any]]:
-    """Split notes that cite MULTIPLE documents into one sub-note per document.
+    """Split notes that cite MULTIPLE documents into one sub-note (CITATION PIECE) per document.
 
     ``delimiter`` defaults to the green-book semicolon (safe: comma is intra-citation in
-    that corpus). Other corpora may pass a different delimiter — do NOT assume comma splits
-    universally. Single-document notes pass through unchanged. Sub-notes keep the same
-    number/url/ref_type; reference_number is suffixed (e.g. "3", "3b", "3c") so each is a
-    distinct mention.
+    that corpus). Other corpora may pass a different delimiter - do NOT assume comma splits
+    universally. Single-document notes pass through unchanged. A piece keeps the note's number,
+    url and kind (the footnote it came from stays ONE footnote: its mention says footnote 65, not
+    "65b") and says which piece it is in ``piece`` ("a", "b", ...); its text is the piece's own
+    words. The split serves bibliography records only: the footnote's notes sub-event keeps the
+    whole text (``footnote_notes``).
     """
     out: List[Dict[str, Any]] = []
     for note in notes:
@@ -297,15 +353,142 @@ def _expand_multidoc_notes(
         if len(parts) <= 1:
             out.append(note)
             continue
-        base_num = note.get("number")
         for i, part in enumerate(parts):
-            sub = dict(note)
-            sub["text"] = part if part.endswith(".") else part + "."
-            if i > 0 and base_num is not None:
-                # disambiguate the sub-document so it is a separate mention/record
-                sub["number"] = f"{base_num}{chr(ord('b') + i - 1)}"
-            out.append(sub)
+            out.append({**note, "text": part, "piece": chr(ord("a") + i % 26)})
     return out
+
+
+def piece_reference(number: Any, piece: Any) -> str:
+    """The note number a CITATION PIECE is matched by outside the bibliography (a corpus link in a
+    note citing several works): the note's number for its first piece, the number plus the piece
+    letter for the others ("3", "3b", "3c"). A mention stores both separately
+    (``reference_number`` 3, ``piece`` b)."""
+    base = str(number if number is not None else "")
+    letter = str(piece or "")
+    return base + letter if letter and letter != "a" else base
+
+
+_IBID = re.compile(r"^\s*ibid\b", re.IGNORECASE)
+
+
+def _is_ibid(text: str) -> bool:
+    """True for "Ibid.", "*Ibid.*." or "Ibid., p. 47." (markdown emphasis ignored): a reference to the
+    citation(s) of the PREVIOUS footnote."""
+    return bool(_IBID.match(re.sub(r"[*_]", "", text or "")))
+
+
+def _store_ibid(
+    material: Dict[str, Any],
+    piece: Dict[str, Any],
+    prev_works: Optional[List[Dict[str, str]]],
+    ctx: Tuple[Path, str, str],
+    counts: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """Attach an "Ibid." piece to the works of the previous footnote (``prev_works``; None when the
+    file has no previous note). One work: the mention is attached to it. SEVERAL works: "Ibid." does
+    not say which, so the mention is attached to the FIRST only and marked ``ibid_ambiguous`` (a
+    reader sees the guess; attaching to all would assert citations the author may not have made).
+    Returns the works the Ibid stands for (a following Ibid resolves through them)."""
+    bib_dir, book, chapter = ctx
+    if prev_works is None:  # the first note of the file: nothing precedes it (expected)
+        counts["ibid_first_in_file"] += 1
+        return []
+    if not prev_works:
+        _observe_ibid_unresolved(book, chapter, piece.get("number"))
+        counts["ibid_unresolved"] += 1
+        return []
+    ambiguous = len(prev_works) > 1
+    extra = {"ibid_ambiguous": True} if ambiguous else {}
+    _store_one(
+        dict(material, citation={"title": prev_works[0]["title"]}, **extra),
+        bib_dir,
+        book,
+        chapter,
+        piece,
+        counts,
+        "ibid_attached",
+    )
+    counts["ibid_ambiguous" if ambiguous else "ibid_resolved"] += 1
+    return prev_works
+
+
+def _store_piece(
+    piece: Dict[str, Any],
+    ctx: Tuple[Path, str, str],
+    works_so_far: List[Dict[str, str]],
+    prev_works: Optional[List[Dict[str, str]]],
+    counts: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """Store one citation piece of a note; returns the WORKS it cites (``{"title"}`` the record is
+    keyed by): its own, or - for an "Ibid." - those of the previous footnote, to whose record the
+    piece is attached as one more mention (never a record of its own: the same "Ibid." text of
+    different footnotes would otherwise merge into one record, by text, across footnotes).
+    """
+    bib_dir, book, chapter = ctx
+    ibid = _is_ibid(piece.get("text") or "")
+    material = _note_to_material(piece, allow_stub=ibid)
+    if material is None:  # empty text or bare cross-reference stub
+        counts["skipped_stub"] += 1
+        return []
+    verbatim = material.get("verbatim_reference", "")
+    if ibid:
+        return _store_ibid(material, piece, prev_works, ctx, counts)
+    antecedent_title = _resolve_back_reference(verbatim, works_so_far)
+    if antecedent_title:
+        # Back-reference: store under the antecedent's title so dedup merges the mention.
+        material.setdefault("citation", {})["title"] = antecedent_title
+        work = {"title": antecedent_title}
+    else:
+        # New full citation: remember it for later back-references in this chapter.
+        work = {"title": verbatim}  # title falls back to verbatim in store_*
+        works_so_far.append(
+            {
+                "title": verbatim,
+                "short": _short_title(verbatim),
+                "author": _normalize_title(
+                    (material.get("citation") or {}).get("author") or ""
+                ),
+            }
+        )
+    _store_one(material, bib_dir, book, chapter, piece, counts)
+    return [work]
+
+
+def _store_one(
+    material: Dict[str, Any],
+    bib_dir: Path,
+    book: str,
+    chapter: str,
+    note: Dict[str, Any],
+    counts: Dict[str, Any],
+    counted: str = "stored",
+) -> None:
+    """Store one material; a failure is counted (one bad citation must not abort the pass)."""
+    try:
+        if store_bibliography_entry(bib_dir, material, book=book, chapter=chapter):
+            counts[counted] += 1
+    except Exception as e:  # noqa: BLE001 - one bad citation must not abort the pass
+        logger.warning(
+            "Deterministic bibliography: store failed for %s fn%s: %s",
+            chapter,
+            note.get("number"),
+            e,
+        )
+        counts["failed"].append(f"{note.get('number')}:{type(e).__name__}")
+
+
+def _observe_ibid_unresolved(book: str, chapter: str, number: Any) -> None:
+    observe_warn_counted(
+        "bib",
+        "ibid_unresolved",
+        key=(book, chapter),
+        note="an 'Ibid.' footnote follows a note that has no citation, so it points at no "
+        "bibliography record (left unlinked, not guessed); check the chapter's footnote order "
+        "or that the previous note's citation was parsed",
+        book=book[:60],
+        chapter=chapter,
+        first_note=str(number),
+    )
 
 
 def _store_notes(
@@ -313,53 +496,40 @@ def _store_notes(
 ) -> tuple:
     """Store a bibliography record per usable note. Returns (stored, skipped_stub).
 
-    Sequence-aware within the chapter: a back-reference (ibid/op.cit. with trailing
-    content, or a short-title repeat like a second 'Irwin Diary.') is resolved to the
-    TITLE of its antecedent full citation earlier in THIS chapter and stored under that
-    title, so the existing title-dedup merges it as another mention instead of creating a
-    duplicate, unresolvable record. (Per the corpus rule: a shortened reference always
-    points to something in the same chapter.)
+    Sequence-aware within the chapter: an "Ibid." (bare, emphasised or with trailing content)
+    resolves to the works cited by the PREVIOUS footnote and is attached to their records as a
+    mention; a back-reference (op. cit. with trailing content, or a short-title repeat like a
+    second 'Irwin Diary.') is resolved to the TITLE of its antecedent full citation earlier in THIS
+    chapter and stored under that title, so the existing title-dedup merges it as another mention
+    instead of creating a duplicate, unresolvable record. (Per the corpus rule: a shortened
+    reference always points to something in the same chapter.)
     """
-    stored = 0
-    skipped_stub = 0
-    failed: List[str] = (
-        []
-    )  # "<note number>:<ExceptionType>" per citation that failed to store
+    counts: Dict[str, Any] = {
+        "stored": 0,
+        "skipped_stub": 0,
+        "ibid_resolved": 0,
+        "ibid_ambiguous": 0,
+        "ibid_first_in_file": 0,
+        "ibid_attached": 0,
+        "ibid_unresolved": 0,
+        "failed": [],  # "<note number>:<ExceptionType>" per citation that failed to store
+    }
     works_so_far: List[Dict[str, str]] = []
-    for note in _expand_multidoc_notes(notes):
-        material = _note_to_material(note)
-        if material is None:  # empty text or bare cross-reference stub
-            skipped_stub += 1
-            continue
-        verbatim = material.get("verbatim_reference", "")
-        antecedent_title = _resolve_back_reference(verbatim, works_so_far)
-        if antecedent_title:
-            # Back-reference: store under the antecedent's title so dedup merges the mention.
-            material.setdefault("citation", {})["title"] = antecedent_title
-        else:
-            # New full citation: remember it for later back-references in this chapter.
-            works_so_far.append(
-                {
-                    "title": verbatim,  # title falls back to verbatim in store_*
-                    "short": _short_title(verbatim),
-                    "author": _normalize_title(
-                        (material.get("citation") or {}).get("author") or ""
-                    ),
-                }
+    # the works the previous footnote cites (None before the file's first note)
+    prev_works: Optional[List[Dict[str, str]]] = None
+    for note in notes:
+        here: List[Dict[str, str]] = []
+        firsts = counts["ibid_first_in_file"]
+        for piece in _expand_multidoc_notes([note]):
+            here.extend(
+                _store_piece(
+                    piece, (bib_dir, book, chapter), works_so_far, prev_works, counts
+                )
             )
-        try:
-            if store_bibliography_entry(bib_dir, material, book=book, chapter=chapter):
-                stored += 1
-        except (
-            Exception
-        ) as e:  # noqa: BLE001 - one bad citation must not abort the pass
-            logger.warning(
-                "Deterministic bibliography: store failed for %s fn%s: %s",
-                chapter,
-                note.get("number"),
-                e,
-            )
-            failed.append(f"{note.get('number')}:{type(e).__name__}")
+        # an Ibid with nothing before it leaves "nothing before" for the next one (expected)
+        leading_ibid = prev_works is None and counts["ibid_first_in_file"] > firsts
+        prev_works = None if leading_ibid and not here else here
+    failed = counts["failed"]
     if failed:
         observe_error(
             "bib",
@@ -372,26 +542,52 @@ def _store_notes(
             book=book,
             chapter=chapter,
             failed=len(failed),
-            stored=stored,
+            stored=counts["stored"],
             first=",".join(failed[:5]),
         )
-    return stored, skipped_stub
+    observe(
+        "bib",
+        "footnote_links",
+        status="ok",
+        book=book,
+        chapter=chapter,
+        ibid_resolved=counts["ibid_resolved"],
+        ibid_ambiguous=counts["ibid_ambiguous"],
+        ibid_first_in_file=counts["ibid_first_in_file"],
+        ibid_unresolved=counts["ibid_unresolved"],
+    )
+    return counts["stored"], counts["skipped_stub"]
 
 
-def _note_to_material(note: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Build a deterministic bibliography material from a parsed footnote/endnote.
+def _note_provenance(note: Dict[str, Any]) -> Dict[str, Any]:
+    """The provenance a parsed note carries (a real ULID only; ``_build_mention`` drops anything
+    else): the citing source_section and, when known, the event / sub-event; the footnote it came
+    from (``NoteSubEventID``, its sub-event in the notes-event) and, for one of several citations of
+    it, which (``piece``)."""
+    keys = ("SourceSectionID", "EventID", "Sub-eventID", "piece")
+    found = {k: note[k] for k in keys if note.get(k)}
+    if note.get("_note_id"):
+        found["NoteSubEventID"] = note["_note_id"]
+    return found
+
+
+def _note_to_material(
+    note: Dict[str, Any], allow_stub: bool = False
+) -> Optional[Dict[str, Any]]:
+    """Build a deterministic bibliography material from a parsed footnote/endnote (or one citation
+    piece of it: ``piece``).
 
     Returns ``None`` when the note has no usable text or is a bare cross-reference stub
-    (``ibid``/``see n. N``) that carries no standalone document identity.
+    (``ibid``/``see n. N``, markdown emphasis ignored) that carries no standalone document
+    identity - unless ``allow_stub`` (an "Ibid." the caller attaches to the previous footnote's
+    records).
     """
     text = (note.get("text") or "").strip()
-    if not text or is_stub_citation(text):
+    if not text or (not allow_stub and is_stub_citation(text)):
         return None
     # Defense-in-depth: only keep http(s) source URLs — a crafted source doc could inject
     # javascript:/data:/file: URLs that would surface downstream in UI/export.
-    url = note.get("url") or ""
-    if not (isinstance(url, str) and url.lower().startswith(("http://", "https://"))):
-        url = ""
+    url = http_url_or_none(note.get("url")) or ""
     number = note.get("number")
     material = {
         "verbatim_reference": text,
@@ -413,11 +609,7 @@ def _note_to_material(note: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "source_url": url,
         "resource_urls": [],
     }
-    # Provenance the note carries (a real ULID only; _build_mention drops anything else): the
-    # citing source_section and, when known, the event / sub-event.
-    for idf in ("SourceSectionID", "EventID", "Sub-eventID"):
-        if note.get(idf):
-            material[idf] = note[idf]
+    material.update(_note_provenance(note))
     # NO licence here (owner 2026-12-03): a bibliography licence is not inherited from the page
     # that cites the work (a HyperWar volume is public domain; a commercial book it cites is
     # not). Each cited work is judged on its own facts by copyright_calculator in Phase 3.
@@ -693,6 +885,18 @@ def _index_entry(
         index.setdefault("authors", {})[keys["author"]] = value
 
 
+def _note_flags(material: Dict[str, Any]) -> Dict[str, Any]:
+    """The mention fields a footnote's citation adds: which of its citations it is (``piece``: a, b,
+    ...) and ``ibid_ambiguous`` (an "Ibid." after a note of several works: the first work guessed).
+    """
+    flags: Dict[str, Any] = {}
+    if material.get("piece"):
+        flags["piece"] = str(material["piece"])
+    if material.get("ibid_ambiguous"):
+        flags["ibid_ambiguous"] = True
+    return flags
+
+
 def _build_mention(
     material: Dict[str, Any],
     book: str,
@@ -717,10 +921,11 @@ def _build_mention(
 
     from src.schemas import ULID_PATTERN as _ULID  # single ULID source
 
-    for idf in ("EventID", "Sub-eventID", "SourceSectionID"):
+    for idf in ("EventID", "Sub-eventID", "SourceSectionID", "NoteSubEventID"):
         val = material.get(idf)
         if isinstance(val, str) and _re.match(_ULID, val):
             mention[idf] = val
+    mention.update(_note_flags(material))
     # Add page/volume from citation if present
     citation = material.get("citation") or {}
     if citation.get("pages"):
