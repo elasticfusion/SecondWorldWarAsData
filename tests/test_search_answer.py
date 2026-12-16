@@ -252,27 +252,22 @@ def test_the_stop_leaves_the_search_through_every_handler(monkeypatch):
     monkeypatch.setattr(grok_models, "_stopped", {})
 
 
-def test_the_worker_says_degraded_engines_and_starts_a_fresh_streak(
+def test_the_worker_is_replaced_on_degraded_engines_and_pauses_on_an_outage(
     monkeypatch, caplog
 ):
+    """Owner 2026-12-15: degraded engines (CAPTCHAs on this address) replace the task (a new
+    Fargate task usually has a new public IP); OpenSERP down still pauses and retries.
+    """
     import openserp_worker as w
-    from src.enrichment import openserp_enrichment as oe
     from src.utils import grok_models
 
     monkeypatch.setattr(w._shutdown, "wait", lambda s: None)
-    search_answer._streak["n"] = 9
-    grok_models._stopped["transient"] = {
-        "cls": grok_models.SearchDegraded,
-        "until": 9e12,
-    }
+    monkeypatch.setattr(w, "_replace", type(w._replace)())
     assert w._pause_on_outage(grok_models.SearchDegraded("openserp: x")) == "defer"
+    assert w._replace.is_set()
     assert (
-        "openserp_worker.engines_degraded" in caplog.text and "CAPTCHA" in caplog.text
+        "openserp_worker.engines_degraded" in caplog.text and "replaced" in caplog.text
     )
-    assert search_answer._streak["n"] == 0
-    assert (
-        "transient" not in grok_models._stopped
-    )  # the process-wide Grok stop is over too
     assert (
         w._pause_on_outage(grok_models.ServiceUnreachable("openserp: down")) == "defer"
     )

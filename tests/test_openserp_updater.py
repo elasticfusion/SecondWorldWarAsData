@@ -789,4 +789,4 @@ def test_the_ci_lint_pin_knows_the_host_kernel_property():
 def test_bing_is_no_longer_probed_as_disabled():
     """The owner re-enabled Bing (2026-12-13): the daily "answering again" alert stops."""
     assert "bing" not in up.DISABLED_ENGINES
-    assert set(up.DISABLED_ENGINES) == {"yandex", "baidu"}
+    assert set(up.DISABLED_ENGINES) == {"google", "duckduckgo", "yandex", "baidu"}
