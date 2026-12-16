@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.dedup.unit_key import (
     UnitKey,
@@ -93,3 +93,52 @@ def resolve_group_id(name: str, index: List[Tuple[str, str, UnitKey]]) -> Option
         if exact_gids and len({gk for _g, gk in cand if gk == k}) == 1:
             return sorted(exact_gids)[0]
     return None  # genuinely distinct units remain -> ambiguous, don't guess
+
+
+# ---- an UNNUMBERED group by its exact name (owner 2026-12-16, logistics review) -----------------
+# The unit key above resolves numbered units only ("unnumbered -> don't guess"), so OB WEST,
+# COSSAC, SHAEF and Organization Todt, all present as people_groups records, were never linked.
+# A name or alias that is EXACTLY one record's (accents and case folded) is that record; a name
+# several records carry is ambiguous (None).
+
+GroupNames = Dict[str, Set[str]]
+
+
+def _fold(text: Any) -> str:
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(text or ""))
+    return " ".join(
+        "".join(c for c in raw if not unicodedata.combining(c)).lower().split()
+    )
+
+
+def build_group_name_index(groups_dir: Path) -> GroupNames:
+    """{folded name or alias: {GroupID}} over all people_groups records."""
+    from src.utils.entity_records import is_record_file, load_record
+
+    idx: GroupNames = {}
+    for gf in sorted(groups_dir.glob("*.json")) if groups_dir.is_dir() else []:
+        d = load_record(gf, "group_resolver") if is_record_file(gf) else None
+        if not isinstance(d, dict) or not d.get("GroupID"):
+            continue
+        aliases = d.get("aliases")
+        names = [d.get("group_name"), d.get("name"), d.get("common_name")]
+        names += list(aliases) if isinstance(aliases, list) else []
+        for n in names:
+            if isinstance(n, str) and _fold(n):
+                idx.setdefault(_fold(n), set()).add(d["GroupID"])
+    return idx
+
+
+def resolve_group_by_name(name: str, names: GroupNames) -> Optional[str]:
+    """The GroupID of the one record named exactly ``name``; None for none or several."""
+    gids = names.get(_fold(name)) or set()
+    return next(iter(gids)) if len(gids) == 1 else None
+
+
+def resolve_group(
+    name: str, index: List[Tuple[str, str, UnitKey]], names: GroupNames
+) -> Optional[str]:
+    """The unit key first (numbered units), then the exact name (unnumbered groups)."""
+    return resolve_group_id(name, index) or resolve_group_by_name(name, names)

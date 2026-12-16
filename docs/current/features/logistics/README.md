@@ -223,8 +223,11 @@ accepted.
 }
 ```
 
-All five fields come from the model's answer (`QuantityInfo`); the code does not compute
-`shortage` or `excess` itself.
+All fields come from the model's answer (`QuantityInfo`); the code does not compute
+`shortage` or `excess` itself. `amount` (2026-12-16) is the number the text states: the prompt
+always asked for it, but the model had no such field, so every stated number was dropped and only
+the unit kept (`shortfall` from the prompt is read as `shortage`). A unit with no number is not a
+quantity (prompt rule).
 
 ### 5. Delivery Methods
 
@@ -239,12 +242,13 @@ All five fields come from the model's answer (`QuantityInfo`); the code does not
 
 ### 6. Status Tracking
 
-**Four status values:**
+**Five status values:**
 
 - `unresolved` - Issue not addressed
 - `in_progress` - Being addressed
 - `resolved` - Issue resolved
 - `worsened` - Situation deteriorated
+- `planned` - A plan, order or estimate the text does not say was carried out (2026-12-16)
 
 ### 7. Impact Tracking
 
@@ -334,8 +338,30 @@ result = extract_logistics_from_event(
 - Links via EventID and Sub-eventID
 
 ### With People Groups
-- Links to affected military units
-- Tracks organizational impact
+- Links to affected military units: a numbered unit by its unit key, an unnumbered group (SHAEF,
+  COSSAC, OB WEST, Organization Todt) by its exact name or alias, when one record carries it
+  (`group_resolver.resolve_group`)
+- A unit's plain MOVEMENT or REINFORCEMENT is the unit's, not logistics (owner 2026-12-16): it is
+  recorded on each linked unit's `movements` (people_groups 2.36) with its LogisticsID, quote,
+  sub-event, date and places, and the unit gets a mention of the sub-event. The logistics record
+  is KEPT, marked `recorded_on_unit` (logistics 2.28): its mentions, casualty references and
+  provenance stay whole, and logistics views leave it out of the problems. One that names no unit
+  stays unmarked (alerted) for the Phase 2 re-run.
+
+### Repairs from the context (`src/extraction/logistics_repairs.py`, link pass, no Grok)
+Run in the link pass of Phase 2 and Phase 3, idempotent:
+- **Date**: an unknown date is taken from the context (`src/extraction/date_context`, shared with
+  images): the dated mention in the same sentence of the record's paragraph, else that paragraph,
+  else the nearest dated paragraph (<= 10), else the sub-event / event range. `temporal` records
+  `date_basis` (`stated` for the fact's own date), `date_source_text`, `date_paragraph` and the
+  Date entity (`DateID_start`). A stated date is never replaced.
+- **Units**: an id of a group record that no longer exists follows its merge pointer
+  (`id_aliases`), else the name is resolved again; one that resolves to nothing is kept as
+  `stale_PeopleGroupID` (alerted). When the pointers cannot be read nothing is changed. A record
+  that names no unit at all gets the one unit of its sub-event its quote names (`link_basis:
+  quote`); a record that names a unit keeps it, resolved or not.
+- **Place**: the place its quote names among its sub-event's places (`place_basis: quote`), else
+  the only one its paragraph names (`paragraph`), else its sub-event's only place.
 
 ### With Places
 - Links to affected locations

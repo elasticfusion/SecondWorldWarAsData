@@ -264,6 +264,15 @@ environment").
   works again (owner 2026-12-15: "when it is back to working, we should include it"; re-asked
   2026-12-16: "Add ABMC to the to-do list"). Check it is back before building; details in item 13.
 
+- [ ] **OPEN - logistics quantities lost (owner 2026-12-16 logistics review):** 197 stored
+  logistics quantities hold only a unit: the prompt asked for `quantity.amount` and the model had
+  no such field, so every number was dropped (fixed in code: `QuantityInfo.amount`). The numbers
+  come back with the Phase 2 logistics re-run (or, at no Grok cost, from the cached answers of
+  the OLD prompt, as was done for casualties, before the new prompt is deployed).
+- [ ] **OPEN - casualties unit links (same cause as logistics):** `casualties._resolve_organizations`
+  uses `resolve_group_id` (numbered units only), so unnumbered groups (SHAEF, OB WEST) never link;
+  switch it to `group_resolver.resolve_group` (unit key, then exact name) after PR #779 merges.
+
 - [ ] **OPEN - photo dates from the Signal Corps / NARA record (images, owner 2026-12-16):** the
   date a document photo was TAKEN (`dateCreated`) is only citable from its archival record: these
   histories credit photos by Signal Corps number (SC-xxxxxx), whose NARA catalog entry dates it. Read

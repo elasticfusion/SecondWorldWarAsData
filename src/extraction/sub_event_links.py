@@ -363,12 +363,19 @@ def link_sub_events(out: Path, book: Optional[str] = None) -> int:
     record is unreadable nothing is written (its links would be erased)."""
     files = list(_event_files(Path(out), book))  # a bad book slug raises here
     # bibliography mentions name a note, not a sub-event: place them first (one rule, no Grok)
-    from src.extraction import footnote_sub_events, mention_repairs, quote_relocation
+    from src.extraction import (
+        footnote_sub_events,
+        logistics_repairs,
+        mention_repairs,
+        quote_relocation,
+    )
 
     # deterministic repairs before the links are read (no Grok); each guarded on its own, so one
     # failing never skips the other or the linking
     for step, repair in (
         ("mention_repairs", mention_repairs.repair_mentions),
+        # logistics dates / units / places from the context; unit movements to the unit
+        ("logistics_repairs", logistics_repairs.repair_logistics),
         ("quote_relocation", quote_relocation.relocate_quotes),
         ("footnote_sub_events", footnote_sub_events.anchor_bibliography),
     ):
