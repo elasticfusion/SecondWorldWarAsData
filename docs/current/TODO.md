@@ -278,6 +278,15 @@ quoted; nothing is built yet. Data repair (re-running people) waits for the owne
 4. **Units and ranks dropped by extraction**: Cunningham's Wikipedia text names the Royal Navy, the
    Mediterranean Fleet, First Sea Lord and Admiral of the Fleet, yet his profile has no `units_served`
    or `ranks`. Read his cached extraction answer to tell a prompt miss from a parse miss.
+   **Read 2026-12-15: a PROMPT miss.** The cached answer (DynamoDB api cache, rebuilt key of the
+   1.0 prompt + the cached Wikipedia intro, revision 1381998123, 1,856 chars) has no `ranks`,
+   `units_served` or `education`, though the text names Admiral of the Fleet, the Royal Navy, the
+   Mediterranean Fleet, a destroyer, Stubbington House School and the training ship Britannia; the
+   schema's examples were all US. Fixed in `prompts/biography.yaml` (rules for ranks of any
+   service, units / ships / fleets / commands, schools). Also: the `role_type values: ...` rule
+   was YAML-parsed as a mapping and sent to Grok as a Python dict; fixed there. The same defect is
+   in casualties, dates, logistics, people, people_groups and supplemental prompts - NOT fixed:
+   any change to those prompts re-keys every cached Phase 1/2 extraction (owner decision).
 5. **Full Wikipedia text**: `_build_wikipedia_request` asks `exintro` (the lead section only; Barton:
    648 characters) and extraction cuts every source to 5,000 characters (`source_text[:5000]`). Fetch the
    whole article and raise or chunk the limit.
