@@ -477,7 +477,7 @@ def test_assess_tests_the_live_image_first_reports_to_s3_and_proposes(
     row = table.rows[up.PROPOSAL_KEY]
     assert row["status"] == "pending" and row["tested_at"]
     assert row["report"] == f"s3://dev-wwii-data/{up.REPORT_PREFIX}/{day}.md"
-    enabled = ["google", "bing", "duckduckgo", "ecosia"]
+    enabled = ["bing", "ecosia"]  # Google, DuckDuckGo blacklisted (owner 2026-12-15)
     assert json.loads(row["engines"]) == {"search": enabled, "image": enabled}
 
 
@@ -520,9 +520,7 @@ def test_a_report_that_cannot_be_written_still_alerts(table, monkeypatch):
 
 def test_a_gained_engine_is_proposed_only_when_seen_twice(table, monkeypatch):
     _approve(table, {"search": ["bing"], "image": ["bing"]})
-    _assess_env(
-        table, monkeypatch, _all_good
-    )  # google, duckduckgo, ecosia answer today
+    _assess_env(table, monkeypatch, _all_good)  # ecosia answers today
     up.assess(None)
     assert not _alerts(table)  # one lucky day is not a change
     up.assess(None)

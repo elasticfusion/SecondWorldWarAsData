@@ -93,10 +93,12 @@ IMAGE_PROBE_QUERIES = (
 KINDS = ("search", "image")  # OpenSERP's /<engine>/search and /<engine>/image
 QUERIES = {"search": PROBE_QUERIES, "image": IMAGE_PROBE_QUERIES}
 # every OpenSERP engine, the enabled ones first (a run short of time leaves the last untested)
-ENGINES = ("google", "bing", "duckduckgo", "ecosia", "yandex", "baidu")
-# disabled in compute.yaml (2026-12-12); Bing re-enabled by the owner 2026-12-13. Never proposed
-# (the services do not start them); one that answers is reported as "recovered".
-DISABLED_ENGINES = ("yandex", "baidu")
+ENGINES = ("bing", "ecosia", "google", "duckduckgo", "yandex", "baidu")
+# disabled in compute.yaml (Yandex, Baidu 2026-12-12; Google, DuckDuckGo 2026-12-15: CAPTCHAs on
+# AWS addresses); Bing re-enabled by the owner 2026-12-13. Never proposed (the services do not
+# start them); one that answers is reported as "recovered". Must equal the task definitions'
+# OPENSERP_<ENGINE>_DISABLED set (tests/test_openserp_disabled_engines.py).
+DISABLED_ENGINES = ("google", "duckduckgo", "yandex", "baidu")
 # the search cache rows the updater reads / writes (same literals in src/utils/openserp_engines.py)
 APPROVED_KEY = "openserp_engines#approved"
 PROPOSAL_KEY = "openserp_engines#proposal"

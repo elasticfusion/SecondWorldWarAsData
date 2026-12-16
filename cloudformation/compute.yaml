@@ -2891,6 +2891,12 @@ Resources:
               Value: 'true'
             - Name: OPENSERP_BAIDU_DISABLED
               Value: 'true'
+            # Google and DuckDuckGo answer AWS addresses (NAT and Fargate public IPs) with a
+            # CAPTCHA: blacklisted for good (owner 2026-12-15, "Mark CAPTCHA sites as blacklist")
+            - Name: OPENSERP_GOOGLE_DISABLED
+              Value: 'true'
+            - Name: OPENSERP_DUCKDUCKGO_DISABLED
+              Value: 'true'
             # OpenSERP's own /goto resolving asks Google at once and only gets the "please wait"
             # page; the pipeline's second pass resolves the links later (search_redirect). Off:
             # a third fewer Google requests from the NAT (2026-12-13)
@@ -2990,6 +2996,12 @@ Resources:
             - Name: OPENSERP_YANDEX_DISABLED
               Value: 'true'
             - Name: OPENSERP_BAIDU_DISABLED
+              Value: 'true'
+            # Google and DuckDuckGo answer AWS addresses (NAT and Fargate public IPs) with a
+            # CAPTCHA: blacklisted for good (owner 2026-12-15, "Mark CAPTCHA sites as blacklist")
+            - Name: OPENSERP_GOOGLE_DISABLED
+              Value: 'true'
+            - Name: OPENSERP_DUCKDUCKGO_DISABLED
               Value: 'true'
             # OpenSERP's own /goto resolving asks Google at once and only gets the "please wait"
             # page; the pipeline's second pass resolves the links later (search_redirect). Off:
