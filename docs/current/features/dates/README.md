@@ -167,6 +167,27 @@ Examples: `1944-06-06` → `[1944-06-06, 1944-06-06]`; `early-1944-06` →
 `[1944-06-01, 1944-06-10]`; `summer-1944` → `[1944-06-01, 1944-08-31]`; `1944` →
 `[1944-01-01, 1944-12-31]`; a stated range → `[start, end]`.
 
+**Honest precision (2026-12-16, `src/extraction/date_precision.py`).** The Phase 2 prompt asks for
+`date_start` as `YYYY-MM-DD`, so Grok writes a day the text never states. The record's identity
+(`date_start`, its index key and file name) is kept; the DERIVED layer says only what the source
+states - `date_precision` and the resolved interval:
+
+| Stored | Source says | Interval / label |
+|---|---|---|
+| `1940-06-21`, `summer` | "the summer of 1940" | summer 1940 (Jun 1 - Aug 31), `summer` |
+| `1919-05-01`, `exact` | "In May 1919" (no day) | May 1919, `month` |
+| `1933-01-01`, `exact` | "in 1933" | 1933, `year` |
+| `1944-06-01`, `exact` | "On 1 June" / "June 1st" / "the first of June" | that day, `exact` |
+| `1941-01-01`, `early` | "early in January 1941" | Jan 1-10 1941, `early` |
+| `1700-01-01`, `early` | no month, no year named | unresolved |
+| `1943-Q2` | "the second quarter of 1943" | Apr 1 - Jun 30, `quarter` |
+| `late-1944-06-09` | "at the end of 9 June" | that day, `late` |
+| `1940-11` / `1917`, `exact` | a month / a year | `month` / `year` |
+
+Capitalised month names only ("May", "Jun."): "may" the verb is not a month. A label the model left
+empty stays empty. Repaired for stored records by `date_precision.repair_dates`, a deterministic step of
+the link pass (idempotent: only a record that is not yet honest is written).
+
 **Principles (non-negotiable):**
 - **The source is the sole authority.** The resolver performs NO disambiguation and NO
   guessing — it only expands the precision the source already stated into bounds. A vague
