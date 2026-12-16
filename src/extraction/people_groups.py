@@ -4,6 +4,10 @@ Extract people groups (military units, countries, alliances, organizations) from
 
 Similar to people extraction, creates individual files per group in output/people_groups/
 with central index for lookups.
+
+Production extracts groups through ``batch_parallel`` (``extract_people_groups_batch_async``), which
+runs the review rules of ``group_triage`` (place / title / operation / chart fragment / commander
+force / parent) before it writes; this one-event path only closes line-break hyphens in the names.
 """
 
 import json
@@ -341,6 +345,17 @@ def _create_new_group(
     return None
 
 
+def _close_name_hyphens(group: dict) -> None:
+    """A line-break hyphen from a chart is closed up in the names, so the index key and the file
+    name carry the real word (group_names; the batch path does it in group_triage.vet_group).
+    """
+    from src.extraction.group_names import rejoin_linebreak_hyphens
+
+    for key in ("group_name", "name", "common_name"):
+        if isinstance(group.get(key), str):
+            group[key] = rejoin_linebreak_hyphens(group[key])
+
+
 def _save_group(
     groups_dir: Path, index_file: Path, group: dict, book: str, author: str, series: str
 ) -> Optional[Path]:
@@ -353,6 +368,7 @@ def _save_group(
     overlapping writers therefore converge to ONE group file (merge-into) instead of
     each minting a duplicate. The nested per-group-file lock in the merge path is on a
     DIFFERENT file (the group record, not the index), so there is no deadlock."""
+    _close_name_hyphens(group)
     group_name = group.get("group_name", "Unknown")
     # Strip unmodeled top-level keys BEFORE any write so additionalProperties:False cannot silently
     # drop the whole record (Force U/O/B loss); each strip is a loud OBSERV.

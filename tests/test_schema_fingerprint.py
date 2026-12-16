@@ -37,9 +37,9 @@ def _fingerprint(schema: dict) -> str:
 EXPECTED = {
     "events": ("2.28", "d9aae23a5e96ac30"),
     "dates": ("2.28", "6e54cddf0d303ef2"),
-    "places": ("2.37", "9e2ccb60028ab1f0"),
-    "people": ("2.37", "7a8b74b6e5d5d596"),
-    "people_groups": ("2.36", "7dafb4074db3b57e"),
+    "places": ("2.38", "55c2c07aadbd9da5"),
+    "people": ("2.38", "82f5f539df9c74d7"),
+    "people_groups": ("2.37", "1c5081abe99b237e"),
     "equipment": ("2.33", "40aef302d0402010"),
     "weather": ("2.30", "7f340464f38db6ac"),
     "logistics": ("2.28", "ef6dc7a4cc965233"),

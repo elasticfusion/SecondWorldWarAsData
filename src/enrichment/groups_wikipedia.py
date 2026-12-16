@@ -14,6 +14,9 @@ from src.utils.observe import observe
 
 logger = logging.getLogger(__name__)
 
+# a search_cache namespace of its own: the shared "grokipedia_url" one holds first hits chosen
+# without the group's names (SHAEF -> a fish)
+GROKIPEDIA_NAMESPACE = "grokipedia_group_url"
 _groups_wiki_images: dict = {}
 # H3: guarded — written during the threaded Wikipedia enrich + read later.
 _groups_wiki_images_lock = threading.Lock()
@@ -164,8 +167,27 @@ def prevet_group_image(
         result = search_group_wikipedia(name)
     if not isinstance(result, dict) or not result.get("image"):
         return {}  # no article, or a transient-lookup sentinel, or no image
+    from src.enrichment import group_page_match as gpm
+
+    if not gpm.check_page(
+        group,
+        result.get("wikipedia_url") or "",
+        result.get("extract"),
+        result.get("redirected_from"),
+    )[0]:
+        return {}  # not this group's page: its image is not checked (no vision request)
     _, verdict = _vetted_result(group, name, result, grok_client, years)
     return {} if verdict is None else {result["image"]: verdict}
+
+
+def _keep_redirects(rec: dict, result: dict) -> None:
+    """Keep the titles Wikipedia redirected to the page (``group_page_match`` accepts a page its
+    redirect gave, and a later re-check of the stored record must see the same)."""
+    sources = result.get("redirected_from")
+    if sources:
+        rec["wikipedia_redirected_from"] = [str(r)[:160] for r in sources][:5]
+    else:
+        rec.pop("wikipedia_redirected_from", None)
 
 
 def _add_vetted_image(rec: dict, result: dict, verdict: Any) -> None:
@@ -222,8 +244,8 @@ def enrich_group_from_wikipedia(
             "wikipedia_checked_at", None
         )  # unknown, not a miss: look again next run
         return changed
-    if not result:
-        logger.debug("No Wikipedia extract for group %s", name)
+    if not result or not _wikipedia_result_ok(group, result):
+        logger.debug("No Wikipedia page for group %s", name)
         return changed
 
     try:
@@ -237,28 +259,61 @@ def enrich_group_from_wikipedia(
         return changed
     group["wikipedia_url"] = result["wikipedia_url"]
     group["wikipedia_extract"] = result["extract"][:500]
+    _keep_redirects(group, result)
     _add_vetted_image(group, result, verdict)
     logger.debug("Wikipedia enriched group %s → %s", name, result["wikipedia_url"])
     return True
 
 
 def _apply_group_grokipedia(group: dict, name: str) -> bool:
-    """Set the unit's grokipedia_url; True when set. A transient failure clears the one
-    checked_at marker that gates both lookups (a rate limit / outage must not lose the unit's
-    link for good; the Wikipedia answer is search-cached, so looking again costs no request).
+    """Set the unit's grokipedia_url; True when set. The page is the first search result whose
+    slug is one of the group's names (``group_page_match.slug_picker``: an acronym needs its
+    expansion), and a page from the cache is checked the same way; one that fails is recorded in
+    ``rejected_pages``. A transient failure clears the one checked_at marker that gates both
+    lookups (a rate limit / outage must not lose the unit's link for good; the Wikipedia answer is
+    search-cached, so looking again costs no request).
     """
     try:
+        from src.enrichment import group_page_match as gpm
         from src.enrichment.grokipedia import resolve_grokipedia_url_status
 
-        grok_url, grok_transient = resolve_grokipedia_url_status(name)
+        if all(gpm.is_acronym(n) for n in gpm.group_names(group)):
+            return False  # an acronym alone matches no page; not searched, not negative-cached
+        grok_url, grok_transient = resolve_grokipedia_url_status(
+            name, namespace=GROKIPEDIA_NAMESPACE, pick=gpm.slug_picker(group)
+        )
         if grok_transient:
             group.pop("wikipedia_checked_at", None)
         if grok_url:
+            ok, reason = gpm.check_page(group, grok_url)
+            if not ok:
+                if reason != "already_rejected":
+                    gpm.reject_page(group, grok_url, "grokipedia", reason)
+                return False
             group["grokipedia_url"] = grok_url
             return True
     except Exception as e:  # noqa: BLE001 - best-effort, never block
         logger.debug("Grokipedia lookup failed for group %s: %s", name, e)
     return False
+
+
+def _wikipedia_result_ok(group: dict, result: Any) -> bool:
+    """The Wikipedia hit is this group's page (``group_page_match``: the title is one of the
+    group's names, a generic topic page is not). A page that is not is recorded in the group's
+    ``rejected_pages`` and read as no page."""
+    from src.enrichment import group_page_match as gpm
+
+    if not isinstance(result, dict) or not result.get("wikipedia_url"):
+        return False
+    ok, reason = gpm.check_page(
+        group,
+        result["wikipedia_url"],
+        str(result.get("extract") or ""),
+        result.get("redirected_from"),
+    )
+    if not ok and reason != "already_rejected":
+        gpm.reject_page(group, result["wikipedia_url"], "wikipedia", reason)
+    return ok
 
 
 def _apply_group_wikipedia(rec, result, vetted: Optional[dict] = None):
@@ -267,6 +322,10 @@ def _apply_group_wikipedia(rec, result, vetted: Optional[dict] = None):
     before it (``vetted``, from ``prevet_group_image``)."""
 
     verdict = None
+    if result and not _wikipedia_result_ok(rec, result):
+        result = (
+            None  # a page that is not this group's: recorded as rejected, never applied
+        )
     if result:
         try:
             result, verdict = _vetted_result(
@@ -278,9 +337,56 @@ def _apply_group_wikipedia(rec, result, vetted: Optional[dict] = None):
     if result:
         rec["wikipedia_url"] = result["wikipedia_url"]
         rec["wikipedia_extract"] = result["extract"][:500]
+        _keep_redirects(rec, result)
         _add_vetted_image(rec, result, verdict)
         rec["enrichment_status"] = "enriched"
     return rec
+
+
+def _merge_rejected(have: Any, new: Any) -> list:
+    """The rejected pages of the record (as it is NOW, under its lock) plus the new ones: by URL,
+    a new entry replaces an old one of the same URL, no other entry is lost."""
+    by_url: dict = {}
+    for r in list(have or []) + list(new or []):
+        if isinstance(r, dict) and r.get("url"):
+            by_url[r["url"]] = r
+    return list(by_url.values())
+
+
+def _grokipedia_for_file(f: Path) -> bool:
+    """Look up the Grokipedia page of a stored group that has none and has not been checked (a
+    group whose wrong pages were cleared is looked at again here), with the group's own names
+    (``group_page_match``). Returns True when the record was changed. The lookup runs before the
+    record's lock; the write is the schema guard's (``update_enriched``)."""
+    from src.enrichment.enrich_write import update_enriched
+    from src.utils.entity_records import load_record
+
+    data = load_record(f, "groups_wikipedia")
+    if not isinstance(data, dict) or data.get("grokipedia_url"):
+        return False
+    if data.get("wikipedia_checked_at") or len(str(data.get("group_name") or "")) < 3:
+        return False
+    probe = dict(data)
+    found = _apply_group_grokipedia(probe, str(data["group_name"]))
+    keys = ("grokipedia_url", "related_page", "related_pages")
+    if (
+        not found
+        and probe.get("rejected_pages") == data.get("rejected_pages")
+        and probe.get("related_page") == data.get("related_page")
+        and probe.get("related_pages") == data.get("related_pages")
+    ):
+        return False
+
+    def _set(rec: dict) -> dict:
+        for k in keys:
+            if probe.get(k) is not None:
+                rec[k] = probe[k]
+        merged = _merge_rejected(rec.get("rejected_pages"), probe.get("rejected_pages"))
+        if merged:
+            rec["rejected_pages"] = merged
+        return rec
+
+    return bool(update_enriched(f, "people_groups", _set))
 
 
 def _enrich_one_group_file(f: Path, grok_client: Any = None) -> tuple[bool, bool]:
@@ -290,6 +396,7 @@ def _enrich_one_group_file(f: Path, grok_client: Any = None) -> tuple[bool, bool
     from src.enrichment._wikipedia_common import enrich_file
     from src.utils.wikimedia_client import GROUPS
 
+    _grokipedia_for_file(f)
     return enrich_file(
         f,
         scope="groups_wikipedia",

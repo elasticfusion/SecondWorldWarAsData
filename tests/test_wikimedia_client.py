@@ -468,7 +468,7 @@ def test_groups_phase2_checked_stamp(wire, monkeypatch, transient):
 
     monkeypatch.setattr(
         "src.enrichment.grokipedia.resolve_grokipedia_url_status",
-        lambda n: (None, False),
+        lambda n, **kw: (None, False),
     )
 
     def fake_search(name):
@@ -742,7 +742,7 @@ def test_a_grokipedia_outage_leaves_the_unit_unstamped(monkeypatch):
 
     monkeypatch.setattr(
         "src.enrichment.grokipedia.resolve_grokipedia_url_status",
-        lambda n: (None, True),
+        lambda n, **kw: (None, True),
     )
     monkeypatch.setattr(GW, "search_group_wikipedia", lambda name: None)
     group = {"group_name": "1st Infantry Division"}
@@ -764,10 +764,13 @@ def test_a_retried_unit_lookup_adds_no_second_image(monkeypatch):
 
     monkeypatch.setattr(
         "src.enrichment.grokipedia.resolve_grokipedia_url_status",
-        lambda n: (None, True),  # Grokipedia down: the unit is looked up again later
+        lambda n, **kw: (
+            None,
+            True,
+        ),  # Grokipedia down: the unit is looked up again later
     )
     hit = {
-        "wikipedia_url": "u",
+        "wikipedia_url": "https://en.wikipedia.org/wiki/1st_Infantry_Division_(United_States)",
         "extract": "A division in World War II.",
         "image": "img",
     }

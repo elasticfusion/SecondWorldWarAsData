@@ -12,7 +12,7 @@ prompt_template: |
   - country_of_origin: ISO 3166-1 alpha-3 country code (e.g., USA, GBR, DEU, FRA, ITA, JPN)
   - alliance_membership: List of alliances (e.g., ["Axis Powers"], ["Allied Powers"])
   - description: Brief description
-  - parent_organization: (if applicable) Parent unit/organization
+  - parent_organization: (if applicable) Parent unit/organization. For a company, battery, platoon or battalion whose name has no parent ("Company B"), give the parent CHAIN (battalion, regiment, division) from the context, with parent_quote = the exact words of the text that show it; never a parent the text does not show
   - member_countries: (if alliance) List of member countries
   - sub_organizations: (if applicable) List of sub-organizations
   - organization_lifecycle: "standing" (a permanent formation like an infantry division) OR
@@ -85,6 +85,11 @@ schema: |
   }
 
 rules:
+  - A TITLE is a PERSON, not a group ("Supreme Commander", "Commander-in-Chief, AEAF", "Chief of the Imperial General Staff", "the Third Army commander"). Still list it with group_name = the title as written and nothing more (no invented unit, no echelon): the pipeline turns it into a person and finds the holder from the text
+  - A PLACE is not a group (a strong point, bunker, fort, casemate, "WN 62"). Still list it by its name as written: the pipeline files it with the places (a fortification) and names the unit that held it when the quote does
+  - An OPERATION is not a group (OVERLORD, NEPTUNE, BOLERO, COBRA and the like). List it by its code name as written: the pipeline does not create a group for it and flags it for the operation entity
+  - A force named after its commander ("Col. George V. Millett's group", "Colonel Millett's force") IS a group: organization_lifecycle "ephemeral"; give the name as written (the pipeline links the commander's people record)
+  - A chart or table row ("Coast Artillery . . . . .") is not a mention: quote a sentence of the narrative
   - group_type values: country, alliance, military_unit, political_party, government_organization, anti_government_organization, religious_organization
   - military_hierarchy values: squad, platoon, company, battalion, regiment, brigade, division, corps, army, army_group
   - Country codes use ISO 3166-1 alpha-3 (USA, GBR, DEU, FRA, ITA, JPN, etc.)

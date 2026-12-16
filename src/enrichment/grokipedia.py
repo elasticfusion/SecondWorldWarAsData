@@ -237,27 +237,42 @@ def slug_matches_name(slug: str, name: str) -> bool:
     return bool(want) and bool(got) and (want <= got or got <= want)
 
 
-def first_page_url(search_html: str, name: Optional[str] = None) -> Optional[str]:
+def _search_slugs(search_html: str) -> "list[str]":
+    """The raw slugs of a Grokipedia SEARCH page: ``data-slug`` values (HTML-unescaped) then the
+    percent-decoded ``href="/page/..."`` ones."""
+    import html
+    from urllib.parse import unquote
+
+    slugs = [html.unescape(s) for s in re.findall(r'data-slug="([^"]+)"', search_html)]
+    return slugs + [
+        unquote(h) for h in re.findall(r'href="/page/([^"]+)"', search_html)
+    ]
+
+
+def first_page_url(
+    search_html: str,
+    name: Optional[str] = None,
+    matches: Optional[Callable[[str], bool]] = None,
+) -> Optional[str]:
     """The first real result's /page/ URL in a Grokipedia SEARCH page, or None. With ``name`` the
     first result whose slug matches the name (``slug_matches_name``): the search ranks other
     people's pages first often, and the first hit is not always the entity. ``data-slug``
     carries the raw slug (HTML-escaped: "A_&amp;_B"); an href is percent-encoded and must be read
     WHOLE (the old [A-Za-z0-9_-]+ cut "/page/James_M._Gavin" to the wrong page "James_M"). The
-    page's JS template fragments (' + escHtml(s.slug) + ') are skipped."""
-    import html
-    from urllib.parse import unquote
-
-    candidates = [
-        html.unescape(s) for s in re.findall(r'data-slug="([^"]+)"', search_html)
-    ]
-    candidates += [unquote(h) for h in re.findall(r'href="/page/([^"]+)"', search_html)]
-    for slug in candidates:
+    page's JS template fragments (' + escHtml(s.slug) + ') are skipped. ``matches(slug)`` replaces the
+    name test (a group's page must match ITS names, aliases and expansions: group_page_match).
+    """
+    for slug in _search_slugs(search_html):
         url = grokipedia_page_url(slug)
         # the page's JS template fragment (' + escHtml(s.slug) + ') has spaces and '+'; real
         # slugs never do (apostrophes are real: "O'Daniel")
-        if url and not any(c in slug for c in '" +'):
-            if name is None or slug_matches_name(slug, name):
+        if not url or any(c in slug for c in '" +'):
+            continue
+        if matches is not None:
+            if matches(slug):
                 return url
+        elif name is None or slug_matches_name(slug, name):
+            return url
     return None
 
 

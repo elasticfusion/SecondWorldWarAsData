@@ -20,6 +20,8 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, Iterable, List, Optional
 
+from src.utils.observe import observe_info
+
 # Wikidata and the native-language article come from the English Wikipedia page's item, so they
 # are asked after it (src/extraction/biography_wikidata.py)
 SOURCES = ("Grokipedia", "Wikipedia", "Wikidata", "Wikipedia (native language)")
@@ -399,3 +401,190 @@ def cite_affiliations(
         if a is not None
     ][:MAX_AFFILIATIONS]
     return kept, len(raw) - len(kept)
+
+
+# ---- the person's full name, from the page the source gave --------------------------------------
+# Owner 2026-12-16: the book says "Barton"; the biography found Raymond O. Barton (Grokipedia and
+# Wikipedia) and nothing wrote the full name back. The page's own TITLE is the source: no Grok
+# call, and the page is recorded with it. ``name`` stays what the book says.
+
+_QID = __import__("re").compile(r"^Q\d+$")
+_FULL_NAME_CONFIDENCE = (
+    0.8  # a book name WITH a given name: below it a source matched the surname
+)
+_SURNAME_ONLY_CONFIDENCE = (
+    0.6  # a book name without one: the scorer cannot tell Barton from Barker
+)
+_ERA = (1840, 1935)  # birth years of a WWII commander
+
+
+def _raw_title(entry: Dict[str, Any]) -> Any:
+    """The recorded ``page_title`` of a source entry, else the Grokipedia / Wikipedia URL's own."""
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    title, page = entry.get("page_title"), entry.get("page")
+    if (isinstance(title, str) and title.strip()) or not isinstance(page, str):
+        return title
+    from src.enrichment.grokipedia import slug_from_page_url
+
+    slug = slug_from_page_url(page)
+    if slug is not None or "wikipedia.org" not in page:
+        return slug
+    u = urlparse(page)
+    q = parse_qs(u.query).get("title")
+    return q[0] if q else unquote(u.path.rsplit("/", 1)[-1])
+
+
+def _page_title(entry: Dict[str, Any]) -> Optional[str]:
+    """The title of the page a ``biography_sources`` entry read (a Wikidata item's QID is not a
+    name; another language's article is not an English name: both None)."""
+    import re
+
+    if entry.get("language") not in (None, "", "English", "en"):
+        return None
+    title = _raw_title(entry)
+    if not isinstance(title, str) or _QID.match(title.strip()):
+        return None
+    title = re.sub(r"\([^)]*\)", " ", title.replace("_", " "))
+    return " ".join(title.split()) or None
+
+
+def _fuller_name(title: Optional[str], rec: Any) -> bool:
+    """The title is a fuller form of the person's name: same surname, more name parts than the
+    book gave, an agreeing first initial, and not a lower-cased slug (case unknown)."""
+    from src.extraction.person_match import fold
+
+    parts = title.split() if title else []
+    if len(parts) < 2 or fold(parts[-1].strip(".")) != rec.surname:
+        return False
+    if len(parts) <= len(rec.given) + 1 or str(title) == str(title).lower():
+        return False
+    return not rec.given or fold(parts[0])[:1] == rec.given[0][:1]
+
+
+def _entry_full_name(entry: Any, rec: Any) -> Optional[Dict[str, Any]]:
+    """The full name one source entry gives for the person ``rec`` (person_match view), or None:
+    flagged and low-confidence entries and names that are not a fuller form give none.
+    """
+    if not isinstance(entry, dict) or entry.get("identity_check"):
+        return None
+    conf = entry.get("confidence")
+    floor = _FULL_NAME_CONFIDENCE if rec.given else _SURNAME_ONLY_CONFIDENCE
+    if not isinstance(conf, (int, float)) or conf < floor:
+        return None  # a hit that only matched the surname, for a name that had a given name
+    title = _page_title(entry)
+    if not _fuller_name(title, rec):
+        return None
+    page_title = entry.get("page_title") or title
+    source = {
+        "source": entry.get("source"),
+        "page": entry.get("page"),
+        "page_title": page_title,
+    }
+    return {
+        "full_name": title,
+        "source": source,
+        "identity_ok": _identity_ok(entry),
+    }
+
+
+def _identity_ok(entry: Dict[str, Any]) -> bool:
+    """The entry's own values pass the era / military check: a birth year of a WWII-era officer
+    AND a military record (ranks, awards or the nation served), and no ``identity_check`` doubt
+    against Wikidata (an entry with one never gets here). Nothing recorded is not a pass.
+    """
+    values = entry.get("values")
+    if not isinstance(values, dict):
+        return False
+    import re
+
+    m = re.match(r"^(\d{4})", str(values.get("birth_date") or ""))
+    if not m or not _ERA[0] <= int(m.group(1)) <= _ERA[1]:
+        return False
+    return any(
+        values.get(k) for k in ("ranks", "military_awards", "nationality_served")
+    )
+
+
+def _corroborated(found: List[Dict[str, Any]]) -> bool:
+    """Two independent sources give the same full name (the same name is checked by the caller),
+    or one entry passes the era / military identity check."""
+    sources = {str((f.get("source") or {}).get("source") or "") for f in found}
+    sources.discard("")
+    return len(sources) >= 2 or any(f.get("identity_ok") for f in found)
+
+
+def full_name_from_pages(person: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``{"full_name", "source"}`` when a recorded source's page title is this person's fuller
+    name: the same surname as ``name`` (rank words ignored), a first name / initial that agrees,
+    and more name parts than the book gave ("Barton" -> "Raymond O. Barton"), from a source of
+    confidence >= 0.8. None when no page does, or when the sources name different people.
+    """
+    from src.extraction.person_match import fold, person_rec
+
+    rec = person_rec(person)
+    if rec is None:
+        return None
+    bio = person.get("biographical_profile") or {}
+    found = [
+        f
+        for f in (_entry_full_name(e, rec) for e in bio.get("biography_sources") or [])
+        if f
+    ]
+    if len({fold(f["full_name"]) for f in found}) != 1:
+        return None  # none, or the sources name different people: nothing is chosen
+    return {
+        "full_name": found[0]["full_name"],
+        "source": found[0]["source"],
+        # a book name WITHOUT a given name ("Barker") is only a candidate until another source
+        # agrees or the identity check passes: "Bob Barker" is a surname hit, not the general
+        "corroborated": bool(rec.given) or _corroborated(found),
+    }
+
+
+def _set_candidate(person: Dict[str, Any], found: Dict[str, Any]) -> bool:
+    """Record the uncorroborated name as ``full_name_candidate`` (never as ``full_name``)."""
+    cand = {
+        "full_name": found["full_name"],
+        **found["source"],
+        "reason": "no_given_name_single_source",
+    }
+    if person.get("full_name_candidate") == cand:
+        return False
+    person["full_name_candidate"] = cand
+    observe_info(
+        "biographies",
+        "full_name_candidate",
+        name=str(person.get("name"))[:60],
+        candidate=str(found["full_name"])[:80],
+        note="a source gives a fuller name but the book names no given name and no second source "
+        "agrees: kept as full_name_candidate, becomes full_name when one does",
+    )
+    return True
+
+
+def apply_full_name(person: Dict[str, Any]) -> bool:
+    """Set ``full_name`` (+ ``full_name_source``) from the sources' pages when it is not set, and
+    keep the book's name as an alias. A name the book gives no given name for is set only when
+    corroborated (two sources agree or the identity check passes), else ``full_name_candidate``.
+    True when the record changed. ``name`` is never changed.
+    """
+    if person.get("full_name"):
+        return False
+    found = full_name_from_pages(person)
+    if not found:
+        return False
+    if not found["corroborated"]:
+        return _set_candidate(person, found)
+    person.pop("full_name_candidate", None)
+    person["full_name"] = found["full_name"]
+    person["full_name_source"] = found["source"]
+    aliases = person.get("aliases")
+    aliases = list(aliases) if isinstance(aliases, list) else []
+    have = {_norm(a) for a in aliases}
+    for a in (person.get("name"), found["full_name"]):
+        if isinstance(a, str) and _norm(a) not in have:
+            aliases.append(a)
+            have.add(_norm(a))
+    person["aliases"] = aliases
+    return True

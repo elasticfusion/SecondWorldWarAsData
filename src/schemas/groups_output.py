@@ -11,6 +11,18 @@ from src.schemas import (
 )
 from src.schemas.photo_fields import WEB_PHOTO_PROPERTIES
 
+_RELATED_PAGE = {
+    "type": ["object", "null"],
+    "additionalProperties": False,
+    "required": ["url", "relation"],
+    "properties": {
+        "url": {"type": "string"},
+        "relation": enum_field(["parent", "lineage"]),
+        "source": make_nullable("string"),
+        "rules_version": {"type": ["integer", "null"]},
+    },
+}
+
 GROUPS_OUTPUT_SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "version": entity_version("people_groups"),
@@ -185,6 +197,89 @@ GROUPS_OUTPUT_SCHEMA = {
                     "extracted_date": make_nullable("string"),
                 },
             },
+        },
+        # 2.37 (owner 2026-12-16, people_groups review). A force named after its commander
+        # ("Col. George V. Millett's group"): the people record of the commander, found by rank +
+        # surname (src/extraction/person_match), with how and the words that name him. Two groups
+        # with the same commander PersonID are reported as duplicates (find_duplicate_groups).
+        "commander": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "PersonID": ulid_field(),
+                "name": make_nullable("string"),
+                "rank": make_nullable("string"),
+                "basis": make_nullable("string"),
+                "original_text": make_nullable("string"),
+            },
+        },
+        # 2.37: the group above this one, as a GroupID, with how it was found ("Company B moved
+        # forward" has no battalion in its name: the one battalion/regiment of the right side that
+        # its sub-event names, or the model's answer from the context with the words it relied on).
+        "parent_group": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "GroupID": ulid_field(
+                    nullable=True
+                ),  # null: named, no group record yet
+                "group_name": make_nullable("string"),
+                "basis": make_nullable("string"),
+                "original_text": make_nullable("string"),
+                "Sub_eventID": ulid_field(nullable=True),
+                "request_id": make_nullable("string"),
+            },
+        },
+        # 2.37: what the extraction rules found wrong with this record and left for review: it is
+        # a place / an operation / a title (a person) / only a chart fragment. A flag names its
+        # rule (basis), the words it saw and, once resolved, the record it belongs to.
+        "triage_flags": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "basis"],
+                "properties": {
+                    "kind": enum_field(
+                        ["place", "operation", "title", "chart_fragment"]
+                    ),
+                    "basis": {"type": "string"},
+                    "detail": make_nullable("string"),
+                    "original_text": make_nullable("string"),
+                    "detected_at": make_nullable("string"),
+                    "PersonID": ulid_field(nullable=True),
+                    "PlaceID": ulid_field(nullable=True),
+                },
+            },
+        },
+        # 2.37: a Wikipedia / Grokipedia page that was looked up and did NOT match this group's name,
+        # aliases or expansion (a fish for SHAEF): kept as evidence, never shown, never asked again
+        "rejected_pages": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["url", "source"],
+                "properties": {
+                    "url": {"type": "string"},
+                    "source": enum_field(["wikipedia", "grokipedia"]),
+                    "reason": make_nullable("string"),
+                    "rules_version": {"type": ["integer", "null"]},
+                    "rejected_at": make_nullable("string"),
+                },
+            },
+        },
+        # 2.37: the page of the unit's PARENT or LINEAGE ("Company A, 116th Infantry" -> "116th
+        # Infantry Regiment"): kept as evidence of the relation, never shown as the unit's own page
+        "related_page": _RELATED_PAGE,
+        # every related page found, one per source (related_page is the first; a second source's
+        # page is kept here, never dropped)
+        "related_pages": {"type": ["array", "null"], "items": _RELATED_PAGE},
+        # 2.37: the titles Wikipedia redirected to wikipedia_url (a page its redirect gave is the
+        # unit's: group_page_match)
+        "wikipedia_redirected_from": {
+            "type": ["array", "null"],
+            "items": {"type": "string", "maxLength": 160},
         },
         "enrichment_status": enum_field(
             ["enriched", "not_found", "ambiguous"], nullable=True

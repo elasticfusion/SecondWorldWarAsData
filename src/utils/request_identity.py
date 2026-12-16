@@ -50,6 +50,8 @@ BOOK_BOUND = frozenset(
         "equipment_refine",
         "supplemental",
         "source_section",
+        # a post named instead of a person, read against its paragraph (title_identity)
+        "title_person",
     }
 )
 # Phase 3 kinds whose answer is a JSON object about NO single book (a unit, a place, a designation, a

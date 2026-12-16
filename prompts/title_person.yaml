@@ -1,0 +1,36 @@
+system_prompt: |
+  You identify which PERSON a WWII history text means when it names only a post (a title).
+  You answer only from the text you are given. If the text does not show who held the post,
+  you answer null.
+
+prompt_template: |
+  The text below names a post instead of a person: "{title}".
+  Side the text is written about: {side}.
+  Source: {book} by {author}.
+
+  Text (sub-event {sub_event_id}):
+  {text}
+
+  Who held the post "{title}" in this text? Return ONLY valid JSON:
+  {schema}
+
+  {quote_rule}
+
+schema: |
+  {
+    "person": {
+      "name": "the person's name as the text or a well-known history gives it, with first name where known",
+      "quote": "the exact words of the text that show who this is (they must contain the title or the person's name)",
+      "side": "allied or axis",
+      "date": "the date or period the text gives for the post, or null"
+    }
+  }
+  or {"person": null} when the text does not show who held the post.
+
+rules:
+  - |
+    Authors use "the Supreme Commander" for Eisenhower in an Allied context and for Hitler in a German one; "the Third Army commander" means the commander of the Third Army at that date (Patton); "the Naval Commander in the West" the German admiral holding that post at that date. Use such conventions ONLY when the text's own side and date fit; the quote must show the side, the post or the date.
+  - |
+    Do not guess from the post alone. If the text does not say or show the holder, answer {"person": null}.
+  - |
+    "quote" is copied character for character from the text above, never rewritten.

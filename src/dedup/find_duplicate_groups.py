@@ -44,12 +44,8 @@ def _similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, na, nb).ratio()
 
 
-def find_duplicate_groups(groups_dir: Path) -> List[Dict]:
-    """Find potential duplicate groups by name similarity."""
-    groups = _load_groups(groups_dir)
-    excluded_pairs, excluded_names = _load_group_exclusions(groups_dir)
-
-    # Group dedup config + a text index for proximity corroboration (best-effort).
+def _config_and_text_index(groups_dir: Path) -> tuple:
+    """Group dedup config + a text index for proximity corroboration (best-effort)."""
     from src.dedup.config import load_group_dedup_config
 
     try:
@@ -63,10 +59,53 @@ def find_duplicate_groups(groups_dir: Path) -> List[Dict]:
         try:
             from src.dedup.find_duplicate_people import _build_text_index
 
-            output_root = groups_dir.parent
-            text_index = _build_text_index(output_root)
+            text_index = _build_text_index(groups_dir.parent)
         except Exception:
             text_index = {}
+    return gcfg, text_index
+
+
+def _commander_duplicates(groups: list, new_files: set) -> tuple:
+    """``(duplicates, seen)``: forces named after the same commander are one force, whatever
+    they are called ("Col. George V. Millett's group" / "Colonel Millett's force"); ``seen`` are
+    the list positions the name comparison leaves out."""
+    duplicates: List[Dict[str, Any]] = []
+    seen: set = set()
+    for cluster in _commander_clusters(groups):
+        seen.update(g["_i"] for g in cluster)
+        if new_files and not any(g["filename"] in new_files for g in cluster):
+            continue
+        dup = _build_group(cluster, {"same commander (PersonID)"})
+        dup["confidence"] = max(dup["confidence"], 0.95)
+        duplicates.append(dup)
+    return duplicates, seen
+
+
+def _drop_reviewed(filtered: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The duplicate groups whose every pair was not already reviewed."""
+    from src.dedup.exclusions import load_reviewed_pairs
+
+    reviewed = load_reviewed_pairs("groups")
+    if not reviewed:
+        return filtered
+    remaining = []
+    for g in filtered:
+        filenames = [p["filename"] for p in g["people"]]
+        all_reviewed = all(
+            tuple(sorted([filenames[i], filenames[j]])) in reviewed
+            for i in range(len(filenames))
+            for j in range(i + 1, len(filenames))
+        )
+        if not all_reviewed:
+            remaining.append(g)
+    return remaining
+
+
+def find_duplicate_groups(groups_dir: Path) -> List[Dict]:
+    """Find potential duplicate groups by name similarity (and by commander)."""
+    groups = _load_groups(groups_dir)
+    excluded_pairs, excluded_names = _load_group_exclusions(groups_dir)
+    gcfg, text_index = _config_and_text_index(groups_dir)
 
     # Incremental: only process clusters containing new files
     from src.dedup.incremental import get_last_dedup_run, get_new_files
@@ -78,9 +117,7 @@ def find_duplicate_groups(groups_dir: Path) -> List[Dict]:
             "Incremental dedup: %d new group files since last run", len(new_files)
         )
 
-    duplicates: List[Dict[str, Any]] = []
-    seen: set = set()
-
+    duplicates, seen = _commander_duplicates(groups, new_files)
     for i, g1 in enumerate(groups):
         if i in seen:
             continue
@@ -95,24 +132,21 @@ def find_duplicate_groups(groups_dir: Path) -> List[Dict]:
             duplicates.append(_build_group(cluster, reasons))
 
     duplicates.sort(key=lambda x: float(x["confidence"]), reverse=True)
-    filtered = _filter_excluded(duplicates, excluded_pairs, excluded_names)
+    return _drop_reviewed(_filter_excluded(duplicates, excluded_pairs, excluded_names))
 
-    from src.dedup.exclusions import load_reviewed_pairs
 
-    reviewed = load_reviewed_pairs("groups")
-    if reviewed:
-        remaining = []
-        for g in filtered:
-            filenames = [p["filename"] for p in g["people"]]
-            all_reviewed = all(
-                tuple(sorted([filenames[i], filenames[j]])) in reviewed
-                for i in range(len(filenames))
-                for j in range(i + 1, len(filenames))
-            )
-            if not all_reviewed:
-                remaining.append(g)
-        filtered = remaining
-    return filtered
+def _commander_clusters(groups: list) -> List[list]:
+    """The groups that name the same commander (``commander.PersonID``, set by the link pass for a
+    force named after its commander): clusters of two or more. Each group dict gets its list
+    position as ``_i`` so the caller can leave them out of the name comparison."""
+    by_person: Dict[str, list] = {}
+    for i, g in enumerate(groups):
+        c = (g.get("data") or {}).get("commander")
+        pid = c.get("PersonID") if isinstance(c, dict) else None
+        if isinstance(pid, str) and pid:
+            g["_i"] = i
+            by_person.setdefault(pid, []).append(g)
+    return [c for c in by_person.values() if len(c) >= 2]
 
 
 def _load_group_exclusions(groups_dir: Path) -> tuple:

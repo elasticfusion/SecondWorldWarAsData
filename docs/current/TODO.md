@@ -273,6 +273,41 @@ environment").
   uses `resolve_group_id` (numbered units only), so unnumbered groups (SHAEF, OB WEST) never link;
   switch it to `group_resolver.resolve_group` (unit key, then exact name) after PR #779 merges.
 
+- [ ] **OPEN - people_groups review, what is left (owner 2026-12-16; done: names, chart fragments,
+  places, titles, commander forces, parents, pages, joint commands, full names - see
+  `docs/current/features/people_groups_review.md`):**
+  - **Re-run** Phase 2 `people_groups` + `people` for the book (new prompts, `group_triage`), then
+    Phase 3: the stored data keeps flags (`triage_flags`) instead of deleted groups; a flagged place
+    is not moved by the repair (links to its GroupID would dangle), the re-run files it as a place.
+  - **Operations** are flagged (`operation_not_a_group`), never created: the operation entity is
+    the separate branch `feat/operations`; its Phase 2 reads the cached answer. Until then the
+    mention of an operation is only in the Grok cache.
+  - **Unify** `person_match.PersonIndex.resolve` with `map_person_match.resolve_person` (branch
+    fix/map-features) once both are merged: same job (rank + surname -> PersonID), written apart.
+  - **Parent chain:** the repair links a company to a battalion/regiment only when its sub-event
+    names exactly one of the right side (0 of the 12 stored companies: a sub-event names dozens);
+    narrowing to the nearest paragraph that names a battalion is not built; the re-run's
+    `parent` + `parent_quote` is the main source. The parent chain above the battalion
+    (regiment -> division) is the groups' own `parent_organization` and is not resolved to ids.
+  - **Titles:** `title_person` Grok request (b) is wired in the extraction path only; the repair of
+    stored groups uses (a) the sub-event's own people. A title stored as `unknown_person` is not
+    retried with Grok later.
+  - **Joint commands:** Wikidata is not a source for a group's commanders (people have it:
+    `biography_wikidata`); `commanding_officers` come from the one group enrichment request with a
+    role (commander / deputy) and a `source_url` per entry (`unsourced` when the model gave none).
+    Nothing resolves conflicts between sources. Not built: one enrichment entry per source, as
+    people have in `biography_sources`.
+  - **Full name:** only from Grokipedia / Wikipedia page titles (confidence >= 0.8, one name
+    agreed). Wikidata's label is not used yet. A wrong first biography source (a surname-only
+    search hit, e.g. "Bob Barker" for Barker) is a biography-step problem the full name does not
+    hide: it is left unset when sources disagree.
+  - **Page match limits:** a title with a country in brackets is judged against the group's
+    nationality only when the group has one (a code or a country word in a name); "XV Corps
+    (India)" for a US group is rejected, "Front National (South Africa)" for a group with no
+    country is not. A page for a unit's successor ("70th Armor Regiment" for the 70th Tank
+    Battalion) is rejected as another unit.
+  - **File names** of stored groups are not changed by the hyphen fix (the index key is).
+
 - [ ] **OPEN - photo dates from the Signal Corps / NARA record (images, owner 2026-12-16):** the
   date a document photo was TAKEN (`dateCreated`) is only citable from its archival record: these
   histories credit photos by Signal Corps number (SC-xxxxxx), whose NARA catalog entry dates it. Read

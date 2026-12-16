@@ -10,6 +10,7 @@ from src.schemas import (
     ulid_field,
     url_field,
 )
+from src.schemas._common import IDENTIFIED_BY
 from src.schemas.photo_fields import WEB_PHOTO_PROPERTIES
 
 PEOPLE_OUTPUT_SCHEMA = {
@@ -27,6 +28,49 @@ PEOPLE_OUTPUT_SCHEMA = {
         # guard and version_steps.drop_source_language drop it; a mention has its own language
         # (MENTION_LANGUAGE). Still accepted so a stored record from before stays valid.
         "source_language": make_nullable("string"),
+        # 2.38 (owner 2026-12-16): the person's full name as a source gives it ("Barton" -> "Raymond
+        # O. Barton"), with the page that gives it. ``name`` stays what the book says (and an alias).
+        "full_name": make_nullable("string"),
+        "full_name_source": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "source": make_nullable("string"),
+                "page": make_nullable("string"),
+                "page_title": make_nullable("string"),
+            },
+        },
+        # 2.38: a fuller name ONE source gives for a book name that has no given name ("Barker" ->
+        # "Bob Barker"): not the person's full name until a second source agrees or the identity
+        # check passes (then it becomes full_name)
+        "full_name_candidate": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "full_name": make_nullable("string"),
+                "source": make_nullable("string"),
+                "page": make_nullable("string"),
+                "page_title": make_nullable("string"),
+                "reason": make_nullable("string"),
+            },
+        },
+        # 2.38: a TITLE used instead of a person ("Supreme Commander") is a person. ``identity``
+        # "unknown_person": nobody could be named from the text; ``title`` is the post; ``side``
+        # the side it served; ``heads_group`` the command it heads, when that group exists;
+        # ``identified_by`` how (basis), the words that show it, and the RequestID of the Grok
+        # request that answered, when one did.
+        "identity": enum_field(["named", "unknown_person"], nullable=True),
+        "title": make_nullable("string"),
+        "heads_group": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "GroupID": ulid_field(),
+                "group_name": make_nullable("string"),
+                "basis": make_nullable("string"),
+            },
+        },
+        "identified_by": IDENTIFIED_BY,
         "rank": make_nullable("string"),
         "nationality": make_nullable("string"),
         "side": enum_field(["allied", "axis", "neutral", "civilian"], nullable=True),

@@ -4,7 +4,7 @@ import copy
 import json
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from src.enrichment.enrichment_gate import should_re_search
 from src.grok_client import BatchModeCollecting, GrokClient
@@ -36,12 +36,18 @@ PROMPT = """Look up this WWII military unit/organization: {name}
 Return JSON with:
 - full_name: Official full designation (e.g., "101st Airborne Division (United States)")
 - unit_type: division, corps, army, army_group, brigade, regiment, battalion, or other
-- nationality: ISO 3166-1 alpha-3 country code
+- joint: true when the body is JOINT (forces of more than one nation under one command, e.g.
+  "Mediterranean Air Command" of USAAF and RAF units), else false
+- nationality: ISO 3166-1 alpha-3 country code; null when the body is joint (its nations go in
+  member_countries)
 - branch: army, navy, air_force, marines, ss, or other
 - parent_unit: Higher formation (e.g., "VII Corps" for a division)
 - sub_organizations: Array of major subordinate units (e.g., ["Heer (Army)", "Luftwaffe (Air Force)"]). null if none or unknown
-- member_countries: Array of member countries for alliances (e.g., ["Germany", "Italy", "Japan"]). null if not an alliance
-- commanding_officers: Array of {{"name": "...", "from_date": "YYYY-MM", "to_date": "YYYY-MM"}} for WWII period only
+- member_countries: Array of member countries (ISO 3166-1 alpha-3 codes, e.g. ["DEU", "ITA", "JPN"]) for an alliance
+  OR a joint command (the nations whose forces it held). null if neither
+- commanding_officers: Array of {{"name": "...", "role": "commander" or "deputy", "from_date": "YYYY-MM",
+  "to_date": "YYYY-MM", "source_url": "the Wikipedia, Grokipedia or Wikidata page URL that names him, or null"}}
+  for the WWII period only: the commander AND each deputy the source names (one entry per person and role)
 - notable_operations: Array of operation/battle names this unit participated in
 - formed_date: When unit was formed (YYYY or YYYY-MM)
 - disbanded_date: When unit was disbanded (YYYY or YYYY-MM, null if still active)
@@ -113,6 +119,45 @@ def _build_enrichment_query(data: dict) -> tuple[str, str]:
     if country and country.lower() not in canonical.lower():
         query = f"{canonical} ({country})"
     return query, canonical
+
+
+_OFFICER_HOSTS = frozenset(
+    {"en.wikipedia.org", "grokipedia.com", "www.grokipedia.com", "www.wikidata.org"}
+)
+
+
+def _clean_officer(o: Dict[str, Any]) -> bool:
+    """One officer entry in place; True when it has no usable source."""
+    from urllib.parse import urlparse
+
+    from src.utils.source_labels import UNSOURCED
+
+    role = o.get("role")
+    o["role"] = (
+        role.strip().lower()[:40] if isinstance(role, str) and role.strip() else None
+    )
+    url = o.get("source_url")
+    host = urlparse(url).netloc.lower() if isinstance(url, str) else ""
+    if isinstance(url, str) and url.startswith("https://") and host in _OFFICER_HOSTS:
+        o.pop("source_label", None)
+        return False
+    o["source_url"] = None
+    o["source_label"] = UNSOURCED
+    return True
+
+
+def _clean_commanding_officers(enrichment: Any) -> int:
+    """Owner 2026-12-16 (joint commands): each commanding officer carries his role (commander /
+    deputy) and the page that names him. Kept as the model gave them, none resolved or dropped:
+    a role that is neither is lower-cased as written; a source URL that is not a Wikipedia /
+    Grokipedia / Wikidata page is removed, and an entry with none is labelled ``unsourced``
+    (Grok's own knowledge). In place; returns how many entries have no source."""
+    items = (
+        enrichment.get("commanding_officers") if isinstance(enrichment, dict) else None
+    )
+    if not isinstance(items, list):
+        return 0
+    return sum(_clean_officer(o) for o in items if isinstance(o, dict))
 
 
 def _text(value) -> str:
@@ -387,6 +432,7 @@ def enrich_group(group_file: Path, grok_client: GrokClient, loaded=None) -> bool
         logger.warning("Group '%s' enrichment errored — leaving for retry: %s", name, e)
         return False
 
+    _clean_commanding_officers(enrichment)
     if not isinstance(enrichment, dict):
         data["enrichment_status"] = "not_found"
         data["last_enrichment_search"] = utc_today_iso()
