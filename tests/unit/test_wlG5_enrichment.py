@@ -1,4 +1,4 @@
-"""Round WL group G5: stub refusal, fail-closed licence blacklist, GHCN-D distance cap."""
+"""Round WL group G5: stub refusal, fail-closed licence blacklist, GHCN-D far-station flag."""
 
 import pytest
 
@@ -96,12 +96,21 @@ def test_retrieve_downloads_nothing_when_blacklist_unreadable(tmp_path, monkeypa
 
 
 # ---- item 3: GHCN-D distance cap and no-data listing ------------------------------------------
-def test_far_station_is_not_stamped_as_local_weather():
+def test_far_station_is_recorded_flagged_never_shown_as_local_weather():
     stations = g.parse_stations(tg.STATIONS_TXT)
     day = {"PRCP": [("FAR00000001", 30.0)]}  # ~170 km from Bastogne
+    default = g.build_observed(day, stations, *tg.BASTOGNE, "1944-12-16", "v1")
+    assert default and default["far_station"] is True  # past the 150 km default cap
+    assert default["element_stations"]["PRCP"]["far_station"] is True
+    assert default["station_distance_km"] > 100
+    local = g.build_observed(day, stations, *tg.BASTOGNE, "1944-12-16", "v1", 500.0)
+    assert local and local["far_station"] is False
+
+
+def test_a_station_on_another_continent_is_no_record_of_the_place():
+    stations = {"AUS00000001": (-33.9, 151.2, "SYDNEY")}
+    day = {"TMAX": [("AUS00000001", 250.0)]}
     assert g.build_observed(day, stations, *tg.BASTOGNE, "1944-12-16", "v1") is None
-    obs = g.build_observed(day, stations, *tg.BASTOGNE, "1944-12-16", "v1", 500.0)
-    assert obs and obs["station_distance_km"] > 100
 
 
 def test_distance_is_recorded_for_a_near_station():
@@ -109,6 +118,7 @@ def test_distance_is_recorded_for_a_near_station():
     day = {"TMAX": [("NEAR0000001", -25.0)]}
     obs = g.build_observed(day, stations, *tg.BASTOGNE, "1944-12-16", "v1")
     assert 0 < obs["station_distance_km"] <= g.DEFAULT_MAX_STATION_KM
+    assert obs["far_station"] is False
 
 
 @pytest.mark.parametrize(
@@ -126,16 +136,3 @@ def test_max_station_km_config(monkeypatch, cfg, want):
     monkeypatch.setattr(c, "load_config", lambda *a, **k: cfg)
     monkeypatch.setattr(g, "observe_warn_counted", lambda *a, **k: None)
     assert g.max_station_km() == want
-
-
-def test_no_data_files_are_listed_in_a_bounded_alert(monkeypatch):
-    seen = []
-    monkeypatch.setattr(g, "observe_warn", lambda s, e, **k: seen.append((e, k)))
-    names = [f"w{i}.json" for i in range(g._NO_DATA_SAMPLE)]
-    g._alert_no_data(50, names, 50.0)
-    ((ev, kw),) = seen
-    assert ev == "no_station_data" and kw["files"] == 50
-    assert kw["sample"].split(",") == names and kw["note"]
-    seen.clear()
-    g._alert_no_data(0, [], 50.0)
-    assert seen == []

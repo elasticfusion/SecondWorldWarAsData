@@ -1,6 +1,10 @@
 """Strict output schema for places files (output/places/*.json)."""
 
-from src.schemas._common import MENTION_LANGUAGE, event_mentions_field
+from src.schemas._common import (
+    WEATHER_MENTIONS_FIELD,
+    MENTION_LANGUAGE,
+    event_mentions_field,
+)
 from src.schemas import (
     MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
@@ -54,6 +58,8 @@ PLACES_OUTPUT_SCHEMA = {
         **METADATA_PROPERTIES,
         # Maps whose vision-read features show this record (D23; unioned by MapID + MapFeatureID).
         "map_mentions": MAP_MENTIONS_FIELD,
+        # 2.x: the weather records that mention this (derived: weather_repairs.link_weather)
+        "weather_mentions": WEATHER_MENTIONS_FIELD,
         **QUALITY_FLAGS_PROPERTY,
         "PlaceID": ulid_field(),
         "current_name": make_nullable("string"),

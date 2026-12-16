@@ -538,7 +538,6 @@ def _extract_weather(event_file, parsed_file, grok_client, output_root, config, 
             grok_client=grok_client,
             places_dir=output_root / "places",
             parsed_file=parsed_file,
-            fetch_api=config.get("weather", {}).get("fetch_api_data", False),
             max_retries=3,
         )
         if result:

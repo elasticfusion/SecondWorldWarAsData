@@ -69,6 +69,9 @@ class _Grok:
 def test_weather_is_extracted_with_an_empty_author(tmp_path, monkeypatch):
     from src.extraction import weather_central as wc
 
+    from tests.weather_fixtures import write_date_entity
+
+    write_date_entity(tmp_path)
     monkeypatch.setattr("src.utils.config.should_reprocess", lambda *_a: False)
     content = tmp_path / "content" / "USA-E-XChannel-8"
     content.mkdir(parents=True)

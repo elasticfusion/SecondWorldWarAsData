@@ -208,22 +208,6 @@
                     "endColumn": 44,
                     "lineCount": 1
                 }
-            },
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 28,
-                    "endColumn": 31,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportIndexIssue",
-                "range": {
-                    "startColumn": 35,
-                    "endColumn": 39,
-                    "lineCount": 1
-                }
             }
         ],
         "./src/enrichment/places_grok_geocode.py": [
@@ -442,24 +426,6 @@
                 "range": {
                     "startColumn": 39,
                     "endColumn": 44,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./src/extraction/weather_central.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 53,
-                    "endColumn": 61,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 63,
-                    "endColumn": 72,
                     "lineCount": 1
                 }
             }

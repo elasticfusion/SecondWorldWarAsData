@@ -125,12 +125,15 @@ batch:
 
 ## Weather Extraction
 
-Historical weather data extraction via Open-Meteo API.
+Weather extraction (Phase 2) and historical weather providers (Phase 3: pinned GHCN-Daily, NOAA API, Open-Meteo archive).
 
 ```yaml
 weather:
   enabled: true                    # Enable weather extraction
-  fetch_api_data: true            # Fetch from Open-Meteo API
+  fetch_api_data: true            # Phase 3 also asks the Open-Meteo archive (default when unset: false)
+  ghcnd_max_station_km: 150       # a farther station is recorded with far_station true
+  # ghcnd_accept_unverified_pin: false  # only for a pin made before checksums existed (see below)
+  # noaa_max_calls_per_run: 5000        # NOAA CDO calls per run (the quota is 10,000 a day)
   api_provider: "open-meteo"       # API provider
   cache_responses: true            # Cache API responses
   only_precise_dates: true         # Skip approximate dates
@@ -139,9 +142,12 @@ weather:
 
 **Options:**
 - `enabled` - Enable/disable weather extraction
-- `fetch_api_data` - Query external weather API
+- `fetch_api_data` - Phase 3: also ask the Open-Meteo historical archive (ERA5); the Phase 2 weather step no longer calls any API. When the key is absent from config the default is **false** (`phase3_enrich_data.FETCH_API_DATA_DEFAULT`, the same as Phase 2's default before the providers moved): no Open-Meteo call is made; `config.yaml.example` sets it `true`
+- `ghcnd_accept_unverified_pin` - default `false`. A pinned GHCN-Daily copy whose `MANIFEST.json` has no SHA-256 for an object is refused (`ghcnd.pin_unverified_refused`; re-pin with `scripts/pin_ghcnd.py --apply`). `true` accepts such a pin only when its version date is on or before `ghcnd.LEGACY_PIN_CUTOFF` (2026-12-16), with one counted warning
+- `noaa_max_calls_per_run` - NOAA CDO calls one run may make (1..10,000; default 5,000). The step stops before the cap (info `noaa.call_cap_reached`) and the records left are asked on the next run
+- `ghcnd_max_station_km` - a station farther than this is recorded with `far_station: true` (default 150)
 - `api_provider` - Currently only `open-meteo` supported
-- `cache_responses`, `only_precise_dates`, `timeout` - shipped in the example; the Phase 2 weather step (`phase2_extract.py:396-415`) reads only `enabled` and `fetch_api_data` (UNVERIFIED in `src/extraction/weather*.py`)
+- `cache_responses`, `only_precise_dates`, `timeout` - shipped in the example; the Phase 2 weather step reads only `enabled`; Phase 3 reads `fetch_api_data` and `ghcnd_max_station_km`
 
 **API:** [Open-Meteo Historical Weather API](https://open-meteo.com/)
 

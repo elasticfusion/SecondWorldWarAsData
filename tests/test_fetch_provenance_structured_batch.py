@@ -47,7 +47,7 @@ def test_noaa_emits_structured_provenance(_local, monkeypatch):
 
     monkeypatch.setattr(noaa_weather, "_rate_limit", lambda: None)
     monkeypatch.setattr(
-        http_pool, "get_session", lambda: _Session(_Resp(200, {"results": []}))
+        http_pool, "get_session", lambda *a, **k: _Session(_Resp(200, {"results": []}))
     )
     noaa_weather._get("stations", "TESTTOKEN", {"datasetid": "GHCND"})
     evs = _events(_local, "noaa")

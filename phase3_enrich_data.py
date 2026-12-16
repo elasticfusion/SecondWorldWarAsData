@@ -636,6 +636,22 @@ def _label_sources(out) -> int:
     return 0
 
 
+def _repair_weather(out) -> int:
+    """Deterministic weather repairs (src/extraction/weather_repairs). Returns 0: not enrichment."""
+    from src.extraction.weather_repairs import repair_weather
+
+    repair_weather(out)
+    return 0
+
+
+def _link_weather(out) -> int:
+    """Weather back-links on places and dates. Returns 0: not enrichment."""
+    from src.extraction.weather_repairs import link_weather
+
+    link_weather(out)
+    return 0
+
+
 def _link_sub_events(out) -> int:
     """D38 sub-event entity links (src/extraction/sub_event_links). Returns 0: re-linking is not
     enrichment (the step's own OBSERV line counts the event files changed)."""
@@ -1153,6 +1169,50 @@ def _bibliography_resolve_config(config: dict) -> dict:
     }
 
 
+# ``weather.fetch_api_data`` when config does not set it: the Open-Meteo archive is NOT asked (the
+# default Phase 2 had before the providers moved to Phase 3), so a config without the key makes no
+# Open-Meteo calls; config.yaml.example sets it true.
+FETCH_API_DATA_DEFAULT = False
+
+
+def _weather_steps(args, config, _run_step) -> int:
+    """Weather, AFTER geocoding: the records are repaired from what they hold (coordinates from
+    the PlaceID, wind / temperature words, whose clock, altitude, date from the context), then
+    EVERY provider is asked and its answer recorded separately in ``observations`` (the pinned
+    GHCN-Daily copy first, the NOAA API with a key, the Open-Meteo archive); never merged. Last,
+    the places and dates list the weather that mentions them. Returns the records enriched.
+    """
+    noaa_token = config.get("api", {}).get("noaa_api_token", "")
+    logger.info("[phase3 step 6/6] weather: repairs, providers, back-links")
+    _update_lock_status("step 6/6: enriching weather (providers)")
+    weather_dir = args.output_dir / "weather"
+    fetch_open_meteo_data = bool(
+        config.get("weather", {}).get("fetch_api_data", FETCH_API_DATA_DEFAULT)
+    )
+
+    def _weather_providers() -> int:
+        from src.enrichment.weather_observations import enrich_weather_observations
+
+        return enrich_weather_observations(
+            weather_dir, noaa_token, args.max_items or 0, fetch_open_meteo_data
+        )
+
+    if not weather_dir.exists():
+        observe_info(
+            "phase3",
+            "noaa_weather_skipped",
+            note="no weather records in this book's output (no output/weather directory), "
+            "so the weather step did nothing; expected only for a book with no "
+            "dated weather",
+            weather_dir=str(weather_dir),
+        )
+        return 0
+    _run_step("weather_repairs", lambda: _repair_weather(args.output_dir))
+    enriched = _run_step("noaa_weather", _weather_providers)
+    _run_step("weather_links", lambda: _link_weather(args.output_dir))
+    return enriched
+
+
 def _run_enrichment_steps(
     args, config, grok_client, source_stats, max_workers, step_batches=None
 ) -> int:
@@ -1302,30 +1362,9 @@ def _run_enrichment_steps(
             lambda: _resolve_equipment_images(args.output_dir, grok_client, config),
         )
 
-    # Observed weather (supplements Open-Meteo): the pinned GHCN-Daily copy first (D25-N), then the
-    # NOAA API for years that are not pinned (needs a key). With neither, the step logs and skips.
+    # Weather, AFTER geocoding (repairs, every provider, back-links)
     if not args.people_only:
-        noaa_token = config.get("api", {}).get("noaa_api_token", "")
-        logger.info("[phase3 step 6/6] observed weather (pinned GHCN-Daily / NOAA)")
-        _update_lock_status("step 6/6: enriching weather (NOAA)")
-        weather_dir = args.output_dir / "weather"
-
-        def _observed_weather() -> int:
-            from src.enrichment.ghcnd import enrich_weather_observed
-
-            return enrich_weather_observed(weather_dir, noaa_token, args.max_items or 0)
-
-        if weather_dir.exists():
-            total_enriched += _run_step("noaa_weather", _observed_weather)
-        else:
-            observe_info(
-                "phase3",
-                "noaa_weather_skipped",
-                note="no weather records in this book's output (no output/weather directory), "
-                "so the observed-weather step did nothing; expected only for a book with no "
-                "dated weather",
-                weather_dir=str(weather_dir),
-            )
+        total_enriched += _weather_steps(args, config, _run_step)
 
     # D38: every sub-event lists the ids of every entity it mentions. LAST, so it sees the final
     # records (geocoding, images, merges, dropped photos). No Grok call; not an enrichment count.

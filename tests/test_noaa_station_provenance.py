@@ -61,12 +61,22 @@ def test_stvith_sourced_from_antwerp_preserves_code_and_place(monkeypatch):
     assert 120 < obs["station_distance_km"] < 160
     assert obs["snowfall_mm"] == 81.3
 
+    # the provider's answer as the weather record stores it (``observations``), 140 km away: far
+    from src.enrichment import weather_observations as wo
+
+    want = wo.Want(None, *STVITH, "1944-12-15", None, frozenset())  # type: ignore[arg-type]
+    item = wo._noaa_item(obs, want, 50.0)
+    assert item["far_station"] is True and item["station"]["name"].startswith(
+        "ANTWERPEN"
+    )
+    assert wo._noaa_item(obs, want, 500.0)["far_station"] is False
     rec = {
         "WeatherID": UL,
         "date": "1944-12-15",
+        "DateID": UL,
         "location": {"place_name": "St. Vith"},
         "source_type": "api_only",
-        "noaa_observed": obs,
+        "observations": [item],
     }
     jsonschema.validate(rec, S)
 

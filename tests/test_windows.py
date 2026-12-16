@@ -483,6 +483,9 @@ def test_weather_is_asked_per_window_of_raw_text_and_attributed_by_quote(
 ):
     from src.extraction import weather_central as wc
 
+    from tests.weather_fixtures import write_date_entity
+
+    write_date_entity(tmp_path)
     monkeypatch.setattr("src.utils.config.should_reprocess", lambda *_a: False)
     event_file, parsed_file = _weather_chapter(tmp_path, PARSED)
     prompts = []
@@ -552,6 +555,9 @@ def test_a_window_answer_under_a_mangled_key_is_still_the_windows(
     from src.extraction import weather_central as wc
     from src.utils.quote_match import QUOTE_RULE
 
+    from tests.weather_fixtures import write_date_entity
+
+    write_date_entity(tmp_path)
     monkeypatch.setattr("src.utils.config.should_reprocess", lambda *_a: False)
     event_file, parsed_file = _weather_chapter(tmp_path, PARSED)
     prompts = []

@@ -22,6 +22,7 @@ def test_weather_record_with_temp_validates():
     rec = {
         "WeatherID": UL,
         "date": "1944-12-22",
+        "DateID": UL,
         "location": {
             "place_name": "Bastogne",
             "PlaceID": UL,
@@ -43,6 +44,7 @@ def test_long_form_temp_unit_would_fail_schema():
     bad = {
         "WeatherID": UL,
         "date": "1944-12-22",
+        "DateID": UL,
         "location": {"place_name": "x", "latitude": 1.0, "longitude": 1.0},
         "source_type": "extracted",
         "extracted_data": {"temperature_unit": "celsius"},

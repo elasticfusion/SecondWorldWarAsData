@@ -163,3 +163,23 @@ def source_label_object(*extra_values: str) -> Dict[str, Any]:
 
 SOURCE_LABEL_OBJECT = source_label_object()  # a cited source (bibliography)
 BOOK_LABEL_OBJECT = source_label_object("secondary")  # a narrative book (Event)
+
+
+# A place or a date lists the weather records that mention it (2026-12-16, derived by
+# ``src/extraction/weather_repairs.link_weather``): one item per weather mention, so a place or a
+# date traces to every sub-event whose text gave weather there / then.
+WEATHER_MENTION_ITEM = {
+    "type": "object",
+    "required": ["WeatherID"],
+    "additionalProperties": False,
+    "properties": {
+        "WeatherID": ulid_field(),
+        "EventID": ulid_field(nullable=True),
+        "Sub_eventID": ulid_field(nullable=True),
+        "observation_type": enum_field(
+            ["observed", "forecast", "planning_requirement"], nullable=True
+        ),
+        "date": {"type": ["string", "null"]},
+    },
+}
+WEATHER_MENTIONS_FIELD = {"type": ["array", "null"], "items": WEATHER_MENTION_ITEM}

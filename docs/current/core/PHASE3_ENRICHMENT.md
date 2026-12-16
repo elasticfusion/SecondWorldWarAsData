@@ -39,7 +39,7 @@ fields written, the geocoding cascade, the OpenSERP group and the batch re-run a
 | 5 | `in_doc_map_links`, `image_map_vision` | Maps and Images from the source documents |
 | 6 | `openserp_*` (and five non-search steps in the same function) | People, Equipment, People Groups, Places, Source Section; gated by `supplemental_material.use_openserp` |
 | 7 | `equipment_images` | Equipment: vision-confirmed images |
-| 8 | `noaa_weather` | Weather; needs `api.noaa_api_token` |
+| 8 | `weather_repairs`, `noaa_weather`, `weather_links` | Weather, after geocoding: repairs (coordinates, words, date), every provider's answer in `observations` (pinned GHCN-Daily, NOAA API with a token, Open-Meteo archive), back-links on places and dates |
 
 `--people-only` skips every step (people enrichment moved to Phase 2), so it is effectively a no-op.
 

@@ -157,12 +157,11 @@ def test_weather_create_file_contains_hostile_place(tmp_path):
     places_dir.mkdir()
     for hostile in ("../../etc/evil", "/etc/passwd", "a/b/c", "foo\x00bar"):
         wf, fname = wc._create_new_weather_file(
-            {"PlaceMentionID": None},
+            {"PlaceMentionID": None, "DateID": "01M6W8ZCHP9A3NYBQSXBHDN9GA"},
             "1944-06-06",
             hostile,
             weather_dir,
             places_dir,
-            fetch_api=False,
         )
         # the resolved file must stay inside weather_dir, and the name carries no separators
         assert weather_dir.resolve() in wf.resolve().parents, hostile

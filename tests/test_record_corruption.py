@@ -98,9 +98,9 @@ def _places_geo(f):
 
 
 def _noaa(f):
-    from src.enrichment import noaa_weather
+    from src.enrichment import weather_observations
 
-    return noaa_weather._load_enrichable_weather(f)
+    return weather_observations.select_wanted(f.parent)[0] or None
 
 
 def _openserp_iter(f):

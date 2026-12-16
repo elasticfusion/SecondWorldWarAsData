@@ -268,26 +268,33 @@ def test_geocode_refused_write_is_not_counted_geocoded(tmp_path):
     assert "coordinates" not in _read(f)
 
 
-def test_ghcnd_stamp_writes_only_the_observation(tmp_path):
-    from src.enrichment import ghcnd
+def test_observation_write_adds_only_the_observations(tmp_path):
+    from src.enrichment import weather_observations as wo
+    from tests.weather_fixtures import weather_record
 
     d = tmp_path / "output" / "weather"
     d.mkdir(parents=True)
     f = d / "w.json"
-    rec = {"WeatherID": PID, "date": "1944-12-16"}
+    rec = weather_record()
     f.write_text(json.dumps(rec))
-    other = dict(rec, location={"latitude": 50.0, "longitude": 5.7})
+    other = dict(rec, location={"place_name": "x", "latitude": 50.0, "longitude": 5.7})
     seen = {}
 
     def fake_delta(path, before, after, scope):
         seen["delta_keys"] = {k for k in after if before.get(k) != after[k]}
-        f.write_text(json.dumps(other))  # whatever lands, the delta is the one field
+        f.write_text(json.dumps(other))  # whatever lands, the delta is these fields
         return True
 
-    pin = mock.Mock(redoes=lambda have: False)
+    item = {
+        "provider": "noaa_cdo",
+        "status": "ok",
+        "date": "1944-06-06",
+        "fetched_at": "t",
+        "query": {},
+    }
     with mock.patch("src.utils.record_delta.persist_delta", fake_delta):
-        assert ghcnd._stamp(f, {"source": "x"}, pin) == ghcnd.STAMPED
-    assert seen["delta_keys"] == {"noaa_observed"}
+        assert wo._write(f, [item]) is True
+    assert seen["delta_keys"] == {"observations", "source_type"}
 
 
 def test_an_unreadable_record_in_the_infected_sweep_is_alerted(tmp_path):

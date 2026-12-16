@@ -1,41 +1,37 @@
 """Regression: NOAA data calls are not duplicated per (station, date).
 
-Invariant (user requirement):
-- "15 Dec 1944 St. Vith" triggers exactly ONE NOAA data fetch, even if multiple weather
-  files/mentions exist for that place+date.
-- "15 Dec 1944 Paris" is a SEPARATE, legitimate call (different station).
+- "15 Dec 1944 St. Vith" triggers exactly ONE NOAA data fetch, even if multiple weather records
+  exist for that place+date; "15 Dec 1944 Paris" is a separate, legitimate call (another station).
+- a record that already holds the NOAA answer triggers no new call.
 
-The guarantee rests on three layers, all exercised here through the real
-enrich_weather_with_noaa path:
-  1. per-file guard (skip files already carrying noaa_observed),
-  2. the disk observation cache keyed {station_id}:{date},
-  3. (upstream) weather dedup by {date}_pid_{PlaceID}.
-This test isolates the cache to a temp dir and counts the HTTP data calls per station.
+Exercised through the real ``enrich_weather_observations`` path (the NOAA HTTP layer is faked, the
+disk cache is isolated, no S3, no Open-Meteo).
 """
 
 import json
 from collections import Counter
 
-import src.enrichment.noaa_weather as nw
+import pytest
 
-# lat/lon -> (station_id) for the test geography
+import src.enrichment.noaa_weather as nw
+from src.enrichment import weather_observations as wo
+from tests.weather_fixtures import weather_record
+
 _STATION_BY_LATLON = {
-    (50.3, 6.1): "GHCND:STVITH",  # St. Vith (Belgium)
-    (48.9, 2.4): "GHCND:PARIS",  # Paris
+    (50.3, 6.1): "GHCND:STVITH",
+    (48.9, 2.4): "GHCND:PARIS",
 }
+CALLS: Counter = Counter()
 
 
 def _fake_get(endpoint, token, params):
-    """Stand in for the NOAA CDO HTTP layer, routing by endpoint + lat/lon."""
     if endpoint == "stations":
-        # extent is "lat-0.5,lon-0.5,lat+0.5,lon+0.5" -> recover the center to ~0.1
         parts = [float(x) for x in params["extent"].split(",")]
-        clat = round((parts[0] + parts[2]) / 2, 1)
-        clon = round((parts[1] + parts[3]) / 2, 1)
-        sid = _STATION_BY_LATLON.get((clat, clon))
+        key = (round((parts[0] + parts[2]) / 2, 1), round((parts[1] + parts[3]) / 2, 1))
+        sid = _STATION_BY_LATLON.get(key)
         return {"results": [{"id": sid}]} if sid else {"results": []}
     if endpoint == "data":
-        _fake_get.data_calls[params["stationid"]] += 1
+        CALLS[params["stationid"]] += 1
         return {
             "results": [
                 {"datatype": "TMAX", "value": -1.0},
@@ -45,65 +41,65 @@ def _fake_get(endpoint, token, params):
     return None
 
 
-def _write_weather(dirpath, wid, place, lat, lon):
-    rec = {
-        "WeatherID": wid,
-        "date": "1944-12-15",
-        "location": {"place_name": place, "latitude": lat, "longitude": lon},
-        "source_type": "extracted",
-    }
+@pytest.fixture
+def wdir(tmp_path, monkeypatch):
+    import src.utils.search_cache as sc
+
+    monkeypatch.setitem(sc._backend, "b", sc._LocalBackend(tmp_path / "cache"))
+    monkeypatch.setattr("src.utils.aws_clients.s3_and_bucket", lambda: (None, ""))
+    monkeypatch.setattr(nw, "_get", _fake_get)
+    monkeypatch.setattr(nw, "_rate_limit", lambda: None)
+    CALLS.clear()
+    d = tmp_path / "weather"
+    d.mkdir()
+    return d
+
+
+def _write(dirpath, wid, place, lat, lon, **over):
+    rec = weather_record(
+        WeatherID=wid,
+        date="1944-12-15",
+        location={
+            "place_name": place,
+            "PlaceID": None,
+            "latitude": lat,
+            "longitude": lon,
+        },
+        **over,
+    )
     (dirpath / f"{wid}.json").write_text(json.dumps(rec), encoding="utf-8")
 
 
-def test_noaa_called_once_per_station_date(tmp_path, monkeypatch):
-    # Isolate the disk cache so prior runs don't poison the count. The real "no real HTTP" guard is
-    # the nw._get patch below (get_session is not used by noaa_weather).
-    import src.utils.search_cache as sc
+def test_noaa_called_once_per_station_date(wdir):
+    _write(wdir, "01M6W8ZCHP9A3NYBQSXBHDN9GA", "St. Vith", 50.3, 6.1)
+    _write(wdir, "01M6W8ZCHP9A3NYBQSXBHDN9GB", "Sankt Vith", 50.3, 6.1)
+    _write(wdir, "01M6W8ZCHP9A3NYBQSXBHDN9GC", "Paris", 48.9, 2.4)
 
-    monkeypatch.setitem(sc._backend, "b", sc._LocalBackend(tmp_path / "cache"))
+    assert wo.enrich_weather_observations(wdir, "tok", 0, False) == 3
 
-    _fake_get.data_calls = Counter()
-    monkeypatch.setattr(nw, "_get", _fake_get)
-    monkeypatch.setattr(nw, "_rate_limit", lambda: None)
-
-    wdir = tmp_path / "weather"
-    wdir.mkdir()
-    # TWO St. Vith / 15 Dec files (simulating a dedup miss) + ONE Paris / 15 Dec
-    _write_weather(wdir, "01STV1THAAAAAAAAAAAAAAAAAA", "St. Vith", 50.3, 6.1)
-    _write_weather(wdir, "01STV1THBBBBBBBBBBBBBBBBBB", "Sankt Vith", 50.3, 6.1)
-    _write_weather(wdir, "01PAR1SCCCCCCCCCCCCCCCCCCC", "Paris", 48.9, 2.4)
-
-    enriched = nw.enrich_weather_with_noaa(wdir, token="tok")
-
-    # All three files enriched...
-    assert enriched == 3
-    # ...but the St. Vith STATION's observations were fetched from NOAA exactly ONCE
-    # (second St. Vith file is served from the {station}:{date} cache).
-    assert _fake_get.data_calls["GHCND:STVITH"] == 1
-    # Paris is a separate, legitimate single call.
-    assert _fake_get.data_calls["GHCND:PARIS"] == 1
+    assert CALLS["GHCND:STVITH"] == 1  # the second record is served from the cache
+    assert CALLS["GHCND:PARIS"] == 1
+    for f in wdir.glob("*.json"):
+        (item,) = json.loads(f.read_text())["observations"]
+        assert item["provider"] == "noaa_cdo" and item["station"]["id"].startswith(
+            "GHCND:"
+        )
 
 
-def test_noaa_skips_already_enriched_file(tmp_path, monkeypatch):
-    """Per-file guard: a file already carrying noaa_observed triggers no new call."""
-    import src.utils.search_cache as sc
-
-    monkeypatch.setitem(sc._backend, "b", sc._LocalBackend(tmp_path / "cache"))
-    _fake_get.data_calls = Counter()
-    monkeypatch.setattr(nw, "_get", _fake_get)
-    monkeypatch.setattr(nw, "_rate_limit", lambda: None)
-
-    wdir = tmp_path / "weather"
-    wdir.mkdir()
-    rec = {
-        "WeatherID": "01A1READYD0NEAAAAAAAAAAAAA",
-        "date": "1944-12-15",
-        "location": {"place_name": "St. Vith", "latitude": 50.3, "longitude": 6.1},
-        "source_type": "api_only",
-        "noaa_observed": {"station_id": "GHCND:STVITH", "source": "noaa_cdo"},
-    }
-    (wdir / f"{rec['WeatherID']}.json").write_text(json.dumps(rec), encoding="utf-8")
-
-    enriched = nw.enrich_weather_with_noaa(wdir, token="tok")
-    assert enriched == 0
-    assert sum(_fake_get.data_calls.values()) == 0
+def test_noaa_skips_a_record_that_already_has_its_answer(wdir):
+    done = {"provider": "noaa_cdo", "version": None}
+    _write(wdir, "01M6W8ZCHP9A3NYBQSXBHDN9GA", "St. Vith", 50.3, 6.1)
+    f = wdir / "01M6W8ZCHP9A3NYBQSXBHDN9GA.json"
+    rec = json.loads(f.read_text())
+    rec["observations"] = [
+        {
+            **done,
+            "status": "ok",
+            "date": "1944-12-15",
+            "fetched_at": "2026-12-16T00:00:00+00:00",
+            "query": {},
+        }
+    ]
+    f.write_text(json.dumps(rec))
+    assert wo.enrich_weather_observations(wdir, "tok", 0, False) == 0
+    assert sum(CALLS.values()) == 0

@@ -167,7 +167,6 @@ def test_weather_id_deterministic_and_distinct():
 
 def _weather(monkeypatch, wc):
     monkeypatch.setattr(wc, "_lookup_coordinates", lambda *a: (None, None, "P1", ""))
-    monkeypatch.setattr(wc, "_resolve_date_link", lambda *a: (None, None))
 
 
 def test_weather_created_record_is_indexed_at_once_with_a_deterministic_id(
@@ -177,8 +176,12 @@ def test_weather_created_record_is_indexed_at_once_with_a_deterministic_id(
 
     _weather(monkeypatch, wc)
     index = {}
-    mention = {"date": "1944-06-06", "place_name": "Saint-Lo"}
-    f = wc._find_or_create_weather(mention, tmp_path, index, tmp_path, False)
+    mention = {
+        "date": "1944-06-06",
+        "DateID": "01M6W8ZCHP9A3NYBQSXBHDN9GA",
+        "place_name": "Saint-Lo",
+    }
+    f = wc._find_or_create_weather(mention, tmp_path, index, tmp_path)
     on_disk = json.loads((tmp_path / "index.json").read_text())
     assert on_disk == index and list(on_disk.values()) == [f.name]
     key = next(iter(index))
@@ -189,14 +192,18 @@ def test_weather_orphan_file_is_adopted_not_overwritten(tmp_path, monkeypatch):
     from src.extraction import weather_central as wc
 
     _weather(monkeypatch, wc)
-    mention = {"date": "1944-06-06", "place_name": "Saint-Lo"}
-    f = wc._find_or_create_weather(mention, tmp_path, {}, tmp_path, False)
+    mention = {
+        "date": "1944-06-06",
+        "DateID": "01M6W8ZCHP9A3NYBQSXBHDN9GA",
+        "place_name": "Saint-Lo",
+    }
+    f = wc._find_or_create_weather(mention, tmp_path, {}, tmp_path)
     rec = json.loads(f.read_text())
     rec["extracted_data"] = {"description": "rain"}
     f.write_text(json.dumps(rec))
     (tmp_path / "index.json").unlink()  # the crash: record written, index not
     index = {}
-    f2 = wc._find_or_create_weather(dict(mention), tmp_path, index, tmp_path, False)
+    f2 = wc._find_or_create_weather(dict(mention), tmp_path, index, tmp_path)
     assert f2 == f and len(list(tmp_path.glob("*.json"))) == 2
     assert json.loads(f2.read_text())["extracted_data"] == {"description": "rain"}
     assert json.loads((tmp_path / "index.json").read_text()) == index
@@ -209,6 +216,13 @@ def test_weather_refused_new_record_is_not_indexed(tmp_path, monkeypatch):
     monkeypatch.setattr(wc, "write_json_with_lock", lambda *a, **k: False)
     index = {}
     out = wc._find_or_create_weather(
-        {"date": "1944-06-06", "place_name": "X"}, tmp_path, index, tmp_path, False
+        {
+            "date": "1944-06-06",
+            "DateID": "01M6W8ZCHP9A3NYBQSXBHDN9GA",
+            "place_name": "X",
+        },
+        tmp_path,
+        index,
+        tmp_path,
     )
     assert out is None and index == {} and not (tmp_path / "index.json").exists()

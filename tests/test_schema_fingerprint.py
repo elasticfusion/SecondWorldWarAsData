@@ -36,12 +36,12 @@ def _fingerprint(schema: dict) -> str:
 # bump: run  python -c "from tests.test_schema_fingerprint import _print_pins; _print_pins()"
 EXPECTED = {
     "events": ("2.28", "d9aae23a5e96ac30"),
-    "dates": ("2.28", "6e54cddf0d303ef2"),
-    "places": ("2.37", "9e2ccb60028ab1f0"),
+    "dates": ("2.29", "095cece49b486c56"),
+    "places": ("2.38", "9677ad3bdaf7d880"),
     "people": ("2.37", "7a8b74b6e5d5d596"),
     "people_groups": ("2.35", "38b203d09abd43ef"),
     "equipment": ("2.33", "40aef302d0402010"),
-    "weather": ("2.30", "7f340464f38db6ac"),
+    "weather": ("2.31", "8f518df1816186f0"),
     "logistics": ("2.27", "9b7a5946ed723df2"),
     "casualties": ("2.28", "1cb30604ba96e5d1"),
     "maps": ("2.33", "e76bf20700d0baff"),

@@ -713,7 +713,7 @@ def test_requests_to_one_host_are_spaced(monkeypatch):
     from src.utils import wikimedia_client as wc
 
     monkeypatch.setenv("WIKIMEDIA_MIN_INTERVAL_SECONDS", "2")
-    monkeypatch.setattr(wc, "_next_slot", {})
+    monkeypatch.setattr(wc, "_pacers", {})
     clock = {"t": 100.0}
     slept = []
     monkeypatch.setattr(wc.time, "monotonic", lambda: clock["t"])
@@ -729,7 +729,7 @@ def test_pacing_can_be_turned_off(monkeypatch):
     from src.utils import wikimedia_client as wc
 
     monkeypatch.setenv("WIKIMEDIA_MIN_INTERVAL_SECONDS", "0")
-    monkeypatch.setattr(wc, "_next_slot", {})
+    monkeypatch.setattr(wc, "_pacers", {})
     monkeypatch.setattr(
         wc.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError)
     )

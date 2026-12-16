@@ -13,7 +13,11 @@ import src.extraction.weather_central as wc  # noqa: E402
 
 # --- B: index.json is written per new key, merged not overwritten ---------------------------
 def _mention(place):
-    return {"place_name": place, "date": "1944-06-06"}
+    return {
+        "place_name": place,
+        "date": "1944-06-06",
+        "DateID": "01M6W8ZCHP9A3NYBQSXBHDN9GA",
+    }
 
 
 def _disk_index(weather_dir):
@@ -22,7 +26,7 @@ def _disk_index(weather_dir):
 
 def _create(weather_dir, index, place):
     return wc._find_or_create_weather(
-        _mention(place), weather_dir, index, weather_dir / "no_places", False, {}
+        _mention(place), weather_dir, index, weather_dir / "no_places"
     )
 
 
@@ -74,7 +78,7 @@ def test_alias_key_pointing_at_an_existing_record_is_persisted(tmp_path, monkeyp
     # the name key is in the index, the canonical key is not: the canonical key must be added
     index["other_name_key"] = f1.name
     again = wc._find_or_create_weather(
-        _mention("Omaha"), tmp_path, index, tmp_path / "p", False, {}
+        _mention("Omaha"), tmp_path, index, tmp_path / "p"
     )
     assert again == f1
     assert _disk_index(tmp_path)[legacy_key + "_canon"] == f1.name
@@ -160,22 +164,17 @@ def test_answers_400_404_never_count_toward_the_breaker(noaa, monkeypatch):
     assert nw.halted() is None and noaa["errors"] == []
 
 
-def test_enrich_run_makes_no_noaa_calls_after_the_breaker_opens(
-    noaa, tmp_path, monkeypatch
-):
-    wdir = tmp_path / "weather"
-    wdir.mkdir()
-    for i in range(8):
-        rec = {
-            "WeatherID": f"01W{i:023d}",
-            "date": "1944-12-15",
-            "location": {"place_name": f"P{i}", "latitude": 50.0 + i, "longitude": 6.1},
-            "source_type": "api_only",
-        }
-        (wdir / f"{rec['WeatherID']}.json").write_text(json.dumps(rec))
+def test_enrich_run_makes_no_noaa_calls_after_the_breaker_opens(noaa, tmp_path):
+    from src.enrichment import weather_observations as wo
 
-    assert nw.enrich_weather_with_noaa(wdir, token="tok") == 0
+    wanted = [
+        wo.Want(tmp_path / f"{i}.json", 50.0 + i, 6.1, "1944-12-15", None, frozenset())
+        for i in range(8)
+    ]
+    out: dict = {}
+    counts = wo.run_noaa(wanted, "tok", out)
+    assert out == {} and counts["ok"] == 0  # a failed provider records nothing
     assert nw.halted() == "consecutive_failures"
-    assert noaa["calls"] == nw.BREAKER_AFTER  # not 8 files x 3 calls
+    assert noaa["calls"] == nw.BREAKER_AFTER  # not 8 records x 3 calls
     assert len(noaa["errors"]) == 1
     assert noaa["errors"][0][0] == ("noaa", "halted")

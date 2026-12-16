@@ -366,24 +366,10 @@ class _RateLimiter:
 
 
 def _retry_after_seconds(headers: Any, default: int = 60) -> int:
-    """A 429's Retry-After in seconds: a number or an HTTP date (RFC 9110); ``default`` when it
-    is absent or unreadable (an HTTP date made ``int()`` raise and lose the 429 handling).
-    """
-    import email.utils
+    """A 429's Retry-After in seconds (number or HTTP date); ``default`` when absent/unreadable."""
+    from src.utils.retry_after import retry_after_seconds
 
-    value = str((headers or {}).get("Retry-After") or "").strip()
-    if value.isdigit():
-        return int(value)
-    try:
-        when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        return default
-    import datetime as _dt
-
-    if when.tzinfo is None:  # "-0000" parses naive: it means UTC (RFC 5322)
-        when = when.replace(tzinfo=_dt.timezone.utc)
-    now = _dt.datetime.now(_dt.timezone.utc)
-    return max(0, int((when - now).total_seconds()))
+    return int(retry_after_seconds(headers, default))  # type: ignore[arg-type]
 
 
 def _parse_cached_json(raw: Any) -> Any:

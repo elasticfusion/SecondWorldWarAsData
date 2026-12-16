@@ -1,6 +1,6 @@
 """Strict output schema for dates files (output/dates/*.json)."""
 
-from src.schemas._common import event_mentions_field
+from src.schemas._common import WEATHER_MENTIONS_FIELD, event_mentions_field
 from src.schemas import (
     MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
@@ -22,6 +22,8 @@ DATES_OUTPUT_SCHEMA = {
         **METADATA_PROPERTIES,
         # Maps whose vision-read features show this record (D23; unioned by MapID + MapFeatureID).
         "map_mentions": MAP_MENTIONS_FIELD,
+        # 2.x: the weather records that mention this (derived: weather_repairs.link_weather)
+        "weather_mentions": WEATHER_MENTIONS_FIELD,
         **QUALITY_FLAGS_PROPERTY,
         "DateID": ulid_field(),
         "date_start": {"type": "string"},

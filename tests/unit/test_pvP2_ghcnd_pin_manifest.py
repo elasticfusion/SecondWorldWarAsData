@@ -91,24 +91,31 @@ def test_pinned_copy_verifies_ok_and_detects_tamper(aws, monkeypatch):
     assert errors and errors[0][0][1] == "pin_mismatch"
 
 
-def test_legacy_manifest_accepted_with_one_counted_warning(aws, monkeypatch):
-    key = g.year_key(VERSION, 1944)
-    aws.put_object(Bucket=DST, Key=key, Body=CSV)
-    aws.put_object(
-        Bucket=DST,
-        Key=f"{g.PIN_PREFIX}/{VERSION}/ghcnd-stations.txt",
-        Body=STATIONS,
+LEGACY_VERSION = "3.35-upd-2026121500"  # on/before g.LEGACY_PIN_CUTOFF
+
+
+def _put_legacy_pin(s3, version):
+    """A pin made before checksums existed: its MANIFEST entry has no ``checksum_sha256``."""
+    key = g.year_key(version, 1944)
+    s3.put_object(Bucket=DST, Key=key, Body=CSV)
+    s3.put_object(
+        Bucket=DST, Key=f"{g.PIN_PREFIX}/{version}/ghcnd-stations.txt", Body=STATIONS
     )
-    aws.put_object(
+    s3.put_object(
         Bucket=DST,
-        Key=f"{g.PIN_PREFIX}/{VERSION}/MANIFEST.json",
+        Key=f"{g.PIN_PREFIX}/{version}/MANIFEST.json",
         Body=json.dumps({"objects": [{"key": key, "bytes": len(CSV)}]}).encode(),
     )
-    aws.put_object(
+    s3.put_object(
         Bucket=DST,
         Key=f"{g.PIN_PREFIX}/CURRENT.json",
-        Body=json.dumps({"version": VERSION, "years": [1944]}).encode(),
+        Body=json.dumps({"version": version, "years": [1944]}).encode(),
     )
+
+
+def test_legacy_manifest_accepted_with_one_counted_warning(aws, monkeypatch):
+    _put_legacy_pin(aws, LEGACY_VERSION)
+    monkeypatch.setattr(g, "allow_unverified_pin", lambda: True)
     calls = []
     monkeypatch.setattr(
         g, "observe_warn_counted", lambda *a, **k: calls.append(k["key"])
@@ -117,12 +124,41 @@ def test_legacy_manifest_accepted_with_one_counted_warning(aws, monkeypatch):
     p.year_rows(1944, {"19440101"})
     p.year_rows(1944, {"19440101"})
     assert p.stations
-    assert calls == [(VERSION,)]  # one warning per pinned copy, not per file
+    assert calls == [(LEGACY_VERSION,)]  # one warning per pinned copy, not per file
+
+
+def test_unverified_pin_refused_without_opt_in(aws, monkeypatch):
+    _put_legacy_pin(aws, LEGACY_VERSION)
+    monkeypatch.setattr(g, "allow_unverified_pin", lambda: False)
+    errors = []
+    monkeypatch.setattr(g, "observe_error", lambda *a, **k: errors.append(a[1]))
+    p = g.PinnedCopy.load(aws, DST)
+    with pytest.raises(g.PinVerifyError):
+        p.year_rows(1944, {"19440101"})
+    assert errors == ["pin_unverified_refused"]
+
+
+def test_unverified_pin_newer_than_cutoff_refused_even_with_opt_in(aws, monkeypatch):
+    _put_legacy_pin(aws, "3.36-upd-2027010100")
+    monkeypatch.setattr(g, "allow_unverified_pin", lambda: True)
+    errors = []
+    monkeypatch.setattr(g, "observe_error", lambda *a, **k: errors.append(a[1]))
+    p = g.PinnedCopy.load(aws, DST)
+    with pytest.raises(g.PinVerifyError):
+        p.year_rows(1944, {"19440101"})
+    assert errors == ["pin_unverified_refused"]
+
+
+def test_repin_of_existing_version_refused_without_force(aws, caplog):
+    assert _run(aws, "--apply", "--years", "1942-1944") == 0
+    caplog.clear()
+    assert _run(aws, "--apply", "--years", "1940-1945") == 4
+    assert "already pinned" in caplog.text
 
 
 def test_repin_with_fewer_years_refused_without_force(aws):
     assert _run(aws, "--apply", "--years", "1942-1944") == 0
-    assert _run(aws, "--apply", "--years", "1944") == 3
+    # same version again: --force is what lets the narrowing re-pin through
     cur = json.loads(
         aws.get_object(Bucket=DST, Key=f"{pin.PIN_PREFIX}/CURRENT.json")["Body"].read()
     )
@@ -132,7 +168,17 @@ def test_repin_with_fewer_years_refused_without_force(aws):
         aws.get_object(Bucket=DST, Key=f"{pin.PIN_PREFIX}/CURRENT.json")["Body"].read()
     )
     assert cur["years"] == [1944]
-    assert _run(aws, "--apply", "--years", "1940-1945") == 0  # superset: fine
+    assert _run(aws, "--apply", "--years", "1940-1945", "--force") == 0  # superset
+
+
+def test_narrowing_guard_blocks_apply_without_force(aws):
+    import argparse
+
+    assert _run(aws, "--apply", "--years", "1942-1944") == 0
+    ns = argparse.Namespace(apply=True, force=False, years="1944")
+    assert pin._blocked_by_narrowing(aws, DST, [1944], ns) is True
+    ns.force = True
+    assert pin._blocked_by_narrowing(aws, DST, [1944], ns) is False
 
 
 def test_narrowing_helper():

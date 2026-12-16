@@ -805,13 +805,45 @@ def web_gaps(rec: Dict[str, Any]) -> List[Gap]:
     return gaps
 
 
+def _observation_gaps(rec: Dict[str, Any]) -> List[Gap]:
+    """P3-N1 for ``observations[]`` (every provider's answer): each item names its provider, date,
+    fetch time and query; an ``ok`` one also its dataset and url, a station answer its station id
+    and a pinned GHCN-Daily one its version."""
+    gaps: List[Gap] = []
+    for item in rec.get("observations") or []:
+        if not isinstance(item, dict):
+            continue
+        need = ["provider", "date", "fetched_at", "query"]
+        if item.get("status") == "ok":
+            need += ["dataset", "url"]
+            if item.get("provider") in ("ghcnd_pinned", "noaa_cdo"):
+                need += ["station"]
+            if item.get("provider") == "ghcnd_pinned":
+                need += ["version"]
+        missing = _missing(item, need)
+        if missing:
+            gaps.append(
+                Gap(
+                    HARD,
+                    "P3-N1",
+                    f"observation from {item.get('provider')} without "
+                    + ", ".join(missing),
+                    "re-run Phase 3 weather (every provider's answer is stored with its "
+                    "dataset, version, url, station and query)",
+                    {"missing": missing, "provider": item.get("provider")},
+                )
+            )
+    return gaps
+
+
 def noaa_gaps(rec: Dict[str, Any]) -> List[Gap]:
-    """P3-N1: ``noaa_observed`` names its station, source and URL; the pinned GHCN-Daily copy
+    """P3-N1: ``observations[]`` items and the earlier ``noaa_observed`` name their station, source and URL; the pinned GHCN-Daily copy
     also its dataset version and pinned key (``ghcnd.observed``). The live CDO API (``noaa_cdo``)
     has no dataset version to pin: warn, the pinned copy replaces it."""
+    gaps = _observation_gaps(rec)
     obs = rec.get("noaa_observed")
     if not isinstance(obs, dict) or not obs:
-        return []
+        return gaps
     need = ["station_id", "source", "source_url"]
     if obs.get("source") == GHCND_SOURCE:
         need += ["ghcnd_version", "pinned_key"]

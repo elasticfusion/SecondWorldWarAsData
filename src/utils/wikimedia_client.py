@@ -54,6 +54,8 @@ from urllib.parse import urlparse
 import requests
 
 from src.utils.grok_models import ServiceUnreachable
+from src.utils.min_interval import MinIntervalLimiter
+from src.utils.retry_after import retry_after_seconds
 from src.utils.search_cache import TRANSIENT
 
 logger = logging.getLogger(__name__)
@@ -148,35 +150,24 @@ _episode = (
 _had_transient = False
 _deferred: Set[Tuple[str, str]] = set()
 _lock = threading.Lock()
-_next_slot: Dict[str, float] = (
-    {}
-)  # host -> time.monotonic() of its next allowed request
+_pacers: Dict[str, MinIntervalLimiter] = {}  # host -> its request slots
 
 
 def _pace(host: str) -> None:
     """Wait for ``host``'s next request slot: requests to one host go at most one per
-    ``_min_interval()`` seconds, whatever the number of threads (each reserves its slot under the
-    lock, then sleeps outside it)."""
+    ``_min_interval()`` seconds, whatever the number of threads."""
     interval = _min_interval()
     if interval <= 0:
         return
     with _lock:
-        now = time.monotonic()
-        slot = max(now, _next_slot.get(host, 0.0))
-        _next_slot[host] = slot + interval
-    if slot > now:
-        time.sleep(slot - now)
+        pacer = _pacers.setdefault(host, MinIntervalLimiter(interval))
+    pacer.min_interval = interval
+    pacer.wait()
 
 
 def _retry_after_seconds(response: requests.Response) -> Optional[int]:
-    """``Retry-After`` in whole seconds, or None when absent/unparseable (HTTP-date form)."""
-    raw = (getattr(response, "headers", None) or {}).get("retry-after")
-    if raw is None:
-        return None
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return None
+    """``Retry-After`` in whole seconds (a number or an HTTP date), or None when absent/unreadable."""
+    return retry_after_seconds(getattr(response, "headers", None))
 
 
 def _transient(provider: str, subject: str, reason: str, **fields: Any) -> object:
