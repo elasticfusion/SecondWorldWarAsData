@@ -1434,13 +1434,15 @@ def _create_new_person(
     counted it), so ``_enrich_person_phase2`` is a no-op and only the serial save
     + index update run here.
     """
-    filename = _name_to_filename(name, person_id)
-    person_file = people_dir / filename
     _add_list_awards(person)  # before enrichment: its award-citation lookup sees them
     _enrich_person_phase2(person, grok_client, prefetched=prefetched)
     normalize_bio_text_fields(
         person
     )  # a list answered for a free-text field: kept as text
+    # the file is named by the full name when the enrichment found it (a stored file is never
+    # renamed); the index key stays the name the book uses
+    filename = _name_to_filename(person.get("full_name") or name, person_id)
+    person_file = people_dir / filename
     if not _save_person_file(person_file, person):
         return False
     index[name_key] = filename

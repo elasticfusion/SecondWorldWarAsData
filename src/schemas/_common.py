@@ -89,6 +89,27 @@ MENTION_LANGUAGE: Dict[str, Any] = {
 }
 
 
+# how a title was matched to a person (people 2.38): shared by the record and its mentions
+IDENTIFIED_BY = {
+    "type": ["object", "null"],
+    "additionalProperties": False,
+    "properties": {
+        "basis": make_nullable("string"),
+        "quote": make_nullable("string"),
+        # what the quote shows of the holder: the title only, the surname only, or both
+        "quote_shows": enum_field(
+            ["title", "surname_only", "title_and_surname"], nullable=True
+        ),
+        "request_id": make_nullable("string"),
+        "candidate_name": make_nullable("string"),
+        "title": make_nullable("string"),
+        "side": make_nullable("string"),
+        "date": make_nullable("string"),
+        "PersonID": ulid_field(nullable=True),
+        "resolved_at": make_nullable("string"),
+    },
+}
+
 # The people mention (shared name kept for existing importers). It links a date through ``DateID``
 # (an entity id; no mention carries an id of its own, owner D38).
 EVENT_MENTIONS_SCHEMA = event_mentions_field(
@@ -108,6 +129,10 @@ EVENT_MENTIONS_SCHEMA = event_mentions_field(
         "position_at_event": make_nullable("string"),
         "life_event": make_nullable("string"),
         **MENTION_LANGUAGE,  # people 2.37
+        # people 2.38: the words a title was written as here ("Supreme Commander") and how its
+        # holder was found (a mention of a named person that stood for a title)
+        "title": make_nullable("string"),
+        "identified_by": IDENTIFIED_BY,
     },
 )
 

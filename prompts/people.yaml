@@ -115,6 +115,7 @@ rules:
     single merged record. Examples:
     - "Admirals Leahy and King" -> TWO people: name "Admiral Leahy" and name "Admiral King".
     - "Generals Bradley, Patton, and Hodges" -> THREE people, one per name, each rank "General".
+  - A TITLE used instead of a name IS a person ("the Supreme Commander", "the Third Army commander", "Commander-in-Chief West"). When the text or the sub-event's context shows who held the post, extract THAT person with position_at_event = the title as written (authors mean Eisenhower by "Supreme Commander" in an Allied context and Hitler in a German one). Do not guess when nothing shows it: an unnamed post is recorded as an unknown person by the pipeline.
   - Do NOT extract military units, divisions, corps, armies, or organizations as people
   - Entries beginning with numbers (1st, 2nd, 3rd), Roman numerals (I, II, III, IV, V, VI, VII), or number words (First, Second, Third) are military units and belong in people_groups, not people
   - "Examples to EXCLUDE: 1st Infantry Division, VII Corps, Third Army, II SS Panzer Corps"

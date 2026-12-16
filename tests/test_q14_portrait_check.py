@@ -362,6 +362,7 @@ def test_enrich_file_prepares_before_the_lock(monkeypatch, tmp_path):
         ew, "update_enriched", lambda *a, **k: order.append("write") or real(*a, **k)
     )
     monkeypatch.setattr(GW, "search_group_wikipedia", lambda n: dict(RESULT))
+    monkeypatch.setattr(GW, "_grokipedia_for_file", lambda path: False)  # its own tests
     monkeypatch.setattr(pc, "fetch_image", lambda url: order.append("fetch") or _png())
     monkeypatch.setattr(
         "src.enrichment._wikipedia_common.record_article_searched", lambda r: None

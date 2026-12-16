@@ -44,6 +44,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.35",
         "2.36",
         "2.37",
+        "2.38",
     ],
     "people": [
         "2.24",
@@ -60,6 +61,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.35",
         "2.36",
         "2.37",
+        "2.38",
     ],
     "people_groups": [
         "2.24",
@@ -75,6 +77,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.34",
         "2.35",
         "2.36",
+        "2.37",
     ],
     "equipment": [
         "2.24",

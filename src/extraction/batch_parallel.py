@@ -979,6 +979,21 @@ async def _ask_batch(  # pylint: disable=too-many-arguments,too-many-positional-
     return response
 
 
+async def _vet_answer(vet: Callable[..., None], response: Any, *args: Any) -> bool:
+    """Run the entity's own rules on the answer before any record is written (people_groups: a
+    place, a title or an operation is not a group; group_triage), in a worker thread (they read
+    and write files and may ask Grok) with this task's context. False when a request they made
+    was queued for the batch (nothing is written; the pass is repeated on the answer).
+    """
+    loop = asyncio.get_event_loop()
+    ctx = contextvars.copy_context()
+    try:
+        await loop.run_in_executor(None, lambda: ctx.run(vet, response, *args))
+    except BatchModeCollecting:
+        return False
+    return True
+
+
 async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     event_data: Dict[str, Any],
     grok_client: GrokClient,
@@ -999,6 +1014,7 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
     enrich_record: Optional[Callable[[Path], None]] = None,
     attribute_to: Optional[Dict[str, Any]] = None,
     ask_only: bool = False,
+    vet: Optional[Callable[..., None]] = None,
 ) -> Dict[str, Any]:
     """Generic batch extraction with cross-referencing.
 
@@ -1054,6 +1070,11 @@ async def _batch_extract(  # pylint: disable=too-many-arguments,too-many-positio
     response = _attributed(
         response, response_key, inner_key, sub_events, attribute_to, entity_type
     )
+
+    if vet is not None and not await _vet_answer(
+        vet, response, output_root, meta, event_id, event_name, se_by_id
+    ):
+        return empty  # a request the vet queued (batch mode): the pass is repeated on its answer
 
     # Process response
     entity_dir = output_root / entity_type
@@ -1951,6 +1972,21 @@ _GEO_TYPES = "|".join(GEOGRAPHY_TYPES)
 # quote rule (quote_match.QUOTE_RULE, imported above) for every extractor's prompt.
 # Shapes the groups answer (the model reads every echelon as in scope); make_record does not store
 # it - mapping it to military_hierarchy would trip enrich_groups' echelon contradiction check.
+_GROUP_RULES = (
+    "RULES: (1) A TITLE is a PERSON, not a unit ('the Supreme Commander', 'Commander-in-Chief, "
+    "AEAF', 'the Third Army commander', 'Chief of the Imperial General Staff'): still list it, "
+    "with the title as written as the name and no invented echelon; the pipeline turns it into "
+    "a person and finds the holder. (2) A PLACE is not a unit (a strong point, bunker, fort, "
+    "casemate, 'WN 62'): list it by its name as written; the pipeline files it with the places "
+    "and names the unit that held it. (3) An OPERATION is not a unit (OVERLORD, NEPTUNE, "
+    "BOLERO, COBRA): list it by its code name; the pipeline flags it for the operation entity. "
+    "(4) A force named after its commander ('Colonel Millett's force') IS a unit: give the name "
+    "as written. (5) For a company, battery, platoon or battalion whose parent the text names "
+    "or makes clear, give 'parent' (the next unit up: battalion, regiment or division) and "
+    "'parent_quote' (the exact words that show it); do not guess a parent the text does not "
+    "show. (6) A name is a name, never a chart row ('Coast Artillery . . . .'): quote a "
+    "sentence of the narrative. "
+)
 _UNIT_TYPES = (
     "army_group|army|corps|division|brigade|regiment|battalion|company|group|task_force|"
     "fleet|squadron|wing|headquarters|other"
@@ -2304,6 +2340,45 @@ def _places_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
     )
 
 
+def _vet_groups(grok_client: GrokClient) -> Callable[..., None]:
+    """The people_groups ``vet``: ``group_triage.vet_groups`` on the answer (hyphens, chart
+    fragments, operations, places, titles, commander forces, parents)."""
+
+    def vet(response, output_root, meta, event_id, event_name, se_by_id) -> None:
+        from src.extraction import group_names as gn
+        from src.extraction import group_triage as gt
+
+        text = " ".join(gt.sub_event_text(se) for se in se_by_id.values())
+        ctx = gt.Ctx(
+            Path(output_root), meta or {}, str(event_id), str(event_name), se_by_id,
+            grok_client=grok_client, vocab=gn.text_vocab(text),
+        )  # fmt: skip
+        gt.vet_groups(response, "groups", "groups", ctx)
+
+    return vet
+
+
+# the fields of a group record an answer may give besides its name (group_triage sets the others)
+_GROUP_ANSWER_EXTRAS = (
+    "organization_lifecycle",
+    "commander",
+    "parent_organization",
+    "parent_group",
+    "triage_flags",
+)
+
+
+def _make_group_record(obj: dict) -> dict:
+    rec = {
+        "name": obj.get("group_name") or obj.get("name"),
+        "group_name": obj.get("group_name") or obj.get("name"),
+        "group_type": "military_unit",
+        "nationality": obj.get("country"),
+    }
+    rec.update({k: obj[k] for k in _GROUP_ANSWER_EXTRAS if obj.get(k)})
+    return rec
+
+
 def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
     return dict(
         entity_type="people_groups",
@@ -2315,11 +2390,14 @@ def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
             "British, Canadian, French, German, ...), even if named only once. Give each unit's "
             "full designation as the passage makes it clear (a '2d Battalion' of the 16th "
             "Infantry is '2d Battalion, 16th Infantry'). Individual ships are equipment, not "
-            "units: leave them out. Return JSON:\n"
+            "units: leave them out. " + _GROUP_RULES + "Return JSON:\n"
             f'{{"groups": [{{"sub_event_id": "ID", "groups": [{{"name": "Unit Name", "type": '
             f'"{_UNIT_TYPES}", "country": "ISO 3166-1 alpha-3 (USA, GBR, CAN, FRA, DEU, ...) or '
             'null", "context": '
-            '"role in this sub-event", "original_text": "exact quote mentioning unit"}]}]}'
+            '"role in this sub-event", "original_text": "exact quote mentioning unit", '
+            '"parent": "the battalion/regiment/division this unit belongs to, from the text, or '
+            'null", "parent_quote": "the exact words of the text that name that parent, or '
+            'null"}]}]}'
             "\n\nSub-events:"
         ),
         response_key="groups",
@@ -2327,15 +2405,11 @@ def _people_groups_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
         make_key=lambda obj: normalize_name(
             obj.get("group_name") or obj.get("name") or ""
         ),
-        make_record=lambda obj: {
-            "name": obj.get("group_name") or obj.get("name"),
-            "group_name": obj.get("group_name") or obj.get("name"),
-            "group_type": "military_unit",
-            "nationality": obj.get("country"),
-        },
+        make_record=_make_group_record,
         id_field="GroupID",
         sub_event_key="peoplegroups",
         enrich_record=_group_enricher(grok_client),
+        vet=_vet_groups(grok_client),
     )
 
 
@@ -2362,6 +2436,12 @@ def _people_spec(what: str, grok_client: GrokClient) -> Dict[str, Any]:
             "Patton'), extract each as a SEPARATE person with the singular rank.\n"
             "DO NOT extract staff sections, units, or organizations as people "
             "(e.g. 'VIII Corps G-3', 'Third Army G-3', 'V Corps', '1st Division HQ').\n"
+            "A TITLE used instead of a name IS a person ('the Supreme Commander', 'the Third "
+            "Army commander', 'Commander-in-Chief West'): when the text or the sub-event's "
+            "context shows who held the post, extract THAT person (authors mean Eisenhower by "
+            "'Supreme Commander' in an Allied context, Hitler in a German one) with "
+            "position_at_event = the title as written; do not guess when nothing shows it (an "
+            "unnamed post is recorded as an unknown person by the pipeline).\n"
             "For each person extract:\n"
             "- name: Full name WITHOUT rank/title (e.g. 'George C. Marshall' not 'Gen. George C. Marshall')\n"
             "- rank: Military rank at time of mention\n"

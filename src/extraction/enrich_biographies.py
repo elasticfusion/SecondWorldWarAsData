@@ -1824,6 +1824,15 @@ def _finish_enrichment(
     from src.utils.wikimedia_client import PEOPLE, lookup_was_transient
 
     person_data["biographical_profile"] = bio_profile
+    if bs.apply_full_name(
+        person_data
+    ):  # the page's own title; ``name`` stays the book's
+        observe_info(
+            "biographies",
+            "full_name_set",
+            name=str(person_data.get("name"))[:60],
+            full_name=str(person_data.get("full_name"))[:80],
+        )
     # an outage this pass (a failed lookup, or one flagged by any other step) is not a miss
     flagged = lookup_was_transient(PEOPLE, person_data.get("name", ""), None)
     status, stamped, asked = bs.stamp_status(person_data, bio_profile, added, flagged)

@@ -85,6 +85,34 @@ PLACES_OUTPUT_SCHEMA = {
         "place_name": make_nullable("string"),
         "identified_as": make_nullable("string"),
         "place_type": make_nullable("string"),
+        # 2.38 (owner 2026-12-16): a German-held fortified place that was filed as a group
+        # ("Colleville strong point") is a place (geography_type "fortification"); the unit that
+        # held it, when the text names one, with the words that say so. ``origin`` says the place
+        # was made from a group (the group's own words stay in this place's mentions).
+        "defended_by": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "GroupID": ulid_field(nullable=True),
+                    "group_name": make_nullable("string"),
+                    "basis": make_nullable("string"),
+                    "original_text": make_nullable("string"),
+                },
+            },
+        },
+        "origin": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": {
+                "entity": enum_field(["people_groups"]),
+                "GroupID": ulid_field(nullable=True),
+                "group_name": make_nullable("string"),
+                "basis": make_nullable("string"),
+                "created_at": make_nullable("string"),
+            },
+        },
         "source": make_nullable("string"),
         # Phase-2 Grokipedia descriptive lookup (grokipedia_url set in extraction;
         # grokipedia_checked_at stamped even on a miss so it is not re-fetched).

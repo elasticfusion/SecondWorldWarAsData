@@ -90,13 +90,25 @@ def _entity_pages(data: dict, title: str):
     """The answer's real pages: not the missing page ("-1") and not a disambiguation page ("X
     may refer to ..." lists other articles: never an entity's own article, though its extract can
     pass a keyword / WWII check, so a genuine miss for this title)."""
-    for page_id, page_data in (data.get("query") or {}).get("pages", {}).items():
+    query = data.get("query") or {}
+    for page_id, page_data in query.get("pages", {}).items():
         if page_id == "-1":
             continue
         if is_disambiguation(page_data):
             logger.debug("wikipedia disambiguation page skipped title=%s", title[:80])
             continue
-        yield page_data
+        sources = redirect_sources(query, page_data.get("title"))
+        yield {**page_data, "redirected_from": sources} if sources else page_data
+
+
+def redirect_sources(query: dict, target: Any) -> list:
+    """The titles Wikipedia redirected to ``target`` (``query.redirects[].from``): what was asked
+    for, when the page answering it has another title."""
+    return [
+        r["from"]
+        for r in query.get("redirects") or []
+        if isinstance(r, dict) and r.get("to") == target and r.get("from")
+    ]
 
 
 def _first_accepted(data: dict, subject: str, title: str, accept_page) -> Any:
@@ -218,6 +230,8 @@ def page_result(
         "license": license_info or "unknown",  # "unknown" only without an image
         "retrieved": utc_today_iso(),
     }
+    if page_data.get("redirected_from"):
+        out["redirected_from"] = list(page_data["redirected_from"])
     if image_pending:
         out[IMAGE_PENDING] = True
     return out

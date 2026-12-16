@@ -103,3 +103,4 @@ outputs/
 /.grype/
 /.sbom/
 /.bandit/
+.coverage.*

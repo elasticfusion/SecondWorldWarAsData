@@ -152,3 +152,5 @@ src/utils/observe.py	with open(path, "x", encoding="utf-8") as f:  # first write
 src/utils/phase3_summary.py	f.write(json.dumps(body))	the phase progress sidecar (current step and counts for the wrapper heartbeat, /tmp, tmp+replace; not an entity record)
 src/utils/phase3_summary.py	os.replace(	the phase progress sidecar (current step and counts for the wrapper heartbeat, /tmp, tmp+replace; not an entity record)
 src/utils/phase3_summary.py	with os.fdopen(fd, "w", encoding="utf-8") as f:	the phase progress sidecar (current step and counts for the wrapper heartbeat, /tmp, tmp+replace; not an entity record)
+src/extraction/group_triage.py	with path.open("a", encoding="utf-8") as fh:	append-only review queue of operations not filed as groups (output/review/operations.jsonl; not an entity record)
+src/extraction/group_triage.py	fh.write(json.dumps(entry, ensure_ascii=False) + "\n")	append-only review queue of operations not filed as groups (output/review/operations.jsonl; not an entity record)
