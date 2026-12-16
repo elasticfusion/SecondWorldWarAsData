@@ -387,6 +387,14 @@ BIBLIOGRAPHY_OUTPUT_SCHEMA = {
                     "SourceSectionID": ulid_field(nullable=True),
                     # 2.39: deterministic_ids.book_id(book): the citing book's identity
                     "BookID": ulid_field(),
+                    # 2.43: the footnote the mention was made from = the Sub-eventID of its
+                    # sub-event in <chapter>-notes-event.json (deterministic_ids.footnote_id), and
+                    # which of the footnote's citations it is when it holds several ("a", "b")
+                    "NoteSubEventID": ulid_field(nullable=True),
+                    "piece": {"type": ["string", "null"], "maxLength": 4},
+                    # 2.43: an "Ibid." after a note of SEVERAL works is attached to the first
+                    # work only (it does not say which): the mention says so
+                    "ibid_ambiguous": {"type": ["boolean", "null"]},
                     "book": make_nullable("string"),
                     "chapter": make_nullable("string"),
                     "reference_type": make_nullable("string"),

@@ -7385,3 +7385,23 @@ Cases, and the OBSERV line each comes from:
   Ontario, Calvados). Show only those still missing after auto-creation.
 - **Refused write** (`places.parent_link_refused`): the schema guard rejected the record. Show the
   place and the guard's reason.
+
+## Narrative notes: one record per footnote (2026-12-16, branch fix/narrative-notes)
+
+DONE in code (not yet run against Grok): one notes-event sub-event and one `narrative_notes` pointer per
+footnote (`src/extraction/footnote_notes`), bibliography mentions carry the footnote number, `piece` and
+`NoteSubEventID`, "Ibid." attaches to the previous footnote's records, Phase 3 relocation confirms the
+note instead of writing a prose copy, notes-events go through the core and optional entity extractors
+(`phase2_extract._extract_notes_entities`). Schemas: events 2.29, bibliography 2.43, narrative_notes 2.27.
+OPEN:
+- [ ] Run the Grok re-run for a book and check the notes sub-events have entities
+  (`people` / `peoplegroups` / `places` / `dates` lists) and that every one links to its footnote.
+- [ ] Bibliography mentions made by an old Grok answer that could not be located to a note (title not in
+  the note, several candidate notes) still carry no footnote number; `supplemental.notes_located` counts them
+  (`unlocated`). `_holding_identifier` fixes the "MS # T-101" shape only (a document identifier like T-101).
+  Alert and review the rest after the re-run.
+- [ ] `footnote_notes.bib_note_index` reads every `bib_*.json` of the bibliography directory once per
+  chapter. Fine for one book's files; if a Phase 2 task ever holds the whole corpus's records, build the
+  index once per run.
+- [ ] A relocation of a `not_citation` record whose mention names no footnote is refused and alerted
+  (`bibliography.relocate_note_unconfirmed`); decide whether such records should go to the review queue.

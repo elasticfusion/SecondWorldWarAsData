@@ -265,56 +265,12 @@ def test_openserp_verify_budget_caps_grok_calls():
     assert calls["n"] <= 5, f"verify budget exceeded: {calls['n']} calls"
 
 
-def test_not_citation_relocates_to_narrative_notes(tmp_path, monkeypatch):
-    """A not_citation record (narrative footnote) is moved out of output/bibliography/ into
-    output/narrative_notes/ — bib file removed, note written with text + provenance."""
-    import json
-
-    from src.enrichment import bibliography_resolver as _br
-
-    monkeypatch.setattr(
-        _br, "data_bucket", lambda: ""
-    )  # local mode: never reach real S3
-    bib = tmp_path / "output" / "bibliography"
-    bib.mkdir(parents=True)
-    f = bib / "bib_deadbeef00000000.json"
-    f.write_text(
-        json.dumps(
-            {
-                "BibliographyID": "01JD0000000000000000000NTE",
-                "title": "Unknown",
-                "alt_title": "An American heavy tank did not reach the theater until 1945",
-                "search_status": "not_citation",
-                "mentions": [
-                    {
-                        "MentionID": "01M",
-                        "book": "RoerDams",
-                        "chapter": "chapter2a",
-                        "reference_type": "footnote",
-                        "reference_number": "21",
-                        "verbatim_reference": "An American heavy tank did not reach the theater until 1945.",
-                        "source_url": "https://www.ibiblio.org/hyperwar/USA/USA-E-Siegfried/USA-E-Siegfried-2.html#fn21",
-                    }
-                ],
-            }
-        )
-    )
-    br._relocate_narrative_note(f, json.loads(f.read_text()))
-    assert not f.exists()  # removed from bibliography
-    out = tmp_path / "output" / "narrative_notes" / "bib_deadbeef00000000.json"
-    assert out.exists()
-    note = json.loads(out.read_text())
-    assert note["text"].startswith("An American heavy tank")
-    assert note["book"] == "RoerDams" and note["reference_number"] == "21"
-    assert "ibiblio.org" in note["source_url"]
-    assert note["origin"] == "footnote_narrative"
-
-
 def test_relocate_narrative_moves_s3_object_to_archive(tmp_path, monkeypatch):
     """Relocation MOVES the stale S3 bibliography object to a recoverable relocated/ archive path
     (copy-then-delete), not a bare delete — so a mis-relocation can be reconstructed within the
     60-day lifecycle window.
     """
+    monkeypatch.setattr(br, "_confirm_footnotes", lambda f, d: True)
     import json
     from unittest.mock import MagicMock
 
@@ -343,9 +299,9 @@ def test_relocate_narrative_moves_s3_object_to_archive(tmp_path, monkeypatch):
     monkeypatch.setattr(boto3, "client", lambda *a, **k: s3)
     br._relocate_narrative_note(f, json.loads(f.read_text()))
     assert not f.exists()
-    assert (
-        tmp_path / "output" / "narrative_notes" / "bib_cafebabe00000000.json"
-    ).exists()
+    assert not (
+        tmp_path / "output" / "narrative_notes"
+    ).exists()  # no second prose record
     # MOVE: copy to relocated/ first, then delete the output/ source.
     s3.copy_object.assert_called_once_with(
         Bucket="test-bucket",
@@ -361,7 +317,7 @@ def test_relocate_narrative_moves_s3_object_to_archive(tmp_path, monkeypatch):
 
 
 def test_relocate_narrative_aborts_if_note_write_unconfirmed(tmp_path, monkeypatch):
-    """Verify-before-delete (HIGH#4): if the narrative_notes write cannot be confirmed, the
+    """Verify-before-delete (HIGH#4): if the footnote cannot be confirmed in its notes-event, the
     bibliography source must NOT be removed and no S3 move is attempted."""
     import json
     from unittest.mock import MagicMock
@@ -382,8 +338,8 @@ def test_relocate_narrative_aborts_if_note_write_unconfirmed(tmp_path, monkeypat
     import boto3
 
     monkeypatch.setattr(boto3, "client", lambda *a, **k: s3)
-    # Force the verify step to report failure.
-    monkeypatch.setattr(br, "_narrative_note_written", lambda out: False)
+    # the footnote cannot be confirmed in its notes-event
+    monkeypatch.setattr(br, "_confirm_footnotes", lambda f, d: False)
     br._relocate_narrative_note(f, json.loads(f.read_text()))
     assert f.exists()  # source preserved — never deleted on unconfirmed write
     s3.copy_object.assert_not_called()
@@ -393,6 +349,7 @@ def test_relocate_narrative_aborts_if_note_write_unconfirmed(tmp_path, monkeypat
 def test_relocate_narrative_cleans_sibling_shards(tmp_path, monkeypatch):
     """Relocation removes sibling per-writer shards (bib_<hash>__<writer>.json) locally and archives
     them in S3, so the additive full-corpus reconcile cannot resurrect the zombie."""
+    monkeypatch.setattr(br, "_confirm_footnotes", lambda f, d: True)
     import json
     from unittest.mock import MagicMock
 
@@ -434,6 +391,7 @@ def test_relocate_narrative_cleans_sibling_shards(tmp_path, monkeypatch):
 
 def test_relocate_narrative_noop_s3_without_bucket(tmp_path, monkeypatch):
     """No S3_BUCKET (local mode) -> relocation still works, no S3 call attempted."""
+    monkeypatch.setattr(br, "_confirm_footnotes", lambda f, d: True)
     import json
     from unittest.mock import MagicMock
 

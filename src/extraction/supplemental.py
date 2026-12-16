@@ -303,7 +303,42 @@ def _note_of(
     if len(asked) == 1:
         return asked[0]
     holding = _holding(_own_words(material), asked, notes)
+    if (
+        len(holding) != 1
+    ):  # the title is not in the note's words: its document identifier may be
+        holding = _holding_identifier(material, asked, notes)
     return holding.pop() if len(holding) == 1 else None
+
+
+# a document identifier: "T-101", "B-283", "116th", "S-3" (a letter prefix, hyphen, digits)
+_IDENTIFIER = re.compile(
+    r"\b[A-Za-z]{1,3}-\d{1,5}[A-Za-z]?\b|\b\d{1,4}(?:st|nd|rd|th)\b"
+)
+
+
+def _identifiers_of(text: Any) -> set:
+    """The document identifiers in a text, lower-cased ("MS # T-101" -> {"t-101"})."""
+    return {i.lower() for i in _IDENTIFIER.findall(str(text or ""))}
+
+
+def _holding_identifier(
+    material: Dict[str, Any], asked: List[Any], notes: Dict[Any, List[str]]
+) -> set:
+    """The asked notes whose text holds EVERY document identifier of the item's title / alt title
+    ("MS # T-101" is the note's "MSS # T-101"): the item's own words are not in the note, its
+    identifier is. Empty when the item names none."""
+    citation = material.get("citation")
+    citation = citation if isinstance(citation, dict) else {}
+    for name in (citation.get("title"), citation.get("alt_title")):
+        ids = _identifiers_of(name)
+        found = {
+            n
+            for n in asked
+            if ids and any(ids <= _identifiers_of(t) for t in notes.get(n, []))
+        }
+        if found:
+            return found
+    return set()
 
 
 def _own_words(material: Dict[str, Any]) -> List[str]:
@@ -386,10 +421,15 @@ def _put_locator(
     material: Dict[str, Any], note: Note, notes: List[Dict[str, Any]]
 ) -> None:
     """``reference_number``; ``reference_type`` the asked note's kind (for the "bibliography"
-    default); and ``verbatim_reference`` (``_verbatim``)."""
+    default); ``NoteSubEventID`` (the footnote's id); and ``verbatim_reference`` (``_verbatim``).
+    """
     material["reference_number"], kind = note
     if material.get("reference_type") in (None, "", "bibliography"):
         material["reference_type"] = kind
+    # the footnote's own sub-event in the notes-event: a mention made from it carries the id
+    note_id = next((x["_note_id"] for x in notes if x.get("_note_id")), "")
+    if note_id:
+        material["NoteSubEventID"] = note_id
     if not str(material.get("verbatim_reference") or "").strip():
         material["verbatim_reference"] = _verbatim(material, notes)
 
@@ -1380,121 +1420,21 @@ def _route_by_content_class(
     return factual_items, ambiguous_items, bib_count
 
 
-def _notes_event_id(
-    event_file: Path, source_meta: Dict[str, Any], chapter_stem: str
-) -> str:
-    """The notes-event's EventID: the chapter's book + chapter key (from its sibling parsed file,
-    as the chapter's own EventID), section "notes". Without the parsed file (alerted), the
-    event's own book and the file's chapter stem."""
-    from src.utils.deterministic_ids import chapter_key
-    from src.utils.deterministic_ids import event_id as _event_id
-    from src.utils.json_io import ALERT, read_json
+def _note_classes(all_supplemental: List[Dict[str, Any]]) -> Dict[str, set]:
+    """``{note number: {content_class of each item the model found in it}}`` - what decides a
+    footnote's ``kind`` (citation / prose / hybrid). An item that could not be located to a note
+    (``locate_notes``) says nothing about any note."""
+    from src.extraction.footnote_notes import note_key
 
-    parsed_file = event_file.with_name(
-        event_file.name.replace("-event.json", "-parsed.json")
-    )
-    parsed = read_json(
-        parsed_file,
-        default=None,
-        on_corrupt=ALERT,
-        scope="supplemental",
-        note=f"{parsed_file.name} cannot be read, so the notes event's id uses the chapter "
-        "file name; repair the parsed file and re-run the supplemental pass",
-    )
-    if isinstance(parsed, dict) and parsed.get("book"):
-        source_meta["book"] = parsed["book"]  # the notes event carries its book, too
-        return _event_id(parsed["book"], chapter_key(parsed), "notes")
-    # no parsed chapter: the task's book and the file's chapter number (the same key the parsed
-    # chapter would give: "chapter8full" -> "chapter8"); a missing book is alerted by event_id
-    from src.grok_client import current_book
-
-    book = source_meta.get("book") or current_book.get() or ""
-    source_meta["book"] = book
-    match = re.match(r"chapter\d+", chapter_stem)
-    return _event_id(book, match.group(0) if match else chapter_stem, "notes")
-
-
-def _write_notes_event(
-    event_file: Path,
-    factual_items: List[Dict[str, Any]],
-    endnote_urls: Optional[Dict[int, str]] = None,
-) -> Optional[Path]:
-    """Write factual content as a notes-event file alongside the source event."""
-    if not factual_items:
-        return None
-
-    # Read metadata from source event file
-    source_meta = {}
-    try:
-        with open(event_file, "r", encoding="utf-8") as f:
-            source_data = json.load(f)
-        source_event = source_data.get("Event", source_data)
-        source_meta = {
-            "book": source_event.get("book", ""),
-            "author": source_event.get("author", ""),
-            "series": source_event.get("series", ""),
-        }
-    except Exception as e:
-        logger.warning("Supplemental extraction step failed: %s", e)
-
-    urls = endnote_urls or {}
-    notes_file = event_file.with_name(
-        event_file.name.replace("-event.json", "-notes-event.json")
-    )
-
-    sub_events = []
-    # Deterministic notes-event id: the chapter's book + chapter key, section "notes" (it
-    # differs from the main chapter event). Central helper -> idempotent across re-runs.
-    from src.utils.deterministic_ids import sub_event_id as _sub_event_id
-
-    _chapter_stem = event_file.stem.replace("-event", "")
-    _notes_eid = _notes_event_id(event_file, source_meta, _chapter_stem)
-    for item_index, item in enumerate(factual_items):
-        ref_num = item.get("reference_number")
-        source_ref = {
-            "reference_type": item["reference_type"],
-            "reference_number": ref_num,
-            "source_EventID": item["source_EventID"],
-            "source_Sub-eventID": item["source_Sub-eventID"],
-            "BibliographyID": item.get("BibliographyID"),
-        }
-        # Add source URL if available
-        if ref_num and int(ref_num) in urls:
-            source_ref["source_url"] = urls[int(ref_num)]
-        # Stable sub-event id: parent + the item's own source reference + its ordinal (the ordinal
-        # guarantees intra-parent uniqueness when two items share ref_num + source sub-event).
-        _locator = f"ref:{ref_num}:{item.get('source_Sub-eventID', '')}:{item_index}"
-        sub_events.append(
-            {
-                "Sub-eventID": _sub_event_id(_notes_eid, name=_locator),
-                "Sub-event_summary": item["verbatim_reference"][:200],
-                "Sub-event_fulltext": {"paragraph_1": item["verbatim_reference"]},
-                "source_reference": source_ref,
-                "Endnote_References": [],
-                "Footnote_References": [],
-            }
-        )
-
-    event_data = {
-        "Event": {
-            "EventID": _notes_eid,
-            "Event_Name": f"Notes: {_chapter_stem}",
-            "book": source_meta.get("book", ""),
-            "author": source_meta.get("author", ""),
-            "series": source_meta.get("series", ""),
-            "Sub-events": sub_events,
-        }
-    }
-
-    from src.utils.file_lock import write_json_with_lock
-
-    if not write_json_with_lock(notes_file, event_data, entity="events"):
-        return (
-            None  # refused by the schema guard (alerted centrally): no file, no count
-        )
-
-    logger.info("Wrote %d factual items to %s", len(sub_events), notes_file.name)
-    return notes_file
+    classes: Dict[str, set] = {}
+    for sub_event_data in all_supplemental:
+        for material in sub_event_data.get("Supplemental_Material") or []:
+            number = note_key(material.get("reference_number"))
+            if number:
+                classes.setdefault(number, set()).add(
+                    str(material.get("content_class") or "ambiguous")
+                )
+    return classes
 
 
 def _append_to_review_queue(bib_dir: Path, items: List[Dict[str, Any]]) -> None:
@@ -1539,6 +1479,12 @@ def extract_supplemental(
         len(people_index),
         len(groups_index),
     )
+
+    # Every footnote gets its notes sub-event and pointer first (deterministic; no model needed):
+    # a chapter whose answers never come (nothing to ask, a batch still collecting) still has them.
+    from src.extraction.footnote_notes import write_chapter_notes
+
+    write_chapter_notes(event_file, output_root)
 
     # Load event data
     event_data = _load_event_data(event_file)
@@ -1639,9 +1585,11 @@ def extract_supplemental(
         all_supplemental, bib_dir, book, chapter, enrich
     )
 
-    # Write factual content as notes-event file (URL map from the parsed file's footnotes).
-    endnote_urls = _build_endnote_url_map(event_file)
-    notes_file = _write_notes_event(event_file, factual, endnote_urls)
+    # The notes-event (one sub-event per footnote, whatever the model said) and one pointer record
+    # per footnote, now that the answers are classified and their bibliography stored.
+    notes_file = write_chapter_notes(
+        event_file, output_root, _note_classes(all_supplemental)
+    )
 
     # Queue ambiguous items for human review
     _append_to_review_queue(bib_dir, ambiguous)
@@ -1748,20 +1696,3 @@ def _observe_supplemental_extract(
             )
     except Exception:  # noqa: BLE001 - observability must never break extraction
         pass
-
-
-def _build_endnote_url_map(event_file: Path) -> Dict:
-    """Build {footnote_number: url} from the event's sibling -parsed.json footnotes."""
-    endnote_urls: Dict = {}
-    try:
-        parsed_file = event_file.with_name(
-            event_file.name.replace("-event.json", "-parsed.json")
-        )
-        if parsed_file.exists():
-            parsed_data = json.loads(parsed_file.read_text(encoding="utf-8"))
-            for fn in parsed_data.get("footnotes", []):
-                if fn.get("number") and fn.get("url"):
-                    endnote_urls[fn["number"]] = fn["url"]
-    except Exception as e:
-        logger.warning("Supplemental extraction step failed: %s", e)
-    return endnote_urls

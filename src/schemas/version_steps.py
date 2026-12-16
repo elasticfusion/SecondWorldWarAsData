@@ -27,7 +27,7 @@ FIRST_VERSION = (
 # entity -> the versions it has had, oldest first; each consecutive pair is one FORWARD step unless
 # listed in _BREAKING. Taken from the git history of ENTITY_SCHEMA_VERSIONS (2026-11-25).
 _HISTORY: Dict[str, List[str]] = {
-    "events": ["2.24", "2.25", "2.26", "2.27", "2.28"],
+    "events": ["2.24", "2.25", "2.26", "2.27", "2.28", "2.29"],
     "dates": ["2.24", "2.25", "2.26", "2.27", "2.28"],
     "places": [
         "2.24",
@@ -122,6 +122,7 @@ _HISTORY: Dict[str, List[str]] = {
         "2.40",
         "2.41",
         "2.42",
+        "2.43",
     ],
     "images": [
         "2.24",
@@ -137,7 +138,7 @@ _HISTORY: Dict[str, List[str]] = {
     ],
     "source_section": ["2.24", "2.25", "2.26", "2.27"],
     "supplemental": ["2.24", "2.25", "2.26"],
-    "narrative_notes": ["2.24", "2.25", "2.26"],
+    "narrative_notes": ["2.24", "2.25", "2.26", "2.27"],
 }
 
 # (entity, from, to) of the steps that are NOT forward-compatible. None so far.

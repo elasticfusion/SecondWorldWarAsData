@@ -514,7 +514,7 @@ def _outstanding_optional_errors() -> dict:
 
 
 def _extract_optional_entities(
-    event_file, parsed_file, grok_client, paths, config, logger
+    event_file, parsed_file, grok_client, paths, config, logger, supplemental=True
 ):
     """Run optional entity extractors (weather, equipment, logistics, casualties, supplemental) for a single event file."""
     output_root = paths["output_root"]
@@ -523,7 +523,8 @@ def _extract_optional_entities(
     _extract_equipment(event_file, grok_client, output_root, config, logger)
     _extract_logistics(event_file, grok_client, output_root, config, logger)
     _extract_casualties(event_file, grok_client, output_root, config, logger)
-    _extract_supplemental(event_file, grok_client, output_root, config, logger)
+    if supplemental:
+        _extract_supplemental(event_file, grok_client, output_root, config, logger)
 
 
 def _extract_weather(event_file, parsed_file, grok_client, output_root, config, logger):
@@ -991,6 +992,193 @@ def _run_analysis(output_root, logger):
 # ---------------------------------------------------------------------------
 
 
+def _warn_unwritten_notes(parsed_files, config, skip_optional):
+    """One warning per run when footnotes exist but nothing writes their notes-event: the
+    supplemental pass (``supplemental_material.enabled``, run by the optional pass) does.
+    """
+    from src.extraction.footnote_notes import observe_unwritten_notes
+
+    enabled = config.get("supplemental_material", {}).get("enabled", False)
+    if enabled and not skip_optional:
+        return
+    observe_unwritten_notes(
+        parsed_files,
+        (
+            "supplemental_material is disabled"
+            if not enabled
+            else "the optional pass is skipped"
+        ),
+    )
+
+
+def _extract_notes_entities(
+    parsed_files,
+    grok_client,
+    output_root,
+    config,
+    paths,
+    max_parallel,
+    heartbeat,
+    logger,
+    optional=False,
+):
+    """Entity extraction over the chapters' ``-notes-event.json`` files (one sub-event per footnote).
+
+    Why a step of its own: the chapter loop (``process_chapters_parallel``) starts from each
+    ``-parsed.json`` and derives ONE event file from it (``<chapter>-event.json``). The notes-event
+    is written by the supplemental pass, which runs AFTER that loop (the optional-extractor pass),
+    and has no parsed file of its own, so no pass ever listed it: on USA-E-XChannel 445 notes
+    sub-events held no person, unit, place or date. This step lists the notes-events beside the
+    in-scope parsed files, so it works in the run that wrote them and in every later one (answers
+    are cached; a finished one is not asked again). The optional extractors (weather, equipment,
+    logistics, casualties) follow; the supplemental pass never runs on a notes-event.
+    Returns (processed, failed) notes-events."""
+    from src.extraction.batch_parallel import process_notes_events
+    from src.extraction.footnote_notes import notes_events_of
+
+    notes_files = notes_events_of(parsed_files)
+    if not notes_files:
+        return 0, 0
+    results = asyncio.run(
+        process_notes_events(
+            notes_files, grok_client, output_root, config, max_parallel, heartbeat
+        )
+    )
+    if optional:
+        for nf in notes_files:
+            current_book.set(nf.parent.name)
+            _extract_optional_entities(
+                nf, None, grok_client, paths, config, logger, supplemental=False
+            )
+    logger.info(
+        "Notes-event entities: %d processed, %d failed of %d",
+        results["processed"],
+        results["failed"],
+        len(notes_files),
+    )
+    return results["processed"], results["failed"]
+
+
+def _retry_empty_events(parsed_files, grok_client, logger):
+    """Retry the chapters whose event file is empty; returns (retried, failed). In retrieve-only
+    mode (``SKIP_RETRY``) only chapters with substantial content are retried (footnotes-only
+    sections legitimately have 0 sub-events)."""
+    if not os.environ.get("SKIP_RETRY"):
+        return _retry_missing_events(parsed_files, grok_client, logger)
+    substantial = []
+    for parsed_file in sorted(parsed_files):
+        event_file = parsed_file.parent / parsed_file.name.replace(
+            "-parsed.json", "-event.json"
+        )
+        if not _event_file_needs_retry(event_file):
+            continue
+        # Check if parsed file has enough content to warrant retry
+        try:
+            with open(parsed_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            paragraphs = data.get("paragraphs", [])
+            if len(paragraphs) >= 3:
+                substantial.append(parsed_file)
+            else:
+                logger.info(
+                    "  Skipping %s (only %d paragraphs — likely footnotes)",
+                    parsed_file.name,
+                    len(paragraphs),
+                )
+        except Exception:
+            substantial.append(parsed_file)
+    if not substantial:
+        logger.info("SKIP_RETRY: all empty event files are footnotes-only, skipping")
+        return 0, 0
+    logger.info("Retrying %d substantial empty event files", len(substantial))
+    return _retry_missing_events(substantial, grok_client, logger)
+
+
+def _primary_bibliography_pass(parsed_files, paths, logger):
+    """The PRIMARY deterministic bibliography pass, its materialize and its reconcile."""
+    from src.extraction.bibliography import extract_bibliography_deterministic
+
+    for pf in sorted(parsed_files):
+        try:
+            current_book.set(pf.parent.name)
+            extract_bibliography_deterministic(
+                pf,
+                paths["output_root"],
+                book=pf.parent.name,
+                chapter=pf.name.replace("-parsed.json", ""),
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(
+                "Deterministic bibliography pass failed for %s: %s", pf.name, e
+            )
+
+    # Durability: in AWS mode store_bibliography_entry writes to the Dynamo index
+    # only; mirror the records to local output/bibliography/*.json so the Phase-2 S3
+    # sync persists them to the DURABLE system of record (S3 is authoritative, Dynamo
+    # is a derived rebuildable index). This makes bibliography durable within Phase 2,
+    # NOT dependent on the later dedup-phase materialization (interrupted-run safe).
+    try:
+        from src.extraction.bibliography import materialize_bibliography_to_local
+
+        materialize_bibliography_to_local(paths["output_root"])
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("Bibliography S3-materialize failed: %s", e)
+
+    # Reconcile (Option B / Dynamo-deprecation): collapse any duplicate bibliography
+    # records that share a match key — transient cross-Fargate writes of the same
+    # citation AND legacy random-ULID files — into one canonical deterministic file,
+    # unioning mentions. S3-native, no Dynamo. Fail-safe.
+    try:
+        from src.extraction.bibliography import reconcile_bibliography_dir
+
+        reconcile_bibliography_dir(paths["output_root"] / "bibliography")
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("Bibliography reconcile failed: %s", e)
+
+
+def _run_optional_pass(parsed_files, grok_client, paths, config, logger):
+    """The optional entity extractors (weather, equipment, logistics, casualties, supplemental) over
+    every in-scope event file, a few at a time."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    # Scope to the SAME set the run was guarded for: derive each event file
+    # from the in-scope parsed_files, never a fresh whole-corpus rglob. This
+    # keeps --book / --expected-count honest for the optional extractors too
+    # (CFN security review: a scoped run must not touch other books here).
+    event_files = sorted(
+        {
+            pf.parent / pf.name.replace("-parsed.json", "-event.json")
+            for pf in parsed_files
+        }
+    )
+    event_files = [e for e in event_files if e.exists()]
+    max_workers = config.get("concurrency", {}).get("max_event_files", 3)
+
+    def _process_event(event_file):
+        current_book.set(event_file.parent.name)
+        parsed_file = event_file.parent / event_file.name.replace(
+            "-event.json", "-parsed.json"
+        )
+        if not parsed_file.exists():
+            parsed_file = None
+        _extract_optional_entities(
+            event_file, parsed_file, grok_client, paths, config, logger
+        )
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_process_event, ef) for ef in event_files]
+        corrupt = None
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except RecordCorrupt as e:
+                corrupt = corrupt or e  # finish the other events, then hold the book
+            except Exception as e:
+                logger.warning("Optional extraction failed: %s", e)
+        if corrupt is not None:
+            raise corrupt
+
+
 def _run_core_extraction(
     parsed_files,
     grok_client,
@@ -1019,43 +1207,7 @@ def _run_core_extraction(
     processed = results["processed"]
     failed = results["failed"]
 
-    if os.environ.get("SKIP_RETRY"):
-        # In retrieve-only mode: only retry chapters with substantial content
-        # (skip footnotes-only sections that legitimately have 0 sub-events)
-        substantial = []
-        for parsed_file in sorted(parsed_files):
-            event_file = parsed_file.parent / parsed_file.name.replace(
-                "-parsed.json", "-event.json"
-            )
-            if not _event_file_needs_retry(event_file):
-                continue
-            # Check if parsed file has enough content to warrant retry
-            try:
-                with open(parsed_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                paragraphs = data.get("paragraphs", [])
-                if len(paragraphs) >= 3:
-                    substantial.append(parsed_file)
-                else:
-                    logger.info(
-                        "  Skipping %s (only %d paragraphs — likely footnotes)",
-                        parsed_file.name,
-                        len(paragraphs),
-                    )
-            except Exception:
-                substantial.append(parsed_file)
-        if substantial:
-            logger.info("Retrying %d substantial empty event files", len(substantial))
-            retried, retry_failed = _retry_missing_events(
-                substantial, grok_client, logger
-            )
-        else:
-            logger.info(
-                "SKIP_RETRY: all empty event files are footnotes-only, skipping"
-            )
-            retried, retry_failed = 0, 0
-    else:
-        retried, retry_failed = _retry_missing_events(parsed_files, grok_client, logger)
+    retried, retry_failed = _retry_empty_events(parsed_files, grok_client, logger)
     processed += retried
     failed += retry_failed
 
@@ -1079,88 +1231,24 @@ def _run_core_extraction(
     # re-run. The LLM supplemental step (optional block below) is an enrichment overlay on
     # these records. Scoped to the in-run parsed_files (never a whole-corpus rglob).
     if config.get("supplemental_material", {}).get("enabled", False):
-        from src.extraction.bibliography import extract_bibliography_deterministic
-
-        for pf in sorted(parsed_files):
-            try:
-                current_book.set(pf.parent.name)
-                extract_bibliography_deterministic(
-                    pf,
-                    paths["output_root"],
-                    book=pf.parent.name,
-                    chapter=pf.name.replace("-parsed.json", ""),
-                )
-            except Exception as e:  # pylint: disable=broad-except
-                logger.warning(
-                    "Deterministic bibliography pass failed for %s: %s", pf.name, e
-                )
-
-        # Durability: in AWS mode store_bibliography_entry writes to the Dynamo index
-        # only; mirror the records to local output/bibliography/*.json so the Phase-2 S3
-        # sync persists them to the DURABLE system of record (S3 is authoritative, Dynamo
-        # is a derived rebuildable index). This makes bibliography durable within Phase 2,
-        # NOT dependent on the later dedup-phase materialization (interrupted-run safe).
-        try:
-            from src.extraction.bibliography import materialize_bibliography_to_local
-
-            materialize_bibliography_to_local(paths["output_root"])
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning("Bibliography S3-materialize failed: %s", e)
-
-        # Reconcile (Option B / Dynamo-deprecation): collapse any duplicate bibliography
-        # records that share a match key — transient cross-Fargate writes of the same
-        # citation AND legacy random-ULID files — into one canonical deterministic file,
-        # unioning mentions. S3-native, no Dynamo. Fail-safe.
-        try:
-            from src.extraction.bibliography import reconcile_bibliography_dir
-
-            reconcile_bibliography_dir(paths["output_root"] / "bibliography")
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning("Bibliography reconcile failed: %s", e)
+        _primary_bibliography_pass(parsed_files, paths, logger)
 
     if any_optional and not skip_optional:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        _run_optional_pass(parsed_files, grok_client, paths, config, logger)
 
-        # Scope to the SAME set the run was guarded for: derive each event file
-        # from the in-scope parsed_files, never a fresh whole-corpus rglob. This
-        # keeps --book / --expected-count honest for the optional extractors too
-        # (CFN security review: a scoped run must not touch other books here).
-        event_files = sorted(
-            {
-                pf.parent / pf.name.replace("-parsed.json", "-event.json")
-                for pf in parsed_files
-            }
-        )
-        event_files = [e for e in event_files if e.exists()]
-        max_workers = config.get("concurrency", {}).get("max_event_files", 3)
-
-        def _process_event(event_file):
-            current_book.set(event_file.parent.name)
-            parsed_file = event_file.parent / event_file.name.replace(
-                "-event.json", "-parsed.json"
-            )
-            if not parsed_file.exists():
-                parsed_file = None
-            _extract_optional_entities(
-                event_file, parsed_file, grok_client, paths, config, logger
-            )
-
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(_process_event, ef) for ef in event_files]
-            corrupt = None
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                except RecordCorrupt as e:
-                    corrupt = (
-                        corrupt or e
-                    )  # finish the other events, then hold the book
-                except Exception as e:
-                    logger.warning("Optional extraction failed: %s", e)
-            if corrupt is not None:
-                raise corrupt
-
-    return processed, failed
+    _warn_unwritten_notes(parsed_files, config, skip_optional)
+    notes_done, notes_failed = _extract_notes_entities(
+        parsed_files,
+        grok_client,
+        output_root,
+        config,
+        paths,
+        max_parallel,
+        heartbeat,
+        logger,
+        optional=any_optional and not skip_optional,
+    )
+    return processed + notes_done, failed + notes_failed
 
 
 def _run_batch_rounds(

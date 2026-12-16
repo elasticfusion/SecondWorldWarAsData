@@ -23,8 +23,8 @@ Extracts, classifies, and routes referenced materials (footnotes, endnotes, bibl
 Grok classifies each endnote/footnote with `content_class` (`_route_one_material`):
 
 - `citation` (legacy `document_reference`) — pure citation → `output/bibliography/` (deduplicated, one file per document), if `_has_document` finds a real title/author/publisher, an archive reference number, or a verbatim reference of at least 8 characters
-- `prose` (legacy `factual_content`) — historical narrative → `{chapter}-notes-event.json` in the event file's directory (`_write_notes_event`)
-- `hybrid` — both: the citation half goes to the bibliography and the prose half to the notes-event
+- `prose` (legacy `factual_content`) — historical narrative, kept in the footnote's own sub-event of `{chapter}-notes-event.json` (see [One sub-event per footnote](#one-sub-event-per-footnote))
+- `hybrid` — both: the citation half goes to the bibliography; the whole note stays in its notes sub-event
 - `ambiguous`, or any material that routed to neither place (bare cross-reference, empty citation and prose) → `output/bibliography/review_queue.json` for human review (`_append_to_review_queue`)
 
 How the endnote/footnote **text** reaches the prompt (parse-time capture, HTML fallback,
@@ -210,31 +210,77 @@ One JSON file per unique document, deduplicated across chapters and books:
 }
 ```
 
-### Factual Content (`output/{Book}/{chapter}-notes-event.json`)
+### Notes-event (`output/content/{Book}/{chapter}-notes-event.json`)
 
-Structurally identical to normal event files so existing entity extractors work unchanged:
+Structurally identical to normal event files so existing entity extractors work unchanged. Since
+2026-12-16 it holds **one sub-event per footnote/endnote of the chapter** (every note of the parsed
+chapter, whatever its class: citation-only, prose or hybrid), written by
+`src/extraction/footnote_notes.write_chapter_notes` (deterministic, no Grok call; the model's
+`content_class` only decides `kind`):
 
 ```json
 {
-  "Chapter": "chapter7b-notes",
   "Event": {
-    "EventID": "01XXXX...",
+    "EventID": "<event_id(book, chapter key, 'notes')>",
     "Sub-events": [
       {
-        "Sub-eventID": "01YYYY...",
-        "Sub-event_summary": "DSC awards for actions on 10 July",
-        "Sub-event_fulltext": { "paragraph_1": "Capt. Harry L. Gentry..." },
+        "Sub-eventID": "<footnote_id(book, chapter key, kind, number)>",
+        "Sub-event_Name": "Footnote 26",
+        "Sub-event_summary": "<first 200 characters>",
+        "Sub-event_fulltext": { "Paragraph_026": "<the FULL footnote text as parsed>" },
         "source_reference": {
-          "reference_type": "endnote",
-          "reference_number": "18",
-          "source_EventID": "01KKWTB0C1...",
-          "source_Sub-eventID": "01KKWTB0C2..."
+          "reference_type": "footnote",
+          "reference_number": "26",
+          "kind": "citation | prose | hybrid",
+          "source_EventID": "<narrative event>",
+          "source_Sub-eventID": "<narrative sub-event holding the note's paragraph>",
+          "paragraph_number": 22,
+          "page_number": 152,
+          "anchor_text": "<the sentence of the paragraph that carries <sup>[26]</sup>>",
+          "BibliographyID": "<first of BibliographyIDs, or null>",
+          "BibliographyIDs": ["<every bibliography record the note cites>"],
+          "source_url": "<optional>"
         }
       }
     ]
   }
 }
 ```
+
+`Sub-event_fulltext` is never the half left after a citation was split off ("For treatment in
+greater detail ... see"): it is the note as printed. `Paragraph_<n>` numbers the notes in print
+order; the entity extractors read them as paragraphs.
+
+### One sub-event per footnote
+
+- **Id**: `deterministic_ids.footnote_id(book, chapter key, number, kind)` (e.g. `chapter4`, 26).
+  It is the notes `Sub-eventID`, the `NarrativeNoteID` of the pointer record and the
+  `NoteSubEventID` of every bibliography mention made from the note: the same id in every run.
+- **Bibliography link, both ways**: the note lists its `BibliographyIDs` (found from the records'
+  mentions, so whichever producer wrote them is covered); each bibliography mention carries
+  `reference_type` footnote/endnote, `reference_number` (the printed number), `verbatim_reference`
+  (the piece's own words), `piece` (when a note cites several works) and `NoteSubEventID`. An
+  "Ibid." is a mention of the previous footnote's records (`bibliography._store_piece`); if the
+  previous footnote cites nothing it is left unlinked and counted (`bib.ibid_unresolved`).
+- **Pointer record** (`output/narrative_notes/note_<id>.json`, `narrative_notes` 2.27): book,
+  chapter, reference number/type, `kind`, `NoteSubEventID`, `NoteEventID`, the annotated narrative
+  `EventID`/`Sub-eventID`, `paragraph_number`, `page_number`, `BibliographyIDs`. Its mentions name the
+  annotated narrative sub-event and the note's own sub-event, so both list the note
+  (`sub_event_links`). The text lives only in the notes sub-event.
+- **Phase 3**: a `not_citation` bibliography record is no longer copied to a prose record.
+  `bibliography_resolver._relocate_narrative_note` confirms the note in its notes-event
+  (`footnote_notes.confirm_note`: rebuilds the chapter's notes when the sub-event is missing), drops
+  the record's id from the note and its pointer (`kind` becomes `prose` when no citation is left),
+  then archives and deletes the misfiled record. If the footnote cannot be confirmed, the record
+  stays and `bibliography.relocate_note_unconfirmed` is alerted.
+- **Entities from footnotes**: `phase2_extract._extract_notes_entities` runs the core extractors
+  (dates, places, groups, people) and then the optional ones (weather, equipment, logistics,
+  casualties; never supplemental) over every `-notes-event.json` beside the in-scope parsed files
+  (`batch_parallel.process_notes_events`; the footnotes are the "paragraphs" of
+  `footnote_notes.notes_parsed`). Before this step the chapter loop started from `-parsed.json`
+  files and derived one `-event.json` from each; the notes-event is written later (supplemental pass)
+  and has no parsed file, so no pass ever listed it (USA-E-XChannel: 445 notes sub-events, no entity,
+  no BibliographyID).
 
 ### Review Queue (`output/bibliography/review_queue.json`)
 

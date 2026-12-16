@@ -1495,6 +1495,71 @@ async def process_chapters_parallel(
     return results
 
 
+async def process_notes_event_async(
+    notes_file: Path,
+    grok_client: GrokClient,
+    output_root: Path,
+    config: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Extract the core entities (dates, places, groups, people) from one chapter's notes-event: the
+    footnotes are its paragraphs, so every mention is made in the footnote's own sub-event.
+    """
+    from src.extraction.footnote_notes import notes_parsed
+
+    parsed = notes_parsed(notes_file)
+    if parsed is None or not parsed.get("paragraphs"):
+        raise EntityTasksFailed(
+            f"{notes_file.name}: no footnote text to extract from; re-run Phase 2 for the chapter "
+            "(it rewrites the notes-event)"
+        )
+    current_book.set(parsed.get("book") or None)
+    return await extract_all_async(
+        event_file=notes_file,
+        parsed_file=notes_file,
+        grok_client=grok_client,
+        output_root=output_root,
+        config=config,
+        parsed_data=parsed,
+    )
+
+
+async def process_notes_events(
+    notes_files: List[Path],
+    grok_client: GrokClient,
+    output_root: Path,
+    config: Dict[str, Any],
+    max_parallel: int = 3,
+    heartbeat=None,
+) -> Dict[str, Any]:
+    """Run the core entity extraction over every chapter's notes-event file (one result dict like
+    ``process_chapters_parallel``). The notes-events have no ``-parsed.json`` of their own, so the
+    chapter loop (which starts from parsed files) never reached them."""
+    results: Dict[str, Any] = {"processed": 0, "failed": 0, "chapters": []}
+    for i in range(0, len(notes_files), max_parallel):
+        batch = notes_files[i : i + max_parallel]
+        tasks = [
+            (
+                nf.parent.name,
+                nf.name,
+                process_notes_event_async(nf, grok_client, output_root, config),
+            )
+            for nf in batch
+        ]
+        batch_results = await asyncio.gather(
+            *[_observe_slow(t[1], t[2], _CHAPTER_SOFT_DEADLINE_S) for t in tasks],
+            return_exceptions=True,
+        )
+        _process_batch_results(
+            tasks,
+            batch_results,
+            results,
+            heartbeat,
+            expect_collecting=bool(getattr(grok_client, "batch_mode", False)),
+        )
+        raise_if_unavailable(batch_results)
+    return results
+
+
 class EntityTasksFailed(Exception):
     """An entity task (or the event-file write) of a chapter failed: the chapter is not processed
     and is retried on the next run."""
@@ -1527,27 +1592,38 @@ def _entity_failures(
     return failed
 
 
+def _load_json_logged(path: Path, what: str) -> Dict[str, Any]:
+    """One JSON file's content; a failure is logged with the file's name and re-raised."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        logger.error("Failed to load %s file %s: %s", what, path.name, e)
+        raise
+
+
+def _load_inputs(
+    event_file: Path, parsed_file: Path, parsed_data: Optional[Dict[str, Any]]
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """(event data, parsed data) of a chapter: the parsed file is read unless its content is given."""
+    event_data = _load_json_logged(event_file, "event")
+    if parsed_data is None:
+        parsed_data = _load_json_logged(parsed_file, "parsed")
+    return event_data, parsed_data
+
+
 async def extract_all_async(
     event_file: Path,
     parsed_file: Path,
     grok_client: GrokClient,
     output_root: Path,
     config: Dict[str, Any],  # pylint: disable=unused-argument
+    parsed_data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Extract all entities in parallel with cross-referencing."""
-    try:
-        with open(event_file, "r", encoding="utf-8") as f:
-            event_data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.error("Failed to load event file %s: %s", event_file.name, e)
-        raise
-
-    try:
-        with open(parsed_file, "r", encoding="utf-8") as f:
-            parsed_data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.error("Failed to load parsed file %s: %s", parsed_file.name, e)
-        raise
+    """Extract all entities in parallel with cross-referencing. ``parsed_data`` stands in for the
+    parsed file's content (a notes-event's footnotes as "paragraphs": ``footnote_notes.notes_parsed``).
+    """
+    event_data, parsed_data = _load_inputs(event_file, parsed_file, parsed_data)
 
     book_meta = {
         "book": parsed_data.get("book", ""),

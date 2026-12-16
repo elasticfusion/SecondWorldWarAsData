@@ -1,0 +1,131 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": true,
+  "properties": {
+    "BibliographyIDs": {
+      "items": {
+        "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "EventID": {
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "NarrativeNoteID": {
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+      "type": "string"
+    },
+    "NoteEventID": {
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "NoteSubEventID": {
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "Sub-eventID": {
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}(?![\\s\\S])",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "_last_updated": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "_schema_version": {
+      "type": "string"
+    },
+    "book": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "chapter": {
+      "type": [
+        "string",
+        "integer",
+        "null"
+      ]
+    },
+    "kind": {
+      "enum": [
+        "citation",
+        "prose",
+        "hybrid",
+        null
+      ],
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "mentions": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "origin": {
+      "type": "string"
+    },
+    "page_number": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "paragraph_number": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "reference_number": {
+      "type": [
+        "string",
+        "integer",
+        "null"
+      ]
+    },
+    "reference_type": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source_url": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "NarrativeNoteID"
+  ],
+  "title": "Narrative Note Output File",
+  "type": "object",
+  "version": "2.27"
+}

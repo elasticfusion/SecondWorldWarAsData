@@ -26,6 +26,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from src.extraction.bibliography import piece_reference
 from src.utils.clock import utc_now_iso
 from src.utils.observe import observe, observe_info
 
@@ -65,7 +66,11 @@ def _index(bib_dir: Path) -> Tuple[Dict[_Key, List[Path]], List[Path]]:
         for m in rec.get("mentions") or []:
             if not isinstance(m, dict):
                 continue
-            k = _key(m.get("book"), m.get("chapter"), m.get("reference_number"))
+            k = _key(
+                m.get("book"),
+                m.get("chapter"),
+                piece_reference(m.get("reference_number"), m.get("piece")),
+            )
             if k and f not in index.setdefault(k, []):
                 index[k].append(f)
     return index, marked

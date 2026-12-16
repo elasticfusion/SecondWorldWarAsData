@@ -151,6 +151,12 @@ def window_event_for(event_file: Path, size: int) -> Optional[Dict[str, Any]]:
     """The window event of an event file's chapter (its sibling ``-parsed.json``), or None (no
     such sibling: a file not named ``*-event.json`` has none - never read the event file itself).
     """
+    if event_file.name.endswith("-notes-event.json"):
+        # a chapter's footnotes: their "paragraphs" are the notes-event's own sub-event texts
+        from src.extraction.footnote_notes import notes_parsed
+
+        parsed = notes_parsed(event_file)
+        return window_event(parsed, size) if parsed else None
     if not event_file.name.endswith("-event.json"):
         observe_warn(
             "windows",

@@ -42,34 +42,58 @@ def test_registry_names_are_unique():
 
 
 def _note(**over):
-    from src.enrichment.bibliography_resolver import _narrative_note
+    from src.extraction.footnote_notes import pointer_record
 
-    rec = _narrative_note(
-        {
-            "BibliographyID": new_ulid(),
-            "_last_updated": None,
-            "mentions": [
-                {
-                    "book": "B",
-                    "chapter": 3,
-                    "reference_type": "footnote",
-                    "reference_number": 7,
-                    "verbatim_reference": "see text",
-                    "source_url": None,
-                }
-            ],
-        }
-    )
+    ulid = new_ulid()
+    row = {
+        "id": ulid,
+        "number": "7",
+        "ref_type": "footnote",
+        "text": "see text",
+        "kind": "prose",
+        "annotated": new_ulid(),
+        "bib_ids": [new_ulid()],
+        "paragraph_number": 3,
+        "page_number": 12,
+        "url": "",
+    }
+    ctx = {
+        "book": "B",
+        "chapter": "chapter3full",
+        "notes_event_id": new_ulid(),
+        "narrative_event_id": new_ulid(),
+    }
+    rec = pointer_record(row, ctx)
     rec.update(over)
     return rec
 
 
 def test_narrative_note_writer_output_validates():
     jsonschema.validate(_note(), NARRATIVE_NOTES_OUTPUT_SCHEMA)
-    # a record with no mentions / no bibliography id (fresh ULID) also validates
-    from src.enrichment.bibliography_resolver import _narrative_note
+    # a note placed in no narrative sub-event (only its own) also validates
+    from src.extraction.footnote_notes import pointer_record
 
-    jsonschema.validate(_narrative_note({}), NARRATIVE_NOTES_OUTPUT_SCHEMA)
+    rec = pointer_record(
+        {
+            "id": new_ulid(),
+            "number": "1",
+            "ref_type": "footnote",
+            "text": "t",
+            "kind": "citation",
+            "annotated": "",
+            "bib_ids": [],
+            "paragraph_number": None,
+            "page_number": None,
+            "url": "",
+        },
+        {
+            "book": "B",
+            "chapter": "c",
+            "notes_event_id": new_ulid(),
+            "narrative_event_id": "",
+        },
+    )
+    jsonschema.validate(rec, NARRATIVE_NOTES_OUTPUT_SCHEMA)
 
 
 @pytest.mark.parametrize(

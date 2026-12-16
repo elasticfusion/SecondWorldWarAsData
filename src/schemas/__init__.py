@@ -48,7 +48,7 @@ from src.utils.clock import utc_today_iso
 # dates 2.28, logistics 2.27, bibliography 2.41, images 2.32, maps 2.33 - the mention ids are removed
 # (links are entity ids); version_steps.drop_mention_ids brings stored records forward.
 ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
-    "events": "2.28",  # 2.27 sub-event entity-link lists (D38); 2.28 source_label, cited_sources (D8/D9)
+    "events": "2.29",  # 2.27 sub-event entity-link lists (D38); 2.28 source_label, cited_sources (D8/D9); 2.29 typed sub-event source_reference (one notes sub-event per footnote)
     "dates": "2.28",  # 2.28 D38: mention ids removed
     "places": "2.37",  # 2.37 mention language/translated; 2.35 geocode provenance (geocoded_at/query/model/request_id/OSM id+ODbL)
     "people": "2.37",  # 2.37 mention language/translated, no record source_language; 2.36 biography_sources language/translated/original_excerpt/identity_check (Wikidata, native-language Wikipedia); 2.35 military_awards listed_in/posthumous; 2.34 biography_sources values/fields_set/differs_from, biography_lookups, stated affiliations; 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
@@ -59,11 +59,11 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "casualties": "2.28",
     "maps": "2.33",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict; 2.32 features_truncated
     "map_features": "2.27",  # 2.27 provenance.features_truncated/features_dropped
-    "bibliography": "2.42",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID; 2.40 mention SourceSectionID/nullable Sub-eventID, download scans; 2.42 source_label (D8/D9)
+    "bibliography": "2.43",  # 2.43 mention NoteSubEventID/piece/ibid_ambiguous (the footnote a citation came from); 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID; 2.40 mention SourceSectionID/nullable Sub-eventID, download scans; 2.42 source_label (D8/D9)
     "images": "2.33",  # 2.31 copyright_date; 2.33 map_vision_needs_human
     "source_section": "2.27",
     "supplemental": "2.26",  # registered 2026-12-05 at the version the fallback stamped
-    "narrative_notes": "2.26",  # registered 2026-12-05 at the version the fallback stamped
+    "narrative_notes": "2.27",  # 2.27 pointer record per footnote (NoteSubEventID, BibliographyIDs, kind, place); 2.26 registered 2026-12-05
 }
 
 
