@@ -132,21 +132,15 @@ def _build_normalized_datetime(mention: Dict[str, Any]) -> Optional[str]:
 
 
 def _stamp_resolved_interval(date_data: Dict[str, Any]) -> None:
-    """Fill resolved_earliest/resolved_latest/resolution_method on a date record from its
-    SOURCE-stated date_start/date_end/date_precision. Deterministic; never guesses — a
-    vague source yields a wide interval, an unparseable one yields nulls. Shared by
-    extraction (write time) and the backfill script."""
-    from src.extraction.date_resolution import resolve_date_interval
+    """Fill resolved_earliest/resolved_latest/resolution_method (and the honest ``date_precision``
+    label) on a date record from its SOURCE-stated date. Deterministic; never guesses - a vague
+    source yields a wide interval, an unparseable one yields nulls, and a precision the source
+    does not state (a season or a month written as a day) is not claimed
+    (``date_precision.refine``). ``date_start`` is never changed. Shared by extraction (write time),
+    the stored-record repair and the backfill script."""
+    from src.extraction.date_precision import apply_refined
 
-    earliest, latest, method = resolve_date_interval(
-        date_data.get("date_start"),
-        date_data.get("date_end"),
-        date_data.get("time_start"),
-        date_data.get("time_end"),
-    )
-    date_data["resolved_earliest"] = earliest
-    date_data["resolved_latest"] = latest
-    date_data["resolution_method"] = method
+    apply_refined(date_data)
 
 
 def make_date_record(

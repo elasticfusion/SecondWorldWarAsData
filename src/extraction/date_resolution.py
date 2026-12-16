@@ -123,6 +123,11 @@ def _split_approx(date_start: str) -> Optional[Tuple[str, str]]:
 def _resolve_month_third(prefix: str, rest: str) -> Optional[Tuple[str, str]]:
     """early/mid/late of a YYYY-MM month -> that third of the month; of a bare YYYY -> that
     third of the YEAR (early = Jan-Apr, mid = May-Aug, late = Sep-Dec)."""
+    stated_day = _resolve_exact(rest) if _ISO_DAY.match(rest) else None
+    if (
+        stated_day
+    ):  # "late-1944-06-09": the day is stated, the third only says where in it
+        return stated_day
     m = _ISO_MONTH.match(rest)
     if m:
         y, mo = int(m.group(1)), int(m.group(2))
@@ -251,8 +256,23 @@ def _apply_time(iso_date: str, time_str: Optional[str], is_start: bool) -> str:
     return f"{iso_date}T00:00:00" if is_start else f"{iso_date}T23:59:59"
 
 
+_QUARTER = re.compile(r"^(\d{4})-q([1-4])$")
+
+
+def _resolve_quarter(ds: str) -> Optional[Tuple[str, str]]:
+    """``1943-Q2`` -> the quarter's three months."""
+    m = _QUARTER.match(ds)
+    if not m:
+        return None
+    y, first = int(m.group(1)), 3 * (int(m.group(2)) - 1) + 1
+    return _iso(y, first, 1), _iso(y, first + 2, _last_day(y, first + 2))
+
+
 def _resolve_approximate(ds: str) -> Optional[Tuple[str, str]]:
-    """Resolve an approximate 'prefix-...' form (month third or season year) or None."""
+    """Resolve an approximate 'prefix-...' form (month third or season year), a quarter, or None."""
+    quarter = _resolve_quarter(ds)
+    if quarter:
+        return quarter
     split = _split_approx(ds)
     if not split:
         return None
