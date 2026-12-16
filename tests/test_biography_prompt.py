@@ -36,3 +36,33 @@ def test_the_rules_reach_the_rendered_prompt():
     )
     assert "not only US ones" in prompt and "training ship" in prompt
     assert "{'role_type" not in prompt  # was sent to Grok as a Python dict
+
+
+def test_no_prompt_sends_a_rule_as_a_python_dict():
+    """A YAML rule "- Key: value" parses as a mapping and was sent as "{'Key': 'value'}" (found in
+    casualties, dates, logistics, people, people_groups and supplemental): every rule of every
+    prompt is rendered as text (owner 2026-12-16, "fix them")."""
+    from pathlib import Path
+
+    from src.utils.prompt_loader import LOCAL_PROMPTS_DIR, rule_lines
+
+    for f in sorted(Path(LOCAL_PROMPTS_DIR).glob("*.yaml")):
+        rules = (load_prompt(f.stem) or {}).get("rules") or []
+        text = "\n".join(line for r in rules for line in rule_lines(r))
+        assert "{'" not in text, f.stem
+
+
+def test_a_mapping_rule_reads_as_its_author_wrote_it():
+    from src.utils.prompt_loader import rule_lines
+
+    assert rule_lines({"Type values": "wounded, killed"}) == [
+        "- Type values: wounded, killed"
+    ]
+    assert rule_lines({"Severity calibration": [{"critical": "halted"}, "plain"]}) == [
+        "- Severity calibration:",
+        "  - critical: halted",
+        "  - plain",
+    ]
+    assert rule_lines("text") == ["- text"]
+    assert rule_lines({"Empty": None}) == ["- Empty:"]
+    assert rule_lines({"Nested": {"a": "b"}}) == ["- Nested:", "  - a: b"]

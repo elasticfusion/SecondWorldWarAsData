@@ -285,8 +285,10 @@ quoted; nothing is built yet. Data repair (re-running people) waits for the owne
    schema's examples were all US. Fixed in `prompts/biography.yaml` (rules for ranks of any
    service, units / ships / fleets / commands, schools). Also: the `role_type values: ...` rule
    was YAML-parsed as a mapping and sent to Grok as a Python dict; fixed there. The same defect is
-   in casualties, dates, logistics, people, people_groups and supplemental prompts - NOT fixed:
-   any change to those prompts re-keys every cached Phase 1/2 extraction (owner decision).
+   in casualties, dates, logistics, people, people_groups and supplemental prompts: fixed
+   2026-12-16 (owner "fix them") centrally in `prompt_loader.rule_lines` (a mapping rule renders as
+   "Key: value"). This re-keys those prompts' cached Phase 1/2 extractions: the next run of a book
+   asks Grok again for them.
 5. **Full Wikipedia text**: `_build_wikipedia_request` asks `exintro` (the lead section only; Barton:
    648 characters) and extraction cuts every source to 5,000 characters (`source_text[:5000]`). Fetch the
    whole article and raise or chunk the limit.
