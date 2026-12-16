@@ -3514,6 +3514,7 @@ def _apply_person_photos(
         subject=f"{name} ({facts})" if facts else name,
         what_counts=f"a photograph of {name} himself or herself (a portrait, or a photo in "
         "which this person is identifiable) - not someone else of the same name or unit",
+        person_name=name,  # the caption or page must name the surname (web_photos.names_person)
     )
     queries = person_queries(name, data, "portrait_images")
     photos = find_entity_photos(

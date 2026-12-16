@@ -38,6 +38,7 @@ import base64
 import datetime as _dt
 import json
 import logging
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
@@ -79,6 +80,9 @@ class Subject:
     text_context: str
     subject: str
     what_counts: str
+    # a person's photo is kept only when the caption or page names the person beyond a first name
+    # (``names_person``); empty for places, equipment and groups
+    person_name: str = ""
 
 
 @dataclass
@@ -189,8 +193,48 @@ def _fresh(
         if _ruled_out(url, subject):
             _metric("photos_ruled_out")  # decided before: not downloaded again
             continue
-        out.append(r)
+        with_page = _with_real_page(r)
+        if with_page is None:
+            continue
+        out.append(with_page)
     return out
+
+
+def real_page_url(image_url: str, page_url: Optional[str]) -> Optional[str]:
+    """The page a photo is on: the search result's ``page_url`` unless it is missing or is the image
+    file itself (an engine that gave no page), else the Commons file page of a Wikimedia image,
+    else None."""
+    from src.enrichment.photo_licence import wikimedia_file_page
+    from src.utils.url_hygiene import clean_url
+
+    page = (page_url or "").strip()
+    if page and (clean_url(page) or page) != (clean_url(image_url) or image_url):
+        return page
+    return wikimedia_file_page(image_url)
+
+
+def _with_real_page(r: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The result with its real page URL, or None when the photo has none: a photo with no page
+    has no provenance (nothing to cite, no caption to read), so it is not downloaded or judged.
+    """
+    page = real_page_url(r["url"], r.get("page_url"))
+    if page is None:
+        from src.utils.find_queue import clean_for_log
+
+        _metric("photos_no_page")
+        observe_warn_counted(
+            "web_photos",
+            "no_source_page",
+            key=("page",),
+            every=25,
+            note="an image result named no page (its page URL was empty or the image itself), so "
+            "the photo was skipped: it could not be cited. Many of these: check the OpenSERP "
+            "engine's image results (source.page_url) and the Google /goto resolution "
+            "(search_redirect), which can collapse the page onto the image",
+            image=clean_for_log(r["url"]),
+        )
+        return None
+    return {**r, "page_url": page}
 
 
 def _prefilter(
@@ -215,10 +259,11 @@ def _prefilter(
     return passed
 
 
-def _check(
-    r: Dict[str, Any], subject: Subject, grok_client: Any, known: _Known
-) -> Optional[Dict[str, Any]]:
-    """One plausible result: the photo entry when vision confirms it, else None."""
+def _fetch_new(
+    r: Dict[str, Any], known: _Known
+) -> "Optional[tuple[bytes, Optional[str], str, Optional[str]]]":
+    """``(bytes, ext, sha256, phash)`` of the result's image, or None when it cannot be had or the
+    record (or this search) holds the same photo already."""
     from src.extraction.equipment import _compute_image_hash
     from src.extraction.images import fetch_image_bytes_with_reason
     from src.utils.find_pages import content_sha256
@@ -238,20 +283,206 @@ def _check(
         _metric("photos_duplicate")  # the same photo, found on another site
         return None
     known.shas.add(sha)  # decided for this entity in this search, whatever the verdict
+    return body, ext, sha, phash
+
+
+def _check(
+    r: Dict[str, Any], subject: Subject, grok_client: Any, known: _Known
+) -> Optional[Dict[str, Any]]:
+    """One plausible result: the photo entry when vision confirms it, else None."""
+    fetched = _fetch_new(r, known)
+    if fetched is None:
+        return None
+    body, ext, sha, phash = fetched
     verdict = _cached_verdict(sha, subject)
     if verdict is not None and verdict["relevant"] != YES:
         _rejected(r, subject, sha, verdict)  # the same bytes, judged before
         return None
     page = _page(r)
+    verdict = _judged(r, body, sha, page, verdict, subject, grok_client)
     if verdict is None:
-        verdict = _ask_and_keep(sha, body, r, page, subject, grok_client)
-    if verdict["relevant"] != YES:
-        _rejected(r, subject, sha, verdict)
         return None
     _record_decision(
         r, subject, {"verdict": YES, "sha256": sha, "reason": verdict["reason"]}
     )
-    return _accepted(r, body, ext, phash, page, verdict)
+    return _accepted(r, body, ext, phash, page, verdict, subject)
+
+
+def _judged(
+    r: Dict[str, Any],
+    body: bytes,
+    sha: str,
+    page: Dict[str, Any],
+    verdict: Optional[Dict[str, Any]],
+    subject: Subject,
+    grok_client: Any,
+) -> Optional[Dict[str, Any]]:
+    """The "yes" verdict for the photo (asked of vision unless ``verdict`` is cached), or None after
+    recording why it is not kept: the caption and page do not name a person beyond a first name
+    (refused BEFORE vision: nothing is asked or cached for a photo that cannot be cited), vision
+    said no / unsure, or it is not a period photograph."""
+    not_named = _identity_problem(r, page, subject)
+    if not_named:
+        _rejected(r, subject, sha, {"relevant": NO, "reason": not_named})
+        return None
+    if verdict is None:
+        verdict = _ask_and_keep(sha, body, r, page, subject, grok_client)
+    verdict = _period_verdict(verdict)
+    if verdict["relevant"] != YES:
+        _rejected(r, subject, sha, verdict)
+        return None
+    return verdict
+
+
+def _period_verdict(verdict: Dict[str, Any]) -> Dict[str, Any]:
+    """The verdict with the period rule applied (owner: period photos). A photo vision says is
+    NOT from 1939-1945 (a later photograph, a painting, a render) is a "no" whatever its
+    relevance. "unsure" is kept and flagged for review in ``_accepted``: a portrait's era often
+    cannot be told from the picture, so refusing every "unsure" would discard most real portraits;
+    only a photo vision positively places outside the war is refused."""
+    if verdict["relevant"] == YES and verdict.get("period_photo") == NO:
+        return {
+            **verdict,
+            "relevant": NO,
+            "reason": ("not a period photograph: " + verdict["reason"])[:300],
+        }
+    return verdict
+
+
+def names_person(text: str, name: str) -> bool:
+    """Whether ``text`` names the person ``name`` beyond a first name: any word of the name that is
+    at least ``_MIN_NAME_WORD`` letters long and not a suffix appears in the text as a whole word
+    (``_name_words``: the given name of a longer name is left out). The name's order is not
+    assumed ("Yamamoto Isoroku" family name first, "Montgomery of Alamein"), a hyphenated surname
+    matches whole, spaced or by either part, and letters that do not decompose are mapped (ø o,
+    ł l, ß ss, æ ae, œ oe; Göring is also matched as Goering). Initials and the given name of a
+    longer name alone never do.
+    """
+    tokens = _folds(name)
+    if not tokens:
+        return False
+    texts = _folds(text, words=False)
+    for variant in tokens:
+        for word in variant:
+            if any(_word_in(word, t) for t in texts):
+                return True
+    return False
+
+
+_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "esq"})
+_MIN_NAME_WORD = 4
+_NO_DECOMPOSE = str.maketrans(
+    {"ø": "o", "ł": "l", "đ": "d", "ß": "ss", "æ": "ae", "œ": "oe", "ð": "d", "þ": "th"}
+)
+_UMLAUT_TO_E = str.maketrans(
+    {"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue"}
+)
+_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2212"), "-")
+
+
+def _fold(text: str) -> str:
+    import unicodedata
+
+    decomposed = unicodedata.normalize("NFKD", str(text or "")).translate(_DASHES)
+    folded = "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+    return folded.translate(_NO_DECOMPOSE)
+
+
+_PARTICLES = frozenset(
+    {
+        "of",
+        "von",
+        "van",
+        "der",
+        "den",
+        "de",
+        "di",
+        "da",
+        "del",
+        "la",
+        "le",
+        "al",
+        "bin",
+        "ibn",
+        "zu",
+    }
+)
+
+
+# Common given names of the period (English, German, French, Italian): the first word of a
+# two-word name that is one of these is a given name and never identifies the person on its own.
+# A family-name-first name ("Yamamoto Isoroku") does not start with one, so both its words count.
+_GIVEN_NAMES = frozenset("""
+    adolf albert alan alfred andre andrew anthony archibald arthur august bernard bertram carl
+    charles christopher claude clarence courtney daniel david dwight earl edward edwin emil erich
+    ernest ernst erwin eugene francis frank franz frederick friedrich george gerd gerhard gunther
+    hans harold harry heinrich heinz helmut henri henry herbert hermann hugh jacques james jean
+    joachim johann johannes john joseph karl kurt lawrence leonard leslie lewis louis ludwig
+    manfred mark martin matthew maurice maximilian michael norman omar otto patrick paul percy
+    peter philip pierre ralph raymond richard robert roger ronald rudolf samuel siegfried stanley
+    thomas trafford walter werner wilhelm william wolfgang
+    """.split())
+
+
+def _without_given_name(toks: "list[str]") -> "list[str]":
+    """The name's words without a leading given name (it never identifies on its own; owner: a
+    photo needs more than a first name - "John Dill" is never named by a bare "John").
+    """
+    if len(toks) >= 3 and (toks[1] not in _PARTICLES or toks[0] in _GIVEN_NAMES):
+        return toks[
+            1:
+        ]  # "Gerd von Rundstedt" is not named by "Gerd"; "Montgomery of Alamein" is
+    if len(toks) == 2 and toks[0] in _GIVEN_NAMES and toks[1] not in _PARTICLES:
+        return toks[1:]
+    return toks
+
+
+def _name_words(folded: str) -> "list[str]":
+    """The words of a folded name that identify a person: not a suffix, long enough; a hyphenated
+    word also as spaced words and as its parts. In a name of three or more words that starts with a
+    given name ("William D. Owens", "Bernard Law Montgomery of Alamein") the first word is a given
+    name, which never identifies on its own; a two-word name may be written family name first
+    ("Yamamoto Isoroku"), so both its words count unless the first is a common given name
+    (``_GIVEN_NAMES``: "John Dill"), and so does a first word followed by a particle ("Montgomery
+    of Alamein")."""
+    toks = _without_given_name(
+        [t for t in re.findall(r"[\w'-]+", folded) if t not in _NAME_SUFFIXES]
+    )
+    out: "list[str]" = []
+    for tok in toks:
+        pieces = [tok] + (
+            [tok.replace("-", " ")] + tok.split("-") if "-" in tok else []
+        )
+        out += [w for w in pieces if len(w.replace(" ", "")) >= _MIN_NAME_WORD]
+    return out
+
+
+def _folds(text: str, words: bool = True) -> list:
+    """The folded forms of ``text`` (plain, and with German umlauts spelled ae/oe/ue); for a name
+    (``words``) each form is its identifying words."""
+    forms = [_fold(text), _fold(str(text or "").translate(_UMLAUT_TO_E))]
+    forms = list(dict.fromkeys(forms))
+    return [_name_words(f) for f in forms] if words else forms
+
+
+def _word_in(word: str, folded_text: str) -> bool:
+    return bool(re.search(rf"(?<![\w]){re.escape(word)}(?![\w])", folded_text))
+
+
+def _identity_problem(r: Dict[str, Any], page: Dict[str, Any], subject: Subject) -> str:
+    """Why a person's photo cannot be taken (the caption, the page title and the result title do not
+    name the person beyond a first name), else "". Not for places, equipment or groups.
+    """
+    if not subject.person_name:
+        return ""
+    text = " ".join(
+        str(x or "")
+        for x in (page.get("caption"), page.get("page_title"), r.get("title"))
+    )
+    if names_person(text, subject.person_name):
+        return ""
+    _metric("photos_identity_unnamed")
+    return "the caption and page do not name the person beyond a first name"
 
 
 def _rejected(
@@ -743,9 +974,11 @@ def _accepted(
     phash: Optional[str],
     page: Dict[str, Any],
     verdict: Dict[str, Any],
+    subject: Subject,
 ) -> Dict[str, Any]:
-    """The image entry for a confirmed photo, once its bytes are kept for the AV scan. Raises
-    ``FindNotStored`` when they could not be kept."""
+    """The image entry for a confirmed photo, once its bytes are kept for the AV scan and its photo
+    record written (``photo_records``). Raises ``FindNotStored`` when the bytes could not be kept.
+    """
     from src.utils import find_pages
 
     stored = find_pages.keep_photo(body, ext or "")
@@ -761,22 +994,91 @@ def _accepted(
         if not page.get("page_kept"):
             _metric("photos_page_not_kept")  # find_pages said why (too large / complex)
     _metric("photos_accepted")
+    # a verdict cached before the period flag existed has none: unsure, never a KeyError
+    period = verdict.get("period_photo", UNSURE)
+    unsure = period != YES
+    entry = photo_entry(
+        url=r["url"],
+        source="openserp",
+        caption=page.get("caption"),
+        page_url=r.get("page_url"),
+        page_sha256=page.get("page_sha256"),
+        stored=stored,
+        phash=phash,
+        vision_reason=verdict["reason"],
+        period_photo=period,
+        needs_review=unsure,
+        review_reason=(
+            "period_photo is not confirmed (vision: %s)" % period if unsure else None
+        ),
+    )
+    return attach_record(entry, subject.entity_key, subject.person_name or None)
+
+
+def photo_entry(
+    *,
+    url: str,
+    source: str,
+    caption: Optional[str],
+    page_url: Optional[str],
+    page_sha256: Optional[str],
+    stored: Dict[str, Any],
+    phash: Optional[str],
+    vision_reason: str,
+    period_photo: Optional[str],
+    licence_text: Optional[str] = None,
+    needs_review: bool = False,
+    review_reason: Optional[str] = None,
+    vision_checked_at: Optional[str] = None,
+    vision_verified: bool = True,
+) -> Dict[str, Any]:
+    """The ``images[]`` entry of a stored photo (web search result or Wikipedia lead image), with
+    every provenance field: image URL, page and its kept copy, checksum and stored path, the vision
+    verdict, the period flag, the assumed public domain and the evidence for it. One builder for
+    both finders, so their entries cannot drift apart."""
+    from src.enrichment.photo_licence import licence_evidence, plain_text
+
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    return {
-        "url": r["url"],
-        "source": "openserp",
-        "candidate_source": "openserp",
-        "caption": page.get("caption") or None,
-        "source_page_url": r.get("page_url") or None,
-        "page_sha256": page.get("page_sha256"),
+    entry: Dict[str, Any] = {
+        "url": url,
+        "source": source,
+        "candidate_source": source,
+        "caption": plain_text(
+            caption, 300
+        ),  # page text is untrusted: stored as plain text
+        "source_page_url": page_url or None,
+        "page_sha256": page_sha256,
         "sha256": stored["sha256"],
         "phash": phash,
         "local_path": stored["local_path"],
-        "vision_check": "verified",
-        "vision_verified": True,
-        "vision_reason": verdict["reason"],
-        "vision_checked_at": now,
-        "period_photo": verdict["period_photo"],
+        "vision_check": "verified" if vision_verified else "pending",
+        "vision_verified": vision_verified if vision_verified else None,
+        "vision_reason": vision_reason,
+        "vision_checked_at": vision_checked_at or now,
+        "period_photo": period_photo,
         "copyright_status": COPYRIGHT_ASSUMED,
+        "licence_evidence": licence_evidence(page_url, url, licence_text),
         "candidate_added_at": now,
     }
+    if needs_review:
+        entry["needs_review"] = True
+        entry["review_reason"] = review_reason
+    return entry
+
+
+def attach_record(
+    entry: Dict[str, Any], entity_key: str, name: Optional[str]
+) -> Dict[str, Any]:
+    """Write the photo's record (``photo_records``: it depicts ``entity_key``) and point the entry
+    at it (``PhotoID``). A record that could not be written is said there; the entry is still
+    returned (the photo is on its entity), and ``scripts/photo_orphans.py`` lists the file.
+    """
+    from src.utils import photo_records
+
+    if photo_records.write_record(
+        entry, photo_records.depicts_from_key(entity_key, name)
+    ):
+        from src.utils.deterministic_ids import photo_id
+
+        entry["PhotoID"] = photo_id(entry["sha256"])
+    return entry

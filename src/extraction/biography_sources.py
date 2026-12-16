@@ -22,7 +22,17 @@ from typing import Any, Dict, Iterable, List, Optional
 
 # Wikidata and the native-language article come from the English Wikipedia page's item, so they
 # are asked after it (src/extraction/biography_wikidata.py)
-SOURCES = ("Grokipedia", "Wikipedia", "Wikidata", "Wikipedia (native language)")
+# "Wikipedia photo" is the English article's lead image (src/extraction/biography_photo): asked once
+# the article has answered, then like every source (found: never again; not found: after the
+# re-search interval; failed: next run)
+PHOTO = "Wikipedia photo"
+SOURCES = (
+    "Grokipedia",
+    "Wikipedia",
+    "Wikidata",
+    "Wikipedia (native language)",
+    PHOTO,
+)
 FOUND, NOT_FOUND, FAILED = "found", "not_found", "failed"
 # the biography fields an answer may record (prompts/biography.yaml); anything else in Grok's JSON
 # (it comes from untrusted page text) is not kept. references / source_urls are followed or queued,
@@ -113,6 +123,8 @@ def _due(source: str, person: Dict[str, Any], bio_profile: Dict[str, Any]) -> bo
 
         if not native_enabled():
             return False  # switched off: not asked, nothing recorded
+    if source == PHOTO and not _listed(bio_profile, "Wikipedia"):
+        return False  # no article, no lead image: nothing to ask
     lk = lookups(bio_profile).get(source)
     if lk is None:  # never asked under per-source lookups
         if _listed(bio_profile, source):

@@ -12,6 +12,7 @@ import ecs_entrypoint as ee  # noqa: E402
 
 NON_SEARCH = [
     "image_person_link",
+    "photo_pending_moves",
     "link_asset_review",
     "image_place_link",
     "intra_corpus_links",
@@ -29,6 +30,7 @@ def test_the_document_link_steps_run_without_openserp(tmp_path, monkeypatch):
     p3 = _phase3()
     for fn in (
         "_link_images_to_people",
+        "_drain_photo_moves",
         "_review_external_links",
         "_link_images_to_places",
         "_process_intra_corpus_links",
@@ -50,6 +52,7 @@ def test_each_document_link_step_keeps_its_own_switch(tmp_path, monkeypatch):
     p3 = _phase3()
     for fn in (
         "_link_images_to_people",
+        "_drain_photo_moves",
         "_review_external_links",
         "_link_images_to_places",
         "_process_intra_corpus_links",
@@ -64,7 +67,8 @@ def test_each_document_link_step_keeps_its_own_switch(tmp_path, monkeypatch):
     p3._run_document_link_steps(
         SimpleNamespace(output_dir=tmp_path), off, None, lambda n, f: ran.append(n) or 0
     )
-    assert ran == ["event_provenance_stamp"]  # the provenance stamp always runs
+    # the queued photo moves (D27) and the provenance stamp always run
+    assert ran == ["photo_pending_moves", "event_provenance_stamp"]
 
 
 def test_the_openserp_group_holds_only_web_search(tmp_path, monkeypatch):

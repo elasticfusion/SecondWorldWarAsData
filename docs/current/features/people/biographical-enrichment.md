@@ -31,7 +31,7 @@ For each person (the file-based flow below; the Phase-2 path runs steps 1-8 on t
 
 1. **Search Grokipedia** — HTTP GET `https://grokipedia.com/search?q={name}`, extract page text
 2. **Search Wikipedia** — Wikipedia API (`prop=extracts|pageimages`, `piprop=original`), extract intro section **and the lead portrait**
-3. **Capture portrait photo** — when a relevant page has a lead image, record its URL + license AND **download the photo itself**, preserving the bytes to storage (local/S3) under `person_photos/<person>/<hash>.<ext>` (see [Photo capture](#portrait-photo-capture))
+3. **Wikipedia lead image** — once the article has answered (source `"Wikipedia photo"` in `biography_lookups`), take its lead image with the licence its Commons file page states, vet it with the portrait check and store it in `output/photos/files` like a web photo (see [Photo capture](#portrait-photo-capture))
 4. **Grok AI extraction** — Submit source text to Grok, get structured JSON (birth/death, ranks, units, awards, education, family, source_urls)
 5. **Merge** — Add new data to `biographical_profile` (simple fields only if empty, lists deduplicated)
 6. **Follow references** — Up to 3 referenced entities searched via the same Grokipedia→Wikipedia strategy
@@ -44,20 +44,29 @@ For each person (the file-based flow below; the Phase-2 path runs steps 1-8 on t
 
 ## Portrait photo capture
 
-When a Wikipedia biography page is found and judged military-relevant, the lead
-image is captured as a **retained source record** (same principle as award pages):
+After the Wikipedia article answers, `src/extraction/biography_photo.photo_step` (the biography
+source `"Wikipedia photo"`, recorded in `biography_lookups` like every source: found = never asked
+again, not found = asked again after `re_search_after_days`, failed = next run) gives the person the
+article's **lead image**:
 
-- The image **URL** and **license** (via the Commons `imageinfo` API) are recorded.
-- The **photo bytes** are downloaded (polite browser headers) and preserved to the
-  configured storage backend under `person_photos/<person-slug>/<sha256-16>.<ext>`
-  (`.jpg/.png/.gif/.webp/.svg` by content type). Idempotent; fail-safe (a
-  download/preserve failure never affects text enrichment).
-- `get_wikipedia_image(name)` returns `{url, license, preserved_path}`. The OpenSERP
-  people pass prefers this portrait and only search-engine-image-searches as a fallback.
+1. The lead image and its file name come from the Wikipedia API (`prop=pageimages`).
+2. Its **licence** is the Commons `LicenseShortName` (`enrich_biographies._fetch_image_license`). A
+   licence Commons could not answer is a failed step (retried), never stored as "unknown".
+3. The bytes are fetched SSRF-safe and checked by the Q14 portrait check
+   (`src/enrichment/portrait_check`, Grok vision once per image): NO throws the image away,
+   UNKNOWN keeps it flagged (`vision_check: pending`, `needs_review`).
+4. A kept image is stored by checksum in `output/photos/files/` (`find_pages.keep_photo`: the same
+   store, AV staging and ClamAV scan as a web photo), gets its photo record
+   (`output/photos/records/<sha256>.json`, see [photos](../photos.md)) and an
+   `images[]` entry built by `web_photos.photo_entry`: `source: wikipedia`, the article's permalink
+   as `source_page_url`, `licence_evidence` {basis `wikimedia`, source domain, the stated licence}
+   and `copyright_status` = that licence.
 
-Code: `_store_wikipedia_image()` / `_preserve_person_photo()` in
-`src/extraction/enrich_biographies.py`; preservation via
-`src/enrichment/award_source_pages.preserve_page(prefix="person_photos")`.
+**Retired:** the old `person_photos/` store (`_store_wikipedia_image` / `_preserve_person_photo`) kept
+the URL in a module cache nothing read, so a Wikipedia portrait never reached a record (50 of 130
+people with a page had no photo). Files already under `person_photos/` stay scanned (`av_scan`) and
+are listed for owner clean-up in the TODO; nothing writes there any more. Wikidata's P18 image is not
+taken (the article's lead image is normally the same file); see the TODO.
 
 ---
 

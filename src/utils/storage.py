@@ -9,15 +9,48 @@ from typing import Any, Protocol, runtime_checkable
 logger = logging.getLogger(__name__)
 
 
+class ObjectChanged(Exception):
+    """An object was rewritten after the caller read its ``stat`` (the stamp no longer matches)."""
+
+
+class ObjectTooLarge(ValueError):
+    """An object is larger than the caller's cap; it was not parsed."""
+
+
+def _loads_capped(raw: bytes, max_bytes: int) -> dict[str, Any]:
+    """Parse ``raw`` (read as ``max_bytes + 1`` at most) as JSON; ``ObjectTooLarge`` past the cap.
+    A malformed body raises ``ValueError`` (JSON / UTF-8) or ``RecursionError`` (deep nesting).
+    """
+    if len(raw) > max_bytes:
+        raise ObjectTooLarge(f"object is larger than {max_bytes} bytes")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _precondition_failed(e: BaseException) -> bool:
+    from src.utils.aws_clients import s3_error_code
+
+    # 409 ConditionalRequestConflict: a concurrent conditional write (as shared_record_upload)
+    return s3_error_code(e) in (
+        "PreconditionFailed",
+        "412",
+        "ConditionalRequestConflict",
+        "409",
+    )
+
+
 @runtime_checkable
 class Storage(Protocol):
     """Protocol for reading/writing JSON and files."""
 
     def read_json(self, path: str) -> dict[str, Any]: ...
+    def read_json_capped(
+        self, path: str, max_bytes: int, stamp: str | None = None
+    ) -> dict[str, Any]: ...
     def write_json(self, path: str, data: dict[str, Any]) -> bool: ...
     def exists(self, path: str) -> bool: ...
     def list_files(self, prefix: str, pattern: str = "*.json") -> list[str]: ...
-    def delete(self, path: str) -> None: ...
+    def delete(self, path: str, stamp: str | None = None) -> None: ...
+    def stat(self, path: str) -> dict[str, Any]: ...
     def read_bytes(self, path: str) -> bytes: ...
     def write_bytes(self, path: str, data: bytes) -> None: ...
 
@@ -45,6 +78,18 @@ class LocalStorage:
 
     def read_json(self, path: str) -> dict[str, Any]:
         return json.loads(self._resolve(path).read_text(encoding="utf-8"))
+
+    def read_json_capped(
+        self, path: str, max_bytes: int, stamp: str | None = None
+    ) -> dict[str, Any]:
+        """``read_json`` that reads at most ``max_bytes + 1`` bytes (``ObjectTooLarge`` past the
+        cap) and, when ``stamp`` (from ``stat``) is given, raises ``ObjectChanged`` if the object
+        no longer has it."""
+        if stamp is not None and self.stat(path)["stamp"] != stamp:
+            raise ObjectChanged(path)
+        with self._resolve(path).open("rb") as f:
+            raw = f.read(max_bytes + 1)
+        return _loads_capped(raw, max_bytes)
 
     def write_json(self, path: str, data: dict[str, Any]) -> bool:
         """True when written, False when the schema guard refused the record (nothing written).
@@ -77,10 +122,25 @@ class LocalStorage:
             if f.is_file()
         ]
 
-    def delete(self, path: str) -> None:
+    def delete(self, path: str, stamp: str | None = None) -> None:
+        """Delete ``path``; with ``stamp`` (from ``stat``), ``ObjectChanged`` when it was rewritten
+        since."""
+        if stamp is not None and self.stat(path)["stamp"] != stamp:
+            raise ObjectChanged(path)
         p = self._resolve(path)
         if p.exists():
             p.unlink()
+
+    def stat(self, path: str) -> dict[str, Any]:
+        """``size`` (bytes), ``stamp`` (changes when the content is rewritten) and ``modified``
+        (epoch seconds) without reading the object; FileNotFoundError when it is absent.
+        """
+        st = self._resolve(path).stat()
+        return {
+            "size": st.st_size,
+            "stamp": f"{st.st_mtime_ns}-{st.st_size}",
+            "modified": st.st_mtime,
+        }
 
     def read_bytes(self, path: str) -> bytes:
         return self._resolve(path).read_bytes()
@@ -115,6 +175,26 @@ class S3Storage:
     def read_json(self, path: str) -> dict[str, Any]:
         resp = self.s3.get_object(Bucket=self.bucket, Key=self._key(path))
         return json.loads(resp["Body"].read().decode("utf-8"))
+
+    def read_json_capped(
+        self, path: str, max_bytes: int, stamp: str | None = None
+    ) -> dict[str, Any]:
+        """``read_json`` that reads at most ``max_bytes + 1`` bytes (``ObjectTooLarge`` past the
+        cap). With ``stamp`` (the ETag from ``stat``) the GET is conditional (``IfMatch``) and a
+        412 raises ``ObjectChanged``."""
+        extra = {"IfMatch": stamp} if stamp else {}
+        try:
+            resp = self.s3.get_object(Bucket=self.bucket, Key=self._key(path), **extra)
+        except Exception as e:  # noqa: BLE001 - re-raised unless it is the 412
+            if _precondition_failed(e):
+                raise ObjectChanged(path) from e
+            raise
+        body = resp["Body"]
+        try:
+            raw = body.read(max_bytes + 1)
+        finally:
+            body.close()
+        return _loads_capped(raw, max_bytes)
 
     def write_json(self, path: str, data: dict[str, Any]) -> bool:
         """True when written, False when the schema guard refused the record (nothing written)."""
@@ -168,8 +248,47 @@ class S3Storage:
                     results.append(rel)
         return sorted(results)
 
-    def delete(self, path: str) -> None:
-        self.s3.delete_object(Bucket=self.bucket, Key=self._key(path))
+    def _conditional_delete(self) -> bool:
+        """True when the installed botocore model has ``IfMatch`` on DeleteObject."""
+        try:
+            shape = self.s3.meta.service_model.operation_model("DeleteObject")
+            return "IfMatch" in shape.input_shape.members
+        except (
+            Exception
+        ):  # noqa: BLE001 - an older client: the HEAD compare below applies
+            return False
+
+    def delete(self, path: str, stamp: str | None = None) -> None:
+        """Delete ``path``; with ``stamp`` (the ETag from ``stat``) only if it is unchanged:
+        ``ObjectChanged`` otherwise. A client without conditional delete compares a fresh HEAD
+        first, which leaves a small window between the HEAD and the delete (accepted by the
+        caller; see ``photo_pending``)."""
+        key = self._key(path)
+        if stamp is None:
+            self.s3.delete_object(Bucket=self.bucket, Key=key)
+        elif self._conditional_delete():
+            try:
+                self.s3.delete_object(Bucket=self.bucket, Key=key, IfMatch=stamp)
+            except Exception as e:  # noqa: BLE001 - re-raised unless it is the 412
+                if _precondition_failed(e):
+                    raise ObjectChanged(path) from e
+                raise
+        else:
+            if self.stat(path)["stamp"] != stamp:
+                raise ObjectChanged(path)
+            self.s3.delete_object(Bucket=self.bucket, Key=key)
+
+    def stat(self, path: str) -> dict[str, Any]:
+        """``size``, ``stamp`` (the ETag) and ``modified`` from one HEAD; a not-found answer
+        raises the S3 error (``aws_clients.is_s3_not_found``)."""
+        h = self.s3.head_object(Bucket=self.bucket, Key=self._key(path))
+        return {
+            "size": int(h.get("ContentLength", 0)),
+            "stamp": str(h.get("ETag", "")),
+            "modified": (
+                h["LastModified"].timestamp() if h.get("LastModified") else None
+            ),
+        }
 
     def read_bytes(self, path: str) -> bytes:
         resp = self.s3.get_object(Bucket=self.bucket, Key=self._key(path))

@@ -373,6 +373,8 @@ _ENRICHED_ON_DISK = {
             # and the Wikidata item's sources (2.36): every source answered
             {"source": "Wikidata", "confidence": 0.9, "fields_sourced": []},
             {"source": "Wikipedia (native language)", "fields_sourced": []},
+            # and the article's lead image (src/extraction/biography_photo) was asked
+            {"source": "Wikipedia photo", "fields_sourced": []},
         ],
     },
     "event_mentions": [

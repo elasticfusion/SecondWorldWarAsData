@@ -44,7 +44,11 @@ def test_openserp_photo_entry_has_url_capture_date_and_licence(monkeypatch):
     monkeypatch.setattr(
         find_pages,
         "keep_photo",
-        lambda body, ext: {"photo_kept": True, "sha256": "ab" * 32, "local_path": "p"},
+        lambda body, ext: {
+            "photo_kept": True,
+            "sha256": "sha256:" + "ab" * 32,
+            "local_path": "output/photos/files/" + "ab" * 32 + ".jpg",
+        },
     )
     entry = web_photos._accepted(
         {"url": "https://x.test/a.jpg", "page_url": "https://x.test/p"},
@@ -52,7 +56,8 @@ def test_openserp_photo_entry_has_url_capture_date_and_licence(monkeypatch):
         "jpg",
         "phash",
         {"caption": "c"},
-        {"reason": "ok", "period_photo": True},
+        {"reason": "ok", "period_photo": "yes"},
+        web_photos.Subject("equipment#01HEQPMNT00000000000000000", "t", "s", "w"),
     )
     assert entry["url"] and entry["candidate_added_at"] and entry["copyright_status"]
     assert vp.web_gaps({"images": [entry]}) == []

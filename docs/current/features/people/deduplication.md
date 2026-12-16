@@ -50,6 +50,7 @@ Scoring is additive (`_score_pair` in `src/dedup/find_duplicate_people.py`):
 | **Same last name** | "George Patton" vs "George S. Patton" |
 | **Mention proximity** | Same surname close together in the source text is strong evidence |
 | **Shared external URL** | Same Wikipedia / Grokipedia URL, very high weight |
+| **Same photo** (`same_photo: <12 hex>`) | The same web photo file (`sha256`, a search or Wikipedia portrait) on both records, weight 1.5: Ramsay / "Ramsey", Dill / John Dill, Gavin / James M. Gavin. Book figures do not count (a group shot is linked from every person it shows). Supporting evidence only: a pair still needs name evidence. A merge now keeps the merged-away record's `images[]` and repoints the photo records' `depicts` to the survivor |
 | **Vetoes** | Conflicting middle initial, or different full surnames, with a large negative weight |
 
 There is no Grok verification step in the detector (the older "Grok verification" row was removed).

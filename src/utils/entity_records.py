@@ -483,6 +483,52 @@ def merge_map_mentions(primary: Dict[str, Any], secondary: Dict[str, Any]) -> in
     return added
 
 
+def image_identity(img: Any) -> Any:
+    """What makes two ``images[]`` entries one photo: its checksum (the same bytes from another
+    site), else its URL. None for an entry that is neither (not merged: kept as it is).
+    """
+    if not isinstance(img, dict):
+        return None
+    return img.get("sha256") or img.get("url") or None
+
+
+def _fill_missing_fields(kept: Dict[str, Any], dup: Any) -> None:
+    """Give the kept ``images[]`` entry the fields its duplicate has and it lacks."""
+    if isinstance(dup, dict):
+        for k, v in dup.items():
+            if v is not None and kept.get(k) is None:
+                kept[k] = v
+
+
+def merge_images(
+    primary: Dict[str, Any], secondary: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """Union the secondary record's ``images`` into the primary's (in place). A duplicate merge
+    deletes the secondary, so a photo only it held would otherwise lose its record while its file
+    stays (an orphan). An entry the primary holds already (same checksum or URL) is kept, and takes
+    the fields the secondary's copy has and it lacks (never overwriting one), so the secondary's
+    provenance is not dropped with its file. Returns the entries added (not the completed ones).
+    """
+    more = secondary.get("images")
+    if not isinstance(more, list) or not more:
+        return []
+    into = primary.get("images")
+    into = list(into) if isinstance(into, list) else []
+    have = {image_identity(i): i for i in into if image_identity(i) is not None}
+    added: List[Dict[str, Any]] = []
+    for img in more:
+        ident = image_identity(img)
+        if ident is not None and ident in have:
+            _fill_missing_fields(have[ident], img)
+            continue
+        into.append(img)
+        added.append(img)
+        if ident is not None:
+            have[ident] = img
+    primary["images"] = into
+    return added
+
+
 def _said_skipped_mentions(kind: str) -> None:
     """A mention list (or entry) that is not one is never merged silently (owner 2026-11-25,
     D2-7): counted, warned on the first and every 25th."""

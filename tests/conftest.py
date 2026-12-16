@@ -503,6 +503,16 @@ def _private_find_pages(monkeypatch, tmp_path_factory):
     )
     monkeypatch.setattr(find_pages, "_bucket", lambda: "")
     monkeypatch.setattr(find_pages, "_STORES", {})
+    from src.utils import photo_records
+
+    monkeypatch.setattr(
+        photo_records, "_LOCAL_DIR", tmp_path_factory.mktemp("photo_records")
+    )
+    from src.utils import photo_pending
+
+    monkeypatch.setattr(
+        photo_pending, "_LOCAL_DIR", tmp_path_factory.mktemp("photo_pending")
+    )
 
 
 @pytest.fixture(autouse=True)

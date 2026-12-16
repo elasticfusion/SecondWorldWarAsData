@@ -18,7 +18,7 @@ must stay SERIAL/locked, so this module ONLY parallelizes the fetch:
 
 Thread-safety (verified before shipping — see PR body):
   * each worker touches only its own ``person_data`` dict;
-  * the module caches ``_wikipedia_images`` / ``_grokipedia_slugs`` in
+  * the module caches ``_grokipedia_slugs`` / ``_wikipedia_pages`` in
     ``enrich_biographies`` are keyed per person and guarded there;
   * ``GrokClient`` already has a thread-safe ``_RateLimiter`` + ``_cache_lock``
     and shares a pooled ``requests.Session`` (urllib3 pool, maxsize 20 >> pool);

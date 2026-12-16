@@ -245,8 +245,9 @@ def _lookup(
     return str(item["survivor_id"]) if item and item.get("survivor_id") else None
 
 
-def resolve(entity: str, record_id: str) -> Optional[str]:
-    """The current id of a record: ``record_id`` itself when it was never merged, else the record
+def resolve(entity: str, record_id: str, consistent: bool = False) -> Optional[str]:
+    """The current id of a record (``consistent``: strongly consistent reads, for a decision that
+    deletes something): ``record_id`` itself when it was never merged, else the record
     that (finally) absorbed it. None when the pointers could not be read or form a cycle (said):
     the caller must not guess."""
     if not _valid(entity, record_id):
@@ -255,7 +256,7 @@ def resolve(entity: str, record_id: str) -> Optional[str]:
         table = _table()
         current, seen = record_id, {record_id}
         for _ in range(MAX_HOPS):
-            nxt = _lookup(table, entity, current)
+            nxt = _lookup(table, entity, current, consistent)
             if not nxt:
                 return current
             if nxt in seen:

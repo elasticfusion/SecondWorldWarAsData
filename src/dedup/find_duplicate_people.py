@@ -606,6 +606,33 @@ def _check_shared_external_urls(p1: Dict, p2: Dict) -> tuple[list[str], float]:
     return [], 0.0
 
 
+_SAME_PHOTO_WEIGHT = 1.5  # the same bytes, found and vision-confirmed for both names
+_WEB_PHOTO_SOURCES = frozenset({"openserp", "wikipedia"})
+
+
+def _web_photo_shas(person: Dict) -> set:
+    """The checksums of the person's own web photos (a search or Wikipedia portrait). A figure
+    printed in a book is no evidence: a group shot is linked from every person it shows.
+    """
+    return {
+        i["sha256"]
+        for i in person.get("images") or []
+        if isinstance(i, dict)
+        and i.get("sha256")
+        and i.get("candidate_source") in _WEB_PHOTO_SOURCES
+    }
+
+
+def _check_same_photo(p1: Dict, p2: Dict) -> tuple[list[str], float]:
+    """Check: the same photo file on both records (``same_photo``): two spellings of one person
+    (Ramsay / "Ramsey", Dill / John Dill) each got the same portrait. Supporting evidence only:
+    like every signal here it needs name evidence to make a candidate."""
+    shared = _web_photo_shas(p1) & _web_photo_shas(p2)
+    if shared:
+        return [f"same_photo: {sorted(shared)[0][7:19]}"], _SAME_PHOTO_WEIGHT
+    return [], 0.0
+
+
 def _check_shared_positions(p1: Dict, p2: Dict) -> tuple[list[str], float]:
     """Check 4: Shared positions."""
     if _has_shared_positions(p1, p2):
@@ -991,6 +1018,7 @@ def _score_pair(
         _check_event_overlap(person1, person2),
         alias,
         urls,
+        _check_same_photo(person1, person2),
     ]
 
     for reasons, conf in checks:
