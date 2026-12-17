@@ -26,7 +26,12 @@ def _patch(monkeypatch, *, nat_up, lock_held, count, state):
 
     monkeypatch.setattr(r, "_save_state", _save)
     reaped = {"n": 0}
-    monkeypatch.setattr(r, "_force_teardown", lambda *a: reaped.__setitem__("n", 1))
+    monkeypatch.setattr(
+        r,
+        "_force_teardown",
+        lambda *a: reaped.__setitem__("n", 1)
+        or {"openserp_scaled": True, "nat_delete_requested": True},
+    )
     monkeypatch.setattr(r, "_alert", lambda *a: None)
     # boto3 clients are only used by the real (now-patched) helpers; stub the import.
     monkeypatch.setattr(r, "handler", r.handler)  # no-op, keep reference

@@ -58,7 +58,7 @@ Phases 1/2/3 never tear NAT down; they only request `create`. Demand is `nat_man
 
 ```
 nat_manager receives {"action": "create"}
-  1. Take the DynamoDB lock `lock#nat-manager` (10 min TTL). If another invocation holds it,
+  1. Take the DynamoDB lock `lock#nat-manager` (it carries `expires_at`, 330 s, checked in the condition, so a timed-out holder never blocks the next create). If another invocation holds it,
      wait for that one to finish and return its result
   2. Create the interface VPC endpoints (list above)
   3. Find an existing NAT (tag Name={env}-nat, state not deleting/deleted/failed);
@@ -83,7 +83,11 @@ nat_teardown invoked by EventBridge (rate: 4 hours)
   1. If no NAT gateway exists → nothing to do
   2. If demand is present (leases, running tasks, OCR Batch jobs, pending Grok batches)
      → do nothing; schedule a one-shot re-check in 10 minutes (EventBridge Scheduler)
-  3. Otherwise → nat_manager(delete)
+  3. Otherwise → nat_manager(delete). If that attempt fails (no time left, answer unread,
+     FunctionError, endpoints not all deleted) it writes the row `nat#teardown#failed`
+     (TTL 1 h; not NAT demand) and re-arms the 10-minute re-check. While that row is live the
+     cheap DynamoDB gate does not read "nothing to do": it falls through to the EC2 NAT check,
+     so an idle NAT left up is deleted. A clean delete or an absent NAT clears the row.
   Any error → keep NAT
 ```
 
@@ -146,7 +150,8 @@ aws ec2 describe-nat-gateways \
   --query 'NatGateways[?State!=`deleted`].[NatGatewayId,State,CreateTime]' \
   --region us-east-1 --output table
 
-# Force delete (without "force": true, delete is refused while NAT demand is present)
+# Force delete (delete is refused while NAT demand is present; "force": true is honoured only
+# while the function has ALLOW_FORCE_DELETE=1: RUNBOOK.md "Break-glass: force-delete the NAT")
 aws lambda invoke --function-name dev-wwii-nat-manager \
   --payload '{"action": "delete", "force": true}' \
   --cli-binary-format raw-in-base64-out --region us-east-1 /tmp/out.json

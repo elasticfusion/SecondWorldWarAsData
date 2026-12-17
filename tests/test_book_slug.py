@@ -90,3 +90,44 @@ def test_the_ids_are_pinned():
     )
     assert event_id("USA-E-XChannel", "chapter8") == "51VBX1MM2G6YSTG633BDQVVHRY"
     assert book_id("USA-E-XChannel") != book_id("USA-E-XChannel-8")
+
+
+@pytest.mark.parametrize(
+    "key,slug",
+    [
+        # chapter content of any non-source type is named by its FOLDER, never its filename stem
+        ("contentrepository/Patton/chapter3/notes.txt", "Patton"),
+        ("contentrepository/Patton/chapter3/page.md", "Patton"),
+        ("contentrepository/_system/Patton/chapter3/notes.txt", "Patton"),
+        ("contentrepository/user-x/Patton/chapter3/notes.txt", "Patton"),
+        ("contentrepository/_system/Patton/chapter3/page.md", "Patton"),
+        ("contentrepository/user-x/Patton/chapter3/page.md", "Patton"),
+        # a source document is named by its FILE
+        ("contentrepository/books/Patton at the Bulge.pdf", "Patton_at_the_Bulge"),
+        ("contentrepository/_system/Foo/part1.pdf", "part1"),
+        ("contentrepository/user-x/Foo/Map One.png", "Map_One"),
+        ("contentrepository/Foo/page.htm", "page"),
+        ("contentrepository/Foo/talk.MP4", "talk"),
+    ],
+)
+def test_queued_key_book_follows_the_rule_of_the_keys_kind(key, slug):
+    assert bs.queued_key_book(key) == slug
+
+
+def test_txt_is_chapter_content_and_every_source_suffix_is_a_source_document():
+    assert bs.is_chapter_content_key("contentrepository/B/chapter1/a.txt")
+    assert bs.is_chapter_content_key("contentrepository/B/chapter1/a.md")
+    for suffix in bs.SOURCE_DOC_SUFFIXES:
+        assert not bs.is_chapter_content_key(f"contentrepository/x/B{suffix}")
+
+
+def test_the_trigger_media_split_and_the_slug_rule_share_one_suffix_set():
+    os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+    import lambda_handlers.trigger_handler as T
+
+    keys = [f"contentrepository/x/B{s}" for s in bs.SOURCE_DOC_SUFFIXES]
+    keys += ["contentrepository/x/B/chapter1/a.txt", "contentrepository/x/B/c.md"]
+    ocr, convert, video, parse = T._split_by_media(keys)
+    assert sorted(ocr + convert + video) == sorted(keys[:-2])
+    assert all(not bs.is_chapter_content_key(k) for k in ocr + convert + video)
+    assert all(bs.is_chapter_content_key(k) for k in parse)

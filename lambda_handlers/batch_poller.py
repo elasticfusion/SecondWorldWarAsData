@@ -5,7 +5,6 @@ Checks all pending batch jobs, updates status, and triggers
 ECS retrieve task when a batch completes.
 """
 
-import json
 import logging
 import os
 import time
@@ -16,7 +15,13 @@ import boto3
 
 from src.utils.record_lock import condition_failed
 from src.utils.aws_clients import cache_table_name, get_aws_region, get_dynamo_table
-from src.utils.observe import observe, observe_error, publish_alert
+from src.utils import job_queue, nat_lease
+from src.utils.observe import (
+    observe,
+    observe_error,
+    observe_warn_counted,
+    publish_alert,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -35,6 +40,22 @@ _PARTIAL_FAILURE_ALERT_PCT = float(os.getenv("BATCH_PARTIAL_FAILURE_ALERT_PCT", 
 _IN_TASK_ADOPT_S = int(os.getenv("BATCH_IN_TASK_ADOPT_SECONDS", str(2 * 3600)))
 
 
+_DEADLINE = [0.0]  # this invocation's end, so the NAT wait fits in the Lambda's time
+_DEADLINE_MARGIN_S = (
+    60  # kept for run_task, the claim and the notice after the NAT wait
+)
+
+
+def _nat_read_timeout_s() -> int:
+    """The read timeout for a synchronous nat-manager create: below what is left of this Lambda
+    (a create can run 300 s; the default 310 s timeout inside a 300 s Lambda was killed by the
+    runtime first), keeping ``_DEADLINE_MARGIN_S`` for run_task, the claim and the notice.
+    0: not enough time is left to invoke at all (the caller reports not_ready).
+    """
+    left = _DEADLINE[0] - time.time() if _DEADLINE[0] else None
+    return nat_lease.read_timeout_for(left, _DEADLINE_MARGIN_S)
+
+
 def handler(event, _context):
     """Poll pending batch jobs OR trigger a new submit-only ECS task.
 
@@ -42,6 +63,8 @@ def handler(event, _context):
     Direct invoke with {"action": "submit", "phase": "phase3", "book": "..."} → launches submit task.
     """
     action = event.get("action", "poll")
+    remaining = getattr(_context, "get_remaining_time_in_millis", None)
+    _DEADLINE[0] = time.time() + remaining() / 1000.0 if remaining else 0.0
 
     if action == "submit":
         return _handle_submit(event)
@@ -114,17 +137,45 @@ def _handle_submit(event: dict) -> dict:
         return held
 
     # Create networking first
-    try:
-        lam = boto3.client("lambda", region_name=REGION)
-        lam.invoke(
-            FunctionName=f"{ENV_NAME}-wwii-nat-manager",
-            InvocationType="RequestResponse",
-            Payload=json.dumps({"action": "create"}).encode(),
+    read_timeout = _nat_read_timeout_s()
+    if not read_timeout:
+        observe_error(
+            "batch",
+            "submit_nat_no_time",
+            phase=phase,
+            book=book,
+            note="too little of this Lambda's time is left to ask nat-manager for the NAT, so "
+            "no submit task was started: re-invoke the submit",
         )
-        logger.info("Networking created for submit task")
-    except Exception as e:
-        logger.error("Failed to create networking: %s", e)
+        return {"error": "networking not ready: no time left", "status": "not_ready"}
+    try:
+        answer = nat_lease.invoke_nat_manager(
+            {"action": "create"},
+            env_name=ENV_NAME,
+            read_timeout_s=read_timeout,
+        )
+    except Exception as e:  # noqa: BLE001 - said below, the submit is not started
+        observe_error(
+            "batch",
+            "submit_nat_invoke_failed",
+            phase=phase,
+            book=book,
+            error=type(e).__name__,
+            note="the nat-manager create invoke failed, so no submit task was started: "
+            "check the nat-manager Lambda log, then re-invoke the submit",
+        )
         return {"error": f"networking failed: {e}"}
+    if answer is None:  # FunctionError (said by the helper)
+        observe_error(
+            "batch",
+            "submit_nat_create_failed",
+            phase=phase,
+            book=book,
+            note="the nat-manager create failed (FunctionError), so no submit task was "
+            "started: read the nat-manager Lambda log, then re-invoke the submit",
+        )
+        return {"error": "networking failed: nat-manager returned a FunctionError"}
+    logger.info("Networking create answered %s for submit task", answer.get("status"))
 
     # Launch ECS task with --submit-only
     ecs = boto3.client("ecs", region_name=REGION)
@@ -161,15 +212,31 @@ def _handle_submit(event: dict) -> dict:
         )
         if not resp.get("tasks") or resp.get("failures"):
             # ECS placement failure (FARGATE_SPOT capacity/quota) — run_task does not raise.
-            logger.error(
-                "Submit task placed no task (failures=%s)", resp.get("failures")
+            observe_error(
+                "batch",
+                "submit_task_not_placed",
+                phase=phase,
+                book=book,
+                failures=str(resp.get("failures"))[:200],
+                note="ECS placed no submit task (Fargate Spot capacity or quota), so the "
+                "batch was NOT submitted: re-invoke the submit later, or check the ECS "
+                "service quotas",
             )
             return {"error": f"run_task placed no task: {resp.get('failures')}"}
         task_arn = resp["tasks"][0]["taskArn"]
         logger.info("Started submit task %s (%s/%s)", task_arn, phase, book)
         return {"task_arn": task_arn, "phase": phase, "book": book}
-    except Exception as e:
-        logger.error("Failed to start submit task: %s", e)
+    except Exception as e:  # noqa: BLE001 - said, returned to the invoker
+        observe_error(
+            "batch",
+            "submit_task_start_failed",
+            phase=phase,
+            book=book,
+            error=type(e).__name__,
+            note="the submit task could not be started, so the batch was NOT submitted: check "
+            "the poller role's ecs:RunTask / iam:PassRole and the network config, then "
+            "re-invoke the submit",
+        )
         return {"error": str(e)}
 
 
@@ -503,14 +570,6 @@ def _mark_failed(batch_id: str) -> None:
     )
 
 
-def _nat_reported_ready(body: str) -> bool:
-    """Whether the nat-manager's answer says the NAT and its route are up."""
-    try:
-        return json.loads(body or "{}").get("status") == "ready"
-    except (ValueError, AttributeError):
-        return False
-
-
 # A claim covers the launch (one Lambda run, <= 300 s) until the task is started, then the
 # retrieve's run. A Lambda that dies mid-launch (timeout) left a 6 h claim that blocked the
 # batch's retrieve for 6 h (2026-11-11): the claim is short until the launch, and an EXPIRED
@@ -535,7 +594,7 @@ def _claim_retrieve(batch_id: str) -> bool:
     try:
         table.put_item(
             Item={
-                "cache_key": f"retrieve#{batch_id}",
+                "cache_key": job_queue.retrieve_claim_key(batch_id),
                 "ttl": now + _LAUNCH_CLAIM_S,
                 "claimed_at": now,
             },
@@ -560,7 +619,7 @@ def _hold_retrieve(batch_id: str, attempts: int = 3) -> bool:
     for attempt in range(attempts):
         try:
             get_dynamo_table(CACHE_TABLE, region=REGION).update_item(
-                Key={"cache_key": f"retrieve#{batch_id}"},
+                Key={"cache_key": job_queue.retrieve_claim_key(batch_id)},
                 UpdateExpression="SET #ttl = :ttl",
                 ExpressionAttributeNames={"#ttl": "ttl"},
                 ExpressionAttributeValues={":ttl": int(_t.time()) + _RUN_CLAIM_S},
@@ -587,7 +646,7 @@ def _release_retrieve(batch_id: str) -> None:
     """Release a per-batch retrieve claim (on launch failure, so it retries)."""
     try:
         get_dynamo_table(CACHE_TABLE, region=REGION).delete_item(
-            Key={"cache_key": f"retrieve#{batch_id}"}
+            Key={"cache_key": job_queue.retrieve_claim_key(batch_id)}
         )
     except Exception as e:
         logger.warning("Failed to release retrieve claim %s: %s", batch_id, e)
@@ -600,6 +659,33 @@ def _retrieve_env(job: dict) -> list:
     if job.get("chapters"):
         env.append({"name": "PHASE2_CHAPTERS", "value": job["chapters"]})
     return env
+
+
+def _create_nat_for_retrieve(batch_id: str) -> bool:
+    """Ask nat-manager (synchronously) for the NAT a retrieve task needs. True when it answered
+    ``ready``; False when it did not, or no time is left to ask (not_ready): the caller then
+    waits for the NAT itself."""
+    read_timeout = _nat_read_timeout_s()
+    try:
+        if not read_timeout:
+            raise TimeoutError("no time left for the nat-manager create")
+        answer = nat_lease.invoke_nat_manager(
+            {"action": "create"},
+            env_name=ENV_NAME,
+            read_timeout_s=read_timeout,
+        )
+        return (answer or {}).get("status") == "ready"
+    except Exception as e:  # noqa: BLE001 - the NAT wait still runs
+        observe_warn_counted(
+            "batch",
+            "retrieve_nat_invoke_failed",
+            key=(batch_id,),
+            batch=batch_id,
+            error=type(e).__name__,
+            note="the nat-manager create invoke failed; the poller waits for the NAT instead. "
+            "If retrieve tasks then fail to start, check the nat-manager Lambda log",
+        )
+        return False
 
 
 def _trigger_retrieve(job: dict) -> bool:
@@ -623,21 +709,7 @@ def _trigger_retrieve(job: dict) -> bool:
     )
 
     # First, ensure networking is up
-    nat_ready = False
-    try:
-        lam = boto3.client("lambda", region_name=REGION)
-        resp = lam.invoke(
-            FunctionName=f"{ENV_NAME}-wwii-nat-manager",
-            InvocationType="RequestResponse",
-            Payload=json.dumps({"action": "create"}).encode(),
-        )
-        body = resp["Payload"].read().decode()
-        if resp.get("FunctionError"):
-            logger.error("nat_manager error: %s", body)
-        else:
-            nat_ready = _nat_reported_ready(body)
-    except Exception as e:
-        logger.warning("Failed to invoke nat_manager: %s", e)
+    nat_ready = _create_nat_for_retrieve(batch_id)
 
     # Wait for NAT only if the manager did not already report it ready (it blocks until the NAT
     # and its route are up, ~3 min from cold: waiting again overran the 300 s Lambda, 2026-11-11)
@@ -707,10 +779,13 @@ def _wait_for_nat(max_seconds: int = None) -> None:
     """Poll until NAT gateway is available."""
     if max_seconds is None:
         max_seconds = int(os.environ.get("NAT_WAIT_SECONDS", "180"))
+    if _DEADLINE[0]:  # never wait past the Lambda's own deadline
+        max_seconds = min(
+            max_seconds, int(_DEADLINE[0] - time.time() - _DEADLINE_MARGIN_S)
+        )
     ec2 = boto3.client("ec2", region_name=REGION)
-    import time
 
-    for _ in range(max_seconds // 10):
+    for _ in range(max(0, max_seconds) // 10):
         try:
             resp = ec2.describe_nat_gateways(
                 Filters=[
@@ -724,8 +799,15 @@ def _wait_for_nat(max_seconds: int = None) -> None:
             if any(g["State"] == "available" for g in gateways):
                 logger.info("Networking ready for retrieve task")
                 return
-        except Exception as e:
-            logger.debug("NAT check error: %s", e)
+        except Exception as e:  # noqa: BLE001 - counted; the wait goes on
+            observe_warn_counted(
+                "batch",
+                "nat_check_failed",
+                key=(type(e).__name__,),
+                error=type(e).__name__,
+                note="the poller cannot read the NAT state (ec2:DescribeNatGateways); "
+                "the retrieve task is launched without waiting. Check the poller role",
+            )
         time.sleep(10)
     logger.warning("NAT not available after %ds — launching task anyway", max_seconds)
 

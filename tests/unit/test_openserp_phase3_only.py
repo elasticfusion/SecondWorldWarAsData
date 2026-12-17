@@ -109,19 +109,21 @@ def test_entrypoint_ensures_nat_for_phase2_and_phase3_not_phase01():
         ee._ensure_nat_if_needed("phase1_parse.py")
         b3.client.assert_not_called()
 
-    # phase2 -> NAT create invoked (Grok/Wiki need internet)
-    with patch.object(ee, "boto3") as b3:
-        b3.client.return_value.invoke.return_value = _ready_resp()
+    # phase2 -> NAT create invoked (Grok/Wiki need internet); the invoke goes through
+    # nat_lease.nat_manager_client (a bounded, non-retrying client), i.e. boto3.client itself
+    with patch("boto3.client") as client:
+        client.return_value.invoke.return_value = _ready_resp()
         ee._ensure_nat_if_needed("phase2_extract.py")
-        b3.client.return_value.invoke.assert_called_once()
-        payload = b3.client.return_value.invoke.call_args.kwargs["Payload"]
+        client.return_value.invoke.assert_called_once()
+        payload = client.return_value.invoke.call_args.kwargs["Payload"]
         assert b"create" in payload
+        assert client.call_args.kwargs["config"].retries["max_attempts"] == 1
 
     # phase3 -> NAT create invoked too
-    with patch.object(ee, "boto3") as b3:
-        b3.client.return_value.invoke.return_value = _ready_resp()
+    with patch("boto3.client") as client:
+        client.return_value.invoke.return_value = _ready_resp()
         ee._ensure_nat_if_needed("phase3_enrich_data.py")
-        b3.client.return_value.invoke.assert_called_once()
+        client.return_value.invoke.assert_called_once()
 
 
 def test_ensure_nat_fail_loud_on_not_ready(caplog):

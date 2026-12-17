@@ -99,6 +99,30 @@ def content_slug(key: str) -> str:
         return _validated("", key)
 
 
+# The SOURCE-document suffixes: what the intake trigger sends to Phase 0 (OCR / convert / video).
+# ONE definition, shared with lambda_handlers/trigger_handler._split_by_media, so the media split
+# and the slug rule below cannot drift apart. Anything else (.md, .txt, ...) is chapter content.
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp")
+VIDEO_SUFFIXES = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v")
+OCR_SUFFIXES = (".pdf",) + IMAGE_SUFFIXES
+CONVERT_SUFFIXES = (".epub", ".docx", ".html", ".htm", ".xhtml")
+SOURCE_DOC_SUFFIXES = OCR_SUFFIXES + CONVERT_SUFFIXES + VIDEO_SUFFIXES
+
+
+def is_chapter_content_key(key: str) -> bool:
+    """True for the keys ``content_slug`` names: everything that is NOT a source document (the
+    ``.md``/``.txt`` the trigger sends straight to Phase 1). A source document (PDF/image/EPUB/
+    DOCX/HTML/video: ``SOURCE_DOC_SUFFIXES``) is named by ``book_slug``. The one place that says
+    which of the two rules a queued key follows.
+    """
+    return not (key or "").lower().endswith(SOURCE_DOC_SUFFIXES)
+
+
+def queued_key_book(key: str) -> str:
+    """The slug of a ``pending#content`` key by the rule of its kind (``UNKNOWN`` if unsafe)."""
+    return content_slug(key) if is_chapter_content_key(key) else book_slug(key)
+
+
 def chapter_file_book(path: Any) -> Optional[str]:
     """The slug of a Phase-1/2 chapter file (``<root>/<slug>/chapterN-parsed.json`` /
     ``-event.json``): its folder - the same folder rule as chapter content. None when the folder

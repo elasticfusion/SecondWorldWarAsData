@@ -68,3 +68,48 @@ def release(table: Any, key: str) -> None:
             err=type(e).__name__,
             note="the alert waits one window",
         )
+
+
+DAILY_SECONDS = 24 * 3600
+DAILY_PREFIX = "alert#daily#"
+
+
+def daily_key(scope: str, event: str) -> str:
+    """The marker row of a once-a-day alert: ``alert#daily#<scope>.<event>``. A role that sends
+    the alert may write ``alert#daily#<scope>.*`` (cloudformation/compute.yaml)."""
+    return f"{DAILY_PREFIX}{scope}.{event}"
+
+
+def observe_error_daily(
+    table: Any, scope: str, event: str, *, note: str, **fields: Any
+) -> bool:
+    """``observe_error`` that reaches the operator at most once a day (across invocations) while
+    the fault lasts: a fault that outlives a day is alerted again (the date is in the dedup key).
+    The repeats in between are one INFO line each (the alert already says what to do). A claimed
+    day whose alert was not delivered (no topic, SNS down) is given back, so the next run tries
+    again. True when the alert was delivered now. Never raises."""
+    from src.utils.observe import observe_alert
+
+    now = time.time()
+    key = daily_key(scope, event)
+    try:
+        if not claim(table, key, DAILY_SECONDS, now):
+            logger.info(
+                "%s.%s: fault continues, alerted within the last 24 h (not repeated)",
+                scope,
+                event,
+            )
+            return False
+        sent = observe_alert(
+            scope,
+            event,
+            note=note,
+            dedup_key=f"{scope}.{event}.{int(now // DAILY_SECONDS)}",
+            **fields,
+        )
+        if not sent:
+            release(table, key)
+        return bool(sent)
+    except Exception:  # noqa: BLE001 - an alert must never break the caller
+        logger.warning("daily alert %s.%s failed", scope, event, exc_info=True)
+        return False

@@ -39,7 +39,8 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from collections import Counter
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.utils.ddb_scan import scan_prefix
 from src.utils.record_lock import condition_failed as _condition_failed
@@ -555,6 +556,229 @@ def hold_for_review(table: Any, book: str, reason: str = "") -> bool:
 def finish(table: Any, kind: str, book: str) -> None:
     """The book's phase succeeded: remove its own row (absent is fine)."""
     table.delete_item(Key={"cache_key": row_key(kind, book)})
+
+
+# a queued book the reconcile has launched this many times and whose row is still there: said once
+RELAUNCH_ALERT_AFTER = 5
+
+
+def count_relaunch(
+    table: Any, kind: str, book: str, alert_after: int = RELAUNCH_ALERT_AFTER
+) -> int:
+    """The reconcile launched ``kind``'s task for ``book`` again: count it on the book's row
+    (atomic ADD; a row that is gone is NOT created) and, at ``alert_after`` launches, say it ONCE
+    (``relaunch_alerted`` on the row). A run that settles removes the row (or its keys), so the
+    count is only ever high for a book whose row is never cleared: the loop this exists to catch.
+    Returns the count (0: no row, or the write failed: said). Never raises."""
+    key = {"cache_key": row_key(kind, book)}
+    try:
+        resp = table.update_item(
+            Key=key,
+            UpdateExpression="ADD launches :one",
+            ConditionExpression="attribute_exists(cache_key)",
+            ExpressionAttributeValues={":one": 1},
+            ReturnValues="UPDATED_NEW",
+        )
+        count = int((resp.get("Attributes") or {}).get("launches", 0))
+        if count >= alert_after:
+            _alert_relaunching(table, key, kind, book, count)
+        return count
+    except Exception as e:  # noqa: BLE001 - counted: the launch itself must go on
+        if not _condition_failed(e):
+            observe_warn_counted(
+                "queue",
+                "relaunch_count_failed",
+                key=(kind, type(e).__name__),
+                kind=kind,
+                err=type(e).__name__,
+                note="a reconcile launch could not be counted on its queue row, so a book that "
+                "is relaunched for ever would go unnoticed: check the trigger role's "
+                "dynamodb:UpdateItem on pending#*",
+            )
+        return 0
+
+
+def _alert_relaunching(table: Any, key: dict, kind: str, book: str, count: int) -> None:
+    try:
+        table.update_item(
+            Key=key,
+            UpdateExpression="SET relaunch_alerted = :t",
+            ConditionExpression="attribute_exists(cache_key) AND attribute_not_exists(relaunch_alerted)",
+            ExpressionAttributeValues={":t": int(time.time())},
+        )
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - already said (condition), or said next launch
+        if not _condition_failed(e):
+            logger.warning("relaunch marker for %s not written: %s", book, e)
+        return
+    observe_error(
+        "queue",
+        "relaunching",
+        kind=kind,
+        book=book,
+        launches=count,
+        note=f"{book}'s {kind} task has been launched {count} times by the reconcile and its "
+        f"queue row (pending#{kind}#{book}) is still there, so it keeps being launched. Read "
+        f"the last {kind} run's log: it does not settle its keys. If the row is a leftover "
+        f"marker, delete it (nothing is lost: the book's files stay in S3)",
+    )
+
+
+PRUNE_ATTEMPTS = 6
+
+
+class PruneConflict(RuntimeError):
+    """The row kept changing under ``prune_keys``: nothing was removed (the keys stay queued)."""
+
+
+def prune_keys(
+    table: Any,
+    row: str,
+    *,
+    consumed: Sequence[str] = (),
+    match: Optional[Callable[[str], bool]] = None,
+    attempts: int = PRUNE_ATTEMPTS,
+) -> int:
+    """Remove processed keys from the ``keys`` list of queue row ``row`` (a full ``cache_key``,
+    e.g. ``pending#parsed#<book>`` or ``pending#content``) WITHOUT losing keys appended meanwhile.
+
+    The trigger appends with ``list_append`` at any time, so a read, filter and unconditional
+    write (or a delete) drops a key appended in between. Here every write is conditional on the
+    list that was read (``keys = :observed``); on a conflict the row is read again and the same
+    removal re-applied to the new list, so a concurrently appended key always stays. Removes one
+    occurrence per entry of ``consumed`` (a key re-appended after it was read stays queued) and
+    every key ``match`` accepts. A row left with no keys is deleted (same condition), unless it
+    carries a marker attribute (``book``): then only ``keys`` is removed and the marker stays
+    (see ``_write_pruned``). Returns how many keys were removed (0: the row or the keys are
+    already gone). Raises ``PruneConflict`` after ``attempts`` conflicts, and
+    any DynamoDB error that is not the condition: the caller says it (the keys stay queued).
+    """
+    key = {"cache_key": row}
+    for _ in range(max(1, attempts)):
+        item = table.get_item(Key=key, ConsistentRead=True).get("Item") or {}
+        observed = list(item.get("keys") or [])
+        remaining = _keys_left(observed, consumed, match)
+        removed = len(observed) - len(remaining)
+        if not removed:
+            return 0
+        try:
+            _write_pruned(table, key, observed, remaining, _has_marker(item))
+            return removed
+        except Exception as e:  # noqa: BLE001 - only the condition is retried
+            if not _condition_failed(e):
+                raise
+    raise PruneConflict(f"{row} changed under {attempts} attempts")
+
+
+def _keys_left(
+    observed: List[str],
+    consumed: Sequence[str],
+    match: Optional[Callable[[str], bool]],
+) -> List[str]:
+    """``observed`` without one occurrence per ``consumed`` entry and every key ``match`` accepts."""
+    owed = Counter(consumed)
+    left: List[str] = []
+    for k in observed:
+        if owed.get(k, 0) > 0:
+            owed[k] -= 1
+        elif not (match and match(k)):
+            left.append(k)
+    return left
+
+
+_ROW_BASE_ATTRS = frozenset(
+    {"cache_key", "keys", "ttl", "launches", "relaunch_alerted"}  # + count_relaunch
+)
+
+
+def _has_marker(item: dict) -> bool:
+    """True when the queue row carries an attribute besides its key list (e.g. the ``book`` marker
+    ``_queue_pending_parsed_book`` sets): pruning must not delete such a row."""
+    return any(a not in _ROW_BASE_ATTRS for a in item)
+
+
+def _write_pruned(
+    table: Any,
+    key: dict,
+    observed: List[str],
+    remaining: List[str],
+    marker: bool = False,
+) -> None:
+    """Write ``remaining`` only if the list is still ``observed``. An emptied row is deleted
+    (same condition), unless it carries a marker attribute: then only ``keys`` is removed and the
+    keys-less row stays, as the marker it is (``_read_manifest`` reads no keys from it and the
+    run scans S3 for the book's unprocessed files; ``pending_books`` still lists the book).
+    """
+    guard = {
+        "ConditionExpression": "#k = :old",
+        "ExpressionAttributeNames": {"#k": "keys"},
+    }
+    if remaining:
+        table.update_item(
+            Key=key,
+            UpdateExpression="SET #k = :new",
+            ExpressionAttributeValues={":new": remaining, ":old": observed},
+            **guard,
+        )
+    elif marker:
+        table.update_item(
+            Key=key,
+            UpdateExpression="REMOVE #k",
+            ExpressionAttributeValues={":old": observed},
+            **guard,
+        )
+    else:
+        table.delete_item(
+            Key=key, ExpressionAttributeValues={":old": observed}, **guard
+        )
+
+
+def now_ms() -> int:
+    """The clock of a Phase 2 marker row's ``queued_at`` and of a run's ``read_at`` (milliseconds,
+    so a marker queued just after a read in the same second is not mistaken for a served one).
+    """
+    return int(time.time() * 1000)
+
+
+# ``queued_at`` is the trigger Lambda's clock, ``read_at`` the ECS task's. The two can differ by a
+# little, so a marker queued just after a read could look as if it was queued before it and be
+# dropped unserved. ``drop_served_marker`` therefore trusts only markers queued this much BEFORE
+# the read; one queued within it survives and costs one extra (idempotent) run.
+CLOCK_SKEW_ALLOWANCE_MS = 2000
+
+MARKER_UPDATE = "SET book = if_not_exists(book, :b), queued_at = :now"
+
+
+def marker_values(book: str) -> dict:
+    """``ExpressionAttributeValues`` of ``MARKER_UPDATE``: the trigger's keys-less request for a
+    book's Phase 2, stamped so ``drop_served_marker`` can tell a request made during a run.
+    """
+    return {":b": book, ":now": now_ms()}
+
+
+def drop_served_marker(table: Any, row: str, read_at: int) -> bool:
+    """Delete the keys-less marker row ``row`` once the run that read it at ``read_at`` is done:
+    only when it holds no keys and was queued no later than the read less ``CLOCK_SKEW_ALLOWANCE_MS``
+    (a marker queued while the run worked, or keys appended meanwhile, survive for the next run). Without this a served
+    marker stays for ever and the hourly reconcile relaunches the book's Phase 2 each time.
+    Returns True when the row was deleted; a failed condition is the normal "not served" case.
+    """
+    try:
+        table.delete_item(
+            Key={"cache_key": row},
+            ConditionExpression=(
+                "attribute_not_exists(#k) AND "
+                "(attribute_not_exists(queued_at) OR queued_at <= :read_at)"
+            ),
+            ExpressionAttributeNames={"#k": "keys"},
+            ExpressionAttributeValues={":read_at": read_at - CLOCK_SKEW_ALLOWANCE_MS},
+        )
+        return True
+    except Exception as e:  # noqa: BLE001 - only the condition is expected here
+        if _condition_failed(e):
+            return False
+        raise
 
 
 def claim_attempt(

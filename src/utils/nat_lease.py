@@ -54,7 +54,9 @@ def _task_id() -> str:
 
 
 def acquire_lease(
-    ttl_seconds: int = DEFAULT_LEASE_TTL, task_id: Optional[str] = None
+    ttl_seconds: int = DEFAULT_LEASE_TTL,
+    task_id: Optional[str] = None,
+    event: str = "lease_acquire_failed",
 ) -> bool:
     """Register this task's NAT demand. Idempotent (re-put refreshes the lease).
 
@@ -73,8 +75,24 @@ def acquire_lease(
         )
         logger.info("Acquired NAT lease: %s%s", LEASE_PREFIX, tid)
         return True
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("Failed to acquire NAT lease: %s", e)
+    except Exception as e:  # noqa: BLE001 - said (counted); the pipeline is not blocked
+        from src.utils.observe import observe_warn_counted
+
+        # One line per failure, uncounted: the CloudWatch metric filter NatLeaseFailures
+        # (cloudformation/events.yaml) counts this exact text; the counted warning below is
+        # throttled (1st and every 10th) and would starve the alarm (threshold 5 in 5 min).
+        logger.warning("Failed to acquire NAT lease: %s (%s)", tid, type(e).__name__)
+        observe_warn_counted(
+            "nat",
+            event,
+            key=(tid, type(e).__name__),
+            every=10,
+            task=tid,
+            error=type(e).__name__,
+            note="this task's NAT demand is not registered, so the NAT may be torn down under "
+            "the live task (running-task checks are the only safeguard): check the task "
+            "role's dynamodb:PutItem on nat#lease#*",
+        )
         return False
 
 
@@ -82,7 +100,9 @@ def heartbeat_lease(
     ttl_seconds: int = DEFAULT_LEASE_TTL, task_id: Optional[str] = None
 ) -> None:
     """Extend this task's lease TTL. Called periodically alongside the S3 sync loop."""
-    acquire_lease(ttl_seconds=ttl_seconds, task_id=task_id)
+    acquire_lease(
+        ttl_seconds=ttl_seconds, task_id=task_id, event="lease_heartbeat_failed"
+    )
 
 
 def release_lease(task_id: Optional[str] = None) -> None:
@@ -91,8 +111,18 @@ def release_lease(task_id: Optional[str] = None) -> None:
     try:
         _table().delete_item(Key={"cache_key": f"{LEASE_PREFIX}{tid}"})
         logger.info("Released NAT lease: %s%s", LEASE_PREFIX, tid)
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("Failed to release NAT lease: %s", e)
+    except Exception as e:  # noqa: BLE001 - the lease lapses by TTL
+        from src.utils.observe import observe_warn_counted
+
+        observe_warn_counted(
+            "nat",
+            "lease_release_failed",
+            key=(tid, type(e).__name__),
+            task=tid,
+            error=type(e).__name__,
+            note="the NAT lease was not released and keeps the NAT up until it lapses "
+            f"({DEFAULT_LEASE_TTL // 60} min): check the task role's dynamodb:DeleteItem on nat#lease#*",
+        )
 
 
 def live_lease_count(region: Optional[str] = None) -> int:
@@ -143,8 +173,113 @@ def has_nat_demand(
     return live_lease_count(region) > 0
 
 
+# nat-manager's Lambda Timeout is 300 s (cloudformation/compute.yaml): a client that gives up sooner
+# (boto3's default read timeout is 60 s, and botocore RETRIES a read timeout) re-invokes a create
+# that is still running. The read timeout must exceed the callee's timeout.
+NAT_MANAGER_READ_TIMEOUT_S = 310
+
+
+MIN_READ_TIMEOUT_S = 30
+
+
+def read_timeout_for(remaining_s: Optional[float], margin_s: int) -> int:
+    """The read timeout for a synchronous nat-manager invoke made from a Lambda with
+    ``remaining_s`` seconds left (None: unknown, a local run): nat-manager's own timeout, but
+    never past the CALLER's deadline less ``margin_s`` (kept for the caller to report and finish).
+    The ``MIN_READ_TIMEOUT_S`` floor applies only when that much fits: when less is left this
+    returns 0 and the caller must NOT invoke (it reports not_ready; the next run retries).
+    The one place that derives it (the poller and the teardown decider).
+    """
+    if remaining_s is None:
+        return NAT_MANAGER_READ_TIMEOUT_S
+    fits = int(remaining_s) - margin_s
+    if fits < MIN_READ_TIMEOUT_S:
+        return 0
+    return min(NAT_MANAGER_READ_TIMEOUT_S, fits)
+
+
+def nat_manager_client(read_timeout_s: int = NAT_MANAGER_READ_TIMEOUT_S):
+    """A Lambda client for SYNCHRONOUS nat-manager invokes: a read timeout above the callee's,
+    no botocore retries (one create/delete at a time; a retried invoke re-ran a create that was
+    still working). The one place that builds it."""
+    import boto3
+    from botocore.config import Config
+
+    from src.utils.aws_clients import get_aws_region
+
+    return boto3.client(
+        "lambda",
+        region_name=get_aws_region(),
+        config=Config(
+            read_timeout=read_timeout_s,
+            connect_timeout=10,
+            retries={"max_attempts": 1},
+        ),
+    )
+
+
+def _nat_manager_name(env_name: Optional[str] = None) -> str:
+    return f"{env_name or os.getenv('ENV_NAME', 'dev')}-wwii-nat-manager"
+
+
+def _error_type(text: str) -> str:
+    """The ``errorType`` of a Lambda FunctionError payload ('unknown' when it has none): never the
+    message or the stack trace, which can carry values."""
+    import json
+
+    try:
+        found = json.loads(text).get("errorType")
+    except (ValueError, AttributeError):
+        return "unknown"
+    return str(found)[:80] if found else "unknown"
+
+
+def invoke_nat_manager(
+    request: dict,
+    *,
+    env_name: Optional[str] = None,
+    read_timeout_s: int = NAT_MANAGER_READ_TIMEOUT_S,
+    client=None,
+) -> Optional[dict]:
+    """Invoke the nat-manager Lambda SYNCHRONOUSLY with ``request`` (e.g. {"action": "create"}).
+    Returns its answer ({} when the payload is not a JSON object), or None when the Lambda itself
+    failed (``FunctionError``: said, with the action). Raises on an invoke error (timeout,
+    throttle, permissions): the caller decides. The one sync-invoke path for the poller, the
+    teardown decider and the task entrypoint."""
+    import json
+
+    from src.utils.observe import observe_warn_counted
+
+    lam = client or nat_manager_client(read_timeout_s)
+    resp = lam.invoke(
+        FunctionName=_nat_manager_name(env_name),
+        InvocationType="RequestResponse",
+        Payload=json.dumps(request).encode(),
+    )
+    body = resp["Payload"].read() if resp.get("Payload") else b""
+    text = body.decode("utf-8", "replace")
+    if resp.get("FunctionError"):
+        observe_warn_counted(
+            "nat",
+            "manager_function_error",
+            key=(str(request.get("action", "")),),
+            action=str(request.get("action", "")),
+            error=_error_type(text),
+            note="the nat-manager Lambda failed (FunctionError): read its CloudWatch logs; "
+            "the caller treats the NAT as not ready and retries",
+        )
+        return None
+    try:
+        payload = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def ensure_nat_ready(
-    timeout_s: int = 45, env_name: Optional[str] = None, read_timeout_s: int = 60
+    timeout_s: int = 45,
+    env_name: Optional[str] = None,
+    read_timeout_s: int = 60,
 ) -> bool:
     """Bring the NAT up and CONFIRM it is ready (NAT + required interface endpoints available).
 
@@ -153,30 +288,14 @@ def ensure_nat_ready(
     timeouts). False when not ready in time or an invoke failed; the caller retries or alerts.
     Call from OUTSIDE the VPC, or while egress exists: the Lambda API endpoint is part of the NAT
     cycle. Never raises."""
-    import json
-
-    import boto3
-
-    from src.utils.aws_clients import get_aws_region
-
-    from botocore.config import Config
-
     # ``read_timeout_s``: how long the synchronous create may block (nat-manager runs up to 300 s;
     # a caller with less time left passes less). Never retried: one create at a time.
-    lam = boto3.client(
-        "lambda",
-        region_name=get_aws_region(),
-        config=Config(read_timeout=read_timeout_s, retries={"max_attempts": 1}),
-    )
-    fn = f"{env_name or os.getenv('ENV_NAME', 'dev')}-wwii-nat-manager"
+    lam = nat_manager_client(read_timeout_s)
 
     def call(action: str) -> dict:
-        resp = lam.invoke(
-            FunctionName=fn,
-            InvocationType="RequestResponse",
-            Payload=json.dumps({"action": action}).encode(),
+        return (
+            invoke_nat_manager({"action": action}, env_name=env_name, client=lam) or {}
         )
-        return json.loads(resp["Payload"].read() or b"{}")
 
     try:
         if call("create").get("status") == "ready":

@@ -30,7 +30,6 @@ LEASE_TTL_S = int(
     os.getenv("UPDATER_LEASE_TTL_SECONDS", "7200")
 )  # 120 min > the build's queue (15) + run (90) timeouts
 NAT_READY_TIMEOUT_S = int(os.getenv("NAT_READY_TIMEOUT_SECONDS", "240"))
-NAT_CREATE_READ_S = 310  # nat-manager's synchronous create runs up to 300 s
 RESERVE_S = 30  # kept back for the alert / build start after the NAT wait
 
 
@@ -43,12 +42,17 @@ def handler(event, context):
             "check the launcher role's dynamodb:PutItem on the cache table (CloudFormation); "
             "without the lease the NAT may be torn down under the build",
         )
-    if not nat_lease.ensure_nat_ready(
-        _ready_budget_s(context), env_name=env, read_timeout_s=NAT_CREATE_READ_S
+    read_s = _create_read_s(context)
+    if not read_s or not nat_lease.ensure_nat_ready(
+        _ready_budget_s(context, read_s), env_name=env, read_timeout_s=read_s
     ):
         nat_lease.release_lease(task_id=LEASE_ID)
         return _fail(
-            f"the NAT was not ready within {NAT_READY_TIMEOUT_S} s",
+            (
+                f"the NAT was not ready within {NAT_READY_TIMEOUT_S} s"
+                if read_s
+                else "too little Lambda time was left to ask for the NAT"
+            ),
             f"check the {env}-wwii-nat-manager Lambda's log; today's OpenSERP update is skipped "
             "(dev keeps its current image) and tomorrow's run tries again",
         )
@@ -70,15 +74,31 @@ def handler(event, context):
     return {"status": "started", "build": build["id"]}
 
 
-def _ready_budget_s(context) -> int:
-    """How long the NAT may take after its create: ``NAT_READY_TIMEOUT_S``, cut so the create, the
-    wait and ``RESERVE_S`` for the alert or the build start fit the Lambda's remaining time (a
-    timeout there would end the run silently)."""
+def _remaining_s(context):
     remaining = getattr(context, "get_remaining_time_in_millis", None)
-    if not remaining:
+    return remaining() / 1000.0 if remaining else None
+
+
+def _create_read_s(context) -> int:
+    """How long the synchronous NAT create may block: nat-manager's own timeout, cut (by
+    ``nat_lease.read_timeout_for``) so the create, the full readiness wait and ``RESERVE_S`` fit
+    this Lambda's remaining time (the function's Timeout is 900 s, so a scheduled run gets the
+    full ``NAT_MANAGER_READ_TIMEOUT_S``). 0 when too little time is left to invoke at all.
+    """
+    return nat_lease.read_timeout_for(
+        _remaining_s(context), RESERVE_S + NAT_READY_TIMEOUT_S
+    )
+
+
+def _ready_budget_s(context, read_s: int) -> int:
+    """How long the NAT may take after its create (which may use ``read_s``):
+    ``NAT_READY_TIMEOUT_S``, cut so the create, the wait and ``RESERVE_S`` for the alert or the
+    build start fit the Lambda's remaining time (a timeout there would end the run silently).
+    """
+    remaining = _remaining_s(context)
+    if remaining is None:
         return NAT_READY_TIMEOUT_S
-    left = remaining() / 1000.0 - NAT_CREATE_READ_S - RESERVE_S
-    return max(0, min(NAT_READY_TIMEOUT_S, int(left)))
+    return max(0, min(NAT_READY_TIMEOUT_S, int(remaining - read_s - RESERVE_S)))
 
 
 def _fail(what: str, action: str) -> dict:
