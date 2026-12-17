@@ -553,11 +553,12 @@ def _extract_page_image_filename(response_data: dict) -> Optional[str]:
     return None
 
 
-def _fetch_image_license(filename: str) -> Optional[str]:
-    """Fetch license info for a Wikipedia/Commons image file (shared implementation)."""
-    from src.enrichment._wikipedia_common import fetch_commons_license
+def _fetch_image_license(filename: str) -> Any:
+    """Fetch the licence and credit of a Wikipedia/Commons image file (shared implementation:
+    ``fetch_commons_info``; read through ``as_image_info``)."""
+    from src.enrichment._wikipedia_common import fetch_commons_info
 
-    return fetch_commons_license(filename)
+    return fetch_commons_info(filename)
 
 
 # Module-level store for Wikipedia images found during search
@@ -609,8 +610,14 @@ def _store_wikipedia_image(person_name: str, response_json: dict) -> None:
     if not img_url:
         return
     filename = _extract_page_image_filename(response_json)
-    license_info = _fetch_image_license(filename) if filename else None
-    info = {"url": img_url, "license": license_info or "unknown"}
+    from src.enrichment._wikipedia_common import as_image_info, credit_fields
+
+    commons = as_image_info(_fetch_image_license(filename)) if filename else None
+    info = {
+        "url": img_url,
+        "license": (commons or {}).get("license") or "unknown",
+        **credit_fields(commons),  # author / credit / license_url / file_page_url
+    }
     # Download + check + preserve the actual photo bytes.
     try:
         preserved = _preserve_person_photo(person_name, img_url, info)
@@ -974,7 +981,8 @@ _WIKI_CACHE_BYTES = (
     300_000  # under DynamoDB's 400 KB item limit, with the key and attributes
 )
 _WIKI_META_HEADER = "WIKI_META: "
-_WIKI_PAGE_URL = "https://en.wikipedia.org/"
+from src.utils.wikimedia_client import WIKIPEDIA_ROOT as _WIKI_PAGE_URL  # noqa: E402
+
 _CONF_EXACT_TITLE, _CONF_NAME_INITIAL, _CONF_SEARCH, _CONF_SURNAME = 0.9, 0.8, 0.7, 0.6
 
 
@@ -1004,9 +1012,8 @@ def _wikipedia_match(person_name: str, title: str, via: str) -> "tuple[float, st
 def wikipedia_page_meta(page: dict, base: str = "") -> dict:
     """A Wikipedia API page's title, permalink (``base``: the wiki's root, English by default),
     revision, retrieval date and Wikidata item (when the page has one)."""
-    from urllib.parse import quote
-
     from src.extraction.wikidata_person import valid_qid
+    from src.utils.wikimedia_client import wiki_page_url
 
     base = base or _WIKI_PAGE_URL
     title = str(page.get("title") or "")
@@ -1014,12 +1021,7 @@ def wikipedia_page_meta(page: dict, base: str = "") -> dict:
         revision: Optional[int] = int(page.get("lastrevid"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         revision = None
-    slug = quote(title.replace(" ", "_"), safe="_-.,()'")
-    url: Optional[str] = None  # no title, no citation to nowhere
-    if title.strip():
-        url = f"{base}wiki/{slug}"
-        if revision:
-            url = f"{base}w/index.php?title={slug}&oldid={revision}"
+    url = wiki_page_url(title, revision, base)  # no title, no citation to nowhere
     meta: Dict[str, Any] = {
         "title": title,
         "url": url,

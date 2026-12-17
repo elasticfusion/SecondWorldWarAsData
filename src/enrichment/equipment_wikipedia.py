@@ -95,18 +95,18 @@ def _extract_equipment_page(page_data: dict, title: str) -> Optional[dict]:
     return page_result(page_data, title, _fetch_license)  # late-bound (tests patch it)
 
 
-def _fetch_license(filename: str) -> Optional[str]:
-    """Fetch license from Wikimedia Commons."""
-    from src.enrichment._wikipedia_common import fetch_commons_license
+def _fetch_license(filename: str) -> Optional[dict]:
+    """Fetch the licence and credit of a Wikimedia Commons file (``fetch_commons_info``)."""
+    from src.enrichment._wikipedia_common import fetch_commons_info
 
-    return fetch_commons_license(filename)
+    return fetch_commons_info(filename)
 
 
 def _apply_equipment_wikipedia(rec, result):
     """Stamp last-checked marker always; fold in result fields on a hit (negative-cache on miss)."""
     # Stamp a last-checked marker even on a miss, so we don't re-pull next run.
 
-    from src.enrichment._wikipedia_common import add_wikipedia_image
+    from src.enrichment._wikipedia_common import add_wikipedia_image, apply_revision
 
     rec["wikipedia_checked_at"] = utc_today_iso()
     if result:
@@ -119,6 +119,9 @@ def _apply_equipment_wikipedia(rec, result):
         rec["wikipedia_extract"] = result["extract"][:500]
         add_wikipedia_image(rec, result)  # once: a re-run adds no second copy
         rec["enrichment_status"] = "enriched"
+    apply_revision(
+        rec, result
+    )  # the revision the extract is of (a stale record: refreshed)
     return rec
 
 
@@ -136,6 +139,9 @@ def _enrich_one_equipment_file(f: Path) -> tuple[bool, bool]:
         search=search_equipment_wikipedia,  # resolved at call time (tests patch it)
         apply=_apply_equipment_wikipedia,
         label="equipment",
+        lookup=lambda title: _lookup_equipment(
+            title
+        ),  # a refresh re-reads the STORED article
     )
 
 

@@ -80,6 +80,39 @@ HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 
+#: The root of the English Wikipedia (the default ``base`` of :func:`wiki_page_url`).
+WIKIPEDIA_ROOT = "https://en.wikipedia.org/"
+
+
+def wiki_page_url(
+    title: str, revision: Optional[int] = None, base: str = WIKIPEDIA_ROOT
+) -> Optional[str]:
+    """The ONE builder of a MediaWiki page citation, for Phase 2 biographies, the Phase 3 equipment
+    and unit articles and Wikidata items: ``<base>w/index.php?title=<title>&oldid=<revision>`` (a
+    permalink to that exact revision, which is what CC BY-SA attribution cites) or, without a
+    revision, ``<base>wiki/<title>``. ``base`` is the wiki's root (``https://de.wikipedia.org/``)
+    and must be an https Wikimedia host (a citation never points elsewhere: None otherwise).
+    A blank title has no page to cite: None.
+    """
+    from urllib.parse import quote, urlsplit
+
+    if not str(title or "").strip():
+        return None
+    parts = urlsplit(str(base))
+    if (
+        parts.scheme != "https"
+        or parts.username
+        or not is_wikimedia_host(parts.hostname)
+    ):
+        return None
+    if not base.endswith("/"):
+        base += "/"
+    slug = quote(str(title).replace(" ", "_"), safe="_-.,()'")
+    if revision:
+        return f"{base}w/index.php?title={slug}&oldid={revision}"
+    return f"{base}wiki/{slug}"
+
+
 #: Providers routed through this client (fetch-provenance provider names).
 WIKIMEDIA_PROVIDERS = ("wikipedia", "wikimedia-commons")
 

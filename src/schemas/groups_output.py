@@ -105,6 +105,14 @@ GROUPS_OUTPUT_SCHEMA = {
         "wikipedia_url": make_nullable("string"),
         "wikipedia_extract": make_nullable("string"),
         "wikipedia_checked_at": make_nullable("string"),
+        # The revision of the article the extract was read from (CC BY-SA attribution): its id and
+        # timestamp, the permalink (index.php?title=...&oldid=...), and the date a refresh could
+        # not resolve one (set so the record is not refetched every pass). Absent on a record
+        # stored before revisions were recorded: such a record is refreshed once.
+        "wikipedia_revision_id": {"type": ["integer", "null"]},
+        "wikipedia_revision_timestamp": make_nullable("string"),
+        "wikipedia_permalink": make_nullable("string"),
+        "wikipedia_revision_unresolved_at": make_nullable("string"),
         "grokipedia_url": make_nullable("string"),
         # OpenSERP (Phase 3) web results + veterans-association sites for the unit, and gate.
         "web_results": {

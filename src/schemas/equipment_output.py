@@ -336,6 +336,14 @@ EQUIPMENT_OUTPUT_SCHEMA = {
         "openserp_searched_at": {"type": ["number", "string", "null"]},
         "wikipedia_extract": make_nullable("string"),
         "wikipedia_checked_at": make_nullable("string"),
+        # The revision of the article the extract was read from (CC BY-SA attribution): its id and
+        # timestamp, the permalink (index.php?title=...&oldid=...), and the date a refresh could
+        # not resolve one (set so the record is not refetched every pass). Absent on a record
+        # stored before revisions were recorded: such a record is refreshed once.
+        "wikipedia_revision_id": {"type": ["integer", "null"]},
+        "wikipedia_revision_timestamp": make_nullable("string"),
+        "wikipedia_permalink": make_nullable("string"),
+        "wikipedia_revision_unresolved_at": make_nullable("string"),
         # The Wikipedia article text placed the subject in WWII (False: article not used).
         "wikipedia_wwii_relevant": {"type": ["boolean", "null"]},
         # The page the Grok description was written from (it is grounded in that text).

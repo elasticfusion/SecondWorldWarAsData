@@ -30,4 +30,11 @@ WEB_PHOTO_PROPERTIES = {
     # Grok vision: a 1939-1945 photograph? and the copyright basis (owner: assumed public domain)
     "period_photo": enum_field(["yes", "no", "unsure"], nullable=True),
     "copyright_status": make_nullable("string"),
+    # Commons credit of a Wikipedia article image (2.38 people/places, 2.36 groups, 2.34 equipment;
+    # CC BY-SA attribution): the author (Artist), the credit line, the licence's URL and the
+    # file's Commons description page. Absent when Commons gives none (never invented)
+    "author": {"type": ["string", "null"], "maxLength": 500},
+    "credit": {"type": ["string", "null"], "maxLength": 500},
+    "license_url": {"type": ["string", "null"], "pattern": "^https://"},
+    "file_page_url": {"type": ["string", "null"], "pattern": "^https://"},
 }

@@ -49,8 +49,8 @@ def test_both_modules_delegate_to_shared_license(monkeypatch):
 
     calls = []
     monkeypatch.setattr(
-        wc, "fetch_commons_license", lambda fn: calls.append(fn) or "CC0"
+        wc, "fetch_commons_info", lambda fn: calls.append(fn) or {"license": "CC0"}
     )
-    assert eq._fetch_license("Panther.jpg") == "CC0"
-    assert gr._fetch_license("1st_Infantry_Division_SSI.svg") == "CC0"
+    assert eq._fetch_license("Panther.jpg") == {"license": "CC0"}
+    assert gr._fetch_license("1st_Infantry_Division_SSI.svg") == {"license": "CC0"}
     assert calls == ["Panther.jpg", "1st_Infantry_Division_SSI.svg"]

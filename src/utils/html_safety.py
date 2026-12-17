@@ -23,6 +23,7 @@ import re
 import subprocess  # nosec B404 - the sanitizer runs in a bounded child process (see _clean)
 import sys
 import threading
+from html.parser import HTMLParser
 
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 BUDGET_S = 5.0
@@ -204,3 +205,59 @@ def strip_active_content(html: str) -> str:
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         f"<title>{_title(html or '')}</title></head><body>{body}</body></html>"
     )
+
+
+class _TextOnly(HTMLParser):
+    """Collects the text of a fragment: tags dropped, ``script``/``style`` content dropped, entity
+    references kept verbatim (the caller has already decoded once; decoding again would turn
+    ``&amp;lt;`` into ``<``)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in ("script", "style"):
+            self._skip += 1
+        elif tag == "br":
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style") and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self.parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if not self._skip:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self._skip:
+            self.parts.append(f"&#{name};")
+
+
+_HTML_TO_TEXT_MAX = 20000  # the stored value is capped at 500 chars anyway
+
+
+def html_to_text(fragment: str) -> str:
+    """The plain text of an HTML fragment (a Commons Artist / Credit value), with no ``<`` or ``>``
+    left in it. ``html.parser`` (not a regex) finds the tags; script and style content is dropped.
+    Never raises: a fragment the parser cannot read is returned with its angle brackets removed.
+    """
+    fragment = str(fragment)[
+        :_HTML_TO_TEXT_MAX
+    ]  # bounded before parsing (html.parser cost)
+    parser = _TextOnly()
+    try:
+        parser.feed(fragment or "")
+        parser.close()
+        text = "".join(parser.parts)
+    except (
+        Exception
+    ):  # noqa: BLE001 - HTMLParser edge cases: fall back to the bare text
+        text = fragment or ""
+    return text.replace("<", " ").replace(">", " ")

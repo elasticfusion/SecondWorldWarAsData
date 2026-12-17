@@ -130,9 +130,9 @@ def language_name(code: str) -> str:
 
 def item_url(qid: str, revision: Optional[int] = None) -> str:
     """The item's page (its permalink when the revision is known)."""
-    if revision:
-        return f"{WIKIDATA_PAGE}w/index.php?title={qid}&oldid={revision}"
-    return f"{WIKIDATA_PAGE}wiki/{qid}"
+    from src.utils.wikimedia_client import wiki_page_url
+
+    return wiki_page_url(qid, revision, WIKIDATA_PAGE) or f"{WIKIDATA_PAGE}wiki/{qid}"
 
 
 def valid_qid(qid: Any) -> bool:

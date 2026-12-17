@@ -106,11 +106,11 @@ def _extract_group_page(page_data: dict, title: str) -> Optional[dict]:
     return page_result(page_data, title, _fetch_license)  # late-bound (tests patch it)
 
 
-def _fetch_license(filename: str) -> Optional[str]:
-    """Fetch license from Wikimedia Commons."""
-    from src.enrichment._wikipedia_common import fetch_commons_license
+def _fetch_license(filename: str) -> Optional[dict]:
+    """Fetch the licence and credit of a Wikimedia Commons file (``fetch_commons_info``)."""
+    from src.enrichment._wikipedia_common import fetch_commons_info
 
-    return fetch_commons_license(filename)
+    return fetch_commons_info(filename)
 
 
 def _vetted_result(
@@ -143,7 +143,9 @@ def _vetted_result(
 
 
 def _listed_images(rec: dict) -> set:
-    return {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
+    from src.enrichment._wikipedia_common import listed_image_urls
+
+    return listed_image_urls(rec)
 
 
 def prevet_group_image(
@@ -157,9 +159,13 @@ def prevet_group_image(
     when there is nothing to check. ``result`` is the article (``search_group_wikipedia`` when not
     given: it is search-cached). Raises ``BatchModeCollecting`` when the check was queued.
     """
+    from src.enrichment._wikipedia_common import already_checked
+
     name = str(group.get("group_name") or "")
-    if group.get("wikipedia_checked_at") or len(name) < 3:
-        return {}
+    if already_checked(group) or len(name) < 3:
+        return (
+            {}
+        )  # incl. a refresh pass (stale revision): its image was vetted when it was added
     if result is None:
         result = search_group_wikipedia(name)
     if not isinstance(result, dict) or not result.get("image"):
@@ -235,9 +241,12 @@ def enrich_group_from_wikipedia(
             "wikipedia_checked_at", None
         )  # the image check is queued: look again next run
         return changed
+    from src.enrichment._wikipedia_common import apply_revision
+
     group["wikipedia_url"] = result["wikipedia_url"]
     group["wikipedia_extract"] = result["extract"][:500]
     _add_vetted_image(group, result, verdict)
+    apply_revision(group, result)
     logger.debug("Wikipedia enriched group %s → %s", name, result["wikipedia_url"])
     return True
 
@@ -266,6 +275,8 @@ def _apply_group_wikipedia(rec, result, vetted: Optional[dict] = None):
     when the portrait check keeps it). Runs under the record's file lock: the image check was done
     before it (``vetted``, from ``prevet_group_image``)."""
 
+    from src.enrichment._wikipedia_common import apply_revision
+
     verdict = None
     if result:
         try:
@@ -280,6 +291,9 @@ def _apply_group_wikipedia(rec, result, vetted: Optional[dict] = None):
         rec["wikipedia_extract"] = result["extract"][:500]
         _add_vetted_image(rec, result, verdict)
         rec["enrichment_status"] = "enriched"
+    apply_revision(
+        rec, result
+    )  # the revision the extract is of (a stale record: refreshed)
     return rec
 
 
@@ -302,6 +316,9 @@ def _enrich_one_group_file(f: Path, grok_client: Any = None) -> tuple[bool, bool
         prepare=lambda data, result: prevet_group_image(
             data, grok_client, result=result
         ),
+        lookup=lambda title: _lookup_group(
+            title
+        ),  # a refresh re-reads the STORED article
     )
 
 
