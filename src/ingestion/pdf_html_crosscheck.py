@@ -310,7 +310,9 @@ _NOTE_DEF = re.compile(r"\s*<sup>\s*\d{1,4}\s*</sup>")
 # A photo caption: an ALL-CAPS title, then its italic description ("**PARACHUTE TROOPS**
 # *marching onto ...*", "NINTH AIR FORCE B-26 OVER BRITISH BEACHHEAD at *Lion-sur-Mer*. *Note ...*").
 _ITALIC = re.compile(r"(?<!\*)\*[^*\s][^*]*\*(?!\*)")
-_MD_MARKUP = re.compile(r"<[^>]+>|[*_#>|`]")
+_MD_MARKUP = re.compile(
+    r"<[^<>]{1,200}>|[*_#>|`]"
+)  # bounded: no quadratic scan on "<<<<"
 _SHINGLE = 5  # words in a placement shingle
 _PLACEMENT_LEAD = 12  # opening words of a paragraph probed for placement
 

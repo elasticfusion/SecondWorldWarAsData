@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
+from src.ingestion.paragraph_join import join_paragraphs
 from src.models import (
     ChapterGroup,
     Footnote,
@@ -18,6 +19,7 @@ from src.models import (
     Metadata,
     PageMarker,
     Paragraph,
+    add_language,
 )
 from src.utils.observe import (
     observe,
@@ -760,7 +762,7 @@ def _mark_translated_paragraphs(
         line = file_lines[number] if number < len(file_lines) else ""
         holder = placed.get(number)
         if holder is not None:
-            _add_language(holder, lang)
+            add_language(holder, lang)
         elif line.lstrip().startswith("#") and _paragraph_line_key(line):
             continue  # a heading is no paragraph
         elif not _place_in_note(notes, file_lines, number, lang) and not _is_nav(line):
@@ -811,7 +813,7 @@ def _place_in_note(
         if note.number == defined and (
             above == number or (key and key in " ".join(note.text.split()))
         ):
-            _add_language(note, lang)
+            add_language(note, lang)
             return True
     return False
 
@@ -820,12 +822,6 @@ def _is_nav(line: str) -> bool:
     from src.notes import is_nav_line
 
     return is_nav_line(line)
-
-
-def _add_language(holder: Any, lang: str) -> None:
-    """Add ``lang`` to a paragraph's or note's ``translated_from`` (comma-separated, no repeats)."""
-    langs = [x for x in (holder.translated_from or "").split(", ") if x]
-    holder.translated_from = ", ".join(dict.fromkeys(langs + [lang]))
 
 
 def _observe_translated(file_path: Path, marked: int, lost: List[str]) -> None:
@@ -1785,6 +1781,10 @@ def parse_content_file(
 
     # Attach flattened-table hints (review-flagged) from structure repair.
     doc.table_hints = table_hints
+
+    # LAST: rejoin sentences a page break + figure cut in two; renumbers the paragraphs and every
+    # anchor built above (image / map / note / page marker)
+    join_paragraphs(doc)
 
     return doc
 
