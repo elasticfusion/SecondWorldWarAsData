@@ -760,13 +760,14 @@ def _merge_generic_files(entity_type, people, primary_index, storage):
     absorbed = _absorb_secondaries(
         records, people, primary_index, primary_mentions, aliases
     )
-    for _entry, secondary in absorbed:
+    for entry, secondary in absorbed:
         merge_map_mentions(
             primary_data, secondary
         )  # the maps that show it show the survivor
         merge_images(
             primary_data, secondary
         )  # its photos must not be lost with its file
+        _union_other_fields(prefix, entry, primary_data, secondary)
     # Write the merged primary FIRST: only once it holds the secondaries' mentions are their refs
     # repointed and their files deleted (a failed write leaves every secondary intact).
     primary_data["event_mentions"] = primary_mentions
@@ -777,6 +778,29 @@ def _merge_generic_files(entity_type, people, primary_index, storage):
         storage, prefix, absorbed, pk_field, ref_key, primary_id, primary["filename"]
     )
     return _partial_response(len(people) - 1, len(absorbed), retired)
+
+
+def _union_other_fields(prefix, entry, primary_data, secondary):
+    """Carry every other field of an absorbed secondary into the primary (``field_union``: the
+    same rules as the ECS dedup) and say the fields where both held different values: the
+    secondary's value is then only in its S3 version (the bucket is versioned)."""
+    from src.dedup.field_union import conflict_note, union_fields
+
+    entity = prefix.split("/")[-1]
+    conflicts = union_fields(primary_data, secondary, entity)
+    note = conflict_note(entity, str(entry.get("filename", "")), conflicts)
+    if note:
+        observe(
+            "dedup_ui",
+            "merge_field_conflict",
+            status="ok",
+            entity=entity,
+            file=str(entry.get("filename", ""))[:120],
+            fields=",".join(conflicts)[:200],
+            note=note.replace(
+                f"dedup/backups/{entity}/", f"the S3 version of {entity}/"
+            ),
+        )
 
 
 def _partial_response(secondaries, absorbed, retired):
@@ -854,14 +878,15 @@ def _load_group_for_merge(storage, prefix, people, primary_index):
     (``merge.usable_for_merge``, shared with the ECS dedup), or a response: 422 naming the first
     record that cannot be read or used (nothing merged); 200 'skipped' when fewer than two are
     left. A secondary already gone (merged earlier) is left out, as before."""
-    from src.dedup.merge import member_file_name, usable_for_merge
+    from src.dedup.merge import usable_for_merge
 
     entity = prefix.split("/")[-1]
+    people = _checked_members(people, primary_index, entity)
+    if isinstance(people, dict):
+        return people
     kept, records, new_primary = [], [], 0
     for i, p in enumerate(people):
-        name = member_file_name(p)
-        if not name:
-            return _refuse_unnamed(entity)
+        name = p["filename"]
         key = f"{prefix}/{name}"
         if i != primary_index and not storage.exists(key):
             continue  # already merged away
@@ -886,6 +911,29 @@ def _load_group_for_merge(storage, prefix, people, primary_index):
             200, {"result": "skipped", "reason": "already merged or missing files"}
         )
     return kept, records, new_primary
+
+
+def _checked_members(people, primary_index, entity):
+    """The members as copies carrying their checked (stripped) file name, or a 422 response
+    (nothing read, written or deleted) when one has no plain name or two members name one file
+    (``merge._members_distinct``: a secondary equal to the primary would be merged into itself and
+    then deleted)."""
+    from src.dedup.merge import _members_distinct, member_file_name
+
+    safe = [{**p, "filename": member_file_name(p)} for p in people]
+    if not all(p["filename"] for p in safe):
+        return _refuse_unnamed(entity)
+    if 0 <= primary_index < len(safe) and not _members_distinct(
+        safe, primary_index, entity
+    ):
+        return _json_response(
+            422,
+            {
+                "error": "the group names one file twice (a secondary equal to the primary or "
+                "to another secondary); nothing was merged - re-run duplicate detection"
+            },
+        )
+    return safe
 
 
 def _refuse_unnamed(entity):
@@ -1157,8 +1205,15 @@ def _downloaded_primary(people, primary_index, available):
     """The chosen primary's index among the downloaded entries, or the response to return: 422 when
     it was already merged away (no other record is silently made the primary), 200 'skipped' when
     fewer than two are left."""
-    primary = people[primary_index] if primary_index < len(people) else None
-    found = next((i for i, p in enumerate(available) if p is primary), None)
+    from src.dedup.merge import member_file_name
+
+    primary = (
+        member_file_name(people[primary_index]) if primary_index < len(people) else ""
+    )  # ``available`` holds copies carrying the checked name, so match by that name
+    found = next(
+        (i for i, p in enumerate(available) if primary and p["filename"] == primary),
+        None,
+    )
     if found is None:
         return _json_response(
             422, {"error": "the chosen primary was already merged away; pick another"}
@@ -1242,7 +1297,9 @@ def _download_people(people, people_dir, storage):
         (people_dir / name).write_text(
             json.dumps(data, ensure_ascii=False), encoding="utf-8"
         )
-        available.append(p)
+        available.append(
+            {**p, "filename": name}
+        )  # the checked (stripped) name, used throughout
     return available
 
 

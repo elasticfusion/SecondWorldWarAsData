@@ -193,6 +193,7 @@ provenance_validation:
 dedup:
   people:
     candidate_threshold: 0.5           # min score to surface as a human-review candidate
+    max_verify_exclusions: 50          # most pairs one run may exclude on a Grok NO verdict (rest stay for review)
     auto_merge_threshold: 999          # score to auto-merge w/o review; 999 = effectively off
                                        #   (byte-identical names still auto-merge separately).
     weights:                           # additive evidence weights

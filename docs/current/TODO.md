@@ -249,6 +249,36 @@ questions are answered. Order: (1) episode record + `EpisodeIDs` on sub-events; 
 links; (3) scored matching (place + date + units / people), weaker matches to a review queue;
 (4) Grok confirms mid-score candidates. Later: an "undo" for a wrong link.
 
+## Work item: Dedup merge safety (owner 2026-12-16; review docs/current/review_out/reports/code-dedup-schemas.md, branch `fix/dedup-merge`)
+
+Owner: "Fix Major" on the dedup/schemas review, then "fix" for the four code findings and the HIGH
+security finding below. All are FIXED on `fix/dedup-merge` (stacked on `fix/person-photos`); each line
+stays open until the branch passes its re-reviews, CI and is merged.
+
+Code review (round 1):
+- [ ] Values dropped: the field union dropped a value when two items shared an id but differed in
+  content (e.g. two `hill_number` additionalProperty values). Fixed: identity includes the other fields.
+- [ ] Mixed provenance: fill-only filling could attach the loser's Wikipedia extract to the survivor's URL.
+  Fixed: source blocks (wikipedia_*, grokipedia_*, description, identity/lineage source, geocode) move
+  whole, only onto a survivor with none of the block, else a reported conflict.
+- [ ] Unscanned directories: the dedup task did not download logistics, casualties, weather, maps,
+  map_features and images, so their refs were not repointed before the loser was deleted. Fixed: every
+  scanned dir is downloaded; a missing dir keeps the loser and alerts (`rebase_dir_missing`).
+  Cost note: the dedup task now reads every scanned entity dir (JSON record files only, no map /
+  image binaries), so each dedup run makes more S3 GETs than before; watch the dedup task's S3 cost.
+- [ ] UI merge: the Dedup UI generic merge kept only mentions/images/aliases. Fixed: it uses the same
+  field union and logs `dedup_ui.merge_field_conflict`.
+
+Security review (round 1):
+- [ ] HIGH: a report naming one file twice, or a secondary equal to (or resolving to) the primary, or a
+  member already queued as a loser by an earlier group, deleted the survivor. Fixed: refused before
+  anything changes (`merge_member_duplicate`); retire never unlinks a queued winner.
+- [ ] MEDIUM: prompt injection into the people verification prompt could create permanent exclusions.
+  Fixed: fields capped and fenced as data, exact YES/NO/UNKNOWN, exclusions capped per run.
+- [ ] MEDIUM: stale undo copies after a re-merge. Fixed: merge record completed_at + pre-merge hash.
+- [ ] MEDIUM: bypassable mass-removal guard in cleanup_indexes. Fixed: fraction clamped to 0.0-0.5,
+  removing every entry refused at any size with an error.
+
 ## Work item: Person photos (owner findings A-I, 2026-12-16, branch `fix/person-photos`)
 
 Built: one photo store (`output/photos/files`; `person_photos/` retired), the Wikipedia lead image

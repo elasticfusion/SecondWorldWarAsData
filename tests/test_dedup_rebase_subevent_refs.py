@@ -235,7 +235,7 @@ def test_equipment_merge_rebases_cross_entity_no_zero_warning(tmp_path, caplog):
 
 
 def test_zero_ref_rebase_logs_observ(tmp_path, caplog):
-    """A merge that repoints 0 event refs must emit an OBSERV warning so a future ref_key/PK
+    """A merge that repoints 0 event refs is COUNTED (an info line, not a warning: it is normal on a retry) so a future ref_key/PK
     mismatch is visible (here: no event file references the secondary at all)."""
     places = tmp_path / "places"
     places.mkdir()
@@ -250,7 +250,7 @@ def test_zero_ref_rebase_logs_observ(tmp_path, caplog):
     # An event that references NOBODY relevant.
     _write_event(tmp_path, "places", ["UNRELATED"])
 
-    with caplog.at_level(logging.WARNING, logger="src.dedup.merge"):
+    with caplog.at_level(logging.INFO):
         merge_generic(
             places,
             [
@@ -260,6 +260,8 @@ def test_zero_ref_rebase_logs_observ(tmp_path, caplog):
             0,
             id_field="PlaceID",
         )
-    assert any(
-        "dedup.rebase.zero" in r.message for r in caplog.records
-    ), "expected an OBSERV dedup.rebase.zero warning"
+    zero = [r for r in caplog.records if "dedup.rebase.zero" in r.message]
+    assert zero, "expected an OBSERV dedup.rebase.zero line"
+    # a count for the run summary, not an alert: 0 refs is normal on a retry or an unmentioned record
+    assert all(r.levelno == logging.INFO for r in zero)
+    assert "zero=1" in zero[0].message

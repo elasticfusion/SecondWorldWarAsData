@@ -162,7 +162,6 @@ def test_failed_merge_record_keeps_the_loser(tmp_path):
         mock.patch.object(M, "_write_entity_guarded", return_value=True),
         mock.patch.object(M, "_backup_before_delete", return_value=True),
         mock.patch.object(M, "_record_merge", return_value=False),
-        mock.patch.object(M, "_rebase_refs_for_merge"),
     ):
         M.merge_generic(d, people, 0, id_field="PlaceID")
     assert loser.exists()

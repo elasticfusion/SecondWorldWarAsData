@@ -148,7 +148,6 @@ def test_the_generic_merge_notes_the_survivor(tmp_path, monkeypatch):
     monkeypatch.setattr(bm, "note_move", lambda *a: noted.append(a))
     monkeypatch.setattr(merge, "_backup_before_delete", lambda f: True)
     monkeypatch.setattr(merge, "store_merge_pointer", lambda *a, **k: True)
-    monkeypatch.setattr(merge, "_rebase_refs_for_merge", lambda *a, **k: 0)
     monkeypatch.setattr(merge, "_write_entity_guarded", lambda f, d: True)
     d = tmp_path / "places"
     d.mkdir()

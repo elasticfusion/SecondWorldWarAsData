@@ -1,39 +1,9 @@
-"""Merge: re-read the primary after the ref rebase; generic merges update the name index."""
+"""Merge: generic merges update the name index (the ref rebase runs once, after the pointer)."""
 
 import json
 from unittest.mock import patch
 
 from src.dedup import merge
-from src.dedup.merge import _reread_primary, _refresh_generic_primary
-
-
-def test_reread_primary_returns_disk_copy(tmp_path):
-    f = tmp_path / "people" / "a.json"
-    f.parent.mkdir()
-    f.write_text(json.dumps({"PersonID": "NEW", "x": 1}))
-    assert _reread_primary(f, {"PersonID": "STALE"}) == {"PersonID": "NEW", "x": 1}
-
-
-def test_reread_primary_keeps_current_and_alerts_when_unreadable(tmp_path):
-    f = tmp_path / "people" / "a.json"
-    f.parent.mkdir()
-    cur = {"PersonID": "STALE"}
-    with patch.object(merge, "observe_error") as oe:
-        assert _reread_primary(f, cur) is cur
-    assert oe.called
-
-
-def test_refresh_generic_updates_shared_lists_in_place(tmp_path):
-    f = tmp_path / "places" / "a.json"
-    f.parent.mkdir()
-    f.write_text(
-        json.dumps({"PlaceID": "P", "event_mentions": [{"k": 1}], "aliases": ["z"]})
-    )
-    data = {"PlaceID": "P", "event_mentions": [], "aliases": []}
-    ments, al = data["event_mentions"], data["aliases"]
-    _refresh_generic_primary(f, data, ments, al)
-    assert ments == [{"k": 1}] and al == ["z"]
-    assert data["event_mentions"] is ments and data["aliases"] is al
 
 
 def test_merge_generic_updates_index_and_blocks_on_index_failure(tmp_path):
@@ -56,7 +26,6 @@ def test_merge_generic_updates_index_and_blocks_on_index_failure(tmp_path):
         patch.object(merge, "load_for_merge", side_effect=[prim, sec]),
         patch.object(merge, "_write_entity_guarded", return_value=True),
         patch.object(merge, "index_updated", side_effect=fake_index),
-        patch.object(merge, "_rebase_refs_for_merge"),
         patch.object(merge, "_backup_and_record", return_value=True),
         patch.object(merge, "store_merge_pointer", return_value=False),
     ):
@@ -70,7 +39,7 @@ def test_merge_generic_updates_index_and_blocks_on_index_failure(tmp_path):
         patch.object(merge, "load_for_merge", side_effect=[prim, sec]),
         patch.object(merge, "_write_entity_guarded", return_value=True),
         patch.object(merge, "index_updated", return_value=False),
-        patch.object(merge, "_rebase_refs_for_merge") as rb,
+        patch.object(merge, "rebase_corpus") as rb,
         patch.object(merge, "_backup_and_record", return_value=True),
     ):
         assert merge.merge_generic(d, rec, 0, "PlaceID") is None

@@ -31,8 +31,11 @@ names **must survive as aliases** on the survivor.
 
 | Function | Purpose |
 |---|---|
-| `update_event_refs(output_root, old_id, new_id, ref_key)` | **The shared reference-redirect.** Rewrites `old_id → new_id` across `*-event.json` sub-event refs (`ref_key`) + targeted ID fields in logistics/casualties/weather. Used by people, people_groups, equipment. |
+| `update_event_refs(output_root, old_id, new_id, ref_key)` | **The shared reference-redirect.** Rewrites `old_id → new_id` across `*-event.json` sub-event refs (`ref_key`) + targeted ID fields in logistics/casualties/weather. Used by people, people_groups, equipment. Single-merge API of the operator scripts; the merge itself batches a pass through `src/dedup/ref_rebase.rebase_corpus` (one corpus scan, never rewrites a loser's own key) via `merge.MergeBatch` (pointer → rebase → delete; the loser file is the retry marker). |
 | `merge_generic(...)`, `do_merge(...)`, `update_index(...)` | Generic merge + index maintenance. |
+| `src/dedup/field_union.union_fields(primary, loser, entity)` | The one field union of a merge: fill-only scalars, lists by identity (`page_identity`, `result_dedup`), source blocks (wikipedia_*, grokipedia_*, description, identity/lineage source, geocode) moved whole or reported; conflicts returned, never overwritten. Used by the ECS dedup and the Review UI Lambda. |
+| `src/utils/index_keys.index_key(entity, name)` / `key_forms` | The key each extractor files a name under in `index.json` (people/groups `normalize_name`, places lower-case, equipment as written). Merge index updates and the index cleanup use it; never lower-case by hand. |
+| `src/dedup/ref_rebase.repoint_ids(root, ref_key, {old: new})` | N merges, ONE corpus scan, alerted when incomplete: the operator scripts' API. |
 
 **Rule (all features):** on merge — (a) union the loser's names into the survivor's
 `alternate_names`/`aliases`; (b) call `update_event_refs` to redirect references; (c) only

@@ -17,6 +17,13 @@ os.environ.setdefault("S3_BUCKET", "test-bucket")
 import ecs_entrypoint as ee
 
 
+def _fake_merge(entity_dir, members, primary, id_field, batch=None):
+    """A completed merge (the merger itself is not under test): the losers' files are gone."""
+    for m in members[1:]:
+        (entity_dir / m["filename"]).unlink()
+    return "merged"
+
+
 def _write_report(entity_dir: Path, report: dict) -> None:
     entity_dir.mkdir(parents=True, exist_ok=True)
     (entity_dir / "duplicate_report.json").write_text(
@@ -61,7 +68,7 @@ def test_auto_merge_reads_duplicates_list_not_int_count(tmp_path):
     )
     with (
         patch.object(ee, "merge_generic", create=True),
-        patch("src.dedup.merge.merge_generic"),
+        patch("src.dedup.merge.merge_generic", side_effect=_fake_merge),
     ):
         merged = ee._auto_merge_entity_type(entity_dir, "PersonID")
     # One exact-duplicate pair -> one merge (len-1). Crucially: no exception.
@@ -82,7 +89,7 @@ def test_auto_merge_legacy_groups_key_still_works(tmp_path):
         entity_dir,
         {"groups": [{"people": _members(entity_dir, "M4 Sherman", "M4 Sherman")}]},
     )
-    with patch("src.dedup.merge.merge_generic"):
+    with patch("src.dedup.merge.merge_generic", side_effect=_fake_merge):
         merged = ee._auto_merge_entity_type(entity_dir, "EquipmentID")
     assert merged == 1
 
@@ -112,7 +119,7 @@ def test_auto_merge_recomputes_duplicate_groups_count(tmp_path, monkeypatch):
     # report-count bookkeeping, not the merge mechanics).
     import src.dedup.merge as _m
 
-    monkeypatch.setattr(_m, "merge_generic", lambda *a, **k: "merged", raising=False)
+    monkeypatch.setattr(_m, "merge_generic", _fake_merge, raising=False)
     merged = ee._auto_merge_entity_type(entity_dir, "GroupID")
     report = json.loads((entity_dir / "duplicate_report.json").read_text())
     assert merged == 1

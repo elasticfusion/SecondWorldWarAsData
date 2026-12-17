@@ -2,7 +2,9 @@
 """CLI wrapper. The implementation lives in src/dedup/cleanup_indexes.py
 (docs/current/design/SRC_SCRIPTS_SEPARATION.md, PR 1). Import from src.dedup, not from here.
 
-    python3 scripts/cleanup_indexes.py      # same as: python3 -m src.dedup.cleanup_indexes
+    python3 scripts/cleanup_indexes.py [--apply]   # same as: python3 -m src.dedup.cleanup_indexes
+
+Without --apply nothing is written: the cleanup only reports what it would remove.
 """
 
 import sys

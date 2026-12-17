@@ -66,7 +66,7 @@ def merge_group(files: list[tuple[Path, dict]]) -> tuple[dict, list[str]]:
 def update_cross_references(id_map: dict[str, str], dry_run: bool) -> int:
     """Redirect deprecated DateID references to the survivor across ALL
     entity dirs + event files, via the hardened field-targeted helper
-    ``src.dedup.merge.update_event_refs`` — NOT a blind text.replace (which could corrupt
+    ``src.dedup.ref_rebase.repoint_ids`` — NOT a blind text.replace (which could corrupt
     unrelated substrings and only scanned 3 dirs, leaving refs in equipment/maps/people/
     events dangling)."""
     if dry_run or not id_map:
@@ -75,13 +75,11 @@ def update_cross_references(id_map: dict[str, str], dry_run: bool) -> int:
     from pathlib import Path as _P
 
     sys.path.insert(0, str(_P(__file__).resolve().parent.parent))
-    from src.dedup.merge import update_event_refs
+    from src.dedup.ref_rebase import repoint_ids
 
-    output_root = _P("output")
-    for old_id, new_id in id_map.items():
-        # ref_key "dates" covers sub-event date arrays; _replace_id_in_obj handles the
-        # DateID fields in entity files.
-        update_event_refs(output_root, old_id, new_id, "dates")
+    # ref_key "dates" covers sub-event date arrays; the DateID fields in entity files are
+    # handled by the same scan. ONE scan for every pair (not one per merge).
+    repoint_ids(_P("output"), "dates", id_map)
     return len(id_map)
 
 

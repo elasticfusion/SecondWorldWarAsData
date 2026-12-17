@@ -215,7 +215,7 @@ class TestRefRebaseError:
 
     def test_unreadable_event_file_observes(self, tmp_path, caplog):
         f = tmp_path / "bad-event.json"
-        f.write_text("{ not json")
+        f.write_text("{ not json OLD")
         with caplog.at_level(logging.ERROR, logger="observe"):
             changed = m._rebase_event_file(f, "OLD", "NEW", "people")
         assert changed == 0
@@ -225,10 +225,13 @@ class TestRefRebaseError:
         output_root = tmp_path / "output"
         people_dir = output_root / "people"
         people_dir.mkdir(parents=True)
-        (people_dir / "corrupt.json").write_text("{ not json")
+        (people_dir / "corrupt.json").write_text("{ not json OLD")
         with caplog.at_level(logging.ERROR, logger="observe"):
             m.update_event_refs(output_root, "OLD", "NEW", "people")
-        assert _observ(caplog, "dedup", "ref_rebase_error")
+        # the unreadable record is alerted once by entity_records.load_record, and the repoint
+        # says it is incomplete (the refs in that file may dangle)
+        assert _observ(caplog, "record", "corrupt")
+        assert _observ(caplog, "dedup", "rebase_incomplete")
 
 
 # -------------------------------------------------------------------------------------------- #15

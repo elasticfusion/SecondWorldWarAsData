@@ -1013,10 +1013,10 @@ def _merge_bio_lists(existing_bio: Dict[str, Any], new_bio: Dict[str, Any]) -> N
     _update_missing_fields(existing_bio, new_bio)
 
 
-def _merge_person(
+def merge_person(
     existing: Dict[str, Any], new_person: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Merge new person data into existing person record."""
+    """Merge new person data into existing person record (public: the dedup merge uses it)."""
     # Add new event mentions (deduplicate by Sub_eventID)
     _merge_event_mentions(existing, new_person)
     # the merged-away record's photos (its file is deleted: they would lose their only record)
@@ -1034,6 +1034,9 @@ def _merge_person(
         existing["biographical_profile"] = new_bio
 
     return existing
+
+
+_merge_person = merge_person  # the name the extraction code and its tests use
 
 
 def _check_if_processed(event_file: Path, people_dir: Path) -> bool:

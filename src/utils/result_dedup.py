@@ -179,6 +179,12 @@ def _observe_entry(entry: dict, incoming: dict, initial: bool = False) -> None:
     )
 
 
+def entry_key(entry: Any, ident: str) -> str:
+    """The identity ``_dedup_list`` files an entry under (its URL, else a canonical hash)."""
+    key = _entry_url(entry) if ident == "url" else ""
+    return key or _canonical_hash(entry)
+
+
 def _dedup_list(items: List[Any], ident: str) -> List[Any]:
     """Dedup one URL-identity result list, UPSERT-merging duplicates. Order preserved.
     Identity = clean_url(entry['url']) (dict) or clean_url(string); a url-less/free-form
@@ -190,9 +196,7 @@ def _dedup_list(items: List[Any], ident: str) -> List[Any]:
     out: List[Any] = []
     index: Dict[str, int] = {}  # identity -> position in out
     for entry in items:
-        key = _entry_url(entry) if ident == "url" else ""
-        if not key:
-            key = _canonical_hash(entry)  # free-form / url-less -> canonical hash
+        key = entry_key(entry, ident)  # url-less / free-form -> canonical hash
         if key in index:
             pos = index[key]
             existing = out[pos]
