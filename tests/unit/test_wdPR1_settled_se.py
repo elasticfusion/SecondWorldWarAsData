@@ -90,7 +90,7 @@ def test_find_sub_event_uses_settled_se_when_no_paragraphs():
 def test_private_keys_never_reach_validated_item():
     seen = {}
 
-    def fake_validate(d):
+    def fake_validate(d, ctx=None):
         seen.update(d)
         return None
 

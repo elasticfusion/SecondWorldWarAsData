@@ -3,7 +3,7 @@
 The chapter-8 validation run showed broad over-captured formations (10th SS Panzer Division, 326th
 Division, II SS Panzer Corps...) as 'equipment' (~75% of a section's records). The refine pass flags
 such leaks with NOT_EQUIPMENT_FORMATION at the start of context; the code gate routes them out (loud
-OBSERV equipment.formation_rejected), while genuine equipment is kept.
+OBSERV drop.item (reason formation_leak, via report_drop)), while genuine equipment is kept.
 """
 
 from src.extraction.equipment import (

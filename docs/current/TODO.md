@@ -226,6 +226,24 @@ points here.
   > Yes.
   >
 
+## Work item: Grok cache keys that ignore the prompt and the inputs (code-ext-a #1 follow-up)
+
+Equipment now builds its stable keys with `src/utils/cache_identity.content_cache_key` (model of the
+cache kind, prompt-template fingerprint, inputs fingerprint). These keys have the same flaw (an edited
+prompt template or changed text is served the old answer, and the RequestID cannot catch it); move
+each to the helper, one PR each:
+
+- `src/extraction/casualties.py` (~433) `casualties:v1`: chunk text is folded in, the template and the
+  `casualties` kind's model are not.
+- `src/extraction/supplemental.py` (~1098) `supplemental:v1`: volatile prompt excluded by design; add the
+  template fingerprint.
+- `src/extraction/equipment_disambiguation.py` `_grok_cache_key` (`equipment_disambiguation:v2`): no template.
+- `src/extraction/equipment.py` `_enrichment_cache_key`: has the template now; the fetched article text is
+  deliberately not an input (a re-fetched article must find the queued batch answer). Decide whether to key on
+  a stable content hash of the article.
+- `src/enrichment/fetch_review.py` (~718): content-hash key, no template or model.
+
+
 ---
 
 ## Work item: Entity links through shared sub-events (owner 2026-12-06, PHASE3_DECISIONS D38)

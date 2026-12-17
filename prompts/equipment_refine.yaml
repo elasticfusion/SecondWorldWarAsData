@@ -69,7 +69,8 @@ prompt_template: |
     still category naval/aircraft but note the logistics role in context. Put ship class / aircraft
     role in subcategory (destroyer/LST/LCVP / fighter/bomber/transport); if a NAMED platform's type
     is unstated, subcategory null + add "TYPE_UNRESOLVED" to context (never guess, never drop).
-  - presence: present | absent | shortage. absence_reason (if absent/shortage): battlefield |
+  - presence: present | absent | shortage | unknown (use "unknown" when the quote does not say
+    whether it was there; NEVER null). absence_reason (if absent/shortage): battlefield |
     logistics | unstated.
   - quantity / quantity_text: exact number → both; vague ("several") → quantity null, quantity_text
     the verbatim phrase; none → both null.
