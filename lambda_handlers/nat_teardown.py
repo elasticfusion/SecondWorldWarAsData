@@ -23,6 +23,7 @@ down on error).
 import logging
 import os
 from src.utils.aws_clients import get_aws_region, get_dynamo_table
+from src.utils.observe import observe_error, observe_warn
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -31,6 +32,13 @@ ENV_NAME = os.getenv("ENV_NAME", "dev")
 REGION = get_aws_region()
 RECHECK_MINUTES = int(os.getenv("NAT_TEARDOWN_RECHECK_MINUTES", "10"))
 _RECHECK_SCHEDULE = f"{ENV_NAME}-wwii-nat-teardown-recheck"
+TEARDOWN_MARGIN_S = 20  # kept free to report after the delete answers
+# A failed teardown attempt leaves this row (NOT under nat#lease#: it is never NAT demand), so the
+# next run's cheap DynamoDB gate falls through to the EC2 NAT check instead of reading "nothing
+# to do" and leaving an idle NAT up until someone notices. It lapses on its own (ttl) so a NAT
+# that did go away cannot keep the Lambda probing forever.
+FAILED_MARKER_KEY = "nat#teardown#failed"
+FAILED_MARKER_TTL_S = int(os.getenv("NAT_TEARDOWN_FAILED_TTL_S", "3600"))
 
 
 def _nat_present(ec2) -> bool:
@@ -197,24 +205,115 @@ def _schedule_recheck(account_id: str) -> None:
         logger.warning("Failed to schedule NAT-teardown recheck: %s", e)
 
 
-def _teardown() -> dict:
-    """Invoke nat_manager action=delete (the only place delete is invoked)."""
-    import boto3
+def _record_failed_attempt(reason: str) -> None:
+    """Leave the failed-attempt row (see ``FAILED_MARKER_KEY``). Never raises: the recheck below
+    is the other half of the recovery."""
+    import time as _t
 
-    lam = boto3.client("lambda", region_name=REGION)
-    resp = lam.invoke(
-        FunctionName=f"{ENV_NAME}-wwii-nat-manager",
-        InvocationType="RequestResponse",
-        Payload=b'{"action": "delete"}',
+    try:
+        get_dynamo_table(region=REGION).put_item(
+            Item={
+                "cache_key": FAILED_MARKER_KEY,
+                "reason": reason,
+                "ttl": int(_t.time()) + FAILED_MARKER_TTL_S,
+            }
+        )
+    except Exception as e:  # noqa: BLE001
+        observe_warn(
+            "nat_teardown",
+            "failed_marker_not_written",
+            reason=reason,
+            error=type(e).__name__,
+            note="could not record the failed teardown attempt, so the DynamoDB gate may read "
+            "'nothing to do' next run; the 10-minute recheck still re-evaluates the NAT. If it "
+            "repeats, check the nat-teardown role's dynamodb:PutItem on the cache table",
+        )
+
+
+def _clear_failed_marker() -> None:
+    """Remove the failed-attempt row once the NAT is down or its delete was accepted."""
+    try:
+        get_dynamo_table(region=REGION).delete_item(
+            Key={"cache_key": FAILED_MARKER_KEY}
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("could not clear the failed-teardown marker (it lapses): %s", e)
+
+
+def _failed_attempt(reason: str, account_id: str) -> None:
+    """A teardown attempt that did not finish: record it and re-arm the 10-minute recheck, so an
+    idle NAT is retried in minutes, not at the next 4-hour cron."""
+    _record_failed_attempt(reason)
+    _schedule_recheck(account_id)
+
+
+def _teardown(context=None, account_id: str = "") -> dict:
+    """Invoke nat_manager action=delete (the only place delete is invoked), once: the client never
+    retries (a retried delete re-ran a teardown that was still working). A FunctionError is an
+    operator alert; a read timeout means the delete was started but its answer was not read (the
+    delete removes the very endpoint this Lambda reaches the API through): the next cron run sees
+    the state."""
+    from src.utils.nat_lease import invoke_nat_manager, read_timeout_for
+
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    read_timeout = read_timeout_for(
+        remaining() / 1000 if remaining else None, TEARDOWN_MARGIN_S
     )
+    if not read_timeout:
+        observe_warn(
+            "nat_teardown",
+            "delete_no_time",
+            note="too little of this run's time is left to invoke the nat-manager delete, so it "
+            "was skipped (not_ready); the next teardown run re-checks the NAT",
+        )
+        _failed_attempt("delete_no_time", account_id)
+        return {"action": "delete", "nat_manager_status": "not_ready"}
+    try:
+        answer = invoke_nat_manager(
+            {"action": "delete"},
+            env_name=ENV_NAME,
+            read_timeout_s=read_timeout,
+        )
+    except Exception as e:  # noqa: BLE001 - reported below
+        observe_warn(
+            "nat_teardown",
+            "delete_unconfirmed",
+            error=type(e).__name__,
+            note="the nat-manager delete was invoked but its answer was not read; the next "
+            "teardown run re-checks the NAT. If the NAT is still up after the next run, "
+            "read the nat-manager Lambda log",
+        )
+        _failed_attempt("delete_unconfirmed", account_id)
+        return {"action": "delete", "nat_manager_status": None}
+    if answer is None:
+        observe_error(
+            "nat_teardown",
+            "delete_failed",
+            note="nat-manager returned a FunctionError on delete: the NAT and endpoints are "
+            "still billing; read the nat-manager Lambda log and re-invoke action=delete",
+        )
+        _failed_attempt("function_error", account_id)
+        return {"action": "delete", "nat_manager_status": "function_error"}
+    if answer.get("status") == "delete_failed":
+        observe_error(
+            "nat_teardown",
+            "delete_incomplete",
+            endpoints=",".join(answer.get("endpoints", [])),
+            note="nat-manager could not delete every VPC endpoint (see its alert): "
+            "delete them in the console",
+        )
+        _failed_attempt("delete_incomplete", account_id)
+        return {"action": "delete", "nat_manager_status": answer.get("status")}
+    _clear_failed_marker()
     logger.info("NAT-teardown: queue empty + no container — invoked nat_manager delete")
-    return {"action": "delete", "nat_manager_status": resp.get("StatusCode")}
+    return {"action": "delete", "nat_manager_status": answer.get("status")}
 
 
 def _ddb_networking_signal() -> bool:
     """Cheap NAT-state probe over the FREE DynamoDB gateway endpoint (always reachable, no
     interface endpoint / NAT needed). Returns True if ANY of these suggest NAT is (or
-    should be) UP: a live nat#lease#, a pending/ready batch_job#, or a pipeline lock#.
+    should be) UP: a live nat#lease#, a pending/ready batch_job#, a pipeline lock#, or a live
+    failed-teardown marker (an earlier delete did not finish, so an idle NAT may still be up).
 
     This is the gate that lets the decider run endpoint-free when NAT is down: the control-
     plane interface endpoints (ec2/ecs/lambda/scheduler) are created WITH NAT and deleted
@@ -232,7 +331,7 @@ def _ddb_networking_signal() -> bool:
             item
         ) in scan_prefix(  # all pages (task 1.2), ONE scan for the three prefixes
             tbl,
-            ("nat#lease#", "batch_job#", "lock#"),
+            ("nat#lease#", "batch_job#", "lock#", FAILED_MARKER_KEY),
             projection="cache_key, #t, #s",
             names={"#t": "ttl", "#s": "status"},
         ):
@@ -241,6 +340,9 @@ def _ddb_networking_signal() -> bool:
                 ttl = item.get("ttl")
                 if ttl is None or int(ttl) > now:
                     return True
+            elif key == FAILED_MARKER_KEY:
+                if int(item.get("ttl", 0)) > now:
+                    return True  # a teardown failed: check the NAT itself
             elif key.startswith("batch_job#"):
                 if item.get("status") in ("pending", "ready"):
                     return True
@@ -283,6 +385,7 @@ def handler(event, _context=None):
         ec2 = boto3.client("ec2", region_name=REGION)
         if not _nat_present(ec2):
             logger.info("NAT-teardown: no NAT present — nothing to do")
+            _clear_failed_marker()
             return {"action": "none", "reason": "nat already down"}
 
         if _nat_demand_present():
@@ -307,7 +410,7 @@ def handler(event, _context=None):
             return {"action": "recheck", "reason": "container busy (status API)"}
 
         # Queue empty AND no container processing -> tear down.
-        return _teardown()
+        return _teardown(_context, account_id)
     except (
         Exception
     ) as e:  # noqa: BLE001 - a decider bug must never crash or wrongly reap

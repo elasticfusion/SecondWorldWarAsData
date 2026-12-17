@@ -1771,24 +1771,14 @@ def _nat_attempt(state: dict, where: str, optional: bool) -> bool:
 
 def _invoke_nat_manager(request: dict) -> Optional[dict]:
     """The nat-manager Lambda's answer to ``request`` ({} when it is not JSON), or None when the
-    Lambda itself failed (FunctionError, logged). Raises on an invoke error."""
-    env = os.environ.get("ENV_NAME", "dev")
-    resp = boto3.client("lambda", region_name=REGION).invoke(
-        FunctionName=f"{env}-wwii-nat-manager",
-        InvocationType="RequestResponse",
-        Payload=json.dumps(request).encode(),
+    Lambda itself failed (FunctionError, said by the helper). Raises on an invoke error. The
+    client is ``nat_lease.nat_manager_client`` (read timeout above the callee's, no retries).
+    """
+    from src.utils import nat_lease
+
+    return nat_lease.invoke_nat_manager(
+        request, env_name=os.environ.get("ENV_NAME", "dev")
     )
-    if resp.get("FunctionError"):
-        body = resp.get("Payload").read().decode("utf-8", "replace")[:500]
-        logger.error("NAT create FAILED (nat_manager FunctionError): %s", body)
-        return None
-    try:
-        payload = json.loads(resp.get("Payload").read().decode("utf-8"))
-    except (
-        Exception
-    ):  # noqa: BLE001 - an unreadable answer is "not ready" (said by the caller)
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _nat_never_ready(phase_script: str, stem: str, max_attempts: int) -> NoReturn:
@@ -2984,6 +2974,7 @@ def _download_phase0_inputs() -> None:
 def _download_phase1_inputs() -> None:
     """Download content files for Phase 1 (incremental or full)."""
     book_name = os.environ.get("BOOK_NAME", "").strip()
+    _snapshot_content_keys()  # BEFORE any S3 listing: see its docstring
 
     # BOOK-SCOPED run: sync the ENTIRE book prefix from S3, NOT the manifest. The
     # manifest (manifests/pending.json) is written by a read-merge-write in the
@@ -3853,31 +3844,87 @@ def _download_s3_file(s3, key: str, *, optional: Union[bool, str] = False) -> No
             raise
 
 
-def _clear_processed_content_keys(table, book_name: str) -> None:
-    """Remove only the keys for the book this Phase 1 run processed from
-    pending#content, preserving content queued (for other books) while it ran.
-    If book_name is empty (whole-queue run), clear the queue as before."""
+# the ``pending#content`` keys this Phase 1 run took as its input (``_snapshot_content_keys``),
+# consumed only once the work is done (``_clear_processed_content_keys``): {"keys": [...]}
+_content_claim: dict = {}
+
+
+def _content_key_of_book(key: str, book_name: str) -> bool:
+    """Whether the queued content key ``key`` belongs to ``book_name`` ('' = every book). The book
+    is named by the slug rules only (src/ingestion/book_slug: the folder for chapter content, the
+    filename stem for a source document), never by a substring of the key."""
     if not book_name:
-        table.delete_item(Key={"cache_key": "pending#content"})
-        logger.info("Cleared pending#content queue (whole-queue run)")
+        return True
+    from src.ingestion.book_slug import queued_key_book
+
+    return queued_key_book(key) == book_name
+
+
+def _snapshot_content_keys() -> None:
+    """Remember the ``pending#content`` keys (this book's, or all for a whole-queue run) queued
+    NOW. Called BEFORE Phase 1 lists S3, so every remembered key was uploaded before the listing
+    and is in this run's input; a key queued later (even for the same book) is not remembered and
+    survives the prune, to be processed by the next run. A failed read leaves no snapshot:
+    ``_clear_processed_content_keys`` then falls back (said)."""
+    _content_claim.clear()
+    book_name = os.environ.get("BOOK_NAME", "").strip()
+    try:
+        item = (
+            _cache_table()
+            .get_item(Key={"cache_key": "pending#content"}, ConsistentRead=True)
+            .get("Item")
+        ) or {}
+    except Exception as e:  # noqa: BLE001 - counted; the prune falls back
+        observe_warn_counted(
+            "phase1",
+            "content_snapshot_failed",
+            key=(book_name, type(e).__name__),
+            book=book_name or "-",
+            error=type(e).__name__,
+            note="the pending#content queue could not be read at the start, so the processed "
+            "keys cannot be pruned exactly: a whole-queue run leaves them queued (repeat work, "
+            "no loss) and a book run prunes by book name. Check the task role's "
+            "dynamodb:GetItem on pending#content",
+        )
         return
-    resp = table.get_item(Key={"cache_key": "pending#content"})
-    keys = resp.get("Item", {}).get("keys", [])
-    remaining = [
-        k for k in keys if f"/{book_name}/" not in k and not k.endswith(f"/{book_name}")
+    _content_claim["keys"] = [
+        k for k in item.get("keys") or [] if _content_key_of_book(k, book_name)
     ]
-    if remaining:
-        table.put_item(Item={"cache_key": "pending#content", "keys": remaining})
-        logger.info(
-            "Pruned pending#content: removed %s, %d key(s) remain",
-            book_name,
-            len(remaining),
+
+
+def _clear_processed_content_keys(table, book_name: str) -> None:
+    """Remove from pending#content exactly the keys this Phase 1 run took as its input (the
+    snapshot of ``_snapshot_content_keys``): keys queued while it ran, for any book, stay queued.
+    Without a snapshot (its read failed): a book run removes that book's keys by name (the
+    previous rule); a whole-queue run removes nothing (the next run repeats the work: no loss).
+    """
+    from src.utils import pending_queue
+
+    snapshot = _content_claim.get("keys")
+    if snapshot is not None:
+        removed = pending_queue.prune_keys(table, "pending#content", consumed=snapshot)
+    elif book_name:
+        removed = pending_queue.prune_keys(
+            table,
+            "pending#content",
+            match=lambda k: _content_key_of_book(k, book_name),
         )
     else:
-        table.delete_item(Key={"cache_key": "pending#content"})
-        logger.info(
-            "Cleared pending#content (processed %s, no others queued)", book_name
+        observe_warn_counted(
+            "phase1",
+            "content_not_pruned",
+            key=("whole-queue",),
+            note="a whole-queue Phase 1 had no snapshot of its input keys, so pending#content "
+            "was left as it is: the next run processes those files again (repeat work, no "
+            "loss); check the task role's dynamodb:GetItem on pending#content",
         )
+        return
+    _content_claim.clear()
+    logger.info(
+        "Pruned pending#content: removed %d key(s) (%s)",
+        removed,
+        book_name or "whole queue",
+    )
 
 
 def _invoke_trigger_phase_complete(phase: str) -> None:
@@ -4323,17 +4370,50 @@ def _phase3_durable_referential_fix() -> _PostSyncCheck:
     ``_quarantine_phase3``.
     """
     _post_sync_referential_enforce("Phase 3 (post-sync)")
-    refreshed = False
+    enforce_problem = _post_sync_provenance_enforce()
+    check = _phase3_post_sync_validation()
+    if not enforce_problem:
+        return check
+    # a skipped enforcement is a book-level problem: the book is retried / quarantined like a
+    # validation that could not run, never finalised on an unchecked corpus
+    problem = (
+        f"{enforce_problem}; {check.problem}" if check.problem else enforce_problem
+    )
+    return check._replace(problem=problem)
+
+
+def _post_sync_provenance_enforce() -> str:
+    """Provenance-completeness enforcement on the authoritative post-sync corpus. "" when it ran;
+    else why it did not (an alert, and the caller counts it as a problem of the book: it must not
+    be finalised without the check). Never raises."""
     try:
-        # Provenance-completeness enforcement MUST also run on the authoritative post-sync corpus.
-        # main() runs it only on the local/no-S3 branch (the in-main run would be clobbered by the
-        # trailing sync), so without this the provenance mandate's end-of-phase check never ran in
-        # production. Same fail-safe contract as the referential enforce above.
+        # MUST also run on the authoritative post-sync corpus. main() runs it only on the
+        # local/no-S3 branch (the in-main run would be clobbered by the trailing sync), so without
+        # this the provenance mandate's end-of-phase check never ran in production.
         from src.utils.provenance_integrity import run_for_phase as _prov_enforce
 
         _prov_enforce(WORKDIR / "output", phase="Phase 3 (post-sync)")
     except Exception as e:  # noqa: BLE001 - enforcement must never crash teardown
-        logger.warning("post-sync provenance enforcement skipped: %s", e)
+        observe_error(
+            "provenance",
+            "post_sync_enforcement_not_run",
+            escalate=False,  # the book retry-or-quarantine sends the alert
+            error=type(e).__name__,
+            book=os.environ.get("BOOK_NAME", ""),
+            note="provenance enforcement did not run on the post-sync corpus, so the book is "
+            "retried (quarantined on a repeat: see needs-review/). Check this task's log for the "
+            "error and src/utils/provenance_integrity",
+        )
+        return (
+            f"the post-sync provenance enforcement could not run ({type(e).__name__}), so "
+            "the output's provenance is unchecked"
+        )
+    return ""
+
+
+def _phase3_post_sync_validation() -> _PostSyncCheck:
+    """The post-sync Phase 3 validation of ``_phase3_durable_referential_fix``."""
+    refreshed = False
     try:
         # validate_phase3 audits a LOCAL tree. Two staleness hazards to close so it reflects the
         # AUTHORITATIVE post-repair S3 state (else it false-FAILs):
@@ -4699,7 +4779,9 @@ def _post_process(phase_script: str) -> None:
         _remove_lock(phase_script)
 
     # Only stop OpenSERP if no more books pending in either queue
-    if not _get_next_pending_book() and not _get_next_pending_enrich():
+    # "" = nothing queued; None = the lookup failed (said): unknown, so OpenSERP is NOT stopped
+    # under queued work (the idle reaper stops it if nothing runs)
+    if _get_next_pending_book() == "" and _get_next_pending_enrich() == "":
         _stop_openserp_if_running(phase_script)
     _notify_complete(phase_script, outcome)
 
@@ -4714,13 +4796,22 @@ def _post_process_phase1() -> None:
         book_name = os.environ.get("BOOK_NAME", "")
         _clear_processed_content_keys(table, book_name)
     except Exception as e:  # noqa: BLE001 - the next Phase 1 sees the keys again
+        from src.utils.pending_queue import PruneConflict
+
         observe_warn(
             "phase1",
             "pending_content_not_pruned",
             error=type(e).__name__,
-            note="This book's processed content keys were not removed from the pending "
-            "queue, so the trigger may parse them again (repeat work, no loss). Check "
-            "DynamoDB access to the cache table",
+            note=(
+                "pending#content kept changing while this run pruned it, so none of this "
+                "book's keys were removed: they stay queued and are processed AGAIN by the "
+                "next Phase 1 run (repeat work, no loss). Nothing to do unless it repeats; "
+                "then wait for the book's uploads to finish"
+                if isinstance(e, PruneConflict)
+                else "This book's processed content keys were not removed from the pending "
+                "queue: they stay queued and are processed AGAIN by the next Phase 1 run "
+                "(repeat work, no loss). Check DynamoDB access to the cache table"
+            ),
         )
     if _multi_doc_enabled():
         # Multi-doc: the SFN dispatcher OWNS phase progression (Option 1). Only
@@ -4743,6 +4834,7 @@ def _post_process_phase2() -> None:
     """After Phase 2: the post-sync audit, dedup, the Phase 3 gate and the hand-on."""
     # _post_process always follows _final_sync (sync, retrieve and in-task-batch paths), so
     # S3 now holds the complete Phase-2 corpus. Audit BEFORE dedup, as the in-main run did.
+    _settle_manifest_claim()  # the work is durable: only now leave the book's queue row
     _post_sync_referential_enforce("Phase 2 (post-sync)")
     provenance = _provenance_gate("2")
     dedup_ok = False
@@ -4927,19 +5019,37 @@ def _cache_table() -> Any:
     return table
 
 
-def _get_next_pending_book() -> str:
-    """The next book waiting for Phase 2 (all scan pages; src/utils/pending_queue), or ''."""
+def _next_lookup_failed(kind: str, e: Exception) -> None:
+    """The next-book lookup failed: counted, with what it costs and what to check."""
+    observe_warn_counted(
+        "queue",
+        "next_book_lookup_failed",
+        key=(kind, type(e).__name__),
+        kind=kind,
+        error=type(e).__name__,
+        note=f"could not read the Phase {'2' if kind == 'parsed' else '3'} queue, so no next "
+        "book was triggered by this task and OpenSERP was left running; the hourly reconcile "
+        "starts any queued book. Check the task role's dynamodb:Scan on the cache table",
+    )
+
+
+def _get_next_pending_book() -> Optional[str]:
+    """The next book waiting for Phase 2 (all scan pages; src/utils/pending_queue), '' when none,
+    None when the queue could not be read (said)."""
     from src.utils import pending_queue
 
     try:
         return pending_queue.next_book(_cache_table(), "parsed")
-    except Exception as e:
-        logger.warning("Failed to check pending books: %s", e)
-    return ""
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - unknown, not "none": the callers fail closed
+        _next_lookup_failed("parsed", e)
+    return None
 
 
-def _get_next_pending_enrich() -> str:
-    """The next book waiting for Phase 3, other than the one this task runs, or ''."""
+def _get_next_pending_enrich() -> Optional[str]:
+    """The next book waiting for Phase 3, other than the one this task runs; '' when none, None
+    when the queue could not be read (said)."""
     from src.utils import pending_queue
 
     try:
@@ -4949,9 +5059,11 @@ def _get_next_pending_enrich() -> str:
             exclude=os.environ.get("BOOK_NAME", ""),
             retry_minutes=pending_queue.defer_retry_minutes(_config_or_empty()),
         )
-    except Exception as e:
-        logger.warning("Failed to check pending enrich: %s", e)
-    return ""
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - unknown, not "none": the callers fail closed
+        _next_lookup_failed("enrich", e)
+    return None
 
 
 def _finish_own_enrich_row(wait_for_sources: bool = True) -> None:
@@ -5279,15 +5391,16 @@ def _next_step_without_queue(book: str) -> str:
 
 
 def _phase2_still_queued(book: str) -> bool:
-    """True when the book's Phase 2 queue row (``pending#parsed#<book>``) is still there: a run
-    that stops before reading its manifest leaves it, and the trigger's scheduled reconcile
+    """True when the book's Phase 2 queue row (``pending#parsed#<book>``) still exists, with keys
+    or as a keys-less marker: a run that stops before its work is durable leaves it
+    (``_settle_manifest_claim`` removes it only then), and the trigger's scheduled reconcile
     relaunches the book from it. Any doubt (unreadable) is False: the alert then says to
     re-trigger, which is never wrong."""
     try:
         item = _cache_table().get_item(Key={"cache_key": f"pending#parsed#{book}"})
     except Exception:  # noqa: BLE001 - the caller is on its way to exit
         return False
-    return bool((item.get("Item") or {}).get("keys"))
+    return bool(item.get("Item"))
 
 
 def _defer_on_stop_cause(returncode: int) -> str:
@@ -6464,48 +6577,115 @@ def _write_manifest(keys: list) -> None:
             }
         )
         logger.info("Wrote manifest to DynamoDB: %d keys", len(keys))
-    except Exception as e:
-        logger.warning("Failed to write manifest: %s", e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said below; the run's own output is already in S3
+        observe_error(
+            "manifest",
+            "write_failed",
+            book=os.environ.get("BOOK_NAME", "") or "-",
+            keys=len(keys),
+            error=type(e).__name__,
+            note="the Phase 2 changed-keys manifest (manifest#phase2) was not written: "
+            "a DynamoDB item is limited to 400 KB (about 5000 keys), so a ValidationException "
+            "means this book is too large for one row; otherwise check the task role's "
+            "dynamodb:PutItem. The review UI and pipeline_status then see stale keys; "
+            "the run's entities are already in S3",
+        )
+
+
+# the keys Phase 2 read from its queue row (``_read_manifest``), consumed only once the work is
+# durably done (``_settle_manifest_claim``): {"row": <cache_key>, "keys": [...], "read_at": <ms>}
+_manifest_claim: dict = {}
+
+
+def _read_manifest_row(table, row: str, book_name: str) -> list:
+    """The keys of queue row ``row`` ([] when it has none). A book's own ``pending#parsed#`` row
+    becomes this run's claim (``_manifest_claim``) whether it holds keys or is only the trigger's
+    keys-less marker; ``read_at`` is taken BEFORE the read, so a marker queued after it survives
+    ``_settle_manifest_claim``."""
+    from src.utils import pending_queue
+
+    read_at = pending_queue.now_ms()
+    item = table.get_item(Key={"cache_key": row}, ConsistentRead=True).get("Item")
+    keys = list((item or {}).get("keys") or [])
+    if not keys:
+        if item and book_name:  # a keys-less marker: this run serves it
+            _manifest_claim.clear()
+            _manifest_claim.update(row=row, keys=[], read_at=read_at)
+        return []
+    logger.info("Read %s from DynamoDB: %d keys", row, len(keys))
+    if row.startswith("pending#"):
+        _manifest_claim.clear()
+        _manifest_claim.update(row=row, keys=keys, read_at=read_at)
+    return keys
 
 
 def _read_manifest() -> list:
-    """Read changed file manifest from DynamoDB. Returns empty list if none."""
+    """The parsed-file keys this Phase 2 run works on, or [] (the caller then scans S3).
+
+    A book run reads ONLY its own queue row ``pending#parsed#<book>``: never another book's keys
+    (the shared ``manifest#phase2`` / unscoped ``pending#parsed`` rows hold whichever book wrote
+    last). The row is NOT deleted here: a run that dies after the read (Spot reclaim, a crash while
+    downloading) must leave the book queued, and keys the trigger appends while the run works must
+    survive. ``_settle_manifest_claim`` removes exactly the keys read, once the work is durable.
+    """
+    book_name = os.environ.get("BOOK_NAME", "")
     try:
         table = _cache_table()
-        book_name = os.environ.get("BOOK_NAME", "")
-        # Try per-book pending queue first (written by trigger Lambda)
+        rows: tuple
         if book_name:
-            resp = table.get_item(Key={"cache_key": f"pending#parsed#{book_name}"})
-            item = resp.get("Item")
-            if item:
-                keys = item.get("keys", [])
-                if keys:
-                    logger.info(
-                        "Read pending#parsed#%s from DynamoDB: %d keys",
-                        book_name,
-                        len(keys),
-                    )
-                    table.delete_item(Key={"cache_key": f"pending#parsed#{book_name}"})
-                    return keys
-        # Legacy: try unscoped pending#parsed
-        resp = table.get_item(Key={"cache_key": "pending#parsed"})
-        item = resp.get("Item")
-        if item:
-            keys = item.get("keys", [])
+            rows = (f"pending#parsed#{book_name}",)
+        else:  # a whole-corpus run: the legacy unscoped queue, then the shared manifest
+            rows = ("pending#parsed", "manifest#phase2")
+        for row in rows:
+            keys = _read_manifest_row(table, row, book_name)
             if keys:
-                logger.info("Read pending#parsed from DynamoDB: %d keys", len(keys))
-                table.delete_item(Key={"cache_key": "pending#parsed"})
                 return keys
-        # Fallback: legacy manifest#phase2
-        resp = table.get_item(Key={"cache_key": "manifest#phase2"})
-        item = resp.get("Item")
-        if item:
-            keys = item.get("keys", [])
-            logger.info("Read manifest#phase2 from DynamoDB: %d keys", len(keys))
-            return keys
-    except Exception as e:
-        logger.warning("Failed to read manifest: %s", e)
+    except Exception as e:  # noqa: BLE001 - counted; the caller scans S3 for this book
+        observe_warn_counted(
+            "manifest",
+            "read_failed",
+            key=(book_name, type(e).__name__),
+            book=book_name or "-",
+            error=type(e).__name__,
+            note="the Phase 2 queue row could not be read, so this run scans S3 for the "
+            "book's unprocessed parsed files instead (slower, same scope). Check the task "
+            "role's dynamodb:GetItem on pending#parsed#*",
+        )
     return []
+
+
+def _settle_manifest_claim() -> None:
+    """Phase 2's work is durable (it finished, or its batch was handed to the poller): remove
+    from the book's queue row exactly the keys this run read, then the keys-less marker row
+    itself if no request came in since the read (``drop_served_marker``). Keys or a marker
+    queued meanwhile stay, so the book runs again for them. A failure leaves the row queued: the
+    next reconcile repeats the book's Phase 2 (cache hits, no loss), said here."""
+    claim = dict(_manifest_claim)
+    if not claim.get("row"):
+        return
+    from src.utils import pending_queue
+
+    try:
+        table = _cache_table()
+        if claim.get("keys"):
+            pending_queue.prune_keys(table, claim["row"], consumed=claim["keys"])
+        if claim.get("read_at") is not None:
+            pending_queue.drop_served_marker(table, claim["row"], claim["read_at"])
+        _manifest_claim.clear()
+    except Exception as e:  # noqa: BLE001 - the row stays queued: repeat work, no loss
+        observe_warn(
+            "manifest",
+            "not_consumed",
+            row=claim["row"],
+            keys=len(claim.get("keys") or []),
+            error=type(e).__name__,
+            note="Phase 2 finished but its queue row was not cleared, so the "
+            "next reconcile runs this book's Phase 2 again (repeat work, no loss). Check the "
+            "task role's DynamoDB access (UpdateItem and DeleteItem on pending#parsed#*); if the "
+            "row keeps changing, wait for the book's uploads to finish",
+        )
 
 
 def _sync_maps_with_av_staging(maps_dir: "Path", skip: set) -> tuple:
@@ -7181,8 +7361,16 @@ def _openserp_demand_present() -> bool:
                 others = [a for a in arns if a.rsplit("/", 1)[-1] != self_task_id]
                 if others:
                     return True
-    except Exception as e:
-        logger.warning("OpenSERP demand check failed (keeping OpenSERP up): %s", e)
+    except Exception as e:  # noqa: BLE001 - keeps OpenSERP up (safe), said
+        observe_warn_counted(
+            "openserp",
+            "demand_check_failed",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            note="OpenSERP demand could not be read, so it is kept up (a Fargate task bills "
+            "until the idle reaper stops it): check the task role's ecs:ListTasks and "
+            "dynamodb:Scan",
+        )
         return True
     return False
 
@@ -7205,8 +7393,18 @@ def _stop_openserp_if_running(phase_script: str) -> None:
         ecs = boto3.client("ecs", region_name=REGION)
         ecs.update_service(cluster=cluster, service=service, desiredCount=0)
         logger.info("Scaled OpenSERP to 0 (no job needs it)")
-    except Exception as e:
-        logger.warning("Failed to scale OpenSERP to 0: %s", e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said: a running Fargate task bills until the reaper
+        observe_warn_counted(
+            "openserp",
+            "scale_down_failed",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            note="OpenSERP was not scaled to 0 and keeps billing (Fargate) until the idle "
+            "reaper stops it: check the task role's ecs:UpdateService on the openserp "
+            "service, or scale it to 0 by hand",
+        )
 
 
 # the run's AV totals when this phase started (src/utils/av_totals): the phase notice reports the
@@ -7656,9 +7854,16 @@ def _acquire_nat_lease() -> None:
     try:
         from src.utils import nat_lease
 
-        nat_lease.acquire_lease()
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("NAT lease acquire failed: %s", e)
+        nat_lease.acquire_lease()  # says its own failure (nat.lease_acquire_failed)
+    except Exception as e:  # noqa: BLE001 - never blocks the task; said
+        observe_warn_counted(
+            "nat",
+            "lease_acquire_failed",
+            key=("entrypoint", type(e).__name__),
+            error=type(e).__name__,
+            note="the NAT lease could not be requested (import or client error), so the NAT "
+            "may be torn down under this task: read this task's log for the traceback",
+        )
 
 
 def _heartbeat_nat_lease() -> None:
@@ -7670,9 +7875,16 @@ def _heartbeat_nat_lease() -> None:
     try:
         from src.utils import nat_lease
 
-        nat_lease.heartbeat_lease()
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("NAT lease heartbeat failed: %s", e)
+        nat_lease.heartbeat_lease()  # says its own failure (nat.lease_heartbeat_failed)
+    except Exception as e:  # noqa: BLE001 - never blocks the task; said
+        observe_warn_counted(
+            "nat",
+            "lease_heartbeat_failed",
+            key=("entrypoint", type(e).__name__),
+            error=type(e).__name__,
+            note="the NAT lease heartbeat failed (import or client error): the lease lapses "
+            "and the NAT may be torn down under this task; read this task's log",
+        )
 
 
 def _release_nat_lease() -> None:
@@ -8431,19 +8643,38 @@ def _settle_handed_off(phase_script: str) -> None:
     if not pending and results.get("pending_drain") and "phase3" in phase_script:
         _leave_phase3_for_workers(phase_script, str(results["pending_drain"]))
         return
+    enqueued = _enqueue_handed_off(phase_script, results, pending)
+    _sync_handed_off(phase_script, enqueued)
+    if not enqueued:
+        _handoff_not_enqueued(pending)
+    _log_handed_off_safely(results, pending, phase_script)
+    logger.info(
+        "%s handed batch %s to the poller; this task ends.",
+        _phase_label(phase_script),
+        pending,
+    )
+
+
+def _enqueue_handed_off(phase_script: str, results: dict, pending: str) -> bool:
+    """Every batch this run handed off has its job row for the poller (False when one has none)."""
     fired = [str(b) for b in results.get("fired_batches") or [] if b]
     if fired:  # Phase 3 fired its rounds without waiting: each already is the poller's
-        enqueued = _fired_enqueued(phase_script, fired)
-    else:
-        enqueued = bool(pending) and _enqueue_from_metrics(
-            phase_script, batch_id=pending
-        )
+        return _fired_enqueued(phase_script, fired)
+    return bool(pending) and _enqueue_from_metrics(phase_script, batch_id=pending)
+
+
+def _sync_handed_off(phase_script: str, enqueued: bool) -> None:
+    """The hand-off's end of task: sync; Phase 2's queue row is done once its batch is the
+    poller's; OpenSERP stops; Phase 3 leaves the book to the poller."""
     _final_sync(phase_script)
+    if enqueued and "phase2" in phase_script:
+        _settle_manifest_claim()
     _stop_openserp_if_running(phase_script)
     if "phase3" in phase_script:
         _leave_phase3_for_poller(handed_off=enqueued)
-    if not enqueued:
-        _handoff_not_enqueued(pending)
+
+
+def _log_handed_off_safely(results: dict, pending: str, phase_script: str) -> None:
     try:
         _log_handed_off(
             pending, str(results.get("pending_batch_name") or ""), phase_script
@@ -8452,11 +8683,6 @@ def _settle_handed_off(phase_script: str) -> None:
         Exception
     ):  # noqa: BLE001 - the batch IS enqueued; a log line never fails the settle
         logger.warning("hand-off log line failed for batch %s", pending, exc_info=True)
-    logger.info(
-        "%s handed batch %s to the poller; this task ends.",
-        _phase_label(phase_script),
-        pending,
-    )
 
 
 def _fired_enqueued(phase_script: str, fired: List[str]) -> bool:
@@ -9117,12 +9343,111 @@ def _answers_cached(batch_id: str) -> bool:
     could be used - the batch is then NOT marked retrieved and no run resumes on it."""
     from src.utils.job_queue import update_job_status
 
+    from src.utils import grok_models as _grok_models
+
     try:
         _cache_batch_answers(batch_id)
     except BatchAnswersNotMapped:
         update_job_status(batch_id, "failed")
         return False
+    except (
+        _grok_models.GrokModelUnavailable
+    ) as stop:  # a BaseException: no handler below sees it
+        _stop_for_grok(stop, batch_id)
     return True
+
+
+def _grok_stop_cause(stop: BaseException) -> str:
+    """``funding`` / ``connectivity`` (wait, then retry) or ``config`` (waiting does not fix it: a
+    retired or unknown model, or a credit gate with no budget set). The order matters: every
+    stop derives from ``GrokModelUnavailable``, and a misconfigured gate is a kind of funding stop.
+    """
+    from src.utils import grok_models as gm
+
+    if isinstance(stop, gm.GrokGateMisconfigured):
+        return "config"
+    if isinstance(stop, gm.GrokFundsExhausted):
+        return "funding"
+    if isinstance(stop, gm.GrokUnreachable):
+        return "connectivity"
+    return "config"
+
+
+def _park_retrieve_job(batch_id: str, cause: str) -> str:
+    """Stop the poller launching a paid retrieve task for ``batch_id`` every cycle after a Grok
+    stop. funding / connectivity: its claim lapses after the queue's retry interval (a retrieve
+    task is tried again then, and the wait doubles with each stop). config (a retired model): the job is marked ``failed`` so it is
+    never retrieved until an operator fixes the model and sets it ``ready``. Returns the sentence
+    the alert carries. Never raises."""
+    from src.utils import job_queue, pending_queue
+
+    try:
+        if cause == "config":
+            job_queue.update_job_status(batch_id, "failed")
+            return (
+                f"Batch {batch_id} is marked failed, so no more retrieve tasks start for it. "
+                "After fixing config.yaml (api.grok.model / model_map), run "
+                f"`job_queue.update_job_status('{batch_id}', 'ready')` to retrieve it"
+            )
+        base = pending_queue.defer_retry_minutes(_config_or_empty())
+        wait = job_queue.park_retrieve(batch_id, base * 60)
+        return (
+            f"Batch {batch_id} is retrieved again after about {max(1, wait // 60)} minutes "
+            "(no retrieve task starts before then; the wait doubles with each stop of this "
+            f"batch, up to {job_queue.RETRIEVE_PARK_CAP_S // 3600} hours)"
+        )
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said: the poller may relaunch a paid retrieve
+        observe_error(
+            "batch",
+            "retrieve_not_parked",
+            batch=batch_id,
+            cause=cause,
+            err=type(e).__name__,
+            note="the Grok stop could not be recorded on the batch, so the poller may start "
+            "another retrieve task for it. Check the task role's dynamodb access; stop it by "
+            f"hand: job_queue.update_job_status('{batch_id}', 'failed')",
+        )
+        return "The batch could not be parked: the poller may retry it"
+
+
+def _stop_for_grok(stop: BaseException, batch_id: str = "") -> NoReturn:
+    """A Grok stop (``grok_models``: outage, no funds, model gone) reached this wrapper process -
+    in a retrieve-only run, which asks Grok for the batch's results itself. Park the batch's job,
+    alert once with what happens next, free the lock and the NAT lease, exit with the stop's code
+    (``stop_cause``). Before: the stop escaped as a traceback, with no alert, the lock held and
+    the job left for the poller to retry at full price."""
+    from src.utils import stop_cause
+
+    cause = _grok_stop_cause(stop)
+    parked = _park_retrieve_job(batch_id, cause) if batch_id else ""
+    event = "grok_model_unavailable" if cause == "config" else f"grok_{cause}"
+    _alert_phase_stopped(
+        event,
+        f"Grok stopped this task ({type(stop).__name__}) while it "
+        + (f"retrieved batch {batch_id}. " if batch_id else "ran. ")
+        + (parked + ". " if parked else "")
+        + _queue_followup(cause, f"{type(stop).__name__}: {str(stop)[:120]}"),
+        **({"batch": batch_id} if batch_id else {}),
+    )
+    try:
+        _remove_lock(_current_phase_script)
+    except Exception as e:  # noqa: BLE001 - the exit still happens
+        observe_error(
+            "lock",
+            "release_failed",
+            err=type(e).__name__,
+            note="the phase lock was not removed and blocks a re-trigger until its TTL; "
+            "delete the .lock file under output/ for this book in S3",
+        )
+    _release_nat_lease()
+    sys.exit(
+        {
+            "funding": stop_cause.EXIT_FUNDING,
+            "connectivity": stop_cause.EXIT_CONNECTIVITY,
+        }.get(cause, stop_cause.EXIT_CONFIG)
+    )
 
 
 def _load_retrieved_answers(phase_script: str, batch_id: str) -> bool:
@@ -9226,6 +9551,8 @@ def _finish_retrieve(phase_script: str, batch_id: str, returncode: int) -> None:
 def _dispatch(argv: list) -> None:
     """Run the requested mode. A wrapper crash (an Exception, not a deliberate SystemExit) sends
     one alert before it propagates (task 1.1): before, only the traceback was left."""
+    from src.utils import grok_models as _grok_models
+
     try:
         if argv[1] == "--submit-only":
             run_submit_only(argv[2], argv[3:])
@@ -9233,6 +9560,10 @@ def _dispatch(argv: list) -> None:
             run_retrieve_only(argv[3], argv[4:], batch_id=argv[2])
         else:
             run_phase(argv[1], argv[2:])
+    except _grok_models.GrokModelUnavailable as stop:
+        # a BaseException, so the clause below never sees it: any Grok call the wrapper itself
+        # makes (the retrieve) that stops the run ends here, alerted and cleaned up
+        _stop_for_grok(stop, argv[2] if argv[1] == "--retrieve-only" else "")
     except (
         Exception
     ) as crash:  # SystemExit is not an Exception: deliberate exits pass through

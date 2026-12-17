@@ -65,7 +65,7 @@ ListBucket makes S3 answer a GET/HEAD of a missing key with 403 instead of 404 (
 | s3:ListBucket | B | `av_scan._list_unscanned_keys` (l.743), 404 semantics above |
 | s3:PutObject | contentrepository, ocr-output, manifests, needs-review, unscanned, quarantine, av-scan; **UNCERTAIN breadth** output/*, person_photos, award_sources, artifacts | `.structured` marker (l.1247), `manifests/pending.json` (l.2433), `review_reject.reject_to_review` (needs-review), `av_scan._quarantine/_move_key/_ensure_prefix/.scan-lock`; promote copies unscanned/<prod> to its production key (any binary landing zone) |
 | s3:DeleteObject | contentrepository, ocr-output, needs-review, unscanned, av-scan, output/{photos,maps,images}, person_photos, award_sources, artifacts | `av_scan._quarantine` / `_move_key` (copy then delete), `_delete_infected` (FETCHED_PREFIXES), `clear_metadata_gap`, `ocr_chunk_manifest` conditional delete, `.scan-lock` release |
-| dynamodb Get/Put/Update/DeleteItem, Scan on T (Deny rounds#,reclock#,pull#,pullscan#,copynote# writes) | T | locks/claims (l.158-430, 693, 1137-1288), stop reports (l.1490-1669), pending queue (`pending_queue`, `ddb_scan.scan_prefix`), spot ladder, credit holds (`credit_hold`), `job_queue`, `task_marker`, `doc_lifecycle` |
+| dynamodb Get/Put/Update/DeleteItem, Scan on T (Deny rounds#,reclock#,pull#,pullscan#,copynote# and the NAT manager's rows lock#nat-manager, nat#lease#gateway, nat#azstate, nat#eip#*, alert#daily#* writes) | T | locks/claims (l.158-430, 693, 1137-1288), stop reports (l.1490-1669), pending queue (`pending_queue`, `ddb_scan.scan_prefix`), spot ladder, credit holds (`credit_hold`), `job_queue`, `task_marker`, `doc_lifecycle` |
 | secretsmanager:GetSecretValue | secret `<env>-wwii-pipeline/grok-api-key-??????` | `_grok_api_key` (l.264-272), env SECRETS_ID |
 | sns:Publish | phase2-complete | `_alert_anomaly` (l.954), `_notify_launch` (l.3385,3440), `review_reject`, `av_scan` freeze alert, `observe` |
 | ecs:RunTask | task-definition/<env>-wwii-{phase0-convert,phase0-video,phase1-parse,phase2-extract,phase3-enrich,av-scan}:*; condition ecs:cluster = pipeline | `_ecs_run` (l.3225); env PHASE*_TASK_DEF, AV_SCAN_TASK_DEF |
@@ -83,15 +83,17 @@ ListBucket makes S3 answer a GET/HEAD of a missing key with 403 instead of 404 (
 ecs:DescribeServices, UpdateService on service/<env>-wwii-pipeline/<env>-wwii-openserp (`_teardown`, l.110/268);
 ecs:DescribeTasks on task/<env>-wwii-pipeline/* (`_get_last_task_time`); ecs:ListTasks `*(region)`;
 ec2:DescribeNatGateways `*(region)` (`_nat_too_old` etc.); dynamodb:Scan on T (`_any_lock_held`, table name
-hard-coded `<env>-wwii-api-cache`). No SNS (never publishes), no Lambda.
+hard-coded `<env>-wwii-api-cache`); dynamodb Put/DeleteItem on T only for LeadingKeys `alert#daily#openserp_manager.*`
+(the once-a-day `scale_down_failed` marker, `alert_window.observe_error_daily`). No SNS (never publishes), no Lambda.
 
 ### nat-manager (NatManagerRole)
 | Actions | Resources | Evidence |
 |---|---|---|
-| ec2: CreateNatGateway, DeleteNatGateway, DescribeNatGateways, DescribeRouteTables, DescribeAddresses, AllocateAddress, ReleaseAddress, CreateRoute, ReplaceRoute, CreateVpcEndpoint, DeleteVpcEndpoints, DescribeVpcEndpoints | *(region): ids are created at run time | `nat_manager._create_*`, `_delete_*`, `_verify_ready` |
+| ec2: CreateNatGateway, DeleteNatGateway, DescribeNatGateways, DescribeRouteTables, DescribeAddresses, AllocateAddress, CreateRoute, ReplaceRoute, CreateVpcEndpoint, DeleteVpcEndpoints, DescribeVpcEndpoints | *(region): ids are created at run time | `nat_manager._create_*`, `_delete_*`, `_verify_ready` |
+| ec2:ReleaseAddress | elastic-ip/* in the region, only when the address is tagged `ManagedBy=<env>-wwii-pipeline` (`_create_nat` tags every address it allocates; `_release_managed_eip` / `_release_orphan_eips` release only tagged ones) | `nat_manager._release_managed_eip`, `_release_orphan_eips`, `_create_nat` |
 | ec2:CreateTags | *(region), only when ec2:CreateAction in CreateNatGateway/CreateVpcEndpoint/AllocateAddress | TagSpecifications l.896, 1100 (**UNCERTAIN**: the condition is the documented pattern; an unconditioned CreateTags would be the fallback if create fails with UnauthorizedOperation) |
 | ecs:DescribeTasks (task/<env>-wwii-pipeline/*), ecs:ListTasks `*(region)`, batch:ListJobs `*(region)` | | `_nat_pipeline_task_present`, `_ocr_jobs_in_flight` |
-| dynamodb Get/Put/Update/DeleteItem | T, LeadingKeys lock#nat-manager, nat#lease#*, nat#azstate | l.377-395, 451, 744-806 |
+| dynamodb Get/Put/Update/DeleteItem | T, LeadingKeys lock#nat-manager, nat#lease#*, nat#azstate, nat#eip#*, alert#daily#nat.* (every OTHER role with table-wide writes denies lock#nat-manager, nat#lease#gateway, nat#azstate, nat#eip#*, alert#daily#*: `NoRoundApprovalWrites`; each scope's role (NatManager, Reaper, OpenSerpManager) writes only its own `alert#daily#<scope>.*`; a task writes only its own `nat#lease#<task_id>`) | `_take_create_lock`/`_release_create_lock`, `_stamp_lease_floor`, az state, `_record_pending_eip`/`_retry_pending_eip_releases` |
 | dynamodb:Scan | T | `_nat_live_lease_present`, `_grok_batch_pending` (`scan_prefix`) |
 | sns:Publish | phase2-complete | `_notify` (l.1138) |
 
@@ -105,7 +107,8 @@ phase2-complete (`publish_alert`, `observe_error`).
 ### idle-backstop-reaper
 s3:ListBucket B (`_output_object_count`, prefix output/); ec2:DescribeNatGateways `*(region)`; dynamodb:Scan T
 (`_any_lock_present`, `_any_live_lease_present`); dynamodb Get/PutItem T key `reaper#state` only
-(`_load_state`/`_save_state`); ecs:UpdateService service/.../<env>-wwii-openserp (`_force_teardown`);
+(`_load_state`/`_save_state`); dynamodb Put/DeleteItem T key `alert#daily#reaper.*` (once-a-day `teardown_incomplete`
+marker); ecs:UpdateService service/.../<env>-wwii-openserp (`_force_teardown`);
 lambda:InvokeFunction nat-manager; sns:Publish phase2-complete (`_alert`).
 
 ### nat-teardown (VPC)
@@ -217,7 +220,7 @@ schema_upgrade, merged_delete_left, pending.json), `needs-review/` (incl. metada
 
 ## UNCERTAIN grants (kept on purpose)
 1. trigger: s3 Put on exactly `av_scan.STAGED_PREFIXES` (`output/`, `artifacts/`, `person_photos/`, `award_sources/`, `find-pages/`, `link-lists/`, `corpus-links/`): every prefix code stages binaries for (`ecs_entrypoint.s3_sync_up`/`_sync_changed` for output/ and artifacts/; `S3Storage.write_bytes` callers for the rest). `output/*` stays whole because s3_sync_up stages any binary under it. Pinned by `test_the_staged_prefixes_match_what_the_code_stages` and `test_the_trigger_role_can_promote_every_staged_prefix_and_no_other`.
-2. nat-manager: `ec2:CreateTags` limited by `ec2:CreateAction`; `DeleteNatGateway` (tag `Name=<env>-nat`) and `DeleteVpcEndpoints` (tag `ManagedBy=<env>-wwii-pipeline`) are tag-limited; `ReleaseAddress`, `CreateRoute`, `ReplaceRoute` stay `*(region)` (the EIP is created untagged, the route table is the VPC stack's).
+2. nat-manager: `ec2:CreateTags` limited by `ec2:CreateAction`; `DeleteNatGateway` (tag `Name=<env>-nat`) and `DeleteVpcEndpoints` (tag `ManagedBy=<env>-wwii-pipeline`) are tag-limited; `ReleaseAddress` is limited to Elastic IPs tagged `ManagedBy=<env>-wwii-pipeline` (the code tags what it allocates; an address from before the tag, e.g. a NAT created by an older version, is never released automatically: it is listed in an alert for the operator); `CreateRoute`, `ReplaceRoute` stay `*(region)` (the route table is the VPC stack's).
 3. (resolved) batch-poller now has NOTIFICATION_TOPIC_ARN, so its `sns:Publish` is used.
 4. dedup-gate: invoke of `<env>-wwii-phase3-enrich`.
 5. dedup-ui: Get on all of `output/*` and `dedup/*` (reads many report/index files).

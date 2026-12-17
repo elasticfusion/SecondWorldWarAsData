@@ -588,6 +588,16 @@ Resources:
                       - pullscan#*
                       # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
                       - copynote#*
+                      # the NAT manager's own rows (compute.yaml NatManagerRole): its single-flight
+                      # lock, the NAT lease floor, the AZ state and circuit breaker, and the
+                      # Elastic IP release list. A task writes only its own nat#lease#<task_id>
+                      - lock#nat-manager
+                      - nat#lease#gateway
+                      - nat#azstate
+                      - nat#eip#*
+                      # the once-a-day alert markers (src/utils/alert_window): a writer of its own scope's
+                      # `alert#daily#<scope>.*` rows only (NatManager, Reaper, OpenSerpManager)
+                      - alert#daily#*
               - Effect: Allow
                 Action: servicequotas:GetServiceQuota
                 Resource: '*'

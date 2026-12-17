@@ -302,10 +302,58 @@ python scripts/view_metrics.py
 
 ## Networking Issues
 
+### Break-glass: force-delete the NAT
+
+`action=delete` skips the NAT demand check only when `force` is in the payload AND the function's
+own environment has `ALLOW_FORCE_DELETE=1`. The variable is absent in cloudformation, and task roles
+cannot change function configuration, so nothing a task sends can force a delete. Set it, invoke,
+unset it (a stack deploy also resets it). `update-function-configuration --environment` REPLACES
+the whole variable set, so merge into what is there:
+
+```bash
+FN=dev-wwii-nat-manager; R=us-east-1
+CUR=$(aws lambda get-function-configuration --function-name $FN --region $R \
+  --query 'Environment.Variables' --output json)
+aws lambda update-function-configuration --function-name $FN --region $R \
+  --environment "$(jq -c '{Variables: (. + {ALLOW_FORCE_DELETE: "1"})}' <<<"$CUR")"
+aws lambda wait function-updated --function-name $FN --region $R
+
+aws lambda invoke --function-name $FN \
+  --payload '{"action": "delete", "force": true}' \
+  --cli-binary-format raw-in-base64-out --region $R /tmp/out.json
+
+aws lambda update-function-configuration --function-name $FN --region $R \
+  --environment "$(jq -c '{Variables: del(.ALLOW_FORCE_DELETE)}' <<<"$CUR")"
+```
+
+`CUR` is the configuration before the change, so the last call restores it exactly. A `force`
+sent while the variable is absent is ignored and said (`nat.force_refused`).
+
+### One-time: the live NAT's pre-existing Elastic IP
+
+The NAT that was running before the `ManagedBy` tag existed has an Elastic IP without the tag.
+nat-manager never releases an untagged address: when that NAT is replaced the old address is left
+allocated (it bills $0.005/h) and `nat.eip_not_ours` / `nat.untagged_eips` names it. Once, before
+the next NAT replacement, either tag it so nat-manager releases it with the NAT, or (after the NAT
+is gone) release it by hand:
+
+```bash
+# the address of the live NAT
+ALLOC=$(aws ec2 describe-nat-gateways --filter "Name=tag:Name,Values=dev-nat" "Name=state,Values=available" \
+  --query 'NatGateways[0].NatGatewayAddresses[0].AllocationId' --output text --region us-east-1)
+aws ec2 create-tags --resources "$ALLOC" --tags Key=ManagedBy,Value=dev-wwii-pipeline --region us-east-1
+# or, once it is unassociated and unwanted:
+aws ec2 release-address --allocation-id "$ALLOC" --region us-east-1
+```
+
+The tag value is `MANAGED_TAG` in `lambda_handlers/nat_manager.py` (`<env>-wwii-pipeline`; the alert note repeats it).
+
 ### NAT Gateway stuck / won't tear down
 
 ```bash
-# Force delete via Lambda
+# Force delete via Lambda. nat-manager honours force ONLY while its function environment has
+# ALLOW_FORCE_DELETE=1: set it first (see "Break-glass: force-delete the NAT" below), otherwise
+# force is ignored (said) and the demand check applies
 aws lambda invoke --function-name dev-wwii-nat-manager \
   --payload '{"action": "delete", "force": true}' \
   --cli-binary-format raw-in-base64-out --region us-east-1 /tmp/out.json
@@ -372,7 +420,8 @@ bash scripts/utils/pipeline_status.sh
 # Stop all ECS tasks immediately
 bash scripts/stop_all_tasks.sh
 
-# Tear down networking (stop $$ bleeding; force skips the demand check)
+# Tear down networking (stop $$ bleeding; force skips the demand check; needs the break-glass
+# ALLOW_FORCE_DELETE=1, see "Break-glass: force-delete the NAT")
 aws lambda invoke --function-name dev-wwii-nat-manager \
   --payload '{"action": "delete", "force": true}' \
   --cli-binary-format raw-in-base64-out --region us-east-1 /tmp/out.json
@@ -509,7 +558,8 @@ aws lambda invoke --function-name dev-wwii-trigger \
 # 1. Stop all pipeline tasks
 bash scripts/stop_all_tasks.sh
 
-# 2. Tear down NAT (stops $0.045/hr bleeding; force skips the demand check)
+# 2. Tear down NAT (stops $0.045/hr bleeding; force skips the demand check; needs the
+#    break-glass ALLOW_FORCE_DELETE=1, see "Break-glass: force-delete the NAT")
 aws lambda invoke --function-name dev-wwii-nat-manager \
   --payload '{"action": "delete", "force": true}' \
   --cli-binary-format raw-in-base64-out --region us-east-1 /tmp/out.json

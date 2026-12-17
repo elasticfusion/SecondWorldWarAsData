@@ -12,9 +12,11 @@ Design (per the TODO spec):
 - Two-strike debounce: a single no-progress hour does nothing. Only TWO CONSECUTIVE hourly
   observations with (a) NAT up, (b) no pipeline lock/lease held, and (c) no output growth trip the
   teardown. The strike counter + last count are stored in DynamoDB (``reaper#state``) across runs.
-- On the second strike: force the OpenSERP service to 0 + invoke nat-manager delete, ALERT the
-  operator via the ``{env}-wwii-phase2-complete`` SNS topic, then reset the strike counter.
-- Fail-safe: any error logs + exits without tearing down (never destroy on uncertainty).
+- On the second strike: force the OpenSERP service to 0 + ask nat-manager to delete, ALERT the
+  operator (``observe.publish_alert``) with what was actually done, then reset the strike counter
+  only if both calls went through (else the next hourly run tries again).
+- Fail-safe: any error exits without tearing down (never destroy on uncertainty), and is alerted:
+  a broken reaper must not be invisible.
 """
 
 import logging
@@ -27,6 +29,8 @@ from src.utils.aws_clients import (
     get_s3,
     scan_any,
 )
+from src.utils.alert_window import observe_error_daily
+from src.utils.observe import observe_error, publish_alert
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -141,38 +145,77 @@ def _save_state(table, strikes: int, last_count: int) -> None:
 
 
 def _alert(message: str) -> None:
-    if not TOPIC_ARN:
-        logger.error("reaper: NOTIFICATION_TOPIC_ARN unset — cannot alert: %s", message)
-        return
-    try:
-        import boto3
-
-        boto3.client("sns", region_name=REGION).publish(
-            TopicArn=TOPIC_ARN,
-            Subject="WWII Pipeline: COST — idle-infra backstop reaper fired",
-            Message=message,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.error("reaper: alert publish failed: %s", e)
+    """The cost alert, through the one publisher (secrets masked, bounded timeouts)."""
+    if not publish_alert(
+        "WWII Pipeline: COST — idle-infra backstop reaper fired",
+        message,
+        topic_arn=TOPIC_ARN,
+        region=REGION,
+        attempts=3,
+    ):
+        logger.error("reaper: alert not sent (see alert.publish_failed): %s", message)
 
 
-def _force_teardown(ecs, cluster, service) -> None:
+def _force_teardown(ecs, cluster, service) -> dict:
+    """Scale OpenSERP to 0 and ask nat-manager to delete (demand-gated: it refuses while work is
+    in flight). Returns what actually went through, so the alert never claims more:
+    {"openserp_scaled": bool, "nat_delete_requested": bool}."""
     import boto3
 
+    done = {"openserp_scaled": False, "nat_delete_requested": False}
     try:
         ecs.update_service(cluster=cluster, service=service, desiredCount=0)
         logger.warning("reaper: forced OpenSERP service to 0")
-    except Exception as e:  # noqa: BLE001
+        done["openserp_scaled"] = True
+    except Exception as e:  # noqa: BLE001 - said in the handler's alert
         logger.error("reaper: scale-to-zero failed: %s", e)
     try:
-        boto3.client("lambda", region_name=REGION).invoke(
+        resp = boto3.client("lambda", region_name=REGION).invoke(
             FunctionName=f"{ENV_NAME}-wwii-nat-manager",
             InvocationType="Event",
             Payload=b'{"action": "delete"}',
         )
+        done["nat_delete_requested"] = resp.get("StatusCode", 202) == 202
         logger.warning("reaper: nat-manager delete invoked")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - said in the handler's alert
         logger.error("reaper: nat delete invoke failed: %s", e)
+    return done
+
+
+def _reap(table, ecs, strikes: int, count: int) -> dict:
+    """The confirmed stall: tear down what can be, say what was done, and reset the strike counter
+    only when everything went through (else the next hourly run tries again)."""
+    done = _force_teardown(
+        ecs, f"{ENV_NAME}-wwii-pipeline", f"{ENV_NAME}-wwii-openserp"
+    )
+    stall = (
+        f"NAT was up with NO pipeline lock/lease and NO output growth across "
+        f"{_STRIKES_TO_REAP} consecutive hourly checks (output object count stuck at {count}). "
+        "The 10-minute manager should have caught this - investigate why it did not (possible "
+        "teardown-predicate regression)."
+    )
+    if all(done.values()):
+        _alert(
+            "The idle-infra backstop reaper acted: OpenSERP scaled to 0 and a NAT delete was "
+            "requested (nat-manager refuses it while demand is present, so confirm the NAT "
+            "is gone within ~5 min). " + stall
+        )
+        _save_state(table, 0, count)
+        logger.warning("reaper: FORCE TEARDOWN fired (confirmed 2h stall)")
+        return {"action": "force_teardown", "strikes": strikes, "count": count}
+    failed = ", ".join(k for k, ok in done.items() if not ok)
+    observe_error_daily(
+        table,
+        "reaper",
+        "teardown_incomplete",
+        failed=failed.replace(" ", ""),
+        count=count,
+        note=f"the reaper could NOT do: {failed}. {stall} Check this Lambda's "
+        "ecs:UpdateService and lambda:InvokeFunction (nat-manager); the next hourly run "
+        "tries again (strikes kept)",
+    )
+    _save_state(table, _STRIKES_TO_REAP - 1, count)  # still a stall: retry next hour
+    return {"action": "teardown_failed", "failed": failed, "count": count}
 
 
 def _too_soon_response(table, strikes, last_updated, count):
@@ -247,20 +290,16 @@ def handler(event, _context=None):
             return {"action": "none", "reason": "first strike", "strikes": strikes}
 
         # Second consecutive no-progress hour with NAT up + no lock = confirmed stall.
-        cluster = f"{ENV_NAME}-wwii-pipeline"
-        service = f"{ENV_NAME}-wwii-openserp"
-        _force_teardown(ecs, cluster, service)
-        _alert(
-            "The idle-infra backstop reaper force-tore-down networking: NAT was up with NO pipeline "
-            f"lock/lease and NO output growth across {_STRIKES_TO_REAP} consecutive hourly checks "
-            f"(output object count stuck at {count}). The 10-minute manager should have caught this "
-            "— investigate why it did not (possible teardown-predicate regression)."
-        )
-        _save_state(table, 0, count)
-        logger.warning("reaper: FORCE TEARDOWN fired (confirmed 2h stall)")
-        return {"action": "force_teardown", "strikes": strikes, "count": count}
+        return _reap(table, ecs, strikes, count)
     except (
         Exception
     ) as e:  # noqa: BLE001 - a reaper bug must never crash loudly or reap wrongly
-        logger.error("reaper: skipped on error (no teardown): %s", e)
+        observe_error(
+            "reaper",
+            "skipped_on_error",
+            error=type(e).__name__,
+            note="the idle-infra backstop reaper failed and did nothing, so it is NOT guarding "
+            "against a forgotten NAT/OpenSERP (Fargate + NAT bill by the hour): read this "
+            "Lambda's log for the error and fix it; check the NAT by hand meanwhile",
+        )
         return {"action": "none", "reason": f"error: {e}"}

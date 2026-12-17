@@ -136,14 +136,55 @@ def test_the_launcher_lets_a_create_block_for_its_full_300_s(launch, monkeypatch
     assert seen["read"] >= 300 and seen["t"] == launcher.NAT_READY_TIMEOUT_S
 
 
+def _ctx(seconds):
+    return mock.Mock(get_remaining_time_in_millis=lambda: int(seconds * 1000))
+
+
+def test_the_create_read_timeout_is_derived_from_the_lambdas_remaining_time():
+    full = nat_lease.NAT_MANAGER_READ_TIMEOUT_S
+    # the function's Timeout (900 s, cloudformation/openserp_updater.yaml): the full create fits
+    assert launcher._create_read_s(_ctx(900)) == full
+    assert launcher._create_read_s(None) == full
+    # 400 s left: the create gets what is left after the readiness wait and the reserve
+    tight = launcher._create_read_s(_ctx(400))
+    assert tight == 400 - launcher.NAT_READY_TIMEOUT_S - launcher.RESERVE_S < full
+    # too little time: no invoke at all
+    assert launcher._create_read_s(_ctx(60)) == 0
+
+
 def test_the_wait_is_cut_to_fit_the_lambdas_remaining_time():
-    tight = mock.Mock(get_remaining_time_in_millis=lambda: 400_000)  # 400 s left
-    budget = launcher._ready_budget_s(tight)
-    assert budget + launcher.NAT_CREATE_READ_S + launcher.RESERVE_S <= 400
-    assert (
-        launcher._ready_budget_s(mock.Mock(get_remaining_time_in_millis=lambda: 1)) == 0
+    for left in (400, 500, 900):
+        read_s = launcher._create_read_s(_ctx(left))
+        budget = launcher._ready_budget_s(_ctx(left), read_s)
+        assert budget + read_s + launcher.RESERVE_S <= left
+    assert launcher._ready_budget_s(_ctx(0.001), 310) == 0
+    assert launcher._ready_budget_s(None, 310) == launcher.NAT_READY_TIMEOUT_S
+
+
+def test_a_tight_run_passes_the_cut_read_timeout_to_the_create(launch, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(
+        nat_lease,
+        "ensure_nat_ready",
+        lambda t, env_name, read_timeout_s: seen.update(t=t, read=read_timeout_s)
+        or True,
     )
-    assert launcher._ready_budget_s(None) == launcher.NAT_READY_TIMEOUT_S
+    launcher.handler({}, _ctx(400))
+    assert seen["read"] == 130 and seen["t"] == launcher.NAT_READY_TIMEOUT_S
+
+
+def test_no_time_left_asks_for_no_nat_releases_the_lease_and_alerts(
+    launch, monkeypatch
+):
+    calls, cb = launch
+    monkeypatch.setattr(
+        nat_lease,
+        "ensure_nat_ready",
+        lambda *a, **k: pytest.fail("must not invoke nat-manager"),
+    )
+    assert launcher.handler({}, _ctx(60))["status"] == "failed"
+    assert calls["released"] == ["openserp-updater"] and calls["started"] == []
+    assert "Lambda time" in calls["alerts"][0][1]
 
 
 def test_a_duplicate_schedule_delivery_does_not_start_a_second_build(launch):
@@ -297,7 +338,9 @@ def test_the_schedule_runs_the_launcher_not_the_build():
         "VpcConfig" not in fn
     )  # outside the VPC: reaches Lambda/CodeBuild without the NAT
     assert fn["Timeout"] >= (
-        launcher.NAT_CREATE_READ_S + launcher.NAT_READY_TIMEOUT_S + launcher.RESERVE_S
+        nat_lease.NAT_MANAGER_READ_TIMEOUT_S
+        + launcher.NAT_READY_TIMEOUT_S
+        + launcher.RESERVE_S
     )
     project = res["UpdaterProject"]["Properties"]
     # a build that queued and then ran its full timeout is still inside its lease

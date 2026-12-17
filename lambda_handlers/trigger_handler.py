@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 import boto3
 
+from src.ingestion import book_slug as _book_slug_rules
 from src.utils import lock_token
 from src.utils.lock_token import LOCK_TOKEN_ENV
 from src.utils.outage_alert import RepeatWindow
@@ -946,8 +947,8 @@ def _split_by_media(keys: list) -> tuple:
     Video (Phase-0 video task): .mp4/.mkv/... — transcribe + speaker-id -> markdown.
     Parse: already-textual content (.md/.txt) goes straight to parse.
     """
-    ocr_suffixes = (".pdf",) + _IMAGE_SUFFIXES
-    convert_suffixes = (".epub", ".docx", ".html", ".htm", ".xhtml")
+    ocr_suffixes = _OCR_SUFFIXES
+    convert_suffixes = _CONVERT_SUFFIXES
     ocr_keys = [k for k in keys if k.lower().endswith(ocr_suffixes)]
     convert_keys = [k for k in keys if k.lower().endswith(convert_suffixes)]
     video_keys = [k for k in keys if k.lower().endswith(_VIDEO_SUFFIXES)]
@@ -1021,8 +1022,11 @@ def _ocr_job_in_flight(book: str) -> bool:
 
 
 _OCR_CHUNK_PAGES = int(os.environ.get("OCR_CHUNK_PAGES", "50"))
-_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp")
-_VIDEO_SUFFIXES = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v")
+# the source-document suffixes are shared with the slug rule (src/ingestion/book_slug)
+_IMAGE_SUFFIXES = _book_slug_rules.IMAGE_SUFFIXES
+_VIDEO_SUFFIXES = _book_slug_rules.VIDEO_SUFFIXES
+_OCR_SUFFIXES = _book_slug_rules.OCR_SUFFIXES
+_CONVERT_SUFFIXES = _book_slug_rules.CONVERT_SUFFIXES
 PHASE0_VIDEO_TASK_DEF = os.environ.get(
     "PHASE0_VIDEO_TASK_DEF", f"{ENV_NAME}-wwii-phase0-video"
 )
@@ -2511,7 +2515,16 @@ def _reconcile_pending(reason: str) -> list:
         logger.info("Reconcile (%s): no pending work to launch", reason)
     except Exception as e:
         # WAS logger.debug -> silently swallowed the B460 strand. Now WARNING.
-        logger.warning("Reconcile (%s) failed: %s", reason, e)
+        observe_warn_counted(
+            "queue",
+            "reconcile_failed",
+            key=(reason, type(e).__name__),
+            reason=reason,
+            error=type(e).__name__,
+            note="the pending-queue reconcile failed, so parked books were not launched this "
+            "time; the next sweep retries. If it repeats, read this Lambda's log for the error "
+            "(ECS list_tasks / DynamoDB access)",
+        )
     return launched
 
 
@@ -2524,12 +2537,18 @@ def _reconcile_phase1(reason: str) -> bool:
     )
     if not pending_content.get("keys"):
         return False
-    books = set()
-    for k in pending_content["keys"]:
-        parts = k.split("/")
-        if len(parts) >= 2 and parts[0] == "contentrepository":
-            books.add(parts[1])
+    from src.ingestion.book_slug import UNKNOWN, content_slug
+
+    books = {
+        content_slug(k)
+        for k in pending_content["keys"]
+        if k.startswith("contentrepository/")
+    }
     book_name = books.pop() if len(books) == 1 else ""
+    if book_name == UNKNOWN:
+        book_name = (
+            ""  # an unsafe name is never a --book; the whole queue is parsed instead
+        )
     logger.info(
         "Reconcile (%s): %d content key(s) parked -> launching Phase 1 (book=%s)",
         reason,
@@ -2552,7 +2571,10 @@ def _reconcile_phase2(reason: str) -> bool:
         len(pending_books),
         pending_books[0],
     )
-    _launch_phase2_if_idle(book_name=pending_books[0])
+    if _launch_phase2_if_idle(book_name=pending_books[0]):
+        from src.utils import pending_queue
+
+        pending_queue.count_relaunch(dynamo, "parsed", pending_books[0])
     return True
 
 
@@ -3895,8 +3917,16 @@ def _queue_pending(keys):
             ExpressionAttributeValues={":new": keys, ":empty": []},
         )
         logger.info("Queued %d content keys (atomic append)", len(keys))
-    except Exception as e:
-        logger.error("Failed to queue pending content: %s", e)
+    except Exception as e:  # noqa: BLE001 - said: these uploads would never be parsed
+        observe_error(
+            "queue",
+            "pending_content_not_queued",
+            keys=len(keys),
+            err=type(e).__name__,
+            note="the uploaded content keys were NOT queued for Phase 1, so these files will "
+            "not be parsed. Check the trigger Lambda's dynamodb:UpdateItem on pending#content "
+            "(CloudFormation), then re-upload or re-trigger the files",
+        )
 
 
 def _launch_phase1_if_idle():
@@ -4063,8 +4093,19 @@ def _queue_parsed(keys):
             logger.info(
                 "Queued %d parsed keys for %s (atomic append)", len(book_keys), book
             )
-        except Exception as e:
-            logger.error("Failed to queue parsed keys for %s: %s", book, e)
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - said: the chapters would never reach Phase 2
+            observe_error(
+                "queue",
+                "pending_parsed_not_queued",
+                book=book,
+                keys=len(book_keys),
+                err=type(e).__name__,
+                note="the parsed chapters were NOT queued for Phase 2, so this book's chapters "
+                "will not be extracted. Check the trigger Lambda's dynamodb:UpdateItem on "
+                "pending#parsed#*, then re-trigger the book's Phase 2",
+            )
 
 
 def _get_pending_books() -> list:
@@ -4073,8 +4114,18 @@ def _get_pending_books() -> list:
 
     try:
         return pending_queue.pending_books(dynamo, "parsed")
-    except Exception as e:
-        logger.warning("Failed to scan pending books: %s", e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said: no Phase 2 book is launched this sweep
+        observe_warn_counted(
+            "queue",
+            "pending_parsed_scan_failed",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            note="the Phase 2 queue could not be scanned, so no queued book was launched this "
+            "sweep. Check the trigger Lambda's dynamodb:Scan on the cache table; the next "
+            "hourly reconcile retries",
+        )
         return []
 
 
@@ -4085,7 +4136,7 @@ def _launch_phase2_if_idle(book_name=""):
     aborts; it also races _queue_parsed (the pending#parsed#<book> item may not be
     written yet when a chapter-parsed event fires). So if no book can be resolved we
     SKIP — the reconcile backstop / next phase-complete event re-drives Phase 2 once
-    the pending queue is consistent."""
+    the pending queue is consistent. Returns True when a task was launched."""
     for fam in TASK_FAMILIES.values():
         running = ecs.list_tasks(
             cluster=CLUSTER, family=fam, desiredStatus="RUNNING"
@@ -4095,7 +4146,7 @@ def _launch_phase2_if_idle(book_name=""):
                 "Pipeline busy (%s running), Phase 2 will run after current task completes",
                 fam,
             )
-            return
+            return False
     # If no book specified, pick first from pending queues
     if not book_name:
         pending = _get_pending_books()
@@ -4107,9 +4158,9 @@ def _launch_phase2_if_idle(book_name=""):
             "No pending book resolved for Phase 2 — skipping launch "
             "(reconcile will re-drive once pending#parsed#<book> is written)"
         )
-        return
+        return False
     logger.info("Pipeline idle, launching Phase 2 for book=%s", book_name)
-    _run_task(PHASE2_TASK_DEF, "pending-parsed", book_name=book_name)
+    return bool(_run_task(PHASE2_TASK_DEF, "pending-parsed", book_name=book_name))
 
 
 def _queue_pending_enrich(book_name: str, strict: bool = False) -> None:
@@ -4144,8 +4195,18 @@ def _get_pending_books_for_enrich() -> list:
         return pending_queue.runnable_books(
             dynamo, "enrich", pending_queue.defer_retry_minutes(config)
         )
-    except Exception as e:
-        logger.warning("Failed to scan pending enrich: %s", e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said: no Phase 3 book is launched this sweep
+        observe_warn_counted(
+            "queue",
+            "pending_enrich_scan_failed",
+            key=(type(e).__name__,),
+            error=type(e).__name__,
+            note="the Phase 3 queue could not be scanned, so no queued book was launched this "
+            "sweep. Check the trigger Lambda's dynamodb:Scan on the cache table; the next "
+            "hourly reconcile retries",
+        )
         return []
 
 
@@ -4153,14 +4214,26 @@ def _queue_pending_parsed_book(book_name: str, strict: bool = False) -> None:
     """Queue a book for Phase 2 extraction when the lock is held (no file keys, just marks book as pending).
     ``strict``: raise if the row was not written (a caller that must not lose the request).
     """
+    from src.utils import pending_queue
+
     try:
         dynamo.update_item(
             Key={"cache_key": f"pending#parsed#{book_name}"},
-            UpdateExpression="SET book = if_not_exists(book, :b)",
-            ExpressionAttributeValues={":b": book_name},
+            UpdateExpression=pending_queue.MARKER_UPDATE,
+            ExpressionAttributeValues=pending_queue.marker_values(book_name),
         )
         logger.info("Queued Phase 2 extraction for %s", book_name)
-    except Exception as e:
-        logger.error("Failed to queue extraction for %s: %s", book_name, e)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said; raised for a caller that must not lose it
+        observe_error(
+            "queue",
+            "pending_book_not_queued",
+            book=book_name,
+            err=type(e).__name__,
+            note="the book was NOT queued for Phase 2 (its launch found the lock held), so it "
+            "waits for the next upload or manual trigger. Check the trigger Lambda's "
+            "dynamodb:UpdateItem on pending#parsed#*, then re-trigger Phase 2 for the book",
+        )
         if strict:
             raise

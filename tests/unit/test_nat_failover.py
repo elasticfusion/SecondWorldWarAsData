@@ -66,7 +66,12 @@ class FakeEc2:
         self.released = []
         self.n = 0
 
-    def describe_addresses(self, **kw):
+    def describe_addresses(self, AllocationIds=None, **kw):  # noqa: N803
+        if AllocationIds:  # one of ours: tagged and not associated
+            tag = [{"Key": "ManagedBy", "Value": nm.MANAGED_TAG}]
+            return {
+                "Addresses": [{"AllocationId": a, "Tags": tag} for a in AllocationIds]
+            }
         return {"Addresses": []}
 
     def allocate_address(self, **kw):
@@ -108,6 +113,9 @@ class FakeEc2:
         class Waiter:
             def wait(self, NatGatewayIds, WaiterConfig):  # noqa: N803
                 nat = ec2.nats[NatGatewayIds[0]]
+                if _name == "nat_gateway_deleted":
+                    nat["State"] = "deleted"
+                    return
                 if nat["SubnetId"] in ec2.never_available:
                     from botocore.exceptions import WaiterError
 
@@ -220,7 +228,12 @@ def test_a_task_reporting_no_egress_gets_a_nat_in_the_other_az(env):
     first = ec2.live()[0]["NatGatewayId"]
     nm._failover_nat(ec2, table, first)
     nm._ensure_nat(ec2, table)
-    assert ec2.nats[first]["State"] == "deleting"
+    # a failover does not wait for the old NAT to be deleted: its address is recorded and the
+    # next invocation releases it
+    assert ec2.nats[first]["State"] == "deleting" and ec2.released == []
+    assert table.items["nat#eip#eip-1"]["response"] == "eip-1"
+    assert nm._release_managed_eip(ec2, "eip-1") == "released"
+    assert ec2.released == ["eip-1"]
     assert [n["SubnetId"] for n in ec2.live()] == [B] and len(alerts) == 1
 
 

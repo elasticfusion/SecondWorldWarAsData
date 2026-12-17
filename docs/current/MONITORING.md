@@ -159,7 +159,8 @@ Signs of cost runaway:
 
 **Emergency cost stop:**
 ```bash
-# Stop all tasks + tear down networking
+# Stop all tasks + tear down networking (force needs ALLOW_FORCE_DELETE=1 on nat-manager:
+# RUNBOOK.md "Break-glass: force-delete the NAT")
 bash scripts/stop_all_tasks.sh
 
 aws lambda invoke --function-name dev-wwii-nat-manager \

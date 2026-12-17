@@ -245,7 +245,7 @@ In AWS mode, each phase downloads only what it needs:
 
 ### DynamoDB Manifest
 
-Phase 2's final sync writes all uploaded entity file keys to `manifest#phase2` in DynamoDB (`_write_manifest`). The dedup UI appends keys for any files it modifies (merge, reclassify, assign actions). `_read_manifest` also reads it as a legacy fallback for the per-book `pending#parsed#{book}` queue.
+Phase 2's final sync writes all uploaded entity file keys to `manifest#phase2` in DynamoDB (`_write_manifest`). The dedup UI appends keys for any files it modifies (merge, reclassify, assign actions). `_read_manifest` reads it only for a whole-corpus run (no `BOOK_NAME`); a book run reads only its own `pending#parsed#<book>` row and removes the keys it read after Phase 2's work is durable (`_settle_manifest_claim`). A keys-less marker row (`book` + `queued_at`, written by the trigger when the lock is held) is read the same way (`read_at` is kept in the claim) and deleted at settle only if it holds no keys and `queued_at <= read_at`: a request made during the run survives for the next one (`pending_queue.drop_served_marker`).
 
 Phase 1 deletes only the S3 file `manifests/pending.json` when it finishes (`_clear_manifest`); it does not touch `manifest#phase2`.
 
@@ -289,7 +289,7 @@ Book B Phase 3 completes → no pending enrich or parsed queues
 **Networking optimization:** Networking (NAT Gateway, VPC endpoints) stays up as long as either queue has entries. Teardown only happens when both `pending#parsed#*` and `pending#enrich#*` are empty after a phase completes.
 
 **Queue consumption:**
-- `pending#parsed#{book}` is consumed (deleted) when the Phase 2 task starts and reads its manifest via `_read_manifest()`
+- `pending#parsed#{book}` is read when the Phase 2 task starts (`_read_manifest()`) and consumed (keys pruned, a served marker deleted) only once the work is durable (`_settle_manifest_claim()`)
 - `pending#enrich#{book}` is consumed (deleted) by `_get_next_pending_enrich()` when Phase 3 completes and picks up the next book
 
 **Ordering:** Books are processed in arrival order (first match from DynamoDB scan). No priority mechanism.

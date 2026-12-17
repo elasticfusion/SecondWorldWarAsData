@@ -157,7 +157,10 @@ def test_submit_action_creates_networking_and_launches_task(
 
     # the credit gate (task 1.1e, tests/test_credit_hold.py) is not under test here
     monkeypatch.setattr(batch_poller, "_credit_hold_reply", lambda phase, book: {})
+    import io
+
     mock_lambda = MagicMock()
+    mock_lambda.invoke.return_value = {"Payload": io.BytesIO(b'{"status": "ready"}')}
     mock_ecs = MagicMock()
     mock_ecs.run_task.return_value = {
         "tasks": [{"taskArn": "arn:aws:ecs:us-east-1:123:task/abc"}]

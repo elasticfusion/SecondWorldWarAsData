@@ -694,6 +694,16 @@ Resources:
                       - pullscan#*
                       # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
                       - copynote#*
+                      # the NAT manager's own rows (compute.yaml NatManagerRole): its single-flight
+                      # lock, the NAT lease floor, the AZ state and circuit breaker, and the
+                      # Elastic IP release list. A task writes only its own nat#lease#<task_id>
+                      - lock#nat-manager
+                      - nat#lease#gateway
+                      - nat#azstate
+                      - nat#eip#*
+                      # the once-a-day alert markers (src/utils/alert_window): a writer of its own scope's
+                      # `alert#daily#<scope>.*` rows only (NatManager, Reaper, OpenSerpManager)
+                      - alert#daily#*
               - Sid: S3Read
                 Effect: Allow
                 Action: s3:GetObject
@@ -908,6 +918,17 @@ Resources:
                 Effect: Allow
                 Action: dynamodb:Scan
                 Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: DailyAlertMarker
+                # the once-a-day scale_down_failed alert (alert_window.observe_error_daily)
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - alert#daily#openserp_manager.*
               - Sid: Alerts
                 # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
                 Effect: Allow
@@ -935,8 +956,10 @@ Resources:
               - Sid: NatNetworking
                 # The EC2 networking calls of nat_manager (NAT, EIP, route, interface endpoints).
                 # Most take a resource but the NAT/EIP/route/endpoint ids are created at run time,
-                # so they stay on '*' pinned to this region. ReleaseAddress, CreateRoute and ReplaceRoute cannot be
-                # tag-limited: the code creates the EIP untagged and the route table is the VPC stack's.
+                # so they stay on '*' pinned to this region. CreateRoute and ReplaceRoute cannot be
+                # tag-limited: the route table is the VPC stack's. ReleaseAddress is limited to
+                # addresses tagged ManagedBy (DeleteOwnAddresses below): the code tags every
+                # address it allocates.
                 Effect: Allow
                 Action:
                   - ec2:CreateNatGateway
@@ -944,7 +967,6 @@ Resources:
                   - ec2:DescribeRouteTables
                   - ec2:DescribeAddresses
                   - ec2:AllocateAddress
-                  - ec2:ReleaseAddress
                   - ec2:CreateRoute
                   - ec2:ReplaceRoute
                   - ec2:CreateVpcEndpoint
@@ -953,6 +975,16 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:RequestedRegion: !Ref AWS::Region
+              - Sid: DeleteOwnAddresses
+                # nat_manager tags every Elastic IP it allocates ManagedBy=<env>-wwii-pipeline
+                # (MANAGED_TAG) and releases only those: an untagged address (a person's, another
+                # stack's, a NAT's from before the tag) cannot be released by this role
+                Effect: Allow
+                Action: ec2:ReleaseAddress
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/ManagedBy: !Sub ${EnvironmentName}-wwii-pipeline
               - Sid: DeleteOwnNatGateway
                 # nat_manager tags every NAT gateway it creates Name=<env>-nat (NAT_TAG) and finds
                 # it by that tag, so a delete is limited to those
@@ -1018,7 +1050,10 @@ Resources:
                   StringEquals:
                     aws:RequestedRegion: !Ref AWS::Region
               - Sid: NatRows
-                # lock#nat-manager (single-flight), nat#lease#gateway (the lease floor), nat#azstate
+                # lock#nat-manager (single-flight), nat#lease#gateway (the lease floor), nat#azstate,
+                # nat#eip#<id> (an address whose release is retried by the next invocation),
+                # alert#daily#nat.* (once-a-day alert markers, alert_window.observe_error_daily).
+                # Every other role is denied the first four (NoRoundApprovalWrites)
                 Effect: Allow
                 Action:
                   - dynamodb:GetItem
@@ -1032,6 +1067,8 @@ Resources:
                       - lock#nat-manager
                       - nat#lease#*
                       - nat#azstate
+                      - nat#eip#*
+                      - alert#daily#nat.*
               - Sid: DemandCheckScan
                 # leases and pending batch_job# rows (a Scan cannot be limited by key)
                 Effect: Allow
@@ -1142,6 +1179,17 @@ Resources:
                   ForAllValues:StringEquals:
                     dynamodb:LeadingKeys:
                       - reaper#state
+              - Sid: DailyAlertMarker
+                # the once-a-day teardown_incomplete alert (alert_window.observe_error_daily)
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - alert#daily#reaper.*
               - Sid: ScaleOpenSerpToZero
                 Effect: Allow
                 Action: ecs:UpdateService
@@ -1206,6 +1254,18 @@ Resources:
                 Effect: Allow
                 Action: dynamodb:Scan
                 Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+              - Sid: FailedTeardownMarker
+                # the one row (nat#teardown#failed) that records a failed teardown attempt so the
+                # next run's DynamoDB gate falls through to the EC2 NAT check; no other key
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${CacheTableName}
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - nat#teardown#failed
               - Sid: DeleteNat
                 Effect: Allow
                 Action: lambda:InvokeFunction
@@ -1301,6 +1361,16 @@ Resources:
                       - pullscan#*
                       # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
                       - copynote#*
+                      # the NAT manager's own rows (compute.yaml NatManagerRole): its single-flight
+                      # lock, the NAT lease floor, the AZ state and circuit breaker, and the
+                      # Elastic IP release list. A task writes only its own nat#lease#<task_id>
+                      - lock#nat-manager
+                      - nat#lease#gateway
+                      - nat#azstate
+                      - nat#eip#*
+                      # the once-a-day alert markers (src/utils/alert_window): a writer of its own scope's
+                      # `alert#daily#<scope>.*` rows only (NatManager, Reaper, OpenSerpManager)
+                      - alert#daily#*
               - Sid: CacheTable
                 # batch_job# rows (scan + update), retrieve# claims, batch_stats# rows, credit#
                 # hold rows (credit_hold)
@@ -1412,6 +1482,16 @@ Resources:
                       - pullscan#*
                       # a person's notes on a copy's problems (scripts/copy_issues.py, D7)
                       - copynote#*
+                      # the NAT manager's own rows (compute.yaml NatManagerRole): its single-flight
+                      # lock, the NAT lease floor, the AZ state and circuit breaker, and the
+                      # Elastic IP release list. A task writes only its own nat#lease#<task_id>
+                      - lock#nat-manager
+                      - nat#lease#gateway
+                      - nat#azstate
+                      - nat#eip#*
+                      # the once-a-day alert markers (src/utils/alert_window): a writer of its own scope's
+                      # `alert#daily#<scope>.*` rows only (NatManager, Reaper, OpenSerpManager)
+                      - alert#daily#*
               - Sid: S3Read
                 Effect: Allow
                 Action: s3:GetObject

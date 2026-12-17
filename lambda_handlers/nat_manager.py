@@ -8,9 +8,11 @@ Invoked by trigger Lambda (action=create) and idle monitor (action=delete).
 import logging
 import os
 import time
+import uuid
 from src.utils.record_lock import condition_failed
 from src.utils.aws_clients import get_aws_region, get_dynamo_table
-from src.utils.observe import observe
+from src.utils.alert_window import observe_error_daily
+from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -24,6 +26,8 @@ PUBLIC_SUBNETS = [
     for s in (os.getenv("PUBLIC_SUBNET_IDS", "") or PUBLIC_SUBNET).split(",")
     if s.strip()
 ]
+CREATE_FAILURES_ALERT = int(os.getenv("NAT_CREATE_FAILURES_ALERT", "5"))
+CREATE_FAILURES_WINDOW_S = 3600
 AZ_STATE_KEY = "nat#azstate"  # NOT under nat#lease#: it must not count as NAT demand
 BAD_SUBNET_MINUTES = int(os.getenv("NAT_BAD_SUBNET_MINUTES", "60"))
 PENDING_STUCK_SECONDS = 300  # a NAT is normally available in 1-2 min
@@ -267,11 +271,38 @@ def handler(event, _context):
         # a task found no egress through a NAT reported ready (its AZ may be down)
         return _create_all(ec2, region, failover_from=str(event.get("nat_id", "")))
     if action == "delete":
-        return _delete_all(ec2, region, force=bool(event.get("force")))
+        return _delete_all(ec2, region, force=_force_allowed(event))
     if action == "verify":
         ready, missing = _verify_ready(ec2, region)
         return {"ready": ready, "missing": missing}
     return _status(ec2)
+
+
+FORCE_DELETE_ENV = "ALLOW_FORCE_DELETE"
+
+
+def _force_allowed(event) -> bool:
+    """Whether ``action=delete`` may skip the demand check. Only while the FUNCTION's environment
+    has ``ALLOW_FORCE_DELETE=1`` (the break-glass in docs/current/RUNBOOK.md): a payload is not
+    authenticated and any task role that may invoke this function can send any shape, so nothing
+    in the payload (``force``, a scheduled-event look-alike) is an authority. Task roles cannot
+    change function configuration, so they cannot set the variable. Without it a ``force`` is
+    ignored (said, once per cold start) and the demand check applies. The 4-hourly nat_teardown
+    cron decides on demand itself and sends no ``force``."""
+    if not event.get("force"):
+        return False
+    if os.environ.get(FORCE_DELETE_ENV) == "1":
+        return True
+    observe_warn_counted(
+        "nat",
+        "force_refused",
+        key=("delete",),
+        note=f"an action=delete carried force=true while {FORCE_DELETE_ENV}=1 is not set on the "
+        "function: force was ignored and the demand check applies. To override it on purpose "
+        "use the break-glass steps in docs/current/RUNBOOK.md; otherwise find who invokes "
+        "nat-manager with force",
+    )
+    return False
 
 
 def _verify_ready(ec2, region):
@@ -353,9 +384,9 @@ def _await_other_instance(ec2, region) -> dict:
     endpoints took 3 min, then the NAT wait ran past 300s, 2026-11-14). Its NAT is then
     'available' while 0.0.0.0/0 still points at the deleted one (a blackhole), and every caller
     used to be told 'ready' - tasks ran for an hour with no egress."""
-    _wait_for_nat(ec2)
+    waited = _wait_for_nat(ec2)
     nat_id = _find_nat(ec2)
-    if nat_id and not _route_active(ec2, nat_id):
+    if waited and nat_id and not _route_active(ec2, nat_id):
         logger.warning(
             "Default route not active for %s after the other instance: repointing",
             nat_id,
@@ -376,34 +407,123 @@ def _await_other_instance(ec2, region) -> dict:
 def _create_all(ec2, region, failover_from: str = ""):
     """Create all networking components. Each is validated before creation. ``failover_from``: a
     NAT that tasks cannot egress through - replaced in another AZ (task 1.2c)."""
-    # Acquire lock
     table = _az_table()
-    try:
-        table.put_item(
-            Item={
-                "cache_key": "lock#nat-manager",
-                "response": str(int(time.time())),
-                "ttl": int(time.time()) + 600,
-            },
-            ConditionExpression="attribute_not_exists(cache_key)",
-        )
-    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
-        if not condition_failed(e):
-            raise
+    token = _take_create_lock(table)
+    if not token:
         logger.info("Another instance running, waiting for completion...")
         return _await_other_instance(ec2, region)
 
+    action = "failover" if failover_from else "create"
     try:
-        return _create_locked(ec2, region, table, failover_from)
+        _retry_pending_eip_releases(ec2, table)
+        result = _create_locked(ec2, region, table, failover_from)
+        _record_create_outcome(
+            table, action, result.get("status") == "ready", result.get("reason", "")
+        )
+        return result
     except Exception as e:
+        _record_create_outcome(table, action, False, type(e).__name__)
         _notify(f"Networking FAILED — {e}")
         logger.error("Create failed: %s", e)
         raise
     finally:
-        try:
-            table.delete_item(Key={"cache_key": "lock#nat-manager"})
-        except Exception as e:
-            logger.warning("Failed to release lock: %s", e)
+        _release_create_lock(table, token)
+
+
+def _record_create_outcome(table, action: str, ok: bool, reason: str = "") -> None:
+    """Circuit breaker on the create path: ``CREATE_FAILURES_ALERT`` consecutive creates that did
+    not end ready within ``CREATE_FAILURES_WINDOW_S`` raise ONE operator alert naming the action
+    and the last reason (retries go on: each caller asks again). A ready create resets the count.
+    The count lives in ``nat#azstate`` (the row only nat-manager may write). Never raises.
+    """
+    try:
+        failures = _az_state(table).get("create_failures") or {}
+        if ok:
+            if failures:
+                _set_az_state(table, create_failures={})
+            return
+        now = int(time.time())
+        first = int(failures.get("first", 0) or 0)
+        if not first or now - first > CREATE_FAILURES_WINDOW_S:
+            failures, first = {"count": 0, "alerted": False}, now
+        count = int(failures.get("count", 0)) + 1
+        alerted = bool(failures.get("alerted"))
+        if count >= CREATE_FAILURES_ALERT and not alerted:
+            alerted = True
+            _alert_create_failing(action, count, now - first, reason)
+        _set_az_state(
+            table,
+            create_failures={"count": count, "first": first, "alerted": alerted},
+        )
+    except Exception as e:  # noqa: BLE001 - the breaker must not break a create
+        logger.warning("create-failure count not recorded: %s", e)
+
+
+def _alert_create_failing(action: str, count: int, seconds: int, reason: str) -> None:
+    observe_error(
+        "nat",
+        "create_failing",
+        action=action,
+        failures=count,
+        reason=reason or "not ready",
+        note=f"action={action} did not end ready {count} times in a row within "
+        f"{seconds // 60} min (last: {reason or 'not ready'}); the callers keep retrying. "
+        "Check AWS Health for the region, the NAT gateway and Elastic IP limits, and "
+        "nat-manager's CloudWatch log",
+    )
+
+
+def _take_create_lock(table) -> str:
+    """Take the create lock; its token, or '' when a live holder has it. The row carries
+    ``expires_at`` and the condition accepts an expired row: a Lambda that timed out never ran its
+    ``finally``, and DynamoDB's TTL deleter can lag by hours, so the lock must lapse on its own
+    (``record_lock`` does the same). A row from before ``expires_at`` existed is judged by ``ttl``.
+    Raises on a DynamoDB error that is not the condition."""
+    now = int(time.time())
+    token = uuid.uuid4().hex
+    try:
+        table.put_item(
+            Item={
+                "cache_key": LOCK_KEY,
+                "response": str(now),
+                "owner": token,
+                "expires_at": now + LOCK_SECONDS,
+                "ttl": now + LOCK_SECONDS + 300,
+            },
+            ConditionExpression=(
+                "attribute_not_exists(cache_key) OR expires_at < :now "
+                "OR (attribute_not_exists(expires_at) AND #t < :now)"
+            ),
+            ExpressionAttributeNames={"#t": "ttl"},
+            ExpressionAttributeValues={":now": now},
+        )
+        return token
+    except Exception as e:  # noqa: BLE001 - only a failed condition is expected here
+        if not condition_failed(e):
+            raise
+        return ""
+
+
+def _release_create_lock(table, token: str) -> None:
+    """Drop the create lock if it is still ours (a holder that overran its expiry must not delete
+    the lock of the instance that took over)."""
+    try:
+        table.delete_item(
+            Key={"cache_key": LOCK_KEY},
+            ConditionExpression="#o = :me",
+            ExpressionAttributeNames={"#o": "owner"},
+            ExpressionAttributeValues={":me": token},
+        )
+    except Exception as e:  # noqa: BLE001 - lapses at expires_at
+        if not condition_failed(e):
+            observe_warn(
+                "nat",
+                "lock_release_failed",
+                error=type(e).__name__,
+                note="the create lock lapses by itself within "
+                f"{LOCK_SECONDS}s; if creates keep answering not_ready check nat-manager's "
+                "dynamodb:DeleteItem",
+            )
 
 
 def _create_locked(ec2, region, table, failover_from: str) -> dict:
@@ -483,11 +603,14 @@ def _delete_all(ec2, region, force=False):
         return {"action": "none", "reason": "nat demand present"}
 
     nat_deleted = _delete_nat_and_say(ec2, force)  # DOWN said before the endpoint step
-    endpoints_deleted = _delete_managed_endpoints(ec2)
+    endpoints_deleted, refused = _delete_managed_endpoints(ec2)
+    _retry_pending_eip_releases(ec2, _az_table())
     if endpoints_deleted and not nat_deleted:
         _notify("Networking DOWN — VPC endpoints deleted (no NAT was up)")
-    elif not nat_deleted:
+    elif not nat_deleted and not refused:
         logger.info("Nothing to delete — networking already down")
+    if refused:
+        return {"status": "delete_failed", "endpoints": refused}
     return {"status": "deleted"}
 
 
@@ -500,27 +623,49 @@ def _delete_nat_and_say(ec2, force: bool) -> bool:
     nat = _nat_details(
         ec2, existing
     )  # before it is gone: its IP and how long it was up
-    if not _delete_nat_gateway(ec2, existing):
+    if not _delete_nat_gateway(ec2, existing, wait=True):
         return False
     _say_nat_down(nat, forced=force)
     return True
 
 
-def _delete_managed_endpoints(ec2) -> bool:
-    """Delete the interface endpoints this Lambda manages. True when any were deleted."""
-    endpoints = _find_endpoints(ec2)
-    if not endpoints:
-        return False
-    ep_ids = [e["VpcEndpointId"] for e in endpoints]
-    ec2.delete_vpc_endpoints(VpcEndpointIds=ep_ids)
-    logger.info("Deleted %d endpoints", len(ep_ids))
-    return True
-
-
-def _delete_nat_gateway(ec2, nat_id: str = "") -> bool:
-    """Delete the NAT gateway (``nat_id``, else the tagged one) and release its EIPs. Returns
-    True if a NAT was deleted. Preserves the exact order: delete NAT -> wait -> release EIPs.
+def _delete_managed_endpoints(ec2) -> tuple[int, list[str]]:
+    """Delete the interface endpoints this Lambda manages: (deleted count, ids AWS refused).
+    Endpoints already ``deleting`` are not asked again (they would count as deleted on every run).
+    A refused delete (``Unsuccessful``) is an operator alert: the endpoint keeps billing.
     """
+    ep_ids = [
+        e["VpcEndpointId"] for e in _find_endpoints(ec2) if e.get("State") != "deleting"
+    ]
+    if not ep_ids:
+        return 0, []
+    resp = ec2.delete_vpc_endpoints(VpcEndpointIds=ep_ids)
+    refused = {
+        u.get("ResourceId", ""): u.get("Error", {})
+        for u in resp.get("Unsuccessful") or []
+    }
+    if refused:
+        observe_error_daily(
+            _az_table(),
+            "nat",
+            "endpoint_delete_failed",
+            endpoints=",".join(sorted(refused)),
+            codes=",".join(sorted({str(v.get("Code", "")) for v in refused.values()})),
+            note="AWS refused to delete these VPC endpoints and they keep billing "
+            "(about $0.01/h each per AZ): delete them in the console or re-run action=delete, "
+            "then check the error code (dependency, throttling or state)",
+        )
+    deleted = len([i for i in ep_ids if i not in refused])
+    logger.info("Deleted %d endpoints (%d refused)", deleted, len(refused))
+    return deleted, sorted(refused)
+
+
+def _delete_nat_gateway(ec2, nat_id: str = "", wait: bool = False) -> bool:
+    """Delete the NAT gateway (``nat_id``, else the tagged one) and release its EIPs. Returns
+    True if a NAT was deleted. Order: delete NAT -> (``wait``: wait for ``deleted``) -> release
+    EIPs. Only ``action=delete`` waits (up to 120 s): a failover or a replaced NAT must go on to
+    create the new one, so its addresses are recorded (``nat#eip#<id>``) and the next invocation
+    releases them."""
     nat_id = nat_id or (_find_nat(ec2) or "")
     if not nat_id:
         return False
@@ -534,16 +679,191 @@ def _delete_nat_gateway(ec2, nat_id: str = "") -> bool:
     ]
     ec2.delete_nat_gateway(NatGatewayId=nat_id)
     logger.info("Deleted NAT: %s", nat_id)
-    # Release EIPs after NAT is deleted (wait for disassociation)
-    if eip_alloc_ids:
-        time.sleep(5)  # Brief wait for NAT to release EIP
-        for alloc_id in eip_alloc_ids:
-            try:
-                ec2.release_address(AllocationId=alloc_id)
-                logger.info("Released EIP: %s", alloc_id)
-            except Exception as e:
-                logger.warning("Failed to release EIP %s: %s", alloc_id, e)
+    _release_eips_after_delete(ec2, nat_id, eip_alloc_ids, wait)
     return True
+
+
+def _wait_nat_deleted(ec2, nat_id: str) -> bool:
+    """Wait (within the Lambda's deadline) until the NAT is ``deleted``: only then does AWS free
+    its address. True when it is."""
+    from botocore.exceptions import WaiterError
+
+    left = _seconds_left() - DEADLINE_MARGIN_S
+    attempts = 24 if left == float("inf") else max(1, min(24, int(left // 5)))
+    try:
+        ec2.get_waiter("nat_gateway_deleted").wait(
+            NatGatewayIds=[nat_id], WaiterConfig={"Delay": 5, "MaxAttempts": attempts}
+        )
+        return True
+    except WaiterError:
+        return False
+
+
+def _release_eips_after_delete(
+    ec2, nat_id: str, alloc_ids: list[str], wait: bool = True
+) -> None:
+    """Release the deleted NAT's addresses once the NAT is really gone (``wait``: wait for that;
+    otherwise they are recorded for the next invocation, no warning: nothing is wrong). An address
+    that cannot be released yet is recorded (``nat#eip#<id>``) and retried by the next create/
+    delete invocation, and said: an unreleased address bills $0.005/h for ever."""
+    if not alloc_ids:
+        return
+    table = _az_table()
+    gone = _wait_nat_deleted(ec2, nat_id) if wait else False
+    for alloc_id in alloc_ids:
+        if gone and _release_managed_eip(ec2, alloc_id) != "pending":
+            continue  # released, gone, or not ours (said)
+        _record_pending_eip(table, alloc_id)
+        if wait:
+            observe_warn_counted(
+                "nat",
+                "eip_release_pending",
+                key=(alloc_id,),
+                nat=nat_id,
+                allocation=alloc_id,
+                nat_deleted=gone,
+                note="the NAT's address is not released yet; the next nat-manager create/delete "
+                "retries it. If the warning repeats, release the Elastic IP in the EC2 console",
+            )
+        else:
+            logger.info(
+                "NAT %s deleted without waiting: %s released by the next invocation",
+                nat_id,
+                alloc_id,
+            )
+
+
+def _has_tag(addr: dict, key: str, value: str) -> bool:
+    return any(
+        t.get("Key") == key and t.get("Value") == value for t in addr.get("Tags") or []
+    )
+
+
+def _release_eip(ec2, alloc_id: str) -> bool:
+    """Release one address; True when released (or already gone)."""
+    try:
+        ec2.release_address(AllocationId=alloc_id)
+        logger.info("Released EIP: %s", alloc_id)
+        return True
+    except Exception as e:  # noqa: BLE001 - recorded and retried by the caller
+        code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
+        if code == "InvalidAllocationID.NotFound":
+            return True
+        logger.warning("Failed to release EIP %s: %s", alloc_id, e)
+        return False
+
+
+def _release_managed_eip(ec2, alloc_id: str) -> str:
+    """Release ``alloc_id`` only when it is ours: UNASSOCIATED and tagged ``ManagedBy=<MANAGED_TAG>``
+    (the tag ``_create_nat`` puts on every address it allocates). Returns ``released`` (also: it
+    is already gone), ``pending`` (still associated, or the release failed: retry later) or
+    ``dropped`` (not tagged ours, e.g. a NAT address from before the tag existed: never released
+    automatically; said, with what to do)."""
+    try:
+        found = ec2.describe_addresses(AllocationIds=[alloc_id]).get("Addresses", [])
+    except Exception as e:  # noqa: BLE001 - NotFound: gone; anything else: retried
+        code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
+        if code == "InvalidAllocationID.NotFound":
+            return "released"
+        logger.warning("Could not describe EIP %s: %s", alloc_id, e)
+        return "pending"
+    if not found:
+        return "released"
+    addr = found[0]
+    if addr.get("AssociationId"):
+        return "pending"
+    if not _has_tag(addr, "ManagedBy", MANAGED_TAG):
+        observe_warn_counted(
+            "nat",
+            "eip_not_ours",
+            key=(alloc_id,),
+            allocation=alloc_id,
+            note=f"Elastic IP {alloc_id} is not tagged ManagedBy={MANAGED_TAG} (a NAT address "
+            "from before the tag existed, or not this pipeline's): it was NOT released and "
+            "bills $0.005/h while unassociated. If it is a leftover NAT address release it in "
+            f"the EC2 console, or tag it ManagedBy={MANAGED_TAG} so nat-manager releases it",
+        )
+        return "dropped"
+    return "released" if _release_eip(ec2, alloc_id) else "pending"
+
+
+def _record_pending_eip(table, alloc_id: str) -> None:
+    try:
+        table.put_item(
+            Item={
+                "cache_key": f"{EIP_PENDING_PREFIX}{alloc_id}",
+                "response": alloc_id,
+                "ttl": int(time.time()) + EIP_PENDING_TTL_S,
+            }
+        )
+    except Exception as e:  # noqa: BLE001 - said: nothing else will retry this address
+        observe_error(
+            "nat",
+            "eip_pending_not_recorded",
+            allocation=alloc_id,
+            error=type(e).__name__,
+            note="an Elastic IP could not be released and the retry could not be recorded: "
+            "release it in the EC2 console (it bills $0.005/h) and check nat-manager's DynamoDB access",
+        )
+
+
+def _alert_stuck_eip(table, item: dict, alloc_id: str) -> None:
+    """Say once (a marker on the row) that a pending release is close to its 7-day expiry: after
+    that nothing retries it and the address bills $0.005/h for ever."""
+    try:
+        age = int(time.time()) - (int(item.get("ttl", 0)) - EIP_PENDING_TTL_S)
+    except (TypeError, ValueError):
+        return
+    if age < EIP_STUCK_ALERT_S:
+        return
+    try:
+        table.update_item(
+            Key={"cache_key": item["cache_key"]},
+            UpdateExpression="SET stuck_alerted = :t",
+            ConditionExpression="attribute_not_exists(stuck_alerted)",
+            ExpressionAttributeValues={":t": int(time.time())},
+        )
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - already alerted (condition) or retried next time
+        if not condition_failed(e):
+            logger.warning("EIP stuck marker for %s not written: %s", alloc_id, e)
+        return
+    observe_error(
+        "nat",
+        "eip_release_stuck",
+        allocation=alloc_id,
+        days=age // 86400,
+        note=f"Elastic IP {alloc_id} could not be released for {age // 86400} days and its "
+        "retry record expires within a day: release it in the EC2 console "
+        "(it bills $0.005/h) and check why nat-manager could not (ec2:ReleaseAddress, tag)",
+    )
+
+
+def _retry_pending_eip_releases(ec2, table) -> int:
+    """Release the addresses an earlier delete could not; how many were released. An address that
+    is not ours (untagged) is dropped from the list (said). Never raises."""
+    from src.utils.ddb_scan import scan_prefix
+
+    released = 0
+    try:
+        for item in list(scan_prefix(table, EIP_PENDING_PREFIX)):
+            alloc_id = str(item.get("response") or "")
+            outcome = _release_managed_eip(ec2, alloc_id) if alloc_id else "dropped"
+            if outcome == "pending":
+                _alert_stuck_eip(table, item, alloc_id)
+                continue
+            table.delete_item(Key={"cache_key": item["cache_key"]})
+            released += outcome == "released"
+    except Exception as e:  # noqa: BLE001 - the next invocation retries
+        observe_warn(
+            "nat",
+            "eip_retry_failed",
+            error=type(e).__name__,
+            note="pending Elastic IP releases could not be retried; check nat-manager's "
+            "dynamodb:Scan and ec2:ReleaseAddress, or release the address in the EC2 console",
+        )
+    return released
 
 
 def _find_nat(ec2):
@@ -684,6 +1004,37 @@ def _wait_attempts_left() -> int:
     if not _DEADLINE[0]:
         return NAT_WAIT_ATTEMPTS
     return max(1, min(NAT_WAIT_ATTEMPTS, int((_DEADLINE[0] - time.time() - 40) // 10)))
+
+
+DEADLINE_MARGIN_S = 40  # kept free for the route and readiness checks after any wait
+LOCK_KEY = "lock#nat-manager"
+LOCK_SECONDS = (
+    330  # a create runs inside the 300 s Lambda: a longer-held lock is a dead holder's
+)
+EIP_PENDING_PREFIX = "nat#eip#"  # an allocation whose release still has to be retried
+EIP_PENDING_TTL_S = 7 * 86400
+EIP_STUCK_ALERT_S = (
+    6 * 86400
+)  # a pending release this old is said: the row expires at 7 days
+
+
+def _seconds_left() -> float:
+    """Seconds before this invocation's deadline (infinite when the deadline is unknown)."""
+    return (_DEADLINE[0] - time.time()) if _DEADLINE[0] else float("inf")
+
+
+def _out_of_time() -> bool:
+    """True when too little of the Lambda's time is left for another wait."""
+    return _seconds_left() < DEADLINE_MARGIN_S
+
+
+def _sleep_within_deadline(seconds: float) -> bool:
+    """Sleep ``seconds`` unless the deadline would leave no margin; False (no sleep) then. Every
+    wait loop in this module goes through here, so none outruns the Lambda."""
+    if _seconds_left() - seconds < DEADLINE_MARGIN_S:
+        return False
+    time.sleep(seconds)
+    return True
 
 
 def _nat_state(ec2, nat_id: str) -> str:
@@ -922,24 +1273,75 @@ def _note_subnet_in_use(table, subnet: str) -> None:
         )
 
 
-def _release_orphan_eips(ec2) -> None:
-    """Release every unassociated VPC EIP (each costs money): a replaced NAT's, once its
-    deletion has finished, or one left by a failed create."""
+def _release_orphan_eips(ec2, table=None) -> None:
+    """Release the unassociated VPC addresses THIS pipeline allocated (tag ``ManagedBy=
+    <MANAGED_TAG>``; each costs money): a replaced NAT's, once its deletion has finished, or one
+    left by a failed create. An unassociated address WITHOUT the tag is never released (it may be
+    a person's, or another stack's): it is listed once in an operator alert (the list is kept in
+    ``nat#azstate``; a new address re-alerts)."""
     try:
         eips = ec2.describe_addresses(Filters=[{"Name": "domain", "Values": ["vpc"]}])
+        untagged = []
         for addr in eips.get("Addresses", []):
-            if not addr.get("AssociationId"):
-                ec2.release_address(AllocationId=addr["AllocationId"])
-                logger.info("Released orphaned EIP: %s", addr["AllocationId"])
+            if addr.get("AssociationId"):
+                continue
+            if _has_tag(addr, "ManagedBy", MANAGED_TAG):
+                if not _release_eip(ec2, addr["AllocationId"]):
+                    # one failure must not abort the sweep or skip the untagged alert
+                    observe_warn_counted(
+                        "nat",
+                        "orphan_eip_release_failed",
+                        key=(addr["AllocationId"],),
+                        allocation=addr["AllocationId"],
+                        note="an unassociated Elastic IP this pipeline allocated was not "
+                        "released (it bills $0.005/h): the next create retries it; if it "
+                        "repeats check nat-manager's ec2:ReleaseAddress or release it in the "
+                        "EC2 console",
+                    )
+            elif not any(t.get("Key") == "ManagedBy" for t in addr.get("Tags") or []):
+                untagged.append(addr["AllocationId"])
+        _alert_untagged_eips(table if table is not None else _az_table(), untagged)
     except Exception as e:
         logger.warning("EIP cleanup failed: %s", e)
 
 
+def _alert_untagged_eips(table, untagged: list) -> None:
+    """Say once per address that an unassociated Elastic IP without our tag was left alone."""
+    if not untagged:
+        return
+    stored = list(_az_state(table).get("untagged_eips") or [])  # in first-seen order
+    new = sorted(set(untagged) - set(stored))
+    if not new:
+        return
+    _set_az_state(table, untagged_eips=(stored + new)[-50:])  # the newest 50 seen
+    observe_error(
+        "nat",
+        "untagged_eips",
+        count=len(new),
+        allocations=",".join(new[:10]),
+        note=f"unassociated Elastic IP(s) without the ManagedBy={MANAGED_TAG} tag were NOT "
+        "released (nat-manager only releases its own): each bills $0.005/h. If they are "
+        f"leftover NAT addresses, release them in the EC2 console or tag them ManagedBy="
+        f"{MANAGED_TAG} so nat-manager releases them; if they are someone's, ignore this "
+        "(it is not repeated for these addresses)",
+    )
+
+
 def _create_nat(ec2, subnet: str = ""):
-    """Create NAT Gateway with fresh EIP (new IP each time for reputation isolation)."""
+    """Create NAT Gateway with fresh EIP (new IP each time for reputation isolation). The address
+    is tagged ``ManagedBy=<MANAGED_TAG>``: only tagged addresses are ever released here.
+    """
     _release_orphan_eips(ec2)  # first (prevents AddressLimitExceeded)
 
-    eip_alloc = ec2.allocate_address(Domain="vpc")["AllocationId"]
+    eip_alloc = ec2.allocate_address(
+        Domain="vpc",
+        TagSpecifications=[
+            {
+                "ResourceType": "elastic-ip",
+                "Tags": [{"Key": "ManagedBy", "Value": MANAGED_TAG}],
+            }
+        ],
+    )["AllocationId"]
 
     try:
         resp = ec2.create_nat_gateway(
@@ -1018,26 +1420,78 @@ def _wait_route_active(ec2, nat_id, max_seconds: int = 120) -> bool:
         if _route_active(ec2, nat_id):
             logger.info("Default route active -> %s", nat_id)
             return True
-        time.sleep(5)
+        if not _sleep_within_deadline(5):
+            logger.warning(
+                "Default route to %s not confirmed active: out of Lambda time", nat_id
+            )
+            return False
     logger.warning("Default route to %s not active after %ds", nat_id, max_seconds)
     return False
 
 
-def _wait_for_nat(ec2):
-    """Wait for NAT to become available (called when another instance is creating)."""
-    for _ in range(18):
-        nat_id = _find_nat(ec2)
-        if nat_id:
-            try:
-                waiter = ec2.get_waiter("nat_gateway_available")
-                waiter.wait(
-                    NatGatewayIds=[nat_id],
-                    WaiterConfig={"Delay": 10, "MaxAttempts": 12},
-                )
-                return
-            except Exception:
-                continue
-        time.sleep(10)
+def _wait_for_nat(ec2) -> bool:
+    """Wait for the NAT to become available (another instance is creating it), within this
+    Lambda's deadline. True when it is available. False (said once, with the NAT id and state)
+    when it failed or never became available, or time ran out: the caller answers not_ready and
+    the task's readiness loop asks again."""
+    nat_id = ""
+    for _ in range(NAT_WAIT_ATTEMPTS):
+        if _out_of_time():
+            break
+        nat_id = _find_nat(ec2) or ""
+        if not nat_id:
+            _sleep_within_deadline(10)
+            continue
+        return _await_available(ec2, nat_id)
+    observe_warn_counted(
+        "nat",
+        "wait_expired",
+        key=(nat_id or "none",),
+        every=10,
+        nat=nat_id or "none",
+        note="no NAT became available within this Lambda's time: the caller is answered "
+        "not_ready and retries; if it repeats check for a stuck create (lock#nat-manager)",
+    )
+    return False
+
+
+def _await_available(ec2, nat_id: str) -> bool:
+    """One wait on ``nat_id``: True when available; False (said, counted) when the waiter gave up
+    or the state could not be read."""
+    from botocore.exceptions import ClientError, WaiterError
+
+    try:
+        ec2.get_waiter("nat_gateway_available").wait(
+            NatGatewayIds=[nat_id],
+            WaiterConfig={"Delay": 10, "MaxAttempts": _wait_attempts_left()},
+        )
+        return True
+    except ClientError as e:  # the API call itself failed (not a Waiter verdict)
+        code = e.response.get("Error", {}).get("Code", "")
+        observe_warn_counted(
+            "nat",
+            "wait_error",
+            key=(nat_id, code),
+            every=10,
+            nat=nat_id,
+            error=code or type(e).__name__,
+            note="the NAT state could not be read while waiting for it (a Waiter treats "
+            "that as not available): the caller is answered not_ready and retries; if it "
+            "repeats check nat-manager's ec2:DescribeNatGateways and AWS Health",
+        )
+    except WaiterError as e:
+        observe_warn_counted(
+            "nat",
+            "wait_failed",
+            key=(nat_id,),
+            every=10,
+            nat=nat_id,
+            state=_nat_state(ec2, nat_id) or "unknown",
+            error=type(e).__name__,
+            note="the NAT failed or did not become available: the caller is answered "
+            "not_ready and retries; if it repeats check the NAT in the EC2 console / AWS Health",
+        )
+    return False
 
 
 # === VPC Endpoints ===
@@ -1080,12 +1534,29 @@ def _ensure_endpoints(ec2, region):
         _create_endpoint(ec2, region, svc)
     _add_endpoint_sg(ec2)
 
-    # Wait for all to be available
+    _wait_endpoints_available(ec2)
+
+
+def _wait_endpoints_available(ec2) -> None:
+    """Wait (within the Lambda's deadline) until no managed endpoint is pending; said, not raised,
+    when time runs out: the caller's readiness check then reports the missing endpoints.
+    """
     for _ in range(30):
         pending = [e for e in _find_endpoints(ec2) if e["State"] == "pending"]
         if not pending:
             return
-        time.sleep(10)
+        if not _sleep_within_deadline(10):
+            observe_warn_counted(
+                "nat",
+                "endpoints_pending",
+                key=("endpoints",),
+                every=10,
+                pending=len(pending),
+                note="endpoints are still pending at this Lambda's deadline: the caller is "
+                "answered not_ready (missing endpoints) and retries; if it repeats check the "
+                "VPC endpoints in the console",
+            )
+            return
 
 
 def _add_endpoint_sg(ec2) -> int:
@@ -1136,7 +1607,11 @@ def _wait_out_deleting(ec2, region, svc):
         if not resp.get("VpcEndpoints"):
             return
         logger.info("Waiting for %s endpoint to finish deleting...", svc)
-        time.sleep(10)
+        if not _sleep_within_deadline(10):
+            raise NatNotReady(
+                f"the {svc} endpoint is still deleting at the Lambda's deadline; "
+                "the next create continues"
+            )
 
 
 def _endpoint_present_untagged(ec2, region, svc):
@@ -1165,33 +1640,17 @@ def _create_endpoint(ec2, region, svc):
     from botocore.exceptions import ClientError
 
     service_name = f"com.amazonaws.{region}.{svc}"
-    tag_spec = [
-        {
-            "ResourceType": "vpc-endpoint",
-            "Tags": [
-                {"Key": "Name", "Value": f"{ENV_NAME}-{svc}"},
-                {"Key": "ManagedBy", "Value": MANAGED_TAG},
-            ],
-        }
-    ]
     for attempt in range(6):
-        try:
-            ec2.create_vpc_endpoint(
-                VpcId=VPC_ID,
-                ServiceName=service_name,
-                VpcEndpointType="Interface",
-                SubnetIds=PRIVATE_SUBNETS,
-                SecurityGroupIds=[
-                    sg for sg in [SECURITY_GROUP, OPENSERP_SG, ENDPOINT_SG] if sg
-                ],
-                PrivateDnsEnabled=True,
-                TagSpecifications=tag_spec,
+        if _out_of_time():
+            raise NatNotReady(
+                f"no time left to create the {svc} endpoint (attempt {attempt + 1}); "
+                "the next create continues"
             )
-            logger.info("Created endpoint: %s", svc)
+        try:
+            _issue_endpoint_create(ec2, service_name, svc)
             return
         except ClientError as e:
-            msg = str(e)
-            if "conflicting DNS domain" not in msg and "private-dns-enabled" not in msg:
+            if not _is_dns_conflict(e):
                 raise
             # A prior endpoint's private-DNS still lingers. If a usable one now
             # exists, we're done; otherwise wait out the deleting one and retry.
@@ -1204,11 +1663,43 @@ def _create_endpoint(ec2, region, svc):
                 attempt + 1,
             )
             _wait_out_deleting(ec2, region, svc)
-            time.sleep(10)
+            if not _sleep_within_deadline(10):
+                raise NatNotReady(
+                    f"no time left to retry the {svc} endpoint create; the next create continues"
+                ) from e
     # Last resort: if it's present after all retries, success; else raise.
     if _endpoint_present_untagged(ec2, region, svc):
         return
     raise RuntimeError(f"Could not create endpoint {svc} — persistent DNS conflict")
+
+
+def _is_dns_conflict(e: Exception) -> bool:
+    msg = str(e)
+    return "conflicting DNS domain" in msg or "private-dns-enabled" in msg
+
+
+def _issue_endpoint_create(ec2, service_name: str, svc: str) -> None:
+    """One create_vpc_endpoint call for ``svc`` (Interface, private DNS, tagged as managed)."""
+    ec2.create_vpc_endpoint(
+        VpcId=VPC_ID,
+        ServiceName=service_name,
+        VpcEndpointType="Interface",
+        SubnetIds=PRIVATE_SUBNETS,
+        SecurityGroupIds=[
+            sg for sg in [SECURITY_GROUP, OPENSERP_SG, ENDPOINT_SG] if sg
+        ],
+        PrivateDnsEnabled=True,
+        TagSpecifications=[
+            {
+                "ResourceType": "vpc-endpoint",
+                "Tags": [
+                    {"Key": "Name", "Value": f"{ENV_NAME}-{svc}"},
+                    {"Key": "ManagedBy", "Value": MANAGED_TAG},
+                ],
+            }
+        ],
+    )
+    logger.info("Created endpoint: %s", svc)
 
 
 # === Notifications ===

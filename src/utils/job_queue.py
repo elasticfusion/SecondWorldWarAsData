@@ -345,6 +345,58 @@ def _rounds_phase() -> str:
     return ""
 
 
+def retrieve_claim_key(batch_id: str) -> str:
+    """The poller's per-batch retrieve claim row (``batch_poller._claim_retrieve``)."""
+    return f"retrieve#{batch_id}"
+
+
+RETRIEVE_PARK_CAP_S = (
+    12 * 3600
+)  # the longest a batch waits between retrieves after a stop
+
+
+def park_retrieve(batch_id: str, seconds: int) -> int:
+    """A retrieve task stopped before it could use the batch's answers (xAI unreachable or
+    unfunded): keep the poller from launching another paid retrieve task by setting the batch's
+    claim to lapse later (the poller re-claims an expired claim, ``_claim_retrieve``), instead of
+    the 6 h run claim it holds while a retrieve runs. The wait DOUBLES with each stop of the batch
+    (``seconds``, 2x, 4x, ... capped at ``RETRIEVE_PARK_CAP_S``; the count is ``retrieve_stops`` on
+    the batch's job row, which the poller's claim rewrite does not touch): a long outage or an
+    unfunded account is not retried every ``seconds`` for ever. Returns the wait in seconds.
+    Raises on a DynamoDB error."""
+    stops = _count_retrieve_stop(batch_id)
+    wait = min(max(60, int(seconds)) * 2 ** min(stops - 1, 16), RETRIEVE_PARK_CAP_S)
+    _get_table().put_item(
+        Item={
+            "cache_key": retrieve_claim_key(batch_id),
+            "ttl": int(time.time()) + wait,
+            "claimed_at": int(time.time()),
+            "parked": True,
+            "stops": stops,
+        }
+    )
+    return wait
+
+
+def _count_retrieve_stop(batch_id: str) -> int:
+    """This batch's stop count after this stop (1 when its job row is gone: nothing to count on)."""
+    try:
+        resp = _get_table().update_item(
+            Key={"cache_key": f"batch_job#{batch_id}"},
+            UpdateExpression="ADD retrieve_stops :one",
+            ConditionExpression="attribute_exists(cache_key)",
+            ExpressionAttributeValues={":one": 1},
+            ReturnValues="UPDATED_NEW",
+        )
+    except Exception as e:  # noqa: BLE001 - only a missing row is expected
+        if (getattr(e, "response", None) or {}).get("Error", {}).get(
+            "Code"
+        ) == "ConditionalCheckFailedException":
+            return 1
+        raise
+    return max(1, int((resp.get("Attributes") or {}).get("retrieve_stops", 1)))
+
+
 def mark_retrieved_in_task(batch_id: str) -> None:
     """The task got the answers itself: the ``in_task`` record is done."""
     mark_in_task(batch_id, "retrieved")

@@ -526,6 +526,16 @@ def test_roles_that_write_the_bucket_deny_writes_to_the_pinned_weather_copy():
             assert {"s3:PutObject", "s3:DeleteObject"} <= set(deny["Action"])
 
 
+# the NAT manager's own rows (compute.yaml NatManagerRole): no other role may write them
+NAT_ROWS = {"lock#nat-manager", "nat#lease#gateway", "nat#azstate", "nat#eip#*"}
+WRITES = {
+    "dynamodb:PutItem",
+    "dynamodb:UpdateItem",
+    "dynamodb:DeleteItem",
+    "dynamodb:BatchWriteItem",
+}
+
+
 def test_roles_with_an_unrestricted_cache_table_write_deny_the_operator_rows():
     for name, role in ROLES.items():
         unrestricted = [
@@ -547,7 +557,8 @@ def test_roles_with_an_unrestricted_cache_table_write_deny_the_operator_rows():
                 "pullscan#*",
                 "copynote#*",
                 "openserp_engines#*",
-            } == set(keys)
+                "alert#daily#*",
+            } | NAT_ROWS == set(keys)
 
 
 def test_the_unrestricted_cache_writers_are_the_three_that_need_arbitrary_keys():
@@ -796,3 +807,213 @@ def test_s3_error_code_reads_a_client_error_and_nothing_else():
         "AccessDenied"
     )
     assert s3_error_code(ValueError("x")) == ""
+
+
+# --- H1 (fix/lambda-ecs round 1): only nat-manager writes the NAT manager's rows ---------------
+
+
+def _every_role() -> Dict[str, Dict[str, Any]]:
+    """{<template>:<logical id>: role} over every template of the stack."""
+    out = {}
+    for path in sorted(CFN.glob("*.yaml")):
+        for name, res in _res(path.name).items():
+            if res["Type"] == "AWS::IAM::Role":
+                out[f"{path.name}:{name}"] = res
+    return out
+
+
+def _unrestricted_cache_writers() -> List[str]:
+    """Roles with an Allow of a DynamoDB write that names no LeadingKeys condition."""
+    return sorted(
+        name
+        for name, role in _every_role().items()
+        if any(
+            WRITES & set(actions)
+            and "Condition" not in st
+            and all(a.startswith("dynamodb:") for a in actions)
+            and any(_is_cache_table(r) for r in resources)
+            for actions, resources, st in _allows(role)
+        )
+    )
+
+
+def _is_cache_table(resource: str) -> bool:
+    """The api-cache table, by ARN, by Ref, or by the ``<env>-wwii-*`` pattern of the task role."""
+    return (
+        resource == "<Ref:CacheTableArn>"
+        or resource.endswith(f"table/{TABLE}")
+        or resource.endswith(f"table/{ENV}-wwii-*")
+    )
+
+
+def _deny_keys(role: Dict[str, Any]) -> set:
+    keys: set = set()
+    for st in _statements(role):
+        if st["Effect"] == "Deny" and WRITES <= set(_as_list(st["Action"])):
+            cond = st.get("Condition", {}).get("ForAnyValue:StringLike", {})
+            keys |= set(cond.get("dynamodb:LeadingKeys", []))
+    return keys
+
+
+def test_the_unrestricted_cache_writers_are_known():
+    """A new role with table-wide writes must be added here on purpose: it must also carry the
+    NAT-row deny (the next test)."""
+    assert _unrestricted_cache_writers() == [
+        "compute.yaml:BatchPollerRole",
+        "compute.yaml:OcrMergeRole",
+        "compute.yaml:TriggerRole",
+        "dispatcher.yaml:DispatcherStateMachineRole",
+        "iam.yaml:ECSTaskRole",
+        "iam.yaml:LambdaExecutionRole",
+        "ocr.yaml:OcrSpotControllerRole",
+    ]
+
+
+@pytest.mark.parametrize("name", _unrestricted_cache_writers())
+def test_every_non_nat_role_with_table_wide_writes_denies_the_nat_rows(name):
+    roles = _every_role()
+    keys = _deny_keys(roles[name])
+    assert NAT_ROWS <= keys, (name, NAT_ROWS - keys)
+    # a task still writes its OWN lease (nat#lease#<task_id>): only the gateway lease is denied
+    assert "nat#lease#*" not in keys and "nat#lease#" not in keys
+
+
+def test_the_nat_rows_are_in_no_other_roles_allow_list_and_nat_manager_has_them():
+    for name, role in _every_role().items():
+        for _actions, _res_, st in _allows(role):
+            listed = set(
+                st.get("Condition", {})
+                .get("ForAllValues:StringLike", {})
+                .get("dynamodb:LeadingKeys", [])
+            ) | set(
+                st.get("Condition", {})
+                .get("ForAllValues:StringEquals", {})
+                .get("dynamodb:LeadingKeys", [])
+            )
+            if name != "compute.yaml:NatManagerRole":
+                assert not (listed & NAT_ROWS), (name, listed & NAT_ROWS)
+    nat = {
+        k
+        for actions, _res_, st in _allows(COMPUTE["NatManagerRole"])
+        if WRITES & set(actions)
+        for k in st["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
+    }
+    for row in NAT_ROWS:  # nat#lease#gateway is covered by the nat#lease#* pattern
+        assert any(fnmatch.fnmatch(row, pat) for pat in nat), row
+
+
+# --- round 2 LOW: the once-a-day alert markers are written only by their own scope's role -------
+
+ALERT_DAILY = "alert#daily#*"
+ALERT_DAILY_WRITERS = {
+    "compute.yaml:NatManagerRole": "alert#daily#nat.*",
+    "compute.yaml:OpenSerpManagerRole": "alert#daily#openserp_manager.*",
+    "compute.yaml:IdleBackstopReaperRole": "alert#daily#reaper.*",
+}
+
+
+@pytest.mark.parametrize("name", _unrestricted_cache_writers())
+def test_every_table_wide_writer_denies_the_daily_alert_markers(name):
+    assert ALERT_DAILY in _deny_keys(_every_role()[name]), name
+
+
+def test_every_nat_row_deny_statement_also_denies_the_daily_alert_markers():
+    """Not just the union: each of the Deny statements that guard the NAT rows carries it."""
+    statements = [
+        (name, st)
+        for name, role in _every_role().items()
+        for st in _statements(role)
+        if st["Effect"] == "Deny"
+        and "nat#eip#*"
+        in st.get("Condition", {})
+        .get("ForAnyValue:StringLike", {})
+        .get("dynamodb:LeadingKeys", [])
+    ]
+    assert len(statements) == 8
+    for name, st in statements:
+        keys = st["Condition"]["ForAnyValue:StringLike"]["dynamodb:LeadingKeys"]
+        assert ALERT_DAILY in keys, name
+
+
+def test_only_the_scopes_own_role_may_write_its_daily_alert_marker():
+    for name, role in _every_role().items():
+        for actions, _, st in _allows(role):
+            if not WRITES & set(actions):
+                continue
+            cond = st.get("Condition", {})
+            listed = set()
+            for op in ("ForAllValues:StringLike", "ForAllValues:StringEquals"):
+                listed |= set(cond.get(op, {}).get("dynamodb:LeadingKeys", []))
+            daily = {k for k in listed if k.startswith("alert#daily#")}
+            assert daily <= {ALERT_DAILY_WRITERS.get(name, "")}, (name, daily)
+            assert ALERT_DAILY not in listed, name  # never the wide pattern in an allow
+
+
+# --- H1 / M1: nat-manager releases only the addresses it tagged --------------------------------
+
+
+def test_nat_manager_releases_only_addresses_tagged_managed_by():
+    role = COMPUTE["NatManagerRole"]
+    grants = [
+        (actions, resources, st)
+        for actions, resources, st in _allows(role)
+        if any(fnmatch.fnmatch("ec2:ReleaseAddress", a) for a in actions)
+    ]
+    assert len(grants) == 1, "ReleaseAddress must be granted by exactly one statement"
+    actions, resources, st = grants[0]
+    assert actions == ["ec2:ReleaseAddress"]
+    assert resources == [f"arn:aws:ec2:{REGION}:{ACCOUNT}:elastic-ip/*"]
+    cond = st["Condition"]["StringEquals"]
+    assert _text(cond["ec2:ResourceTag/ManagedBy"]) == f"{ENV}-wwii-pipeline"
+
+
+def test_nat_manager_may_tag_the_address_it_allocates():
+    role = COMPUTE["NatManagerRole"]
+    tagging = [
+        st
+        for actions, _r, st in _allows(role)
+        if "ec2:CreateTags" in actions
+        and "AllocateAddress"
+        in _as_list(st["Condition"]["StringEquals"]["ec2:CreateAction"])
+    ]
+    assert tagging and _can(role, "ec2:AllocateAddress")
+
+
+# --- M3 / once-a-day alert markers -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "role,prefix",
+    [
+        ("NatManagerRole", "alert#daily#nat."),
+        ("OpenSerpManagerRole", "alert#daily#openserp_manager."),
+        ("IdleBackstopReaperRole", "alert#daily#reaper."),
+    ],
+)
+def test_the_daily_alert_marker_is_writable_only_under_the_roles_own_scope(
+    role, prefix
+):
+    keys = set()
+    for actions, _res_, st in _allows(COMPUTE[role]):
+        if {"dynamodb:PutItem"} & set(actions):
+            cond = st["Condition"]
+            keys |= {
+                k
+                for c in cond.values()
+                for k in c["dynamodb:LeadingKeys"]
+                if k.startswith("alert#")
+            }
+    assert keys == {prefix + "*"}
+
+
+def test_the_teardown_role_writes_only_its_failed_attempt_marker():
+    """nat_teardown records a failed attempt on ONE row (nat#teardown#failed); it has no other
+    cache-table write."""
+    keys = set()
+    for actions, _res, st in _allows(COMPUTE["NatTeardownRole"]):
+        if set(actions) & WRITES:
+            assert set(actions) == {"dynamodb:PutItem", "dynamodb:DeleteItem"}
+            keys |= set(
+                st["Condition"]["ForAllValues:StringEquals"]["dynamodb:LeadingKeys"]
+            )
+    assert keys == {"nat#teardown#failed"}

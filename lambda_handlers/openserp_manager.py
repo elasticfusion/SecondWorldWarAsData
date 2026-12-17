@@ -1,17 +1,16 @@
 """Lambda handler for idle monitoring and cost-saving teardown.
 
 Triggered by EventBridge rule every 10 minutes.
-Checks for running ECS tasks — if none for 30 minutes, tears down:
-  - ECS OpenSERP service (scale to 0)
-  - NAT Gateway + release Elastic IP
-  - Internal ALB
-Resources are discovered dynamically by tag, not from config.
+Checks for running ECS tasks - if none for 30 minutes, scales the OpenSERP service to 0. It does
+NOT touch NAT or endpoints: the nat_teardown cron Lambda owns that.
 """
 
 import logging
 import os
 from datetime import datetime, timedelta, timezone
 from src.utils.aws_clients import get_aws_region, get_dynamo_table, scan_any
+from src.utils.alert_window import observe_error_daily
+from src.utils.observe import observe_warn_counted
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -57,8 +56,11 @@ def _force_teardown_if_nat_too_old(ecs, cluster, service, region):
             )
             return {"action": "none", "reason": "lock held"}
         logger.warning("NAT has been up >2h with no pipeline tasks — force teardown")
-        _teardown(ecs, cluster, service, region)
-        return {"action": "force_teardown", "reason": "NAT age exceeded 2h"}
+        scaled = _teardown(ecs, cluster, service, region)
+        return {
+            "action": "force_teardown" if scaled else "teardown_failed",
+            "reason": "NAT age exceeded 2h",
+        }
     return None
 
 
@@ -72,8 +74,9 @@ def _handle_service_at_zero(ecs, cluster, service, region):
         return {"action": "none", "reason": "nat recently created"}
     if _networking_already_down():
         return {"action": "none", "reason": "already down"}
-    _teardown(ecs, cluster, service, region)
-    logger.info("Idle: no tasks, service at 0 — cleaned up NAT/ALB")
+    if not _teardown(ecs, cluster, service, region):
+        return {"action": "teardown_failed", "reason": "scale-down failed"}
+    logger.info("Idle: no tasks, service at 0 — OpenSERP scaled to 0")
     return {"action": "cleanup", "reason": "already idle, cleaned resources"}
 
 
@@ -140,7 +143,8 @@ def handler(event, _context):
 
     # Idle long enough — tear down
     logger.info("Idle for %d+ minutes — tearing down", IDLE_MINUTES)
-    _teardown(ecs, cluster, service, region)
+    if not _teardown(ecs, cluster, service, region):
+        return {"action": "teardown_failed", "reason": "scale-down failed"}
     return {"action": "teardown", "reason": f"idle {IDLE_MINUTES}+ min"}
 
 
@@ -177,8 +181,13 @@ def _any_lock_held() -> bool:
             )
             for prefix in ("lock#", "nat#lease#")
         )
-    except Exception as e:
-        logger.warning("Lock check failed: %s", e)
+    except Exception as e:  # noqa: BLE001 - fail safe (no teardown), said
+        _said(
+            "lock_check_failed",
+            e,
+            "no OpenSERP scale-down while the lock/lease table is "
+            "unreadable; check this Lambda's dynamodb:Scan on the cache table",
+        )
         return True  # Assume locked on error — don't tear down
 
 
@@ -200,8 +209,13 @@ def _nat_recently_created(minutes=5):
                 age = (datetime.now(timezone.utc) - create_time).total_seconds()
                 if age < minutes * 60:
                     return True
-    except Exception as e:
-        logger.warning("NAT age check failed: %s", e)
+    except Exception as e:  # noqa: BLE001 - said; treated as "not recent"
+        _said(
+            "nat_age_check_failed",
+            e,
+            "cannot read the NAT's age, so a NAT created moments "
+            "ago may not be recognised: check this Lambda's ec2:DescribeNatGateways",
+        )
     return False
 
 
@@ -223,8 +237,13 @@ def _nat_too_old(max_hours=2):
                 age = (datetime.now(timezone.utc) - create_time).total_seconds()
                 if age > max_hours * 3600:
                     return True
-    except Exception as e:
-        logger.warning("Pipeline activity check failed: %s", e)
+    except Exception as e:  # noqa: BLE001 - said; the 2 h backstop is then off
+        _said(
+            "nat_too_old_check_failed",
+            e,
+            "the 2 h NAT-age guardrail cannot run: check this "
+            "Lambda's ec2:DescribeNatGateways (a forgotten NAT keeps billing)",
+        )
     return False
 
 
@@ -241,12 +260,32 @@ def _networking_already_down():
             ]
         )
         return len(resp.get("NatGateways", [])) == 0
-    except Exception:
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said; "cannot tell" is treated as down (no action)
+        _said(
+            "nat_state_unreadable",
+            e,
+            "cannot tell whether the NAT is up, so no cleanup "
+            "was done: check this Lambda's ec2:DescribeNatGateways",
+        )
         return True
 
 
+def _said(event: str, e: Exception, note: str) -> None:
+    """A swallowed error of this cron Lambda, counted (first, then every 6th = hourly)."""
+    observe_warn_counted(
+        "openserp_manager",
+        event,
+        key=(type(e).__name__,),
+        every=6,
+        error=type(e).__name__,
+        note=note,
+    )
+
+
 def _teardown(ecs, cluster, service, region):
-    """Scale the OpenSERP support service to 0. Does NOT touch NAT/endpoints.
+    """Scale the OpenSERP support service to 0; True when it was. Does NOT touch NAT/endpoints.
 
     NAT/endpoint teardown is owned EXCLUSIVELY by the nat_teardown cron Lambda (the sole
     decider, demand-gated via nat_manager._nat_demand_present). This manager used to also
@@ -258,5 +297,16 @@ def _teardown(ecs, cluster, service, region):
         logger.info(
             "Scaled OpenSERP service to 0 (NAT teardown owned by nat_teardown cron)"
         )
-    except Exception as e:
-        logger.warning("Failed to scale service: %s", e)
+        return True
+    except Exception as e:  # noqa: BLE001 - said: OpenSERP keeps billing
+        observe_error_daily(
+            get_dynamo_table(),
+            "openserp_manager",
+            "scale_down_failed",
+            service=service,
+            error=type(e).__name__,
+            note="the idle OpenSERP service was NOT scaled to 0 and keeps billing (Fargate): "
+            "check this Lambda's ecs:UpdateService on the service, or run "
+            f"`aws ecs update-service --cluster {cluster} --service {service} --desired-count 0`",
+        )
+        return False

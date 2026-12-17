@@ -457,3 +457,47 @@ def test_the_grok_batch_demand_check_passes_its_status_filter(monkeypatch):
     assert kw["FilterExpression"].endswith("AND (#s IN (:pending, :ready))")
     assert kw["ExpressionAttributeNames"] == {"#s": "status"}
     assert t.scan.call_count == 2
+
+
+def _phase1_launch(monkeypatch, keys):
+    import lambda_handlers.trigger_handler as th
+
+    monkeypatch.setattr(
+        th.dynamo,
+        "get_item",
+        lambda **kw: {"Item": {"cache_key": "pending#content", "keys": keys}},
+    )
+    launched = []
+    monkeypatch.setattr(
+        th, "_run_task", lambda td, src, book_name="": launched.append(book_name)
+    )
+    assert th._reconcile_phase1("hourly") is True
+    return launched
+
+
+@pytest.mark.parametrize(
+    "keys,book",
+    [
+        (["contentrepository/_system/Patton/chapter1/a.md"], "Patton"),
+        (["contentrepository/user-x/Patton/chapter1/a.txt"], "Patton"),
+        (["contentrepository/Patton/chapter1/a.md"], "Patton"),
+        # two books (one under a source segment) -> the whole queue
+        (
+            [
+                "contentrepository/_system/A/chapter1/a.md",
+                "contentrepository/user-x/B/chapter1/a.md",
+            ],
+            "",
+        ),
+        # one source segment is never the book
+        (
+            [
+                "contentrepository/_system/A/chapter1/a.md",
+                "contentrepository/_system/A/chapter2/b.md",
+            ],
+            "A",
+        ),
+    ],
+)
+def test_reconcile_phase1_names_the_book_by_the_slug_rule(monkeypatch, keys, book):
+    assert _phase1_launch(monkeypatch, keys) == [book]
