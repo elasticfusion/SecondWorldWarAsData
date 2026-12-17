@@ -12,6 +12,7 @@ RESULT = {
     "wikipedia_url": "https://en.wikipedia.org/wiki/Panther",
     "image": "",
     "license": "unknown",
+    "revision_id": 1234,  # a kept result without one is stale (test_wikipedia_revisions)
 }
 
 

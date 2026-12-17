@@ -14,11 +14,12 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
-from src.utils.wikimedia_client import COMMONS_API, WIKIPEDIA_API
+from src.utils.wikimedia_client import COMMONS_API, WIKIPEDIA_API, wiki_page_url
 from src.utils.wikimedia_client import HEADERS as WIKI_HEADERS
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,9 @@ logger = logging.getLogger(__name__)
 _WIKI_API = WIKIPEDIA_API  # the one constant lives in wikimedia_client
 _PAGE_PARAMS = {
     "action": "query",
-    "prop": "extracts|pageimages|pageprops",
+    # info+revisions: the revision the extract was read from (CC BY-SA attribution cites it)
+    "prop": "extracts|pageimages|pageprops|info|revisions",  # info: lastrevid
+    "rvprop": "ids|timestamp",
     "ppprop": "disambiguation",  # only that property: a disambiguation page carries it (any value)
     "exintro": "True",
     "explaintext": "True",
@@ -59,7 +62,28 @@ def _cached_article(subject: str, title: str) -> Optional[dict]:
         out = json.loads(cached)
     except ValueError:
         return None  # unreadable entry: fetch again
-    return out if isinstance(out, dict) else None
+    if not isinstance(out, dict) or lacks_revision(out):
+        return (
+            None  # no revision id (kept before they were recorded): fetched again, once
+        )
+    return out
+
+
+#: set on a result whose answer carried no revision id (its value: the day it was read), so an
+#: article the API never gives a revision for is fetched again at most once a day, not on every lookup
+REVISION_UNAVAILABLE = "revision_unavailable"
+
+
+def lacks_revision(result: dict) -> bool:
+    """True for a kept Wikipedia result without the revision id its extract was read from (stored
+    before revisions were recorded): stale, fetched again ONCE (the fresh result carries it). A
+    result marked ``revision_unavailable`` today (the API gave none) is not stale until tomorrow.
+    """
+    if result.get("revision_id"):
+        return False
+    from src.utils.clock import utc_today_iso
+
+    return result.get(REVISION_UNAVAILABLE) != utc_today_iso()
 
 
 def _remember_article(subject: str, title: str, result: dict) -> None:
@@ -174,7 +198,7 @@ def lookup_wikipedia_page(
 
 
 def page_result(
-    page_data: dict, title: str, fetch_license: Callable[[str], Optional[str]]
+    page_data: dict, title: str, fetch_license: Callable[[str], Any]
 ) -> dict:
     """The result dict for an accepted page: extract, article URL, image URL and its Commons licence.
 
@@ -190,11 +214,11 @@ def page_result(
 
     image_pending = False
     img_url = page_data.get("original", {}).get("source", "")
-    license_info = None
+    image_info = None
     if img_url:
         clean_url = img_url.split("?", 1)[0].split("#", 1)[0]
-        license_info = fetch_license(clean_url.rsplit("/", 1)[-1])
-        if not license_info:
+        image_info = as_image_info(fetch_license(clean_url.rsplit("/", 1)[-1]))
+        if not image_info:
             # Commons could not answer: the licence is UNRESOLVED, which is not the answer
             # "unknown" and must not be recorded as one. Keep the article (extract + URL) but omit
             # the image (no URL, no licence); IMAGE_PENDING keeps the article out of the cache so a
@@ -210,17 +234,131 @@ def page_result(
                 "the article is kept without it (not cached; the image is retried on the next "
                 "lookup). If it repeats, check Commons availability or the file",
             )
-    resolved = _wiki_url(page_data.get("title", title))
+    image_info = image_info or {}
+    page_title = page_data.get("title", title)
     out = {
         "extract": page_data.get("extract", ""),
-        "wikipedia_url": resolved,
+        "wikipedia_url": _wiki_url(page_title),
         "image": img_url,
-        "license": license_info or "unknown",  # "unknown" only without an image
+        "license": image_info.get("license")
+        or "unknown",  # "unknown" only without an image
         "retrieved": utc_today_iso(),
+        **_revision_fields(page_data, page_title),
+        **{f"image_{k}": v for k, v in image_info.items() if k != "license" and v},
     }
     if image_pending:
         out[IMAGE_PENDING] = True
     return out
+
+
+def _revision_fields(page_data: dict, title: str) -> dict:
+    """``revision_id`` / ``revision_timestamp`` / ``permalink`` of the revision the extract was read
+    from (``prop=info|revisions``: the newest revision is the one the extract text is of). Empty
+    except for the ``revision_unavailable`` marker when the answer carries no revision id (the
+    caller records that loudly, nothing is invented). A ``revisions`` entry that is not an object
+    is ignored; a timestamp that is not ISO-8601 is dropped.
+    """
+    from src.utils.clock import utc_today_iso
+
+    revisions = page_data.get("revisions")
+    first = revisions[0] if isinstance(revisions, list) and revisions else None
+    newest = first if isinstance(first, dict) else {}
+    revision = newest.get("revid") or page_data.get("lastrevid")
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision <= 0:
+        return {REVISION_UNAVAILABLE: utc_today_iso()}
+    out: Dict[str, Any] = {
+        "revision_id": revision,
+        "permalink": wiki_page_url(title, revision),
+    }
+    if _is_iso_timestamp(newest.get("timestamp")):
+        out["revision_timestamp"] = newest["timestamp"]
+    return out
+
+
+def _is_iso_timestamp(value: Any) -> bool:
+    """True for an ISO-8601 date-time string (MediaWiki's ``2024-05-01T12:00:00Z``)."""
+    from datetime import datetime
+
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def as_image_info(fetched: Any) -> Optional[dict]:
+    """The Commons answer as a dict: a dict stays, a bare licence string (older ``fetch_license``
+    callables) becomes ``{"license": ...}``, anything else (None: unresolved) is None.
+    """
+    if isinstance(fetched, dict):
+        return fetched if fetched.get("license") else None
+    if isinstance(fetched, str) and fetched:
+        return {"license": fetched}
+    return None
+
+
+#: the record fields of the revision an article's text was read from
+REVISION_FIELDS = (
+    "wikipedia_revision_id",
+    "wikipedia_revision_timestamp",
+    "wikipedia_permalink",
+)
+#: stamped when a refresh could not resolve a revision (so the record is not refetched every pass)
+REVISION_UNRESOLVED_FIELD = "wikipedia_revision_unresolved_at"
+
+
+def needs_revision(rec: dict) -> bool:
+    """True for a record that holds a Wikipedia article stored without the revision id (before
+    revisions were recorded) and whose refresh was not already tried: its article is fetched again
+    on the next enrichment pass, this record only (no mass re-fetch)."""
+    external = rec.get("external_data")
+    article = rec.get("wikipedia_url") or (
+        external.get("wikipedia_url") if isinstance(external, dict) else None
+    )
+    return bool(
+        article
+        and not rec.get("wikipedia_revision_id")
+        and not rec.get(REVISION_UNRESOLVED_FIELD)
+    )
+
+
+def apply_revision(rec: dict, result: Optional[dict], reason: str = "") -> None:
+    """Record on ``rec`` the revision ``result``'s extract was read from. Without one a record that
+    still lacks it is stamped ``wikipedia_revision_unresolved_at`` (not refetched every pass) and
+    the gap is alerted with ``reason`` (what actually happened: the answer carried no revision id,
+    the stored article could not be re-read, ...).
+    """
+    from src.utils.clock import utc_today_iso
+
+    if result and result.get("revision_id"):
+        rec["wikipedia_revision_id"] = result["revision_id"]
+        rec["wikipedia_permalink"] = result.get("permalink")
+        if result.get("revision_timestamp"):
+            rec["wikipedia_revision_timestamp"] = result["revision_timestamp"]
+        rec.pop(REVISION_UNRESOLVED_FIELD, None)
+        return
+    if rec.get("wikipedia_revision_id") or not (result or needs_revision(rec)):
+        return
+    from src.utils.observe import observe_warn_counted
+
+    rec[REVISION_UNRESOLVED_FIELD] = utc_today_iso()
+    why = reason or (
+        "the Wikipedia answer carried no revision id"
+        if result
+        else "no Wikipedia result for the record"
+    )
+    observe_warn_counted(
+        "wikipedia",
+        "revision_unresolved",
+        key=("apply_revision", why[:60]),
+        reason=why[:200],
+        note=f"a Wikipedia article is stored without the revision id its text came from ({why}), "
+        "so CC BY-SA attribution cannot name the revision; the record is stamped and not "
+        "refetched. Check the article on the record (wikipedia_url) and clear "
+        f"{REVISION_UNRESOLVED_FIELD} to retry",
+    )
 
 
 def record_article_searched(result: dict) -> bool:
@@ -256,12 +394,29 @@ def record_article_searched(result: dict) -> bool:
     return False
 
 
+#: the Commons credit kept on an image entry: author (Artist), credit (Credit line), the licence's
+#: URL and the file's description page
+_IMAGE_CREDIT_FIELDS = ("author", "credit", "license_url", "file_page_url")
+
+
 def add_wikipedia_image(rec: dict, result: dict) -> None:
     """Put the article's image first in ``rec['images']``, once: a re-run (retry) whose image URL is
     already listed adds no second copy."""
     image = result.get("image")
-    known = {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
-    if image and image not in known:
+    credit = _image_credit(result)
+    existing = next(
+        (
+            i
+            for i in rec.get("images") or []
+            if isinstance(i, dict) and i.get("url") == image
+        ),
+        None,
+    )
+    if existing is not None:
+        # a refresh of an earlier entry: fill the credit it lacks, change nothing it already has
+        for field, value in credit.items():
+            existing.setdefault(field, value)
+    elif image:
         entry = {
             "url": image,
             "license": result.get("license", "unknown"),
@@ -270,10 +425,127 @@ def add_wikipedia_image(rec: dict, result: dict) -> None:
             # provenance: the article the image is on, and when it was retrieved (a result kept
             # from before these were recorded has no date: omitted, never invented)
             "source_page_url": result.get("wikipedia_url"),
+            **credit,
         }
         if result.get("retrieved"):
             entry["candidate_added_at"] = result["retrieved"]
         rec.setdefault("images", []).insert(0, entry)
+
+
+def credit_fields(info: Optional[dict]) -> dict:
+    """The credit fields of a Commons answer (:func:`fetch_commons_info`), named as on an
+    ``images[]`` entry: what it carries, nothing invented."""
+    info = info or {}
+    return {f: info[f] for f in _IMAGE_CREDIT_FIELDS if info.get(f)}
+
+
+def _image_credit(result: dict) -> dict:
+    """The Commons credit fields ``result`` carries (``image_<field>``), named as on an
+    ``images[]`` entry."""
+    return credit_fields({f: result.get(f"image_{f}") for f in _IMAGE_CREDIT_FIELDS})
+
+
+def already_checked(data: dict) -> bool:
+    """A record that holds a Wikipedia article or was checked (hit or miss), revision or not."""
+    return bool(data.get("wikipedia_url") or data.get("wikipedia_checked_at"))
+
+
+def _already_done(data: dict) -> bool:
+    """A record already enriched or checked, unless its article lacks the revision id (refreshed)."""
+    return already_checked(data) and not needs_revision(data)
+
+
+def stored_article_url(rec: dict) -> str:
+    """The Wikipedia article URL a record holds (top level, or ``external_data`` for equipment)."""
+    external = rec.get("external_data")
+    return str(
+        rec.get("wikipedia_url")
+        or (external.get("wikipedia_url") if isinstance(external, dict) else "")
+        or ""
+    )
+
+
+def _article_title(url: str) -> Tuple[Optional[str], str]:
+    """``(title, "")`` of an English-Wikipedia article URL (``/wiki/<title>`` or
+    ``/w/index.php?title=<title>``), else ``(None, why it cannot be read)``. Underscores are
+    spaces and the first letter is upper-case, so a spelling variant of one title compares equal.
+    """
+    from urllib.parse import parse_qs, unquote, urlsplit
+
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or host != "en.wikipedia.org":
+        return (
+            None,
+            f"the stored URL is not an https en.wikipedia.org article ({host!r})",
+        )
+    raw = ""
+    if parts.path.startswith("/wiki/"):
+        raw = unquote(parts.path[len("/wiki/") :])
+    elif parts.path == "/w/index.php":
+        raw = (parse_qs(parts.query).get("title") or [""])[0]
+    title = " ".join(raw.replace("_", " ").split())
+    if not title:
+        return None, "the stored URL names no article title"
+    return title[0].upper() + title[1:], ""
+
+
+def _refresh_stored_article(
+    rec: dict, lookup: Callable[[str], Any]
+) -> Tuple[Any, Optional[dict], str]:
+    """Re-read the article a record ALREADY holds, never a name search (which could pick another
+    article than the one chosen in Phase 2). ``(status, result, reason)``: ``result`` is the page
+    only when its canonical (redirect-resolved) URL equals the stored one; else ``reason`` says why
+    the stored article was not re-read. ``status`` is the TRANSIENT sentinel when the lookup could
+    not answer (nothing is stamped; tried again next run), else None.
+    """
+    from src.utils.search_cache import TRANSIENT
+
+    stored = stored_article_url(rec)
+    title, why = _article_title(stored)
+    prefix = "stored article could not be re-read: "
+    if title is None:
+        return None, None, prefix + why
+    found = lookup(title)
+    if found is TRANSIENT:
+        return TRANSIENT, None, ""
+    if not isinstance(found, dict):
+        return (
+            None,
+            None,
+            prefix
+            + (
+                f"Wikipedia returned no accepted page for {title[:80]!r} (the page is missing, a "
+                "disambiguation page, or no longer passes the entity rules)"
+            ),
+        )
+    if _article_title(str(found.get("wikipedia_url") or ""))[0] != title:
+        return (
+            None,
+            None,
+            prefix
+            + (
+                f"{title[:80]!r} now resolves to a different article ({found.get('wikipedia_url')})"
+            ),
+        )
+    return None, found, ""
+
+
+def _apply_refresh(rec: dict, result: Optional[dict], reason: str) -> dict:
+    """Fold a refresh of the STORED article into ``rec``: the extract and revision it was read
+    from, and the credit of an image already listed. Nothing else changes (no new image, no
+    vetting): the article and its image were chosen and checked when the record was enriched.
+    """
+    if result:
+        rec["wikipedia_extract"] = result["extract"][:500]
+        if result.get("image") in listed_image_urls(rec):
+            add_wikipedia_image(rec, result)  # only fills the credit it lacks
+    apply_revision(rec, result, reason)
+    return rec
+
+
+def listed_image_urls(rec: dict) -> set:
+    return {i.get("url") for i in rec.get("images") or [] if isinstance(i, dict)}
 
 
 def enrich_file(
@@ -287,8 +559,13 @@ def enrich_file(
     apply: Callable[..., dict],
     label: str,
     prepare: Optional[Callable[[dict, dict], Any]] = None,
+    lookup: Optional[Callable[[str], Any]] = None,
 ) -> Tuple[bool, bool]:
     """Enrich one entity file. Returns ``(did_lookup, enriched)``.
+
+    A record that holds an article without its revision id is REFRESHED from that stored article
+    (``lookup(title)``, no name search: see :func:`_refresh_stored_article`) when ``lookup`` is
+    given; the article is never swapped.
 
     ``prepare(record, result)`` (optional, only for a found article) runs BEFORE the record's file
     lock is taken, for slow work (a download, a Grok call); its return is passed to ``apply`` as a
@@ -302,13 +579,12 @@ def enrich_file(
     from src.utils.wikimedia_client import lookup_was_transient
 
     data = load_record(f, scope)  # corrupt: alerted, the book is held
-    if data is None:
+    name = _name_to_enrich(data, name_field)
+    if data is None or not name:
         return False, False
-    if data.get("wikipedia_url") or data.get("wikipedia_checked_at"):
-        return False, False
-    name = data.get(name_field, "")
-    if not name or len(name) < 3:
-        return False, False
+
+    if lookup is not None and needs_revision(data):
+        return _refresh_file(f, scope, entity, data, lookup, name, label)
 
     result = search(name)
     if lookup_was_transient(namespace, name, result):
@@ -322,6 +598,33 @@ def enrich_file(
             return True, False  # queued: looked at again after the batch
         apply = functools.partial(_apply_prepared, apply, prepared)
     return _write_and_record(f, scope, entity, apply, result, name, label)
+
+
+def _name_to_enrich(data: Optional[dict], name_field: str) -> str:
+    """The entity's name when it passes the gates (a record that is not already enriched or
+    checked, with a name of 3+ characters), else ""."""
+    if data is None or _already_done(data):
+        return ""
+    name = data.get(name_field, "")
+    return name if name and len(name) >= 3 else ""
+
+
+def _refresh_file(
+    f: Path,
+    scope: str,
+    entity: str,
+    data: dict,
+    lookup: Callable[[str], Any],
+    name: str,
+    label: str,
+) -> Tuple[bool, bool]:
+    """Refresh the revision of the article ``data`` already holds (see
+    :func:`_refresh_stored_article`) and write it. A transient lookup writes nothing."""
+    status, result, reason = _refresh_stored_article(data, lookup)
+    if status is not None:
+        return True, False  # transient: not stamped, tried again next run
+    refresh = functools.partial(_apply_refresh, reason=reason)
+    return _write_and_record(f, scope, entity, refresh, result, name, label)
 
 
 def _apply_prepared(
@@ -414,7 +717,10 @@ def cached_variant_search(
     if cached == "NOT_FOUND":
         return None
     if cached:
-        return json.loads(cached)
+        kept = json.loads(cached)
+        if not (isinstance(kept, dict) and lacks_revision(kept)):
+            return kept
+        # kept without a revision id: looked up again (once; the new result is cached with it)
 
     result, transient = None, False
     for title in titles:
@@ -442,13 +748,158 @@ def cached_variant_search(
 
 
 def fetch_commons_license(filename: str) -> Optional[str]:
-    """Return the Wikimedia Commons ``LicenseShortName`` for ``File:<filename>``, ``"unknown"`` when
-    Commons answers but asserts no licence (or has no such file), or None when it could not answer.
+    """The Wikimedia Commons ``LicenseShortName`` for ``File:<filename>``: ``"unknown"`` when
+    Commons answers but asserts no licence (or has no such file), None when it could not answer
+    (see :func:`fetch_commons_info`, which also returns the credit)."""
+    info = fetch_commons_info(filename)
+    return info["license"] if info else None
+
+
+#: longest Artist / Credit kept (an attribution line, not a page)
+MAX_CREDIT_CHARS = 500
+
+
+def _plain(value: Any, limit: int = MAX_CREDIT_CHARS) -> str:
+    """A Commons extmetadata value as plain text (Artist / Credit are HTML, and an uploader writes
+    them): entities decoded FIRST (so an escaped tag is seen as a tag), tags removed by an HTML
+    parser, any leftover angle bracket removed, control and invisible characters scrubbed,
+    whitespace collapsed, at most ``limit`` characters.
+    """
+    import html
+
+    from src.utils.html_safety import html_to_text
+    from src.utils.text_controls import scrub
+
+    text = value.get("value") if isinstance(value, dict) else value
+    plain = scrub(html_to_text(html.unescape(str(text or ""))))
+    return " ".join(plain.replace("<", " ").replace(">", " ").split())[:limit]
+
+
+def commons_file_url(filename: str) -> str:
+    """The Commons description page of ``File:<filename>`` (the name percent-encoded)."""
+    from urllib.parse import quote
+
+    slug = quote(filename.replace(" ", "_"), safe="_-.,()")
+    return f"https://commons.wikimedia.org/wiki/File:{slug}"
+
+
+#: hosts a licence URL may be on besides Wikimedia: the Creative Commons licence deeds
+_LICENSE_HOSTS = ("creativecommons.org",)
+
+
+_HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+
+
+def _plain_url_chars(url: Any) -> bool:
+    """ASCII with no backslash, whitespace or control character. Browsers read "\\" as "/" and some
+    trim spaces inside a host, but urlsplit does not, so "https://evil.com\\.wikimedia.org/" would
+    look like a Wikimedia host to urlsplit: such a URL is refused before it is parsed.
+    """
+    return (
+        isinstance(url, str)
+        and url.isascii()
+        and not any(
+            c == "\\" or c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url
+        )
+    )
+
+
+def _https_parts_ok(parts: Any, host: str, port: Optional[int]) -> bool:
+    """https, no credentials, the default port, a plain DNS host name."""
+    return (
+        parts.scheme == "https"
+        and not parts.username
+        and not parts.password
+        and port in (None, 443)
+        and bool(_HOSTNAME.fullmatch(host))
+    )
+
+
+def _https_url_on(url: str, extra_hosts: Tuple[str, ...] = ()) -> Optional[str]:
+    """The canonical form of ``url`` when it is an https URL, without credentials, on a Wikimedia
+    host (or on one of ``extra_hosts``, or a subdomain), else None. The canonical form (lowercase
+    scheme and host) is what is stored, so the schema's ^https:// pattern never refuses a URL
+    accepted here."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    from src.utils.wikimedia_client import is_wikimedia_host
+
+    if not _plain_url_chars(url):
+        return None
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return None
+    on_host = is_wikimedia_host(host) or any(
+        host == h or host.endswith("." + h) for h in extra_hosts
+    )
+    if not (on_host and _https_parts_ok(parts, host, port)):
+        return None
+    return urlunsplit(("https", host, parts.path, parts.query, parts.fragment))
+
+
+def _safe_url(field: str, url: str, extra_hosts: Tuple[str, ...] = ()) -> str:
+    """:func:`_https_url_on`, or "" for a rejected URL (counted and alerted: Commons metadata is
+    written by uploaders, so a ``javascript:`` / ``data:`` / off-site URL is never stored).
+    """
+    if not url:
+        return ""
+    canonical = _https_url_on(url, extra_hosts)
+    if canonical:
+        return canonical
+    from src.utils.observe import observe_warn_counted
+
+    observe_warn_counted(
+        "wikipedia",
+        "commons_url_rejected",
+        key=(field,),
+        field=field,
+        url=url[:80],
+        note=f"a Commons {field} was not an https URL on a Wikimedia"
+        f"{' or Creative Commons' if extra_hosts else ''} host, so it was dropped (the image keeps "
+        "its other credit fields). If this repeats for many files, check the Commons response",
+    )
+    return ""
+
+
+def _info_from_imageinfo(filename: str, imageinfo: dict) -> dict:
+    """``{license, license_url, author, credit, file_page_url}`` from one Commons ``imageinfo``
+    entry. ``license`` is always set (``"unknown"`` when Commons asserts none); the other keys only
+    when Commons gives them (never invented); the description page falls back to the file's URL.
+    """
+    meta = imageinfo.get("extmetadata") or {}
+    info = {
+        "license": _plain(meta.get("LicenseShortName")) or "unknown",
+        "license_url": _safe_url(
+            "license_url", _plain(meta.get("LicenseUrl"), 300), _LICENSE_HOSTS
+        ),
+        "author": _plain(meta.get("Artist")),
+        "credit": _plain(meta.get("Credit")),
+        "file_page_url": _safe_url(
+            "file_page_url", str(imageinfo.get("descriptionurl") or "")
+        )
+        or commons_file_url(filename),
+    }
+    return {k: v for k, v in info.items() if v}
+
+
+def fetch_commons_info(filename: str) -> Optional[dict]:
+    """What Wikimedia Commons says of ``File:<filename>`` (``_info_from_imageinfo``), or None when
+    it could not answer.
 
     None means UNRESOLVED (outage / non-200 / error): the caller must not store or cache it as a
-    licence (:func:`page_result` omits the image). A lookup never breaks enrichment: any error
-    is observed and None is returned. Routed through src.utils.wikimedia_client (shared rate-limit policy; provenance-recorded).
+    licence (:func:`page_result` omits the image). Commons answering that it has no such file is a
+    genuine answer: ``{"license": "unknown", "file_page_url": ...}``. A lookup never breaks
+    enrichment: any error is observed and None is returned. Routed through
+    src.utils.wikimedia_client (shared rate-limit policy; provenance-recorded).
     """
+    from urllib.parse import unquote
+
+    name = unquote(
+        filename
+    )  # an image URL's basename is percent-encoded; the title is not
     try:
         from src.utils.wikimedia_client import TRANSIENT, wikimedia_get
 
@@ -458,9 +909,9 @@ def fetch_commons_license(filename: str) -> Optional[str]:
             params={
                 "action": "query",
                 "format": "json",
-                "titles": f"File:{filename}",
+                "titles": f"File:{name}",
                 "prop": "imageinfo",
-                "iiprop": "extmetadata",
+                "iiprop": "extmetadata|url",
             },
             headers=WIKI_HEADERS,
             timeout=10,
@@ -477,9 +928,9 @@ def fetch_commons_license(filename: str) -> Optional[str]:
             for page_data in pages.values():
                 ii = page_data.get("imageinfo", [])
                 if ii:
-                    meta = ii[0].get("extmetadata", {})
-                    return meta.get("LicenseShortName", {}).get("value", "unknown")
-            return "unknown"  # Commons answered: it has no such file (a genuine answer)
+                    return _info_from_imageinfo(name, ii[0])
+            # Commons answered: it has no such file (a genuine answer)
+            return {"license": "unknown", "file_page_url": commons_file_url(name)}
         _warn_license_unresolved(filename, f"http_{status}")
     except (
         Exception

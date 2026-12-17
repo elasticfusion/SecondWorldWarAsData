@@ -183,10 +183,12 @@ def _build_wiki_place_result(name: str, page_data: dict) -> dict:
     """
     page_title = page_data.get("title", name)
     img_url = page_data.get("original", {}).get("source", "")
-    license_info = None
+    from src.enrichment._wikipedia_common import as_image_info, credit_fields
+
+    commons = None
     if img_url:
         filename = img_url.rsplit("/", 1)[-1]
-        license_info = _fetch_image_license(filename)
+        commons = as_image_info(_fetch_image_license(filename))
     resolved_url = f"https://en.wikipedia.org/wiki/{page_title.replace(' ', '_')}"
     # T2-A: the Wikidata QID comes back in pageprops (piggybacked on this same fetch — no new
     # request). Turn it into a canonical wikidata URL for the sameAs cross-walk. Confident-only.
@@ -209,7 +211,8 @@ def _build_wiki_place_result(name: str, page_data: dict) -> dict:
         "wikipedia_url": resolved_url,
         "wikidata_url": wikidata_url,
         "image": img_url,
-        "license": license_info or "unknown",
+        "license": (commons or {}).get("license") or "unknown",
+        "image_credit": credit_fields(commons),
         # Structured hierarchy parsed from the SAME fetch (categories) — this is
         # what Phase 3 used to make a second Wikipedia call for.
         "hierarchy": _parse_wiki_page(page_data),
@@ -284,11 +287,12 @@ def _fetch_place_wikipedia_full(name: str) -> Optional[dict]:
     return None
 
 
-def _fetch_image_license(filename: str) -> Optional[str]:
-    """Fetch license from Wikimedia Commons (shared implementation)."""
-    from src.enrichment._wikipedia_common import fetch_commons_license
+def _fetch_image_license(filename: str) -> Any:
+    """Fetch the licence and credit from Wikimedia Commons (shared implementation:
+    ``fetch_commons_info``; read through ``as_image_info``)."""
+    from src.enrichment._wikipedia_common import fetch_commons_info
 
-    return fetch_commons_license(filename)
+    return fetch_commons_info(filename)
 
 
 def enrich_place_from_grokipedia(place: dict) -> bool:
@@ -384,6 +388,7 @@ def _apply_place_wikipedia(place: dict, wiki_data: dict) -> None:
                 "url": wiki_data["image"],
                 "license": wiki_data.get("license", "unknown"),
                 "source": "wikipedia",
+                **(wiki_data.get("image_credit") or {}),
             },
         )
     # Structured hierarchy came from the SAME fetch (categories) — apply it here so Phase 3
