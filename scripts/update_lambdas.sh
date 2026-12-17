@@ -25,10 +25,12 @@ pip install -r requirements-lambda.txt -t lambda_package/ -q \
   --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 \
   --only-binary=:all: --upgrade
 # prompts/: the OCR merge Lambda renders prompts (book_metadata) - load_prompt reads them locally
+# archive/ (retired code, archive/README.md) is deliberately not packaged
 cp -r src/ lambda_handlers/ prompts/ config.yaml lambda_package/
 # The dedup detectors live in src/dedup/ (copied above). The metrics API's handler is a script.
 mkdir -p lambda_package/scripts
 cp scripts/__init__.py scripts/view_metrics.py lambda_package/scripts/
+rm -rf lambda_package/scripts/archive  # defensive: retired scripts never ship
 # Every packaged Lambda's handler module must be in the package (a missing one fails every call
 # with Runtime.ImportModuleError): hard stop before anything is uploaded.
 python3 scripts/lambda_targets.py check-handlers --env "$ENV" --region "$REGION" \

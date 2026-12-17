@@ -516,7 +516,7 @@ book in the api-cache table (`src/utils/openserp_drain.py`: filling -> draining 
 - Resumed run: the OpenSERP steps find the planned searches in the cache, Grok judges the results in the batched
   rounds, and the run's clean end closes the fill (`phase3_enqueue_openserp.close`). A drained fill serves the
   resumed run and its batch rounds for up to 3 days; a later run fills again with only what the cache lacks.
-- `lambda_handlers/phase2_handler.py` (S3-event per-entity enrichment) is not referenced by any
+- `archive/lambda_handlers/phase2_handler.py` (S3-event per-entity enrichment) is not referenced by any
   template or script; `phase3_handler.py` was deleted (task 1.2f, 2026-11-20).
 
 ---

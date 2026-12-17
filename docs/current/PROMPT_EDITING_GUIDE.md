@@ -30,8 +30,6 @@ LLM prompts are externalized to YAML files. A few Phase 3 helpers still keep sho
 | `language_detect.yaml`, `translation.yaml` | Phase 0: language detection and translation to English |
 | `weather_batch.yaml` | Weather extraction (batched; the live weather prompt) |
 | `source_section.yaml` | Operation/section anchor per event |
-| `date_summary.yaml` | Summary of what a date is about, from its mentions |
-| `chart_vision.yaml` | Read the commands/units a chart image depicts |
 | `casualties.yaml` | Personnel casualty data |
 | `logistics.yaml` | Supply chain issues |
 | `supplemental.yaml` | Bibliography/citation extraction |
@@ -53,7 +51,6 @@ LLM prompts are externalized to YAML files. A few Phase 3 helpers still keep sho
 | `bibliography_verify.yaml` | Search result relevance (YES/NO) |
 | `nara_identify.yaml` | NARA Record Group identification |
 | `nara_verify.yaml` | NARA catalog match verification |
-| `people_consolidation.yaml` | Duplicate person detection |
 
 ### Search Query Templates
 

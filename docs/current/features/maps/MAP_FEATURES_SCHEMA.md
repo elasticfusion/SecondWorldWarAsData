@@ -306,7 +306,7 @@ movement) with the unit-expander + seam-merge. Tier-3 (survey geometry) stays ou
 
 ---
 
-## Reverse registration — map as a backdrop (`src/extraction/map_registration.py`)
+## Reverse registration — map as a backdrop (`archive/src/extraction/map_registration.py`)
 
 The complement to forward extraction: a map advertises a coverage **extent** =
 `covered_places` (resolved PlaceIDs) × `date_range` (from the dated legend). Any narrative
@@ -327,7 +327,7 @@ correctly produce no link. BUT running it against the current `output/` corpus y
 real registrations**: the ingested narrative (e.g. casualties around Le Mans / 9 Aug) is
 from a different sector than Map III's Ardennes extent — there is simply no entity at those
 places+dates yet. The pass will light up once Bulge-sector narrative is ingested. Validated
-by 5 deterministic tests in `tests/test_map_registration.py`.
+by 5 deterministic tests in `archive/tests/test_map_registration.py`.
 
 ---
 

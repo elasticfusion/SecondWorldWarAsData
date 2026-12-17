@@ -76,6 +76,7 @@ build_scan_push() {
 # config/equipment_aliases_learned.yaml, is excluded from the image by .dockerignore. The other images
 # (chandra, paddle, video, clamav) declare no ARG GIT_SHA: docker warns the arg is unused and they
 # carry no version.
+# archive/ (retired code, archive/README.md) is deliberately absent: it ships in no image or Lambda zip.
 DEPLOY_PATHS=(src scripts prompts search_queries config data ecs_modules lambda_handlers
               cloudformation ':(glob)*.py' ':(glob)requirements*.txt' ':(glob)Dockerfile*')
 DEPLOY_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -426,10 +427,10 @@ REQUIRED = ['events', 'people', 'places', 'dates',
             'equipment_vision', 'equipment_urls', 'equipment_enrichment',
             'weather_batch', 'casualties', 'logistics',
             'supplemental', 'people_groups', 'biography',
-            'people_consolidation', 'map_search', 'map_vision', 'license_check',
+            'map_search', 'map_vision', 'license_check',
             'isbn_lookup', 'author_death_date', 'publication_search',
             'bibliography_verify', 'bibliography_alt_title', 'nara_identify',
-            'nara_verify', 'date_summary', 'equipment_disambiguation',
+            'nara_verify', 'equipment_disambiguation',
             'language_detect', 'source_section', 'translation', 'book_metadata']
 errors = []
 for name in REQUIRED:

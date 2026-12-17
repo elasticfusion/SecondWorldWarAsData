@@ -191,7 +191,7 @@ intra-day ordering and "after 0500" queries work on the interval itself.
 
 A date can accumulate 1–1000+ `event_mentions`. Each record therefore also carries a
 **1–2 sentence significance summary** so a reader/RAG result gets the gist without reading
-every mention (`src/extraction/date_summary.py`, a separate pass `summarize_dates`). **Not wired:** no pipeline code calls `summarize_dates` (only tests do), so current records do not get these fields until it is scheduled.
+every mention (`archive/src/extraction/date_summary.py`, a separate pass `summarize_dates`). **Not wired:** no pipeline code calls `summarize_dates` (only tests do), so current records do not get these fields until it is scheduled.
 
 | Field | Meaning |
 |---|---|

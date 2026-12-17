@@ -26,30 +26,11 @@ def set_env():
         yield
 
 
-class TestDedupGateHandler:
-    def test_blocks_when_review_incomplete(self):
-        with patch.dict(os.environ, {"S3_BUCKET": ""}):
-            from lambda_handlers.dedup_gate_handler import handler
-
-            result = handler({"Records": []}, None)
-            assert result["action"] == "blocked"
-
-
 class TestSmallHandlers:
     """Verify all handlers are importable and callable."""
 
     def test_openserp_manager(self):
         from lambda_handlers.openserp_manager import handler
-
-        assert callable(handler)
-
-    def test_phase1_handler(self):
-        from lambda_handlers.phase1_handler import handler
-
-        assert callable(handler)
-
-    def test_phase2_handler(self):
-        from lambda_handlers.phase2_handler import handler
 
         assert callable(handler)
 

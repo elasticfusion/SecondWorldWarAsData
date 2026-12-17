@@ -10,6 +10,9 @@ htmlcov
 openserp
 docs
 tests
+# retired code (archive/README.md): never shipped in any image
+archive
+scripts/archive
 contentrepository
 output
 cache

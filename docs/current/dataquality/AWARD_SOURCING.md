@@ -53,7 +53,7 @@ environment's requests:
   indicates that country (`award_source_nationality`, `awarding_power`). It is no longer USA-only. Gap-fill only
   (never overwrites an existing citation). Verification-not-fabrication: a citation
   is attached only when `verified` and the award matches.
-- `src/enrichment/award_offline_source.py` — `OfflineAwardDataset` (not yet reachable from the
+- `archive/src/enrichment/award_offline_source.py` — `OfflineAwardDataset` (not yet reachable from the
   pipeline: the registry's `offline` adapter has no builder, and nothing else instantiates
   the class): a local JSON
   dataset `[{name, award, citation, source_name, source_url}]`, conservative name

@@ -7,7 +7,7 @@
 - **Image captioning — IMPLEMENTED** (`src/extraction/image_captioner.py`; enabled only when `images.vision_caption` is set).
 - **Video — BUILT** as its own track (`phase0_video.py`; see `INGESTION_PATHS.md`).
 - **Figures of an OCR'd PDF book — BUILT** (Phase 1, `src/ingestion/book_figures.py` + `pdf_figures.py`; not part of this design, which concerns standalone map/photo corpora).
-- **Map branch (standalone map corpora such as SHAEF OB) — proposed; not re-verified in detail on 2026-11-16** (the map pipeline in `src/extraction/maps.py` and `docs/current/design/maps-*.md` is a separate, later line of work). Assessment + probes done on the SHAEF OB map corpus; the
+- **Map branch (standalone map corpora such as SHAEF OB) — proposed; not re-verified in detail on 2026-11-16** (the map pipeline in `archive/src/extraction/maps.py` and `docs/current/design/maps-*.md` is a separate, later line of work). Assessment + probes done on the SHAEF OB map corpus; the
   map georeferencing/dating pipeline is not built yet. This note records the recommended
   handling for that remaining branch.
 

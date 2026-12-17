@@ -129,14 +129,11 @@ def test_non_http_url_dropped(tmp_path):
     assert "https://x/#fn2" in source_urls  # http(s) kept as provenance
 
 
-def test_materialize_local_mode_noop(tmp_path, monkeypatch):
+def test_materialize_local_mode_noop(tmp_path):
     """In local-file mode (no entity store) materialize is a no-op — records are
     already on disk; returns 0 without error."""
     import src.extraction.bibliography as bib
 
-    monkeypatch.setattr(
-        "src.utils.entity_store.get_entity_store", lambda: None, raising=False
-    )
     assert bib.materialize_bibliography_to_local(tmp_path / "out") == 0
 
 

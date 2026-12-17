@@ -1,4 +1,4 @@
-"""Phase-1 recommended fixes (P1-B/P1-C/Roman/observability) — one test per fix.
+"""Phase-1 recommended fixes (P1-C/Roman/observability) — one test per fix.
 
 Each fix below gets a caplog/behavior test (hard requirement). P1-A (ReDoS) is
 covered separately by tests/test_parser_redos.py and is NOT re-tested here.
@@ -7,70 +7,9 @@ covered separately by tests/test_parser_redos.py and is NOT re-tested here.
 import logging
 import os
 from unittest import mock
-from unittest.mock import Mock
 
 os.environ.setdefault("S3_BUCKET", "test-bucket")
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
-
-
-# ---------------------------------------------------------------------------
-# P1-B: Lambda path-traversal containment + book_name validation
-# ---------------------------------------------------------------------------
-def test_p1b_path_traversal_key_is_contained(tmp_path, caplog):
-    """A '..'-containing S3 key must never write outside tmpdir; it is skipped + logged."""
-    import lambda_handlers.phase1_handler as H
-
-    # Sentinel outside the tmp sandbox that must NOT be created.
-    outside = tmp_path / "escape_target.txt"
-    sandbox = tmp_path / "sandbox"
-    sandbox.mkdir()
-
-    storage = Mock()
-    # A full key that escapes the sandbox via '..'.
-    evil_key = "../escape_target.txt"
-    good_key = "contentrepository/Book/chapter1/chapter1-content.md"
-    storage.list_files.return_value = [evil_key, good_key]
-    storage.read_bytes.return_value = b"data"
-
-    with caplog.at_level(logging.WARNING, logger=H.__name__):
-        H._download_book(storage, "Book", sandbox)
-
-    assert "OBSERV phase1.path_traversal_blocked" in caplog.text
-    # The traversal target was never written.
-    assert not outside.exists()
-    # read_bytes was only called for the safe key (evil one skipped before read).
-    storage.read_bytes.assert_called_once_with(good_key)
-    # The safe file landed inside the sandbox.
-    assert (sandbox / good_key).exists()
-
-
-def test_p1b_bad_book_name_falls_back_and_logs(caplog):
-    """A book_name outside the safe charset -> safe fallback + loud OBSERV."""
-    import lambda_handlers.phase1_handler as H
-
-    with caplog.at_level(logging.WARNING, logger=H.__name__):
-        name = H._safe_book_name("content/../../etc/passwd/x")
-    assert name == "_unknown_book"
-    assert "OBSERV phase1.book_rejected" in caplog.text
-    assert "reason=invalid_charset" in caplog.text
-
-
-def test_p1b_short_key_guards_indexerror(caplog):
-    """A key with fewer than 2 segments must not raise IndexError."""
-    import lambda_handlers.phase1_handler as H
-
-    with caplog.at_level(logging.WARNING, logger=H.__name__):
-        name = H._safe_book_name("content")  # single segment
-    assert name == "_unknown_book"
-    assert "reason=too_few_segments" in caplog.text
-
-
-def test_p1b_valid_book_name_passes():
-    import lambda_handlers.phase1_handler as H
-
-    assert H._safe_book_name("content/Breakout and Pursuit/chapter1/x.md") == (
-        "Breakout and Pursuit"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -296,26 +235,6 @@ def test_a_stats_failure_never_loses_a_valid_parse_and_is_said(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# OBSERV (4): Lambda path emits phase1.parsed / phase1.skipped + 'no chapters'.
-# ---------------------------------------------------------------------------
-def test_lambda_run_parse_no_chapters_is_loud(tmp_path, caplog, monkeypatch):
-    import lambda_handlers.phase1_handler as H
-    import src.discovery as D
-
-    monkeypatch.setattr(D, "discover_content_structure", lambda root: {})
-    # phase1_handler imports discover_content_structure inside _run_parse via src.discovery
-    (tmp_path / "content").mkdir()
-    storage = Mock()
-    # OBSERV now routes through the observe() sink (src.utils.observe logger); capture at root.
-    with caplog.at_level(logging.WARNING):
-        H._run_parse(tmp_path, "MissingBook", storage)
-    assert (
-        "OBSERV phase1.skipped status=warn book=MissingBook reason=no_chapters"
-        in caplog.text
-    )
-
-
-# ---------------------------------------------------------------------------
 # OBSERV (5): source_section corrupt-record read is loud (duplicate-ULID risk).
 # ---------------------------------------------------------------------------
 def test_source_section_corrupt_record_read_is_loud(tmp_path, caplog):
@@ -367,60 +286,6 @@ def test_phase1_split_rollup_observed(tmp_path, caplog):
     assert "chunks_dropped=" in caplog.text
     # At least one chunk actually written to disk.
     assert list(book_output.glob("*-parsed.json"))
-
-
-# --- "did we get the legacy code?" — Lambda serializer convergence + roman reuse ---
-
-
-def test_lambda_doc_to_output_matches_cli_shape():
-    """Lambda _doc_to_output must delegate to the canonical phase1_parse._doc_to_dict so the
-    Lambda path emits is_quote/quote_attribution/table_hints (was a divergent copy that dropped
-    them — Phase-1 review P2-A drift)."""
-    import lambda_handlers.phase1_handler as H
-    import phase1_parse as P
-
-    class Para:
-        absolute_number = 3
-        text = "He said."
-        page_number = 12
-        section_id = ""
-        source_file = "c.md"
-        is_quote = True
-        quote_attribution = "Bradley"
-
-    class Marker:
-        page_number = 12
-        paragraph_number = 3
-        marker_type = "anchor"
-
-    class Doc:
-        book = "B"
-        chapter_number = 1
-        chapter_title = "t"
-        section_id = ""
-        author = ""
-        series = ""
-        license = ""
-        file_path = "c.md"
-        source_url = "https://ex.com/src"
-        paragraphs = [Para()]
-        images = []
-        maps = []
-        footnotes = []
-        page_markers = [Marker()]
-        table_hints = ["roster"]
-
-    doc = Doc()
-    out = H._doc_to_output(doc)
-    # delegation path (not the minimal fallback) -> carries quote provenance + table_hints
-    assert out == P._doc_to_dict(doc)
-    assert out["paragraphs"][0].get("is_quote") is True
-    assert out["paragraphs"][0].get("quote_attribution") == "Bradley"
-    assert out.get("table_hints") == ["roster"]
-    # page-marker provenance flows through the Lambda path too (same serializer).
-    assert out.get("page_markers") == [
-        {"page_number": 12, "paragraph_number": 3, "marker_type": "anchor"}
-    ]
 
 
 def test_roman_reuses_canonical_parser():

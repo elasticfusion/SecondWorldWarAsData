@@ -259,27 +259,3 @@ def test_release_failure_alerts_and_raises_for_redelivery(th, monkeypatch, caplo
         th._release_dedup_review_books()
     run.assert_not_called()
     assert "dedup.release_failed status=error" in caplog.text
-
-
-# --- the old whole-corpus relay is gone -----------------------------------------------------
-
-
-def test_gate_handler_no_longer_fans_out_the_release():
-    import lambda_handlers.dedup_gate_handler as g
-
-    assert not hasattr(g, "_trigger_phase3_for_all")
-    assert not hasattr(g, "_is_trusted_dedup_topic")
-
-
-def test_gate_handler_ignores_a_dedup_complete_message(monkeypatch):
-    import lambda_handlers.dedup_gate_handler as g
-
-    storage = mock.MagicMock()
-    storage.read_json.return_value = {"complete": False}
-    monkeypatch.setenv("S3_BUCKET", "b")
-    event = {"Records": [{"Sns": {"Message": json.dumps({"dedup_complete": True})}}]}
-    with (
-        mock.patch("src.utils.config.load_config", return_value={}),
-        mock.patch("src.utils.storage.S3Storage", return_value=storage),
-    ):
-        assert g.handler(event, None)["action"] == "blocked"

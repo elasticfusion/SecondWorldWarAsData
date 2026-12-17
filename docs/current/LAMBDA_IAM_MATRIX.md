@@ -31,7 +31,7 @@ and every `_notify` publish there). `*(region)` = Resource `*` with an `aws:Requ
 | dedup-ui | `lambda_handlers.dedup_ui_handler.handler` | DedupUIRole | no |
 | mdreview-ui | `lambda_handlers.mdreview_ui_handler.handler` | MdReviewUIRole | no |
 | urlreview-ui | `lambda_handlers.urlreview_ui_handler.handler` | UrlReviewUIRole | no |
-| dedup-gate | `lambda_handlers.dedup_gate_handler.handler` | DedupGateRole | no |
+| ~~dedup-gate~~ | archived 2026-12-16, removed from `compute.yaml` (see [archive/README.md](../../archive/README.md)) | - | - |
 | dedup-auth | inline `index.handler` | DedupAuthRole | no |
 | enumerate-pending | `lambda_handlers.dispatcher_handlers.enumerate_pending` | EnumeratePendingRole (dispatcher.yaml) | no |
 | clamp-pool | `lambda_handlers.dispatcher_handlers.clamp_pool` | ClampPoolRole (dispatcher.yaml) | no |
@@ -172,8 +172,7 @@ secret read was never used here). If a Grok-decided site scope is wanted in the 
 SECRETS_ID plus a role grant on grok-api-key; the owner's rule was that the UI must not read the Grok key.
 
 ### dedup-gate
-s3:GetObject B/dedup/review_status.json; ListBucket B; lambda:InvokeFunction `<env>-wwii-phase3-enrich` (**UNCERTAIN**:
-that name is an ECS task family, not a function; the invoke runs only when config `aws.enabled`).
+Archived 2026-12-16 (dead: no trigger; its target `PHASE3_FUNCTION_NAME` is an ECS task family, not a Lambda); see [archive/README.md](../../archive/README.md).
 
 ### dedup-auth (authorizer)
 Logs only (AWSLambdaBasicExecutionRole). `AUTH_TOKEN` is `{{resolve:secretsmanager:...dedup-auth}}`, resolved by
@@ -219,7 +218,7 @@ schema_upgrade, merged_delete_left, pending.json), `needs-review/` (incl. metada
 1. trigger: s3 Put on exactly `av_scan.STAGED_PREFIXES` (`output/`, `artifacts/`, `person_photos/`, `award_sources/`, `find-pages/`, `link-lists/`, `corpus-links/`): every prefix code stages binaries for (`ecs_entrypoint.s3_sync_up`/`_sync_changed` for output/ and artifacts/; `S3Storage.write_bytes` callers for the rest). `output/*` stays whole because s3_sync_up stages any binary under it. Pinned by `test_the_staged_prefixes_match_what_the_code_stages` and `test_the_trigger_role_can_promote_every_staged_prefix_and_no_other`.
 2. nat-manager: `ec2:CreateTags` limited by `ec2:CreateAction`; `DeleteNatGateway` (tag `Name=<env>-nat`) and `DeleteVpcEndpoints` (tag `ManagedBy=<env>-wwii-pipeline`) are tag-limited; `ReleaseAddress`, `CreateRoute`, `ReplaceRoute` stay `*(region)` (the EIP is created untagged, the route table is the VPC stack's).
 3. (resolved) batch-poller now has NOTIFICATION_TOPIC_ARN, so its `sns:Publish` is used.
-4. dedup-gate: invoke of `<env>-wwii-phase3-enrich`.
+4. (resolved) dedup-gate was archived 2026-12-16; its invoke grant went with it.
 5. dedup-ui: Get on all of `output/*` and `dedup/*` (reads many report/index files).
 6. ocr-merge: DynamoDB Get/Put/Update/DeleteItem on every cache key (Grok answer cache uses hash keys).
 7. trigger: `s3:GetObject` on `output/*` (head of event files) and DynamoDB on every key.
@@ -227,11 +226,11 @@ schema_upgrade, merged_delete_left, pending.json), `needs-review/` (incl. metada
 ## Findings outside the IAM change
 - Alerts (resolved 2026-12-02): every function now has `NOTIFICATION_TOPIC_ARN` = the `<env>-wwii-phase2-complete` ARN and an
   `sns:Publish` on exactly that ARN: batch-poller, dedup-ui, urlreview-ui, nat-teardown, openserp-manager, metrics,
-  mdreview-ui, dedup-gate (env and/or grant added), plus enumerate-pending and human-gate. Enumerate-pending's
+  mdreview-ui, (dedup-gate, since archived), plus enumerate-pending and human-gate. Enumerate-pending's
   `_notify_large_dispatch` was previously skipped silently. Pinned by `test_every_function_alerts_to_the_phase2_complete_topic`.
   Exceptions (no publish to phase2-complete): slack-formatter (subscribed to the topic, publishing back would loop; it
   publishes to the slack topic only), dedup-auth (authorizer: token check only, no observe_* calls), s3-notif-setup
   (inline CloudFormation custom resource, reports through cfnresponse).
-  Note: nat-teardown, openserp-manager, metrics, mdreview-ui, dedup-gate, human-gate and the dedup-auth path have no direct
+  Note: nat-teardown, openserp-manager, metrics, mdreview-ui, human-gate and the dedup-auth path have no direct
   `observe_*` call in their handler module today; the env and grant make a later alert work instead of failing silently.
-- `dedup-gate` is not wired to any event or API in the templates reviewed.
+- `dedup-gate` was not wired to any event or API; it was archived 2026-12-16.

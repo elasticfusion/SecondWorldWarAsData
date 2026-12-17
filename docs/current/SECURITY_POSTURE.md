@@ -27,8 +27,8 @@ Companion: `dataquality/AV_SCANNING_DESIGN.md` (malicious-document scanning),
   API sit behind API Gateway with a Lambda Basic-auth authorizer (`dedup-auth`; one shared
   credential in Secrets Manager `{env}-wwii-pipeline/dedup-auth`, resolved into the authorizer's
   `AUTH_TOKEN` env var at deploy). Unauthenticated requests get 401. These are operator tools,
-  not a third-party submission path. `dedup_gate_handler` only trusts `dedup_complete` messages
-  from the pipeline's own `dedup-complete` topic ARN.
+  not a third-party submission path. `dedup_gate_handler` (archived 2026-12-16, see `archive/README.md`) is no longer deployed; the
+  `dedup-complete` topic now goes only to `trigger`.
 - **Secrets** — Grok API key in Secrets Manager (`SECRETS_ID`), read at runtime;
   not baked into images. `config.yaml` (secrets) is git-ignored.
 - **Compute storage encryption at rest**

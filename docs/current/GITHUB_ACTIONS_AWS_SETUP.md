@@ -269,7 +269,7 @@ gh run watch
 - **No long-lived credentials** — uses OIDC federation, tokens are short-lived (1 hour)
 - **Branch-locked** — only `main` branch can assume the role (enforced by the `sub` condition)
 - **Least privilege** — role can only modify `dev-wwii-*` resources
-- **Lambda update list** — `deploy.yml` updates only `dedup-gate`, `dedup-ui`, `openserp-manager`, `nat-manager`, `metrics` and `batch-poller`; `scripts/update_lambdas.sh` updates the full set (trigger, ocr-merge, slack-formatter, mdreview-ui, urlreview-ui, s3-validation-backstop, idle-backstop-reaper, nat-teardown, ...). Extend the workflow list before enabling CI deploys
+- **Lambda update list** — `deploy.yml` updates only `dedup-ui`, `openserp-manager`, `nat-manager`, `metrics` and `batch-poller`; `scripts/update_lambdas.sh` updates the full set (trigger, ocr-merge, slack-formatter, mdreview-ui, urlreview-ui, s3-validation-backstop, idle-backstop-reaper, nat-teardown, ...). Extend the workflow list before enabling CI deploys
 - **Image scanning** — ECR scans on push, Trivy scans in the workflow before push
 - **To add staging/prod**: duplicate the `StringLike` condition for additional branches, or create separate roles per environment
 

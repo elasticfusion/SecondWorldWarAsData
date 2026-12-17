@@ -17,13 +17,6 @@ from src.utils.json_validator import (
     validate_directory,
     validate_json,
 )
-from src.utils.schema_evolution import (
-    detect_schema_version,
-    generate_migration_report,
-    migrate_file,
-    register_migration,
-    scan_versions,
-)
 from src.utils.schema_registry import get_registry
 
 # Valid ULIDs for testing
@@ -171,71 +164,6 @@ class TestValidationHooks:
 
         assert True in hook_results  # At least one valid
         assert False in hook_results  # At least one invalid
-
-
-class TestSchemaEvolution:
-    """Test schema evolution and migration."""
-
-    def test_detect_version_from_file(self, tmp_path):
-        """Test version detection from file."""
-        data = {"version": "1.0", "name": "test"}
-        filepath = tmp_path / "test.json"
-        filepath.write_text(json.dumps(data))
-
-        version = detect_schema_version(filepath)
-        assert version == "1.0"
-
-    def test_migration_workflow(self, tmp_path):
-        """Test complete migration workflow."""
-
-        # Register test migration
-        @register_migration("test_schema", "1.0", "1.1")
-        def migrate_test(data):
-            data = data.copy()
-            data["new_field"] = "added"
-            return data
-
-        # Create v1.0 file
-        data_v1 = {"version": "1.0", "name": "test"}
-        filepath = tmp_path / "test.json"
-        filepath.write_text(json.dumps(data_v1))
-
-        # Migrate
-        success = migrate_file(filepath, "test_schema", "1.1", backup=True)
-        assert success
-
-        # Verify migration
-        migrated = json.loads(filepath.read_text())
-        assert migrated["version"] == "1.1"
-        assert migrated["new_field"] == "added"
-
-        # Verify backup exists
-        backup = tmp_path / "test.1.0.bak"
-        assert backup.exists()
-
-    def test_scan_versions(self, tmp_path):
-        """Test version scanning."""
-        # Create files with different versions
-        for i, version in enumerate(["1.0", "1.0", "1.1", "1.1", "1.1"]):
-            data = {"version": version, "name": f"test_{i}"}
-            (tmp_path / f"file_{i}.json").write_text(json.dumps(data))
-
-        versions = scan_versions(tmp_path)
-
-        assert versions["1.0"] == 2
-        assert versions["1.1"] == 3
-
-    def test_migration_report(self, tmp_path):
-        """Test migration report generation."""
-        # Create test files
-        for i in range(3):
-            data = {"version": "1.0", "name": f"test_{i}"}
-            (tmp_path / f"file_{i}.json").write_text(json.dumps(data))
-
-        report = generate_migration_report(tmp_path, "test_schema")
-
-        assert "test_schema" in report
-        assert "1.0: 3 files" in report
 
 
 class TestAllSchemas:

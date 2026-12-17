@@ -110,7 +110,7 @@ excluded part.
 unit numbering/echelon logic locally — `src/dedup/find_duplicate_groups.py` still carries a legacy local
 `ROMAN_MAP`/`_extract_numbers` that should migrate here.
 
-## 9. Reverse map registration — `src/extraction/map_registration.py`
+## 9. Reverse map registration — `archive/src/extraction/map_registration.py`
 
 Links narrative entities ONTO a map as a backdrop: a map's extent (`covered_places` ×
 `date_range`) back-links any entity resolved to a `(PlaceID, DateID)` inside it, association

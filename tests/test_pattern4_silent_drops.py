@@ -88,15 +88,3 @@ def test_has_document_hybrid_keeps_citation():
     assert _has_document({"prose_content": "The corps advanced."}) is False
     # trivial verbatim fragment -> False (length floor)
     assert _has_document({"verbatim_reference": "ibid"}) is False
-
-
-# --- #7 people_consolidation save is atomic + returns bool ---------------------------------
-def test_save_consolidated_is_atomic_and_returns_true(tmp_path):
-    from src.extraction.people_consolidation import _save_consolidated_data
-
-    out = tmp_path / "people-consolidated.json"
-    ok = _save_consolidated_data(out, [{"PersonID": "01P", "name": "X"}])
-    assert ok is True
-    assert json.loads(out.read_text())["People"][0]["name"] == "X"
-    # no stale tempfile left behind
-    assert not list(tmp_path.glob("*.tmp"))

@@ -1,8 +1,8 @@
 # Design: Deterministic paragraph resolution (stop the LLM transcribing identifiers we own)
 
 **Status:** DESIGN + PROTOTYPE (2026-10-30). Owner-raised. Provenance is the #1 project goal.
-**Last Updated:** 2026-11-16 — **the resolver is NOT wired in.** `src/extraction/anchor_resolve.py`
-(`resolve_anchor_paragraphs`) and `tests/test_anchor_resolve.py` exist, but nothing in `src/` calls it,
+**Last Updated:** 2026-11-16 — **the resolver is NOT wired in.** `archive/src/extraction/anchor_resolve.py`
+(`resolve_anchor_paragraphs`) and `archive/tests/test_anchor_resolve.py` exist, but nothing in `src/` calls it,
 `prompts/events.yaml` still asks for `paragraph_numbers`, and no `anchor_quotes` field exists in the
 events contract. What the code does instead (all in `src/extraction/events.py`): out-of-range numbers
 are rejected and the call resubmitted (`_validate_paragraph_range` / `_cited_paragraph_numbers`);
@@ -114,6 +114,6 @@ For each anchor quote:
 
 ## Prototype
 
-`src/extraction/anchor_resolve.py` (+ `tests/test_anchor_resolve.py`): `resolve_anchor_paragraphs`
+`archive/src/extraction/anchor_resolve.py` (+ `archive/tests/test_anchor_resolve.py`): `resolve_anchor_paragraphs`
 implementing normalize + exact-index + fuzzy-fallback + unresolved reporting, independent of the
 events flow so it can be unit-tested and then wired into `_reconstruct_fulltext`.

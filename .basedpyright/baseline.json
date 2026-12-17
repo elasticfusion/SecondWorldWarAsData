@@ -10,16 +10,6 @@
                 }
             }
         ],
-        "./lambda_handlers/dedup_gate_handler.py": [
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 25,
-                    "endColumn": 34,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./lambda_handlers/dedup_ui_handler.py": [
             {
                 "code": "reportArgumentType",

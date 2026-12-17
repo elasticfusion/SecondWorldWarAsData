@@ -12,18 +12,17 @@ Method: see the module docstring of `scripts/lambda_api_audit.py`.
 | PriceRefreshFunction | PriceRefreshRole | 4 | none | 3 |
 | CreditCheckFunction | CreditCheckRole | 3 | none | 2 |
 | OpenSerpManagerFunction | OpenSerpManagerRole | 6 | none | 3 |
-| NatManagerFunction | NatManagerRole | 21 | none | 15 |
+| NatManagerFunction | NatManagerRole | 22 | none | 16 |
 | OpenSerpWorkerAutoscalerFunction | OpenSerpWorkerAutoscalerRole | 9 | none | 5 |
 | IdleBackstopReaperFunction | IdleBackstopReaperRole | 8 | none | 6 |
 | NatTeardownFunction | NatTeardownRole | 8 | none | 2 |
 | MetricsFunction | MetricsRole | 1 | none | 0 |
 | BatchPollerFunction | BatchPollerRole | 10 | none | 1 |
-| OcrMergeFunction | OcrMergeRole | 13 | none | 4 |
+| OcrMergeFunction | OcrMergeRole | 13 | none | 2 |
 | SlackFormatterFunction | SlackFormatterRole | 1 | none | 0 |
 | DedupUIFunction | DedupUIRole | 11 | none | 1 |
 | MdReviewUIFunction | MdReviewUIRole | 5 | none | 3 |
 | UrlReviewUIFunction | UrlReviewUIRole | 9 | none | 2 |
-| DedupGateFunction | DedupGateRole | 2 | none | 0 |
 | DedupAuthFunction | DedupAuthRole | 0 | none | 0 |
 | S3ValidationBackstopFunction | BackstopRole | 4 | none | 3 |
 | EnumeratePendingFunction | EnumeratePendingRole | 7 | none | 6 |
@@ -31,6 +30,7 @@ Method: see the module docstring of `scripts/lambda_api_audit.py`.
 | HumanGateFunction | HumanGateRole | 4 | none | 0 |
 | S3NotificationFunction | S3NotificationRole | 1 | none | 0 |
 | OcrSpotControllerFunction | OcrSpotControllerRole | 15 | none | 3 |
+| LauncherFunction | LauncherRole | 5 | none | 0 |
 
 ## Allowlisted: statically present, verified unreachable
 
@@ -47,12 +47,12 @@ Method: see the module docstring of `scripts/lambda_api_audit.py`.
 - **PriceRefreshFunction**: `ce:GetCostAndUsage`, `dynamodb:PutItem`, `pricing:GetProducts`
 - **CreditCheckFunction**: `dynamodb:PutItem`, `secretsmanager:GetSecretValue`
 - **OpenSerpManagerFunction**: `dynamodb:Scan`, `ecs:DescribeTasks`, `ecs:UpdateService`
-- **NatManagerFunction**: `dynamodb:GetItem`, `dynamodb:Scan`, `dynamodb:UpdateItem`, `ec2:AllocateAddress`, `ec2:CreateNatGateway`, `ec2:CreateRoute`, `ec2:CreateVpcEndpoint`, `ec2:DeleteNatGateway`, `ec2:DeleteVpcEndpoints`, `ec2:DescribeAddresses`, `ec2:DescribeNatGateways`, `ec2:DescribeRouteTables`, `ec2:DescribeVpcEndpoints`, `ec2:ReleaseAddress`, `ec2:ReplaceRoute`
+- **NatManagerFunction**: `dynamodb:GetItem`, `dynamodb:Scan`, `dynamodb:UpdateItem`, `ec2:AllocateAddress`, `ec2:CreateNatGateway`, `ec2:CreateRoute`, `ec2:CreateVpcEndpoint`, `ec2:DeleteNatGateway`, `ec2:DeleteVpcEndpoints`, `ec2:DescribeAddresses`, `ec2:DescribeNatGateways`, `ec2:DescribeRouteTables`, `ec2:DescribeVpcEndpoints`, `ec2:ModifyVpcEndpoint`, `ec2:ReleaseAddress`, `ec2:ReplaceRoute`
 - **OpenSerpWorkerAutoscalerFunction**: `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`, `sqs:GetQueueAttributes`, `sqs:GetQueueUrl`
 - **IdleBackstopReaperFunction**: `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:Scan`, `ec2:DescribeNatGateways`, `ecs:UpdateService`, `s3:ListBucket`
 - **NatTeardownFunction**: `dynamodb:Scan`, `ec2:DescribeNatGateways`
 - **BatchPollerFunction**: `dynamodb:GetItem`
-- **OcrMergeFunction**: `dynamodb:UpdateItem`, `s3:DeleteObject`, `s3:ListBucket`, `s3:PutObject`
+- **OcrMergeFunction**: `dynamodb:UpdateItem`, `s3:ListBucket`
 - **DedupUIFunction**: `dynamodb:UpdateItem`
 - **MdReviewUIFunction**: `s3:GetObject`, `s3:ListBucket`, `s3:PutObject`
 - **UrlReviewUIFunction**: `dynamodb:UpdateItem`, `s3:PutObject`
@@ -63,52 +63,52 @@ Method: see the module docstring of `scripts/lambda_api_audit.py`.
 ## Per function
 
 ### TriggerFunction (compute.yaml)
-Handler `lambda_handlers.trigger_handler.handler` | role `TriggerRole` | closure 46 module(s) | 20 distinct action(s)
+Handler `lambda_handlers.trigger_handler.handler` | role `TriggerRole` | closure 53 module(s) | 20 distinct action(s)
 
-NOTE: 425 reachable unit(s) (functions, methods, module top levels)
+NOTE: 571 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `batch:ListJobs` | exact | ok | `lambda_handlers/trigger_handler.py:991` |
-| `batch:SubmitJob` | exact | ok | `lambda_handlers/trigger_handler.py:1293` |
-| `dynamodb:BatchWriteItem` | exact | allowlisted | `src/utils/cache_backend.py:175` |
-| `dynamodb:DeleteItem` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:441`, `lambda_handlers/trigger_handler.py:1301`, `lambda_handlers/trigger_handler.py:2328` (+4 more) |
-| `dynamodb:GetItem` | exact | ok | `lambda_handlers/trigger_handler.py:180`, `lambda_handlers/trigger_handler.py:192`, `lambda_handlers/trigger_handler.py:422` (+15 more) |
-| `dynamodb:PutItem` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:168`, `lambda_handlers/trigger_handler.py:410`, `lambda_handlers/trigger_handler.py:1150` (+8 more) |
-| `dynamodb:Scan` | exact | ok | `src/utils/cache_backend.py:177`, `src/utils/ddb_scan.py:49` |
-| `dynamodb:UpdateItem` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:226`, `lambda_handlers/trigger_handler.py:1502`, `lambda_handlers/trigger_handler.py:1535` (+14 more) |
-| `ecs:ListTasks` | exact | ok | `lambda_handlers/trigger_handler.py:2226`, `lambda_handlers/trigger_handler.py:2324`, `lambda_handlers/trigger_handler.py:2858` (+2 more) |
-| `ecs:RunTask` | exact | ok | `lambda_handlers/trigger_handler.py:3287` |
-| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/trigger_handler.py:1073`, `lambda_handlers/trigger_handler.py:2144`, `lambda_handlers/trigger_handler.py:3184` (+1 more) |
-| `s3:DeleteObject` | heuristic | ok (partial Deny) | `src/ingestion/av_scan.py:226`, `src/ingestion/av_scan.py:509`, `src/ingestion/av_scan.py:549` (+1 more) |
-| `s3:GetObject` | exact | ok | `lambda_handlers/trigger_handler.py:249`, `lambda_handlers/trigger_handler.py:265`, `lambda_handlers/trigger_handler.py:778` (+13 more) |
-| `s3:ListBucket` | heuristic | ok | `src/ingestion/av_scan.py:484`, `src/ingestion/av_scan.py:758` |
-| `s3:PutObject` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:1260`, `lambda_handlers/trigger_handler.py:2439`, `lambda_handlers/trigger_handler.py:2496` (+9 more) |
-| `scheduler:DeleteSchedule` | exact | ok | `lambda_handlers/trigger_handler.py:2549` |
-| `secretsmanager:GetSecretValue` | exact | ok | `lambda_handlers/trigger_handler.py:282`, `src/ingestion/book_metadata.py:329` |
-| `sns:Publish` | exact | ok | `lambda_handlers/trigger_handler.py:967`, `lambda_handlers/trigger_handler.py:3447`, `lambda_handlers/trigger_handler.py:3502` (+3 more) |
-| `states:ListExecutions` | exact | ok | `lambda_handlers/trigger_handler.py:1363` |
-| `states:StartExecution` | exact | ok | `lambda_handlers/trigger_handler.py:1373` |
+| `batch:ListJobs` | exact | ok | `lambda_handlers/trigger_handler.py:1008` |
+| `batch:SubmitJob` | exact | ok | `lambda_handlers/trigger_handler.py:1310` |
+| `dynamodb:BatchWriteItem` | exact | allowlisted | `src/utils/cache_backend.py:237` |
+| `dynamodb:DeleteItem` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:452`, `lambda_handlers/trigger_handler.py:1318`, `lambda_handlers/trigger_handler.py:2597` (+5 more) |
+| `dynamodb:GetItem` | exact | ok | `lambda_handlers/trigger_handler.py:205`, `lambda_handlers/trigger_handler.py:217`, `lambda_handlers/trigger_handler.py:433` (+16 more) |
+| `dynamodb:PutItem` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:193`, `lambda_handlers/trigger_handler.py:421`, `lambda_handlers/trigger_handler.py:1167` (+9 more) |
+| `dynamodb:Scan` | exact | ok | `src/utils/cache_backend.py:239`, `src/utils/ddb_scan.py:49` |
+| `dynamodb:UpdateItem` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:251`, `lambda_handlers/trigger_handler.py:1577`, `lambda_handlers/trigger_handler.py:1610` (+18 more) |
+| `ecs:ListTasks` | exact | ok | `lambda_handlers/trigger_handler.py:2487`, `lambda_handlers/trigger_handler.py:2592`, `lambda_handlers/trigger_handler.py:3184` (+2 more) |
+| `ecs:RunTask` | exact | ok | `lambda_handlers/trigger_handler.py:3675` |
+| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/trigger_handler.py:1090`, `lambda_handlers/trigger_handler.py:2321`, `lambda_handlers/trigger_handler.py:3546` (+1 more) |
+| `s3:DeleteObject` | heuristic | ok (partial Deny) | `src/ingestion/av_scan.py:361`, `src/ingestion/av_scan.py:802`, `src/ingestion/av_scan.py:1236` |
+| `s3:GetObject` | exact | ok | `lambda_handlers/trigger_handler.py:274`, `lambda_handlers/trigger_handler.py:290`, `lambda_handlers/trigger_handler.py:797` (+16 more) |
+| `s3:ListBucket` | heuristic | ok | `src/ingestion/av_scan.py:738`, `src/ingestion/av_scan.py:1099`, `src/utils/av_totals.py:170` |
+| `s3:PutObject` | exact | ok (partial Deny) | `lambda_handlers/trigger_handler.py:1277`, `lambda_handlers/trigger_handler.py:2738`, `lambda_handlers/trigger_handler.py:2795` (+10 more) |
+| `scheduler:DeleteSchedule` | exact | ok | `lambda_handlers/trigger_handler.py:2848` |
+| `secretsmanager:GetSecretValue` | exact | ok | `lambda_handlers/trigger_handler.py:307`, `src/ingestion/book_metadata.py:335` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
+| `states:ListExecutions` | exact | ok | `lambda_handlers/trigger_handler.py:1418` |
+| `states:StartExecution` | exact | ok | `lambda_handlers/trigger_handler.py:1428` |
 
 ### PriceRefreshFunction (compute.yaml)
-Handler `lambda_handlers.price_refresh.handler` | role `PriceRefreshRole` | closure 8 module(s) | 4 distinct action(s)
+Handler `lambda_handlers.price_refresh.handler` | role `PriceRefreshRole` | closure 10 module(s) | 4 distinct action(s)
 
-NOTE: 37 reachable unit(s) (functions, methods, module top levels)
+NOTE: 54 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `ce:GetCostAndUsage` | heuristic | ok | `src/utils/fargate_prices.py:96` |
-| `dynamodb:PutItem` | heuristic | ok | `src/utils/fargate_prices.py:179` |
-| `pricing:GetProducts` | heuristic | ok | `src/utils/fargate_prices.py:154` |
-| `sns:Publish` | exact | ok | `src/utils/observe.py:205` |
+| `ce:GetCostAndUsage` | heuristic | ok | `src/utils/fargate_prices.py:98` |
+| `dynamodb:PutItem` | heuristic | ok | `src/utils/fargate_prices.py:183` |
+| `pricing:GetProducts` | heuristic | ok | `src/utils/fargate_prices.py:156` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ### CreditCheckFunction (compute.yaml)
-Handler `lambda_handlers.credit_check.handler` | role `CreditCheckRole` | closure 9 module(s) | 3 distinct action(s)
+Handler `lambda_handlers.credit_check.handler` | role `CreditCheckRole` | closure 11 module(s) | 3 distinct action(s)
 
-NOTE: 36 reachable unit(s) (functions, methods, module top levels)
+NOTE: 69 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:PutItem` | heuristic | ok | `lambda_handlers/credit_check.py:81` |
+| `dynamodb:PutItem` | heuristic | ok | `lambda_handlers/credit_check.py:83` |
 | `secretsmanager:GetSecretValue` | heuristic | ok | `lambda_handlers/credit_check.py:36` |
-| `sns:Publish` | exact | ok | `src/utils/observe.py:205` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ### OpenSerpManagerFunction (compute.yaml)
 Handler `lambda_handlers.openserp_manager.handler` | role `OpenSerpManagerRole` | closure 6 module(s) | 6 distinct action(s)
@@ -116,7 +116,7 @@ Handler `lambda_handlers.openserp_manager.handler` | role `OpenSerpManagerRole` 
 NOTE: 25 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:Scan` | heuristic | ok | `src/utils/aws_clients.py:208` |
+| `dynamodb:Scan` | heuristic | ok | `src/utils/aws_clients.py:235` |
 | `ec2:DescribeNatGateways` | exact | ok | `lambda_handlers/openserp_manager.py:191`, `lambda_handlers/openserp_manager.py:214`, `lambda_handlers/openserp_manager.py:237` |
 | `ecs:DescribeServices` | exact | ok | `lambda_handlers/openserp_manager.py:111` |
 | `ecs:DescribeTasks` | heuristic | ok | `lambda_handlers/openserp_manager.py:152` |
@@ -124,48 +124,49 @@ NOTE: 25 reachable unit(s) (functions, methods, module top levels)
 | `ecs:UpdateService` | heuristic | ok | `lambda_handlers/openserp_manager.py:257` |
 
 ### NatManagerFunction (compute.yaml)
-Handler `lambda_handlers.nat_manager.handler` | role `NatManagerRole` | closure 11 module(s) | 21 distinct action(s)
+Handler `lambda_handlers.nat_manager.handler` | role `NatManagerRole` | closure 12 module(s) | 22 distinct action(s)
 
-NOTE: 79 reachable unit(s) (functions, methods, module top levels)
+NOTE: 117 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `batch:ListJobs` | exact | ok | `lambda_handlers/nat_manager.py:216` |
-| `dynamodb:DeleteItem` | exact | ok | `lambda_handlers/nat_manager.py:394` |
-| `dynamodb:GetItem` | heuristic | ok | `lambda_handlers/nat_manager.py:786`, `lambda_handlers/nat_manager.py:797` |
-| `dynamodb:PutItem` | exact | ok | `lambda_handlers/nat_manager.py:372`, `lambda_handlers/nat_manager.py:448`, `lambda_handlers/nat_manager.py:804` |
+| `batch:ListJobs` | exact | ok | `lambda_handlers/nat_manager.py:226` |
+| `dynamodb:DeleteItem` | exact | ok | `lambda_handlers/nat_manager.py:404` |
+| `dynamodb:GetItem` | heuristic | ok | `lambda_handlers/nat_manager.py:829`, `lambda_handlers/nat_manager.py:843` |
+| `dynamodb:PutItem` | exact | ok | `lambda_handlers/nat_manager.py:382`, `lambda_handlers/nat_manager.py:460`, `lambda_handlers/nat_manager.py:850` |
 | `dynamodb:Scan` | heuristic | ok | `src/utils/ddb_scan.py:49` |
-| `dynamodb:UpdateItem` | heuristic | ok | `lambda_handlers/nat_manager.py:742` |
-| `ec2:AllocateAddress` | heuristic | ok | `lambda_handlers/nat_manager.py:888` |
-| `ec2:CreateNatGateway` | heuristic | ok | `lambda_handlers/nat_manager.py:891` |
-| `ec2:CreateRoute` | heuristic | ok | `lambda_handlers/nat_manager.py:921` |
-| `ec2:CreateVpcEndpoint` | heuristic | ok | `lambda_handlers/nat_manager.py:1091` |
-| `ec2:DeleteNatGateway` | heuristic | ok | `lambda_handlers/nat_manager.py:509` |
-| `ec2:DeleteVpcEndpoints` | heuristic | ok | `lambda_handlers/nat_manager.py:483` |
-| `ec2:DescribeAddresses` | heuristic | ok | `lambda_handlers/nat_manager.py:875` |
-| `ec2:DescribeNatGateways` | heuristic | ok | `lambda_handlers/nat_manager.py:277`, `lambda_handlers/nat_manager.py:502`, `lambda_handlers/nat_manager.py:525` (+4 more) |
-| `ec2:DescribeRouteTables` | heuristic | ok | `lambda_handlers/nat_manager.py:916`, `lambda_handlers/nat_manager.py:944` |
-| `ec2:DescribeVpcEndpoints` | heuristic | ok | `lambda_handlers/nat_manager.py:302`, `lambda_handlers/nat_manager.py:994`, `lambda_handlers/nat_manager.py:1041` (+1 more) |
-| `ec2:ReleaseAddress` | heuristic | ok | `lambda_handlers/nat_manager.py:516`, `lambda_handlers/nat_manager.py:878`, `lambda_handlers/nat_manager.py:903` |
-| `ec2:ReplaceRoute` | heuristic | ok | `lambda_handlers/nat_manager.py:927` |
-| `ecs:DescribeTasks` | exact | ok | `lambda_handlers/nat_manager.py:155` |
-| `ecs:ListTasks` | exact | ok | `lambda_handlers/nat_manager.py:150` |
-| `sns:Publish` | exact | ok | `lambda_handlers/nat_manager.py:1136` |
+| `dynamodb:UpdateItem` | heuristic | ok | `lambda_handlers/nat_manager.py:778` |
+| `ec2:AllocateAddress` | heuristic | ok | `lambda_handlers/nat_manager.py:942` |
+| `ec2:CreateNatGateway` | heuristic | ok | `lambda_handlers/nat_manager.py:945` |
+| `ec2:CreateRoute` | heuristic | ok | `lambda_handlers/nat_manager.py:975` |
+| `ec2:CreateVpcEndpoint` | heuristic | ok | `lambda_handlers/nat_manager.py:1179` |
+| `ec2:DeleteNatGateway` | heuristic | ok | `lambda_handlers/nat_manager.py:535` |
+| `ec2:DeleteVpcEndpoints` | heuristic | ok | `lambda_handlers/nat_manager.py:515` |
+| `ec2:DescribeAddresses` | heuristic | ok | `lambda_handlers/nat_manager.py:929` |
+| `ec2:DescribeNatGateways` | heuristic | ok | `lambda_handlers/nat_manager.py:287`, `lambda_handlers/nat_manager.py:528`, `lambda_handlers/nat_manager.py:551` (+5 more) |
+| `ec2:DescribeRouteTables` | heuristic | ok | `lambda_handlers/nat_manager.py:970`, `lambda_handlers/nat_manager.py:998` |
+| `ec2:DescribeVpcEndpoints` | heuristic | ok | `lambda_handlers/nat_manager.py:312`, `lambda_handlers/nat_manager.py:1048`, `lambda_handlers/nat_manager.py:1129` (+1 more) |
+| `ec2:ModifyVpcEndpoint` | heuristic | ok | `lambda_handlers/nat_manager.py:1103` |
+| `ec2:ReleaseAddress` | heuristic | ok | `lambda_handlers/nat_manager.py:542`, `lambda_handlers/nat_manager.py:932`, `lambda_handlers/nat_manager.py:957` |
+| `ec2:ReplaceRoute` | heuristic | ok | `lambda_handlers/nat_manager.py:981` |
+| `ecs:DescribeTasks` | exact | ok | `lambda_handlers/nat_manager.py:165`, `lambda_handlers/nat_manager.py:1266` |
+| `ecs:ListTasks` | exact | ok | `lambda_handlers/nat_manager.py:160`, `lambda_handlers/nat_manager.py:1262` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ### OpenSerpWorkerAutoscalerFunction (compute.yaml)
-Handler `lambda_handlers.openserp_worker_autoscaler.handler` | role `OpenSerpWorkerAutoscalerRole` | closure 12 module(s) | 9 distinct action(s)
+Handler `lambda_handlers.openserp_worker_autoscaler.handler` | role `OpenSerpWorkerAutoscalerRole` | closure 13 module(s) | 9 distinct action(s)
 
-NOTE: 58 reachable unit(s) (functions, methods, module top levels)
+NOTE: 74 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:GetItem` | heuristic | ok | `src/utils/openserp_drain.py:61`, `src/utils/openserp_drain.py:235` |
-| `dynamodb:PutItem` | heuristic | ok | `src/utils/alert_window.py:27` |
-| `dynamodb:UpdateItem` | heuristic | ok | `src/utils/openserp_drain.py:227` |
-| `ecs:DescribeServices` | exact | ok | `lambda_handlers/openserp_worker_autoscaler.py:245` |
-| `ecs:UpdateService` | exact | ok | `lambda_handlers/openserp_worker_autoscaler.py:268` |
-| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/openserp_worker_autoscaler.py:83`, `lambda_handlers/openserp_worker_autoscaler.py:99`, `lambda_handlers/openserp_worker_autoscaler.py:122` |
-| `sns:Publish` | exact | ok | `src/utils/observe.py:205` |
-| `sqs:GetQueueAttributes` | heuristic | ok | `lambda_handlers/openserp_worker_autoscaler.py:46` |
-| `sqs:GetQueueUrl` | heuristic | ok | `lambda_handlers/openserp_worker_autoscaler.py:39` |
+| `dynamodb:GetItem` | heuristic | ok | `src/utils/openserp_drain.py:66`, `src/utils/openserp_drain.py:255` |
+| `dynamodb:PutItem` | heuristic | ok | `src/utils/alert_window.py:28` |
+| `dynamodb:UpdateItem` | heuristic | ok | `src/utils/openserp_drain.py:247` |
+| `ecs:DescribeServices` | exact | ok | `lambda_handlers/openserp_worker_autoscaler.py:201` |
+| `ecs:UpdateService` | exact | ok | `lambda_handlers/openserp_worker_autoscaler.py:217` |
+| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/openserp_worker_autoscaler.py:75` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
+| `sqs:GetQueueAttributes` | heuristic | ok | `lambda_handlers/openserp_worker_autoscaler.py:48` |
+| `sqs:GetQueueUrl` | heuristic | ok | `lambda_handlers/openserp_worker_autoscaler.py:41` |
 
 ### IdleBackstopReaperFunction (compute.yaml)
 Handler `lambda_handlers.idle_backstop_reaper.handler` | role `IdleBackstopReaperRole` | closure 6 module(s) | 8 distinct action(s)
@@ -175,7 +176,7 @@ NOTE: 27 reachable unit(s) (functions, methods, module top levels)
 |---|---|---|---|
 | `dynamodb:GetItem` | heuristic | ok | `lambda_handlers/idle_backstop_reaper.py:124` |
 | `dynamodb:PutItem` | heuristic | ok | `lambda_handlers/idle_backstop_reaper.py:133` |
-| `dynamodb:Scan` | heuristic | ok | `lambda_handlers/idle_backstop_reaper.py:112`, `src/utils/aws_clients.py:208` |
+| `dynamodb:Scan` | heuristic | ok | `lambda_handlers/idle_backstop_reaper.py:112`, `src/utils/aws_clients.py:235` |
 | `ec2:DescribeNatGateways` | heuristic | ok | `lambda_handlers/idle_backstop_reaper.py:56` |
 | `ecs:UpdateService` | heuristic | ok | `lambda_handlers/idle_backstop_reaper.py:163` |
 | `lambda:InvokeFunction` | exact | ok | `lambda_handlers/idle_backstop_reaper.py:168` |
@@ -183,19 +184,19 @@ NOTE: 27 reachable unit(s) (functions, methods, module top levels)
 | `sns:Publish` | exact | ok | `lambda_handlers/idle_backstop_reaper.py:150` |
 
 ### NatTeardownFunction (compute.yaml)
-Handler `lambda_handlers.nat_teardown.handler` | role `NatTeardownRole` | closure 12 module(s) | 8 distinct action(s)
+Handler `lambda_handlers.nat_teardown.handler` | role `NatTeardownRole` | closure 13 module(s) | 8 distinct action(s)
 
-NOTE: 41 reachable unit(s) (functions, methods, module top levels)
+NOTE: 43 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `batch:ListJobs` | exact | ok | `lambda_handlers/nat_manager.py:216` |
+| `batch:ListJobs` | exact | ok | `lambda_handlers/nat_manager.py:226` |
 | `dynamodb:Scan` | heuristic | ok | `src/utils/ddb_scan.py:49` |
 | `ec2:DescribeNatGateways` | heuristic | ok | `lambda_handlers/nat_teardown.py:38` |
-| `ecs:DescribeTasks` | exact | ok | `lambda_handlers/nat_manager.py:155`, `lambda_handlers/nat_teardown.py:74` |
-| `ecs:ListTasks` | exact | ok | `lambda_handlers/nat_manager.py:150`, `lambda_handlers/nat_teardown.py:70` |
-| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/nat_teardown.py:201` |
-| `scheduler:CreateSchedule` | exact | ok | `lambda_handlers/nat_teardown.py:174`, `lambda_handlers/nat_teardown.py:187` |
-| `scheduler:UpdateSchedule` | exact | ok | `lambda_handlers/nat_teardown.py:183` |
+| `ecs:DescribeTasks` | exact | ok | `lambda_handlers/nat_manager.py:165`, `lambda_handlers/nat_teardown.py:78` |
+| `ecs:ListTasks` | exact | ok | `lambda_handlers/nat_manager.py:160`, `lambda_handlers/nat_teardown.py:74` |
+| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/nat_teardown.py:205` |
+| `scheduler:CreateSchedule` | exact | ok | `lambda_handlers/nat_teardown.py:178`, `lambda_handlers/nat_teardown.py:191` |
+| `scheduler:UpdateSchedule` | exact | ok | `lambda_handlers/nat_teardown.py:187` |
 
 ### MetricsFunction (compute.yaml)
 Handler `scripts.view_metrics.handler` | role `MetricsRole` | closure 6 module(s) | 1 distinct action(s)
@@ -206,41 +207,41 @@ NOTE: 18 reachable unit(s) (functions, methods, module top levels)
 | `dynamodb:Scan` | exact | ok | `scripts/view_metrics.py:30` |
 
 ### BatchPollerFunction (compute.yaml)
-Handler `lambda_handlers.batch_poller.handler` | role `BatchPollerRole` | closure 15 module(s) | 10 distinct action(s)
+Handler `lambda_handlers.batch_poller.handler` | role `BatchPollerRole` | closure 17 module(s) | 10 distinct action(s)
 
-NOTE: 94 reachable unit(s) (functions, methods, module top levels)
+NOTE: 134 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:DeleteItem` | exact | ok (partial Deny) | `lambda_handlers/batch_poller.py:556` |
-| `dynamodb:GetItem` | heuristic | ok | `src/utils/credit_hold.py:91` |
-| `dynamodb:PutItem` | exact | ok (partial Deny) | `lambda_handlers/batch_poller.py:503`, `src/utils/alert_window.py:27` |
-| `dynamodb:Scan` | exact | ok | `lambda_handlers/batch_poller.py:242` |
-| `dynamodb:UpdateItem` | exact | ok (partial Deny) | `lambda_handlers/batch_poller.py:262`, `lambda_handlers/batch_poller.py:441`, `lambda_handlers/batch_poller.py:465` (+4 more) |
-| `ec2:DescribeNatGateways` | exact | ok | `lambda_handlers/batch_poller.py:682` |
-| `ecs:RunTask` | exact | ok | `lambda_handlers/batch_poller.py:137`, `lambda_handlers/batch_poller.py:618` |
-| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/batch_poller.py:118`, `lambda_handlers/batch_poller.py:596`, `src/utils/credit_hold.py:102` |
-| `secretsmanager:GetSecretValue` | exact | ok | `lambda_handlers/batch_poller.py:222` |
-| `sns:Publish` | exact | ok | `lambda_handlers/batch_poller.py:786`, `src/utils/observe.py:205` |
+| `dynamodb:DeleteItem` | exact | ok (partial Deny) | `lambda_handlers/batch_poller.py:589` |
+| `dynamodb:GetItem` | heuristic | ok | `src/utils/credit_hold.py:96` |
+| `dynamodb:PutItem` | exact | ok (partial Deny) | `lambda_handlers/batch_poller.py:536`, `src/utils/alert_window.py:28` |
+| `dynamodb:Scan` | exact | ok | `lambda_handlers/batch_poller.py:247` |
+| `dynamodb:UpdateItem` | exact | ok (partial Deny) | `lambda_handlers/batch_poller.py:267`, `lambda_handlers/batch_poller.py:474`, `lambda_handlers/batch_poller.py:498` (+4 more) |
+| `ec2:DescribeNatGateways` | exact | ok | `lambda_handlers/batch_poller.py:715` |
+| `ecs:RunTask` | exact | ok | `lambda_handlers/batch_poller.py:138`, `lambda_handlers/batch_poller.py:651` |
+| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/batch_poller.py:119`, `lambda_handlers/batch_poller.py:629`, `src/utils/credit_hold.py:107` |
+| `secretsmanager:GetSecretValue` | exact | ok | `lambda_handlers/batch_poller.py:227` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ### OcrMergeFunction (compute.yaml)
-Handler `lambda_handlers.ocr_merge_handler.handler` | role `OcrMergeRole` | closure 57 module(s) | 13 distinct action(s)
+Handler `lambda_handlers.ocr_merge_handler.handler` | role `OcrMergeRole` | closure 64 module(s) | 13 distinct action(s)
 
-NOTE: 708 reachable unit(s) (functions, methods, module top levels)
+NOTE: 838 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:BatchWriteItem` | exact | allowlisted | `src/utils/cache_backend.py:175` |
-| `dynamodb:DeleteItem` | exact | ok (partial Deny) | `src/utils/cache_backend.py:165` |
-| `dynamodb:GetItem` | exact | ok | `src/utils/cache_backend.py:114`, `src/utils/cache_backend.py:150`, `src/utils/search_cache.py:270` |
-| `dynamodb:PutItem` | exact | ok (partial Deny) | `src/utils/cache_backend.py:124`, `src/utils/fetch_provenance.py:153`, `src/utils/search_cache.py:290` |
-| `dynamodb:Scan` | exact | allowlisted | `src/utils/cache_backend.py:177` |
-| `dynamodb:UpdateItem` | heuristic | ok (partial Deny) | `src/utils/credit_gate.py:291`, `src/utils/credit_gate.py:335` |
-| `ecs:RunTask` | exact | ok | `lambda_handlers/ocr_merge_handler.py:151` |
-| `s3:DeleteObject` | heuristic | ok (partial Deny) | `src/ingestion/ocr_chunk_manifest.py:389`, `src/ingestion/ocr_chunk_manifest.py:391`, `src/ingestion/review_reject.py:274` |
-| `s3:GetObject` | exact | ok | `lambda_handlers/ocr_merge_handler.py:47`, `src/ingestion/av_scan.py:968`, `src/ingestion/book_metadata.py:489` (+10 more) |
-| `s3:ListBucket` | heuristic | ok | `lambda_handlers/ocr_merge_handler.py:312`, `src/ingestion/ocr_promote.py:303` |
-| `s3:PutObject` | heuristic | ok (partial Deny) | `lambda_handlers/ocr_merge_handler.py:62`, `src/ingestion/ocr_chunk_manifest.py:266`, `src/ingestion/ocr_chunk_manifest.py:283` (+7 more) |
-| `secretsmanager:GetSecretValue` | exact | ok | `src/ingestion/book_metadata.py:329` |
-| `sns:Publish` | exact | ok | `src/ingestion/review_reject.py:145`, `src/utils/observe.py:205` |
+| `dynamodb:BatchWriteItem` | exact | allowlisted | `src/utils/cache_backend.py:237` |
+| `dynamodb:DeleteItem` | exact | ok (partial Deny) | `src/utils/cache_backend.py:225` |
+| `dynamodb:GetItem` | exact | ok | `src/utils/cache_backend.py:172`, `src/utils/cache_backend.py:210`, `src/utils/search_cache.py:301` |
+| `dynamodb:PutItem` | exact | ok (partial Deny) | `src/utils/cache_backend.py:183`, `src/utils/fetch_provenance.py:153`, `src/utils/search_cache.py:321` |
+| `dynamodb:Scan` | exact | allowlisted | `src/utils/cache_backend.py:239` |
+| `dynamodb:UpdateItem` | heuristic | ok (partial Deny) | `src/utils/credit_gate.py:376`, `src/utils/credit_gate.py:421` |
+| `ecs:RunTask` | exact | ok | `lambda_handlers/ocr_merge_handler.py:156` |
+| `s3:DeleteObject` | exact | ok (partial Deny) | `src/ingestion/ocr_chunk_manifest.py:389`, `src/ingestion/ocr_chunk_manifest.py:391`, `src/ingestion/review_reject.py:300` (+1 more) |
+| `s3:GetObject` | exact | ok | `lambda_handlers/ocr_merge_handler.py:47`, `src/ingestion/av_scan.py:1418`, `src/ingestion/book_metadata.py:495` (+10 more) |
+| `s3:ListBucket` | heuristic | ok | `lambda_handlers/ocr_merge_handler.py:325`, `src/ingestion/ocr_promote.py:311` |
+| `s3:PutObject` | exact | ok (partial Deny) | `lambda_handlers/ocr_merge_handler.py:62`, `src/ingestion/ocr_chunk_manifest.py:266`, `src/ingestion/ocr_chunk_manifest.py:283` (+8 more) |
+| `secretsmanager:GetSecretValue` | exact | ok | `src/ingestion/book_metadata.py:335` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ### SlackFormatterFunction (compute.yaml)
 Handler `lambda_handlers.slack_formatter.handler` | role `SlackFormatterRole` | closure 6 module(s) | 1 distinct action(s)
@@ -251,59 +252,50 @@ NOTE: 18 reachable unit(s) (functions, methods, module top levels)
 | `sns:Publish` | exact | ok | `lambda_handlers/slack_formatter.py:224` |
 
 ### DedupUIFunction (compute.yaml)
-Handler `lambda_handlers.dedup_ui_handler.handler` | role `DedupUIRole` | closure 50 module(s) | 11 distinct action(s)
+Handler `lambda_handlers.dedup_ui_handler.handler` | role `DedupUIRole` | closure 57 module(s) | 11 distinct action(s)
 
-NOTE: 389 reachable unit(s) (functions, methods, module top levels)
+NOTE: 492 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:BatchWriteItem` | exact | ok | `lambda_handlers/dedup_ui_handler.py:1588`, `src/utils/cache_backend.py:175` |
-| `dynamodb:DeleteItem` | exact | allowlisted | `src/utils/cache_backend.py:165` |
-| `dynamodb:GetItem` | exact | ok | `lambda_handlers/dedup_ui_handler.py:51`, `src/utils/id_aliases.py:234` |
+| `dynamodb:BatchWriteItem` | exact | ok | `lambda_handlers/dedup_ui_handler.py:1623`, `src/utils/cache_backend.py:237` |
+| `dynamodb:DeleteItem` | exact | allowlisted | `src/utils/cache_backend.py:225` |
+| `dynamodb:GetItem` | exact | ok | `lambda_handlers/dedup_ui_handler.py:51`, `src/utils/id_aliases.py:242` |
 | `dynamodb:PutItem` | exact | ok | `lambda_handlers/dedup_ui_handler.py:54`, `src/dedup/exclusions.py:107`, `src/dedup/exclusions.py:260` (+1 more) |
-| `dynamodb:Scan` | exact | ok | `src/dedup/exclusions.py:219`, `src/dedup/exclusions.py:230`, `src/utils/cache_backend.py:177` (+1 more) |
-| `dynamodb:UpdateItem` | heuristic | ok | `src/utils/book_manifest.py:111`, `src/utils/book_manifest.py:116` |
-| `s3:DeleteObject` | exact | ok (partial Deny) | `src/utils/storage.py:156` |
-| `s3:GetObject` | exact | ok | `src/ingestion/av_scan.py:968`, `src/utils/storage.py:110`, `src/utils/storage.py:134` (+1 more) |
-| `s3:ListBucket` | exact | ok | `src/utils/storage.py:145` |
-| `s3:PutObject` | exact | ok (partial Deny) | `src/utils/storage.py:124` |
-| `sns:Publish` | exact | ok | `lambda_handlers/dedup_ui_handler.py:1705`, `src/utils/observe.py:205` |
+| `dynamodb:Scan` | exact | ok | `src/dedup/exclusions.py:219`, `src/dedup/exclusions.py:230`, `src/utils/cache_backend.py:239` (+1 more) |
+| `dynamodb:UpdateItem` | heuristic | ok | `src/utils/book_manifest.py:127`, `src/utils/book_manifest.py:132` |
+| `s3:DeleteObject` | exact | ok (partial Deny) | `src/utils/storage.py:172` |
+| `s3:GetObject` | exact | ok | `src/ingestion/av_scan.py:1418`, `src/utils/storage.py:116`, `src/utils/storage.py:144` (+1 more) |
+| `s3:ListBucket` | exact | ok | `src/utils/storage.py:161` |
+| `s3:PutObject` | exact | ok (partial Deny) | `src/utils/storage.py:131` |
+| `sns:Publish` | exact | ok | `lambda_handlers/dedup_ui_handler.py:1740`, `src/utils/observe.py:211` |
 
 ### MdReviewUIFunction (compute.yaml)
-Handler `lambda_handlers.mdreview_ui_handler.handler` | role `MdReviewUIRole` | closure 33 module(s) | 5 distinct action(s)
+Handler `lambda_handlers.mdreview_ui_handler.handler` | role `MdReviewUIRole` | closure 39 module(s) | 5 distinct action(s)
 
-NOTE: 96 reachable unit(s) (functions, methods, module top levels)
+NOTE: 128 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:DeleteItem` | exact | allowlisted | `src/utils/cache_backend.py:165` |
+| `dynamodb:DeleteItem` | exact | allowlisted | `src/utils/cache_backend.py:225` |
 | `s3:GetObject` | heuristic | ok | `lambda_handlers/mdreview_ui_handler.py:76`, `lambda_handlers/mdreview_ui_handler.py:122`, `lambda_handlers/mdreview_ui_handler.py:133` (+1 more) |
 | `s3:ListBucket` | heuristic | ok | `lambda_handlers/mdreview_ui_handler.py:65` |
 | `s3:PutObject` | heuristic | ok (partial Deny) | `lambda_handlers/mdreview_ui_handler.py:243` |
-| `sns:Publish` | exact | ok | `src/utils/observe.py:205` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ### UrlReviewUIFunction (compute.yaml)
-Handler `lambda_handlers.urlreview_ui_handler.handler` | role `UrlReviewUIRole` | closure 58 module(s) | 9 distinct action(s)
+Handler `lambda_handlers.urlreview_ui_handler.handler` | role `UrlReviewUIRole` | closure 69 module(s) | 9 distinct action(s)
 
-NOTE: 365 reachable unit(s) (functions, methods, module top levels)
+NOTE: 470 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:BatchWriteItem` | exact | allowlisted | `src/utils/cache_backend.py:175` |
-| `dynamodb:DeleteItem` | exact | ok | `src/enrichment/fetch_review.py:500`, `src/utils/cache_backend.py:165` |
-| `dynamodb:GetItem` | exact | ok | `src/enrichment/fetch_review.py:180`, `src/utils/cache_backend.py:114`, `src/utils/cache_backend.py:150` |
-| `dynamodb:PutItem` | exact | ok | `src/enrichment/fetch_review.py:185`, `src/enrichment/fetch_review.py:465`, `src/utils/cache_backend.py:124` (+1 more) |
-| `dynamodb:Scan` | exact | ok | `src/enrichment/fetch_review.py:89`, `src/utils/cache_backend.py:177` |
-| `dynamodb:UpdateItem` | heuristic | ok | `src/utils/credit_gate.py:291`, `src/utils/credit_gate.py:335` |
-| `s3:GetObject` | exact | ok | `src/enrichment/exact_download.py:442`, `src/enrichment/exact_download.py:452`, `src/ingestion/av_scan.py:968` (+2 more) |
-| `s3:PutObject` | heuristic | ok (partial Deny) | `src/enrichment/exact_download.py:442`, `src/enrichment/fetch_review.py:579` |
-| `sns:Publish` | exact | ok | `src/utils/observe.py:205` |
-
-### DedupGateFunction (compute.yaml)
-Handler `lambda_handlers.dedup_gate_handler.handler` | role `DedupGateRole` | closure 8 module(s) | 2 distinct action(s)
-
-NOTE: 29 reachable unit(s) (functions, methods, module top levels)
-| Action | Via | Status | Evidence |
-|---|---|---|---|
-| `lambda:InvokeFunction` | exact | ok | `lambda_handlers/dedup_gate_handler.py:60` |
-| `s3:GetObject` | exact | ok | `src/utils/storage.py:110` |
+| `dynamodb:BatchWriteItem` | exact | allowlisted | `src/utils/cache_backend.py:237` |
+| `dynamodb:DeleteItem` | exact | ok | `src/enrichment/fetch_review.py:693`, `src/utils/cache_backend.py:225` |
+| `dynamodb:GetItem` | exact | ok | `src/enrichment/fetch_review.py:348`, `src/enrichment/fetch_review.py:754`, `src/utils/cache_backend.py:172` (+1 more) |
+| `dynamodb:PutItem` | exact | ok | `src/enrichment/fetch_review.py:648`, `src/utils/cache_backend.py:183`, `src/utils/url_registry.py:155` |
+| `dynamodb:Scan` | exact | ok | `src/enrichment/fetch_review.py:131`, `src/utils/cache_backend.py:239` |
+| `dynamodb:UpdateItem` | heuristic | ok | `src/enrichment/fetch_review.py:358`, `src/utils/credit_gate.py:376`, `src/utils/credit_gate.py:421` |
+| `s3:GetObject` | exact | ok | `src/enrichment/exact_download.py:463`, `src/enrichment/exact_download.py:473`, `src/ingestion/av_scan.py:1418` (+2 more) |
+| `s3:PutObject` | heuristic | ok (partial Deny) | `src/enrichment/exact_download.py:463`, `src/enrichment/fetch_review.py:856` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ### DedupAuthFunction (compute.yaml)
 Handler `index.handler` | role `DedupAuthRole` | closure 1 module(s) | 0 distinct action(s)
@@ -312,49 +304,49 @@ Handler `index.handler` | role `DedupAuthRole` | closure 1 module(s) | 0 distinc
 |---|---|---|---|
 
 ### S3ValidationBackstopFunction (compute.yaml)
-Handler `lambda_handlers.s3_validation_backstop.handler` | role `BackstopRole` | closure 19 module(s) | 4 distinct action(s)
+Handler `lambda_handlers.s3_validation_backstop.handler` | role `BackstopRole` | closure 23 module(s) | 4 distinct action(s)
 
-NOTE: 125 reachable unit(s) (functions, methods, module top levels)
+NOTE: 177 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `s3:GetObject` | heuristic | ok | `lambda_handlers/s3_validation_backstop.py:109` |
-| `s3:GetObjectTagging` | heuristic | ok | `lambda_handlers/s3_validation_backstop.py:47` |
-| `s3:PutObjectTagging` | heuristic | ok | `lambda_handlers/s3_validation_backstop.py:57` |
-| `sns:Publish` | exact | ok | `lambda_handlers/s3_validation_backstop.py:78`, `src/utils/observe.py:205` |
+| `s3:GetObject` | heuristic | ok | `lambda_handlers/s3_validation_backstop.py:95` |
+| `s3:GetObjectTagging` | heuristic | ok | `src/utils/record_quarantine.py:48` |
+| `s3:PutObjectTagging` | heuristic | ok | `src/utils/record_quarantine.py:33` |
+| `sns:Publish` | exact | ok | `lambda_handlers/s3_validation_backstop.py:64`, `src/utils/observe.py:211` |
 
 ### EnumeratePendingFunction (dispatcher.yaml)
-Handler `lambda_handlers.dispatcher_handlers.enumerate_pending` | role `EnumeratePendingRole` | closure 13 module(s) | 7 distinct action(s)
+Handler `lambda_handlers.dispatcher_handlers.enumerate_pending` | role `EnumeratePendingRole` | closure 14 module(s) | 7 distinct action(s)
 
-NOTE: 68 reachable unit(s) (functions, methods, module top levels)
+NOTE: 88 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:GetItem` | heuristic | ok | `src/utils/credit_hold.py:91` |
-| `dynamodb:PutItem` | heuristic | ok (partial Deny) | `src/utils/alert_window.py:27` |
-| `dynamodb:Scan` | heuristic | ok | `lambda_handlers/dispatcher_handlers.py:220` |
-| `dynamodb:UpdateItem` | heuristic | ok (partial Deny) | `lambda_handlers/dispatcher_handlers.py:67` |
-| `lambda:InvokeFunction` | heuristic | ok | `src/utils/credit_hold.py:102` |
+| `dynamodb:GetItem` | heuristic | ok | `src/utils/credit_hold.py:96` |
+| `dynamodb:PutItem` | heuristic | ok (partial Deny) | `src/utils/alert_window.py:28` |
+| `dynamodb:Scan` | heuristic | ok | `lambda_handlers/dispatcher_handlers.py:226` |
+| `dynamodb:UpdateItem` | heuristic | ok (partial Deny) | `lambda_handlers/dispatcher_handlers.py:68` |
+| `lambda:InvokeFunction` | heuristic | ok | `src/utils/credit_hold.py:107` |
 | `s3:PutObject` | heuristic | ok | `src/dedup/__init__.py:23` |
-| `sns:Publish` | exact | ok | `lambda_handlers/dispatcher_handlers.py:321`, `src/utils/observe.py:205` |
+| `sns:Publish` | exact | ok | `lambda_handlers/dispatcher_handlers.py:327`, `src/utils/observe.py:211` |
 
 ### ClampPoolFunction (dispatcher.yaml)
-Handler `lambda_handlers.dispatcher_handlers.clamp_pool` | role `ClampPoolRole` | closure 8 module(s) | 2 distinct action(s)
+Handler `lambda_handlers.dispatcher_handlers.clamp_pool` | role `ClampPoolRole` | closure 9 module(s) | 2 distinct action(s)
 
-NOTE: 11 reachable unit(s) (functions, methods, module top levels)
+NOTE: 12 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `servicequotas:GetServiceQuota` | exact | ok | `lambda_handlers/dispatcher_handlers.py:264` |
-| `sns:Publish` | exact | ok | `lambda_handlers/dispatcher_handlers.py:304` |
+| `servicequotas:GetServiceQuota` | exact | ok | `lambda_handlers/dispatcher_handlers.py:270` |
+| `sns:Publish` | exact | ok | `lambda_handlers/dispatcher_handlers.py:310` |
 
 ### HumanGateFunction (dispatcher.yaml)
-Handler `lambda_handlers.dispatcher_handlers.human_gate` | role `HumanGateRole` | closure 8 module(s) | 4 distinct action(s)
+Handler `lambda_handlers.dispatcher_handlers.human_gate` | role `HumanGateRole` | closure 9 module(s) | 4 distinct action(s)
 
-NOTE: 17 reachable unit(s) (functions, methods, module top levels)
+NOTE: 18 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
-| `dynamodb:DeleteItem` | exact | ok | `lambda_handlers/dispatcher_handlers.py:361` |
-| `dynamodb:GetItem` | exact | ok | `lambda_handlers/dispatcher_handlers.py:355` |
-| `dynamodb:PutItem` | exact | ok | `lambda_handlers/dispatcher_handlers.py:345` |
-| `states:SendTaskSuccess` | exact | ok | `lambda_handlers/dispatcher_handlers.py:358` |
+| `dynamodb:DeleteItem` | exact | ok | `lambda_handlers/dispatcher_handlers.py:367` |
+| `dynamodb:GetItem` | exact | ok | `lambda_handlers/dispatcher_handlers.py:361` |
+| `dynamodb:PutItem` | exact | ok | `lambda_handlers/dispatcher_handlers.py:351` |
+| `states:SendTaskSuccess` | exact | ok | `lambda_handlers/dispatcher_handlers.py:364` |
 
 ### S3NotificationFunction (events.yaml)
 Handler `index.handler` | role `S3NotificationRole` | closure 1 module(s) | 1 distinct action(s)
@@ -364,9 +356,9 @@ Handler `index.handler` | role `S3NotificationRole` | closure 1 module(s) | 1 di
 | `s3:PutBucketNotification` | exact | ok | `events.yaml#S3NotificationFunction:7`, `events.yaml#S3NotificationFunction:14` |
 
 ### OcrSpotControllerFunction (ocr.yaml)
-Handler `lambda_handlers.ocr_spot_controller.handler` | role `OcrSpotControllerRole` | closure 9 module(s) | 15 distinct action(s)
+Handler `lambda_handlers.ocr_spot_controller.handler` | role `OcrSpotControllerRole` | closure 10 module(s) | 15 distinct action(s)
 
-NOTE: 75 reachable unit(s) (functions, methods, module top levels)
+NOTE: 90 reachable unit(s) (functions, methods, module top levels)
 | Action | Via | Status | Evidence |
 |---|---|---|---|
 | `batch:DescribeJobs` | exact | ok | `lambda_handlers/ocr_spot_controller.py:264`, `lambda_handlers/ocr_spot_controller.py:453`, `lambda_handlers/ocr_spot_controller.py:561` (+1 more) |
@@ -383,7 +375,19 @@ NOTE: 75 reachable unit(s) (functions, methods, module top levels)
 | `ec2:DescribeSubnets` | exact | ok | `lambda_handlers/ocr_spot_controller.py:353` |
 | `pricing:GetProducts` | heuristic | ok | `src/utils/gpu_ladder.py:135` |
 | `servicequotas:GetServiceQuota` | exact | ok | `lambda_handlers/ocr_spot_controller.py:108` |
-| `sns:Publish` | exact | ok | `lambda_handlers/ocr_spot_controller.py:97`, `src/utils/observe.py:205` |
+| `sns:Publish` | exact | ok | `lambda_handlers/ocr_spot_controller.py:97`, `src/utils/observe.py:211` |
+
+### LauncherFunction (openserp_updater.yaml)
+Handler `lambda_handlers.openserp_updater_launcher.handler` | role `LauncherRole` | closure 9 module(s) | 5 distinct action(s)
+
+NOTE: 49 reachable unit(s) (functions, methods, module top levels)
+| Action | Via | Status | Evidence |
+|---|---|---|---|
+| `codebuild:StartBuild` | exact | ok | `lambda_handlers/openserp_updater_launcher.py:62` |
+| `dynamodb:DeleteItem` | exact | ok | `src/utils/nat_lease.py:92` |
+| `dynamodb:PutItem` | exact | ok | `src/utils/nat_lease.py:67` |
+| `lambda:InvokeFunction` | exact | ok | `src/utils/nat_lease.py:174` |
+| `sns:Publish` | exact | ok | `src/utils/observe.py:211` |
 
 ## What the static analysis cannot see
 

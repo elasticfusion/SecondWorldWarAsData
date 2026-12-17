@@ -66,6 +66,7 @@ jobs:
           pip install -r requirements.txt
           pip install -r requirements-ci.txt
 
+      # archive/ (retired code, archive/README.md) is deliberately in no scope below.
       - name: Black (formatting)
         run: python -m black --check --diff src/ tests/ scripts/ lambda_handlers/ *.py
 

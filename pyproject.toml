@@ -12,6 +12,9 @@ include = ["src*", "scripts*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# archive/ holds retired code and its tests (see archive/README.md): never collected, imported or run.
+# Setting norecursedirs replaces pytest's defaults, so they are repeated here.
+norecursedirs = [".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv", "archive"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
@@ -68,6 +71,8 @@ omit = [
     "*/tests/*",
     "*/__pycache__/*",
     "*/venv/*",
+    "archive/*",
+    "*/archive/*",
 ]
 
 [tool.coverage.report]
@@ -82,11 +87,13 @@ exclude_lines = [
 
 [tool.black]
 target-version = ["py312"]
+# archive/ is retired code: not formatted, linted or type-checked (archive/README.md).
+extend-exclude = "^/archive/"
 
 [tool.basedpyright]
 # Same scope as mypy/pylint/vulture in scripts/gate.sh and .github/workflows/lint.yml.
 include = ["src", "lambda_handlers"]
-exclude = ["**/__pycache__", "**/.venv"]
+exclude = ["**/__pycache__", "**/.venv", "archive"]
 # Deployed runtime is Python 3.12 (Lambda/ECS image); the dev venv is newer.
 pythonVersion = "3.12"
 # "standard" ~ mypy's strictness. "recommended" (the default) adds ~22k opinionated warnings.
@@ -97,5 +104,5 @@ baselineFile = ".basedpyright/baseline.json"
 failOnWarnings = false
 
 [tool.vulture]
-exclude = ["scripts/archive", "ecs_modules", ".venv"]
+exclude = ["archive", "scripts/archive", "ecs_modules", ".venv"]
 min_confidence = 80
