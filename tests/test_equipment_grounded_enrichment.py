@@ -85,6 +85,9 @@ class _Grok:
     def __init__(self):
         self.prompts = []
 
+    def _get_cache(self, kind):
+        return self.__dict__.setdefault("_caches", {}).setdefault(kind, {})
+
     def extract_json(self, prompt, **_k):
         self.prompts.append(prompt)
         return {
@@ -141,6 +144,9 @@ def test_batch_collect_propagates_from_enrichment():
     from src.grok_client import BatchModeCollecting
 
     class _Collecting:
+        def _get_cache(self, kind):
+            return self.__dict__.setdefault("_caches", {}).setdefault(kind, {})
+
         def extract_json(self, *a, **k):
             raise BatchModeCollecting("k")
 

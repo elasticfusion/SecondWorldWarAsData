@@ -6,6 +6,7 @@ were written unresolved and without their re-checked fields (2026-11-12)."""
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,10 @@ class BatchClient:
 
     def __init__(self):
         self.batch_mode, self.answered, self.queued, self.rounds = True, {}, {}, []
+        self.caches = {}
+
+    def _get_cache(self, kind):
+        return self.caches.setdefault(kind, {})
 
     def _get_model(self, _kind):
         return "m"
@@ -317,13 +322,67 @@ def test_an_identity_mismatch_is_raised_not_counted():
         fan.run_all(one, [1, 2, 3], "x", {})
 
 
-def test_the_enrichment_key_does_not_depend_on_the_fetched_text():
+def test_the_enrichment_key_names_the_record_urls_and_article_fingerprint():
     client = BatchClient()
     urls = ["https://grokipedia.com/page/X"]
-    a = eq._enrichment_cache_key(client, "X", "X", "artillery", urls)
-    b = eq._enrichment_cache_key(client, "X", "X", "artillery", list(urls))
-    assert a == b and a != eq._enrichment_cache_key(client, "Y", "Y", "artillery", urls)
-    assert eq._enrichment_cache_key(client, "X", "X", "artillery", None) is None
+    a = eq._enrichment_cache_key(client, "X", "X", "artillery", urls, "fp1")
+    b = eq._enrichment_cache_key(client, "X", "X", "artillery", list(urls), "fp1")
+    assert a == b and a != eq._enrichment_cache_key(
+        client, "Y", "Y", "artillery", urls, "fp1"
+    )
+    assert a != eq._enrichment_cache_key(client, "X", "X", "artillery", urls, "fp2")
+    assert eq._enrichment_cache_key(client, "X", "X", "artillery", None, "fp1") is None
+
+
+ARTICLE = "[https://grokipedia.com/page/Zorb]\nThe Zorbatron was a WWII gun."
+
+
+def _enrich(client, text):
+    return eq._enrich_equipment_data(
+        "Zorbatron",
+        "Zorbatron Mk I",
+        "artillery",
+        client,
+        source_text=text,
+        source_urls=["https://grokipedia.com/page/Zorb"],
+    )
+
+
+def _keys(client, text):
+    """The cache key the enrichment call asks under (the call is not answered)."""
+    client.queued.clear()
+    with _pytest.raises(BatchModeCollecting):
+        _enrich(client, text)
+    return set(client.queued)
+
+
+def test_cosmetic_refetch_differences_keep_the_key_and_an_edit_changes_it():
+    base = _keys(BatchClient(), ARTICLE)
+    spaced = ARTICLE.replace(" ", "  ").replace("\n", "\n\n ") + " \n"
+    assert _keys(BatchClient(), spaced) == base
+    assert _keys(BatchClient(), ARTICLE + " It was revised.") != base
+
+
+def test_collect_and_retrieve_pass_key_the_same_even_when_the_refetch_differs():
+    ANSWERS["equipment_enrichment"] = {"description": "A WWII field gun."}
+    try:
+        client = BatchClient()
+        with _pytest.raises(BatchModeCollecting):
+            _enrich(client, ARTICLE)  # collect pass: queued
+        (queued_key,) = client.queued
+        client.submit()
+        edited = ARTICLE + " Edited between the rounds."
+        out = _enrich(client, edited)  # retrieve pass re-fetched a changed article
+        assert out["description"] == "A WWII field gun."  # found the queued answer
+        assert client.queued == {} and client.answered.keys() == {queued_key}
+        assert client.caches["equipment_enrichment_pin"] == {}  # answered: pin released
+        # a later run with the edited article asks again (fresh answer), then pins that
+        client.batch_mode = True
+        with _pytest.raises(BatchModeCollecting):
+            _enrich(client, edited)
+        assert set(client.queued) != {queued_key}
+    finally:
+        ANSWERS.pop("equipment_enrichment")
 
 
 import pytest as _pytest  # noqa: E402
@@ -334,3 +393,197 @@ def _local_learned_store(monkeypatch):
     """The learned-alias store is an S3 object when S3_BUCKET is set (another test module sets it
     at import time); these tests exercise the local YAML store."""
     monkeypatch.delenv("S3_BUCKET", raising=False)
+
+
+# --- the pin's failure modes, expiry, scope ---------------------------------------------------
+
+import time as _time  # noqa: E402
+
+FP = "sha256:" + "a" * 64
+URLS = ["https://grokipedia.com/page/Zorb", "https://en.wikipedia.org/wiki/Zorb"]
+
+
+def _pin_id(client, urls=URLS):
+    return eq._enrichment_cache_key(
+        client, "Zorbatron Mk I", "Zorbatron", "artillery", urls, None
+    )
+
+
+def _enrich_urls(client, urls=URLS, text=ARTICLE):
+    return eq._enrich_equipment_data(
+        "Zorbatron",
+        "Zorbatron Mk I",
+        "artillery",
+        client,
+        source_text=text,
+        source_urls=urls,
+    )
+
+
+@pytest.fixture
+def warnings(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        eq,
+        "observe_warn_counted",
+        lambda scope, event, **k: seen.append((event, k["note"])),
+    )
+    return seen
+
+
+class _FailingPins(dict):
+    def __init__(self, fail):
+        super().__init__()
+        self.fail = fail
+
+    def __setitem__(self, k, v):
+        if "set" in self.fail:
+            raise OSError("denied")
+        super().__setitem__(k, v)
+
+    def pop(self, k, default=None):
+        if "pop" in self.fail:
+            raise OSError("denied")
+        return super().pop(k, default)
+
+
+def test_pin_write_failure_still_raises_batch_collecting_and_warns(warnings):
+    client = BatchClient()
+    client.caches["equipment_enrichment_pin"] = _FailingPins({"set"})
+    with _pytest.raises(BatchModeCollecting):
+        _enrich_urls(client)
+    assert len(client.queued) == 1  # the request is queued
+    assert [e for e, _ in warnings] == ["pin_write_failed"]
+    assert "DynamoDB" in warnings[0][1]
+
+
+def _put_pin(client, fp, age_s=0.0):
+    client.caches["equipment_enrichment_pin"] = {
+        _pin_id(client): json.dumps({"fp": fp, "ts": _time.time() - age_s})
+    }
+    return client.caches["equipment_enrichment_pin"]
+
+
+def test_a_stale_pin_is_ignored_and_dropped():
+    client = BatchClient()
+    pins = _put_pin(client, FP, age_s=eq._PIN_WINDOW_S + 60)
+    with _pytest.raises(BatchModeCollecting):
+        _enrich_urls(client)
+    (key,) = client.queued
+    assert key != eq._enrichment_cache_key(
+        client, "Zorbatron Mk I", "Zorbatron", "artillery", URLS, FP
+    )
+    assert json.loads(next(iter(pins.values())))["fp"] != FP
+
+
+def test_a_fresh_pin_is_used():
+    client = BatchClient()
+    _put_pin(client, FP)
+    with _pytest.raises(BatchModeCollecting):
+        _enrich_urls(client)
+    assert set(client.queued) == {
+        eq._enrichment_cache_key(
+            client, "Zorbatron Mk I", "Zorbatron", "artillery", URLS, FP
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "bad-fingerprint",  # a fresh pin whose fp is not sha256:<64 hex>
+        json.dumps({"fp": FP}),
+        "[]",
+    ],
+    ids=["not-json", "bad-fingerprint", "no-ts", "not-a-dict"],
+)
+def test_a_malformed_pin_is_ignored_with_a_warning(warnings, raw):
+    # the timestamp is taken at run time: a value in the parameter list differs per xdist worker
+    if raw == "bad-fingerprint":
+        raw = json.dumps({"fp": "sha256:xyz", "ts": _time.time()})
+    client = BatchClient()
+    client.caches["equipment_enrichment_pin"] = {_pin_id(client): raw}
+    with _pytest.raises(BatchModeCollecting):
+        _enrich_urls(client)
+    assert warnings[0][0] == "pin_malformed"
+    assert set(client.queued) != {
+        eq._enrichment_cache_key(
+            client, "Zorbatron Mk I", "Zorbatron", "artillery", URLS, FP
+        )
+    }
+
+
+def test_url_order_changes_neither_pin_nor_key():
+    client = BatchClient()
+    assert _pin_id(client, URLS) == _pin_id(client, URLS[::-1]) is not None
+    k = [
+        eq._enrichment_cache_key(client, "X", "X", "artillery", u, FP)
+        for u in (URLS, URLS[::-1])
+    ]
+    assert k[0] == k[1]
+    assert _pin_id(client) != eq._enrichment_cache_key(
+        client, "Zorbatron Mk I", "Zorbatron", "artillery", URLS, ""
+    )
+
+
+def test_two_books_do_not_share_a_pin():
+    from src.grok_client import GrokClient, current_book
+
+    g = GrokClient.__new__(GrokClient)
+    g.caches, g._cache_lock = {}, __import__("threading").Lock()
+    g.BOOK_CACHE_TYPES = {"equipment_enrichment_pin"}
+
+    class _Backend:
+        def get_sub_cache(self, name):
+            return {}
+
+    g._cache_backend = _Backend()
+    tok = current_book.set("book_a")
+    try:
+        a = g._get_cache(eq._PIN_KIND)
+        current_book.set("book_b")
+        b = g._get_cache(eq._PIN_KIND)
+    finally:
+        current_book.reset(tok)
+    assert a is not b
+
+
+def test_the_pin_kind_is_book_scoped_in_the_client():
+    import inspect
+
+    from src.grok_client import GrokClient
+
+    assert f'"{eq._PIN_KIND}"' in inspect.getsource(GrokClient.__init__)
+
+
+def test_pin_delete_failure_still_returns_the_answer(warnings):
+    ANSWERS["equipment_enrichment"] = {"description": "A WWII field gun."}
+    try:
+        client = BatchClient()
+        pins = client.caches["equipment_enrichment_pin"] = _FailingPins(set())
+        with _pytest.raises(BatchModeCollecting):
+            _enrich_urls(client)
+        client.submit()
+        pins.fail = {"pop"}
+        out = _enrich_urls(
+            client, text=ARTICLE + " edited"
+        )  # pinned: finds the queued answer
+        assert out["description"] == "A WWII field gun."
+        assert [e for e, _ in warnings] == ["pin_delete_failed"]
+    finally:
+        ANSWERS.pop("equipment_enrichment")
+
+
+@pytest.mark.parametrize("ts", ["NaN", "Infinity", "future"])
+def test_a_pin_with_a_non_finite_or_future_time_is_dropped(warnings, ts):
+    stamp = _time.time() + 86400 if ts == "future" else float(ts)
+    raw = json.dumps({"fp": FP, "ts": stamp})  # json.dumps writes NaN / Infinity as-is
+    client = BatchClient()
+    client.caches["equipment_enrichment_pin"] = {_pin_id(client): raw}
+    with _pytest.raises(BatchModeCollecting):
+        _enrich_urls(client)
+    assert warnings[0][0] == "pin_malformed"
+    # the bad pin is replaced by the one this collect pass writes: a finite time, not in the future
+    fresh = json.loads(client.caches["equipment_enrichment_pin"][_pin_id(client)])
+    assert math.isfinite(fresh["ts"]) and fresh["ts"] <= _time.time()

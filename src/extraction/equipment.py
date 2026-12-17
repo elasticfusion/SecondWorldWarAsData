@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import math
 import logging
 import re
 import threading
+import time
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -1294,26 +1296,129 @@ def _build_wikipedia_media_list(file_pages: dict) -> list:
     return media_list
 
 
+_PIN_KIND = (
+    "equipment_enrichment_pin"  # book-scoped cache kind (grok_client.BOOK_CACHE_TYPES)
+)
+_PIN_WINDOW_S = 48 * 3600  # batch window: a pin older than this is stale and dropped
+_PIN_FP_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
 def _enrichment_cache_key(
     grok_client: GrokClient,
     identifier: str,
     common_name: str,
     category: str,
     source_urls: Optional[List[str]],
+    article_fingerprint: Optional[str] = "",
 ) -> Optional[str]:
-    """Stable key over the equipment_enrichment model, the prompt template and the record plus its
-    source URLs; None (the prompt-hash key) when the source URLs are unknown. The fetched article
-    text is deliberately NOT an input (see ``_enrich_equipment_data``); an edited template is.
+    """Stable key over the equipment_enrichment model, the prompt template, the record, its source
+    URLs and ``article_fingerprint`` (``page_content.text_fingerprint`` of the article text sent to
+    Grok, owner 2026-12-16): an article edited upstream under the same URL gets a fresh answer, a
+    cosmetic re-fetch difference does not. ``article_fingerprint=None`` gives the PIN id instead:
+    the same identity minus the fingerprint (its own namespace), so pin and key cannot drift apart.
+    None (the prompt-hash key) when the source URLs are unknown.
     """
     if not source_urls:
         return None
+    inputs: List[Any] = [identifier, common_name, category, sorted(source_urls)]
+    if article_fingerprint is not None:
+        inputs.append(article_fingerprint)
     return content_cache_key(
-        "equipment:enrich:v2",
+        (
+            "equipment:enrich:v2"
+            if article_fingerprint is not None
+            else "equipment:pin:v1"
+        ),
         _kind_model(grok_client, "equipment_enrichment"),
         identifier,
         template="equipment_enrichment",
-        inputs=[identifier, common_name, category, sorted(source_urls)],
+        inputs=inputs,
     )
+
+
+def _pin_warn(event: str, pin_id: Any, note: str, **fields: Any) -> None:
+    observe_warn_counted("equipment", event, key=(str(pin_id),), note=note, **fields)
+
+
+def _pin_read(pins: Any, pin_id: str) -> Optional[str]:
+    """The pinned article fingerprint of a queued request, or None (no pin, an unreadable, malformed
+    or stale one; the last two are dropped)."""
+    try:
+        if pin_id not in pins:
+            return None
+        raw = pins[pin_id]
+    except Exception as e:  # noqa: BLE001 - cache backend errors vary
+        _pin_warn(
+            "pin_read_failed",
+            pin_id,
+            f"pin read failed ({type(e).__name__}); check DynamoDB access to the cache table. "
+            "The article is keyed on its live text; the queued answer may be re-asked once",
+        )
+        return None
+    try:
+        pin = json.loads(raw) if isinstance(raw, str) else raw
+        fp, ts = str(pin["fp"]), float(pin["ts"])
+        if not _PIN_FP_RE.match(fp):
+            raise ValueError("fingerprint format")
+        # NaN / infinity / a future time would never expire (json.loads accepts NaN, Infinity)
+        if not math.isfinite(ts) or ts > time.time() + 60:
+            raise ValueError("timestamp")
+    except (KeyError, TypeError, ValueError) as e:
+        _pin_warn(
+            "pin_malformed",
+            pin_id,
+            f"pin ignored and dropped ({type(e).__name__}); a malformed {_PIN_KIND} entry means "
+            "another writer or an old format wrote it. The queued answer may be re-asked once",
+        )
+        _pin_drop(pins, pin_id)
+        return None
+    if time.time() - ts > _PIN_WINDOW_S:
+        _pin_drop(pins, pin_id)  # the batch it belonged to is long over
+        return None
+    return fp
+
+
+def _pin_write(pins: Any, pin_id: str, fingerprint: str) -> None:
+    """Pin ``fingerprint`` for the retrieve pass. Never raises: the request is already queued and
+    ``BatchModeCollecting`` must reach the caller."""
+    try:
+        pins[pin_id] = json.dumps({"fp": fingerprint, "ts": time.time()})
+    except Exception as e:  # noqa: BLE001 - cache backend errors vary
+        _pin_warn(
+            "pin_write_failed",
+            pin_id,
+            f"pin write failed ({type(e).__name__}); check DynamoDB access to the cache table. "
+            "The queued answer may be re-asked once",
+        )
+
+
+def _pin_drop(pins: Any, pin_id: str) -> None:
+    """Best effort: a pin that stays is ignored once stale."""
+    try:
+        pins.pop(pin_id, None)
+    except Exception as e:  # noqa: BLE001 - cache backend errors vary
+        _pin_warn(
+            "pin_delete_failed",
+            pin_id,
+            f"pin delete failed ({type(e).__name__}); check DynamoDB access to the cache table. "
+            f"The pin is ignored after {_PIN_WINDOW_S // 3600} h",
+        )
+
+
+def _enrichment_fingerprint(
+    grok_client: GrokClient, pin_id: Optional[str], source_text: str
+) -> Tuple[str, Any, bool]:
+    """(article fingerprint, pin cache, pinned) for one enrichment call. A request queued by the
+    batch collect pass pins the fingerprint it was keyed on; the retrieve pass re-fetches the
+    article (which may differ) and must find that request's answer, so it reuses the pin. Once
+    answered the pin is dropped and the live text decides again."""
+    from src.utils.page_content import text_fingerprint
+
+    pins = grok_client._get_cache(_PIN_KIND)
+    pinned = _pin_read(pins, pin_id) if pin_id else None
+    if pinned:
+        return pinned, pins, True
+    return text_fingerprint(source_text), pins, False
 
 
 def _enrich_equipment_data(
@@ -1329,9 +1434,9 @@ def _enrich_equipment_data(
 
     Returns a dict (description, specifications, ...) or {} on failure. BatchModeCollecting
     propagates (batch collect pass: the request is queued, the retrieve pass answers it).
-    The cache key is the record and its source URLs, not the fetched text: an article re-fetched
-    in the next batch round (edited, or cut differently) must find the queued answer, not queue a
-    new request every round.
+    The cache key includes a fingerprint of the article text (an edited article is asked again).
+    The article is re-fetched in the retrieve pass, so the collect pass pins its fingerprint
+    (``_enrichment_fingerprint``) and the retrieve pass reuses it.
     """
     if not source_text:
         return {}
@@ -1349,18 +1454,36 @@ def _enrich_equipment_data(
     )
 
     try:
+        pin_id = _enrichment_cache_key(
+            grok_client, identifier, common_name, category, source_urls, None
+        )
+        fingerprint, pins, pinned = _enrichment_fingerprint(
+            grok_client, pin_id, source_text
+        )
         # Use extract_json: the model wraps JSON in a ```json fence, which a bare
         # json.loads(chat_completion(...)) cannot parse (it silently returned {} for
         # every record — caught by a live run). extract_json strips the fence.
-        enriched = grok_client.extract_json(
-            prompt,
-            temperature=0.1,
-            use_cache=True,
-            cache_type="equipment_enrichment",
-            cache_key=_enrichment_cache_key(
-                grok_client, identifier, common_name, category, source_urls
-            ),
-        )
+        try:
+            enriched = grok_client.extract_json(
+                prompt,
+                temperature=0.1,
+                use_cache=True,
+                cache_type="equipment_enrichment",
+                cache_key=_enrichment_cache_key(
+                    grok_client,
+                    identifier,
+                    common_name,
+                    category,
+                    source_urls,
+                    fingerprint,
+                ),
+            )
+        except BatchModeCollecting:
+            if pin_id:  # the retrieve pass keys on this, not its re-fetch
+                _pin_write(pins, pin_id, fingerprint)
+            raise
+        if pinned and pin_id:
+            _pin_drop(pins, pin_id)
         logger.debug("Enriched data for %s", common_name)
         return enriched if isinstance(enriched, dict) else {}
     except BatchModeCollecting:

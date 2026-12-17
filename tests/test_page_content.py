@@ -223,3 +223,17 @@ def test_the_current_checksum_is_compared_next_time(saved):
     state = saved["01HFETCHEVENT"]
     out = fr._compare(_kept(), state, _page(ad="Another ad"), NOW + 1, LATER + 1)
     assert out == fr.UNCHANGED
+
+
+def test_text_fingerprint_ignores_whitespace_not_edits_and_does_not_parse_html():
+    from src.utils.page_content import text_fingerprint
+
+    base = text_fingerprint("The M4  Sherman\n\nwas a tank.")
+    assert base.startswith("sha256:") and len(base) == 71
+    assert text_fingerprint(" The M4 Sherman was a tank. ") == base
+    assert (
+        text_fingerprint("The M4\u00a0Sherman was a tank.") == base
+    )  # NFKC: nbsp is a space
+    assert text_fingerprint("The M4 Sherman was a medium tank.") != base
+    # plain text, not HTML: markup is part of the text
+    assert text_fingerprint("<nav>menu</nav><p>The M4 Sherman was a tank.</p>") != base

@@ -238,9 +238,14 @@ each to the helper, one PR each:
 - `src/extraction/supplemental.py` (~1098) `supplemental:v1`: volatile prompt excluded by design; add the
   template fingerprint.
 - `src/extraction/equipment_disambiguation.py` `_grok_cache_key` (`equipment_disambiguation:v2`): no template.
-- `src/extraction/equipment.py` `_enrichment_cache_key`: has the template now; the fetched article text is
-  deliberately not an input (a re-fetched article must find the queued batch answer). Decide whether to key on
-  a stable content hash of the article.
+- `src/extraction/equipment.py` `_enrichment_cache_key`: DONE (owner 2026-12-16, "Yes"): the key includes
+  `page_content.text_fingerprint` of the fetched article text (whitespace/chrome-insensitive), so an article
+  edited upstream under the same URL gets a fresh answer. Batch: the retrieve pass re-fetches the article, which
+  may differ, so the collect pass pins the fingerprint with the queued request (`equipment_enrichment_pin`
+  cache kind) and the retrieve pass reuses it; the pin is dropped once answered. Supersedes the earlier
+  decision to leave the article text out of the key. ONE-TIME COST: every existing `equipment_enrichment`
+  cache entry is keyed without the fingerprint, so each record is asked once more (about the 53 entries of the
+  cost table below, plus any later ones); the pin is book-scoped and expires after 48 h.
 - `src/enrichment/fetch_review.py` (~718): content-hash key, no template or model.
 
 
