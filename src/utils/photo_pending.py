@@ -86,31 +86,89 @@ def queue_moves(
     moves: Iterable[Move],
     source: str = SOURCE_DEDUP_UI,
     output_root: Optional[Path] = None,
+    queued_out: Optional[List[Dict[str, str]]] = None,
 ) -> int:
     """Queue each move (one object per ``MAX_IMAGES`` images); returns how many objects were queued.
     A move that could not be queued is said and skipped: the merge is real and the survivor already
     holds the photos in its ``images[]``, and ``scripts/repair_photo_records.py`` finishes the
-    record."""
-    from src.utils.ids import new_ulid
-
-    queued = 0
-    for entity, old_id, new_id, images in moves:
-        images = _queueable(entity, old_id, new_id, images or [])
-        if not images or not old_id or not new_id or old_id == new_id:
-            continue
-        for start in range(0, len(images), MAX_IMAGES):
-            item = {
-                "entity": entity,
-                "old_id": old_id,
-                "new_id": new_id,
-                "images": images[start : start + MAX_IMAGES],
-                "queued_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-                "source": source,
-            }
-            queued += _queue_one(f"{new_ulid()}.json", item, output_root)
+    record. ``queued_out``: each object written is appended as ``{"name", "old_id", "new_id"}``
+    (the review UI journals them, so an undo can retract the ones not applied yet)."""
+    queued = sum(_queue_move(m, source, output_root, queued_out) for m in moves)
     if queued:
         observe("photo_pending", "queued", status="ok", moves=queued, source=source)
     return queued
+
+
+def is_queue_name(name: str) -> bool:
+    """Whether ``name`` is the name of a queue object (a ULID and ``.json``)."""
+    return _NAME.fullmatch(name) is not None
+
+
+def _queue_move(
+    move: Move,
+    source: str,
+    output_root: Optional[Path],
+    queued_out: Optional[List[Dict[str, str]]],
+) -> int:
+    """Queue one move (one object per ``MAX_IMAGES`` images); the number of objects written."""
+    from src.utils.ids import new_ulid
+
+    entity, old_id, new_id, images = move
+    images = _queueable(entity, old_id, new_id, images or [])
+    if not images or not old_id or not new_id or old_id == new_id:
+        return 0
+    written = 0
+    for start in range(0, len(images), MAX_IMAGES):
+        item = {
+            "entity": entity,
+            "old_id": old_id,
+            "new_id": new_id,
+            "images": images[start : start + MAX_IMAGES],
+            "queued_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "source": source,
+        }
+        name = f"{new_ulid()}.json"
+        if _queue_one(name, item, output_root):
+            written += 1
+            if queued_out is not None:
+                queued_out.append({"name": name, "old_id": old_id, "new_id": new_id})
+    return written
+
+
+def retract(
+    names: Iterable[str], output_root: Optional[Path] = None
+) -> Tuple[List[str], List[str], List[str]]:
+    """Take back queued moves (the undo of a merge): (deleted, applied, failed). ``deleted``: still
+    queued, now removed, so the drain never applies them. ``applied``: no longer queued (a drain
+    applied it, or it was never stored): its photo records were already repointed. ``failed``:
+    the store could not be read or written (said). A name that is not a queue object name is
+    ignored: the names come from a stored journal, never trusted."""
+    store = _store(output_root)
+    deleted: List[str] = []
+    applied: List[str] = []
+    failed: List[str] = []
+    for name in names:
+        if not isinstance(name, str) or not is_queue_name(name):
+            continue
+        try:
+            if store.exists(name):
+                store.delete(name)
+                deleted.append(name)
+            else:
+                applied.append(name)
+        except Exception as e:  # noqa: BLE001 - said; the undo reports it
+            failed.append(name)
+            observe_error(
+                "photo_pending",
+                "retract_failed",
+                name=name,
+                err=type(e).__name__,
+                note="a queued photo move of an undone merge could not be removed, so a phase "
+                "task may still repoint those photo records to the survivor: check "
+                "s3:DeleteObject on output/photos/pending_moves/ for the dedup UI role, then "
+                "undo again",
+            )
+    return deleted, applied, failed
 
 
 def _queueable(entity: str, old_id: str, new_id: str, images: List[Any]) -> List[Any]:

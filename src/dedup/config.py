@@ -36,6 +36,9 @@ _DEFAULTS: Dict[str, Any] = {
         "near_weight": 0.4,
         "loose_weight": 0.15,
         "cross_document_weight": 0.0,
+        # two different first names on one surname named together are two people seen
+        # together: this instead of the proximity weight
+        "different_given_penalty": -0.8,
     },
     "conflicting_middle_initial_weight": -5.0,
     # Disambiguation veto: two FULL names whose surnames differ (beyond an OCR/spelling

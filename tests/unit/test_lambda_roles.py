@@ -344,9 +344,15 @@ def test_the_ui_roles_delete_only_inside_their_prefixes():
     assert deletes("DedupAuthRole") == []
     assert deletes("MetricsRole") == []
     base = f"arn:aws:s3:::{BUCKET}"
+    # the four entity folders, and the photo moves a merge queued (an undo takes them back)
     assert sorted(deletes("DedupUIRole")) == sorted(
-        f"{base}/output/{p}/*"
-        for p in ("people", "places", "people_groups", "equipment")
+        [
+            *(
+                f"{base}/output/{p}/*"
+                for p in ("people", "places", "people_groups", "equipment")
+            ),
+            f"{base}/output/photos/pending_moves/*",
+        ]
     )
 
 

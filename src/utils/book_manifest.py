@@ -94,6 +94,37 @@ class BookManifest:
                 result[et] = files
         return result
 
+    def books_listing(self, entity_type: str, names: List[str]) -> Dict[str, List[str]]:
+        """``{file name: [books whose manifest of entity_type lists it]}`` for ``names`` (only the
+        names some book lists). Read BEFORE a merge so its undo can list the merged-away file in
+        those books again. Raises on a store error (the caller reports it)."""
+        wanted = {n for n in names if n}
+        found: Dict[str, List[str]] = {}
+        if not wanted:
+            return found
+        for book, listed in self._manifests_of(entity_type):
+            for name in wanted & listed:
+                found.setdefault(name, []).append(book)
+        return found
+
+    def _manifests_of(self, entity_type: str):
+        """(book, listed file names) of every book's manifest of ``entity_type``."""
+        if self._table:
+            from src.utils.ddb_scan import scan_prefix
+
+            head, suffix = "book_manifest#", f"#{entity_type}"
+            for item in scan_prefix(self._table, head):
+                key = str(item["cache_key"])
+                if key.endswith(suffix):
+                    names = {str(n) for n in item.get("filenames") or ()}
+                    yield key[len(head) : -len(suffix)], names
+        elif self._local_dir:
+            for path in sorted(
+                (self._local_dir / ".manifests").glob(f"*/{entity_type}.json")
+            ):
+                data = json.loads(path.read_text(encoding="utf-8"))
+                yield path.parent.name, set(data) if isinstance(data, list) else set()
+
     def repoint(self, entity_type: str, moves: Dict[str, str]) -> int:
         """Replace each merged-away file name (a key of ``moves``) by its survivor in EVERY book's
         manifest of ``entity_type`` (D26-3). Returns how many manifests changed. The survivor is

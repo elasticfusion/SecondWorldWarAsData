@@ -231,10 +231,13 @@ def test_the_review_ui_merge_unions_by_the_rule_and_writes_before_deleting(
     ui, monkeypatch
 ):
     monkeypatch.setattr(ui, "_append_to_manifest", mock.Mock())
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", mock.Mock())
+    monkeypatch.setattr(
+        ui, "_rebase_event_refs", mock.Mock(return_value=ui.RebaseOutcome())
+    )
     prefix = ui.ENTITY_PREFIXES["places"]
     st = _storage(
         {
+            f"{prefix}/index.json": {},
             f"{prefix}/a.json": {
                 "PlaceID": "01M00000000000000000000001",
                 "name": "Caen",
@@ -253,18 +256,19 @@ def test_the_review_ui_merge_unions_by_the_rule_and_writes_before_deleting(
     calls = []
     st.write_json.side_effect = lambda path, data: calls.append(("write", path, data))
     st.delete.side_effect = lambda path: calls.append(("delete", path))
-    ui._merge_generic_files(
-        "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
-    )
-    assert [c[0] for c in calls] == ["write", "delete"]
+    ui._merge_files("places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st)
+    kinds = [c[0] for c in calls]
+    assert kinds[-1] == "delete" and set(kinds[:-1]) == {"write"}
+    assert calls[0][1] == f"{prefix}/a.json"  # the survivor first, the index after it
     assert [m["MentionID"] for m in calls[0][2]["event_mentions"]] == [MA, MC]
 
 
 def test_a_failed_primary_write_deletes_nothing(ui, monkeypatch):
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", mock.Mock())
+    monkeypatch.setattr(ui, "_rebase_event_refs", mock.Mock())
     prefix = ui.ENTITY_PREFIXES["places"]
     st = _storage(
         {
+            f"{prefix}/index.json": {},
             f"{prefix}/a.json": {
                 "PlaceID": "01M00000000000000000000001",
                 "event_mentions": [],
@@ -277,11 +281,38 @@ def test_a_failed_primary_write_deletes_nothing(ui, monkeypatch):
     )
     st.write_json.side_effect = RuntimeError("s3 down")
     with pytest.raises(RuntimeError):
-        ui._merge_generic_files(
+        ui._merge_files(
             "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
         )
     st.delete.assert_not_called()
-    ui._rebase_event_refs_storage.assert_not_called()
+    ui._rebase_event_refs.assert_not_called()
+
+
+def test_a_primary_write_the_guard_refuses_deletes_nothing(ui, monkeypatch):
+    """M2: storage.write_json returning False (its guard refused) stops before any delete."""
+    monkeypatch.setattr(ui, "_rebase_event_refs", mock.Mock())
+    prefix = ui.ENTITY_PREFIXES["places"]
+    st = _storage(
+        {
+            f"{prefix}/index.json": {},
+            f"{prefix}/a.json": {
+                "PlaceID": "01M00000000000000000000001",
+                "name": "Caen",
+            },
+            f"{prefix}/b.json": {
+                "PlaceID": "01M00000000000000000000002",
+                "name": "caen",
+                "event_mentions": [_m(SE2, "q", MC, eid=EV)],
+            },
+        }
+    )
+    st.write_json.return_value = False
+    out = ui._merge_files(
+        "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
+    )
+    assert out["statusCode"] == 422
+    st.delete.assert_not_called()
+    ui._rebase_event_refs.assert_not_called()
 
 
 # --- alt_title in both places (2026-11-14: 4 reconcile merges rejected by the write guard) -------

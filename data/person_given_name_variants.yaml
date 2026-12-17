@@ -1,0 +1,50 @@
+# First-name nicknames and spelling variants, for the people duplicate detector
+# (src/dedup/find_duplicate_people._different_given / _namesake_risk).
+#
+# PROVENANCE / SCOPE: OUR OWN curated, growable list (not an authoritative registry). Every row is
+# a group of lower-case first names that one person may be called by: the detector does not
+# count two first names of one group as DIFFERENT first names (no "named together with different
+# first names" penalty, no event-overlap veto, no rank-gap namesake risk). It is never evidence
+# FOR a merge by itself, and a candidate still goes to human review. A name may be in several rows
+# (ted: Edward, Theodore); two names are related when they share a row. Add a row only for a
+# nickname or variant whose first letter differs from, or is not a prefix of, the full name
+# (Sam / Samuel, Dan / Daniel and J. / John are already compatible without a row).
+
+variants:
+  # English nicknames
+  - [william, bill, billy, will, willy, willie, wilhelm, willi]
+  - [james, jim, jimmy, jimmie]
+  - [robert, bob, bobby, rob, robbie]
+  - [richard, dick, dickie, rick, ricky, richie]
+  - [john, jack, johnny, jon, johann, johannes, hans]
+  - [edward, ted, teddy, ed, eddie, eddy, ned]
+  - [theodore, ted, teddy, theo]
+  - [henry, harry, hank, hal, heinrich, henri]
+  - [harold, harry, hal]
+  - [charles, chuck, charlie, charley]
+  - [joseph, joe, joey, josef]
+  - [thomas, tom, tommy]
+  - [michael, mike, mikey, mickey, mick]
+  - [anthony, tony, antony]
+  - [frederick, fred, freddie, freddy, friedrich, fritz, frederic, fredrick]
+  - [francis, frank, frankie, franz]
+  - [alexander, alex, sandy, sasha]
+  - [walter, walt, wally, walther]
+  - [lawrence, laurence, larry, lorenz]
+  - [louis, lou, lewis, ludwig]
+  - [elizabeth, betty, liz, lizzie, eliza, beth]
+  - [margaret, peggy, maggie, meg, marge, margie]
+  - [katherine, catherine, katharine, kate, katie, kathy]
+  # German / continental spellings of one name
+  - [carl, karl]
+  - [curt, kurt]
+  - [conrad, konrad]
+  - [george, georg]
+  - [ernest, ernst]
+  - [hermann, herman]
+  - [eric, erik, erich]
+  - [rudolph, rudolf]
+  - [adolph, adolf]
+  - [bernhard, bernard]
+  - [gerhard, gerard]
+  - [gunther, guenther, gunter, guenter]

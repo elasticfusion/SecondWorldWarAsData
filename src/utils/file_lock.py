@@ -741,6 +741,15 @@ def _note_refusal(reason: str, alerted: bool = False) -> None:
     _refusal.value = (reason, alerted)
 
 
+def last_refusal_reason() -> str:
+    """Why the write guard last refused a record on this thread (the validator keyword and the
+    field names, never record values; sanitised, at most 160 characters), or "unknown".
+    """
+    from src.utils.observe import _safe
+
+    return _safe(getattr(_refusal, "value", ("unknown", False))[0], 160)
+
+
 def _alert_refused(scope: str, filepath: Path, entity: Optional[str] = None) -> None:
     """The ONE alert for a record the write guard refused (write_json_with_lock and locked_json's
     save share it, so a refusal is never alerted twice). Every refusal is a counted warning keyed

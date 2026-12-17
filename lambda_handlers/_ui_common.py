@@ -24,7 +24,9 @@ from src.ingestion.book_slug import is_safe_slug
 from src.utils.entity_records import is_record_file
 from src.utils.observe import observe_error
 
-_SNAPSHOT_ID = re.compile(r"^[0-9]{10,16}$")
+# milliseconds since the epoch, then (since the merge-snapshot ids became collision-free) a
+# dash and 12 characters of a ULID's random part; the older ids are the digits alone
+_SNAPSHOT_ID = re.compile(r"[0-9]{10,16}(?:-[0-9A-HJKMNP-TV-Z]{12})?")
 
 # The page's own inline script/style only; data only from this origin; no framing; no forms.
 _BASE_CSP = (
@@ -157,27 +159,6 @@ def body_str(body: dict, key: str, *, default: Optional[str] = None) -> str:
     return value
 
 
-def body_index(body: dict, key: str, *, default: int = 0) -> int:
-    """``body[key]`` as a non-negative int (bool and strings are refused)."""
-    value = body.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise UiError(400, f"{key} must be a non-negative integer")
-    return value
-
-
-def body_index_set(body: dict, key: str) -> set:
-    """``body[key]`` as a set of non-negative ints (default empty)."""
-    value = body.get(key, [])
-    if not isinstance(value, list) or len(value) > 1000:
-        raise UiError(400, f"{key} must be a list of integers")
-    out = set()
-    for item in value:
-        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
-            raise UiError(400, f"{key} must be a list of integers")
-        out.add(item)
-    return out
-
-
 def body_str_set(body: dict, key: str) -> set:
     """``body[key]`` as a set of file names (each a safe plain name; default empty)."""
     value = body.get(key, [])
@@ -224,13 +205,13 @@ def write_json_checked(storage: Any, path: str, data: dict) -> bool:
 
     if not _validate_entity(Path(path), copy.deepcopy(data), record_stats=False):
         return False
-    storage.write_json(path, data)
-    return True
+    # the storage's own guard may still refuse (it returns False then, never raises)
+    return storage.write_json(path, data) is not False
 
 
 def safe_snapshot_id(value: Any) -> str:
-    """A merge snapshot id (milliseconds since the epoch, digits only), else a 400."""
-    if not isinstance(value, str) or not _SNAPSHOT_ID.match(value):
+    """A merge snapshot id (``_SNAPSHOT_ID``), else a 400."""
+    if not isinstance(value, str) or not _SNAPSHOT_ID.fullmatch(value):
         raise UiError(400, "invalid snapshot_id")
     return value
 

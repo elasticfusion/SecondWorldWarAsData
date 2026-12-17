@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import List, Dict, Any, Set, Optional
 from difflib import SequenceMatcher
 
-from src.utils.entity_records import mention_sub_event
-from src.dedup.rank_grades import name_words, rank_signal
+from src.utils.entity_records import is_record_file, load_record, mention_sub_event
+from src.dedup.rank_grades import name_tokens, name_words, rank_signal
 from src.utils.observe import observe_info, observe_warn_counted
 
 logger = logging.getLogger(__name__)
@@ -59,28 +59,10 @@ def _similarity_ratio(name1: str, name2: str) -> float:
 
 @lru_cache(maxsize=5000)
 def _core_name_tokens(name: str) -> tuple:
-    """The name's words without ranks/titles and suffixes ("Lt. Col. Robert G. Cole, Jr." ->
-    ("Robert", "G", "Cole"))."""
-    titles = {
-        "general",
-        "colonel",
-        "major",
-        "captain",
-        "lieutenant",
-        "field",
-        "marshal",
-        "admiral",
-        "commander",
-        "sergeant",
-    }
-    suffixes = {"jr.", "jr", "sr.", "sr", "ii", "iii", "iv"}
-    return tuple(
-        p.strip(".,")
-        for p in name.split()
-        if p.strip(".,")
-        and p.lower().strip(".,") not in titles
-        and p.lower().strip(".,") not in suffixes
-    )
+    """The name's words without its leading rank/title phrase and suffix ("Lt. Col. Robert G.
+    Cole, Jr." -> ("Robert", "G", "Cole")): ``rank_grades.name_tokens``, the one owner of rank
+    and title words."""
+    return tuple(name_tokens(name))
 
 
 @lru_cache(maxsize=5000)
@@ -95,29 +77,29 @@ def _extract_last_name(name: str) -> str:
     return name.lower()
 
 
-def _has_shared_biographical_data(person1: Dict, person2: Dict) -> bool:
-    """Check if two people share biographical data."""
-    bio1 = person1.get("biographical_profile", {})
-    bio2 = person2.get("biographical_profile", {})
+def _bio(person: Dict) -> Dict:
+    """The record's biographical profile ({} when absent or not an object)."""
+    bio = person.get("biographical_profile")
+    return bio if isinstance(bio, dict) else {}
 
+
+def _has_shared_biographical_data(person1: Dict, person2: Dict) -> bool:
+    """Check if two people share biographical data: the same birth date, or the same
+    nationality and birth year."""
+    bio1, bio2 = _bio(person1), _bio(person2)
     if not bio1 or not bio2:
         return False
+    birth1 = str(bio1.get("birth_date") or "")
+    birth2 = str(bio2.get("birth_date") or "")
+    if birth1 and birth1 == birth2:
+        return True
+    nat, year = bio1.get("nationality"), _birth_year(birth1)
+    return bool(nat and nat == bio2.get("nationality") and year == _birth_year(birth2))
 
-    # Check birth date
-    if bio1.get("birth_date") and bio2.get("birth_date"):
-        if bio1["birth_date"] == bio2["birth_date"]:
-            return True
 
-    # Check nationality + birth year
-    if bio1.get("nationality") and bio2.get("nationality"):
-        if bio1["nationality"] == bio2["nationality"]:
-            birth1 = bio1.get("birth_date") or ""
-            birth2 = bio2.get("birth_date") or ""
-            if len(birth1) >= 4 and len(birth2) >= 4:
-                if birth1[:4] == birth2[:4]:
-                    return True
-
-    return False
+def _birth_year(birth: str) -> Optional[str]:
+    """The first four characters of a birth date (its year), or None for a shorter one."""
+    return birth[:4] if len(birth) >= 4 else None
 
 
 def _has_shared_positions(person1: Dict, person2: Dict) -> bool:
@@ -136,20 +118,23 @@ def _has_shared_positions(person1: Dict, person2: Dict) -> bool:
         "army commander",
     }
 
-    positions1 = set()
-    positions2 = set()
+    def _positions(person: Dict) -> set:
+        out = set()
+        for mention in _mentions(person):
+            pos = mention.get("position_at_event")
+            if isinstance(pos, str) and pos and pos.lower() not in generic:
+                out.add(pos.lower())
+        return out
 
-    for mention in person1.get("event_mentions", []):
-        pos = mention.get("position_at_event")
-        if pos and pos.lower() not in generic:
-            positions1.add(pos.lower())
+    return bool(_positions(person1) & _positions(person2))
 
-    for mention in person2.get("event_mentions", []):
-        pos = mention.get("position_at_event")
-        if pos and pos.lower() not in generic:
-            positions2.add(pos.lower())
 
-    return bool(positions1 & positions2)
+def _mentions(person: Dict) -> List[Dict]:
+    """The record's event mentions that are objects (a malformed list or entry never raises)."""
+    mentions = person.get("event_mentions") or []
+    if not isinstance(mentions, list):
+        return []
+    return [m for m in mentions if isinstance(m, dict)]
 
 
 # ---------------------------------------------------------------------------
@@ -180,11 +165,13 @@ def build_surname_stats(people: List[Dict]) -> None:
     _total_people = len(people)
     for p in people:
         name = p.get("name", "")
-        if not name:
+        if not isinstance(name, str) or not name:
             continue
         last = _extract_last_name(name)
-        first = name.split()[0].lower().strip(".,") if name.split() else ""
-        _surname_distinct_firsts.setdefault(last, set()).add(first)
+        core = _core_name_tokens(name)
+        firsts = _surname_distinct_firsts.setdefault(last, set())
+        if len(core) >= 2:  # a bare surname ("Capt. Rae") has no first name to count
+            firsts.add(core[0].lower())
         _surname_person_count[last] = _surname_person_count.get(last, 0) + 1
 
 
@@ -396,124 +383,62 @@ def _build_text_index(
             continue
         try:
             data = json.loads(event_file.read_text(encoding="utf-8"))
-            event = data.get("Event", data)
-            for se in event.get("Sub-events", []):
-                seid = se.get("Sub-eventID", "")
-                ft = se.get("Sub-event_fulltext", {})
-                if seid and ft:
-                    index[seid] = " ".join(ft.values())
-        except Exception:
-            continue
+            _index_event_text(data.get("Event", data), index)
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            observe_warn_counted(
+                "dedup",
+                "text_index_file_skipped",
+                key=("people_text_index",),
+                file=event_file.name,
+                error=type(e).__name__,
+                note="an event file could not be read for the proximity text index, so its "
+                "sub-events give no proximity evidence this run (duplicates there may be "
+                "missed): repair the file in output/content, then re-run the dedup",
+            )
     return index
+
+
+def _index_event_text(event: Dict, index: Dict[str, str]) -> None:
+    """Add one event's sub-event full texts (string values only) to ``index``."""
+    for se in event.get("Sub-events") or []:
+        if not isinstance(se, dict):
+            continue
+        seid = se.get("Sub-eventID", "")
+        ft = se.get("Sub-event_fulltext") or {}
+        texts = (
+            [v for v in ft.values() if isinstance(v, str)]
+            if isinstance(ft, dict)
+            else []
+        )
+        if seid and texts:
+            index[seid] = " ".join(texts)
 
 
 def _person_sub_event_ids(person: Dict) -> Set[str]:
     """Get set of Sub-eventIDs a person is mentioned in."""
-    return {
-        mention_sub_event(m)
-        for m in person.get("event_mentions", [])
-        if mention_sub_event(m)
-    }
+    return {mention_sub_event(m) for m in _mentions(person) if mention_sub_event(m)}
 
 
-def _get_person_titles(person: Dict) -> List[str]:
-    """Extract distinctive titles/ranks from biographical profile."""
-    bp = person.get("biographical_profile", {})
-    titles = []
-    for rank_entry in bp.get("ranks", []):
-        rank = rank_entry.get("rank", "")
-        # Only keep multi-word titles (not generic "General", "Colonel")
-        if rank and len(rank.split()) > 1:
-            titles.append(rank.lower())
-    return titles
-
-
-def _names_within_distance(
-    text: str, name1: str, name2: str, max_words: int = 1000
-) -> bool:
-    """Check if any occurrence of name1 is within max_words of name2 in text."""
-    text_lower = text.lower()
-    n1 = name1.lower()
-    n2 = name2.lower()
-
-    # Also check last-name-only variants
-    last1 = _extract_last_name(name1)
-    last2 = _extract_last_name(name2)
-    variants1 = {n1, last1}
-    variants2 = {n2, last2}
-
-    words = _WORD_SPLIT.split(text_lower)
-    word_text = " ".join(words)  # normalized spacing
-
-    for v1 in variants1:
-        for v2 in variants2:
-            if v1 == v2:
-                continue  # same string, skip
-            # Find all positions of each variant
-            pos1 = [m.start() for m in re.finditer(re.escape(v1), word_text)]
-            pos2 = [m.start() for m in re.finditer(re.escape(v2), word_text)]
-            if not pos1 or not pos2:
-                continue
-            for p1 in pos1:
-                for p2 in pos2:
-                    # Count words between the two positions
-                    start = min(p1, p2)
-                    end = max(p1, p2)
-                    between = word_text[start:end]
-                    word_count = len(_WORD_SPLIT.split(between))
-                    if word_count <= max_words:
-                        return True
-    return False
-
-
-def _check_proximity(
-    person1: Dict,
-    person2: Dict,
-    text_index: Dict[str, str],
-) -> bool:
-    """Check if two people's names or titles appear near each other in source text."""
-    name1 = person1.get("name", "")
-    name2 = person2.get("name", "")
-    if not name1 or not name2:
-        return False
-
-    # Get sub-events where either person is mentioned
-    se_ids = _person_sub_event_ids(person1) | _person_sub_event_ids(person2)
-
-    # Also check if one person's title appears near the other's name
-    titles1 = _get_person_titles(person1)
-    titles2 = _get_person_titles(person2)
-
-    for seid in se_ids:
-        text = text_index.get(seid, "")
-        if not text:
-            continue
-        # Name-to-name proximity
-        if _names_within_distance(text, name1, name2):
-            return True
-        # Title-to-name proximity (person1's title near person2's name)
-        for title in titles1:
-            if _names_within_distance(text, title, name2):
-                return True
-        for title in titles2:
-            if _names_within_distance(text, title, name1):
-                return True
-    return False
+def _squash(text: str) -> str:
+    """``text`` in lower case with every run of whitespace one space: the form the names are
+    searched for in (the source text and each name variant are normalised the same way, so a name
+    written over a line break or with a double space is found)."""
+    return " ".join(_WORD_SPLIT.split(text.lower()))
 
 
 def _min_distance_in_text(text: str, name1: str, name2: str):
     """Minimum word-distance between any occurrence of name1 and name2 (incl.
     last-name variants) within one text, or None if both never co-occur."""
-    word_text = " ".join(_WORD_SPLIT.split(text.lower()))
-    variants1 = {name1.lower(), _extract_last_name(name1)}
-    variants2 = {name2.lower(), _extract_last_name(name2)}
+    word_text = _squash(text)
+    variants1 = {_squash(name1), _squash(_extract_last_name(name1))}
+    variants2 = {_squash(name2), _squash(_extract_last_name(name2))}
     best = None
     for v1 in variants1:
         for v2 in variants2:
             if v1 == v2 or not v1 or not v2:
                 continue
-            pos1 = [m.start() for m in re.finditer(re.escape(v1), word_text)]
-            pos2 = [m.start() for m in re.finditer(re.escape(v2), word_text)]
+            pos1 = _word_positions(v1, word_text)
+            pos2 = _word_positions(v2, word_text)
             for p1 in pos1:
                 for p2 in pos2:
                     between = word_text[min(p1, p2) : max(p1, p2)]
@@ -521,6 +446,13 @@ def _min_distance_in_text(text: str, name1: str, name2: str):
                     if best is None or d < best:
                         best = d
     return best
+
+
+def _word_positions(phrase: str, text: str) -> List[int]:
+    """Start offsets of ``phrase`` in ``text`` as whole words ("cole" is not in "nicole", "ward"
+    not in "forward"); a phrase ending in a dot ("jr.") still matches."""
+    pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
+    return [m.start() for m in re.finditer(pattern, text)]
 
 
 def _min_name_distance(person1: Dict, person2: Dict, text_index: Dict[str, str]):
@@ -583,27 +515,45 @@ def _check_shared_bio(
 
 def _check_shared_external_urls(p1: Dict, p2: Dict) -> tuple[list[str], float]:
     """Check: Shared Wikipedia or Grokipedia URLs — very high confidence match."""
-    urls1: set = set()
-    urls2: set = set()
-    for p, urls in [(p1, urls1), (p2, urls2)]:
-        # Wikipedia URL
-        wiki = p.get("wikipedia_url") or p.get("source_metadata", {}).get(
-            "wikipedia_url", ""
-        )
-        if wiki:
-            urls.add(wiki)
-        # Grokipedia URLs
-        for u in p.get("grokipedia_urls", []):
-            urls.add(u)
-        # Also check biography_sources
-        for src in p.get("biographical_profile", {}).get("biography_sources", []):
-            url = src.get("url", "")
-            if "wikipedia.org" in url or "grokipedia.com" in url:
-                urls.add(url)
-    shared = urls1 & urls2
+    shared = _external_urls(p1) & _external_urls(p2)
     if shared:
         return [f"Shared external URL: {next(iter(shared))}"], 3.0
     return [], 0.0
+
+
+def _external_urls(p: Dict) -> set:
+    """The record's Wikipedia / Grokipedia URLs: its own, its source metadata's, its
+    biography sources' (malformed shapes are ignored)."""
+    urls: set = set()
+    meta = p.get("source_metadata")
+    wiki = p.get("wikipedia_url") or (
+        meta.get("wikipedia_url") if isinstance(meta, dict) else ""
+    )
+    if isinstance(wiki, str) and wiki:
+        urls.add(wiki)
+    urls.update(_strings(p.get("grokipedia_urls")))
+    urls.update(_bio_source_urls(p))
+    return urls
+
+
+def _bio_source_urls(p: Dict) -> set:
+    """The Wikipedia / Grokipedia URLs among the record's biography sources."""
+    sources = _bio(p).get("biography_sources")
+    urls = (
+        [src.get("url") for src in sources if isinstance(src, dict)]
+        if isinstance(sources, list)
+        else []
+    )
+    return {u for u in _strings(urls) if "wikipedia.org" in u or "grokipedia.com" in u}
+
+
+def _strings(value: Any) -> list:
+    """The non-empty strings of a list value ([] for anything else)."""
+    return (
+        [v for v in value if isinstance(v, str) and v]
+        if isinstance(value, list)
+        else []
+    )
 
 
 _SAME_PHOTO_WEIGHT = 1.5  # the same bytes, found and vision-confirmed for both names
@@ -700,47 +650,33 @@ def _check_middle_name_variant(
     Matches: 'Omar N. Bradley' vs 'Omar Bradley',
              'J. Lawton Collins' vs 'Lawton Collins',
              'George S. Patton, Jr.' vs 'George Patton'.
+    If both carry a comparable middle initial/name and they CONFLICT (George S. vs George P.
+    Patton) it is an author disambiguation, not a variant: no match here (the conflict is scored
+    negatively separately).
     """
-    if last1 != last2:
+    if last1 != last2 or _conflicting_middle_initial(name1, name2):
         return [], 0.0
-
-    suffixes = {"jr.", "jr", "sr.", "sr", "ii", "iii", "iv"}
-
-    def _core_parts(name: str) -> list[str]:
-        return [
-            p.strip(".,").lower()
-            for p in name.split()
-            if p.strip(".,").lower() not in suffixes and len(p.strip(".,")) > 1
-        ]
-
-    parts1 = _core_parts(name1)
-    parts2 = _core_parts(name2)
-    if not parts1 or not parts2:
-        return [], 0.0
-
-    # If both carry a comparable middle initial/name and they CONFLICT (George S. vs
-    # George P. Patton), this is NOT a variant match — it is an author disambiguation.
-    # Return no positive match here; the conflict is scored (negatively) separately.
-    if _conflicting_middle_initial(name1, name2):
-        return [], 0.0
-
-    # Same first name and same last name — middle differs
-    if parts1[0] == parts2[0] and parts1[-1] == parts2[-1]:
+    # the name's words without rank, title and suffix (rank_grades), initials left out
+    parts1 = [w for w in name_words(name1) if len(w) > 1]
+    parts2 = [w for w in name_words(name2) if len(w) > 1]
+    if parts1 and parts2 and _middle_variant(parts1, parts2):
         return ["Middle name/initial variant"], 0.5
-
-    # One has initial that matches the other's first letter
-    # e.g., "J. Lawton Collins" vs "Lawton Collins"
-    shorter, longer = (
-        (parts1, parts2) if len(parts1) <= len(parts2) else (parts2, parts1)
-    )
-    if shorter[-1] == longer[-1]:  # same last name
-        # Check if shorter's non-last parts are a subset of longer's
-        short_firsts = set(shorter[:-1])
-        long_firsts = set(longer[:-1])
-        if short_firsts and short_firsts <= long_firsts:
-            return ["Middle name/initial variant"], 0.5
-
     return [], 0.0
+
+
+def _middle_variant(parts1: list[str], parts2: list[str]) -> bool:
+    """Same first and last word (the middle differs), or the shorter name's given words are
+    among the longer's with the same last word ("Lawton Collins" / "J. Lawton Collins").
+    """
+    if parts1[0] == parts2[0] and parts1[-1] == parts2[-1]:
+        return True
+    shorter, longer = sorted((parts1, parts2), key=len)
+    short_firsts = set(shorter[:-1])
+    return (
+        shorter[-1] == longer[-1]
+        and bool(short_firsts)
+        and short_firsts <= set(longer[:-1])
+    )
 
 
 def _given_tokens(name: str) -> list[str]:
@@ -769,7 +705,7 @@ def _namesake_risk(name1: str, name2: str) -> bool:
     if _is_ambiguous_name(name1) or _is_ambiguous_name(name2):
         return True
     g1, g2 = _given_tokens(name1), _given_tokens(name2)
-    return bool(g1 and g2 and g1[0][0] != g2[0][0])
+    return bool(g1 and g2 and _given_letters_differ(g1[0], g2[0]))
 
 
 def _check_initials(
@@ -787,21 +723,10 @@ def _check_initials(
 
 
 def _middle_tokens(name: str) -> list[str]:
-    """Core (non-suffix, len>1) tokens EXCLUDING first + last — i.e. middle names."""
-    suffixes = {"jr.", "jr", "sr.", "sr", "ii", "iii", "iv"}
-    core = [
-        p.strip(".,").lower()
-        for p in name.split()
-        if p.strip(".,").lower() not in suffixes and len(p.strip(".,")) > 1
-    ]
-    # include single-letter initials as middles too (compare on first letter)
-    initials = [
-        p.strip(".,").lower()
-        for p in name.split()
-        if len(p.strip(".,")) == 1 and p.strip(".,").isalpha()
-    ]
-    mids = core[1:-1] if len(core) >= 2 else []
-    return [m[0] for m in mids] + [i for i in initials]
+    """The first letters of the name's MIDDLE names or initials: its given words (rank, title
+    and suffix off) after the first. A leading first-name initial is the first name, not a
+    middle ("J. Lawton Collins" -> ["l"], as "Joseph Lawton Collins")."""
+    return [t[0] for t in _given_tokens(name)[1:] if t and t[0].isalpha()]
 
 
 def _conflicting_middle_initial(name1: str, name2: str) -> bool:
@@ -881,15 +806,110 @@ def _check_different_surname(
     return [f"Different surnames: {last1} vs {last2}"], cfg.different_surname_weight
 
 
-def _check_event_overlap(p1: Dict, p2: Dict) -> tuple[list[str], float]:
-    """Check: High overlap in Sub-eventIDs suggests same entity with different name/title."""
-    mentions1 = p1.get("event_mentions", [])
-    mentions2 = p2.get("event_mentions", [])
-    if not mentions1 or not mentions2:
-        return [], 0.0
+GIVEN_VARIANTS_PATH = PROJECT_ROOT / "data" / "person_given_name_variants.yaml"
 
-    se_ids1 = {m.get("Sub-eventID") or m.get("Sub_eventID") for m in mentions1} - {None}
-    se_ids2 = {m.get("Sub-eventID") or m.get("Sub_eventID") for m in mentions2} - {None}
+
+@lru_cache(maxsize=1)
+def _given_name_groups() -> Dict[str, frozenset]:
+    """given name (lower case) -> the ids of the groups it belongs to, from
+    ``data/person_given_name_variants.yaml`` (our curated nickname / spelling variants: Bill and
+    William, Karl and Carl). A name can be in several groups (Ted: Edward, Theodore). A missing or
+    malformed file is said and reads as no variants (a nickname is then a different first name:
+    a false split is reviewable, a false merge loses a person)."""
+    import yaml
+
+    groups: Dict[str, set] = {}
+    try:
+        raw = yaml.safe_load(GIVEN_VARIANTS_PATH.read_text(encoding="utf-8")) or {}
+        for i, names in enumerate(raw.get("variants") or []):
+            for n in names:
+                groups.setdefault(str(n).lower(), set()).add(i)
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        observe_warn_counted(
+            "dedup",
+            "given_name_variants_unreadable",
+            key=("people",),
+            error=type(e).__name__,
+            note="data/person_given_name_variants.yaml is missing or malformed, so nicknames "
+            '("Bill" / "William") read as different first names this run: restore or fix the '
+            "file, then re-run the dedup",
+        )
+        return {}
+    return {k: frozenset(v) for k, v in groups.items()}
+
+
+def _given_forms(token: str) -> set:
+    """A first name as compared: itself, its German transliteration (ü -> ue) and its ASCII
+    form (é -> e), lower case, none empty."""
+    t = token.lower()
+    return {f for f in (t, _normalize_german(t), _normalize_unicode(t)) if f}
+
+
+def _given_variants(a: str, b: str) -> bool:
+    """The two first names are one name spelt or shortened two ways: the same in some
+    transliteration, or in one group of the variants table."""
+    groups = _given_name_groups()
+    for x in _given_forms(a):
+        for y in _given_forms(b):
+            if x == y or groups.get(x, frozenset()) & groups.get(y, frozenset()):
+                return True
+    return False
+
+
+def _given_letters_differ(a: str, b: str) -> bool:
+    """The two first names cannot be the same one by their letters: no transliteration of either
+    starts alike, and no nickname / variant relates them (Carl / Karl, Bill / William).
+    """
+    if _given_variants(a, b):
+        return False
+    return not any(x[0] == y[0] for x in _given_forms(a) for y in _given_forms(b))
+
+
+def _given_compatible(a: str, b: str) -> bool:
+    """One pair of transliterated first names: an initial, a short form ("Sam" / "Samuel") or a
+    spelling this alike (``_GIVEN_VARIANT_RATIO``)."""
+    if a[0] != b[0]:
+        return False
+    if len(a) == 1 or len(b) == 1 or a.startswith(b) or b.startswith(a):
+        return True
+    return _similarity_ratio(a, b) >= _GIVEN_VARIANT_RATIO
+
+
+def _different_given(name1: str, name2: str) -> bool:
+    """Both names give a first name (or initial) and they cannot be the same one: different
+    letters, or two full first names unlike each other ("John" / "Walter"); an initial and a
+    name it begins ("J." / "John"), a short form ("Sam" / "Samuel"), a spelling variant
+    ("Dwight" / "Dwlght"), a transliteration ("Jürgen" / "Juergen") or a listed nickname or
+    variant ("Bill" / "William", "Carl" / "Karl": ``data/person_given_name_variants.yaml``) are
+    compatible. A nickname the table does not list reads as different (a false split is
+    reviewable; a false merge loses a person).
+    """
+    g1, g2 = _given_tokens(name1), _given_tokens(name2)
+    if not g1 or not g2:
+        return False
+    a, b = g1[0], g2[0]
+    if _given_variants(a, b):
+        return False
+    if _given_letters_differ(a, b):
+        return True
+    return not any(
+        _given_compatible(x, y) for x in _given_forms(a) for y in _given_forms(b)
+    )
+
+
+_GIVEN_VARIANT_RATIO = 0.8  # two first names this alike are one spelt two ways
+
+
+def _check_event_overlap(
+    p1: Dict, p2: Dict, name1: str = "", name2: str = ""
+) -> tuple[list[str], float]:
+    """Check: High overlap in Sub-eventIDs suggests same entity with different name/title. Two
+    people with different first names named in the same sub-events are two people seen together:
+    no bonus then."""
+    if _different_given(name1, name2):
+        return [], 0.0
+    se_ids1 = _person_sub_event_ids(p1)
+    se_ids2 = _person_sub_event_ids(p2)
 
     if not se_ids1 or not se_ids2:
         return [], 0.0
@@ -909,83 +929,158 @@ def _check_event_overlap(p1: Dict, p2: Dict) -> tuple[list[str], float]:
     return [], 0.0
 
 
-# Known title/role → person name mappings for dedup
-# Format: alias → (target_name, earliest_date, latest_date)
-_TITLE_ALIASES = {
-    "supreme commander": ("eisenhower", "1943-12", "1945-12"),
-    "supreme allied commander": ("eisenhower", "1943-12", "1945-12"),
-    "supreme commander allied expeditionary force": (
-        "eisenhower",
-        "1944-01",
-        "1945-12",
-    ),
-    "supreme command": ("eisenhower", "1943-12", "1945-12"),
-    "hitler": ("adolf hitler", "1889-01", "1945-04"),
-    "patton": ("george patton", "1885-01", "1945-12"),
-    "george patton": ("george s. patton, jr.", "1885-01", "1945-12"),
-    "eisenhower": ("dwight d. eisenhower", "1890-01", "1969-03"),
-    "bradley": ("omar n. bradley", "1893-01", "1981-04"),
-    "montgomery": ("bernard l. montgomery", "1887-01", "1976-03"),
-    "rommel": ("erwin rommel", "1891-01", "1944-10"),
-    "churchill": ("winston s. churchill", "1874-01", "1965-01"),
+TITLE_ALIASES_PATH = PROJECT_ROOT / "data" / "person_title_aliases.yaml"
+
+
+@lru_cache(maxsize=1)
+def _title_aliases() -> Dict[str, tuple]:
+    """alias -> (target name, earliest "YYYY-MM", latest "YYYY-MM") from
+    ``data/person_title_aliases.yaml`` (our curated list). A missing or malformed file is said
+    and reads as no aliases (the title-alias signal is then off for this run)."""
+    import yaml
+
+    try:
+        raw = yaml.safe_load(TITLE_ALIASES_PATH.read_text(encoding="utf-8")) or {}
+        return {
+            str(k).lower(): (str(v["target"]).lower(), str(v["from"]), str(v["to"]))
+            for k, v in (raw.get("aliases") or {}).items()
+            if isinstance(v, dict) and v.get("target")
+        }
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        observe_warn_counted(
+            "dedup",
+            "title_aliases_unreadable",
+            key=("people",),
+            error=type(e).__name__,
+            note="data/person_title_aliases.yaml is missing or malformed, so title aliases "
+            '("Supreme Commander" -> Eisenhower) are not matched this run: restore or fix the '
+            "file, then re-run the dedup",
+        )
+        return {}
+
+
+# Allied / Axis spellings: the demonyms, country names and the ISO codes extraction writes
+_ALLIED = {
+    "american", "british", "french", "canadian", "polish", "us", "uk", "usa", "gbr",
+    "fra", "can", "pol", "united states", "united kingdom", "great britain",
+}  # fmt: skip
+_AXIS = {
+    "german",
+    "japanese",
+    "italian",
+    "deu",
+    "ger",
+    "jpn",
+    "ita",
+    "germany",
+    "japan",
+    "italy",
 }
 
-_ALLIED = {"american", "british", "french", "canadian", "polish", "us", "uk"}
-_AXIS = {"german", "japanese", "italian"}
+
+def _side(person: Dict) -> str:
+    nat = _person_nat(person)
+    nat = nat.strip().lower() if isinstance(nat, str) else ""
+    return "allied" if nat in _ALLIED else "axis" if nat in _AXIS else ""
 
 
 def _nationality_mismatch(p1: Optional[Dict], p2: Optional[Dict]) -> bool:
-    """Return True if persons are on opposite sides (Allied vs Axis)."""
+    """Return True if persons are on opposite sides (Allied vs Axis); the nationality is the
+    profile's first, then the record's (``_person_nat``)."""
     if not p1 or not p2:
         return False
-    nat1 = (p1.get("nationality") or "").lower()
-    nat2 = (p2.get("nationality") or "").lower()
-    if not nat1 or not nat2:
-        return False
-    return (nat1 in _ALLIED and nat2 in _AXIS) or (nat1 in _AXIS and nat2 in _ALLIED)
+    s1, s2 = _side(p1), _side(p2)
+    return bool(s1 and s2 and s1 != s2)
 
 
 def _alias_matches_name(target: str, name: str) -> bool:
-    """Check if alias target matches a name (substring in either direction)."""
+    """Check if alias target matches a name (substring in either direction); an empty one never
+    matches."""
+    if not target or not name:
+        return False
     return target == name or target in name or name in target
 
 
+_MONTHS = {
+    m: i
+    for i, names in enumerate(
+        (
+            ("jan", "january"), ("feb", "february"), ("mar", "march"), ("apr", "april"),
+            ("may",), ("jun", "june"), ("jul", "july"), ("aug", "august"),
+            ("sep", "sept", "september"), ("oct", "october"), ("nov", "november"),
+            ("dec", "december"),
+        ),
+        1,
+    )
+    for m in names
+}  # fmt: skip
+
+
+def _year_month(text: Any) -> Optional[tuple]:
+    """(year, month or None) of a date written "1944-06-06", "June 6, 1944", "6 June 1944" or
+    "1944"; None when no year is found."""
+    t = str(text or "").lower()
+    iso = re.search(r"\b(1[89]\d\d|20\d\d)-(\d{1,2})\b", t)
+    if iso:
+        return int(iso.group(1)), int(iso.group(2))
+    year = re.search(r"\b(1[89]\d\d|20\d\d)\b", t)
+    if not year:
+        return None
+    month = next((_MONTHS[w] for w in re.findall(r"[a-z]+", t) if w in _MONTHS), None)
+    return int(year.group(1)), month
+
+
 def _date_in_range(entry: Optional[tuple], person: Optional[Dict]) -> bool:
-    """Check if person's event mentions fall within the alias date range."""
+    """Check if person's event mentions fall within the alias date range (by year and month; a
+    date with a year only is in range when its year is). No dated mention: in range."""
     if not entry or not person:
         return True
-    _, earliest, latest = entry
-    mentions = person.get("event_mentions", [])
-    dates = [m.get("date_context") or m.get("date") or "" for m in mentions]
-    dates = [d for d in dates if d]
-    if not dates:
+    lo, hi = _year_month(entry[1]), _year_month(entry[2])
+    dates = _mention_dates(person)
+    if not (dates and lo and hi):
         return True
-    return any(earliest <= d <= latest for d in dates)
+    return any(_in_window(d, lo, hi) for d in dates)
+
+
+def _mention_dates(person: Dict) -> List[tuple]:
+    """The (year, month or None) of every dated mention of the record."""
+    found = (
+        _year_month(m.get("date_context") or m.get("date")) for m in _mentions(person)
+    )
+    return [d for d in found if d]
+
+
+def _in_window(date: tuple, lo: tuple, hi: tuple) -> bool:
+    """(year, month or None) between the (year, month) bounds, inclusive."""
+    year, month = date
+    if month is None:
+        return lo[0] <= year <= hi[0]
+    return (lo[0], lo[1] or 1) <= (year, month) <= (hi[0], hi[1] or 12)
 
 
 def _check_title_alias(
     name1: str, name2: str, p1: Dict = None, p2: Dict = None
 ) -> tuple[list[str], float]:
     """Check: Known title/alias maps to a person name."""
-    n1 = name1.lower().strip()
-    n2 = name2.lower().strip()
-
     if _nationality_mismatch(p1, p2):
         return [], 0.0
-
-    entry1 = _TITLE_ALIASES.get(n1)
-    entry2 = _TITLE_ALIASES.get(n2)
-    target1 = entry1[0] if entry1 else ""
-    target2 = entry2[0] if entry2 else ""
-
-    if target1 and _alias_matches_name(target1, n2) and _date_in_range(entry1, p1):
+    n1, n2 = name1.lower().strip(), name2.lower().strip()
+    aliases = _title_aliases()
+    entry1, entry2 = aliases.get(n1), aliases.get(n2)
+    if _alias_names(entry1, n2, p1):
         return [f"Title/alias match: '{name1}' → '{name2}'"], 2.0
-    if target2 and _alias_matches_name(target2, n1) and _date_in_range(entry2, p2):
+    if _alias_names(entry2, n1, p2):
         return [f"Title/alias match: '{name2}' → '{name1}'"], 2.0
-    if target1 and target2 and target1 == target2:
-        return [f"Both aliases of same person: '{target1}'"], 2.0
-
+    if entry1 and entry2 and entry1[0] == entry2[0]:
+        return [f"Both aliases of same person: '{entry1[0]}'"], 2.0
     return [], 0.0
+
+
+def _alias_names(entry: Optional[tuple], other: str, person: Optional[Dict]) -> bool:
+    """The alias ``entry`` names ``other`` and the alias record's dates fit its window."""
+    return bool(
+        entry and _alias_matches_name(entry[0], other) and _date_in_range(entry, person)
+    )
 
 
 def _score_pair(
@@ -1015,7 +1110,7 @@ def _score_pair(
         _check_unicode_variants(name1, name2),
         _check_middle_name_variant(name1, name2, last1, last2),
         _check_initials(name1, name2, last1, last2),
-        _check_event_overlap(person1, person2),
+        _check_event_overlap(person1, person2, name1, name2),
         alias,
         urls,
         _check_same_photo(person1, person2),
@@ -1077,27 +1172,22 @@ def _proximity_and_rank_score(
 ) -> tuple[list[str], float]:
     """Proximity (radius-decay) scaled by nationality-aware surname rarity (fallback:
     corpus commonness) + dominant-surname boost, then rank-difference×proximity damping.
-    Returns (reasons, score_delta)."""
-    from src.dedup.config import surname_rarity_multiplier
-
+    Two different first names named together are two people seen together: a penalty instead
+    (``proximity.different_given_penalty``). Returns (reasons, score_delta)."""
     reasons: list[str] = []
     score = 0.0
     distance = _min_name_distance(person1, person2, text_index)
     pweight = _proximity_weight(distance, cfg)
+    if pweight > 0 and _different_given(name1, name2):
+        penalty = float(cfg.proximity.get("different_given_penalty", -0.8))
+        reasons.append(
+            f"Named together with different first names (radius={distance}w, {penalty:+.2f})"
+        )
+        return reasons, penalty
     if pweight > 0:
-        nat = _person_nat(person1) or _person_nat(person2)
-        mult = surname_rarity_multiplier(cfg, last1, nat)
-        if mult is not None:
-            pweight *= mult
-            reasons.append(f"Surname rarity[{nat}]×{mult:.2f}")
-        elif cfg.commonness.get("enabled", True) and _is_common_surname(last1):
-            pweight *= float(cfg.commonness.get("common_surname_damping", 0.5))
-        if (
-            cfg.frequency.get("enabled", True)
-            and _is_dominant_surname(last1)
-            and not _conflicting_middle_initial(name1, name2)
-        ):
-            pweight += float(cfg.frequency.get("dominant_surname_boost", 0.3))
+        pweight = _scaled_proximity(
+            pweight, person1, person2, cfg, name1, name2, reasons
+        )
         reasons.append(f"Mention proximity (radius={distance}w, +{pweight:.2f})")
         score += pweight
 
@@ -1106,6 +1196,28 @@ def _proximity_and_rank_score(
         reasons.append(f"Rank differs @ radius={distance}w ({penalty:+.2f})")
         score += penalty
     return reasons, score
+
+
+def _scaled_proximity(pweight, person1, person2, cfg, name1, name2, reasons) -> float:
+    """The proximity weight scaled by the surname's rarity (or corpus commonness) plus the
+    dominant-surname boost; a rarity factor is added to ``reasons``."""
+    from src.dedup.config import surname_rarity_multiplier
+
+    last1 = _extract_last_name(name1)
+    nat = _person_nat(person1) or _person_nat(person2)
+    mult = surname_rarity_multiplier(cfg, last1, nat)
+    if mult is not None:
+        pweight *= mult
+        reasons.append(f"Surname rarity[{nat}]×{mult:.2f}")
+    elif cfg.commonness.get("enabled", True) and _is_common_surname(last1):
+        pweight *= float(cfg.commonness.get("common_surname_damping", 0.5))
+    if (
+        cfg.frequency.get("enabled", True)
+        and _is_dominant_surname(last1)
+        and not _conflicting_middle_initial(name1, name2)
+    ):
+        pweight += float(cfg.frequency.get("dominant_surname_boost", 0.3))
+    return pweight
 
 
 def _rank_proximity_penalty(person1, person2, distance, cfg) -> float:
@@ -1123,9 +1235,17 @@ def _rank_proximity_penalty(person1, person2, distance, cfg) -> float:
     return float(rp.get("loose_penalty", 0.0))
 
 
+def _new_people_files(people_dir_path: Path) -> Set[str]:
+    """The people files changed since the last dedup run (empty: a full run compares all)."""
+    from src.dedup.incremental import get_last_dedup_run, get_new_files
+
+    return get_new_files(people_dir_path, get_last_dedup_run("people"))
+
+
 def find_potential_duplicates(
     people_dir_path: Path,
     output_root: Optional[Path] = None,
+    new_files: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Find potential duplicate people based on various heuristics.
@@ -1155,10 +1275,8 @@ def find_potential_duplicates(
     logger.info("Analyzing %d people for duplicates...", len(people_data))
 
     # Incremental: only compare pairs with new files
-    from src.dedup.incremental import get_last_dedup_run, get_new_files
-
-    since = get_last_dedup_run("people")
-    new_files = get_new_files(people_dir_path, since)
+    if new_files is None:
+        new_files = _new_people_files(people_dir_path)
     if new_files:
         logger.info(
             "Incremental dedup: %d new people files since last run", len(new_files)
@@ -1173,52 +1291,69 @@ def _load_people_data(people_dir_path: Path) -> List[Dict[str, Any]]:
     """Load people data, preferring file contents when available, filenames otherwise.
 
     For files that exist locally (current run), reads full JSON for richer
-    comparison signals (event_mentions, biographical_details).
+    comparison signals (event_mentions, biographical_details); an unreadable or non-object record
+    is left out and said once (``entity_records.load_record``: ``record.corrupt``).
     For files known only by name (e.g., from index.json), builds minimal
-    records from the filename — sufficient for name-based dedup.
+    records from the index name - sufficient for name-based dedup (they have no mentions, so
+    proximity and event overlap never apply; ``validate_report_groups`` drops a group whose file
+    is not stored).
     """
-    skip = {
-        "index.json",
-        "duplicate_report.json",
-        "not_duplicates.json",
-        "not_related.json",
-        ".processed_events.json",
-    }
+    from src.utils.entity_index import strip_id_tail
+
     people_data = []
     seen_filenames: set = set()
 
     # Load full data from local files. sorted(): deterministic across filesystems (glob order is
     # filesystem-dependent), matching the other dedup loaders.
     for person_file in sorted(people_dir_path.glob("*.json")):
-        if person_file.name in skip:
+        if not is_record_file(person_file):
             continue
         seen_filenames.add(person_file.name)
-        try:
-            with open(person_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                data["_filename"] = person_file.name
-                if "name" not in data:
-                    data["name"] = (
-                        person_file.stem.replace("_", " ").replace(".", " ").strip()
-                    )
-                people_data.append(data)
-        except (json.JSONDecodeError, OSError):
-            pass
+        data = load_record(person_file, "dedup.people")
+        if data is None:
+            continue
+        data["_filename"] = person_file.name
+        if not isinstance(data.get("name"), str) or not data["name"]:
+            data["name"] = (
+                strip_id_tail(person_file.stem)
+                .replace("_", " ")
+                .replace(".", " ")
+                .strip()
+            )
+        people_data.append(data)
 
-    # Add entries from index.json that aren't local (previous runs on S3)
-    index_file = people_dir_path / "index.json"
-    if index_file.exists():
-        try:
-            raw = json.loads(index_file.read_text(encoding="utf-8"))
-            for name, filename in raw.items():
-                if filename not in seen_filenames and filename not in skip:
-                    people_data.append(
-                        {"name": name, "_filename": filename, "event_mentions": []}
-                    )
-        except (json.JSONDecodeError, OSError):
-            pass
-
+    people_data.extend(_index_only_people(people_dir_path, seen_filenames))
     return people_data
+
+
+def _index_only_people(people_dir_path: Path, seen: set) -> List[Dict[str, Any]]:
+    """Minimal records for the names ``index.json`` knows whose file is not here (stored by an
+    earlier run). An unreadable index is said (those names are then not compared)."""
+    index_file = people_dir_path / "index.json"
+    if not index_file.exists():
+        return []
+    try:
+        raw = json.loads(index_file.read_text(encoding="utf-8"))
+        items = raw.items() if isinstance(raw, dict) else ()
+    except (ValueError, OSError) as e:
+        observe_warn_counted(
+            "dedup",
+            "people_index_unreadable",
+            key=("people",),
+            error=type(e).__name__,
+            note="output/people/index.json could not be read, so the names stored only there are "
+            "not compared for duplicates this run: repair the index (scripts/rebuild_entity_"
+            "indexes or the dedup index cleanup), then re-run the dedup",
+        )
+        return []
+    return [
+        {"name": name, "_filename": filename, "event_mentions": []}
+        for name, filename in items
+        if isinstance(name, str)
+        and isinstance(filename, str)
+        and filename not in seen
+        and is_record_file(Path(filename))
+    ]
 
 
 def _union_find_groups(
@@ -1272,6 +1407,55 @@ def _is_pair_excluded(p1: Dict, p2: Dict, excluded_pairs: Set, excluded_names) -
     return False
 
 
+_NAME_REASONS = (
+    "Name similarity",
+    "Same last name",
+    "Name substring match",
+    "Single name match",
+    "ASCII/Unicode variant",
+    "German transliteration",
+    "Title/alias match",
+)
+
+
+def _people_dedup_config():
+    """The people dedup config from config.yaml; the built-in defaults (said) when it cannot be
+    loaded."""
+    from src.dedup.config import load_dedup_config
+
+    try:
+        from src.utils.config import load_config
+
+        return load_dedup_config(load_config())
+    except Exception as e:  # noqa: BLE001 - fall back to built-in defaults, said
+        observe_warn_counted(
+            "dedup",
+            "people_config_fallback",
+            key=("people",),
+            error=type(e).__name__,
+            note="config.yaml could not be loaded, so this people dedup run scores with the "
+            "BUILT-IN weights and thresholds (not dedup.people in config.yaml): fix "
+            "config.yaml, then re-run the dedup if the configured weights differ",
+        )
+        return load_dedup_config(None)
+
+
+def _comparable(p1: Dict, p2: Dict, new_files, excluded_pairs, excluded_names) -> bool:
+    """The pair is scored: both named, at least one new (incremental), not excluded, and not
+    one file or one PersonID twice."""
+    from src.dedup.incremental import should_compare
+
+    if "name" not in p1 or "name" not in p2:
+        return False
+    if not should_compare(p1.get("_filename", ""), p2.get("_filename", ""), new_files):
+        return False
+    if _is_pair_excluded(p1, p2, excluded_pairs, excluded_names):
+        return False
+    if p1["_filename"] == p2["_filename"]:
+        return False
+    return not (p1.get("PersonID") and p1.get("PersonID") == p2.get("PersonID"))
+
+
 def _build_pairwise_matches(
     people_data: List[Dict[str, Any]],
     excluded_pairs: Set[tuple],
@@ -1286,61 +1470,22 @@ def _build_pairwise_matches(
     to prevent bridging unrelated people (e.g. George C. Marshall and S.L.A. Marshall).
     """
     if cfg is None:
-        from src.dedup.config import load_dedup_config
-
-        try:
-            from src.utils.config import load_config
-
-            cfg = load_dedup_config(load_config())
-        except Exception:  # noqa: BLE001 - fall back to built-in defaults
-            cfg = load_dedup_config(None)
+        cfg = _people_dedup_config()
     # Compute corpus surname stats once (commonness + dominant-surname signals).
     build_surname_stats(people_data)
-    name_reasons = {
-        "Name similarity",
-        "Same last name",
-        "Name substring match",
-        "Single name match",
-        "ASCII/Unicode variant",
-        "German transliteration",
-        "Title/alias match",
-    }
     raw_pairs: list[tuple[int, int, list[str], float]] = []
-
-    # Incremental: only compare pairs where at least one file is new
-    from src.dedup.incremental import should_compare
-
     for i, person1 in enumerate(people_data):
-        if "name" not in person1:
-            continue
         for j in range(i + 1, len(people_data)):
             person2 = people_data[j]
-            if "name" not in person2:
-                continue
-            if not should_compare(
-                person1.get("_filename", ""), person2.get("_filename", ""), new_files
+            if not _comparable(
+                person1, person2, new_files, excluded_pairs, excluded_names
             ):
                 continue
-
-            if _is_pair_excluded(person1, person2, excluded_pairs, excluded_names):
-                continue
-
-            # Skip if both entries point to the same file or same PersonID
-            if person1["_filename"] == person2["_filename"]:
-                continue
-            if person1.get("PersonID") and person1.get("PersonID") == person2.get(
-                "PersonID"
-            ):
-                continue
-
             reasons, confidence = _score_pair(person1, person2, text_index, cfg)
-
-            if confidence > cfg.candidate_threshold and reasons:
-                has_name_evidence = any(
-                    any(r.startswith(nr) for nr in name_reasons) for r in reasons
-                )
-                if has_name_evidence:
-                    raw_pairs.append((i, j, reasons, confidence))
+            if confidence > cfg.candidate_threshold and any(
+                r.startswith(_NAME_REASONS) for r in reasons
+            ):
+                raw_pairs.append((i, j, reasons, confidence))
 
     # Limit single-word names to their best match only
     return _limit_single_name_matches(raw_pairs, people_data, cfg.tie_margin)
@@ -1349,31 +1494,10 @@ def _build_pairwise_matches(
 def _is_ambiguous_name(name: str) -> bool:
     """Check if a name is ambiguous (could match multiple different people).
 
-    Ambiguous = single word OR title/rank + single last name only.
+    Ambiguous = a single word once its rank or title is off ("Marshall", "Capt. Rae", "Sgt.
+    Rae", "Dr. Smith", "Brigadier General Smith": ``rank_grades.name_tokens``).
     """
-    titles = {
-        "general",
-        "colonel",
-        "major",
-        "captain",
-        "lieutenant",
-        "field",
-        "marshal",
-        "admiral",
-        "commander",
-        "sergeant",
-        "gen",
-        "col",
-        "maj",
-        "lt",
-        "brig",
-        "sir",
-    }
-    parts = name.split()
-    if len(parts) <= 1:
-        return True
-    non_title = [p for p in parts if p.lower().rstrip(".") not in titles]
-    return len(non_title) <= 1
+    return len(_core_name_tokens(name)) <= 1
 
 
 TIE_REASON = "Tied best matches for a bare surname: merge with ONE of them, not all"
@@ -1821,8 +1945,17 @@ def generate_duplicate_report(
     output_root: Optional[Path] = None,
     grok_client=None,
 ) -> None:
-    """Generate a report of potential duplicates."""
-    duplicates = find_potential_duplicates(people_dir_path, output_root=output_root)
+    """Generate a report of potential duplicates. An incremental run (only pairs with a changed
+    file scored) keeps the earlier report's groups that are still unreviewed, so they do not
+    vanish from the review page; the report is written atomically."""
+    from src.utils.file_lock import atomic_write_bytes
+
+    new_files = _new_people_files(people_dir_path)
+    duplicates = find_potential_duplicates(
+        people_dir_path, output_root=output_root, new_files=new_files
+    )
+    if new_files:
+        duplicates = _with_prior_groups(duplicates, output_file_path)
 
     # Filter out entries whose files don't exist
     from src.dedup.validation import validate_report_groups
@@ -1846,36 +1979,98 @@ def generate_duplicate_report(
     duplicates.sort(key=_sort_key)
 
     report = {
-        "total_people": len(list(people_dir_path.glob("*.json")))
-        - 1,  # Exclude index.json
+        "total_people": sum(
+            1 for f in people_dir_path.glob("*.json") if is_record_file(f)
+        ),
         "duplicate_groups": len(duplicates),
         "duplicates": duplicates,
     }
+    atomic_write_bytes(
+        output_file_path,
+        json.dumps(report, indent=2, ensure_ascii=False).encode("utf-8"),
+    )
+    observe_info(
+        "dedup",
+        "people_report_written",
+        people=report["total_people"],
+        groups=len(duplicates),
+        incremental=bool(new_files),
+        report=str(output_file_path.name),
+        note="people duplicate report written; review the groups in the dedup review page",
+    )
 
-    with open(output_file_path, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
 
-    logger.info("Found %d potential duplicate groups", len(duplicates))
-    logger.info("Report saved to: %s", output_file_path)
+def _with_prior_groups(
+    duplicates: List[Dict[str, Any]], output_file_path: Path
+) -> List[Dict[str, Any]]:
+    """``duplicates`` plus the earlier report's groups (an incremental run scores only pairs
+    with a changed file, so without them every unreviewed older group would leave the report).
+    A prior group sharing a member with a new one is folded into it (members, reasons and the
+    best confidence); the rest are kept as they were. An unreadable prior report is said.
+    """
+    by_file = {
+        m.get("filename"): g
+        for g in duplicates
+        for m in g["people"]
+        if m.get("filename")
+    }
+    kept = 0
+    for members, g in _prior_groups(output_file_path):
+        hit = next(
+            (by_file[m["filename"]] for m in members if m.get("filename") in by_file),
+            None,
+        )
+        if hit is None:
+            duplicates.append({**g, "people": members})
+            kept += 1
+        else:
+            _fold_group(hit, members, g)
+    observe_info("dedup", "prior_people_groups_kept", groups=kept)
+    return duplicates
 
-    # Print summary
-    print("\n" + "=" * 80)
-    print("POTENTIAL DUPLICATES REPORT")
-    print("=" * 80)
-    print(f"Total people: {report['total_people']}")
-    print(f"Duplicate groups found: {len(duplicates)}")
-    print()
 
-    for i, dup in enumerate(duplicates[:10], 1):  # Show top 10
-        print(f"{i}. Confidence: {dup['confidence']:.2f}")
-        print(f"   Reasons: {', '.join(dup['reasons'])}")
-        for person in dup["people"]:
-            print(f"   - {person['name']} ({person['filename']})")
-        print()
+def _prior_groups(output_file_path: Path) -> List[tuple]:
+    """(members, group) of each group of the earlier report with two or more member objects;
+    [] when there is none or it cannot be read (said)."""
+    if not output_file_path.exists():
+        return []
+    try:
+        prior = json.loads(output_file_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        observe_warn_counted(
+            "dedup",
+            "prior_people_report_unreadable",
+            key=("people",),
+            error=type(e).__name__,
+            note="the earlier people duplicate report could not be read, so this incremental "
+            "run's report holds only the groups found among the changed records: earlier "
+            "unreviewed groups are not listed; run a full dedup (clear the dedup_run#people "
+            "marker) to list them again",
+        )
+        return []
+    groups = prior.get("duplicates") if isinstance(prior, dict) else None
+    pairs = [
+        (_member_objects(g), g)
+        for g in (groups if isinstance(groups, list) else [])
+        if isinstance(g, dict)
+    ]
+    return [(members, g) for members, g in pairs if len(members) >= 2]
 
-    if len(duplicates) > 10:
-        print(f"... and {len(duplicates) - 10} more groups")
-        print(f"See full report: {output_file_path}")
+
+def _member_objects(group: Dict[str, Any]) -> List[Dict]:
+    """A report group's members that are objects."""
+    raw = group.get("people")
+    return [m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
+
+
+def _fold_group(hit: Dict[str, Any], members: List[Dict], g: Dict[str, Any]) -> None:
+    """Add an earlier group's members, reasons and confidence to the new group ``hit``."""
+    have = {m.get("filename") for m in hit["people"]}
+    hit["people"].extend(m for m in members if m.get("filename") not in have)
+    hit["reasons"] = sorted(set(hit.get("reasons") or []) | set(g.get("reasons") or []))
+    hit["confidence"] = max(
+        hit.get("confidence", 0.0), float(g.get("confidence") or 0.0)
+    )
 
 
 def main() -> int:
@@ -1891,11 +2086,7 @@ def main() -> int:
         return 1
 
     # Check if directory has any JSON files
-    people_files = [
-        f
-        for f in people_dir.glob("*.json")
-        if f.name not in ["index.json", "duplicate_report.json"]
-    ]
+    people_files = [f for f in people_dir.glob("*.json") if is_record_file(f)]
     if not people_files:
         logger.error("No people files found in: %s", people_dir)
         logger.info("Run phase2_extract.py first to extract people")

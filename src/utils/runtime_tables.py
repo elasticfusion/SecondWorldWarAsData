@@ -25,6 +25,8 @@ REQUIRED_RUNTIME_TABLES: Dict[str, str | None] = {
     "config/award_sources.yaml": "sources",
     "data/surname_frequency.yaml": "surnames",
     "data/unit_nicknames.yaml": "nicknames",
+    "data/person_title_aliases.yaml": "aliases",
+    "data/person_given_name_variants.yaml": "variants",
     "config/nara_record_groups.yaml": "record_groups",
     "config/copyright_jurisdictions.yaml": "countries",
     "config/government_domains.yaml": "domains",

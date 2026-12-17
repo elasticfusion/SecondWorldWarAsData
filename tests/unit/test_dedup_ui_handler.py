@@ -169,18 +169,6 @@ class TestHelpers:
         result = _dedupe_groups(groups)
         assert len(result[0]["people"]) == 2
 
-    def test_sort_groups_alphabetically(self):
-        from lambda_handlers.dedup_ui_handler import _sort_groups
-
-        groups = [
-            {"people": [{"name": "Zebra"}]},
-            {"people": [{"name": "Alpha"}]},
-            {"people": [{"name": "Middle"}]},
-        ]
-        result = _sort_groups(groups)
-        names = [g["people"][0]["name"] for g in result]
-        assert names == ["Alpha", "Middle", "Zebra"]
-
 
 class TestRemoveGroupFromReport:
     """Test report modification."""
@@ -199,6 +187,59 @@ class TestRemoveGroupFromReport:
         written = mock_storage.write_json.call_args[0][1]
         assert len(written["duplicates"]) == 1
         assert written["duplicates"][0]["people"][0]["filename"] == "b.json"
+
+    def test_keeps_the_stored_member_order(self, mock_storage):
+        """M1: removing a group never re-sorts the others' members."""
+        from lambda_handlers.dedup_ui_handler import _remove_group_from_report
+
+        mock_storage.read_json.return_value = {
+            "duplicates": [
+                {"people": [{"filename": "a.json"}, {"filename": "b.json"}]},
+                {"people": [{"filename": "z.json"}, {"filename": "c.json"}]},
+            ]
+        }
+        _remove_group_from_report("people", 0, mock_storage)
+        written = mock_storage.write_json.call_args[0][1]
+        assert [p["filename"] for p in written["duplicates"][0]["people"]] == [
+            "z.json",
+            "c.json",
+        ]
+
+    def test_the_second_merge_uses_the_named_primary_and_exclusion(self, monkeypatch):
+        """M1: after one group is committed, the next merge still acts on the members the
+        reviewer named (by file name), whatever order the report or the page holds."""
+        import lambda_handlers.dedup_ui_handler as ui
+        from tests.test_dedup_ui_rebase_refs import FakeStorage
+
+        st = FakeStorage()
+        st.write_json(
+            ui._report_path("people"),
+            {
+                "duplicates": [
+                    {"people": [{"filename": "a.json"}, {"filename": "b.json"}]},
+                    {
+                        "people": [
+                            {"filename": "zed.json", "name": "Zed Long Name"},
+                            {"filename": "cat.json", "name": "Cat"},
+                            {"filename": "bob.json", "name": "Bob"},
+                        ]
+                    },
+                ]
+            },
+        )
+        ui._remove_group_from_report("people", 0, st)
+        seen = []
+        monkeypatch.setattr(
+            ui,
+            "_merge_with_snapshot",
+            lambda et, people, idx, storage: seen.append((people, idx)) or ("1", None),
+        )
+        monkeypatch.setattr(ui, "_record_reviewed", lambda *a: None)
+        out = ui._do_merge("people", 0, "bob.json", {"cat.json"}, st, {})
+        assert out["statusCode"] == 200
+        ((people, idx),) = seen
+        assert [p["filename"] for p in people] == ["zed.json", "bob.json"]
+        assert people[idx]["filename"] == "bob.json"
 
     def test_handles_out_of_range_index(self, mock_storage):
         from lambda_handlers.dedup_ui_handler import _remove_group_from_report

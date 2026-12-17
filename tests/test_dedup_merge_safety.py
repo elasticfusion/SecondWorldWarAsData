@@ -150,7 +150,7 @@ def test_the_review_ui_refuses_a_merge_with_an_unusable_record():
     st = mock.Mock()
     st.read_json.side_effect = lambda k: json.loads(json.dumps(store[k]))
     st.exists.side_effect = lambda k: k in store
-    out = ui._merge_generic_files(
+    out = ui._merge_files(
         "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
     )
     assert out["statusCode"] == 422 and "b.json" in out["body"]
@@ -242,8 +242,9 @@ def _place(i, name="Caen"):
 
 def test_the_review_ui_refuses_an_unreadable_primary(caplog):
     ui, st, _ = _ui_store({"b.json": _place(2)})
+    st.exists.side_effect = lambda k: True  # stored, but every read of a.json fails
     with caplog.at_level(logging.WARNING):
-        out = ui._merge_generic_files(
+        out = ui._merge_files(
             "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
         )
     assert out["statusCode"] == 422 and "a.json" in out["body"]
@@ -254,7 +255,7 @@ def test_the_review_ui_refuses_an_unreadable_primary(caplog):
 
 def test_the_review_ui_skips_a_secondary_already_merged_away():
     ui, st, _ = _ui_store({"a.json": _place(1)})
-    out = ui._merge_generic_files(
+    out = ui._merge_files(
         "places", [{"filename": "a.json"}, {"filename": "gone.json"}], 0, st
     )
     assert out["statusCode"] == 200 and "skipped" in out["body"]
@@ -262,16 +263,13 @@ def test_the_review_ui_skips_a_secondary_already_merged_away():
 
 
 def test_the_review_ui_reports_a_partial_merge_and_keeps_the_group(monkeypatch):
-    ui, st, store = _ui_store(
-        {"a.json": _place(1), "b.json": _place(2), "c.json": _place(3)}
-    )
-    ctx = mock.Mock()
-    ctx.get_remaining_time_in_millis.side_effect = [60000, 5000]
-    monkeypatch.setattr(ui, "_lambda_context", ctx)
+    bad = {**_place(3), "event_mentions": "x", "_schema_version": "2.30"}
+    ui, st, store = _ui_store({"a.json": _place(1), "b.json": _place(2), "c.json": bad})
+    st.write_json.side_effect = lambda k, d: store.__setitem__(k, d)
     monkeypatch.setattr(ui, "_append_to_manifest", lambda keys: None)
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", lambda *a: None)
+    monkeypatch.setattr(ui, "_rebase_event_refs", lambda *a: ui.RebaseOutcome())
     monkeypatch.setattr(M, "store_merge_pointer", lambda *a: True)
-    out = ui._merge_generic_files(
+    out = ui._merge_files(
         "places",
         [{"filename": "a.json"}, {"filename": "b.json"}, {"filename": "c.json"}],
         0,
@@ -344,16 +342,19 @@ def test_a_group_too_big_is_left_for_review_before_any_record_is_read(
     assert len(_report(people)["duplicates"]) == 1
 
 
-def test_a_secondary_that_could_not_be_retired_makes_the_merge_partial(monkeypatch):
+def test_a_secondary_whose_pointer_cannot_be_stored_is_not_merged(monkeypatch):
     ui, st, store = _ui_store({"a.json": _place(1), "b.json": _place(2)})
     monkeypatch.setattr(ui, "_append_to_manifest", lambda keys: None)
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", lambda *a: None)
-    monkeypatch.setattr(M, "store_merge_pointer", lambda *a: False)
-    out = ui._merge_generic_files(
+    monkeypatch.setattr(ui, "_rebase_event_refs", lambda *a: ui.RebaseOutcome())
+    monkeypatch.setattr("src.utils.id_aliases.record", lambda *a, **k: False)
+    out = ui._merge_files(
         "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
     )
-    assert out["statusCode"] == 202 and "could not be retired" in out["body"]
+    # the pointers are stored after the S3 commit (C2): one that cannot be stored keeps the
+    # secondary (nothing is deleted), and the merge is reported partial so a retry finishes it
+    assert out["statusCode"] == 202
     assert f"{ui.ENTITY_PREFIXES['places']}/b.json" in store
+    st.delete.assert_not_called()
 
 
 def test_a_people_merge_with_an_unusable_secondary_changes_nothing(monkeypatch):
@@ -367,8 +368,8 @@ def test_a_people_merge_with_an_unusable_secondary_changes_nothing(monkeypatch):
     }
     st = mock.Mock()
     st.read_json.side_effect = lambda k: json.loads(json.dumps(store[k]))
-    out = ui._merge_people_files(
-        [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
+    out = ui._merge_files(
+        "people", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
     )
     assert out["statusCode"] == 422
     st.write_json.assert_not_called()
@@ -392,9 +393,8 @@ def test_the_review_ui_keeps_the_group_when_the_merge_is_refused_or_partial(
     st.read_json.return_value = {"duplicates": [group]}
     removed = mock.Mock()
     monkeypatch.setattr(ui, "_remove_group_from_report", removed)
-    monkeypatch.setattr(ui, "_save_merge_snapshot", lambda *a: "1")
-    monkeypatch.setattr(ui, "_run_merge", lambda *a: result)
-    out = ui._do_merge("places", 0, 0, set(), st, {})
+    monkeypatch.setattr(ui, "_merge_with_snapshot", lambda *a: ("1", result))
+    out = ui._do_merge("places", 0, "a.json", set(), st, {})
     assert out["statusCode"] == status
     removed.assert_not_called()
 
@@ -433,7 +433,7 @@ def test_a_people_merge_with_a_member_it_cannot_download_changes_nothing(bad):
         members.append({"filename": "../c.json"})
     ui, st, store = _people_store(recs)
     before = dict(store)
-    out = ui._merge_people_files(members, 0, st)
+    out = ui._merge_files("people", members, 0, st)
     assert out["statusCode"] == 422
     st.delete.assert_not_called()
     assert store == before
@@ -446,9 +446,12 @@ def test_the_people_merge_keeps_the_chosen_primary_when_an_earlier_one_is_gone(
         {"b.json": _person(2, "Karl Dönitz"), "c.json": _person(3, "Karl Doenitz")}
     )
     monkeypatch.setattr(ui, "_append_to_manifest", lambda keys: None)
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", lambda *a: None)
-    out = ui._merge_people_files(
-        [{"filename": "a.json"}, {"filename": "b.json"}, {"filename": "c.json"}], 1, st
+    monkeypatch.setattr(ui, "_rebase_event_refs", lambda *a: ui.RebaseOutcome())
+    out = ui._merge_files(
+        "people",
+        [{"filename": "a.json"}, {"filename": "b.json"}, {"filename": "c.json"}],
+        1,
+        st,
     )
     assert out is None
     assert "output/people/b.json" in store and "output/people/c.json" not in store
@@ -459,8 +462,11 @@ def test_a_people_merge_whose_primary_is_gone_is_refused():
     ui, st, store = _people_store(
         {"b.json": _person(2, "Karl Dönitz"), "c.json": _person(3, "Karl Dönitz")}
     )
-    out = ui._merge_people_files(
-        [{"filename": "a.json"}, {"filename": "b.json"}, {"filename": "c.json"}], 0, st
+    out = ui._merge_files(
+        "people",
+        [{"filename": "a.json"}, {"filename": "b.json"}, {"filename": "c.json"}],
+        0,
+        st,
     )
     assert out["statusCode"] == 422 and "primary" in out["body"]
     st.delete.assert_not_called()
@@ -470,10 +476,10 @@ def test_an_exact_duplicate_merge_does_not_alias_the_survivor_to_itself(monkeypa
     ui, st, store = _ui_store({"a.json": _place(1), "b.json": _place(2)})
     st.write_json.side_effect = lambda k, d: store.__setitem__(k, d)
     monkeypatch.setattr(ui, "_append_to_manifest", lambda keys: None)
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", lambda *a: None)
+    monkeypatch.setattr(ui, "_rebase_event_refs", lambda *a: ui.RebaseOutcome())
     monkeypatch.setattr(M, "store_merge_pointer", lambda *a: True)
     assert (
-        ui._merge_generic_files(
+        ui._merge_files(
             "places", [{"filename": "a.json"}, {"filename": "b.json"}], 0, st
         )
         is None

@@ -21,9 +21,7 @@ an intended change: regenerate and review the diff.
 The run reads committed repo data (config/equipment_aliases.yaml, data/surname_frequency.yaml,
 data/unit_nicknames.yaml), so editing those files can legitimately change the golden.
 
-Not covered: find_duplicate_people._check_proximity has no callers (dead code), so it and the two
-helpers only it calls (_names_within_distance, _get_person_titles) cannot be exercised. The LLM
-verification paths are deliberately disabled.
+Not covered: the LLM verification paths are deliberately disabled.
 
 Isolation: no AWS, no Grok, no network. The run uses built-in dedup defaults (not the local
 config.yaml), the local exclusion store, a full (non-incremental) comparison, and the repo root as

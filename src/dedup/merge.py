@@ -516,17 +516,12 @@ def notify_deletion(path: Path) -> None:
     _notify_deletion(path)
 
 
-def store_merge_pointer(
-    entity: str, old_id: str, survivor_id: str, source: str = "dedup"
-) -> bool:
-    """Store the pointer from the merged-away id to the survivor BEFORE the secondary is deleted
-    (``src/utils/id_aliases``): anything holding the old id still reaches the record. True when the
-    secondary may be deleted: the pointer is stored, or there is nothing to point from (the same
-    record twice, or an old id that is not a ULID: no reference can hold it). A valid old id with
-    no valid survivor is refused (False): it would be deleted with nowhere to point. False: keep
-    the secondary (retried next run). ``source`` names the writer on the pointer row."""
+def _pointer_precheck(entity: str, old_id: str, survivor_id: str) -> Optional[bool]:
+    """What a merge pointer needs before it is stored: True when the secondary may be deleted with
+    no pointer (the same record twice, or an old id that is not a ULID: no reference can hold
+    it); False when it is refused (a valid old id with no valid survivor would be deleted with
+    nowhere to point; said); None when a pointer must be stored."""
     from src.schemas import is_ulid
-    from src.utils import id_aliases
 
     if old_id == survivor_id:
         return True
@@ -554,7 +549,50 @@ def store_merge_pointer(
             "and re-run",
         )
         return False
+    return None
+
+
+def store_merge_pointer(
+    entity: str, old_id: str, survivor_id: str, source: str = "dedup"
+) -> bool:
+    """Store the pointer from the merged-away id to the survivor BEFORE the secondary is deleted
+    (``src/utils/id_aliases``): anything holding the old id still reaches the record. True when the
+    secondary may be deleted: the pointer is stored, or there is nothing to point from (the same
+    record twice, or an old id that is not a ULID: no reference can hold it). A valid old id with
+    no valid survivor is refused (False): it would be deleted with nowhere to point. False: keep
+    the secondary (retried next run). ``source`` names the writer on the pointer row."""
+    from src.utils import id_aliases
+
+    pre = _pointer_precheck(entity, old_id, survivor_id)
+    if pre is not None:
+        return pre
     return id_aliases.record(entity, old_id, survivor_id, source)
+
+
+MergePointer = Tuple[str, str, str, str]  # (entity, old id, survivor id, source)
+
+
+def defer_merge_pointer(
+    entity: str,
+    old_id: str,
+    survivor_id: str,
+    sink: List[MergePointer],
+    source: str = "dedup",
+) -> bool:
+    """``store_merge_pointer`` for a caller that commits elsewhere (the review UI: S3 first): the
+    same checks, but a pointer that must be stored is only appended to ``sink`` (it is stored by
+    the caller once the survivor, the refs and the backups are written). True when the secondary
+    may go on; False (keep it) when the pointer would be refused now (a cycle, a pointer leading
+    elsewhere, unreadable pointers: said)."""
+    from src.utils import id_aliases
+
+    pre = _pointer_precheck(entity, old_id, survivor_id)
+    if pre is not None:
+        return pre
+    if not id_aliases.can_record(entity, old_id, survivor_id):
+        return False
+    sink.append((entity, old_id, survivor_id, source))
+    return True
 
 
 def load_person(people_dir: Path, filename: str) -> Dict:
@@ -742,8 +780,12 @@ class MergeBatch:
         output_root: Path,
         photo_moves: Optional[List[PhotoMove]] = None,
         require_scan_dirs: bool = False,
+        pointer_sink: Optional[List[MergePointer]] = None,
     ) -> None:
         self.output_root = Path(output_root)
+        # None: each merge stores its pointer at once. A list: the pointers are only collected
+        # there (``defer_merge_pointer``) for a caller that stores them after its own commit.
+        self.pointer_sink = pointer_sink
         self.photo_moves: List[PhotoMove] = (
             photo_moves if photo_moves is not None else []
         )
@@ -1082,7 +1124,7 @@ def _merge_one_secondary(
     if not _index_secondary_name(entity_dir, p, secondary, primary_file, name_fields):
         _discard_merge_record(f, primary_file, was_retry)
         return False  # alerted; the secondary stays and the next dedup run retries
-    if not store_merge_pointer(entity, old_id, new_id):
+    if not _pointer_for(batch, entity, old_id, new_id):
         # the data is in the primary, but the secondary is NOT merged (no pointer = the old id would
         # lead nowhere once it is deleted): it stays, and the group stays in review
         _discard_merge_record(f, primary_file, was_retry)
@@ -1101,6 +1143,13 @@ def _merge_one_secondary(
         )
     )
     return True
+
+
+def _pointer_for(batch: MergeBatch, entity: str, old_id: str, new_id: str) -> bool:
+    """The merge pointer of one secondary: stored now, or deferred into the batch's sink."""
+    if batch.pointer_sink is None:
+        return store_merge_pointer(entity, old_id, new_id)
+    return defer_merge_pointer(entity, old_id, new_id, batch.pointer_sink)
 
 
 def _group_free_of_queued(
@@ -1197,13 +1246,18 @@ def _merge_group(
     name_fields: tuple,
     batch: Optional[MergeBatch],
     photo_moves: Optional[List[PhotoMove]] = None,
+    pointer_sink: Optional[List[MergePointer]] = None,
 ) -> Tuple[Optional[str], MergeBatch]:
     """Merge every secondary of a group into the primary, into ``batch`` (a new one, retired here,
     when none is given: the caller of a shared batch retires it). Returns (the primary's name, or
     None when the primary cannot be used or a secondary was left out; the batch used).
     """
     own = batch is None
-    batch = MergeBatch(entity_dir.parent, photo_moves) if batch is None else batch
+    batch = (
+        MergeBatch(entity_dir.parent, photo_moves, pointer_sink=pointer_sink)
+        if batch is None
+        else batch
+    )
     ready = _ready_group(entity_dir, people, primary_idx, id_field, batch)
     if ready is None:
         return None, batch
@@ -1258,8 +1312,39 @@ def do_merge_deferred(
     (no photo-record lock is taken). The dedup UI Lambda calls this and queues the moves (D27);
     keeping ``apply_photo_moves`` out of its call graph keeps record locks out of the Lambda.
     """
+    return merge_group_deferred(people_dir, people, primary_idx, photo_moves)
+
+
+GENERIC_NAME_FIELDS = ("name", "current_name", "group_name", "common_name")
+
+
+def merge_group_deferred(
+    entity_dir: Path,
+    people: List[Dict],
+    primary_idx: int,
+    photo_moves: List[PhotoMove],
+    pointer_sink: Optional[List[MergePointer]] = None,
+) -> Optional[str]:
+    """Merge one reviewed group of ANY entity type (``entity_dir.name``: people, places,
+    people_groups, equipment, dates) in the ONE merge order (see ``MergeBatch``); the photo moves
+    are only COLLECTED in ``photo_moves`` (the Review UI Lambda queues them: D27). The primary key
+    and name fields are the entity type's own. Returns the primary's name when EVERY secondary
+    merged, else None (each said); a secondary that merged has been retired from ``entity_dir``.
+    ``pointer_sink``: the merge pointers are only collected there (``defer_merge_pointer``), not
+    stored: the caller stores them once its own commit is written.
+    """
+    entity = entity_dir.name
+    id_field = ENTITY_DIR_PK.get(entity, "PersonID")
+    names = ("name",) if entity == "people" else GENERIC_NAME_FIELDS
     name, _ = _merge_group(
-        people_dir, people, primary_idx, "PersonID", ("name",), None, photo_moves
+        entity_dir,
+        people,
+        primary_idx,
+        id_field,
+        names,
+        None,
+        photo_moves,
+        pointer_sink,
     )
     return name
 

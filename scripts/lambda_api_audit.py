@@ -202,7 +202,6 @@ ALLOWLIST: Dict[Tuple[str, str], Tuple[str, str]] = {
     ("OcrMergeFunction", "dynamodb:BatchWriteItem"): _CLEAR,
     ("OcrMergeFunction", "dynamodb:Scan"): _CLEAR,
     ("UrlReviewUIFunction", "dynamodb:BatchWriteItem"): _CLEAR,
-    ("DedupUIFunction", "dynamodb:DeleteItem"): _POP,
     ("MdReviewUIFunction", "dynamodb:DeleteItem"): _POP,
 }
 
