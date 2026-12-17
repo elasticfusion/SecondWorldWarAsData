@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Set, Tuple
 
 from src.dedup.unit_key import (
     UnitKey,
@@ -113,21 +113,33 @@ def _fold(text: Any) -> str:
     )
 
 
-def build_group_name_index(groups_dir: Path) -> GroupNames:
-    """{folded name or alias: {GroupID}} over all people_groups records."""
+def add_group_name(names: GroupNames, name: str, group_id: str) -> None:
+    """A record made after the index was built: its name resolves to it from now on."""
+    if _fold(name):
+        names.setdefault(_fold(name), set()).add(group_id)
+
+
+def _record_names(d: Dict[str, Any]) -> List[str]:
+    """Every name a group record answers to: its name fields and its aliases."""
+    aliases = d.get("aliases")
+    names = [d.get("group_name"), d.get("name"), d.get("common_name")]
+    names += list(aliases) if isinstance(aliases, list) else []
+    return [n for n in names if isinstance(n, str)]
+
+
+def build_group_name_index(
+    groups_dir: Path, skip: AbstractSet[str] = frozenset()
+) -> GroupNames:
+    """{folded name or alias: {GroupID}} over all people_groups records (but the ``skip`` ids)."""
     from src.utils.entity_records import is_record_file, load_record
 
     idx: GroupNames = {}
     for gf in sorted(groups_dir.glob("*.json")) if groups_dir.is_dir() else []:
         d = load_record(gf, "group_resolver") if is_record_file(gf) else None
-        if not isinstance(d, dict) or not d.get("GroupID"):
+        if not isinstance(d, dict) or d.get("GroupID") in skip or not d.get("GroupID"):
             continue
-        aliases = d.get("aliases")
-        names = [d.get("group_name"), d.get("name"), d.get("common_name")]
-        names += list(aliases) if isinstance(aliases, list) else []
-        for n in names:
-            if isinstance(n, str) and _fold(n):
-                idx.setdefault(_fold(n), set()).add(d["GroupID"])
+        for n in _record_names(d):
+            add_group_name(idx, n, d["GroupID"])
     return idx
 
 

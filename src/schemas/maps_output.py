@@ -40,6 +40,28 @@ MAPS_OUTPUT_SCHEMA = {
         "Event_Name": make_nullable("string"),
         "Sub_eventID": ulid_field(nullable=True),
         "Sub_event_Name": make_nullable("string"),
+        # The paragraphs that cite the map (2.34, owner 2026-12-16). paragraph_number restarts in
+        # every chapter, so ``src/extraction/map_provenance`` adds where the paragraph is: its
+        # chapter, EventID / Sub_eventID (and names) and printed page. Items stay open: other
+        # finders keep their own keys (source_image_id).
+        "references": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "additionalProperties": True,
+                "properties": {
+                    "book": make_nullable("string"),
+                    "paragraph_number": {"type": ["integer", "string", "null"]},
+                    "text": make_nullable("string"),
+                    "chapter": {"type": ["integer", "string", "null"]},
+                    "EventID": ulid_field(nullable=True),
+                    "Event_Name": make_nullable("string"),
+                    "Sub_eventID": ulid_field(nullable=True),
+                    "Sub_event_Name": make_nullable("string"),
+                    "page_number": {"type": ["integer", "string", "null"]},
+                },
+            },
+        },
         "place_name": make_nullable("string"),
         "PlaceID": ulid_field(nullable=True),
         "date": make_nullable("string"),

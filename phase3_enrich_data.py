@@ -330,6 +330,12 @@ def _run_document_media_steps(args, config, grok_client, run_step) -> int:
     produced += run_step(
         "map_features", lambda: _read_map_features(out, grok_client, config)
     )
+    # Then what the first reads left behind (owner 2026-12-16): where each map is cited (chapter,
+    # sub-event, page), a unit label read as map notation (folded into the unit it names, with the
+    # commander linked to his person record). Deterministic, idempotent: no Grok.
+    produced += run_step(
+        "map_feature_repairs", lambda: _repair_map_features(out, config)
+    )
     return produced
 
 
@@ -1120,6 +1126,29 @@ def _read_map_features(out, grok_client, config) -> int:
     from src.extraction.map_features import read_pending_maps
 
     return int(read_pending_maps(out, grok_client, config).get("read", 0))
+
+
+def _repair_map_features(out, config=None) -> int:
+    """Provenance and unit repair of the maps read so far (src/extraction/map_feature_repairs), of
+    BOOK_NAME's maps when one is set. The fold of map-only groups into real units is report-only
+    unless ``maps.repair_fold_apply`` is true. Returns the records changed."""
+    from src.extraction.map_feature_repairs import repair_map_features
+
+    settings = (config or {}).get("maps") or {}
+    counts = repair_map_features(
+        out,
+        apply_fold=settings.get("repair_fold_apply") is True,
+        book=os.environ.get("BOOK_NAME"),
+    )
+    return sum(
+        counts.get(k, 0)
+        for k in (
+            "maps_written",
+            "features_written",
+            "groups_folded",
+            "person_mentions_added",
+        )
+    )
 
 
 def _fill_map_feature_coordinates(out) -> int:

@@ -429,6 +429,7 @@ def test_document_media_steps_run_without_openserp(monkeypatch, tmp_path):
         "image_map_vision",
         "image_date_place",
         "map_features",
+        "map_feature_repairs",
     ]
 
 

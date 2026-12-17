@@ -323,6 +323,10 @@ maps:
   storage_backend: "filesystem"
   storage_path: "output/maps/"
   image_storage_path: "output/maps/files/"
+  # Phase 3 map repair: false = REPORT-ONLY for the fold of map-only people_groups into the real
+  # units their labels name (logs each old id -> target id -> label, merges and repoints nothing).
+  # Check the fold_plan log lines, then set true. Provenance (map -> sub-event) always runs.
+  repair_fold_apply: false
 
 # Phase 0: translate non-English documents to English (default true; English costs nothing)
 ingestion:

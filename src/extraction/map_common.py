@@ -103,23 +103,41 @@ def external_map_fields(
 
 def _dedup_references(existing: list, incoming: list) -> tuple:
     """Merge incoming reference footprints into existing, deduping by (book, paragraph_number,
-    Sub_eventID). Returns (merged_list, num_added)."""
+    the paragraph's text, else its Sub_eventID) and, when both name one, the chapter. Returns
+    (merged_list, num_added). The text, not the sub-event, names a paragraph: ``map_provenance``
+    later adds the sub-event and chapter to a stored reference, and a chapter's next read of the
+    same paragraph (which may not name its chapter) must still be that reference. Paragraph
+    numbers restart in every chapter, so the same text in two named chapters is two references.
+    """
+    from src.extraction.map_provenance import text_key
 
     def _key(r: Dict[str, Any]) -> tuple:
         return (
             r.get("book") or r.get("source_book") or "",
             r.get("paragraph_number"),
-            r.get("Sub_eventID") or r.get("sub_event_id") or "",
+            text_key(r.get("text"))
+            or r.get("Sub_eventID")
+            or r.get("sub_event_id")
+            or "",
         )
 
-    seen = {_key(r) for r in existing}
+    seen: Dict[tuple, set] = {}
+    for r in existing:
+        seen.setdefault(_key(r), set()).add(r.get("chapter"))
+
+    def _known(r: Dict[str, Any]) -> bool:
+        chapters = seen.get(_key(r), set())
+        chapter = r.get("chapter")
+        return bool(chapters) and (
+            chapter is None or None in chapters or chapter in chapters
+        )
+
     added = 0
     merged = list(existing)
     for r in incoming or []:
-        k = _key(r)
-        if k not in seen:
+        if not _known(r):
             merged.append(r)
-            seen.add(k)
+            seen.setdefault(_key(r), set()).add(r.get("chapter"))
             added += 1
     return merged, added
 
