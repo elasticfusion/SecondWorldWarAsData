@@ -15,6 +15,8 @@ class Paragraph:
     # The page the paragraph ENDS on, when it runs past page_number (HyperWar paragraphs that
     # cross a printed page are rejoined; a citation of their second half needs this page).
     page_end: Optional[int] = None
+    # Every page a REJOINED paragraph spans, in order (src/ingestion/paragraph_join); None = one page
+    page_numbers: Optional[List[int]] = None
     section_id: str = ""
     source_file: str = ""
     # Quotation provenance (set when a block was re-marked as a block quote by
@@ -168,3 +170,9 @@ class ChapterGroup:
     chapter_number: int
     meta_file: Path
     content_files: dict[str, Path]  # section_id -> file_path
+
+
+def add_language(holder: Any, lang: str) -> None:
+    """Add ``lang`` to a paragraph's or note's ``translated_from`` (comma-separated, no repeats)."""
+    langs = [x for x in (holder.translated_from or "").split(", ") if x]
+    holder.translated_from = ", ".join(dict.fromkeys(langs + [lang]))

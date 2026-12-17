@@ -919,6 +919,7 @@ def _citations_by_book(docs, book_to_section) -> tuple:
 
 def _page_range(doc) -> dict:
     """The printed pages a parsed document spans (its paragraphs' page numbers)."""
+    # a rejoined paragraph's intermediate pages (page_numbers) lie between page_number and page_end
     pages = [
         n
         for p in doc.get("paragraphs") or []
