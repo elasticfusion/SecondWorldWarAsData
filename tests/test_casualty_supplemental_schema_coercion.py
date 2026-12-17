@@ -42,17 +42,17 @@ def test_casualty_unmodeled_key_is_coerced_not_dropped(caplog):
     )
 
 
-def test_casualty_real_violation_still_dropped_with_aggregate(caplog):
-    """A genuine modeled-field violation is still dropped, AND a canonical items_dropped fires."""
+def test_casualty_real_violation_still_dropped_and_reported():
+    """A genuine modeled-field violation is still dropped, AND reported (reason class + field);
+    the event's drops are one aggregate alert (casualties._raise_if_items_dropped)."""
+    from unittest import mock
+
     bad = _valid_item()
     bad["type"] = 12345  # type must be a string -> real violation, not coercible
-    with caplog.at_level(logging.WARNING):
+    with mock.patch("src.extraction.casualty_provenance.report_drop") as rep:
         out = C._validate_items([bad])
     assert out == []
-    assert any("OBSERV casualties.items_dropped" in r.message for r in caplog.records)
-    assert any(
-        "status=warn" in r.message and "dropped=1" in r.message for r in caplog.records
-    )
+    assert rep.call_args.args[:3] == ("casualties", "model_output", "type")
 
 
 def test_supplemental_unmodeled_toplevel_key_coerced(caplog):
@@ -143,7 +143,7 @@ def test_an_empty_list_stays_empty_and_odd_shapes_are_defaults():
 
     from src.extraction import casualties as C
 
-    data = {"impacted_people": [], "impacted_places": "Omaha", "side": ["allied"],
+    data = {"original_text": "Q.", "impacted_people": [], "impacted_places": "Omaha", "side": ["allied"],
             "impacted_equipment": [{"name": "M4", "relation": {"x": 1}}]}  # fmt: skip
     with mock.patch(
         "src.extraction.equipment_disambiguation.resolve_designation", return_value=None

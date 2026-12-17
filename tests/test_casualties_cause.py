@@ -14,7 +14,7 @@ PLID = "01ABCDEFGH00000000000000BB"
 def _build(cd, people_index=None, places_index=None):
     # a direct PersonID/PlaceID anchor is kept only when it is a known id (the run's indexes)
     return _build_casualty(
-        cd,
+        {"original_text": "The quote.", **cd},
         "01EV00000000000000000000AB",
         "01SE00000000000000000000AB",
         "Book",
@@ -72,6 +72,7 @@ def test_anchor_hoisted_from_single_impacted_person():
         {
             "type": "non_battle",
             "cause": "disease",
+            "original_text": "Pvt Jones fell ill.",
             "impacted_people": [{"name": "Pvt Jones"}],
         },
         "01EV00000000000000000000AB",

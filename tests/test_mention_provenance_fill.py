@@ -44,7 +44,8 @@ def test_a_casualty_event_context_names_its_book():
         "src.extraction.equipment_disambiguation.resolve_designation", return_value=None
     ):
         casualty = C._build_casualty(
-            {"type": "killed", "description": "x"}, EV, S1, "B", "chapter8full", 3,
+            {"type": "killed", "description": "x", "original_text": "Q."}, EV, S1, "B",
+            "chapter8full", 3,
             {}, {}, {}, {}, {},
         )  # fmt: skip
     # the chapter is the event file's name, set by mention_repairs (not the title passed here)

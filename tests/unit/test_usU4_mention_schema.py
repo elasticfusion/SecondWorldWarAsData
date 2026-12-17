@@ -213,4 +213,5 @@ def test_extractors_use_the_cached_validator():
         ev.validate_event_json({"Event": {"Sub-events": []}})
     v.assert_called_once()
     with patch.object(cas, "CASUALTY_ITEM_SCHEMA", {"type": "object"}):
-        assert cas._validate_items([{"x": 1}]) == [{"x": 1}]
+        item = {"x": 1, "original_text": "Q."}
+        assert cas._validate_items([item]) == [item]

@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.ingestion.book_slug import chapter_file_book
 from src.grok_client import (
     BatchModeCollecting,
     GrokClient,
@@ -23,9 +24,14 @@ from src.grok_client import (
 from src.dedup.unit_key import NicknameTableError
 from src.json_schemas import CASUALTY_ITEM_SCHEMA
 from src.utils.entity_records import is_record_file
+from src.extraction import casualty_provenance as prov
+from src.utils.drop_report import CODE, MODEL_OUTPUT
+from src.utils import request_identity
 from src.utils.ids import new_ulid
+from src.utils.text_controls import scrub
 from src.utils.json_validator import fix_invalid_ulids
 from src.utils.observe import (
+    error_site,
     observe,
     observe_error,
     observe_info,
@@ -63,6 +69,66 @@ def extract_casualties(
     except Exception as e:
         logger.error("Failed to load event file: %s", e)
         return []
+    with prov.drop_ledger(_event_id_of(event_data)) as ledger:
+        ledger.book = chapter_file_book(event_file)
+        collecting = False
+        try:
+            return _extract_event(
+                event_file, output_root, grok_client, event_data, ledger
+            )
+        except BatchModeCollecting:
+            # a batch COLLECT pass only queues requests: evicting here would make the next round
+            # re-queue (and pay for) the same cached bad chunk
+            collecting = True
+            raise
+        finally:
+            # a cached answer that produced a dropped item must not be re-served by the retry
+            if not collecting:
+                prov.evict_dropped_answers(grok_client, ledger)
+
+
+def _event_id_of(event_data: Dict[str, Any]) -> Optional[str]:
+    """The EventID of an event file (new ``{"Event": {...}}`` or old flat shape)."""
+    event = event_data.get("Event") or event_data
+    return event.get("EventID") if isinstance(event, dict) else None
+
+
+def _event_parts(
+    event_data: Dict[str, Any], book: Any, chapter: Any
+) -> Tuple[Dict[str, Any], List[Any], str]:
+    """(event, sub-events, EventID) of an event file in either format. Every casualty is linked to
+    its event: without an EventID none can be (owner rule: every entity links to a sub-event), so
+    the event is refused loudly (``ChunksDropped``: counted, then held), never extracted unlinked.
+    """
+    event = event_data["Event"] if "Event" in event_data else event_data
+    event_id = event.get("EventID")
+    if not isinstance(event_id, str) or not event_id:
+        from src.utils.chunked_extract import ChunksDropped
+
+        observe_error(
+            "casualties",
+            "event_without_id",
+            book=book,
+            chapter=chapter,
+            note="the event file has no EventID, so its casualties cannot be linked: re-run Phase 2 "
+            "event extraction for this chapter, then casualties (the event is retried a limited "
+            "number of runs, then held for review)",
+        )
+        # ChunksDropped: phase2_extract counts the failed runs and holds the event at the limit
+        # (item_attempts), instead of re-raising on every run forever
+        raise ChunksDropped("casualties: event file has no EventID")
+    return event, event.get("Sub-events", []), event_id
+
+
+def _extract_event(
+    event_file: Path,
+    output_root: Path,
+    grok_client: GrokClient,
+    event_data: Dict[str, Any],
+    ledger: "prov.DropLedger",
+) -> List[Dict[str, Any]]:
+    """Extract, build and save one event's casualties; raises when any item was dropped or not
+    saved (the event is then not marked processed)."""
 
     # Build entity indexes
     from src.extraction.weather_central import _build_date_id_lookup
@@ -91,15 +157,7 @@ def extract_casualties(
     book = event_data.get("Book") or _book_name_from_path(event_file)
     chapter = event_data.get("Chapter", "Unknown")
 
-    # Handle both old and new formats
-    if "Event" in event_data:
-        event = event_data["Event"]
-        sub_events = event.get("Sub-events", [])
-        event_id = event.get("EventID")
-    else:
-        event = event_data
-        sub_events = event_data.get("Sub-events", [])
-        event_id = event_data.get("EventID")
+    event, sub_events, event_id = _event_parts(event_data, book, chapter)
 
     casualties = []
 
@@ -122,20 +180,20 @@ def extract_casualties(
     batch_results = reconcile_echoed_keys(
         [se.get("Sub-eventID") for se in sub_events], batch_results, "casualties"
     )
-    build_failed = 0
     for sub_event in sub_events:
         sub_event_id = sub_event.get("Sub-eventID")
         casualties_data = batch_results.get(sub_event_id, [])
 
         for casualty_data in casualties_data:
             try:
+                location = _quote_location(casualty_data, sub_event, sub_event_id)
                 casualty = _build_casualty(
                     casualty_data,
                     event_id,
                     sub_event_id,
                     book,
                     chapter,
-                    _first_paragraph_number(sub_event),
+                    (location["paragraph_numbers"] or [None])[0],
                     dates_index,
                     places_index,
                     people_index,
@@ -143,6 +201,7 @@ def extract_casualties(
                     equipment_index,
                     fallback_year=event_year_by_id.get(event_id),
                     logistics_index=logistics_index,
+                    location=location,
                 )
                 casualties.append(casualty)
             except (BatchModeCollecting, NicknameTableError):
@@ -150,17 +209,7 @@ def extract_casualties(
                 # never a dropped casualty. GrokModelUnavailable is a BaseException: not caught here.
                 raise
             except Exception as e:
-                build_failed += 1
                 _observe_build_failed(chapter, sub_event_id, casualty_data, e)
-    if build_failed:
-        observe_error(
-            "casualties",
-            "build_failed_summary",
-            event_id=event_id,
-            dropped=build_failed,
-            note="these casualties were dropped (see the casualties.build_failed lines); fix "
-            "the cause and re-run casualties for the chapter",
-        )
 
     # Save casualties: each statement once
     unsaved = _save_new(casualties, casualties_dir)
@@ -174,6 +223,7 @@ def extract_casualties(
     # event processed for casualties (the next run retries it)
     raise_if_dropped(asked, "casualties", event_file.name)
     _raise_if_unsaved(unsaved, event_file)
+    _raise_if_items_dropped(ledger, event_file)
     return casualties
 
 
@@ -197,6 +247,58 @@ def _raise_if_unsaved(unsaved: int, event_file: Path) -> None:
         f"{unsaved} casualty record(s) of {event_file.name} were not saved; "
         "the event is not marked processed for it"
     )
+
+
+def _raise_if_items_dropped(ledger: "prov.DropLedger", event_file: Path) -> None:
+    """A casualty item that was dropped (each reported by ``report_drop``) must not leave its event
+    marked processed: raise ``ChunksDropped`` (alerted), so the next run extracts the event again.
+    ``phase2_extract._on_chunks_dropped`` counts the failed runs and, at the limit, holds the
+    event for review with one alert - a drop the model repeats deterministically cannot loop.
+    """
+    if not ledger.dropped:
+        return
+    from src.utils.chunked_extract import ChunksDropped
+
+    reasons = ", ".join(f"{k}={v}" for k, v in sorted(ledger.by_reason.items()))
+    observe_error(
+        "casualties",
+        "items_dropped_event",
+        event_id=ledger.event_id or "?",
+        event_file=event_file.name,
+        dropped=ledger.dropped,
+        reasons=reasons,
+        note=f"{ledger.dropped} casualty item(s) of {event_file.name} were dropped ({reasons}); "
+        "see the OBSERV drop.item lines (sub-event, quote, field, message) for each, fix the "
+        "cause (prompt_contract: prompt/validator, model_output: model/prompt, code: the "
+        "parser) and re-run Phase 2; the event is not marked processed and is retried a "
+        "limited number of runs, then held for review",
+    )
+    raise ChunksDropped(
+        f"{ledger.dropped} casualty item(s) of {event_file.name} were dropped ({reasons}); "
+        "the event is not marked processed for it"
+    )
+
+
+def _quote_location(
+    casualty_data: Dict[str, Any], sub_event: Dict[str, Any], sub_event_id: Any
+) -> Dict[str, Any]:
+    """Where the casualty's quote is: ``{"paragraph_numbers": [...], "quote_status": ...}``.
+
+    A window's item carries it (stamped by ``windows.attribute_found``); otherwise the quote is
+    located in the sub-event's own paragraphs (``quote_match.locate``). A quote found in none is
+    ``unlocated`` (counted warning: likely made up) and cites no paragraph."""
+    stamped = prov.take_location(casualty_data)
+    if stamped is not None:
+        location = stamped
+    else:
+        nums, status = prov.locate_quote(
+            casualty_data.get("original_text"), sub_event.get("Sub-event_fulltext")
+        )
+        location = {"paragraph_numbers": nums, "quote_status": status}
+    if location["quote_status"] == prov.UNLOCATED:
+        why = "not_verbatim_in_window" if stamped else "not_in_sub_event_paragraphs"
+        prov.warn_unlocated(sub_event_id, casualty_data, why)
+    return location
 
 
 def _ask_casualties(
@@ -237,7 +339,77 @@ def _ask_casualties(
     )
     from src.utils.chunked_extract import carry_dropped
 
-    return carry_dropped(found, windows.attribute_found(found, wev, real, "casualties"))
+    return carry_dropped(
+        found,
+        windows.attribute_found(
+            _drop_overlong_quotes(found, wev),
+            wev,
+            real,
+            "casualties",
+            on_settled=_stamp_settled,
+            on_dropped=_drop_unattributed,
+        ),
+    )
+
+
+def _drop_overlong_quotes(
+    found: Dict[str, List[Any]], wev: Dict[str, Any]
+) -> Dict[str, List[Any]]:
+    """``found`` without the items whose quote has a part over ``prov.MAX_QUOTE_WORDS`` words: the
+    window matcher (``windows.settle_item_how``) has no word cap, so such a quote would cost a scan
+    per word per paragraph. Each is dropped as ``model_output`` (as ``locate_quote`` leaves it
+    unlocated) and its window's cached answer is marked bad."""
+    from src.utils.deterministic_ids import reconcile_echoed_keys
+
+    ids = [w["Sub-eventID"] for w in wev["Event"]["Sub-events"]]
+    keyed = reconcile_echoed_keys(ids, found, "casualties")
+    kept: Dict[str, List[Any]] = {}
+    for window, items in keyed.items():
+        for item in items or []:
+            if prov.quote_too_long(
+                item.get("original_text") if isinstance(item, dict) else None
+            ):
+                prov.mark_window_bad(window)
+                prov.drop_casualty(
+                    MODEL_OUTPUT,
+                    "original_text",
+                    f"the quote has a part over {prov.MAX_QUOTE_WORDS} words",
+                    sub_event_id=window,
+                    item=item,
+                )
+            else:
+                kept.setdefault(window, []).append(item)
+    return kept
+
+
+def _stamp_settled(item: Any, nums: List[int], how: str) -> None:
+    """A window item's quote location from how ``windows.settle`` settled it: a verbatim quote is
+    ``exact``, the source's own passage in its place ``near``, a naming sentence or no quote
+    ``unlocated`` (``prov.settled_location``)."""
+    paragraphs, status = prov.settled_location(how, nums)
+    prov.stamp_location(item, paragraphs, status)
+
+
+def _drop_unattributed(item: Any, why: str, window: str) -> None:
+    """A window's item the text does not support (a quote not in the source: ``model_output``) or
+    no sub-event holds (the events answer left its paragraphs out: ``code``)."""
+    if why == "unsupported":
+        prov.mark_window_bad(window)  # the cached answer held it: evicted on the retry
+        prov.drop_casualty(
+            MODEL_OUTPUT,
+            "original_text",
+            "the quote is not in the window's paragraphs (not even nearly)",
+            sub_event_id=window,
+            item=item,
+        )
+    else:
+        prov.drop_casualty(
+            CODE,
+            "sub_event_attribution",
+            "no sub-event of the events answer holds the quote's paragraphs",
+            sub_event_id=window,
+            item=item,
+        )
 
 
 def _save_new(casualties: List[Dict[str, Any]], casualties_dir: Path) -> int:
@@ -377,23 +549,6 @@ def _batch_extract_casualties(
         return {}
 
     # Build entity context with name:ID pairs for cross-referencing
-    def _format_index(label, index, limit=50):
-        # An index may be a {name: id} dict OR a list of records; normalize to pairs.
-        if isinstance(index, dict):
-            pairs = list(index.items())
-        elif isinstance(index, list):
-            pairs = [
-                (r.get("name") or r.get("current_name") or r.get("group_name") or "", r)
-                for r in index
-                if isinstance(r, dict)
-            ]
-        else:
-            pairs = []
-        items = [f"{name}: {eid}" for name, eid in pairs[:limit]]
-        if not items:
-            return ""
-        return f"  {label}:\n    " + "\n    ".join(items) + "\n"
-
     sections = (
         _format_index("Organizations", people_groups_index)
         + _format_index("People", people_index)
@@ -434,7 +589,10 @@ def _batch_extract_casualties(
         _cache_key = hashlib.sha256(
             f"casualties:v1:{_model}:0.1:{_seids}:{_chunk_sig}".encode("utf-8")
         ).hexdigest()
-        found = _call_and_parse_casualties(grok_client, prompt, cache_key=_cache_key)
+        with prov.chunk_asked(_cache_key, [seid for seid, _ in chunk]):
+            found = _call_and_parse_casualties(
+                grok_client, prompt, cache_key=_cache_key
+            )
         # a one-block request's answer is all that block's, whatever key Grok echoes (a window,
         # or a lone sub-event block on the per-sub-event path)
         if len(chunk) == 1:
@@ -446,42 +604,58 @@ def _batch_extract_casualties(
     return extract_with_chunk_halving(chunks, _extract_chunk, "casualties")
 
 
+def _index_pair(entry: Any) -> Optional[Tuple[str, Any]]:
+    """(name, id) of one entry of a list-shaped entity index, or None."""
+    if isinstance(entry, tuple) and len(entry) >= 2:
+        return str(entry[1]), entry[0]
+    if isinstance(entry, dict):
+        name = entry.get("name") or entry.get("current_name") or entry.get("group_name")
+        eid = entry.get("GroupID") or entry.get("PlaceID") or entry.get("PersonID")
+        return (name or "", eid)
+    return None
+
+
+def _index_pairs(index: Any) -> List[Tuple[str, Any]]:
+    """(name, id) pairs of an entity index in any of its real shapes: a ``{name: id}`` dict
+    (people, places), the people_groups ``[(GroupID, name, UnitKey)]`` list
+    (``group_resolver.build_group_unitkey_index``), or a list of record dicts."""
+    if isinstance(index, dict):
+        return list(index.items())
+    pairs = [_index_pair(e) for e in index] if isinstance(index, list) else []
+    return [p for p in pairs if p]
+
+
+def _format_index(label: str, index: Any, limit: int = 50) -> str:
+    """One "Available entities" section of the prompt (name: id lines); "" when it has none."""
+    items = [
+        f"{name}: {eid}" for name, eid in _index_pairs(index)[:limit] if name and eid
+    ]
+    if not items:
+        return ""
+    return f"  {label}:\n    " + "\n    ".join(items) + "\n"
+
+
 def _build_casualties_prompt(entity_context: str, sub_event_block: str) -> str:
-    """Build the casualties extraction prompt."""
-    prompt = f"""Extract personnel casualty information from these sub-events.
-Casualties are about PEOPLE only — not equipment, vehicles, or materiel.
-
-{entity_context}
-
-{sub_event_block}
-
-For each casualty incident, provide:
-1. type: wounded|killed|casualties|pow|missing
-2. side: allied|axis|civilian|unknown (who SUFFERED the casualties)
-3. description: Brief description
-4. count: {{killed, wounded, missing, captured, total}} (only if numbers mentioned)
-5. date_string: The date as mentioned in text (e.g. "18 July 1944")
-6. impacted_organizations: Array of {{"name": "...", "nationality": "USA", "role": "attacking_force"}}
-   - nationality: ISO 3166-1 alpha-3
-   - role: one of attacking_force, defending_force, captured, captor, suffered_casualties
-   - For POW: MUST include both "captured" and "captor" organizations
-7. impacted_people: Array of {{"name": "Captain Smith", "casualty_type": "killed"}}
-8. impacted_places: Array of {{"name": "Omaha Beach"}}
-
-Return JSON object keyed by sub-event ID:
-{{"<Sub-eventID>": [<casualty items>], ...}}
-Return empty arrays for sub-events with no casualties."""
-
+    """Render prompts/casualties.yaml (the ONE copy of the prompt). A render failure is raised
+    (alerted): a hard-coded fallback prompt lacked original_text, so every casualty it produced
+    was quote-less."""
     try:
-        from src.utils.prompt_loader import render_prompt as _rp
+        from src.utils.prompt_loader import render_prompt
 
-        prompt = _rp(
+        return render_prompt(
             "casualties", entity_context=entity_context, sub_event_block=sub_event_block
         )
     except Exception as e:
-        logger.warning("Casualty extraction step failed: %s", e)
-
-    return prompt
+        observe_error(
+            "casualties",
+            "prompt_render_failed",
+            err=type(e).__name__,
+            error=str(e)[:160],
+            note="prompts/casualties.yaml could not be rendered, so no casualties are asked "
+            "(the event is not marked processed): fix the prompt file (or its S3 override) "
+            "and re-run Phase 2",
+        )
+        raise
 
 
 def _call_and_parse_casualties(
@@ -521,8 +695,8 @@ def _call_and_parse_casualties(
         except GrokNoJsonError:
             # an answer with no JSON in it: re-asking pays again for the same prose (a malformed
             # JSON answer is retried below - a fresh one often parses)
-            observe_error(
-                "casualties", "extract_error", produced=0, reason="no_json_object"
+            prov.drop_casualty(
+                MODEL_OUTPUT, "no_json_object", "the answer held no JSON object"
             )
             return {}
         except Exception as e:
@@ -542,7 +716,7 @@ def _call_and_parse_casualties(
     # #6 PATTERN-8: retry-exhaustion falls through to a {} return — a casualty batch is being
     # DROPPED here. Emit a LOUD canonical OBSERV at the point of loss so the zero is greppable/
     # alertable instead of an ambiguous empty dict. Fail-safe (never raises into the caller).
-    observe_error("casualties", "extract_error", produced=0, reason="retry_exhausted")
+    prov.drop_casualty(CODE, "retry_exhausted", f"{max_retries} attempts failed")
     return {}
 
 
@@ -555,8 +729,8 @@ def _parse_casualty_response(response: Any) -> Dict[str, List[Dict[str, Any]]]:
     if start == -1 or end == 0:
         # #6 PATTERN-8: no JSON object in the response — the whole batch is dropped. Loud canonical
         # OBSERV at the point of loss so a parse-shaped zero is distinguishable from a real zero.
-        observe_error(
-            "casualties", "extract_error", produced=0, reason="no_json_object"
+        prov.drop_casualty(
+            MODEL_OUTPUT, "no_json_object", "the answer held no JSON object"
         )
         return {}
     return _casualties_by_sub_event(json.loads(response[start:end]))
@@ -565,39 +739,51 @@ def _parse_casualty_response(response: Any) -> Dict[str, List[Dict[str, Any]]]:
 def _casualties_by_sub_event(parsed: Any) -> Dict[str, List[Dict[str, Any]]]:
     if not isinstance(parsed, dict):
         # #6 PATTERN-8: parsed to a non-dict (e.g. a bare list/scalar) — unusable, batch dropped.
-        observe_error("casualties", "extract_error", produced=0, reason="not_a_dict")
+        prov.drop_casualty(MODEL_OUTPUT, "not_a_dict", type(parsed).__name__)
         return {}
     result = {}
     for seid, items in parsed.items():
-        if isinstance(items, list):
-            items = fix_invalid_ulids(items, "CasualtyID")
-            result[seid] = _validate_items(items)
+        if (
+            seid in request_identity.IDENTITY_FIELDS
+        ):  # the identity echo, not a sub-event
+            continue
+        if isinstance(items, dict):  # one casualty returned bare, not in a list
+            items = [items]
+        if not isinstance(items, list):
+            prov.drop_casualty(
+                MODEL_OUTPUT,
+                "items",
+                f"the value of the sub-event is a {type(items).__name__}, not a list",
+                sub_event_id=str(seid),
+            )
+            continue
+        items = fix_invalid_ulids(items, "CasualtyID")
+        result[seid] = _validate_items(items, sub_event_id=str(seid))
     return result
 
 
 def _book_name_from_path(event_file: Path) -> str:
-    """Derive book name from event file parent directory (e.g. BreakoutAndPursuit)."""
-    import re
+    """The book of a chapter event file: its folder's slug (``book_slug.chapter_file_book``, the
+    one rule); ``unknown`` (alerted) when the folder is no safe slug."""
+    from src.ingestion.book_slug import UNKNOWN
 
-    dir_name = event_file.parent.name
-    # Insert spaces before capitals: BreakoutAndPursuit → Breakout And Pursuit
-    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", dir_name) or "Unknown"
-
-
-def _first_paragraph_number(sub_event: Dict[str, Any]) -> Optional[int]:
-    """The sub-event's first (lowest) paragraph number, from its fulltext keys (padded
-    "Paragraph_007" or older "Paragraph_7"); None when it has none."""
-    from src.utils.paragraph_numbers import paragraph_number
-
-    nums = [
-        n
-        for n in (paragraph_number(k) for k in sub_event.get("Sub-event_fulltext", {}))
-        if n is not None
-    ]
-    return min(nums) if nums else None
+    slug = chapter_file_book(event_file)
+    if slug:
+        return slug
+    observe_warn_counted(
+        "casualties",
+        "book_unknown",
+        key=(Path(event_file).parent.name,),
+        folder=Path(event_file).parent.name,
+        note="the event file's folder is not a safe book slug, so its casualties name the book "
+        f"'{UNKNOWN}'; rename the book folder to the book's slug and re-run casualties",
+    )
+    return UNKNOWN
 
 
-_COUNT_RE = re.compile(r"[\d,]+")
+# a number starts with a digit ("wounded, killed" holds none: a bare comma is no number)
+_COUNT_RE = re.compile(r"\d[\d,]*")
+_PLAIN_NUMBER_RE = re.compile(r"\d[\d,]*")
 _QUALIFIER_PATTERNS = [
     (lambda t: t.startswith(">") or "more than" in t, "greater_than"),
     (lambda t: t.startswith("<") or "fewer than" in t or "less than" in t, "less_than"),
@@ -627,7 +813,8 @@ def _normalize_count_dict(value: Dict[str, Any]) -> Dict[str, Any]:
     """A count in the shape the prompt asks for, ``{"value": 45, "qualifier": "exact"}``. Every
     casualty count was read as 0 / unknown before 2026-12-16 (the dict fell through to the
     "not a number" case), so the stored counts of every casualty were zero. A null or missing
-    value is still 0 / unknown; a qualifier the schema does not know is read from the number.
+    value stays null (``count_basis`` says why); a qualifier the schema does not know is read
+    from the number.
     """
     number = _normalize_count_value(value.get("value"))
     qualifier = str(value.get("qualifier") or "").strip().lower()
@@ -636,40 +823,60 @@ def _normalize_count_dict(value: Dict[str, Any]) -> Dict[str, Any]:
     return number
 
 
-_UNKNOWN_COUNT = {"value": 0, "qualifier": "unknown"}
+def _unknown_count(basis: str, **extra: Any) -> Dict[str, Any]:
+    """A count the text does not give: ``value`` null (never a fabricated 0 - an explicit
+    ``{"value": 0, "qualifier": "exact"}`` is the model saying "none"), ``count_basis`` why.
+    """
+    return {"value": None, "qualifier": "unknown", "count_basis": basis, **extra}
+
+
+# why a count is unknown
+NOT_STATED, UNPARSEABLE, INVALID = "not_stated", "unparseable_text", "invalid_value"
+# the largest count of men taken as stated: more is not a count (a number of 11+ digits is read as
+# unknown, never cut down to its first digits as an "exact" count)
+MAX_COUNT = 10**9
 
 
 def _normalize_count_value(value):
     """Normalize a single count value to {value, qualifier}."""
     if isinstance(value, dict):
         return _normalize_count_dict(value)
+    if value is None:
+        return _unknown_count(NOT_STATED)
     if isinstance(value, bool):
-        return dict(_UNKNOWN_COUNT)
+        return _unknown_count(INVALID)
     if isinstance(value, (int, float)):
-        # a count is a whole number of men: NaN / Infinity (json.loads accepts them) and a negative
-        # number are not one - unknown, never a crash that drops the casualty
-        if not math.isfinite(value) or value < 0:
-            return dict(_UNKNOWN_COUNT)
+        # a count is a whole number of men: NaN / Infinity (json.loads accepts them), a negative
+        # number and one past MAX_COUNT (10**400 overflows ``isfinite``) are not one - unknown,
+        # never a crash that drops the casualty
+        if isinstance(value, float) and not math.isfinite(value):
+            return _unknown_count(INVALID)
+        if value < 0 or value > MAX_COUNT:
+            return _unknown_count(INVALID)
         return {"value": int(value), "qualifier": "exact"}
     if not isinstance(value, str):
-        return dict(_UNKNOWN_COUNT)
+        return _unknown_count(INVALID)
     return _normalize_count_text(value)
 
 
 def _normalize_count_text(value: str) -> Dict[str, Any]:
-    """A count written in words or digits ("about 120", "more than 10", "1,259")."""
+    """A count written in words or digits ("about 120", "more than 10", "1,259", "45")."""
     text = value.strip().lower()
-    nums = [n for n in _COUNT_RE.findall(text) if n.replace(",", "")]
-    # at most 12 digits: a longer run is not a count of men, and int() refuses a huge digit string
-    number = int(nums[0].replace(",", "")[:12]) if nums else 0
+    nums = [n.rstrip(",") for n in _COUNT_RE.findall(text)]
+    if not nums:
+        return _unknown_count(UNPARSEABLE, original_text=value[:200])
+    digits = nums[0].replace(",", "").lstrip("0") or "0"
+    # a longer run is not a count of men, and int() refuses a huge digit string
+    if len(digits) > len(str(MAX_COUNT)) or int(digits) > MAX_COUNT:
+        return _unknown_count(INVALID, original_text=value[:200])
+    number = int(digits)
+    if _PLAIN_NUMBER_RE.fullmatch(text):
+        return {"value": number, "qualifier": "exact"}  # a plain digit string is exact
 
     for check, qualifier in _QUALIFIER_PATTERNS:
         if check(text):
             return {"value": number, "qualifier": qualifier}
-
-    if number:
-        return {"value": number, "qualifier": "approximately"}
-    return {**_UNKNOWN_COUNT, "original_text": value}
+    return {"value": number, "qualifier": "approximately"}
 
 
 def _normalize_counts(count):
@@ -745,41 +952,72 @@ def _coerce_casualty_schema_keys(item: Dict[str, Any]) -> None:
         logger.debug("casualty schema-key coercion skipped: %s", e)
 
 
-def _validate_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _validate_items(
+    items: List[Dict[str, Any]], sub_event_id: Optional[str] = None
+) -> List[Dict[str, Any]]:
     """Validate casualty items against schema, dropping invalid ones.
 
     Each item is first key-coerced (unmodeled top-level keys stripped + loud OBSERV) so an extra
-    LLM field no longer rejects the whole item under additionalProperties:False (#671 class). A
-    still-invalid item (a real modeled-field violation) is dropped loudly, and any net drop is
-    surfaced as a canonical aggregate OBSERV (not a silent benign 0)."""
+    LLM field no longer rejects the whole item under additionalProperties:False (#671 class). An
+    item without a quote (no words in original_text: a required field, owner 2026-12-16) or still
+    invalid (a real modeled-field violation, a quote over its length cap) is dropped through
+    ``casualty_provenance.drop_casualty`` (reason class, field, sub-event, quote) and counted on
+    the event's ledger: the event is not marked processed, and its drops are one aggregate alert
+    (``_raise_if_items_dropped``)."""
+    return [i for i in items if _item_is_valid(i, sub_event_id)]
+
+
+def _item_is_valid(item: Any, sub_event_id: Optional[str]) -> bool:
+    """Normalise one answer item in place; True when it is kept, else dropped (reported)."""
     from jsonschema import ValidationError
 
     from src.json_schemas import null_invalid_echoed_ids
     from src.schemas._common import validate_item
 
-    received = len(items)
-    valid = []
-    for item in items:
-        _coerce_casualty_schema_keys(item)
-        null_invalid_echoed_ids(
-            item, "casualties"
-        )  # a bad echoed id is cleared, not the item
-        try:
-            validate_item(item, CASUALTY_ITEM_SCHEMA)
-            valid.append(item)
-        except ValidationError as e:
-            logger.warning("Dropping invalid casualty item: %s", e.message)
-    dropped = received - len(valid)
-    if dropped:
-        observe(
-            "casualties",
-            "items_dropped",
-            status="warn",
-            received=received,
-            kept=len(valid),
-            dropped=dropped,
+    if not isinstance(item, dict):
+        prov.drop_casualty(
+            MODEL_OUTPUT,
+            "item",
+            f"an item is a {type(item).__name__}, not an object",
+            sub_event_id=sub_event_id,
         )
-    return valid
+        return False
+    # the location is stamped by the code after validation: one the model wrote is a forgery
+    item.pop(prov.LOCATION_KEY, None)
+    _coerce_casualty_schema_keys(item)
+    _drop_null_arrays(item)
+    null_invalid_echoed_ids(
+        item, "casualties"
+    )  # a bad echoed id is cleared, not the item
+    try:
+        validate_item(item, CASUALTY_ITEM_SCHEMA)
+    except ValidationError as e:
+        reason, field_name = prov.classify_validation_error(e)
+        prov.drop_casualty(
+            reason, field_name, e.message[:160], sub_event_id=sub_event_id, item=item
+        )
+        return False
+    if not prov.has_quote(item.get("original_text")):
+        prov.drop_casualty(
+            MODEL_OUTPUT,
+            "original_text",
+            "no quote: original_text is required (the prompt asks for the verbatim sentence)",
+            sub_event_id=sub_event_id,
+            item=item,
+        )
+        return False
+    return True
+
+
+def _drop_null_arrays(item: Dict[str, Any]) -> None:
+    """A null for a list field the prompt says to omit or leave empty ("impacted_equipment":
+    null) is "none": the key is removed (the schema wants a list), not the item dropped.
+    """
+    props: Dict[str, Any] = dict(CASUALTY_ITEM_SCHEMA.get("properties") or {})  # type: ignore[call-overload]
+    for key in [
+        k for k, v in item.items() if v is None and props.get(k) == {"type": "array"}
+    ]:
+        del item[key]
 
 
 def _stated(count: Any, key: str) -> int:
@@ -902,26 +1140,22 @@ def _set_direct_anchors(
 def _observe_build_failed(
     chapter: str, sub_event_id: Any, casualty_data: Any, error: Exception
 ) -> None:
-    """One casualty that could not be built: dropped, said with what identifies it."""
-    data = casualty_data if isinstance(casualty_data, dict) else {}
+    """One casualty that could not be built: dropped (reported by ``drop_casualty``: a quote-less
+    one is the model's, any other failure is our parser's) and the event is not marked processed.
+    """
     logger.warning(
-        "casualty build failed chapter=%s sub_event=%s (traceback follows)",
-        chapter,
-        sub_event_id,
-        exc_info=error,
+        "casualty build failed chapter=%s sub_event=%s at %s",
+        scrub(chapter),
+        scrub(sub_event_id),
+        scrub(error_site(error)),
     )
-    observe_warn_counted(
-        "casualties",
-        "build_failed",
-        key=(type(error).__name__,),
-        chapter=chapter,
-        sub_event=sub_event_id,
-        type=str(data.get("type") or "")[:40],
-        quote=str(data.get("original_text") or "")[:80],
-        reason=type(error).__name__,
-        error=str(error)[:120],
-        note="this casualty is dropped (the event summary raises one alert); fix the cause "
-        "and re-run casualties for the chapter",
+    unquoted = isinstance(error, prov.UnquotedCasualty)
+    prov.drop_casualty(
+        MODEL_OUTPUT if unquoted else CODE,
+        "original_text" if unquoted else f"build:{type(error).__name__}",
+        error_site(error),
+        sub_event_id=str(sub_event_id),
+        item=casualty_data if isinstance(casualty_data, dict) else None,
     )
 
 
@@ -994,8 +1228,11 @@ def _init_casualty_record(
     book: str,
     chapter: str,
     paragraph_number: Optional[int],
+    location: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build the base casualty record (id, clamped side, source) before enrichment."""
+    """Build the base casualty record (id, clamped side, source) before enrichment. ``location``
+    (``_quote_location``) adds the paragraphs that hold the quote and its match quality.
+    """
     record: Dict[str, Any] = {
         "CasualtyID": new_ulid(),
         "type": str(casualty_data.get("type") or "casualties").strip().lower(),
@@ -1009,6 +1246,9 @@ def _init_casualty_record(
             "paragraph_number": paragraph_number,
         },
     }
+    if location:
+        record["source"]["paragraph_numbers"] = list(location["paragraph_numbers"])
+        record["source"]["quote_status"] = location["quote_status"]
     nationality = _nationality(casualty_data.get("nationality"))
     if (
         nationality
@@ -1069,10 +1309,16 @@ def _build_casualty(
     equipment_index: Optional[Dict[str, Any]] = None,
     fallback_year: Optional[int] = None,
     logistics_index: Optional[Dict[str, Any]] = None,
+    location: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build casualty JSON structure."""
+    """Build casualty JSON structure. A casualty without a non-blank original_text is never built
+    (``UnquotedCasualty``): the quote is the provenance anchor and a required field."""
+    if not prov.has_quote(casualty_data.get("original_text")):
+        raise prov.UnquotedCasualty(
+            "original_text has no words: a casualty needs its quote"
+        )
     casualty = _init_casualty_record(
-        casualty_data, event_id, sub_event_id, book, chapter, paragraph_number
+        casualty_data, event_id, sub_event_id, book, chapter, paragraph_number, location
     )
 
     # event_context.EventID is a NON-nullable ULID in the schema, so only attach event_context
@@ -1102,9 +1348,8 @@ def _build_casualty(
     if cause in _VALID_CAUSES:
         casualty["cause"] = cause
 
-    # Source traceability (non-negotiable for a stated individual/aggregate casualty).
-    if casualty_data.get("original_text"):
-        casualty["original_text"] = casualty_data["original_text"]
+    # Source traceability (non-negotiable): the quote is non-blank (checked above).
+    casualty["original_text"] = casualty_data["original_text"]
 
     _resolve_impacted_entities(
         casualty_data,
