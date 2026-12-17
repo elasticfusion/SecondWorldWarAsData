@@ -131,7 +131,9 @@ jobs:
       - name: Build Lambda package
         run: |
           pip install -r requirements-lambda.txt -t lambda_package/ -q
+          # archive/ (retired code, archive/README.md) is deliberately not packaged
           cp -r src/ lambda_handlers/ scripts/ prompts/ config.yaml lambda_package/
+          rm -rf lambda_package/scripts/archive
           cd lambda_package && zip -r ../lambda-code.zip . -x "*.pyc" "*__pycache__*" > /dev/null
 
       - name: Upload to S3
@@ -139,7 +141,7 @@ jobs:
 
       - name: Update Lambda functions
         run: |
-          for fn in dedup-gate dedup-ui openserp-manager nat-manager metrics batch-poller; do
+          for fn in dedup-ui openserp-manager nat-manager metrics batch-poller; do
             echo "Updating ${{ env.ENV_NAME }}-wwii-${fn}..."
             aws lambda update-function-code \
               --function-name "${{ env.ENV_NAME }}-wwii-${fn}" \

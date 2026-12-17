@@ -105,7 +105,7 @@ def test_the_chapter_kinds_are_bound_and_cross_book_enrichment_is_not():
     assert ri.is_bound("events", "B") and not ri.is_bound("events", None)
     for kind in ("casualties", "people_groups", "equipment_broad", "equipment_refine"):
         assert ri.is_bound(kind, "B")
-    for kind in ("biography", "places_enrichment", "date_summary"):
+    for kind in ("biography", "places_enrichment"):
         assert not ri.is_bound(kind, "B")
 
 

@@ -20,7 +20,7 @@
 | slack-formatter | SNS (`phase2-complete`) | — | Wraps free-form alerts in Chatbot's schema and republishes to the Slack topic |
 | s3-validation-backstop | EventBridge rule (S3 `Object Created`, prefix `output/`) | — | Schema-validates every object written under `output/`; tags invalid ones `quarantine=true` |
 | metrics | API Gateway GET | — | Pipeline metrics dashboard |
-| dedup-gate | none wired in CloudFormation (manual invoke only) | — | Checks `dedup/review_status.json` before forwarding to Phase 3. The live gate is `ecs_entrypoint._dedup_gate_decision`; the `dedup-complete` topic goes to `trigger` |
+| ~~dedup-gate~~ | archived 2026-12-16 | — | Removed. The live gate is `ecs_entrypoint._dedup_gate_decision`; the `dedup-complete` topic goes to `trigger` |
 | dedup-ui | API Gateway (GET/POST) | — | Web UI for dedup review |
 | mdreview-ui | API Gateway | — | OCR markdown-review UI (page image beside editable snippet) |
 | urlreview-ui | API Gateway | — | Review UI for textual fetch finds (Phase 3) |
@@ -120,14 +120,9 @@
 
 ---
 
-### dedup-gate (`dev-wwii-dedup-gate`)
+### dedup-gate (archived)
 
-**Purpose:** Gate between Phase 2 and Phase 3. Blocks enrichment until duplicates are reviewed.
-
-**What it does:**
-- Reads `dedup/review_status.json` from S3 and returns `blocked` while review is incomplete
-- On a `dedup_complete` SNS record from the trusted `dedup-complete` topic, invokes Phase 3 for all entity files (`PHASE3_FUNCTION_NAME`)
-- Not called by `trigger` and has no CloudFormation event source. `dedup-complete` is subscribed by `trigger` (`events.yaml` `DedupCompleteSubscription`), and Phase 3 is gated in `ecs_entrypoint._dedup_gate_decision`
+Archived 2026-12-16 (dead: no trigger; its target `PHASE3_FUNCTION_NAME` is an ECS task family, not a Lambda); see [archive/README.md](../../archive/README.md). `dedup-complete` is subscribed by `trigger` (`events.yaml` `DedupCompleteSubscription`), and Phase 3 is gated in `ecs_entrypoint._dedup_gate_decision`.
 
 ---
 
@@ -190,7 +185,7 @@
 | `nat-manager` via Lambda invoke | Create/delete NAT | create: trigger, batch-poller, openserp-worker-autoscaler, pipeline tasks (`ecs_entrypoint.py`); delete: nat-teardown, idle-backstop-reaper, openserp-manager |
 | `nat-teardown` via EventBridge | NAT/endpoint teardown decision | Scheduled (4 h) |
 | `openserp-manager` via EventBridge | Idle cost monitoring | Scheduled (10 min) |
-| `dedup-gate` via Lambda invoke | Check review status | not wired: nothing invokes it (manual invoke only) |
+| `dedup-gate` via Lambda invoke | Check review status | archived 2026-12-16 (nothing invoked it) |
 | `s3-notif-setup` via CloudFormation | Configure S3 notifications | Stack deploy only |
 
 Get current URLs:

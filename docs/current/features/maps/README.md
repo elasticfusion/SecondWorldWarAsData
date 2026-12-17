@@ -4,7 +4,7 @@ Extract maps and diagrams from WWII source material.
 
 ## Overview
 
-Maps (and diagrams) from the source books are **found in Phase 1** and **persisted as Map entities in Phase 3**. Phase 2 has no map step. (The old per-event extractor `src/extraction/maps.py` is no longer called by any pipeline entry point.)
+Maps (and diagrams) from the source books are **found in Phase 1** and **persisted as Map entities in Phase 3**. Phase 2 has no map step. (The old per-event extractor `archive/src/extraction/maps.py` is no longer called by any pipeline entry point.)
 
 Where a document's maps come from (Phase 1, written into `output/content/<book>/chapterN<section>-parsed.json` `maps[]`):
 - **Web (HyperWar) sources:** links in the text (`[Map VIII](maps/...jpg)`), found by `parser.extract_maps` and resolved to absolute URLs.
@@ -194,7 +194,7 @@ separate capability. See **[MAP_FEATURES_SCHEMA.md](MAP_FEATURES_SCHEMA.md)** fo
 enforced GeoJSON `map_features` schema, the Grok-vision prototype
 (`scripts/read_map_features.py`), unit resolution via the shared `unit_key` with APP-6
 symbology constraints, and the reverse-registration pass
-(`src/extraction/map_registration.py`) that links narrative entities onto a map by
+(`archive/src/extraction/map_registration.py`) that links narrative entities onto a map by
 `(PlaceID, DateID)` coverage.
 
 ## Future Enhancements

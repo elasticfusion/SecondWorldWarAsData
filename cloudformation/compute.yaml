@@ -208,12 +208,6 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${EnvironmentName}-wwii-dedup-ui
       RetentionInDays: 14
 
-  DedupGateLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${EnvironmentName}-wwii-dedup-gate
-      RetentionInDays: 14
-
   DedupAuthLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -1737,45 +1731,6 @@ Resources:
                 Action: sns:Publish
                 Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
-  # --- dedup-gate: forwards to Phase 3 once the dedup review is marked complete ---
-  DedupGateRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub ${EnvironmentName}-wwii-dedup-gate-role
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal: { Service: lambda.amazonaws.com }
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-      Policies:
-        - PolicyName: dedup-gate
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Sid: ReadReviewStatus
-                Effect: Allow
-                Action: s3:GetObject
-                Resource: !Sub arn:aws:s3:::${DataBucketName}/dedup/review_status.json
-              - Sid: ReadReviewStatusList
-                Effect: Allow
-                Action: s3:ListBucket
-                Resource: !Sub arn:aws:s3:::${DataBucketName}
-              - Sid: ForwardToPhase3
-                # UNCERTAIN: PHASE3_FUNCTION_NAME names <env>-wwii-phase3-enrich, which is an ECS
-                # task family in this stack, not a function; the invoke only runs when config
-                # aws.enabled is true. Granted for exactly that name.
-                Effect: Allow
-                Action: lambda:InvokeFunction
-                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${EnvironmentName}-wwii-phase3-enrich
-              - Sid: Alerts
-                # observe_error / publish_alert -> the phase2-complete topic (Slack + email)
-                Effect: Allow
-                Action: sns:Publish
-                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
-
   # --- dedup-auth: the Basic-auth API Gateway authorizer. Logs only: it compares the token with
   # AUTH_TOKEN, which CloudFormation resolves from Secrets Manager at deploy time (the deploying
   # principal reads the secret, not this role). It has no data access at all. ---
@@ -2570,24 +2525,6 @@ Resources:
           ENV_NAME: !Ref EnvironmentName
           NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
 
-  DedupGateFunction:
-    Type: AWS::Lambda::Function
-    Properties:
-      FunctionName: !Sub ${EnvironmentName}-wwii-dedup-gate
-      Runtime: python3.12
-      Handler: lambda_handlers.dedup_gate_handler.handler
-      Code:
-        S3Bucket: !Ref LambdaCodeBucket
-        S3Key: !Ref LambdaCodeKey
-      MemorySize: 256
-      Timeout: 300
-      Role: !GetAtt DedupGateRole.Arn
-      Environment:
-        Variables:
-          S3_BUCKET: !Ref DataBucketName
-          PHASE3_FUNCTION_NAME: !Sub ${EnvironmentName}-wwii-phase3-enrich
-          NOTIFICATION_TOPIC_ARN: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
-
   DedupAuthFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -3263,8 +3200,6 @@ Outputs:
   SlackFormatterRoleArn:
     Value: !GetAtt SlackFormatterRole.Arn
     Description: The only principal allowed to publish to the Slack topic (events.yaml)
-  DedupGateFunctionArn:
-    Value: !GetAtt DedupGateFunction.Arn
   ECSClusterName:
     Value: !Ref ECSCluster
   Phase0TaskDefArn:

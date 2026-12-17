@@ -65,32 +65,6 @@ def test_external_map_fields():
     assert r["license"] == "PD" and r["external_source"] == "NARA"
 
 
-def test_source_document_builder_keys():
-    from src.extraction.maps import _create_map_record
-
-    r = _create_map_record(
-        "01X",
-        "d",
-        "Book",
-        "Auth",
-        "ETO",
-        "Map 1",
-        "http://u/m.jpg",
-        None,
-        "jpg",
-        "filesystem",
-        {},
-    )
-    assert _COMMON <= set(r)
-    assert {
-        "source_book",
-        "source_author",
-        "source_series",
-        "page_number",
-        "figure_number",
-    } <= set(r)
-
-
 def test_external_builder_keys():
     from src.extraction.external_maps import create_map_record
 

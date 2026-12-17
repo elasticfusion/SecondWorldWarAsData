@@ -1,6 +1,6 @@
 """Find a quoted passage in source paragraphs - the ONE matcher for "is this quote in the book?".
 
-Used to resolve an anchor quote to its paragraph (``src/extraction/anchor_resolve``) and to verify a
+Used to resolve an anchor quote to its paragraph (``archive/src/extraction/anchor_resolve.py``, retired) and to verify a
 record's quoted provenance (``scripts/validate_provenance``). A quote either appears in the source
 text or it does not: an exact match (after normalising both sides) proves it; a near match (OCR
 noise, a model's small rewording) is reported as such, never as proof.

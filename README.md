@@ -95,7 +95,7 @@ SecondWorldWarAsData/
 │   ├── enrichment/          # geocoding, OpenSERP, NARA, NOAA, bibliography, Wikipedia
 │   ├── dedup/               # Deduplication logic
 │   ├── loader/              # Relational loader (SQLite today)
-│   ├── utils/               # Storage, cache, entity_store, config
+│   ├── utils/               # Storage, cache, config
 │   └── grok_client.py       # Grok API (batch + real-time)
 ├── lambda_handlers/         # AWS Lambda functions
 ├── cloudformation/          # Infrastructure as code

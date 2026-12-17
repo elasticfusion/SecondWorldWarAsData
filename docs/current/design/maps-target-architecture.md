@@ -10,7 +10,7 @@ step 1) · grounded in the real SNS→SQS→`trigger_handler` orchestration
 linked by `map_common.link_map_entities`; (c) the shared-map accumulation is built: `map_common.find_or_create_map_by_url` appends to `references[]`
 (`OBSERV maps.shared_appended`), so the "Current state (gap)" paragraph at the end is historical; (d) Phase-3 vision idempotency uses
 `map_vision_checked_at` (schema field) and `OBSERV maps.tier` / `maps.persist_summary`; the `maps.analyze` / `maps.vision calls=` lines named in
-`maps-implementation-plan.md` do not exist; (e) `src/extraction/maps.py` is still present but has no pipeline caller. Current behaviour is described in
+`maps-implementation-plan.md` do not exist; (e) `archive/src/extraction/maps.py` is still present but has no pipeline caller. Current behaviour is described in
 `docs/current/features/maps/README.md` and `docs/current/core/PHASE3_MAP.md`.
 
 Owner decision: consolidate the accreted 8-module maps subsystem onto a clean per-phase split, with
@@ -39,7 +39,7 @@ Map processing here is limited to:
 - Net effect: Phase 1 emits a stub Map record + its in-document reference footprint. Nothing more.
 
 ### Phase 2 — ELIMINATED for maps
-- Remove `src/extraction/maps.py` from the Phase-2 flow entirely (the broken `[Map X](http://...)`
+- Remove `archive/src/extraction/maps.py` from the Phase-2 flow entirely (the broken `[Map X](http://...)`
   text-regex finder + its download/classify/persist). Phase 2 no longer does ANY map work.
 - (Phase 2 continues to own the OTHER entities.)
 - BUILT (#687): the in-document map flow (`extract_maps`) is removed from Phase 2. Still in Phase 2:

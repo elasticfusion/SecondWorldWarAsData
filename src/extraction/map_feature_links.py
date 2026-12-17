@@ -972,7 +972,7 @@ def append_map_mentions(record_file: Path, mentions: List[Dict[str, Any]]) -> bo
 
 def derive_extent(fc: Dict[str, Any]) -> None:
     """Stamp the map's coverage on ``fc``: the PlaceIDs its features and anchors name, and the
-    earliest and latest legend date (what ``map_registration`` joins narrative entities on).
+    earliest and latest legend date (what the retired ``archive/src/extraction/map_registration.py`` joined narrative entities on).
     """
     places = {pid for f in fc["features"] for pid in _feature_places(f["properties"])}
     fc["covered_places"] = sorted(places)

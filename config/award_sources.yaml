@@ -503,4 +503,4 @@ sources:
       Fold3 register), German Begründung (Bundesarchiv Freiburg / RH 7); French Croix de guerre /
       Médaille militaire / Légion d'honneur citations (Journal officiel via Gallica,
       SHD Vincennes homologation files, Base Léonore dossiers). Feed it a
-      curated/transcribed JSON; see award_offline_source.OfflineAwardDataset.
+      curated/transcribed JSON; see archive/src/enrichment/award_offline_source.py (retired).

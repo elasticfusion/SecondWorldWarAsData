@@ -618,7 +618,7 @@ output/people_groups/
 
 Extracts and processes image references from parsed content.
 
-### Maps (`src/extraction/maps.py`, `search_external_maps.py`, `openserp_maps.py`, `external_maps.py`)
+### Maps (`archive/src/extraction/maps.py`, `search_external_maps.py`, `openserp_maps.py`, `external_maps.py`)
 
 Source maps and external maps (via OpenSERP). `combined_map_search.py` no longer exists.
 

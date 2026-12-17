@@ -6,7 +6,6 @@ import pytest
 from botocore.exceptions import ClientError
 
 from src.extraction import images as im
-from src.extraction import maps
 from src.ingestion import book_figures as B
 from src.utils.search_cache import TRANSIENT
 
@@ -29,10 +28,6 @@ def _read(err):
     client.get_object.side_effect = err
     with mock.patch("boto3.client", return_value=client):
         return B.read_figure_tri_state(KEY)
-
-
-def test_maps_has_no_duplicate_downloader():
-    assert not hasattr(maps, "_download_map_image")
 
 
 def test_missing_key_is_none_not_transient(s3_only):

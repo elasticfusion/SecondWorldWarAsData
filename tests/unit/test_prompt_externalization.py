@@ -12,29 +12,6 @@ def _assert_no_unfilled(prompt: str) -> None:
 class TestPromptLoading:
     """Verify all externalized prompts load and render without NameError."""
 
-    def test_people_consolidation_prompt(self):
-        from src.extraction.people_consolidation import create_consolidation_prompt
-
-        people = [
-            {
-                "name": "Eisenhower",
-                "biographical_profile": {
-                    "nationality": "USA",
-                    "role_type": "military_leader",
-                },
-                "event_mentions": [
-                    {
-                        "position_at_event": "Commander",
-                        "original_text": "Gen Eisenhower",
-                    }
-                ],
-            }
-        ]
-        result = create_consolidation_prompt(people)
-        assert result  # Non-empty prompt
-        assert "Eisenhower" in result
-        _assert_no_unfilled(result)
-
     def test_bibliography_verify_prompt(self):
         from src.utils.prompt_loader import render_prompt
 

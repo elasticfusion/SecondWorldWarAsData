@@ -294,31 +294,16 @@ class TestDynamoMergeSync:
     """Dedup merges operate on the S3-authoritative JSON files. The DynamoDB entity store
     was removed, so merges must NOT attempt any Dynamo sync (no delete/put)."""
 
-    def test_do_merge_no_dynamo_sync(self, output_root, two_people):
-        from unittest.mock import MagicMock, patch
-        from src.dedup import merge as m
-
-        store = MagicMock()
-        people_dir = output_root / "people"
-        # Even if a store were somehow returned, merge must not call it (sync removed).
-        with patch("src.utils.entity_store.get_entity_store", return_value=store):
-            m.do_merge(people_dir, two_people, primary_idx=0)
-        assert not store.delete.called
-        assert not store.put.called
-
-    def test_do_merge_noop_without_store(self, output_root, two_people):
-        from unittest.mock import patch
+    def test_do_merge_file_merge(self, output_root, two_people):
         from src.dedup import merge as m
 
         people_dir = output_root / "people"
-        # No store → must still complete the file merge without error
-        with patch("src.utils.entity_store.get_entity_store", return_value=None):
-            result = m.do_merge(people_dir, two_people, primary_idx=0)
+        # the file merge completes without error
+        result = m.do_merge(people_dir, two_people, primary_idx=0)
         assert result == "Omar Bradley"
         assert not (people_dir / "omar n bradley.json").exists()  # secondary removed
 
-    def test_merge_generic_no_dynamo_sync(self, output_root):
-        from unittest.mock import MagicMock, patch
+    def test_merge_generic_file_merge(self, output_root):
         from src.dedup import merge as m
 
         places_dir = output_root / "places"
@@ -341,12 +326,8 @@ class TestDynamoMergeSync:
             {"filename": "bastogne.json", "name": "Bastogne"},
             {"filename": "bastonge.json", "name": "Bastonge"},
         ]
-        store = MagicMock()
-        with patch("src.utils.entity_store.get_entity_store", return_value=store):
-            m.merge_generic(places_dir, people, 0, id_field="PlaceID")
-        # No Dynamo sync — the file merge is authoritative.
-        assert not store.delete.called
-        assert not store.put.called
+        m.merge_generic(places_dir, people, 0, id_field="PlaceID")
+        # The file merge is authoritative (the DynamoDB entity store no longer exists).
         # Secondary file removed, primary retained (file merge happened).
         assert not (places_dir / "bastonge.json").exists()
         assert (places_dir / "bastogne.json").exists()

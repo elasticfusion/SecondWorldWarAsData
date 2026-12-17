@@ -21,7 +21,6 @@ USES = ("cache_table_or_none", "get_dynamo_table")
 EXEMPT: Dict[str, str] = {
     "lambda_handlers.batch_poller.handler": "calls get_dynamo_table(cache_table_name()): the default name is the real table",
     "lambda_handlers.mdreview_ui_handler.handler": "no table call on its path (S3 only); role has no DynamoDB grant",
-    "lambda_handlers.dedup_gate_handler.handler": "S3 and Lambda invoke only; role has no DynamoDB grant",
     "lambda_handlers.s3_validation_backstop.handler": "S3 only; role has no DynamoDB grant",
 }
 

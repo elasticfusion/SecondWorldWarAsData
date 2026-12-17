@@ -478,8 +478,7 @@ def test_footnote_to_dict_is_the_one_serialized_form():
 
 
 def test_serialisers_emit_kind_and_paragraph(tmp_path):
-    # DRY guard: every Phase 1 serialiser emits notes via Footnote.to_dict (kind + paragraph kept).
-    from lambda_handlers.phase1_handler import _doc_to_output_minimal
+    # DRY guard: the Phase 1 serialiser emits notes via Footnote.to_dict (kind + paragraph kept).
     from phase1_parse import _doc_to_dict
     from src.models import Metadata
     from src.parser import parse_content_file
@@ -496,7 +495,6 @@ def test_serialisers_emit_kind_and_paragraph(tmp_path):
         and expected[0]["paragraph_number"]
     )
     assert _doc_to_dict(doc)["footnotes"] == expected
-    assert _doc_to_output_minimal(doc)["footnotes"] == expected
 
 
 # --- downstream readers -------------------------------------------------------------------------
@@ -691,7 +689,6 @@ def test_restarted_numbering_keeps_local_citation():
 
 
 def test_image_serialisers_share_to_dict(tmp_path):
-    from lambda_handlers.phase1_handler import _doc_to_output_minimal
     from phase1_parse import _doc_to_dict
     from src.models import Metadata
     from src.parser import parse_content_file
@@ -707,9 +704,6 @@ def test_image_serialisers_share_to_dict(tmp_path):
     expected = [i.to_dict() for i in doc.images]
     assert expected and {"paragraph_number", "note_number"} <= set(expected[0])
     assert _doc_to_dict(doc)["images"] == expected
-    assert (
-        _doc_to_output_minimal(doc)["images"] == expected
-    )  # Lambda used to drop the anchor
 
 
 # --- image reference forms (final review) -------------------------------------------------------

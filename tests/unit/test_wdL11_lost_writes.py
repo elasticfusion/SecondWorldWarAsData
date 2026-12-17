@@ -12,7 +12,6 @@ import pytest
 
 from src.extraction import batch_parallel as bp
 from src.extraction import casualties as cas
-from src.extraction import date_summary as ds
 from src.extraction import dates as dates_mod
 from src.extraction import event_provenance as ep
 from src.extraction import logistics as lg
@@ -481,47 +480,6 @@ def test_one_failing_event_does_not_stop_the_walk(tmp_path):
         assert ep.stamp_event_source_sections(tmp_path) == 1
     assert sorted(calls) == ["a-event.json", "b-event.json"]
     assert warn.called
-
-
-# --- date_summary -------------------------------------------------------------------------------
-
-
-def test_date_summary_keeps_a_mention_added_while_grok_ran(tmp_path):
-    d = tmp_path / "dates"
-    d.mkdir()
-    f = d / "d.json"
-    f.write_text(
-        json.dumps({"DateID": PID, "date_start": "1944-06-06", "event_mentions": []})
-    )
-
-    def gen(data, client):
-        cur = _read(f)
-        cur["event_mentions"].append({"x": 1})
-        f.write_text(json.dumps(cur))
-        data["summary"] = "s"
-        data["summary_mention_count"] = 0
-
-    with (
-        mock.patch.object(ds, "generate_date_summary", side_effect=gen),
-        mock.patch.object(file_lock, "_validate_entity", return_value=True),
-    ):
-        assert ds.summarize_dates(d, object(), max_workers=1) == 1
-    out = _read(f)
-    assert out["summary"] == "s"
-    assert out["event_mentions"] == [{"x": 1}]
-
-
-def test_date_summary_refused_write_is_not_counted(tmp_path, monkeypatch):
-    d = tmp_path / "dates"
-    d.mkdir()
-    (d / "d.json").write_text(json.dumps({"DateID": PID, "event_mentions": []}))
-
-    def gen(data, client):
-        data["summary"] = "s"
-
-    _refuse(monkeypatch)
-    with mock.patch.object(ds, "generate_date_summary", side_effect=gen):
-        assert ds.summarize_dates(d, object(), max_workers=1) == 0
 
 
 # --- casualties ---------------------------------------------------------------------------------

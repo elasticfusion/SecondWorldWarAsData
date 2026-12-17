@@ -233,7 +233,7 @@ graph (PlaceID/GroupID/DateID). Enforced schema: `src/schemas/map_features_outpu
 **Key Features:**
 - Grok-vision Tier-1 (inventory) + Tier-2 (dated movement) extraction; legend-first + tiling
 - Unit resolution via the shared `unit_key` with APP-6 symbology constraints
-- Reverse registration (`src/extraction/map_registration.py`): narrative entities link onto
+- Reverse registration (`archive/src/extraction/map_registration.py`): narrative entities link onto
   a map by `(PlaceID, DateID)` coverage — the map-as-backdrop direction
 - Coordinates come from resolved PlaceID (geocode cascade), never map pixels
 

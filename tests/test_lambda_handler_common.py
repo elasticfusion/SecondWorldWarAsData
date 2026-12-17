@@ -24,15 +24,3 @@ def test_extract_s3_records_empty():
 def test_get_api_key_env_fallback(monkeypatch):
     monkeypatch.setenv("GROK_API_KEY", "env-key")
     assert get_api_key({"aws": {}}) == "env-key"  # no secrets_id -> env
-
-
-def test_phase_handlers_delegate(monkeypatch):
-    import lambda_handlers._handler_common as hc
-    import lambda_handlers.phase1_handler as p1
-    import lambda_handlers.phase2_handler as p2
-
-    monkeypatch.setattr(hc, "extract_s3_records", lambda e: [("B", "K")])
-    monkeypatch.setattr(hc, "get_api_key", lambda c: "KEY")
-    assert p1._extract_s3_records({}) == [("B", "K")]
-    assert p2._extract_s3_records({}) == [("B", "K")]
-    assert p2._get_api_key({}) == "KEY"

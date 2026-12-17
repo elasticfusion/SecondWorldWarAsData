@@ -18,6 +18,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 PYLINT_DISABLE="C0301,C0103,R0913,R0914,R0915,W0511,R0917,W0718,W0212,W1203,C0415"
+# archive/ (retired code, see archive/README.md) is deliberately in NO scope below or in CI.
 SCOPE="src/ lambda_handlers/"          # code linted for lint/type/complexity/dead-code
 BLACK_SCOPE="src/ tests/ scripts/ lambda_handlers/ *.py"
 fail=0

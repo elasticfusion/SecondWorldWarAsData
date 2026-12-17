@@ -47,7 +47,7 @@ Every `-parsed.json` writer uses it (no path left un-guarded). `_PARSED_MIN_PARA
   400k chars) via `write_parsed_with_guard`
   (validate → atomic tmp+replace); a blocked chapter logs `DROPPED ... re-parse needed` (not
   "Saved").
-- `lambda_handlers/phase1_handler.py::_write_parsed_doc` (the S3/ECS production path) calls
+- `archive/lambda_handlers/phase1_handler.py::_write_parsed_doc` (the S3/ECS production path) calls
   `guard_parsed_content` directly before `storage.write_json`, skipping the upload and logging
   `DROPPED schema-invalid parse ... re-parse needed` on block.
 `guard_parsed_content` returns True (writes) when the validator itself errors, and logs a warning so

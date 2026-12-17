@@ -62,7 +62,7 @@ The ECS detector run does not pass a Grok client, so `_verify_ambiguous_matches`
 
 ### 2.2 Other reports
 
-- `output/people_groups/related_groups_report.json` is written by `generate_related_groups_report` (`src/dedup/find_related_groups.py:603`), called from Phase 2 `_run_analysis` (`phase2_extract.py:826-827`). It is not written by the dedup step. The review UI and the gate do not read it. Several tools skip it by name (`dedup_gate_handler.py:143`, `incremental.py:17`).
+- `output/people_groups/related_groups_report.json` is written by `generate_related_groups_report` (`src/dedup/find_related_groups.py:603`), called from Phase 2 `_run_analysis` (`phase2_extract.py:826-827`). It is not written by the dedup step. The review UI and the gate do not read it. Several tools skip it by name (`incremental.py:17`; the archived `dedup_gate_handler` did too).
 - `output/people/surname_frequency_suggestions.json` is written by `src/dedup/surname_report.maybe_generate` (`surname_report.py:176`). It regenerates only when the people corpus has grown by at least `dedup.people.surname_report.min_new_people` (default 50) since the last report, tracked in `output/people/.surname_report_state.json`. It is disabled by `dedup.people.surname_report.enabled: false`. It only suggests; it never edits `data/surname_frequency.yaml`. A human promotes entries by hand. Failures are logged at debug and never block dedup.
 - The report is not uploaded by `_execute_dedup_scripts`. It reaches S3 through the normal final sync.
 
@@ -122,7 +122,7 @@ The UI is served by `{env}-wwii-dedup-ui` (Lambda, 30 s timeout, `compute.yaml:1
 
 - Auto-proceed: `ecs_entrypoint.py:2447-2461` invokes `{env}-wwii-trigger` with `{"source":"manual","book":<BOOK_NAME>,"phase":"3"}`. A failure to invoke is logged as a warning only.
 - After review: `POST /dedup/api/complete` (`dedup_ui_handler._mark_complete`) sets `complete: true` in `dedup/review_status.json` and publishes `{"dedup_complete": true}` to the topic named in `DEDUP_COMPLETE_TOPIC_ARN` (`{env}-wwii-dedup-complete`). That topic has one subscriber, the trigger Lambda (`events.yaml`). `_route_topics` calls `_release_dedup_review_books` (D26): it resumes every book whose Phase 3 queue row is held with cause `dedup_review` (written by `ecs_entrypoint._hold_book_for_dedup_review` when the gate blocked that book) and launches what can run. Each book is its own named Phase 3 run; the others start as each finishes (`enrich-next`). No Phase 3 run covers the whole corpus. If the release fails, the message is redelivered; pressing the button again also works.
-- `lambda_handlers/dedup_gate_handler.py` is deployed as `{env}-wwii-dedup-gate` (`compute.yaml`) and updated by `scripts/update_lambdas.sh` and `deploy.yml`. No CloudFormation subscription or event source invokes it. Since D26 it no longer acts on `dedup_complete` (the old per-record fan-out is removed); the release is the trigger's `_release_dedup_review_books`, which also requires `dedup/review_status.json` to say `complete`.
+- `dedup_gate_handler` was archived 2026-12-16 (`archive/lambda_handlers/dedup_gate_handler.py`, see [archive/README.md](../../../archive/README.md)). It is no longer deployed as `{env}-wwii-dedup-gate`. It had no trigger, and its target `PHASE3_FUNCTION_NAME` names an ECS task family, not a Lambda. The release is the trigger's `_release_dedup_review_books`, which also requires `dedup/review_status.json` to say `complete`.
 - `dedup/review_status.json` is reset to `{"complete": false, "reviewed": {}}` at the start of every Phase 1 task (`ecs_entrypoint._prepare_phase1`, 1079-1090), so the UI's Complete button (`dedup_ui_handler.py:1345`) is enabled again after new content is parsed. A side effect: a Phase 1 run for a new book also clears the status of a review that was pending or finished for the rest of the corpus. The trigger path does not read the file (see [LOCKS_AND_LEASES.md](LOCKS_AND_LEASES.md)).
 
 ## 6. The review UI
@@ -237,8 +237,8 @@ Do not reload and re-click quickly. The first request may still be running for u
 | `OBSERV dedup_gate.notify`, `dedup_gate.notify_undelivered` | `ecs_entrypoint.py:2670-2714` |
 | `observe_error dedup detector_failed / reclassify_failed / index_cleanup_failed` | `ecs_entrypoint.py:3352`, `2747`, `2766` |
 | `OBSERV dedup.action_group_gone`, `dedup.report_unreadable`, `dedup.rebase.*` | `dedup_ui_handler.py:356`, `390`, `195-240` |
-| `OBSERV dedup_gate.untrusted_topic` | `dedup_gate_handler.py:56` |
-| Log groups `/aws/lambda/{env}-wwii-dedup-ui`, `-dedup-gate`, `-dedup-auth` | `compute.yaml:196-208` |
+| `OBSERV dedup_gate.untrusted_topic` | archived (`archive/lambda_handlers/dedup_gate_handler.py:56`) |
+| Log groups `/aws/lambda/{env}-wwii-dedup-ui`, `-dedup-auth` | `compute.yaml:196-208` |
 | Status files | `dedup/review_status.json`, `scripts/utils/pipeline_status.sh` and `pipeline_watch.sh` print it |
 
 ## 9. Related

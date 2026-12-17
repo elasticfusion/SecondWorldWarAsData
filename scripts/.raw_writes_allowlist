@@ -13,8 +13,6 @@ lambda_handlers/dedup_ui_handler.py	(people_dir / name).write_text(	stages alrea
 lambda_handlers/dedup_ui_handler.py	(tmpdir / "people" / "index.json").write_text(	stages already-stored records into a Lambda temp dir for an in-memory merge (the merge itself writes through the guard)
 lambda_handlers/mdreview_ui_handler.py	s3.put_object(Bucket=bucket, Key=key, Body=body)	S3 put of a reviewed markdown file (source of truth markdown, not a JSON record)
 lambda_handlers/ocr_merge_handler.py	s3.put_object(Bucket=BUCKET, Key=oob_key, Body=merged.encode("utf-8"))	S3 put of the merged OCR markdown (not a JSON record)
-lambda_handlers/phase1_handler.py	local.write_bytes(data)	stages a downloaded input file to a Lambda temp dir (not a record)
-lambda_handlers/phase2_handler.py	parsed_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")	stages an already-stored parsed record into a Lambda temp dir (extraction input)
 lambda_handlers/trigger_handler.py	get_s3().put_object(	S3 put of control objects (locks, queue markers, copies of uploads), not entity records
 lambda_handlers/trigger_handler.py	s3.put_object(	S3 put of control objects (locks, queue markers, copies of uploads), not entity records
 lambda_handlers/trigger_handler.py	s3.put_object(Bucket=BUCKET, Key=copy_key, Body=body)	S3 put of control objects (locks, queue markers, copies of uploads), not entity records
@@ -52,8 +50,6 @@ src/enrichment/nominatim_geocode.py	cache_file.write_text(result.model_dump_json
 src/enrichment/openserp_enrichment.py	(mdir / "openserp_metrics.json").write_text(	metrics / append-only log sidecar (not a record)
 src/enrichment/openserp_enrichment.py	with open(path, "a", encoding="utf-8") as fh:	metrics / append-only log sidecar (not a record)
 src/enrichment/source_retrieval.py	with open(part, "wb") as fh:	downloads a source document part to disk (binary, not a record)
-src/extraction/chart_source_adapter.py	base.joinpath(f"chart-{safe_id}-meta.yaml").write_text(	writes chart source files (meta yaml / markdown) that Phase 1 then parses; not an entity record
-src/extraction/chart_source_adapter.py	base.joinpath(f"chart-{safe_id}a-content.md").write_text(md, encoding="utf-8")	writes chart source files (meta yaml / markdown) that Phase 1 then parses; not an entity record
 src/extraction/enrich_biographies.py	self._inner.write_bytes(path, data)	delegates to the storage backend's write_bytes (the sanctioned Storage layer)
 src/extraction/equipment_disambiguation.py	os.replace(tmp, _LEARNED_PATH)	learned-aliases / suggestions sidecar (operator learning file, not a record)
 src/extraction/equipment_disambiguation.py	with open(_SUGGESTIONS_PATH, "a", encoding="utf-8") as f:	learned-aliases / suggestions sidecar (operator learning file, not a record)
@@ -62,9 +58,6 @@ src/extraction/events.py	out.write_text(	debug dump of a REJECTED LLM answer und
 src/extraction/fetch_endnotes.py	cache_file.write_text(html, encoding="utf-8")	HTML fetch cache file (not a record)
 src/extraction/logistics.py	json.dump(index, fh, indent=2)	logistics index.json (name->file index, not a record); non-atomic, move to persist_index when next touched
 src/extraction/logistics.py	with open(logistics_dir / "index.json", "w", encoding="utf-8") as fh:	logistics index.json (name->file index, not a record); non-atomic, move to persist_index when next touched
-src/extraction/people_consolidation.py	json.dump(output_data, f, indent=2, ensure_ascii=False)	atomic tmp+os.replace of the {People:[...]} consolidated INDEX (not a per-entity record)
-src/extraction/people_consolidation.py	os.replace(tmp, output_file)	atomic tmp+os.replace of the {People:[...]} consolidated INDEX (not a per-entity record)
-src/extraction/people_consolidation.py	with os.fdopen(fd, "w", encoding="utf-8") as f:	atomic tmp+os.replace of the {People:[...]} consolidated INDEX (not a per-entity record)
 src/extraction/validate_supplemental_urls.py	json.dump(data, f, indent=2, ensure_ascii=False)	KNOWN BYPASS: rewrites a supplemental sub-event file raw (no schema guard); route through write_json_with_lock(entity='supplemental') when this script is next touched
 src/extraction/validate_supplemental_urls.py	with open(file_path, "w", encoding="utf-8") as f:	KNOWN BYPASS: rewrites a supplemental sub-event file raw (no schema guard); route through write_json_with_lock(entity='supplemental') when this script is next touched
 src/grok_client.py	json.dump(metrics.to_dict(), f, indent=2, default=str)	grok call metrics file (not a record)
@@ -113,8 +106,6 @@ src/utils/open_blocklists.py	store.write_bytes(	stores blocklist snapshots via t
 src/utils/open_blocklists.py	store.write_bytes(path, body)	stores blocklist snapshots via the Storage backend (not a record)
 src/utils/record_quarantine.py	s3.put_object(	S3 put of a QUARANTINED invalid record (deliberately outside the entity dirs)
 src/utils/run_scope.py	tmp.write_text(json.dumps(payload), encoding="utf-8")	run-scope sidecar written via tmp (control file, not a record)
-src/utils/schema_evolution.py	backup_path.write_text(filepath.read_text(encoding="utf-8"))	KNOWN BYPASS: one-off schema migration helper rewrites a file raw (writes a .bak first); no live pipeline caller, use write_json_with_lock if ever wired in
-src/utils/schema_evolution.py	filepath.write_text(json.dumps(migrated, indent=2, ensure_ascii=False))	KNOWN BYPASS: one-off schema migration helper rewrites a file raw (writes a .bak first); no live pipeline caller, use write_json_with_lock if ever wired in
 src/utils/search_cache.py	os.replace(tmp, self._path(key))	search-cache entry, atomic tmp+os.replace (cache, not a record)
 src/utils/search_cache.py	with os.fdopen(fd, "w", encoding="utf-8") as fh:	search-cache entry, atomic tmp+os.replace (cache, not a record)
 src/utils/shared_record_upload.py	os.replace(tmp, dest)	uploader of shared records (URL-keyed shared stores): the record was already guarded when written; this is the atomic local stage + S3 put

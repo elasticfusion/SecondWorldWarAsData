@@ -8,7 +8,6 @@ guard the rule against regression.
 
 # pylint: disable=missing-function-docstring,import-error
 
-import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -154,11 +153,3 @@ def test_ensure_nat_fail_loud_on_not_ready(caplog):
                 ee._ensure_nat_if_needed("phase2_extract.py")
     assert any("NAT NEVER became ready" in r.message for r in caplog.records)
     os.environ.pop("NAT_READY_MAX_ATTEMPTS", None)
-
-
-def test_phase2_handler_has_no_openserp_startup():
-    handler_src = Path("lambda_handlers/phase2_handler.py").read_text(encoding="utf-8")
-    code = _strip_comments(handler_src)
-    assert "get_openserp_url" not in code
-    assert "openserp_url" not in code
-    assert "7001" not in code

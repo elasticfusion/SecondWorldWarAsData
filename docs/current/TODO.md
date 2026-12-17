@@ -228,6 +228,95 @@ points here.
 
 ---
 
+## Work item: Archive step 2 - remove dead code inside live modules (owner request 2026-12-16)
+
+Step 1 moved whole dead modules to `archive/` (see `archive/README.md`). Step 2 is the dead code that
+remains inside live files. Evidence: `docs/current/review_out/reports/xcut-unused.md` and
+`xcut-unused-archive.json` (origin/main c742d870). Not done yet.
+
+- [ ] **Remove 171 unused top-level functions**, grouped by file (each has no caller; remove the tests that
+  only exercise it, listed in the JSON `tests` field; chains are listed in xcut-unused.md section 4):
+  - `ecs_entrypoint.py` (1): `_map_batch_results_by_index`
+  - `lambda_handlers/_ui_common.py` (1): `body_str`
+  - `lambda_handlers/dedup_ui_handler.py` (1): `_exclusion_path`
+  - `lambda_handlers/trigger_handler.py` (2): `_source_from_key`, `_derive_title_candidate`
+  - `scripts/check_prompt_schema_alignment.py` (1): `_norm_passthrough`
+  - `scripts/clean_eto_oob_dates.py` (1): `same_day_month`
+  - `scripts/extract_eto_order_of_battle.py` (3): `parse_attachment_segment`, `page_has_attached_to_layout`, `parse_attachments_page_attached_to_spatial`
+  - `scripts/extract_loc_vhp_wwii_personal_narratives.py` (1): `write_veteran_csv`
+  - `scripts/lambda_api_audit.py` (1): `stale_allowlist`
+  - `scripts/suggest_group_aliases.py` (1): `format_yaml_additions`
+  - `scripts/utils/benchmark_performance.py` (1): `get_memory_usage`
+  - `src/dedup/find_duplicate_people.py` (3): `_get_person_titles`, `_names_within_distance`, `_check_proximity`
+  - `src/dedup/find_duplicate_places_v2.py` (1): `_distinctive_start`
+  - `src/dedup/merge.py` (2): `get_deletion_callback`, `load_person`
+  - `src/enrichment/acquisition_fetchers.py` (8): `register_all`, `_nara_fetcher`, `_archive_org_fetcher`, `_openserp_fetcher`, `_http_only`, `_manifest_moved`, `_approved_manifest`, `_nara_object_urls`
+  - `src/enrichment/award_sources.py` (2): `is_us_person`, `person_nationality`
+  - `src/enrichment/bibliography_resolver.py` (2): `_verify_match`, `_verify_url_content`
+  - `src/enrichment/enrich_write.py` (1): `save_enriched`
+  - `src/enrichment/enrichment_gate.py` (1): `apply_enrichment_diff`
+  - `src/enrichment/equipment_wikipedia.py` (4): `_enrich_one_equipment_file`, `_apply_equipment_wikipedia`, `get_equipment_wikipedia_image`, `enrich_all_equipment_wikipedia`
+  - `src/enrichment/fetch_review.py` (2): `_register_content_hash_if_new`, `_load_events`
+  - `src/enrichment/groups_wikipedia.py` (4): `_enrich_one_group_file`, `_apply_group_wikipedia`, `get_group_wikipedia_image`, `enrich_all_groups_wikipedia`
+  - `src/enrichment/openserp_enrichment.py` (3): `_validate_before_write`, `enrich_one_person`, `search_academic_sources`
+  - `src/enrichment/places_geo.py` (3): `_is_out_of_theater`, `write_geo_report`, `_asdict_report`
+  - `src/enrichment/places_grok_geocode.py` (1): `_parse_geocode_reply`
+  - `src/enrichment/situational_geocode.py` (5): `make_situational_geocoder`, `encyclopedia_context`, `grokipedia_context`, `_lookup_terms`, `_grokipedia_fetch`
+  - `src/enrichment/unit_patch.py` (1): `_evaluate_patch_candidate`
+  - `src/extraction/_entity_common.py` (1): `render_source_markdown`
+  - `src/extraction/bibliography.py` (6): `_find_match`, `backfill_bib_titles`, `_backfill_one_bib_file`, `_repair_bib_title`, `_set_title_locked`, `_slugify`
+  - `src/extraction/enrich_places.py` (1): `continent_of`
+  - `src/extraction/equipment.py` (7): `_build_search_query`, `_run_openserp_search`, `_extract_images_from_pages`, `_extract_image_urls_from_page`, `_media_search_failed`, `_extract_media_with_openserp`, `_equipment_cache_key`
+  - `src/extraction/logistics.py` (1): `_extract_logistics_with_llm`
+  - `src/extraction/openserp_maps.py` (2): `_is_government_host`, `_get_event_context`
+  - `src/extraction/people.py` (11): `backfill_people_identity`, `extract_people`, `_backfill_identity_locked`, `_check_if_processed`, `_extract_people_for_sub_event`, `_mark_event_processed`, `_record_recall_gaps_safe`, `_maybe_prefetch_enrichment`, `create_people_prompt`, `_partition_already_enriched`, `_already_enriched_on_disk_view`
+  - `src/extraction/places.py` (5): `extract_places`, `_extract_place_for_sub_event`, `_observe_places_yield`, `drop_idless_related_places`, `create_place_prompt`
+  - `src/extraction/search_external_maps.py` (6): `_validate_map_data`, `_check_relevance`, `_check_duplicate`, `_validate_image_url`, `_extract_loc_image_url`, `_is_photograph`
+  - `src/extraction/source_recheck.py` (1): `set_sourced`
+  - `src/extraction/source_section_articles.py` (1): `fetch_reference_articles`
+  - `src/extraction/supplemental.py` (9): `_resolve_author_ids`, `_resolve_mentioned_people`, `_resolve_mentioned_organizations`, `_append_to_file`, `_append_locked`, `append_subevents_to_files`, `_resolve_entities_in_materials`, `_get_source_copyright_year`, `_filter_anachronistic_citations`
+  - `src/extraction/supplemental_advanced.py` (2): `enrich_with_advanced_features`, `_is_us_government_work`
+  - `src/extraction/weather_central.py` (3): `_filter_invalid_weather`, `create_weather_prompt`, `_is_valid_weather_mention`
+  - `src/ingestion/doc_lifecycle.py` (1): `is_dispatchable`
+  - `src/ingestion/prestage.py` (11): `prestage_dir`, `expand_archive`, `prestage_file`, `_observe_prestage_summary`, `_doc_id_for`, `_observe_expansion`, `_expand_rar`, `_extract_member`, `_bomb_reject`, `_declared_reject_reason`, `_copy_bounded`
+  - `src/ingestion/web_video.py` (2): `capture_web_page_with_video`, `write_transcript_markdown`
+  - `src/parser.py` (2): `_build_page_map`, `extract_page_markers`
+  - `src/utils/content_source.py` (3): `parse_content_key`, `_parse_with_source_segment`, `_parse_legacy_content_key`
+  - `src/utils/credit_gate.py` (1): `current_spend_usd`
+  - `src/utils/custom_validators.py` (9): `sanitize_json_response`, `validate_data_with_custom_validators`, `_validate_ulid_fields`, `_validate_date_fields`, `_validate_url_fields`, `_validate_cross_references`, `validate_ulid`, `validate_iso_date`, `validate_cross_reference`
+  - `src/utils/deterministic_ids.py` (2): `observe_embedded_ulid`, `verify_embedded_ulid`
+  - `src/utils/entity_index.py` (4): `_build_from_s3_index_json`, `_build_from_s3_listing`, `_read_s3_ids`, `build_name_index_s3`
+  - `src/utils/grok_models.py` (1): `transient_stop_class`
+  - `src/utils/item_attempts.py` (1): `new_run_id`
+  - `src/utils/job_queue.py` (1): `remove_job`
+  - `src/utils/json_validator.py` (9): `_fix_invalid_ulids`, `register_pre_validation_hook`, `register_post_validation_hook`, `_parse_data_if_string`, `_run_custom_validators`, `_validate_against_schema`, `_run_hooks`, `enable_custom_validators`, `disable_custom_validators`
+  - `src/utils/nat_lease.py` (2): `has_nat_demand`, `live_lease_count`
+  - `src/utils/openserp_client.py` (2): `_wait_for_healthy`, `get_openserp_url`
+  - `src/utils/referential_integrity.py` (1): `_repair_record_subevents`
+  - `src/utils/text_utils.py` (1): `truncate_text`
+  - `src/utils/url_hygiene.py` (2): `is_clean_url`, `_read_capped_body`
+  - `src/utils/url_registry.py` (2): `should_examine`, `register`
+  - `src/utils/wikimedia_client.py` (1): `wikipedia_json_or_transient`
+- [ ] **`src/extraction/bio_enrich_parallel.py`**: left in place. Its only user is `people._maybe_prefetch_enrichment`,
+  itself in the dead `people.extract_people` chain, so it becomes dead once that chain is removed (above). Its test
+  `tests/test_parallel_bio_enrichment.py` is already in `archive/tests/`; archive the module with the chain.
+- [ ] **`src/enrichment/source_acquisition.py`**: left in place, imported by the live
+  `acquisition_fetchers.py`. Removing the `acquisition_fetchers` fetcher cluster (above) makes it dead: archive it with
+  `tests/unit/test_source_acquisition.py` and the `plan_acquisition` test in `tests/test_bibliography_finds.py`.
+- [ ] **`lambda_handlers/_handler_common.py`**: left in place. No live importer remains (the archived phase1/phase2
+  handlers were its users); only its own tests use it. Archive it with its tests.
+- [ ] **6 unused imports/locals (ruff F401/F841)**: `lambda_handlers/trigger_handler.py:500` `content_checksum`;
+  `phase2_extract.py:1533` `process_chapters_parallel`; `phase2_extract.py:107` local `summary`;
+  `phase2_retry.py:57` local `output_root`; `phase3_enrich_data.py:661` local `log`;
+  `src/extraction/map_common.py:145` `write_json_with_lock`.
+- [ ] **Owner decisions pending** (listed in xcut-unused.md, not archived): `src/loader` (module and tests),
+  `failure_taxonomy`, `url_content_verdict` (also has an unused `json` import), and `table_merge_back`, where an
+  unwired entry may be a wiring bug rather than dead code (decide: wire it or archive it).
+  Also open there: `title_uniqueness.decide_identity`, `grok_client.extract_structured`, the donovan/eisenhower
+  scrapers, and the one-off backfills `repair_date_duplicates.py` / `reverify_award_citations.py`.
+- [ ] After each removal: update the docs that name the function (for example `API_REFERENCE.md:224`,
+  `CODE_ARCHITECTURE.md:569`, `DOC_LIFECYCLE.md:160`).
+
 ## Work item: Entity links through shared sub-events (owner 2026-12-06, PHASE3_DECISIONS D38)
 
 In progress (2026-12-06). JSON only, no dev-data migration. Order:

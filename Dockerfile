@@ -30,6 +30,7 @@ RUN python3 -m playwright install --with-deps chromium && \
     chmod -R a+rX /ms-playwright && \
     rm -rf /var/lib/apt/lists/*
 
+# archive/ (retired code, archive/README.md) is deliberately NOT copied (and is in .dockerignore).
 # Copy application code (config.yaml excluded — patched at runtime by entrypoint)
 COPY src/ src/
 COPY scripts/ scripts/

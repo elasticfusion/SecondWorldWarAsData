@@ -96,3 +96,23 @@ def test_serialization_carries_url_and_caption():
     img = d["images"][0]
     assert img["url"].endswith("icn/USA-E-XChannel-37.jpg")
     assert img["caption"] and "Schlieben" in img["caption"]
+
+
+def test_serialization_carries_quote_and_table_hints():
+    # Guards the canonical serialiser's is_quote / quote_attribution / table_hints passthrough
+    # (previously only covered by the removed lambda phase1_handler test).
+    import phase1_parse
+
+    from src.models import Paragraph
+
+    doc = _doc()
+    doc.paragraphs.append(
+        Paragraph(
+            absolute_number=1, text="q", is_quote=True, quote_attribution="Eisenhower"
+        )
+    )
+    doc.table_hints = [{"hint": "t"}]
+    d = phase1_parse._doc_to_dict(doc)
+    assert d["paragraphs"][0]["is_quote"] is True
+    assert d["paragraphs"][0]["quote_attribution"] == "Eisenhower"
+    assert d["table_hints"] == [{"hint": "t"}]
