@@ -20,7 +20,7 @@ delete NOTIFICATION_TOPIC_ARN so no real Slack/SNS escalation is attempted (fail
 import json
 import logging
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -52,17 +52,19 @@ def _no_slack(monkeypatch):
 # --------------------------------------------------------------------------------------------- #
 
 
-def test_parse_casualty_no_json_object_emits_observ(caplog):
-    with caplog.at_level(logging.ERROR):
+_REPORT = "src.extraction.casualty_provenance.report_drop"
+
+
+def test_parse_casualty_no_json_object_is_a_reported_drop():
+    # the loss is ONE reported drop (report_drop: reason class + field), counted on the event's
+    # ledger, which raises ONE actionable alert - not also a second extract_error alert
+    with patch(_REPORT) as rep:
         out = C._parse_casualty_response("no braces here at all")
     assert out == {}
-    assert "OBSERV casualties.extract_error" in caplog.text
-    assert "status=error" in caplog.text
-    assert "produced=0" in caplog.text
-    assert "reason=no_json_object" in caplog.text
+    assert rep.call_args.args[:3] == ("casualties", "model_output", "no_json_object")
 
 
-def test_parse_casualty_non_dict_emits_observ(caplog):
+def test_parse_casualty_non_dict_is_a_reported_drop():
     # The brace-slice always starts at '{', so json.loads yields a dict or raises; the non-dict
     # branch is a defensive guard. Patch json.loads to return a list to exercise it directly.
     import src.extraction.casualties as _C
@@ -70,13 +72,12 @@ def test_parse_casualty_non_dict_emits_observ(caplog):
     original = _C.json.loads
     try:
         _C.json.loads = lambda *a, **k: ["a", "b"]  # type: ignore[assignment]
-        with caplog.at_level(logging.ERROR):
+        with patch(_REPORT) as rep:
             out = C._parse_casualty_response('{"ignored": 1}')
     finally:
         _C.json.loads = original
     assert out == {}
-    assert "OBSERV casualties.extract_error" in caplog.text
-    assert "reason=not_a_dict" in caplog.text
+    assert rep.call_args.args[:3] == ("casualties", "model_output", "not_a_dict")
 
 
 def test_parse_casualty_valid_does_not_emit_error(caplog):
@@ -86,16 +87,13 @@ def test_parse_casualty_valid_does_not_emit_error(caplog):
     assert "casualties.extract_error" not in caplog.text
 
 
-def test_call_and_parse_retry_exhaustion_emits_observ(caplog):
+def test_call_and_parse_retry_exhaustion_is_a_reported_drop():
     grok = MagicMock()
     grok.extract_json.side_effect = ValueError("boom")  # every attempt fails
-    with caplog.at_level(logging.ERROR):
+    with patch(_REPORT) as rep:
         out = C._call_and_parse_casualties(grok, "prompt", cache_key="k")
     assert out == {}
-    assert "OBSERV casualties.extract_error" in caplog.text
-    assert "status=error" in caplog.text
-    assert "produced=0" in caplog.text
-    assert "reason=retry_exhausted" in caplog.text
+    assert rep.call_args.args[:3] == ("casualties", "code", "retry_exhausted")
 
 
 # --------------------------------------------------------------------------------------------- #

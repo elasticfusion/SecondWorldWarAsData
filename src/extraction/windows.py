@@ -22,7 +22,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.utils.paragraph_numbers import paragraph_key, paragraph_number
 from src.utils.quote_match import (
@@ -338,10 +338,20 @@ def _naming(name: Any, raw: Dict[int, str]) -> Optional[Tuple[str, int]]:
 def settle_item(
     item: Any, fulltext: Dict[str, Any], entity: str, where: str
 ) -> Optional[List[int]]:
+    """``settle_item_how`` without the outcome: the paragraphs, or None (item untouched) when
+    the text supports neither its quote nor its name - the caller drops it."""
+    settled = settle_item_how(item, fulltext, entity, where)
+    return None if settled is None else settled[0]
+
+
+def settle_item_how(
+    item: Any, fulltext: Dict[str, Any], entity: str, where: str
+) -> Optional[Tuple[List[int], str]]:
     """``settle`` one answer item (a dict or a model) IN PLACE: its original_text becomes the
     settled quote, its cited paragraphs (when it has the field) the ones the quote is in.
-    Returns those paragraphs; None (item untouched) when the text supports neither its quote nor
-    its name - the caller drops it."""
+    Returns (those paragraphs, how it settled: EXACT | REPAIRED | NAMED | UNQUOTED); None (item
+    untouched) when the text supports neither its quote nor its name - the caller drops it.
+    """
     answered = _field(item, "original_text")
     settled = settle(answered, _name_of(item), fulltext)
     if settled is None:
@@ -363,7 +373,7 @@ def settle_item(
             answered=str(answered or "")[:120],
             stored=quote[:120],
         )
-    return nums
+    return nums, how
 
 
 # entities whose schema carries ``quote_status`` / ``window`` (src/schemas/weather_output.py); the
@@ -409,11 +419,18 @@ def attribute_found(
     wev: Dict[str, Any],
     real_event: Dict[str, Any],
     entity: str,
+    *,
+    on_settled: Optional[Callable[[Any, List[int], str], None]] = None,
+    on_dropped: Optional[Callable[[Any, str, str], None]] = None,
 ) -> Dict[str, List[Any]]:
     """``{window id: items}`` -> ``{real Sub-eventID: items}``: each item (a dict or a model with
     ``original_text``) is settled against its window's text (``settle_item``) and goes to the
     sub-event holding its paragraphs (``attribute``); one the text does not support, or no
     sub-event holds, is dropped and counted. The statement extractors' form of ``regroup``.
+
+    ``on_settled(item, paragraphs, how)`` is told where each kept item's quote is and how it
+    settled (``settle``: EXACT | REPAIRED | NAMED | UNQUOTED); ``on_dropped(item, why, window)``
+    each dropped item (``why`` "unsupported" | "unowned"), so a caller can report it per item.
     """
     from src.utils.deterministic_ids import reconcile_echoed_keys
 
@@ -422,21 +439,41 @@ def attribute_found(
     owners = paragraph_owners(real_event)
     out: Dict[str, List[Any]] = {}
     for w in wins:
-        unowned = unsupported = 0
+        drops = {"unowned": 0, "unsupported": 0}
         for item in found.get(w["Sub-eventID"]) or []:
-            nums = settle_item(
-                item, w.get("Sub-event_fulltext") or {}, entity, w["Sub-eventID"]
-            )
-            if nums is None:
-                unsupported += 1
-                continue
-            seid = attribute(nums, owners)
-            if seid is None:
-                unowned += 1
+            seid, why = _attribute_item(item, w, owners, entity, on_settled)
+            if why:
+                drops[why] += 1
+                if on_dropped:
+                    on_dropped(item, why, w["Sub-eventID"])
             else:
-                out.setdefault(seid, []).append(item)
-        observe_drops(entity, w, unowned, unsupported)
+                out.setdefault(str(seid), []).append(item)
+        observe_drops(entity, w, drops["unowned"], drops["unsupported"])
     return out
+
+
+def _attribute_item(
+    item: Any,
+    window: Dict[str, Any],
+    owners: Dict[int, str],
+    entity: str,
+    on_settled: Optional[Callable[[Any, List[int], str], None]],
+) -> Tuple[Optional[str], str]:
+    """(the real Sub-eventID holding ``item``, "") or (None, why it is dropped: "unsupported" - the
+    window's text does not hold it - or "unowned" - no sub-event holds its paragraphs).
+    """
+    settled = settle_item_how(
+        item, window.get("Sub-event_fulltext") or {}, entity, window["Sub-eventID"]
+    )
+    if settled is None:
+        return None, "unsupported"
+    nums, how = settled
+    seid = attribute(nums, owners)
+    if seid is None:
+        return None, "unowned"
+    if on_settled:
+        on_settled(item, nums, how)
+    return seid, ""
 
 
 # --- attribution: a window's answer -> the real sub-events -------------------------------------

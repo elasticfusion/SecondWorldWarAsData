@@ -6,7 +6,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -61,13 +61,13 @@ def test_casualties_ordinary_error_still_dropped_and_alerted(tmp_path, monkeypat
     inner = getattr(
         casualties.extract_casualties, "__wrapped__", casualties.extract_casualties
     )
-    try:
-        inner(_event(tmp_path), tmp_path, MagicMock())
-    except (
-        Exception
-    ):  # noqa: BLE001 - downstream raise_if_dropped etc. are not under test
-        pass
-    assert any("build_failed_summary" in a for a, _ in seen)
+    from src.utils.chunked_extract import ChunksDropped
+
+    with patch("src.extraction.casualty_provenance.report_drop") as report:
+        with pytest.raises(ChunksDropped):  # the event is not marked processed
+            inner(_event(tmp_path), tmp_path, MagicMock())
+    assert report.call_args.args[1] == "code"  # our parser's failure, reported per item
+    assert any("items_dropped_event" in a for a, _ in seen)
 
 
 @pytest.mark.parametrize("exc", [NicknameTableError("missing"), BatchModeCollecting])

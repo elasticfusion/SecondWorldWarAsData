@@ -212,7 +212,9 @@ CASUALTY_ITEM_SCHEMA = {
         "description": {"type": "string"},
         # original_text is the provenance anchor (mandatory in the prompt) — it MUST be an
         # accepted property or every sourced casualty item is rejected (the 0-on-684 bug).
-        "original_text": {"type": ["string", "null"]},
+        # maxLength: quote matching costs more the longer the quote (a model answer is untrusted);
+        # this schema validates the MODEL's answer only, never a stored record
+        "original_text": {"type": ["string", "null"], "maxLength": 2000},
         "side": copy.deepcopy(_CASUALTY_OUT["side"]),
         "nationality": {"type": ["string", "null"]},
         "count": {"type": ["object", "integer", "number", "null"]},

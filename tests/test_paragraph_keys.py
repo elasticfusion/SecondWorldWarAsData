@@ -3,7 +3,7 @@
 order. Every reader parses the number, so older unpadded event files keep working."""
 
 from src.extraction import batch_parallel as bp
-from src.extraction import casualties, equipment, events, images
+from src.extraction import equipment, events, images
 from src.utils.paragraph_numbers import (
     in_paragraph_order,
     paragraph_key,
@@ -77,4 +77,3 @@ def test_readers_accept_both_key_forms():
     assert images._sub_event_containing([old, new], 9)["Sub-eventID"] == "OLD"
     assert equipment._find_sub_event(ev, [30])["Sub-eventID"] == "NEW"
     assert equipment._paragraph_lookup(ev) == {12: "a", 9: "b", 30: "c"}
-    assert casualties._first_paragraph_number(old) == 9  # lowest, not the first key

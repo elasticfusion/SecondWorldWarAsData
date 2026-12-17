@@ -88,7 +88,7 @@ def test_content_hash_claim_failure_is_alerted_and_fails_open(monkeypatch, caplo
     assert "dedup skipped" in caplog.text
 
 
-def test_casualty_build_failure_keeps_traceback_at_warning(caplog):
+def test_casualty_build_failure_names_its_site_at_warning_without_a_traceback(caplog):
     from src.extraction.casualties import _observe_build_failed
 
     _reset()
@@ -98,5 +98,8 @@ def test_casualty_build_failure_keeps_traceback_at_warning(caplog):
         with caplog.at_level(logging.WARNING):
             _observe_build_failed("chapter3", "SE1", {"type": "KIA"}, e)
     rec = [r for r in caplog.records if "casualty build failed" in r.getMessage()]
-    assert rec and rec[0].levelno == logging.WARNING and rec[0].exc_info
+    assert rec and rec[0].levelno == logging.WARNING and not rec[0].exc_info
+    assert (
+        "boom" in rec[0].getMessage() and "test_wdF3_observ.py" in rec[0].getMessage()
+    )
     assert "chapter=chapter3" in rec[0].getMessage() and "SE1" in rec[0].getMessage()

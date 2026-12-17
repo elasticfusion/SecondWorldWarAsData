@@ -376,7 +376,7 @@ def test_casualties_are_read_through_the_identity_check(grok):
         mock.patch.object(
             grok, "_call_api", side_effect=_stamped_reply("casualties", body)
         ) as api,
-        mock.patch.object(C, "_validate_items", side_effect=lambda items: items),
+        mock.patch.object(C, "_validate_items", side_effect=lambda items, **_: items),
     ):
         got = C._call_and_parse_casualties(grok, "P")
     assert got == {"S1": [{"description": "x"}]}
@@ -526,11 +526,11 @@ def test_casualties_do_not_re_ask_a_prose_answer(grok):
     with (
         mock.patch.object(grok, "_call_api", return_value=prose) as api,
         mock.patch.object(gc, "observe_error"),
-        mock.patch.object(C, "observe_error") as err,
+        mock.patch("src.extraction.casualty_provenance.report_drop") as rep,
     ):
         assert C._call_and_parse_casualties(grok, "P") == {}
     assert api.call_count == 2  # the answer + the client's one poisoned-body re-ask
-    assert err.call_args.kwargs["reason"] == "no_json_object"
+    assert rep.call_args.args[2] == "no_json_object"
 
 
 def test_casualties_raise_on_another_requests_answer(grok):

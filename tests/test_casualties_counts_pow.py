@@ -19,7 +19,7 @@ SE = "3PK46BQYT16AP5N2W0FS2G3XKA"
 
 def _build(item):
     return C._build_casualty(
-        item, EV, SE, "B", "Ch", 10, {}, {}, {}, {}, {}  # type: ignore[arg-type]
+        {"original_text": "The quote.", **item}, EV, SE, "B", "Ch", 10, {}, {}, {}, {}, {}  # type: ignore[arg-type]
     )
 
 
@@ -37,7 +37,12 @@ def test_counts_in_the_prompts_own_shape_are_read():
     assert got["killed"] == {"value": 156, "qualifier": "exact"}
     assert got["wounded"] == {"value": 0, "qualifier": "exact"}
     assert got["missing"] == {"value": 756, "qualifier": "approximately"}
-    assert got["captured"] == {"value": 0, "qualifier": "unknown"}
+    # a null count stays null (never a fabricated 0), with the reason
+    assert got["captured"] == {
+        "value": None,
+        "qualifier": "unknown",
+        "count_basis": "not_stated",
+    }
     assert got["total"]["value"] == 1259
     assert got["affected"]["value"] == 45
 
@@ -49,7 +54,11 @@ def test_older_count_shapes_still_read():
     assert got["killed"] == {"value": 45, "qualifier": "exact"}
     assert got["wounded"] == {"value": 120, "qualifier": "approximately"}
     assert got["missing"] == {"value": 10, "qualifier": "greater_than"}
-    assert C._normalize_count_value(True) == {"value": 0, "qualifier": "unknown"}
+    assert C._normalize_count_value(True) == {
+        "value": None,
+        "qualifier": "unknown",
+        "count_basis": "invalid_value",
+    }
     assert (
         C._normalize_count_value({"value": 5, "qualifier": "weird"})["qualifier"]
         != "weird"
@@ -160,11 +169,10 @@ def test_an_unusable_count_is_unknown_never_a_crash():
         {"value": float("nan")},
         {"value": -1},
     ):
-        assert C._normalize_count_value(bad) == {
-            "value": 0,
-            "qualifier": "unknown",
-        } or (C._normalize_count_value(bad)["value"] == 0), bad
-    assert C._normalize_counts({"killed": float("nan")})["killed"]["value"] == 0
+        got = C._normalize_count_value(bad)
+        assert got["value"] is None and got["qualifier"] == "unknown", bad
+        assert got["count_basis"] in ("invalid_value", "unparseable_text", "not_stated")
+    assert C._normalize_counts({"killed": float("nan")})["killed"]["value"] is None
 
 
 def test_the_type_is_read_case_insensitively_and_a_missing_one_defaults():
@@ -198,4 +206,5 @@ def test_a_count_that_is_not_a_dict_or_a_captured_string_is_safe():
 
 def test_an_absurdly_long_digit_string_does_not_crash_the_reader():
     got = C._normalize_count_value("9" * 5000)
-    assert got["value"] > 0 and got["qualifier"] == "approximately"
+    # not a count of men: unknown, never cut to its first 12 digits and called exact
+    assert got["value"] is None and got["count_basis"] == "invalid_value"
