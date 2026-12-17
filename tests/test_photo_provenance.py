@@ -840,6 +840,9 @@ class _Store:
     def write_json(self, k, v):
         self.data[k] = json.loads(json.dumps(v))
 
+    def write_bytes(self, k, v):
+        self.data[k] = v
+
     def delete(self, k):
         self.data.pop(k, None)
 
@@ -863,7 +866,6 @@ def ui(monkeypatch):
     import lambda_handlers.dedup_ui_handler as handler
 
     monkeypatch.setattr(handler, "_append_to_manifest", lambda keys: None)
-    monkeypatch.setattr(handler, "_lambda_context", None)
     return handler
 
 
@@ -895,7 +897,7 @@ def test_a_ui_generic_merge_keeps_the_photos_and_queues_the_record_move(
         {"filename": f"{P1}.json", "name": "One"},
         {"filename": f"{P2}.json", "name": "Two"},
     ]
-    assert ui._merge_generic_files(kind, members, 0, st) is None
+    assert ui._merge_files(kind, members, 0, st) is None
     survivor = st.read_json(f"output/{entity}/{P1}.json")
     assert [i["sha256"] for i in survivor["images"]] == [SHA]
     assert f"output/{entity}/{P2}.json" not in st.data
@@ -921,12 +923,13 @@ def test_a_ui_generic_merge_that_cannot_retire_a_secondary_does_not_repoint(
                 "images": imgs,
             },
         )
-    monkeypatch.setattr("src.dedup.merge.store_merge_pointer", lambda *a, **k: False)
+    monkeypatch.setattr("src.utils.id_aliases.record", lambda *a, **k: False)
     members = [
         {"filename": f"{P1}.json", "name": "One"},
         {"filename": f"{P2}.json", "name": "Two"},
     ]
-    out = ui._merge_generic_files("places", members, 0, st)
+    out = ui._merge_files("places", members, 0, st)
+    # the only secondary has no stored pointer: it is kept (partial), its photos not repointed
     assert out["statusCode"] == 202 and f"output/places/{P2}.json" in st.data
     assert [d["PlaceID"] for d in _read(SHA)["depicts"]] == [P2]
 
@@ -952,19 +955,21 @@ def test_a_ui_people_merge_queues_the_photo_move_after_the_upload(ui, monkeypatc
     pr.write_record(_entry(), pr.depicts_from_key(f"people#{P2}", "Ramsey"))
     st, members = _people_store()
     order = []
-    real_upload, real_queue = ui._upload_merged, pp.queue_moves
+    real_upload, real_queue = ui._upload_changed, pp.queue_moves
     monkeypatch.setattr(
-        ui, "_upload_merged", lambda *a: order.append("upload") or real_upload(*a)
+        ui, "_upload_changed", lambda *a: order.append("upload") or real_upload(*a)
     )
     monkeypatch.setattr(
-        pp, "queue_moves", lambda mv, *a: order.append("queue") or real_queue(mv, *a)
+        ui,
+        "queue_moves",
+        lambda mv, *a, **k: order.append("queue") or real_queue(mv, *a, **k),
     )
     monkeypatch.setattr(
         pr,
         "_locked",
         lambda *a: (_ for _ in ()).throw(AssertionError("the UI must not lock")),
     )
-    assert ui._merge_people_files(members, 0, st) is None
+    assert ui._merge_files("people", members, 0, st) is None
     assert order == ["upload", "queue"]
     assert "output/people/b.json" not in st.data
     assert [d["PersonID"] for d in _read(SHA)["depicts"]] == [P2]
@@ -979,14 +984,14 @@ def test_the_lambda_people_merge_queues_the_collected_moves_and_never_applies(
     pr.write_record(_entry(), pr.depicts_from_key(f"people#{P2}", "Ramsey"))
     st, members = _people_store()
     order, queued = [], []
-    real_upload = ui._upload_merged
+    real_upload = ui._upload_changed
     monkeypatch.setattr(
-        ui, "_upload_merged", lambda *a: order.append("upload") or real_upload(*a)
+        ui, "_upload_changed", lambda *a: order.append("upload") or real_upload(*a)
     )
     monkeypatch.setattr(
-        pp,
+        ui,
         "queue_moves",
-        lambda mv, *a: order.append("queue") or queued.append(list(mv)),
+        lambda mv, *a, **k: order.append("queue") or queued.append(list(mv)),
     )
 
     def _never(*a, **k):
@@ -995,39 +1000,32 @@ def test_the_lambda_people_merge_queues_the_collected_moves_and_never_applies(
     monkeypatch.setattr(merge, "apply_photo_moves", _never)
     monkeypatch.setattr(pr, "repoint", _never)
     monkeypatch.setattr(pr, "repoint_checked", _never)
-    assert ui._merge_people_files(members, 0, st) is None
+    assert ui._merge_files("people", members, 0, st) is None
     assert order == ["upload", "queue"]
     ((move,),) = queued
     assert move[:3] == ("people", P2, P1)
     assert [i["sha256"] for i in move[3]] == [SHA]
 
 
-def test_a_failing_note_move_does_not_drop_the_queued_move(ui, monkeypatch):
-    import src.dedup.merge as merge
-    from unittest import mock
-
+def test_a_failing_note_move_merges_nothing_and_queues_nothing(ui, monkeypatch):
+    """The merge runs on a temp copy first: a failure there (the manifest move note) leaves S3
+    and the photo records as they were, and no photo move is queued for a record still stored.
+    """
     import src.utils.book_manifest as bm
 
+    pr.write_record(_entry(), pr.depicts_from_key(f"people#{P2}", "Ramsey"))
+    st, members = _people_store()
+    before = json.dumps(st.data, sort_keys=True)
     queued = []
-    monkeypatch.setattr(pp, "queue_moves", lambda mv, *a: queued.append(list(mv)))
+    monkeypatch.setattr(ui, "queue_moves", lambda mv, *a, **k: queued.append(list(mv)))
     monkeypatch.setattr(
         bm, "note_move", lambda *a: (_ for _ in ()).throw(RuntimeError("manifest"))
     )
-    monkeypatch.setattr(merge, "store_merge_pointer", lambda *a, **k: True)
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", lambda *a, **k: None)
-    said = []
-    monkeypatch.setattr(ui, "observe", lambda *a, **k: said.append(a[1]))
-    n = ui._retire_absorbed(
-        mock.MagicMock(),
-        "output/people",
-        [({"filename": "b.json"}, {"PersonID": P2, "images": [_entry()]})],
-        "PersonID",
-        "people",
-        P1,
-        "a.json",
-    )
-    assert n == 1 and said == ["retire_failed"]
-    assert queued == [[("people", P2, P1, [_entry()])]]
+    out = ui._merge_files("people", members, 0, st)
+    assert out["statusCode"] == 500
+    assert json.dumps(st.data, sort_keys=True) == before
+    assert queued == []
+    assert [d["PersonID"] for d in _read(SHA)["depicts"]] == [P2]
 
 
 def test_a_ui_people_merge_whose_upload_fails_leaves_the_photo_records_alone(
@@ -1039,9 +1037,9 @@ def test_a_ui_people_merge_whose_upload_fails_leaves_the_photo_records_alone(
     def _fail(*a):
         raise OSError("put failed")
 
-    monkeypatch.setattr(ui, "_upload_merged", _fail)
+    monkeypatch.setattr(ui, "_upload_changed", _fail)
     with pytest.raises(OSError):
-        ui._merge_people_files(members, 0, st)
+        ui._merge_files("people", members, 0, st)
     assert [d["PersonID"] for d in _read(SHA)["depicts"]] == [P2]
 
 
@@ -1051,7 +1049,7 @@ def test_a_ui_people_merge_with_a_failing_queue_is_still_a_merge(ui, monkeypatch
     said = []
     monkeypatch.setattr(pp, "observe_error", lambda *a, **k: said.append(a[1]))
     monkeypatch.setattr(pp, "_store", lambda *a: (_ for _ in ()).throw(OSError("x")))
-    assert ui._merge_people_files(members, 0, st) is None
+    assert ui._merge_files("people", members, 0, st) is None
     assert "output/people/b.json" not in st.data and said == ["queue_failed"]
 
 
@@ -1279,4 +1277,5 @@ def test_the_dedup_ui_merge_never_applies_photo_moves(tmp_path, monkeypatch):
     moves = []
     assert m.do_merge_deferred(people, plist, 0, moves)
     assert [(t, o, n) for t, o, n, _ in moves] == [("people", P2, P1)]
-    assert "do_merge_deferred" in inspect.getsource(ui._merge_people_in_temp)
+    # the UI's one merge for every entity type is the collect-only merge
+    assert "merge_group_deferred" in inspect.getsource(ui._merge_in_temp)

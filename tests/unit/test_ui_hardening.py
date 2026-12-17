@@ -173,11 +173,29 @@ def test_safe_name_accepts_a_plain_name():
 
 
 @pytest.mark.parametrize(
-    "bad", ["../1", "12", "1700000000000/x", "abc", 1700000000000, None]
+    "bad",
+    [
+        "../1",
+        "12",
+        "1700000000000/x",
+        "abc",
+        1700000000000,
+        None,
+        "1700000000000\n",
+        "1700000000000-",
+        "1700000000000-short",
+        "1700000000000-../../x00000",
+        "1700000000000-0123456789AB-",
+    ],
 )
-def test_snapshot_id_is_digits_only(bad):
+def test_snapshot_id_is_digits_and_an_optional_ulid_suffix(bad):
     with pytest.raises(common.UiError):
         common.safe_snapshot_id(bad)
+
+
+@pytest.mark.parametrize("good", ["1700000000000", "1700000000000-01HX7YZABCDE"])
+def test_snapshot_id_accepts_both_forms(good):
+    assert common.safe_snapshot_id(good) == good
 
 
 def test_entity_type_is_a_closed_set_everywhere(storage):
@@ -294,8 +312,18 @@ def test_assign_with_the_same_source_and_target_is_refused(storage):
 
 def test_assign_merges_into_a_distinct_target(storage, monkeypatch):
     monkeypatch.setattr(dd, "_append_to_manifest", lambda keys: None)
-    storage.write_json("output/people/a.json", {"name": "A", "event_mentions": []})
-    storage.write_json("output/people/b.json", {"name": "B", "event_mentions": []})
+    storage.write_json(
+        "output/people/a.json",
+        {"PersonID": "01M00000000000000000000001", "name": "A", "event_mentions": []},
+    )
+    storage.write_json(
+        "output/people/b.json",
+        {"PersonID": "01M00000000000000000000002", "name": "B", "event_mentions": []},
+    )
+    storage.write_json(
+        "output/people/duplicate_report.json",
+        {"duplicates": [{"people": [{"filename": "a.json"}, {"filename": "c.json"}]}]},
+    )
     ev = post_event(
         "/dedup/api/assign",
         {"entity_type": "people", "source_file": "a.json", "target_file": "b.json"},
@@ -305,15 +333,27 @@ def test_assign_merges_into_a_distinct_target(storage, monkeypatch):
     assert storage.read_json("output/people/b.json")["aliases"] == ["A"]
 
 
-def test_reclassify_keeps_unknown_fields_and_mints_a_ulid(storage, monkeypatch):
+def test_assign_of_a_record_not_in_the_report_is_refused(storage):
+    """M3: "Assign to..." acts only on a reported member; nothing else is touched."""
+    storage.write_json("output/people/a.json", {"name": "A", "event_mentions": []})
+    storage.write_json("output/people/b.json", {"name": "B", "event_mentions": []})
+    storage.write_json("output/people/duplicate_report.json", {"duplicates": []})
+    ev = post_event(
+        "/dedup/api/assign",
+        {"entity_type": "people", "source_file": "a.json", "target_file": "b.json"},
+    )
+    assert dd.handler(ev, None)["statusCode"] == 409
+    assert storage.exists("output/people/a.json")
+
+
+def test_reclassify_keeps_the_fields_and_mints_a_ulid(storage, monkeypatch):
     monkeypatch.setattr(dd, "_append_to_manifest", lambda keys: None)
+    monkeypatch.setattr(dd, "_relist_reclassified", lambda *a: None)
     src = {
         "PersonID": "01PERSONIDPERSONIDPERSONID1",
         "name": "1st Army",
-        "verbatim_reference": "p. 4",
-        "archive_reference_number": "NARA-1",
         "aliases": ["First Army"],
-        "event_mentions": [{"EventID": "E1"}],
+        "event_mentions": [{"EventID": "01HX7YZABCDEFGHJKMNPQRSTEV"}],
     }
     storage.write_json("output/people/1st army.json", src)
     ev = post_event(
@@ -322,12 +362,8 @@ def test_reclassify_keeps_unknown_fields_and_mints_a_ulid(storage, monkeypatch):
     )
     assert dd.handler(ev, None)["statusCode"] == 200
     out = storage.read_json("output/people_groups/1st army.json")
-    assert (
-        out["verbatim_reference"] == "p. 4"
-        and out["archive_reference_number"] == "NARA-1"
-    )
     assert out["aliases"] == ["First Army"] and out["event_mentions"] == [
-        {"EventID": "E1"}
+        {"EventID": "01HX7YZABCDEFGHJKMNPQRSTEV"}
     ]
     assert "PersonID" not in out  # no other category's ID
     assert re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}", out["GroupID"])
@@ -349,13 +385,41 @@ def test_reclassify_never_overwrites_an_existing_target(storage):
     assert storage.exists("output/people/x.json")
 
 
+def test_reclassify_of_a_field_the_target_forbids_is_refused_and_names_it(
+    storage, observed, monkeypatch
+):
+    """m14: provenance the target category's schema has no field for is never dropped: the
+    move is refused (422) and the reply names the field; the source stays."""
+    monkeypatch.setattr(dd, "_relist_reclassified", lambda *a: None)
+    storage.write_json(
+        "output/people/1st army.json",
+        {
+            "PersonID": "01PERSONIDPERSONIDPERSONID1",
+            "name": "1st Army",
+            "verbatim_reference": "p. 4",
+            "event_mentions": [],
+        },
+    )
+    ev = post_event(
+        "/dedup/api/reclassify",
+        {"entity_type": "people", "target_type": "groups", "filename": "1st army.json"},
+    )
+    out = dd.handler(ev, None)
+    assert out["statusCode"] == 422
+    assert "verbatim_reference" in _body(out)["reason"]
+    assert storage.exists("output/people/1st army.json")
+    assert not storage.exists("output/people_groups/1st army.json")
+    assert observed and observed[0][1] == "reclassify_not_written"
+
+
 def test_reclassify_keeps_the_source_when_the_write_guard_blocks_the_record(
     storage, observed
 ):
     storage.write_json("output/people/x.json", {"name": "X", "PersonID": "P1"})
     real = storage.write_json
+    # a real storage returns False (never raises) when its own guard refuses the record
     storage.write_json = lambda path, data: (
-        None if "people_groups" in path else real(path, data)
+        False if "people_groups" in path else real(path, data)
     )
     ev = post_event(
         "/dedup/api/reclassify",
@@ -366,26 +430,46 @@ def test_reclassify_keeps_the_source_when_the_write_guard_blocks_the_record(
     assert observed and observed[0][1] == "reclassify_not_written"
 
 
-def test_rename_to_a_name_containing_a_slash_is_refused(storage):
+def test_rename_to_a_name_containing_a_slash_stays_in_the_entity_dir(
+    storage, monkeypatch
+):
+    """m5: the new name is built by the extractor's file-name rule (special characters
+    dropped, the id tail added), so a '/' in the name can never write under another prefix.
+    """
+    monkeypatch.setattr(dd, "_append_to_manifest", lambda keys: None)
+    monkeypatch.setattr(dd, "flush_moves", lambda *a: None)
     storage.write_json(
-        "output/people/a.json", {"name": "Evil/../Name", "PersonID": "P"}
+        "output/people/a.json", {"name": "Evil/../Name", "PersonID": PID_A}
     )
     ev = post_event(
         "/dedup/api/rename", {"entity_type": "people", "filename": "a.json"}
     )
-    assert dd.handler(ev, None)["statusCode"] == 400
-    assert storage.exists("output/people/a.json")
-    assert not any("Evil" in k or "evil" in k for k in storage.data)
+    out = dd.handler(ev, None)
+    assert out["statusCode"] == 200
+    new = _body(out)["new"]
+    assert "/" not in new and ".." not in new and new.endswith(".json")
+    assert all(
+        k.startswith("output/people/") and ".." not in k
+        for k in storage.data
+        if "vil" in k
+    )
 
 
 def test_rename_onto_an_existing_record_is_refused(storage):
-    storage.write_json("output/people/a.json", {"name": "Bee", "PersonID": "P"})
-    storage.write_json("output/people/bee.json", {"name": "Bee", "PersonID": "Q"})
+    rec = {"name": "Bee", "PersonID": PID_A}
+    taken = dd._content_filename("people", "Bee", rec)
+    storage.write_json("output/people/a.json", rec)
+    storage.write_json(f"output/people/{taken}", {"name": "Bee", "PersonID": PID_B})
     ev = post_event(
         "/dedup/api/rename", {"entity_type": "people", "filename": "a.json"}
     )
     assert dd.handler(ev, None)["statusCode"] == 409
-    assert storage.read_json("output/people/bee.json")["PersonID"] == "Q"
+    assert storage.read_json(f"output/people/{taken}")["PersonID"] == PID_B
+    assert storage.exists("output/people/a.json")
+
+
+PID_A = "01HX7YZABCDEFGHJKMNPQRSTA1"
+PID_B = "01HX7YZABCDEFGHJKMNPQRSTB2"
 
 
 def _manifest(storage, sid, **over):
@@ -435,12 +519,35 @@ def test_undo_failure_to_restore_is_observed(storage, observed):
 
 def test_an_incomplete_snapshot_refuses_the_merge(observed):
     st = MagicMock()
+    st.exists.return_value = False
     st.read_json.return_value = {"name": "A"}
     st.write_json.side_effect = OSError("S3 write denied")
     with pytest.raises(common.UiError) as exc:
         dd._save_merge_snapshot("people", [{"filename": "a.json"}], st)
     assert exc.value.status == 503
     assert observed and observed[0][1] == "snapshot_incomplete"
+
+
+def test_a_snapshot_id_needs_no_search_and_never_repeats():
+    """C11: an id is the millisecond plus a ULID-derived suffix, so two merges in one millisecond
+    (or two containers) never share one; no store lookup is made to find a free one."""
+    st = MagicMock()
+    ids = {dd._new_snapshot_id() for _ in range(200)}
+    assert len(ids) == 200
+    assert all(common.safe_snapshot_id(i) == i for i in ids)
+    st.exists.assert_not_called()
+
+
+def test_two_snapshots_in_one_millisecond_get_two_ids(monkeypatch):
+    st = FakeStorage()
+    monkeypatch.setattr("time.time", lambda: 1700000000.0)
+    first = dd._save_merge_snapshot("people", [], st)
+    second = dd._save_merge_snapshot("people", [], st)
+    assert first != second and first.startswith("1700000000000-")
+    assert st.read_json(f"dedup/history/{first}/manifest.json")["timestamp"] == (
+        "1700000000000"
+    )
+    assert st.exists(f"dedup/history/{second}/manifest.json")
 
 
 def test_a_member_already_merged_away_needs_no_snapshot():
@@ -488,13 +595,23 @@ def test_manifest_append_failure_is_an_error_alert(observed, monkeypatch):
 def test_rebase_read_failure_is_observed(observed):
     st = MagicMock()
     st.read_json.side_effect = OSError("x")
-    assert (
-        dd._rebase_one_event_file(
-            st, "output/content/b/1-event.json", "o", "n", "people"
-        )
-        == 0
+    out = dd.RebaseOutcome()
+    dd._rebase_one_event_file(
+        st, "output/content/b/1-event.json", {"people": {"o": "n"}}, out
     )
+    assert out.failed == 1 and out.refs == 0
     assert observed[0][1] == "rebase.read_failed"
+
+
+def test_rebase_of_a_non_object_event_file_is_a_failure_not_a_crash(observed):
+    """m9: a list (not an event object) is counted as failed; the merge then deletes nothing."""
+    st = MagicMock()
+    st.read_json.return_value = ["not", "an", "event"]
+    out = dd.RebaseOutcome()
+    dd._rebase_one_event_file(
+        st, "output/content/b/1-event.json", {"people": {"o": "n"}}, out
+    )
+    assert out.failed == 1 and observed[0][1] == "rebase.read_failed"
 
 
 def test_reviewed_state_failure_is_observed(observed, monkeypatch):
@@ -858,7 +975,14 @@ def test_mark_complete_with_no_status_file_starts_a_fresh_status(storage):
 
 def test_mark_complete_refuses_when_the_status_cannot_be_read(storage, observed):
     storage.data[dd.STATUS_KEY] = {"reviewed": {"people": [1]}}
-    storage.read_json = MagicMock(side_effect=_s3_error("InternalError"))
+    real = storage.read_json
+
+    def _read(path):
+        if path == dd.STATUS_KEY:
+            raise _s3_error("InternalError")
+        return real(path)
+
+    storage.read_json = _read
     resp = dd.handler(post_event("/dedup/api/complete"), None)
     assert resp["statusCode"] == 500
     assert storage.data[dd.STATUS_KEY] == {
@@ -967,3 +1091,75 @@ def test_the_phase1_task_no_longer_writes_the_review_status():
     import ecs_entrypoint as ee
 
     assert "review_status" not in inspect.getsource(ee._prepare_phase1).split('"""')[2]
+
+
+# ---------- M11: an unreadable report is never "no duplicates" ----------
+
+
+def _unreadable_people_report(storage):
+    real = storage.read_json
+
+    def _read(path):
+        if path == "output/people/duplicate_report.json":
+            raise _s3_error("InternalError")
+        return real(path)
+
+    storage.read_json = _read
+
+
+def test_an_unreadable_report_is_a_500_not_an_empty_tab(storage, observed):
+    _unreadable_people_report(storage)
+    resp = dd.handler({"httpMethod": "GET", "path": "/dedup/api/groups"}, None)
+    assert resp["statusCode"] == 500
+    assert observed[0][1] == "report_unreadable"
+
+
+def test_a_missing_report_is_an_empty_tab(storage):
+    resp = dd.handler({"httpMethod": "GET", "path": "/dedup/api/groups"}, None)
+    assert resp["statusCode"] == 200 and _body(resp)["people"] == []
+
+
+def test_mark_complete_refuses_when_a_report_cannot_be_read(storage, observed):
+    _unreadable_people_report(storage)
+    resp = dd.handler(post_event("/dedup/api/complete"), None)
+    assert resp["statusCode"] == 500
+    assert dd.STATUS_KEY not in storage.data  # nothing released
+    assert observed[0][1] == "report_unreadable"
+
+
+def test_manifest_append_is_one_atomic_update_of_the_read_field(monkeypatch):
+    """m4: no read-modify-write (two reviewers' keys both kept), into the ``keys`` list the
+    Phase 2 manifest reader reads."""
+    table = MagicMock()
+    monkeypatch.setattr(dd, "get_dynamo_table", lambda name: table)
+    dd._append_to_manifest(["output/people/a.json", "output/people/a.json"])
+    table.get_item.assert_not_called()
+    table.put_item.assert_not_called()
+    kw = table.update_item.call_args.kwargs
+    assert "list_append" in kw["UpdateExpression"]
+    assert kw["ExpressionAttributeNames"] == {"#k": "keys"}
+    assert kw["ExpressionAttributeValues"][":k"] == ["output/people/a.json"]
+
+
+def test_removing_an_entry_drops_a_group_left_with_one_member(storage):
+    """m12: the members stay under the group's own key; a one-member group is dropped."""
+    storage.write_json(
+        "output/people_groups/duplicate_report.json",
+        {
+            "duplicates": [
+                {"groups": [{"filename": "a.json"}, {"filename": "b.json"}]},
+                {
+                    "groups": [
+                        {"filename": "a.json"},
+                        {"filename": "c.json"},
+                        {"filename": "d.json"},
+                    ]
+                },
+            ]
+        },
+    )
+    dd._remove_entry_from_report("groups", "a.json", storage)
+    report = storage.read_json("output/people_groups/duplicate_report.json")
+    assert report["duplicates"] == [
+        {"groups": [{"filename": "c.json"}, {"filename": "d.json"}]}
+    ]

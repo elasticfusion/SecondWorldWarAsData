@@ -23,7 +23,12 @@ def _group(*names):
 def _action(files, action="merge"):
     return {
         "body": json.dumps(
-            {"action": action, "entity_type": "people", "group_filenames": files}
+            {
+                "action": action,
+                "entity_type": "people",
+                "group_filenames": files,
+                "primary_filename": files[0],
+            }
         )
     }
 

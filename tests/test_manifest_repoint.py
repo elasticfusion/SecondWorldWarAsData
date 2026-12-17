@@ -166,25 +166,24 @@ def test_the_generic_merge_notes_the_survivor(tmp_path, monkeypatch):
 
 def test_the_review_ui_retire_notes_the_survivor(monkeypatch):
     import lambda_handlers.dedup_ui_handler as ui
+    from tests.test_dedup_ui_rebase_refs import FakeStorage
 
     noted = []
     monkeypatch.setattr(bm, "note_move", lambda *a: noted.append(a))
     import src.dedup.merge as merge
 
     monkeypatch.setattr(merge, "store_merge_pointer", lambda *a, **k: True)
-    monkeypatch.setattr(ui, "_rebase_event_refs_storage", lambda *a, **k: None)
-    storage = mock.MagicMock()
-    n = ui._retire_absorbed(
-        storage,
-        "output/places",
-        [({"filename": "B.json"}, {"PlaceID": "x"})],
-        "PlaceID",
-        "places",
-        "y",
-        "A.json",
-    )
-    assert n == 1
+    monkeypatch.setattr(ui, "_append_to_manifest", lambda keys: None)
+    storage = FakeStorage()
+    for name, pid in (
+        ("A.json", "01M00000000000000000000001"),
+        ("B.json", "01M00000000000000000000002"),
+    ):
+        storage.write_json(f"output/places/{name}", {"PlaceID": pid, "name": "Caen"})
+    members = [{"filename": "A.json"}, {"filename": "B.json"}]
+    assert ui._merge_files("places", members, 0, storage) is None
     assert noted == [("places", "B.json", "A.json")]
+    assert "output/places/B.json" not in storage.data
 
 
 def test_a_failed_people_merge_drops_its_noted_moves(monkeypatch):
@@ -193,9 +192,10 @@ def test_a_failed_people_merge_drops_its_noted_moves(monkeypatch):
     bm.note_move("people", "B.json", "A.json")
     flushed = []
     monkeypatch.setattr(ui, "flush_moves", lambda m=None: flushed.append(m))
-    ui._repoint_manifests("people", {"statusCode": 422})
+    monkeypatch.setattr(ui, "get_dynamo_table", lambda name: mock.MagicMock())
+    ui._repoint_manifests({"statusCode": 422})
     assert flushed == []
-    ui._repoint_manifests("places", None)
+    ui._repoint_manifests(None)
     assert len(flushed) == 1
 
 

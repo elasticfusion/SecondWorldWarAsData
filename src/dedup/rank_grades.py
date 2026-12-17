@@ -106,7 +106,8 @@ RANK_WORDS = frozenset(
     capt captain maj major col colonel brig brigadier gen general adm admiral cdr comdr cmdr ens
     ensign rear vice wo cwo flight officer sp tec tech t/3 t/4 t/5 private corporal sergeant
     staff master first technical chief hptm hauptmann oblt oberst fw uffz ltc sp4 sp5 mr dr rev
-    field marshal commodore commander squadron leader wing group air""".split()
+    field marshal commodore commander squadron leader wing group air pte bdr lcpl sir mrs ms
+    prof""".split()
 )
 _GRADES.update(
     {
@@ -209,13 +210,20 @@ def strip_rank(words: list) -> list:
     return out
 
 
-def name_words(name: Any) -> list:
-    """A name's words as compared: its leading rank and a trailing suffix ("Jr.") off, case and
-    dots ignored, the surname last."""
+def name_tokens(name: Any) -> list:
+    """A name's words as written (dots and commas off): its leading rank or title phrase and a
+    trailing suffix ("Jr.") taken off, the surname last ("Lt. Col. Robert G. Cole, Jr." ->
+    ["Robert", "G", "Cole"]; "Capt. Rae" -> ["Rae"]). The ONE rank/title stripper of the dedup
+    detectors."""
     words = [w.strip(".,") for w in str(name or "").split() if w.strip(".,")]
     while len(words) > 1 and words[-1].casefold() in _SUFFIXES:
         words = words[:-1]
-    return [w.casefold() for w in strip_rank(words)]
+    return strip_rank(words)
+
+
+def name_words(name: Any) -> list:
+    """``name_tokens`` case-folded: a name's words as compared."""
+    return [w.casefold() for w in name_tokens(name)]
 
 
 def rank_signal(

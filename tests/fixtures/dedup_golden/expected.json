@@ -325,18 +325,12 @@
             "PersonID": "0PE00110000000000000000000",
             "filename": "guenther_von_kluge.json",
             "name": "Guenther von Kluge"
-          },
-          {
-            "PersonID": "0PE00120000000000000000000",
-            "filename": "hans_von_kluge.json",
-            "name": "Hans von Kluge"
           }
         ],
         "reasons": [
           "Compatible rank",
           "German transliteration variant",
           "Mention proximity (radius=3w, +0.40)",
-          "Name similarity: 0.71",
           "Name similarity: 0.97",
           "Same last name: kluge"
         ]
@@ -398,11 +392,17 @@
             "PersonID": "0PE00170000000000000000000",
             "filename": "leonard_gerow.json",
             "name": "Leonard Gerow"
+          },
+          {
+            "PersonID": "0PE00180000000000000000000",
+            "filename": "lt_gen_gerow.json",
+            "name": "Lt. Gen. Gerow"
           }
         ],
         "reasons": [
           "Compatible rank",
           "Mention proximity (radius=2w, +0.80)",
+          "Mention proximity (radius=3w, +0.80)",
           "Middle name/initial variant",
           "Name similarity: 0.90",
           "Same last name: gerow"
@@ -432,7 +432,7 @@
         ]
       },
       {
-        "confidence": 2.854545,
+        "confidence": 3.254545,
         "people": [
           {
             "PersonID": "0PE00190000000000000000000",
@@ -452,8 +452,8 @@
         ],
         "reasons": [
           "Compatible rank",
-          "Mention proximity (radius=2w, +0.70)",
-          "Mention proximity (radius=3w, +0.70)",
+          "Mention proximity (radius=2w, +1.10)",
+          "Mention proximity (radius=3w, +1.10)",
           "Middle name/initial variant",
           "Name similarity: 0.91",
           "Name substring match",
@@ -463,7 +463,7 @@
         ]
       },
       {
-        "confidence": 4.0,
+        "confidence": 4.4,
         "people": [
           {
             "PersonID": "0PE00010000000000000000000",
@@ -489,8 +489,8 @@
         "reasons": [
           "Compatible rank",
           "Initials match",
-          "Mention proximity (radius=2w, +0.70)",
-          "Mention proximity (radius=3w, +0.70)",
+          "Mention proximity (radius=2w, +1.10)",
+          "Mention proximity (radius=3w, +1.10)",
           "Middle name/initial variant",
           "Name similarity: 0.72",
           "Name similarity: 0.86",
@@ -502,7 +502,7 @@
         ]
       }
     ],
-    "total_people": 31
+    "total_people": 30
   },
   "places": {
     "duplicate_groups": 2,

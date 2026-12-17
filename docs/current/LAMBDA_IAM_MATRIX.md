@@ -148,10 +148,11 @@ names `SlackFormatterRole` as the only principal (was the shared role).
 | s3:GetObject | B/output/*, B/dedup/* | `storage.read_json` throughout; reports `output/<type>/duplicate_report.json`; status `dedup/review_status.json` |
 | s3:ListBucket | B | `storage.list_files`, `storage.exists` |
 | s3:PutObject | B/output/{people,places,people_groups,equipment,content}/*, B/dedup/* | merges/renames/reclassify (`write_json`), event ref repoint (`_rebase_event_refs_storage`, output/content), snapshots `dedup/history/`, `dedup/review_status.json` |
-| s3:DeleteObject | B/output/{people,places,people_groups,equipment}/* only | `storage.delete` after merge/rename/reclassify |
+| s3:DeleteObject | B/output/{people,places,people_groups,equipment}/*, B/output/photos/pending_moves/* | `storage.delete` after merge/rename/reclassify; `photo_pending.retract` (an undo takes back the photo moves its merge queued) |
 | dynamodb Get/Put/Update/BatchWriteItem | T, LeadingKeys exclusion#*, name_exclusion#*, reviewed#*, book_manifest#*, manifest#phase2 | `src/dedup/exclusions`, `_record_reviewed` batch_writer, `book_manifest`, `_append_to_manifest` |
 | dynamodb:Scan | T | `ExclusionStore` loaders, `load_reviewed_pairs`, `book_manifest` |
-| dynamodb Get/PutItem | table `<env>-wwii-id-aliases` | `id_aliases.record/lookup` via `merge.store_merge_pointer` |
+| dynamodb Get/PutItem | table `<env>-wwii-id-aliases` | `id_aliases.record/lookup` (the merge pointers, stored after the S3 commit) |
+| dynamodb:DeleteItem | table `<env>-wwii-id-aliases`, LeadingKeys people#*, people_groups#*, places#*, equipment#* | `id_aliases.remove` (an undo, or a merge whose file delete failed, retracts its own pointers); the table has PITR |
 | sns:Publish | `<env>-wwii-dedup-complete` | `_mark_complete` (l.1453) |
 Cannot: RunTask, NAT, secrets, Lambda invoke, PassRole, any other table.
 

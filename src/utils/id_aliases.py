@@ -104,6 +104,23 @@ def _local_pointers() -> Dict[str, str]:
     return _local
 
 
+def _valid_pointer(entity: str, old_id: str, survivor_id: str) -> bool:
+    """True for a storable pointer; else the refusal is said (an error naming the caller's bug)."""
+    if _valid(entity, old_id, survivor_id) and old_id != survivor_id:
+        return True
+    observe_error(
+        "id_aliases",
+        "refused",
+        entity=str(entity)[:30],
+        old=str(old_id)[:30],
+        survivor=str(survivor_id)[:30],
+        note="not a valid merge pointer (unknown entity, not a ULID, or an id pointing at "
+        "itself): the merge's caller passed a bad id; find that caller and fix the id it "
+        "passes",
+    )
+    return False
+
+
 def record(entity: str, old_id: str, survivor_id: str, source: str) -> bool:
     """Store that ``old_id`` was merged into ``survivor_id``. Returns whether the old id now
     leads to the survivor (a caller deletes the old record only then). A pointer is written once:
@@ -113,17 +130,7 @@ def record(entity: str, old_id: str, survivor_id: str, source: str) -> bool:
     Never raises; a failure is an error naming what to check. Merges are serial (one reconcile,
     one dedup at a time); two opposite merges at once are caught later by ``resolve``.
     """
-    if not _valid(entity, old_id, survivor_id) or old_id == survivor_id:
-        observe_error(
-            "id_aliases",
-            "refused",
-            entity=str(entity)[:30],
-            old=str(old_id)[:30],
-            survivor=str(survivor_id)[:30],
-            note="not a valid merge pointer (unknown entity, not a ULID, or an id pointing at "
-            "itself): the merge's caller passed a bad id; find that caller and fix the id it "
-            "passes",
-        )
+    if not _valid_pointer(entity, old_id, survivor_id):
         return False
     try:
         return _record_checked(_table(), entity, old_id, survivor_id, source)
@@ -143,8 +150,34 @@ def record(entity: str, old_id: str, survivor_id: str, source: str) -> bool:
         return False
 
 
+def can_record(entity: str, old_id: str, survivor_id: str) -> bool:
+    """Whether ``record`` would succeed now, WITHOUT storing anything: the same checks (a valid
+    pair, no cycle, no pointer leading elsewhere). A caller that stores its pointers late (the
+    review UI, after the S3 commit) learns of a refusal before it changes anything. Never raises;
+    a refusal is said as ``record`` says it."""
+    if not _valid_pointer(entity, old_id, survivor_id):
+        return False
+    try:
+        return _record_checked(_table(), entity, old_id, survivor_id, "", store=False)
+    except Exception as e:  # noqa: BLE001 - the caller keeps the record
+        observe_error(
+            "id_aliases",
+            "read_failed",
+            entity=entity,
+            id=old_id,
+            err=type(e).__name__,
+            note=f"check read access to {_safe_name()}",
+        )
+        return False
+
+
 def _record_checked(
-    table: Any, entity: str, old_id: str, survivor_id: str, source: str
+    table: Any,
+    entity: str,
+    old_id: str,
+    survivor_id: str,
+    source: str,
+    store: bool = True,
 ) -> bool:
     head = resolve(entity, survivor_id)
     if head is None:
@@ -155,7 +188,8 @@ def _record_checked(
         return _refuse(entity, old_id, survivor_id, "it would close a cycle")
     current = _lookup(table, entity, old_id, consistent=True)
     if current is None:
-        _store(table, entity, old_id, survivor_id, source)
+        if store:
+            _store(table, entity, old_id, survivor_id, source)
         return True
     if _leads_to(entity, old_id, current, survivor_id):
         return (
@@ -282,6 +316,88 @@ def resolve(entity: str, record_id: str, consistent: bool = False) -> Optional[s
             note=f"check read access to {_safe_name()}",
         )
         return None
+
+
+def remove(entity: str, old_id: str, survivor_id: str) -> bool:
+    """Delete the pointer ``old_id`` -> ``survivor_id`` (the undo of a merge: the restored record's
+    id must lead to itself again). Only a pointer that names exactly this survivor is deleted; one
+    that leads elsewhere is another merge's and is kept (said). True when no such pointer remains
+    (deleted, or there was none). Never raises."""
+    if not _valid(entity, old_id, survivor_id):
+        return False
+    try:
+        table = _table()
+        if table is None:
+            return _remove_local(entity, old_id, survivor_id)
+        try:
+            table.delete_item(
+                Key={"alias_key": _key(entity, old_id)},
+                ConditionExpression="survivor_id = :s",
+                ExpressionAttributeValues={":s": survivor_id},
+            )
+            return True
+        except Exception as e:  # noqa: BLE001 - a failed condition is not an outage
+            if not condition_failed(e):
+                raise
+            current = _lookup(table, entity, old_id, consistent=True)
+            if current is None:
+                return True  # gone already
+            return _refuse_remove(entity, old_id, current)
+    except Exception as e:  # noqa: BLE001 - the undo reports it; never raises
+        observe_error(
+            "id_aliases",
+            "remove_failed",
+            entity=entity,
+            old=old_id,
+            err=type(e).__name__,
+            note=f"the merge pointer was NOT removed, so the restored record's id still leads to "
+            f"the survivor: check delete access to {_safe_name()}, then undo again",
+        )
+        return False
+
+
+def _refuse_remove(entity: str, old_id: str, current: str) -> bool:
+    observe_error(
+        "id_aliases",
+        "remove_refused",
+        entity=entity,
+        old=old_id,
+        current=current,
+        note=f"the pointer for this id leads to {current!r}, not to the merge being undone, so "
+        f"it was kept; inspect the {_safe_name()} item before undoing",
+    )
+    return False
+
+
+def _remove_local(entity: str, old_id: str, survivor_id: str) -> bool:
+    """``remove`` for the local pointer file: the row is dropped from the file and the cache."""
+    key = _key(entity, old_id)
+    with _local_lock:
+        current = _local_pointers().get(key)
+        if current is None:
+            return True
+        if current != survivor_id:
+            return _refuse_remove(entity, old_id, current)
+        _local_pointers().pop(key, None)
+        if _LOCAL_FILE.exists():
+            keep = [
+                line
+                for line in _LOCAL_FILE.read_text(encoding="utf-8").splitlines()
+                if _row_key(line) != key
+            ]
+            from src.utils.file_lock import atomic_write_bytes
+
+            atomic_write_bytes(
+                _LOCAL_FILE, "".join(f"{x}\n" for x in keep).encode("utf-8")
+            )
+    return True
+
+
+def _row_key(line: str) -> str:
+    try:
+        return str(json.loads(line)["alias_key"])
+    except (ValueError, KeyError, TypeError):
+        return ""
 
 
 def reset_local() -> None:

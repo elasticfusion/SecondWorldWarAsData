@@ -24,7 +24,7 @@ import logging
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, Mapping, Optional
+from typing import AbstractSet, Any, Dict, List, Mapping, Optional
 
 from src.utils.observe import observe_error
 
@@ -124,33 +124,97 @@ class RebaseResult:
             self.incomplete_files.append(name)
 
 
-def _drop_repeated(items: list, targets: AbstractSet[str]) -> list:
-    """``items`` with each of the ``targets`` ids kept once (first position); the rest as is."""
-    out: list = []
+def _first_kept(items: list, targets: AbstractSet[str]) -> List[bool]:
+    """Per position of ``items``: False for a repeat of one of the ``targets`` ids (its first
+    position is kept)."""
+    flags: List[bool] = []
     seen: set = set()
     for val in items:
         if isinstance(val, str):
             if val in targets and val in seen:
+                flags.append(False)
                 continue
             seen.add(val)
-        out.append(val)
-    return out
+        flags.append(True)
+    return flags
+
+
+def _drop_repeated(items: list, targets: AbstractSet[str]) -> list:
+    """``items`` with each of the ``targets`` ids kept once (first position); the rest as is."""
+    return [v for v, keep in zip(items, _first_kept(items, targets)) if keep]
+
+
+def repoint_list_tracked(
+    items: list, id_map: Mapping[str, str]
+) -> List[Dict[str, Any]]:
+    """Replace every string of ``items`` found in ``id_map`` by its survivor id, in place, and say
+    what changed: ``{"pos": the position in the list as it was, "old": the value there, "new": the
+    id now at that position, or None when the entry was dropped}``. A survivor id the list holds
+    twice after the repoint is kept once (first position; the later entry is the dropped one, a
+    replaced id or an original survivor id); only the survivor ids of the map are de-duplicated,
+    other entries are left as they are. ``restore_list_tracked`` is the exact inverse.
+    """
+    new = [id_map.get(v, v) if isinstance(v, str) else v for v in items]
+    if new == items:
+        return []
+    keep = _first_kept(new, set(id_map.values()))
+    moves = [
+        {"pos": i, "old": old, "new": now if kept else None}
+        for i, (old, now, kept) in enumerate(zip(items, new, keep))
+        if now != old or not kept
+    ]
+    items[:] = [v for v, kept in zip(new, keep) if kept]
+    return moves
+
+
+def restore_list_tracked(items: list, moves: List[Dict[str, Any]]) -> bool:
+    """Undo ``repoint_list_tracked`` for ``moves`` on ``items``, in place: each replaced id goes
+    back to its position and each dropped entry is put back where it was. False (``items``
+    untouched) when the list no longer holds what the repoint left (it changed since).
+    """
+    by_pos = {m["pos"]: m for m in moves}
+    total = len(items) + sum(1 for m in moves if m["new"] is None)
+    if len(by_pos) != len(moves) or any(not 0 <= p < total for p in by_pos):
+        return False
+    restored = _interleave(items, by_pos, total)
+    if restored is None:
+        return False
+    items[:] = restored
+    return True
+
+
+def _interleave(
+    items: list, by_pos: Dict[int, Dict[str, Any]], total: int
+) -> Optional[list]:
+    """The list as it was: ``total`` positions, the moved ones from ``by_pos`` (a dropped entry
+    back in, a replaced id back to its old value), the others the next of ``items``. None when a
+    replaced id is no longer where the repoint left it."""
+    out: list = []
+    j = 0
+    for i in range(total):
+        move = by_pos.get(i)
+        if move is not None and move["new"] is None:
+            out.append(move["old"])
+            continue
+        if j >= len(items) or (move is not None and items[j] != move["new"]):
+            return None
+        out.append(items[j] if move is None else move["old"])
+        j += 1
+    return out if j == len(items) else None
 
 
 def _repoint_list(
     items: list, id_map: Mapping[str, str], counted: Optional[Counter] = None
 ) -> int:
     """Replace every string of ``items`` found in ``id_map`` by its survivor id, in place; the
-    count. A survivor id the list holds twice after the repoint is kept once (first position);
-    only the survivor ids of the map are de-duplicated, other entries are left as they are.
-    """
-    new = [id_map.get(v, v) if isinstance(v, str) else v for v in items]
-    replaced = [old for old, now in zip(items, new) if now != old]
-    if not replaced:
-        return 0
-    if counted is not None:
+    count (``repoint_list_tracked`` holds the rule, shared with the review UI)."""
+    replaced = [
+        m["old"]
+        for m in repoint_list_tracked(items, id_map)
+        if id_map.get(m["old"], m["old"]) != m["old"]
+    ]
+    if replaced and counted is not None:
         counted.update(replaced)
-    items[:] = _drop_repeated(new, set(id_map.values()))
     return len(replaced)
 
 

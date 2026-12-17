@@ -211,6 +211,7 @@ dedup:
       near_weight: 0.4
       loose_weight: 0.15
       cross_document_weight: 0.0
+      different_given_penalty: -0.8    # John / Walter Smith named together = two people
     # Disambiguation veto: both names carry a comparable middle initial/name AND they
     # DIFFER (George S. vs George P. Patton) -> strong negative that overrides proximity.
     conflicting_middle_initial_weight: -5.0

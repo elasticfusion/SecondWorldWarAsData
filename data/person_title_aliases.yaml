@@ -1,0 +1,22 @@
+# Title / role / bare surname -> the person it names, for the people duplicate detector
+# (src/dedup/find_duplicate_people._check_title_alias).
+#
+# PROVENANCE / SCOPE: OUR OWN curated, growable list (not an authoritative registry). An entry
+# makes "<alias>" a candidate duplicate of the record whose name contains <target>, only when
+# one of the alias record's mention dates falls in [from, to] (YYYY-MM, inclusive) and the two
+# records are not on opposite sides (Allied / Axis). A candidate still goes to human review.
+# Keys are lower-case aliases; targets are lower-case names.
+
+aliases:
+  "supreme commander": {target: "eisenhower", from: "1943-12", to: "1945-12"}
+  "supreme allied commander": {target: "eisenhower", from: "1943-12", to: "1945-12"}
+  "supreme commander allied expeditionary force": {target: "eisenhower", from: "1944-01", to: "1945-12"}
+  "supreme command": {target: "eisenhower", from: "1943-12", to: "1945-12"}
+  "hitler": {target: "adolf hitler", from: "1889-01", to: "1945-04"}
+  "patton": {target: "george patton", from: "1885-01", to: "1945-12"}
+  "george patton": {target: "george s. patton, jr.", from: "1885-01", to: "1945-12"}
+  "eisenhower": {target: "dwight d. eisenhower", from: "1890-01", to: "1969-03"}
+  "bradley": {target: "omar n. bradley", from: "1893-01", to: "1981-04"}
+  "montgomery": {target: "bernard l. montgomery", from: "1887-01", to: "1976-03"}
+  "rommel": {target: "erwin rommel", from: "1891-01", to: "1944-10"}
+  "churchill": {target: "winston s. churchill", from: "1874-01", to: "1965-01"}

@@ -1561,7 +1561,8 @@ Resources:
                   - !Sub arn:aws:s3:::${DataBucketName}/output/photos/pending_moves/*
                   - !Sub arn:aws:s3:::${DataBucketName}/dedup/*
               - Sid: S3DeleteMergedRecords
-                # a merge deletes the secondary record file; a reclassify moves a file
+                # a merge deletes the secondary record file; a reclassify moves a file; an undo
+                # takes back the photo moves the merge queued (photo_pending.retract)
                 Effect: Allow
                 Action: s3:DeleteObject
                 Resource:
@@ -1569,6 +1570,7 @@ Resources:
                   - !Sub arn:aws:s3:::${DataBucketName}/output/places/*
                   - !Sub arn:aws:s3:::${DataBucketName}/output/people_groups/*
                   - !Sub arn:aws:s3:::${DataBucketName}/output/equipment/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/photos/pending_moves/*
               - Sid: ReviewRows
                 # exclusion# / name_exclusion# / reviewed# (src/dedup/exclusions, BatchWriteItem for
                 # reviewed#), book_manifest# moves (book_manifest), manifest#phase2 (changed keys)
@@ -1600,6 +1602,21 @@ Resources:
                   - dynamodb:GetItem
                   - dynamodb:PutItem
                 Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${EnvironmentName}-wwii-id-aliases
+              - Sid: MergePointerRetract
+                # id_aliases.remove: an undone merge retracts its own pointers, and a merge whose
+                # file delete failed retracts that file's pointer. Only the entity types the review
+                # UI merges (alias_key = "<entity>#<old id>"): never a bibliography / dates / events
+                # pointer. The table has point-in-time recovery (storage.yaml IdAliasTable).
+                Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${EnvironmentName}-wwii-id-aliases
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - people#*
+                      - people_groups#*
+                      - places#*
+                      - equipment#*
               - Sid: DedupComplete
                 Effect: Allow
                 Action: sns:Publish
