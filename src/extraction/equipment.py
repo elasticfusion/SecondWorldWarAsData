@@ -2,14 +2,16 @@
 
 import hashlib
 import json
+import math
 import logging
 import re
 import threading
+import time
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from src.extraction._entity_common import (
     load_processed_registry,
@@ -22,13 +24,16 @@ from src.grok_client import (
     for_chapter_book,
 )
 from src.schemas import entity_version as _entity_version
+from src.utils.cache_identity import content_cache_key, strip_private
 from src.utils.clock import utc_now_iso, utc_today_iso
 from src.utils.entity_records import load_record, mention_sub_event, merge_mentions
 from src.utils.file_lock import locked_json
 from src.utils.http_pool import BROWSER_USER_AGENT
 from src.utils.ids import new_ulid
 from src.utils.json_io import ALERT, RAISE, read_json
+from src.utils.paragraph_numbers import coerce_paragraph_numbers
 from src.utils.json_validator import fix_invalid_ulids
+from src.utils.drop_report import CODE, MODEL_OUTPUT, PROMPT_CONTRACT, report_drop
 from src.utils.observe import (
     observe,
     observe_error,
@@ -354,7 +359,8 @@ class EquipmentExtraction(BaseModel):
             "Whether the source asserts this equipment was PRESENT, ABSENT, or in SHORTAGE: "
             "'present' (it was there/used), 'absent' (the source states it was NOT there / "
             "unavailable — e.g. 'not a single German plane', 'no supporting artillery'), "
-            "'shortage' (present but insufficient — e.g. 'very few heavy weapons'). An absent/"
+            "'shortage' (present but insufficient — e.g. 'very few heavy weapons'), 'unknown' (the quote "
+            "does not say; never invented as 'present'). An absent/"
             "shortage mention is a VALID equipment fact — do NOT drop it."
         ),
     )
@@ -1290,23 +1296,129 @@ def _build_wikipedia_media_list(file_pages: dict) -> list:
     return media_list
 
 
+_PIN_KIND = (
+    "equipment_enrichment_pin"  # book-scoped cache kind (grok_client.BOOK_CACHE_TYPES)
+)
+_PIN_WINDOW_S = 48 * 3600  # batch window: a pin older than this is stale and dropped
+_PIN_FP_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
 def _enrichment_cache_key(
     grok_client: GrokClient,
     identifier: str,
     common_name: str,
     category: str,
     source_urls: Optional[List[str]],
+    article_fingerprint: Optional[str] = "",
 ) -> Optional[str]:
-    """sha256 over equipment:enrich:v1:{model}:{identifier, name, category, urls}; None (the
-    prompt-hash key) when the source URLs are unknown."""
+    """Stable key over the equipment_enrichment model, the prompt template, the record, its source
+    URLs and ``article_fingerprint`` (``page_content.text_fingerprint`` of the article text sent to
+    Grok, owner 2026-12-16): an article edited upstream under the same URL gets a fresh answer, a
+    cosmetic re-fetch difference does not. ``article_fingerprint=None`` gives the PIN id instead:
+    the same identity minus the fingerprint (its own namespace), so pin and key cannot drift apart.
+    None (the prompt-hash key) when the source URLs are unknown.
+    """
     if not source_urls:
         return None
-    _get_model = getattr(grok_client, "_get_model", None)
-    model = _get_model("equipment_enrichment") if callable(_get_model) else "default"
-    ident = json.dumps([identifier, common_name, category, sorted(source_urls)])
-    return hashlib.sha256(
-        f"equipment:enrich:v1:{model}:{ident}".encode("utf-8")
-    ).hexdigest()
+    inputs: List[Any] = [identifier, common_name, category, sorted(source_urls)]
+    if article_fingerprint is not None:
+        inputs.append(article_fingerprint)
+    return content_cache_key(
+        (
+            "equipment:enrich:v2"
+            if article_fingerprint is not None
+            else "equipment:pin:v1"
+        ),
+        _kind_model(grok_client, "equipment_enrichment"),
+        identifier,
+        template="equipment_enrichment",
+        inputs=inputs,
+    )
+
+
+def _pin_warn(event: str, pin_id: Any, note: str, **fields: Any) -> None:
+    observe_warn_counted("equipment", event, key=(str(pin_id),), note=note, **fields)
+
+
+def _pin_read(pins: Any, pin_id: str) -> Optional[str]:
+    """The pinned article fingerprint of a queued request, or None (no pin, an unreadable, malformed
+    or stale one; the last two are dropped)."""
+    try:
+        if pin_id not in pins:
+            return None
+        raw = pins[pin_id]
+    except Exception as e:  # noqa: BLE001 - cache backend errors vary
+        _pin_warn(
+            "pin_read_failed",
+            pin_id,
+            f"pin read failed ({type(e).__name__}); check DynamoDB access to the cache table. "
+            "The article is keyed on its live text; the queued answer may be re-asked once",
+        )
+        return None
+    try:
+        pin = json.loads(raw) if isinstance(raw, str) else raw
+        fp, ts = str(pin["fp"]), float(pin["ts"])
+        if not _PIN_FP_RE.match(fp):
+            raise ValueError("fingerprint format")
+        # NaN / infinity / a future time would never expire (json.loads accepts NaN, Infinity)
+        if not math.isfinite(ts) or ts > time.time() + 60:
+            raise ValueError("timestamp")
+    except (KeyError, TypeError, ValueError) as e:
+        _pin_warn(
+            "pin_malformed",
+            pin_id,
+            f"pin ignored and dropped ({type(e).__name__}); a malformed {_PIN_KIND} entry means "
+            "another writer or an old format wrote it. The queued answer may be re-asked once",
+        )
+        _pin_drop(pins, pin_id)
+        return None
+    if time.time() - ts > _PIN_WINDOW_S:
+        _pin_drop(pins, pin_id)  # the batch it belonged to is long over
+        return None
+    return fp
+
+
+def _pin_write(pins: Any, pin_id: str, fingerprint: str) -> None:
+    """Pin ``fingerprint`` for the retrieve pass. Never raises: the request is already queued and
+    ``BatchModeCollecting`` must reach the caller."""
+    try:
+        pins[pin_id] = json.dumps({"fp": fingerprint, "ts": time.time()})
+    except Exception as e:  # noqa: BLE001 - cache backend errors vary
+        _pin_warn(
+            "pin_write_failed",
+            pin_id,
+            f"pin write failed ({type(e).__name__}); check DynamoDB access to the cache table. "
+            "The queued answer may be re-asked once",
+        )
+
+
+def _pin_drop(pins: Any, pin_id: str) -> None:
+    """Best effort: a pin that stays is ignored once stale."""
+    try:
+        pins.pop(pin_id, None)
+    except Exception as e:  # noqa: BLE001 - cache backend errors vary
+        _pin_warn(
+            "pin_delete_failed",
+            pin_id,
+            f"pin delete failed ({type(e).__name__}); check DynamoDB access to the cache table. "
+            f"The pin is ignored after {_PIN_WINDOW_S // 3600} h",
+        )
+
+
+def _enrichment_fingerprint(
+    grok_client: GrokClient, pin_id: Optional[str], source_text: str
+) -> Tuple[str, Any, bool]:
+    """(article fingerprint, pin cache, pinned) for one enrichment call. A request queued by the
+    batch collect pass pins the fingerprint it was keyed on; the retrieve pass re-fetches the
+    article (which may differ) and must find that request's answer, so it reuses the pin. Once
+    answered the pin is dropped and the live text decides again."""
+    from src.utils.page_content import text_fingerprint
+
+    pins = grok_client._get_cache(_PIN_KIND)
+    pinned = _pin_read(pins, pin_id) if pin_id else None
+    if pinned:
+        return pinned, pins, True
+    return text_fingerprint(source_text), pins, False
 
 
 def _enrich_equipment_data(
@@ -1322,9 +1434,9 @@ def _enrich_equipment_data(
 
     Returns a dict (description, specifications, ...) or {} on failure. BatchModeCollecting
     propagates (batch collect pass: the request is queued, the retrieve pass answers it).
-    The cache key is the record and its source URLs, not the fetched text: an article re-fetched
-    in the next batch round (edited, or cut differently) must find the queued answer, not queue a
-    new request every round.
+    The cache key includes a fingerprint of the article text (an edited article is asked again).
+    The article is re-fetched in the retrieve pass, so the collect pass pins its fingerprint
+    (``_enrichment_fingerprint``) and the retrieve pass reuses it.
     """
     if not source_text:
         return {}
@@ -1342,18 +1454,36 @@ def _enrich_equipment_data(
     )
 
     try:
+        pin_id = _enrichment_cache_key(
+            grok_client, identifier, common_name, category, source_urls, None
+        )
+        fingerprint, pins, pinned = _enrichment_fingerprint(
+            grok_client, pin_id, source_text
+        )
         # Use extract_json: the model wraps JSON in a ```json fence, which a bare
         # json.loads(chat_completion(...)) cannot parse (it silently returned {} for
         # every record — caught by a live run). extract_json strips the fence.
-        enriched = grok_client.extract_json(
-            prompt,
-            temperature=0.1,
-            use_cache=True,
-            cache_type="equipment_enrichment",
-            cache_key=_enrichment_cache_key(
-                grok_client, identifier, common_name, category, source_urls
-            ),
-        )
+        try:
+            enriched = grok_client.extract_json(
+                prompt,
+                temperature=0.1,
+                use_cache=True,
+                cache_type="equipment_enrichment",
+                cache_key=_enrichment_cache_key(
+                    grok_client,
+                    identifier,
+                    common_name,
+                    category,
+                    source_urls,
+                    fingerprint,
+                ),
+            )
+        except BatchModeCollecting:
+            if pin_id:  # the retrieve pass keys on this, not its re-fetch
+                _pin_write(pins, pin_id, fingerprint)
+            raise
+        if pinned and pin_id:
+            _pin_drop(pins, pin_id)
         logger.debug("Enriched data for %s", common_name)
         return enriched if isinstance(enriched, dict) else {}
     except BatchModeCollecting:
@@ -2466,7 +2596,7 @@ def _broad_run(se: Dict[str, Any]) -> str:
     sid = (
         se.get("Sub-eventID")
         or hashlib.sha256(
-            json.dumps(se, sort_keys=True, default=str).encode("utf-8")
+            json.dumps(strip_private(se), sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()[:16]
     )
     return f"broad:{sid}"
@@ -2484,7 +2614,14 @@ def _extract_equipment_broad_one(
     )
     # per sub-event: the EventID alone would give every sub-event the first one's cached answer;
     # a sub-event without an ID is keyed on its content (never "broad", the whole-event key)
-    _key = _equipment_run_cache_key(view, grok_client, _broad_run(se))
+    _key = _equipment_run_cache_key(
+        view,
+        grok_client,
+        _broad_run(se),
+        kind="equipment_broad",
+        template="equipment_extract_broad",
+        inputs=view,
+    )
     try:
         out = grok_client.extract_json(
             prompt, temperature=0.1, cache_type="equipment_broad", cache_key=_key
@@ -2807,7 +2944,14 @@ def _call_refine(
     _item_sig = hashlib.sha256(
         json.dumps([name, original_text], sort_keys=True).encode("utf-8")
     ).hexdigest()
-    _key = _equipment_run_cache_key(event_data, grok_client, f"refine:{_item_sig}")
+    _key = _equipment_run_cache_key(
+        event_data,
+        grok_client,
+        f"refine:{_item_sig}",
+        kind="equipment_refine",
+        template="equipment_refine",
+        inputs=[name, original_text, extended_text[:4000], theater_hint],
+    )
     try:
         return grok_client.extract_json(
             prompt, temperature=0.1, cache_type="equipment_refine", cache_key=_key
@@ -2847,48 +2991,42 @@ def _unwrap_refined_record(out: Any, name: str) -> Dict[str, Any]:
         "common_name": name,
         "name": name,
         "category": "other",
-        "presence": "present",
-        "assertion_source": "narrative",
+        "presence": "unknown",  # the source's words were not classified: never invented "present"
+        "assertion_source": "narrative",  # the assertion gate still keeps it (recall is not lost)
         "_refine_fallback": True,  # transient flag: refine produced nothing usable (stripped below)
     }
 
 
-def _equipment_run_cache_key(
-    event_data: Dict[str, Any], grok_client: GrokClient, run: str
-) -> Optional[str]:
-    """Stable per-RUN (and per-item for refine) cache key: sha256 over
-    equipment:v2:{model}:{run}:{event_id}. `run` is 'broad' or 'refine:<name>:<quote>'.
-    """
-    import hashlib
+def _kind_model(grok_client: GrokClient, kind: str) -> str:
+    """The model ``kind`` (a cache type) is answered by; "default" for a client without one."""
+    _get_model = getattr(grok_client, "_get_model", None)
+    return str(_get_model(kind)) if callable(_get_model) else "default"
 
+
+def _equipment_run_cache_key(
+    event_data: Dict[str, Any],
+    grok_client: GrokClient,
+    run: str,
+    *,
+    kind: str,
+    template: str,
+    inputs: Any,
+) -> Optional[str]:
+    """Stable per-RUN (and per-item for refine) cache key: the EventID and ``run`` ('broad:<id>' or
+    'refine:<sig>') scope it; the model of ``kind``, the prompt ``template`` and the exact
+    ``inputs`` of the user message are folded in (``cache_identity``), so an edited prompt or a
+    changed text gets a fresh answer while an unchanged one still hits. None without an EventID.
+    The equipment calls send no system prompt, so none is part of the key.
+    """
     _event_id = (event_data.get("Event") or {}).get("EventID", "")
     if not _event_id:
         return None
-    _get_model = getattr(grok_client, "_get_model", None)
-    _model = _get_model("equipment") if callable(_get_model) else "default"
-    return hashlib.sha256(
-        f"equipment:v2:{_model}:{run}:{_event_id}".encode("utf-8")
-    ).hexdigest()
-
-
-def _equipment_cache_key(
-    event_data: Dict[str, Any], grok_client: GrokClient
-) -> Optional[str]:
-    """Derive the STABLE, content-independent equipment cache_key (or None to fall
-    back to the prompt-hash key). Extracted verbatim from _extract_equipment_with_llm
-    — same sha256 over ``equipment:v1:{model}:0.1:{event_id}``, same None-when-no-id
-    fallback. Cache-key semantics are unchanged."""
-    import hashlib
-
-    _event_id = (event_data.get("Event") or {}).get("EventID", "")
-    _get_model = getattr(grok_client, "_get_model", None)
-    _model = _get_model("equipment") if callable(_get_model) else "default"
-    return (
-        hashlib.sha256(
-            f"equipment:v1:{_model}:0.1:{_event_id}".encode("utf-8")
-        ).hexdigest()
-        if _event_id
-        else None  # no stable id -> fall back to the prompt-hash key (still sort_keys-canonical)
+    return content_cache_key(
+        "equipment:v3",
+        _kind_model(grok_client, kind),
+        f"{run}:{_event_id}",
+        template=template,
+        inputs=inputs,
     )
 
 
@@ -3186,19 +3324,10 @@ def _coerce_equipment_common_name(eq_data: Dict[str, Any]) -> None:
 
 def _equipment_is_formation_leak(eq: "EquipmentExtraction") -> bool:
     """FORMATION-LEAK GATE: broad can over-capture a UNIT/FORMATION (division/regiment/corps) as
-    equipment; refine flags it with NOT_EQUIPMENT_FORMATION at the start of context. Route it OUT of
-    equipment (belongs to groups) with a loud ACTIONABLE OBSERV (known misclass correction, not a
-    silent drop). True = routed out."""
-    if not (eq.context or "").startswith("NOT_EQUIPMENT_FORMATION"):
-        return False
-    observe(
-        "equipment",
-        "formation_rejected",
-        status="warn",
-        item=(eq.common_name or "")[:60],
-        note="unit/formation captured as equipment by broad; routed out (belongs to groups)",
-    )
-    return True
+    equipment; refine flags it with NOT_EQUIPMENT_FORMATION at the start of context. The caller
+    routes it OUT of equipment (belongs to groups) and reports it as a drop. True = routed out.
+    """
+    return (eq.context or "").startswith("NOT_EQUIPMENT_FORMATION")
 
 
 def _equipment_mention_fails_gate(eq: "EquipmentExtraction") -> bool:
@@ -3210,30 +3339,216 @@ def _equipment_mention_fails_gate(eq: "EquipmentExtraction") -> bool:
     return not eq.assertion_source and not is_absence
 
 
-def _validate_and_gate_equipment(
+# --- per-item validation: repair a bad OPTIONAL field, count every drop ---------------------------
+# Drop classes (what to fix): prompt_contract = the model answered as the prompt allows and the
+# validator rejects it (fix the prompt or the validator); model_output = the model returned
+# something unusable (re-run the book); code = a defect here.
+_REQUIRED_FIELDS = frozenset(
+    n for n, f in EquipmentExtraction.model_fields.items() if f.is_required()
+)
+_MAX_REPAIR_ROUNDS = 3
+_REPAIR_ACTION = (
+    "the item and its quote were kept and only this field was repaired: if it repeats, align the "
+    "equipment prompt and EquipmentExtraction (src/extraction/equipment.py)"
+)
+_DROP_TALLY: Dict[str, Dict[str, int]] = {}
+_DROP_TALLY_LOCK = threading.Lock()
+
+
+def _tally_drop(event_id: str, reason: str) -> None:
+    with _DROP_TALLY_LOCK:
+        by_reason = _DROP_TALLY.setdefault(event_id, {})
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+
+
+def _take_drop_tally(event_id: str) -> Dict[str, int]:
+    """The per-reason drop counts of one event since the last call (the yield rollup reads it)."""
+    with _DROP_TALLY_LOCK:
+        return _DROP_TALLY.pop(event_id, {})
+
+
+def _drop_item(
+    eq_data: Any,
+    ctx: Dict[str, Any],
+    *,
+    reason: str,
+    klass: str,
+    field: str = "",
+    message: str = "",
+) -> None:
+    """One dropped item: reported through ``report_drop`` (sub-event, quote, field, message) and
+    tallied for the event's yield rollup."""
+    is_dict = isinstance(eq_data, dict)
+    report_drop(
+        "equipment",
+        klass,
+        field or reason,
+        f"{reason}: {message}" if message else reason,
+        sub_event_id=ctx.get("sub_event", ""),
+        event_id=ctx.get("event_id", ""),
+        quote=str(eq_data.get("original_text") or "") if is_dict else "",
+        item=eq_data,
+    )
+    _tally_drop(str(ctx.get("event_id", "")), reason)
+
+
+# the prompt (equipment_refine) says a record's presence is NEVER null; every other optional field
+# it lets the model leave null
+_PROMPT_FORBIDS_NULL = frozenset({"presence"})
+_PRESENCE_VALUES = frozenset({"present", "absent", "shortage", "unknown"})
+
+
+def _count_repair(
     eq_data: Dict[str, Any],
+    field: str,
+    action: str,
+    ctx: Dict[str, Any],
+    msg: str,
+    raw: Any,
+) -> None:
+    """One counted ``equipment.field_repaired`` (the item and its quote are kept). ``raw`` is the
+    value the model returned: the class is the prompt's contract when it is a null the prompt
+    allows for THIS field, otherwise the model's output."""
+    klass = (
+        PROMPT_CONTRACT
+        if raw is None and field not in _PROMPT_FORBIDS_NULL
+        else MODEL_OUTPUT
+    )
+    observe_warn_counted(
+        "equipment",
+        "field_repaired",
+        key=(field, action),
+        note=_REPAIR_ACTION,
+        field=field,
+        action=action,
+        drop_class=klass,
+        sub_event=ctx.get("sub_event", ""),
+        quote=str(eq_data.get("original_text") or "")[:80],
+        err=msg[:200],
+        event_id=ctx.get("event_id", ""),
+    )
+
+
+def _repair_presence(eq_data: Dict[str, Any], ctx: Dict[str, Any]) -> None:
+    """presence must be present/absent/shortage/unknown (any case); anything else, or null, becomes
+    "unknown" (counted): it is never defaulted to "present", the source may not say."""
+    if "presence" not in eq_data:
+        return
+    raw = eq_data["presence"]
+    value = raw.strip().lower() if isinstance(raw, str) else raw
+    if value in _PRESENCE_VALUES:
+        eq_data["presence"] = value
+        return
+    eq_data["presence"] = "unknown"
+    _count_repair(
+        eq_data, "presence", "presence_unknown", ctx, f"{raw!r} is not allowed", raw
+    )
+
+
+def _repair_field(
+    eq_data: Dict[str, Any], field: str, ctx: Dict[str, Any], err: Any
+) -> None:
+    """Repair or drop ONE bad optional field in place (the item and its quote are kept), counted."""
+    raw = eq_data.get(field)
+    if field == "quantity":
+        if isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
+            if str(raw).strip() and not eq_data.get("quantity_text"):
+                eq_data["quantity_text"] = str(raw).strip()
+        eq_data[field], action = None, "quantity_to_text"
+    elif field == "paragraph_numbers":
+        eq_data[field] = coerce_paragraph_numbers(raw, scope="equipment.item")
+        action = "paragraph_numbers_coerced"
+    else:
+        eq_data.pop(field, None)
+        action = "field_dropped"
+    _count_repair(eq_data, field, action, ctx, str(err.get("msg", "")), raw)
+
+
+def _drop_fatal(eq_data: Any, ctx: Dict[str, Any], errors: Sequence[Any]) -> bool:
+    """Drop the item (counted) when an error is on a required field; True = dropped."""
+    fatal = [x for x in errors if not x["loc"] or x["loc"][0] in _REQUIRED_FIELDS]
+    if not fatal:
+        return False
+    x = fatal[0]
+    field = str(x["loc"][0]) if x["loc"] else ""
+    _drop_item(
+        eq_data,
+        ctx,
+        reason=f"required:{field}:{x['type']}",
+        klass=MODEL_OUTPUT,
+        field=field,
+        message=str(x["msg"]),
+    )
+    return True
+
+
+def _validate_item(
+    eq_data: Any, ctx: Dict[str, Any]
+) -> Optional["EquipmentExtraction"]:
+    """The EquipmentExtraction for ``eq_data``. A bad optional field is repaired (counted) and the
+    item kept; a bad required field, or anything unexpected, is a counted drop (None).
+    """
+    if not isinstance(eq_data, dict):
+        _drop_item(eq_data, ctx, reason="not_an_object", klass=MODEL_OUTPUT)
+        return None
+    _coerce_equipment_common_name(eq_data)
+    _repair_presence(eq_data, ctx)
+    for _ in range(_MAX_REPAIR_ROUNDS):
+        try:
+            return EquipmentExtraction.model_validate(eq_data)
+        except ValidationError as e:
+            errors = e.errors()
+        except (
+            Exception
+        ) as e:  # noqa: BLE001 - a defect here is counted, never crashes a chapter
+            _drop_item(
+                eq_data, ctx, reason=type(e).__name__, klass=CODE, message=str(e)
+            )
+            return None
+        if _drop_fatal(eq_data, ctx, errors):
+            return None
+        for x in errors:
+            _repair_field(eq_data, str(x["loc"][0]), ctx, x)
+    _drop_item(
+        eq_data, ctx, reason="repair_exhausted", klass=CODE, message="still invalid"
+    )
+    return None
+
+
+def _validate_and_gate_equipment(
+    eq_data: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
 ) -> Optional["EquipmentExtraction"]:
     """Validate the raw item and apply the drop gates. Returns the EquipmentExtraction to persist,
-    or None when the item is invalid, fails the assertion gate, or is a formation leak.
+    or None when the item is invalid, fails the assertion gate, or is a formation leak. Every drop
+    is a counted ``equipment.item_dropped`` (``ctx``: sub_event, event_id, book).
     """
-    try:
-        _coerce_equipment_common_name(eq_data)
-        eq = EquipmentExtraction.model_validate(eq_data)
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - invalid shape is skipped (logged), never crashes
-        logger.warning("  Skipping invalid equipment data: %s", e)
-        logger.debug("  Data: %s", eq_data)
+    ctx = ctx or {}
+    eq = _validate_item(eq_data, ctx)
+    if eq is None:
         return None
     # ASSERTION GATE: a present-mention needs an assertion_source (reject ambient/stock footage);
     # an ABSENT/SHORTAGE mention is itself an assertion and is kept.
     if _equipment_mention_fails_gate(eq):
-        logger.debug(
-            "  Skipping equipment with no asserted presence: %s", eq.common_name
+        _drop_item(
+            eq_data,
+            ctx,
+            reason="no_assertion_source",
+            klass=MODEL_OUTPUT,
+            field="assertion_source",
+            message="a present mention without assertion_source (ambient/unasserted)",
         )
         return None
     # FORMATION-LEAK GATE: a unit/formation captured as equipment is routed out (loud OBSERV).
     if _equipment_is_formation_leak(eq):
+        _drop_item(
+            eq_data,
+            ctx,
+            reason="formation_leak",
+            klass=MODEL_OUTPUT,
+            field="context",
+            message=f"unit/formation captured as equipment, belongs to groups: "
+            f"{(eq.common_name or '')[:60]}",
+        )
         return None
     return eq
 
@@ -3294,7 +3609,9 @@ def _prepare_equipment_item(
     eq_data = {
         k: v for k, v in eq_data.items() if k not in (_SETTLED_SE, _CONTEXT_NUMS)
     }
-    eq = _validate_and_gate_equipment(eq_data)
+    eq = _validate_and_gate_equipment(
+        eq_data, {"sub_event": str(settled_se or ""), **_ids(event_data)}
+    )
     if eq is None:
         return None
 
@@ -3973,11 +4290,14 @@ def _link_date_to_mention(
     logger.debug("Linked to date %s", mention["DateID"])
 
 
-def _observe_equipment_items_dropped(extracted: int, persisted: int) -> None:
+def _observe_equipment_items_dropped(
+    extracted: int, persisted: int, event_data: Optional[Dict[str, Any]] = None
+) -> None:
     """De-swallow per-item equipment drops (schema-invalid model_validate + no-asserted-presence
     skips). A systematic schema drift that drops every item otherwise reads as a benign 0: count
     the extracted->persisted gap and surface it LOUD when dropped>0. Fail-safe (never raises).
     """
+    by_reason = _take_drop_tally(_ids(event_data)["event_id"])
     dropped = extracted - persisted
     if dropped > 0:
         observe(
@@ -3987,6 +4307,9 @@ def _observe_equipment_items_dropped(extracted: int, persisted: int) -> None:
             dropped=dropped,
             extracted=extracted,
             persisted=persisted,
+            validation_dropped=sum(by_reason.values()),
+            by_reason=",".join(f"{k}={v}" for k, v in sorted(by_reason.items())),
+            **_ids(event_data),
         )
 
 
@@ -4086,7 +4409,34 @@ def extract_equipment_from_event(
     if not event_data:
         return []
 
-    output_root = output_root or output_dir.parent
+    try:
+        return _extract_loaded_event(
+            event_file,
+            event_data,
+            output_dir,
+            output_root or output_dir.parent,
+            grok_client,
+            max_retries,
+            enable_enrichment,
+            processed,
+        )
+    finally:
+        # an event that stopped early (a batch collect pass, a failure) must not leave its drop
+        # counts for the next run of the same event to add to
+        _take_drop_tally(_ids(event_data)["event_id"])
+
+
+def _extract_loaded_event(
+    event_file: Path,
+    event_data: Dict[str, Any],
+    output_dir: Path,
+    output_root: Path,
+    grok_client: GrokClient,
+    max_retries: int,
+    enable_enrichment: bool,
+    processed: Any,
+) -> List[Path]:
+    """The extraction of one loaded event (see ``extract_equipment_from_event``)."""
     indices = _load_event_indices(event_file, output_dir, output_root)
     if indices is None:
         return []
@@ -4129,7 +4479,9 @@ def extract_equipment_from_event(
             _rebuild_index_alerted(output_dir)
     else:
         _finalize_extraction(output_dir, modified_files, event_file, processed)
-    _observe_equipment_items_dropped(len(equipment_list), len(modified_files))
+    _observe_equipment_items_dropped(
+        len(equipment_list), len(modified_files), event_data
+    )
     # yield MUST measure PERSISTED reality, not the pre-drop model list — the XChannel-8 false-OK
     # was produced=len(equipment_list)=7 while only 3 persisted (verdict=ok hid the 7->3 loss).
     observe_extraction("equipment", event_data, len(modified_files))

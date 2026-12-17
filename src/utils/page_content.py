@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import html as _html
 import re
+import unicodedata
 
 from src.utils.hashing import sha256_tagged
 
 CONTENT_SHA_ALGO = "content-v1"
 _TAG_RE = re.compile(r"<[^>]*>")
 _SPACE_RE = re.compile(r"\s+")
+_FP_TAG = "text_fingerprint:v1"
 
 
 def _text_of(cleaned_html: str) -> str:
@@ -62,3 +64,13 @@ def content_sha256(html: str) -> str:
     ) as e:  # noqa: BLE001 - any parse failure: no checksum, the caller retries
         raise PageTooComplex(f"content not parsed: {type(e).__name__}") from e
     return sha256_tagged(_text_of(cleaned).encode("utf-8"))
+
+
+def text_fingerprint(text: str) -> str:
+    """``sha256:<hex>`` of plain/markdown article text (the text sent to Grok): NFKC-normalised
+    and whitespace-collapsed, tagged ``text_fingerprint:v1``, so a spacing or line-break difference
+    on a re-fetch is the same fingerprint and an edited article is not. Not HTML: no markup is
+    stripped. For a cache key, where the text is already in hand (``content_sha256`` takes HTML).
+    """
+    flat = _SPACE_RE.sub(" ", unicodedata.normalize("NFKC", text or "")).strip()
+    return sha256_tagged(f"{_FP_TAG}\n{flat}")

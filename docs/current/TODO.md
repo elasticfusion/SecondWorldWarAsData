@@ -226,6 +226,29 @@ points here.
   > Yes.
   >
 
+## Work item: Grok cache keys that ignore the prompt and the inputs (code-ext-a #1 follow-up)
+
+Equipment now builds its stable keys with `src/utils/cache_identity.content_cache_key` (model of the
+cache kind, prompt-template fingerprint, inputs fingerprint). These keys have the same flaw (an edited
+prompt template or changed text is served the old answer, and the RequestID cannot catch it); move
+each to the helper, one PR each:
+
+- `src/extraction/casualties.py` (~433) `casualties:v1`: chunk text is folded in, the template and the
+  `casualties` kind's model are not.
+- `src/extraction/supplemental.py` (~1098) `supplemental:v1`: volatile prompt excluded by design; add the
+  template fingerprint.
+- `src/extraction/equipment_disambiguation.py` `_grok_cache_key` (`equipment_disambiguation:v2`): no template.
+- `src/extraction/equipment.py` `_enrichment_cache_key`: DONE (owner 2026-12-16, "Yes"): the key includes
+  `page_content.text_fingerprint` of the fetched article text (whitespace/chrome-insensitive), so an article
+  edited upstream under the same URL gets a fresh answer. Batch: the retrieve pass re-fetches the article, which
+  may differ, so the collect pass pins the fingerprint with the queued request (`equipment_enrichment_pin`
+  cache kind) and the retrieve pass reuses it; the pin is dropped once answered. Supersedes the earlier
+  decision to leave the article text out of the key. ONE-TIME COST: every existing `equipment_enrichment`
+  cache entry is keyed without the fingerprint, so each record is asked once more (about the 53 entries of the
+  cost table below, plus any later ones); the pin is book-scoped and expires after 48 h.
+- `src/enrichment/fetch_review.py` (~718): content-hash key, no template or model.
+
+
 ---
 
 ## Work item: Entity links through shared sub-events (owner 2026-12-06, PHASE3_DECISIONS D38)

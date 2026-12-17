@@ -601,6 +601,7 @@ class GrokClient:
             "supplemental",
             "supplemental_search",
             "supplemental_advanced",
+            "equipment_enrichment_pin",
         }
 
         # Rate limiter — shared across all threads. Under multi-doc concurrency

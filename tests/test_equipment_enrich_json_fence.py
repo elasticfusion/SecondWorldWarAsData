@@ -13,6 +13,9 @@ class _FencedGrok:
         # extract_json returns a parsed dict (fence already stripped by the client)
         return {"specifications": {"weight_kg": 30300}, "type": "medium_tank"}
 
+    def _get_cache(self, kind):
+        return self.__dict__.setdefault("_caches", {}).setdefault(kind, {})
+
     def chat_completion(self, *a, **k):  # must NOT be used now
         raise AssertionError("enrichment must use extract_json, not chat_completion")
 
