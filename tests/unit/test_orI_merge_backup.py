@@ -121,9 +121,13 @@ def test_generic_rebase_without_ids_uses_the_shared_alert(tmp_path, alerts):
     err, warn = alerts
     d = tmp_path / "places"
     d.mkdir()
-    with patch.object(m, "update_event_refs") as repoint:
-        m._rebase_refs_for_merge(d, "", B, "PlaceID")
-        m._rebase_refs_for_merge(d, A, "", "PlaceID")
+    batch = m.MergeBatch(tmp_path)
+    for old, new in (("", B), (A, "")):
+        batch.queue(
+            m._Retire(d / "x.json", "places", "w.json", old, new, "PlaceID", {}, True)
+        )
+    with patch.object(m, "rebase_corpus") as repoint:
+        batch.retire_all()
     repoint.assert_not_called()
     assert warn.call_count == 1 and err.call_count == 1
 

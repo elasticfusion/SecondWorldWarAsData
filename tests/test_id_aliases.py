@@ -151,7 +151,6 @@ def test_a_real_dedup_merge_stores_the_pointer_then_deletes(tmp_path):
     with (
         mock.patch.object(M, "_write_entity_guarded", return_value=True),
         mock.patch.object(M, "_backup_before_delete", return_value=True),
-        mock.patch.object(M, "_rebase_refs_for_merge"),
     ):
         M.merge_generic(d, people, 0, id_field="PlaceID")
     assert not (d / "b.json").exists()

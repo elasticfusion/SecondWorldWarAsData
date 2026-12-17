@@ -111,9 +111,9 @@ def test_merge_equipment_writes_the_survivor_first_then_points_and_deletes(
     tmp_path, monkeypatch
 ):
     from scripts import merge_equipment as me
-    import src.dedup.merge as M
+    import src.dedup.ref_rebase as R
 
-    monkeypatch.setattr(M, "update_event_refs", lambda *a: 0)
+    monkeypatch.setattr(R, "repoint_ids", lambda *a: R.RebaseResult())
     d, items = _equipment(tmp_path)
     me._do_merge(d, items, 0)
     assert sorted(p.name for p in d.glob("e*.json")) == ["e1.json"]
@@ -124,9 +124,9 @@ def test_merge_equipment_keeps_files_whose_pointer_failed(
     tmp_path, monkeypatch, no_pointers
 ):
     from scripts import merge_equipment as me
-    import src.dedup.merge as M
+    import src.dedup.ref_rebase as R
 
-    monkeypatch.setattr(M, "update_event_refs", lambda *a: 0)
+    monkeypatch.setattr(R, "repoint_ids", lambda *a: R.RebaseResult())
     d, items = _equipment(tmp_path)
     me._do_merge(d, items, 0)
     assert sorted(p.name for p in d.glob("e*.json")) == [
@@ -185,3 +185,16 @@ def test_a_valid_id_is_never_deleted_without_a_valid_survivor():
 
     assert M.store_merge_pointer("dates", B, "") is False
     assert M.store_merge_pointer("dates", B, "not-a-ulid") is False
+
+
+def test_merge_equipment_refuses_a_repeated_primary_and_deletes_nothing(tmp_path):
+    from scripts import merge_equipment as me
+
+    d, items = _equipment(tmp_path)
+    group = [items[0], items[1], items[0]]  # the primary named again as a secondary
+    assert me._do_merge(d, group, 0) is False
+    assert sorted(p.name for p in d.glob("e*.json")) == [
+        "e1.json",
+        "e2.json",
+        "e3.json",
+    ]

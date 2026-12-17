@@ -189,7 +189,6 @@ def test_dedup_auto_merge_unions_by_the_rule(tmp_path):
             "_write_entity_guarded",
             side_effect=lambda f, data: f.write_text(json.dumps(data)) or True,
         ),
-        mock.patch.object(M, "_rebase_refs_for_merge"),
         mock.patch.object(M, "_backup_before_delete", return_value=True),
         mock.patch.object(M, "_notify_deletion"),
     ):

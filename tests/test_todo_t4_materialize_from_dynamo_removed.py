@@ -41,7 +41,10 @@ def test_download_inputs_and_dedup_download_are_unconditional_s3(monkeypatch):
     assert calls == ["p3"]  # no condition in front of the S3 download
 
 
-def test_dedup_download_reads_the_entity_prefixes_from_s3(monkeypatch):
+def test_dedup_download_reads_the_entity_prefixes_from_s3(monkeypatch, tmp_path):
+    from src.dedup.ref_rebase import ENTITY_SCAN_DIRS
+
+    monkeypatch.setattr(ep, "WORKDIR", tmp_path)
     prefixes, files = [], []
     monkeypatch.setattr(ep, "_s3_client", lambda: object())
     monkeypatch.setattr(
@@ -50,14 +53,12 @@ def test_dedup_download_reads_the_entity_prefixes_from_s3(monkeypatch):
     monkeypatch.setattr(
         ep,
         "_download_s3_prefix_skip_existing",
-        lambda s3, prefix: prefixes.append(prefix) or (0, 0),
+        lambda s3, prefix, **k: prefixes.append(prefix) or (0, 0),
     )
     ep._download_dedup_data()
-    assert prefixes == [
-        "output/people/",
-        "output/people_groups/",
-        "output/places/",
-        "output/equipment/",
-        "output/content/",
-    ]
+    # the entity dirs dedup compares, then every directory the merge repoint scans (so "refs
+    # repointed, then delete" holds), then the event files
+    expected = ["people", "people_groups", "places", "equipment"]
+    expected += [d for d in ENTITY_SCAN_DIRS if d not in expected]
+    assert prefixes == [f"output/{d}/" for d in expected] + ["output/content/"]
     assert "output/people/index.json" in files

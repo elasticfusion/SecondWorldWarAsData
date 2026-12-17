@@ -6,7 +6,7 @@ import logging
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
 
 # run directly (python3 scripts/<name>.py): the repo root must be importable for src.*
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -158,17 +158,25 @@ def merge_duplicate_group(equipment_dir: Path, group: Dict):
         return None
 
     primary = items[primary_idx]
-    _do_merge(equipment_dir, items, primary_idx)
+    if not _do_merge(equipment_dir, items, primary_idx):
+        print(
+            "✗ Not merged: the group names a file twice or a member has no plain file name"
+        )
+        return None
     print(f"✓ Merged {len(items) - 1} duplicate(s) into {primary['name']}")
     return True
 
 
-def _do_merge(equipment_dir: Path, items: List[Dict], primary_idx: int):
-    """Merge secondary items into primary."""
-    from src.dedup.merge import (
-        index_updated,
-    )  # single source of truth (was a script-local clone): locked, read back, alerted
+def _do_merge(equipment_dir: Path, items: List[Dict], primary_idx: int) -> bool:
+    """Merge secondary items into primary. False (alerted, nothing touched) when a member has no
+    plain file name or two members name one file (``merge._safe_members``: a repeated primary
+    would be merged into itself and then deleted)."""
+    from src.dedup.merge import _safe_members
 
+    safe = _safe_members(items, primary_idx, "equipment")
+    if safe is None:
+        return False
+    items = safe
     primary = items[primary_idx]
     primary_data = load_equipment(equipment_dir, primary["filename"])
     primary_id = primary_data.get("EquipmentID")
@@ -177,11 +185,7 @@ def _do_merge(equipment_dir: Path, items: List[Dict], primary_idx: int):
     # References to a merged-away record must resolve to the survivor. Rewrite old
     # EquipmentID -> survivor across event + entity files (shared helper used by
     # people/groups), so no reference dangles after the loser file is deleted.
-    from src.dedup.merge import update_event_refs
-
     output_root = equipment_dir.parent
-
-    from src.dedup.merge import store_merge_pointer
 
     absorbed = []
     for i, item in enumerate(items):
@@ -196,18 +200,49 @@ def _do_merge(equipment_dir: Path, items: List[Dict], primary_idx: int):
     with open(equipment_dir / primary["filename"], "w", encoding="utf-8") as f:
         json.dump(primary_data, f, indent=2, ensure_ascii=False)
 
+    stored = _store_pointers(absorbed, primary_id)
+    _retire_absorbed(equipment_dir, output_root, primary, primary_id, stored)
+    return True
+
+
+def _store_pointers(absorbed: List, primary_id: Any) -> List:
+    """The absorbed records whose merge pointer was stored (the others are kept: a kept file keeps
+    its own id, references to it are not repointed, so a re-run can still store its pointer).
+    """
+    from src.dedup.merge import store_merge_pointer
+
+    stored = []
     for item, secondary_id in absorbed:
-        # the pointer first: a kept file keeps its own id (references to it are not repointed),
-        # so a re-run can still store its pointer
-        if not store_merge_pointer(
+        if store_merge_pointer(
             "equipment", str(secondary_id or ""), str(primary_id or "")
         ):
+            stored.append((item, secondary_id))
+        else:
             print(
                 f"    KEPT: {item['filename']} - its pointer was not stored (see id_aliases); re-run"
             )
-            continue
-        if secondary_id and primary_id and secondary_id != primary_id:
-            update_event_refs(output_root, secondary_id, primary_id, "equipment")
+    return stored
+
+
+def _retire_absorbed(
+    equipment_dir: Path, output_root: Path, primary: Dict, primary_id: Any, stored: List
+) -> None:
+    """Repoint every merged-away id in ONE scan, then index and delete each absorbed file."""
+    from src.dedup.merge import index_updated
+    from src.dedup.ref_rebase import repoint_ids
+
+    moved = repoint_ids(
+        output_root,
+        "equipment",
+        {str(s): str(primary_id or "") for _, s in stored if s and primary_id},
+    )
+    if moved.incomplete:
+        print(
+            f"    KEPT: {len(stored)} merged-away file(s) - refs could not all be repointed "
+            "(see dedup.rebase_incomplete); re-run"
+        )
+        return
+    for item, _secondary_id in stored:
         if not index_updated(
             equipment_dir / "index.json", item.get("name"), primary["filename"]
         ):  # alerted (dedup.index_update_failed): the merged-away file is kept

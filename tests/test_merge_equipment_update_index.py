@@ -31,7 +31,8 @@ def test_canonical_update_index_still_works(tmp_path):
     import json
     from src.dedup.merge import update_index
 
-    idx = tmp_path / "index.json"
+    (tmp_path / "places").mkdir()
+    idx = tmp_path / "places" / "index.json"  # places key on the lower-cased name
     idx.write_text(json.dumps({"old name": "a.json"}), encoding="utf-8")
     update_index(idx, "Old Name", "b.json")
     data = json.loads(idx.read_text(encoding="utf-8"))

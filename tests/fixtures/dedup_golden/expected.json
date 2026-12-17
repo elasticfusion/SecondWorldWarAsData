@@ -4,6 +4,7 @@
       "Real Person": "real_person.json"
     },
     "result": {
+      "added": 0,
       "cleaned": 1,
       "original": 2,
       "removed_missing": 1,

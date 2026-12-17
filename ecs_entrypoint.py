@@ -3766,10 +3766,11 @@ def _download_s3_prefix(s3, prefix: str) -> int:
 
 
 def _download_s3_prefix_skip_existing(
-    s3, prefix: str, exclude_prefixes: "tuple[str, ...]" = ()
+    s3, prefix: str, exclude_prefixes: "tuple[str, ...]" = (), only_suffix: str = ""
 ) -> tuple:
-    """Download files under an S3 prefix, skipping those already local and keys under any of
-    ``exclude_prefixes`` (counted as skipped).
+    """Download files under an S3 prefix, skipping those already local, keys under any of
+    ``exclude_prefixes`` and (when ``only_suffix`` is given) keys not ending with it (all counted
+    as skipped).
 
     Returns (downloaded, skipped) counts.
     """
@@ -3779,7 +3780,9 @@ def _download_s3_prefix_skip_existing(
         Bucket=BUCKET, Prefix=prefix
     ):
         for obj in page.get("Contents", []):
-            if obj["Key"].startswith(exclude_prefixes):
+            if obj["Key"].startswith(exclude_prefixes) or not obj["Key"].endswith(
+                only_suffix
+            ):
                 skipped += 1
                 continue
             local = WORKDIR / obj["Key"]
@@ -5626,9 +5629,11 @@ def _run_dedup_detection() -> None:
 
     set_deletion_callback(track_deletion)
     _reclassify_military_units()
-    _cleanup_entity_indexes()
     _migrate_exclusions_to_dynamo()
     _download_dedup_data()
+    # AFTER the download: the cleanup works on the corpus indexes, not this task's local copies
+    # (which the download then overwrote); it keeps the aliases the merges created
+    _cleanup_entity_indexes()
     _reconcile_bibliography_full_corpus()
     try:
         _execute_dedup_scripts()
@@ -5685,19 +5690,14 @@ def _reclassify_military_units() -> None:
 
 
 def _cleanup_entity_indexes() -> None:
-    """Clean stale index entries before dedup."""
+    """Remove the dead entries (target file gone, or its record no longer lists the name) from the
+    corpus entity indexes before dedup. The cleaned indexes are written in place (locked, atomic)
+    and reach S3 with the dedup phase's sync like the merges. An entity whose index is unreadable
+    is alerted and skipped by the cleanup itself; the others go on."""
     try:
-        from src.dedup.cleanup_indexes import cleanup_index
+        from src.dedup.cleanup_indexes import clean_entity_indexes
 
-        for entity, name_field in [
-            ("people", "name"),
-            ("people_groups", "group_name"),
-            ("places", "current_name"),
-            ("equipment", "common_name"),
-        ]:
-            entity_dir = WORKDIR / "output" / entity
-            if entity_dir.exists():
-                cleanup_index(entity_dir, name_field, dry_run=False)
+        clean_entity_indexes(WORKDIR / "output", dry_run=False)
     except Exception as e:  # noqa: BLE001 - never blocks dedup, but must be loud
         logger.exception("Index cleanup failed")
         observe_error(
@@ -5739,27 +5739,30 @@ def _migrate_exclusions_to_dynamo() -> None:
         logger.warning("Exclusion migration failed: %s", e)
 
 
+_DEDUP_COMPARE_DIRS = ("people", "people_groups", "places", "equipment")
+
+
 def _download_dedup_data() -> None:
-    """Download entity files needed for cross-book dedup comparison."""
+    """Download what dedup needs: the entity dirs it compares, every directory the merge repoint
+    scans (``ref_rebase.ENTITY_SCAN_DIRS``: a merged-away id in any of them must be repointed
+    before the record is deleted) and the event files. Every scanned directory exists locally
+    afterwards, even when its S3 prefix is empty, so an absent one means a failed download.
+    """
+    from src.dedup.ref_rebase import ENTITY_SCAN_DIRS
+
     s3 = _s3_client()
-    dedup_files = [
-        "output/people/index.json",
-        "output/people_groups/index.json",
-        "output/places/index.json",
-        "output/equipment/index.json",
-    ]
-    for key in dedup_files:
-        _download_s3_file(s3, key, optional=True)
-    for prefix in [
-        "output/people/",
-        "output/people_groups/",
-        "output/places/",
-        "output/equipment/",
-    ]:
-        _download_s3_prefix_skip_existing(s3, prefix)
+    for entity in _DEDUP_COMPARE_DIRS:
+        _download_s3_file(s3, f"output/{entity}/index.json", optional=True)
+    scanned = tuple(dict.fromkeys((*_DEDUP_COMPARE_DIRS, *ENTITY_SCAN_DIRS)))
+    for entity in scanned:
+        # JSON records only: the maps / images dirs also hold binaries the repoint never reads,
+        # and every S3 GET is billed
+        _download_s3_prefix_skip_existing(s3, f"output/{entity}/", only_suffix=".json")
+        (WORKDIR / "output" / entity).mkdir(parents=True, exist_ok=True)
     d, s = _download_s3_prefix_skip_existing(s3, "output/content/")
     logger.info(
-        "Dedup: downloaded entity + event files (%d event files, %d skipped)",
+        "Dedup: downloaded %d entity dirs + event files (%d event files, %d skipped)",
+        len(scanned),
         d,
         s,
     )
@@ -6130,6 +6133,26 @@ def _auto_merge_exact_duplicates() -> None:
         logger.info("Auto-merged %d exact duplicate entities", total)
 
 
+def _merge_report_groups(entity_dir: Path, groups: list, id_field: str) -> tuple:
+    """(the groups that stay in the report, merges done) for one entity type's report groups.
+    ONE ``MergeBatch`` serves the whole pass: every merged-away id is repointed in a single scan
+    of the corpus (not one scan per merge) and the losers are deleted after it."""
+    from src.dedup.merge import MergeBatch
+
+    # every scanned directory was downloaded: an absent one keeps the losers (ref_rebase)
+    batch = MergeBatch(entity_dir.parent, require_scan_dirs=True)
+    # (group, keep in the report, what was queued in the batch or None, merges counted)
+    outcomes: list = []
+    merged = 0
+    for group in groups:
+        queued: dict = {}
+        got, keep = _auto_merge_group(entity_dir, group, id_field, batch, queued)
+        merged += got
+        outcomes.append((group, keep, queued or None, got))
+    merged += _settle_auto_merges(entity_dir, batch, outcomes)
+    return [group for group, keep, _, _ in outcomes if keep], merged
+
+
 def _auto_merge_entity_type(entity_dir: Path, id_field: str) -> int:
     """Auto-merge exact duplicates for one entity type (src/dedup/exact_match: exact names, an exact
     alias, a full-name transliteration with no conflicting fact; owner 2026-11-25, D3). Every other
@@ -6166,14 +6189,7 @@ def _auto_merge_entity_type(entity_dir: Path, id_field: str) -> int:
             break
     if groups is None:
         return 0
-    remaining = []
-    merged = 0
-
-    for group in groups:
-        got, keep = _auto_merge_group(entity_dir, group, id_field)
-        merged += got
-        if keep:
-            remaining.append(group)  # left for the Dedup Review UI
+    remaining, merged = _merge_report_groups(entity_dir, groups, id_field)
 
     report[groups_key] = remaining
     # Keep the INT summary count in lock-step with the pruned list. The dedup GATE
@@ -6189,40 +6205,98 @@ def _auto_merge_entity_type(entity_dir: Path, id_field: str) -> int:
     return merged
 
 
-def _auto_merge_group(entity_dir: Path, group: dict, id_field: str) -> tuple:
+def _settle_auto_merges(entity_dir: Path, batch: Any, outcomes: list) -> int:
+    """Flush the pass's merge batch (one corpus scan, then the losers are deleted, then the photo
+    records move) and settle every group that was merged into it: a group whose losers are still
+    on disk (the scan was incomplete, a delete failed: each said) stays in the report, cut to the
+    records on disk. Mutates ``outcomes``; returns the correction to the merge count (what really
+    completed minus what was counted when the merges were queued)."""
+    from src.dedup.merge import apply_photo_moves
+
+    try:
+        batch.retire_all()
+        apply_photo_moves(batch.photo_moves)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - the losers stay, the next dedup run finishes the merges
+        observe_error(
+            "dedup",
+            "auto_merge_flush_failed",
+            entity=entity_dir.name,
+            error=type(e).__name__,
+            note="the repoint of the merged-away records' refs failed, so those records were "
+            "kept and their groups stay in the report; the next dedup run finishes the merges. "
+            "See the traceback logged with this line",
+        )
+        logger.error(
+            "auto-merge flush traceback entity=%s", entity_dir.name, exc_info=True
+        )
+    correction = 0
+    for i, (group, keep, queued, counted) in enumerate(outcomes):
+        if queued is None:
+            continue
+        got, still = _prune_group(entity_dir, group, queued["members"])
+        correction += got - counted
+        if got and not still:
+            _say_auto_merged(entity_dir.name, queued["rule"], got)
+        outcomes[i] = (group, keep or still, None, got)
+    return correction
+
+
+def _merge_present_group(
+    entity_dir: Path,
+    group: dict,
+    members: list,
+    id_field: str,
+    batch: Any,
+    queued: Optional[dict],
+) -> tuple:
+    """``_auto_merge_group`` for a group of two or more members still on disk."""
+    from src.dedup.exact_match import auto_merge_rule
+    from src.dedup.merge import merge_generic
+
+    entity = entity_dir.name
+    records = _auto_merge_records(entity_dir, members)
+    if records is None:
+        return 0, True
+    rule, why = auto_merge_rule(records, entity)
+    if rule is None:
+        _say_left_for_review(entity, len(members), why)
+        return 0, True
+    deferred = queued is not None and batch is not None
+    if queued is not None and deferred:
+        # settled after the flush (its losers are not deleted before it)
+        queued.update(members=members, rule=rule)
+    if merge_generic(entity_dir, members, 0, id_field, batch=batch) is None:
+        return _prune_group(entity_dir, group, members)  # said by the merge
+    if not deferred:
+        _say_auto_merged(entity, rule, len(members) - 1)
+    return len(members) - 1, False
+
+
+def _auto_merge_group(
+    entity_dir: Path,
+    group: dict,
+    id_field: str,
+    batch: Any = None,
+    queued: Optional[dict] = None,
+) -> tuple:
     """(merged away, keep in the report) for one duplicate-report group: merged when
     src/dedup/exact_match allows it without a person, else kept for the Dedup Review UI. Members
     already merged away are dropped first; every record is brought to the current schema (a record
     that cannot be used keeps the group); after a partial merge or an error the group keeps only
     the records still on disk; an error merging one group never stops the others (D2-7).
-    """
-    from src.dedup.exact_match import auto_merge_rule
-    from src.dedup.merge import merge_generic
 
+    With a ``batch`` (``merge.MergeBatch``) the merged-away records are only QUEUED: their members
+    and rule are put in ``queued`` and the caller settles the group after the batch is flushed.
+    """
     entity = entity_dir.name
     members: list = []
     try:
         members = _present_members(entity_dir, group)
         if len(members) < 2:
             return 0, False  # nothing left to review: the others were merged away
-        records = _auto_merge_records(entity_dir, members)
-        if records is None:
-            return 0, True
-        rule, why = auto_merge_rule(records, entity)
-        if rule is None:
-            _say_left_for_review(entity, len(members), why)
-            return 0, True
-        if merge_generic(entity_dir, members, 0, id_field) is None:
-            return _prune_group(entity_dir, group, members)  # said by the merge
-        observe(
-            "dedup",
-            "auto_merged",
-            status="ok",
-            entity=entity,
-            rule=rule,
-            merged=(len(members) - 1),
-        )
-        return len(members) - 1, False
+        return _merge_present_group(entity_dir, group, members, id_field, batch, queued)
     except Exception as e:  # noqa: BLE001 - one group must never stop the dedup step
         observe_error(
             "dedup",
@@ -6235,6 +6309,12 @@ def _auto_merge_group(entity_dir: Path, group: dict, id_field: str) -> tuple:
         )
         logger.error("auto-merge group traceback entity=%s", entity, exc_info=True)
         return _prune_group(entity_dir, group, members) if members else (0, True)
+
+
+def _say_auto_merged(entity: str, rule: str, merged: int) -> None:
+    observe(
+        "dedup", "auto_merged", status="ok", entity=entity, rule=rule, merged=merged
+    )
 
 
 def _say_left_for_review(entity: str, files: int, why: str) -> None:

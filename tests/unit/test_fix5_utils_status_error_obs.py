@@ -210,7 +210,7 @@ def test_rebase_repoints_under_lock_and_leaves_untouched_files_lockless(tmp_path
     f = _event_file(tmp_path, [ULID_C, ULID_C])
     assert _rebase_event_file(f, ULID_C, ULID_A, "people") == 2
     refs = json.loads(f.read_text())["Event"]["Sub-events"][0]["people"]
-    assert refs == [ULID_A, ULID_A]
+    assert refs == [ULID_A]  # both were the merged-away id: the survivor is listed once
     other = tmp_path / "o-event.json"
     other.write_text(f.read_text())
     before = {p.name for p in tmp_path.iterdir()}

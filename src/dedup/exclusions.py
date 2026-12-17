@@ -14,7 +14,7 @@ Local JSON schema (backwards compatible):
 import json
 import logging
 from pathlib import Path
-from typing import Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from src.utils.observe import observe_error
 
@@ -65,6 +65,11 @@ def _make_name_pair_key(entity_type: str, name1: str, name2: str) -> str:
     return f"name_exclusion#{entity_type}#{a}#{b}"
 
 
+def _clean_provenance(provenance: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The provenance fields worth storing (no None: DynamoDB and the local file hold facts only)."""
+    return {k: v for k, v in (provenance or {}).items() if v not in (None, "")}
+
+
 class ExclusionStore:
     """Read/write dedup exclusions from DynamoDB or local JSON."""
 
@@ -86,12 +91,16 @@ class ExclusionStore:
             return self._load_local()
         return set()
 
-    def add(self, file1: str, file2: str) -> None:
-        """Add an exclusion pair."""
+    def add(
+        self, file1: str, file2: str, provenance: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Add an exclusion pair. ``provenance``: who decided it and how (a machine verdict names
+        its model and request id); stored with the pair, never read back as part of the pair.
+        """
         if self._table:
-            self._add_dynamo(file1, file2)
+            self._add_dynamo(file1, file2, provenance)
         elif self.entity_dir:
-            self._add_local(file1, file2)
+            self._add_local(file1, file2, provenance)
 
     def add_group(self, filenames: list[str]) -> None:
         """Add all pairwise exclusions for a group of filenames."""
@@ -110,36 +119,53 @@ class ExclusionStore:
             except Exception as e:
                 logger.warning("Failed to write name exclusion: %s", e)
         elif self.entity_dir:
-            # Store in local file
-            path = self.entity_dir / ".name_exclusions.json"
-            existing = set()
-            if path.exists():
-                try:
-                    existing = set(
-                        tuple(p) for p in json.loads(path.read_text(encoding="utf-8"))
-                    )
-                except Exception as e:  # noqa: BLE001 - loud + guard below
-                    # #34: a read failure here previously reset `existing` to {} and then
-                    # overwrote the curated file with ONLY the new pair — silently destroying
-                    # every prior human-curated name-exclusion. Make the loss loud and NEVER
-                    # overwrite after a read failure (bail out, leaving the file intact).
-                    observe_error(
-                        "dedup",
-                        "exclusions_reset",
-                        reason=type(e).__name__,
-                        source="local_name",
-                        entity_type=self.entity_type,
-                        path=str(path),
-                        note="read failed — refusing to overwrite curated name-exclusions",
-                    )
-                    return
-            pair = tuple(
-                sorted(
-                    [_normalize_exclusion_name(name1), _normalize_exclusion_name(name2)]
-                )
-            )
-            existing.add(pair)
-            path.write_text(json.dumps([list(p) for p in existing]), encoding="utf-8")
+            self._add_name_local(name1, name2)
+
+    def _add_name_local(self, name1: str, name2: str) -> None:
+        """Add a name pair to the local file under its lock, crash-atomically (a concurrent adder's
+        pair is kept; a crash never leaves a half-written curated file)."""
+        from src.utils.file_lock import _atomic_write_json, _exclusive
+
+        if not self.entity_dir:
+            return
+        path = self.entity_dir / ".name_exclusions.json"
+        pair = sorted(
+            [_normalize_exclusion_name(name1), _normalize_exclusion_name(name2)]
+        )
+        with _exclusive(path):
+            existing = self._read_name_file_for_write(path)
+            if existing is None:
+                return
+            if pair not in [sorted(p) for p in existing]:
+                existing.append(pair)
+            _atomic_write_json(path, existing)
+
+    def _read_name_file_for_write(self, path: Path) -> Optional[list]:
+        """The curated name-exclusion list (empty when the file is absent), or None (alerted)
+        when it cannot be read or is valid JSON that is not a list: it is then never overwritten.
+        """
+        if not path.exists():
+            return []
+        existing: Any = None
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            reason = "" if isinstance(existing, list) else "NotAList"
+        except Exception as e:  # noqa: BLE001 - loud + guard below
+            reason = type(e).__name__
+        if not reason:
+            return list(existing)
+        # #34: never overwrite the curated file after a read failure or a wrong shape
+        observe_error(
+            "dedup",
+            "exclusions_reset",
+            reason=reason,
+            source="local_name",
+            entity_type=self.entity_type,
+            path=str(path),
+            note="the curated name-exclusions file could not be read as a list, so it was NOT "
+            "overwritten and the pair was not added: repair or restore the file",
+        )
+        return None
 
     def add_group_by_name(self, names: list[str]) -> None:
         """Add all pairwise name-based exclusions for a group."""
@@ -254,11 +280,14 @@ class ExclusionStore:
         )
         return pairs
 
-    def _add_dynamo(self, file1: str, file2: str) -> None:
+    def _add_dynamo(
+        self, file1: str, file2: str, provenance: Optional[Dict[str, Any]] = None
+    ) -> None:
         key = _make_pair_key(self.entity_type, file1, file2)
         try:
             self._table.put_item(
                 Item={
+                    **_clean_provenance(provenance),
                     "cache_key": key,
                     "entity_type": self.entity_type,
                     "file1": min(file1, file2),
@@ -303,37 +332,44 @@ class ExclusionStore:
                 f"failed to load {self.entity_type} exclusions from {path}: {e}"
             ) from e
 
-    def _add_local(self, file1: str, file2: str) -> None:
+    def _add_local(
+        self, file1: str, file2: str, provenance: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Add a pair to the local file under its lock, crash-atomically (read, append and write
+        happen inside the lock: a concurrent adder's pair is never lost, a crash never leaves a
+        half-written curated file)."""
+        from src.utils.file_lock import _atomic_write_json, _exclusive
+
         path = self._local_path()
         if not path:
             return
-        if path.exists():
-            # File is present: a read failure here means the curated set is CORRUPT/unreadable,
-            # not absent. #34: previously this reset `data` to an empty set and then overwrote
-            # the file, silently destroying every prior curated pair. Make the loss loud and
-            # NEVER overwrite after a read failure (bail out, leaving the curated file intact).
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError) as e:
-                observe_error(
-                    "dedup",
-                    "exclusions_reset",
-                    reason=type(e).__name__,
-                    source="local",
-                    entity_type=self.entity_type,
-                    path=str(path),
-                    note="read failed — refusing to overwrite curated exclusions",
-                )
-                return
-        else:
-            # Legitimately absent store — safe to create fresh.
-            data = {"exclusions": []}
-        data["exclusions"].append(
-            {"person1": min(file1, file2), "person2": max(file1, file2)}
-        )
-        path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        with _exclusive(path):
+            if path.exists():
+                # #34: a read failure means the curated set is CORRUPT/unreadable, not absent:
+                # NEVER overwrite it (loud, the file stays intact).
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError) as e:
+                    observe_error(
+                        "dedup",
+                        "exclusions_reset",
+                        reason=type(e).__name__,
+                        source="local",
+                        entity_type=self.entity_type,
+                        path=str(path),
+                        note="read failed — refusing to overwrite curated exclusions",
+                    )
+                    return
+            else:
+                data = {"exclusions": []}  # legitimately absent store: create fresh
+            data["exclusions"].append(
+                {
+                    **_clean_provenance(provenance),
+                    "person1": min(file1, file2),
+                    "person2": max(file1, file2),
+                }
+            )
+            _atomic_write_json(path, data)
 
 
 def get_exclusion_store(

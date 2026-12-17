@@ -139,7 +139,8 @@ def test_restore_rejects_max_below_one():
 
 
 def test_update_index_merges_under_the_lock_and_reads_back(tmp_path):
-    idx = tmp_path / "index.json"
+    (tmp_path / "places").mkdir()
+    idx = tmp_path / "places" / "index.json"  # places key on the lower-cased name
     idx.write_text(json.dumps({"a": "a.json"}))
     M.update_index(idx, "  Old Name ", "w.json")
     assert json.loads(idx.read_text()) == {"a": "a.json", "old name": "w.json"}

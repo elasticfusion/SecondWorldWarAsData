@@ -32,7 +32,7 @@ Utility scripts for pipeline operations, data management, and maintenance.
 | `find_duplicate_groups.py` | CLI wrapper for `src/dedup/find_duplicate_groups.py` |
 | `find_duplicate_equipment.py` | CLI wrapper for `src/dedup/find_duplicate_equipment.py` |
 | `find_related_groups.py` | CLI wrapper for `src/dedup/find_related_groups.py` |
-| `cleanup_indexes.py` | CLI wrapper for `src/dedup/cleanup_indexes.py` |
+| `cleanup_indexes.py` | CLI wrapper for `src/dedup/cleanup_indexes.py` (report only; writes with `--apply`) |
 | `reclassify_military_units.py` | CLI wrapper for `src/dedup/reclassify_military_units.py` |
 | `complete_metadata_with_grok.py` | Fill incomplete chapter metadata; imported by `phase2_extract` |
 | `validate_phase2.py` | Phase-2 output validator; imported by `phase2_extract` |

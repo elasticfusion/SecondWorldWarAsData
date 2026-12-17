@@ -31,9 +31,12 @@ def _person(i, name, **extra):
 def people(tmp_path, monkeypatch):
     d = tmp_path / "output" / "people"
     d.mkdir(parents=True)
+    from src.dedup.ref_rebase import ENTITY_SCAN_DIRS
+
+    for sub in ENTITY_SCAN_DIRS:  # the ECS task downloads every scanned directory
+        (d.parent / sub).mkdir(exist_ok=True)
     monkeypatch.setattr(M, "store_merge_pointer", lambda *a: True)
     monkeypatch.setattr(M, "_backup_before_delete", lambda f: True)
-    monkeypatch.setattr(M, "_rebase_refs_for_merge", lambda *a: None)
     monkeypatch.setattr(
         M,
         "_write_entity_guarded",
@@ -188,7 +191,7 @@ def test_two_records_linked_only_through_a_third_stay_for_review():
 
 
 def test_a_partial_merge_keeps_only_the_members_still_on_disk(people, monkeypatch):
-    def partial(entity_dir, members, primary, id_field):
+    def partial(entity_dir, members, primary, id_field, batch=None):
         (entity_dir / "p2.json").unlink()  # p2 merged, p3 not
         return None
 
@@ -299,7 +302,7 @@ def test_a_member_already_merged_away_is_dropped_and_the_rest_merge(people):
 def test_an_error_after_a_partial_merge_keeps_only_the_members_on_disk(
     people, monkeypatch, caplog
 ):
-    def half_then_boom(entity_dir, members, primary, id_field):
+    def half_then_boom(entity_dir, members, primary, id_field, batch=None):
         (entity_dir / "p2.json").unlink()
         raise RuntimeError("x")
 

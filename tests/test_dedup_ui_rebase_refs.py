@@ -142,3 +142,130 @@ def test_ui_people_merge_rebases_people_array():
     ev = st.read_json("output/content/book1/ch01-event.json")
     assert ev["Event"]["Sub-events"][0]["people"] == [PRIM]
     assert "output/people/b.json" not in st.data
+
+
+def test_ui_generic_merge_carries_the_other_fields_and_says_conflicts(caplog):
+    """M-D: the Review UI merge uses field_union (as the ECS dedup does), not mentions only."""
+    st = FakeStorage()
+    st.write_json(
+        "output/places/p1.json",
+        {
+            "PlaceID": PRIM,
+            "current_name": "P1",
+            "event_mentions": [],
+            "aliases": [],
+            "sameAs": ["https://www.wikidata.org/wiki/Q1"],
+            "country": "France",
+        },
+    )
+    st.write_json(
+        "output/places/p2.json",
+        {
+            "PlaceID": SEC,
+            "current_name": "P1",
+            "event_mentions": [],
+            "sameAs": ["https://en.wikipedia.org/wiki/P1"],
+            "wikipedia_url": "https://en.wikipedia.org/wiki/P1",
+            "wikipedia_checked_at": "2026-01-01",
+            "place_type": "city",
+        },
+    )
+    with caplog.at_level("INFO", logger="observe"):
+        ui._merge_generic_files(
+            "places",
+            [
+                {"filename": "p1.json", "name": "P1"},
+                {"filename": "p2.json", "name": "P1"},
+            ],
+            0,
+            st,
+        )
+    out = st.read_json("output/places/p1.json")
+    assert out["sameAs"] == [
+        "https://www.wikidata.org/wiki/Q1",
+        "https://en.wikipedia.org/wiki/P1",
+    ]
+    assert out["wikipedia_url"] and out["wikipedia_checked_at"] == "2026-01-01"
+    assert out["place_type"] == "city" and out["country"] == "France"
+    assert "output/places/p2.json" not in st.data
+
+
+def test_ui_generic_merge_says_where_a_conflicting_value_is_kept(caplog):
+    st = FakeStorage()
+    st.write_json(
+        "output/places/p1.json",
+        {
+            "PlaceID": PRIM,
+            "current_name": "P1",
+            "event_mentions": [],
+            "country": "France",
+        },
+    )
+    st.write_json(
+        "output/places/p2.json",
+        {
+            "PlaceID": SEC,
+            "current_name": "P1",
+            "event_mentions": [],
+            "country": "Germany",
+        },
+    )
+    with caplog.at_level("INFO", logger="observe"):
+        ui._merge_generic_files(
+            "places",
+            [
+                {"filename": "p1.json", "name": "P1"},
+                {"filename": "p2.json", "name": "P1"},
+            ],
+            0,
+            st,
+        )
+    assert st.read_json("output/places/p1.json")["country"] == "France"
+    assert "OBSERV dedup_ui.merge_field_conflict" in caplog.text
+    assert "country" in caplog.text and "S3 version" in caplog.text
+
+
+def _two_places(st):
+    for fn, pid in (("p1.json", PRIM), ("p2.json", SEC)):
+        st.write_json(
+            f"output/places/{fn}",
+            {"PlaceID": pid, "name": fn, "event_mentions": [], "aliases": []},
+        )
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        [{"filename": "p1.json"}, {"filename": "p1.json"}],  # secondary == primary
+        [{"filename": "p1.json"}, {"filename": "p2.json"}, {"filename": "p2.json"}],
+        [{"filename": "p1.json"}, {"filename": " p1.json "}],  # equal once stripped
+    ],
+)
+def test_ui_generic_merge_refuses_a_group_naming_one_file_twice(members):
+    st = FakeStorage()
+    _two_places(st)
+    before = json.dumps(st.data, sort_keys=True)
+    out = ui._merge_generic_files("places", members, 0, st)
+    assert out["statusCode"] == 422 and "nothing was merged" in out["body"]
+    assert json.dumps(st.data, sort_keys=True) == before  # nothing written or deleted
+
+
+def test_ui_generic_merge_uses_the_stripped_file_name_everywhere():
+    st = FakeStorage()
+    _two_places(st)
+    out = ui._merge_generic_files(
+        "places", [{"filename": " p1.json "}, {"filename": " p2.json\n"}], 0, st
+    )
+    assert out is None or out["statusCode"] in (200, 202)
+    assert "output/places/p1.json" in st.data
+    assert "output/places/p2.json" not in st.data
+    assert not [
+        k for k in st.data if k != k.strip()
+    ]  # no key written with the raw name
+
+
+def test_ui_people_download_keeps_the_stripped_name(tmp_path):
+    st = FakeStorage()
+    st.write_json("output/people/a.json", {"PersonID": PRIM, "name": "A"})
+    got = ui._download_people([{"filename": " a.json "}], tmp_path, st)
+    assert got == [{"filename": "a.json"}] and (tmp_path / "a.json").exists()

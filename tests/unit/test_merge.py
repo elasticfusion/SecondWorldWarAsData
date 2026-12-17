@@ -121,13 +121,14 @@ class TestUpdateIndex:
 
         index_path = output_root / "people" / "index.json"
         index_path.write_text(
-            json.dumps({"omar n. bradley": "omar n bradley.json"}), encoding="utf-8"
+            json.dumps({"omar n bradley": "omar n bradley.json"}), encoding="utf-8"
         )
 
         update_index(index_path, "Omar N. Bradley", "omar bradley.json")
 
         result = json.loads(index_path.read_text(encoding="utf-8"))
-        assert result["omar n. bradley"] == "omar bradley.json"
+        # people are keyed by ``normalize_name`` (as the extractor files them): no dots
+        assert result["omar n bradley"] == "omar bradley.json"
 
     def test_noop_if_index_missing(self, tmp_path):
         from src.dedup.merge import update_index
