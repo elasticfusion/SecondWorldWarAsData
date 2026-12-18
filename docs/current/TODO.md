@@ -273,6 +273,21 @@ environment").
   uses `resolve_group_id` (numbered units only), so unnumbered groups (SHAEF, OB WEST) never link;
   switch it to `group_resolver.resolve_group` (unit key, then exact name) after PR #779 merges.
 
+- [ ] **OPEN - georeference the maps: pixel to lat/lon (owner 2026-12-16 map review):** a map
+  feature has no position on the figure. Its coordinates are the GeoJSON lon/lat of the PLACE it is
+  anchored on (the gazetteer's, or the first anchor place's for a unit), so they are approximate and
+  a unit with no place has none. To put a symbol where it is DRAWN, each map image needs a
+  georeference: pick control points (a named place's pixel and its lat/lon, 3 or more per map, by a
+  person in the review UI or by vision that returns pixel boxes), fit a transform, store it on the
+  Map record, then record every feature's pixel position (from the same vision call) and compute its
+  lat/lon. Needs the vision prompt to return pixel positions and a schema step (`map_features`
+  `pixel`, Map `georeference`); never guess a position (`coordinate_source` stays `placeid_gazetteer`
+  / `anchor_place` until a georeference exists).
+- [ ] **OPEN - map-only units left after the repair (owner 2026-12-16 map review):** the
+  `map_feature_repairs` step folds a unit only a map shows into the real unit its label names, and
+  leaves the rest (ambiguous labels, units we have no record of, "2d Bn", lists "1st and 2d Bns ...")
+  with one warning naming them: review these map-only groups in the Dedup Review UI.
+
 - [ ] **OPEN - photo dates from the Signal Corps / NARA record (images, owner 2026-12-16):** the
   date a document photo was TAKEN (`dateCreated`) is only citable from its archival record: these
   histories credit photos by Signal Corps number (SC-xxxxxx), whose NARA catalog entry dates it. Read

@@ -51,14 +51,14 @@ ENTITY_SCHEMA_VERSIONS: Dict[str, str] = {
     "events": "2.28",  # 2.27 sub-event entity-link lists (D38); 2.28 source_label, cited_sources (D8/D9)
     "dates": "2.28",  # 2.28 D38: mention ids removed
     "places": "2.37",  # 2.37 mention language/translated; 2.35 geocode provenance (geocoded_at/query/model/request_id/OSM id+ODbL)
-    "people": "2.37",  # 2.37 mention language/translated, no record source_language; 2.36 biography_sources language/translated/original_excerpt/identity_check (Wikidata, native-language Wikipedia); 2.35 military_awards listed_in/posthumous; 2.34 biography_sources values/fields_set/differs_from, biography_lookups, stated affiliations; 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
+    "people": "2.38",  # 2.38 map_mentions (a commander on a map); 2.37 mention language/translated, no record source_language; 2.36 biography_sources language/translated/original_excerpt/identity_check (Wikidata, native-language Wikipedia); 2.35 military_awards listed_in/posthumous; 2.34 biography_sources values/fields_set/differs_from, biography_lookups, stated affiliations; 2.30 biography_sources page_title/retrieved_at/confidence_basis; 2.31 mention Sub_eventID; 2.32 award preserved_path, affiliation checked_at/ids
     "people_groups": "2.36",  # 2.36 movements; 2.35 mention language; 2.33 unit_patch, _provenance
     "equipment": "2.33",
     "weather": "2.30",  # 2.28 quote_status/window on unquoted observations; 2.29 mention Sub_eventID
     "logistics": "2.28",  # 2.28 recorded_on_unit
     "casualties": "2.28",
-    "maps": "2.33",  # 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict; 2.32 features_truncated
-    "map_features": "2.27",  # 2.27 provenance.features_truncated/features_dropped
+    "maps": "2.34",  # 2.34 references (chapter/EventID/Sub_eventID/page); 2.28 found_trust (D17); 2.29 features_provenance (D23); 2.31 licence verdict; 2.32 features_truncated
+    "map_features": "2.28",  # 2.28 book/BookID, feature sub_unit/commander; 2.27 provenance.features_truncated/features_dropped
     "bibliography": "2.42",  # 2.34 editions (D13-Q5); 2.35 findings access; 2.36 copy_issues (D7); 2.38 death_date_source; 2.39 mention BookID; 2.40 mention SourceSectionID/nullable Sub-eventID, download scans; 2.42 source_label (D8/D9)
     "images": "2.34",  # 2.31 copyright_date; 2.33 map_vision_needs_human; 2.34 date basis
     "source_section": "2.27",

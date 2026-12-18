@@ -3,7 +3,10 @@
 ``map_features`` reads a map with Grok vision and assembles a FeatureCollection of printed labels.
 Here each label becomes a link, through the same writers every other extractor uses
 (``entity_writers``): a place name finds or creates a place, a numbered unit label a people group,
-a legend date a date record. Each linked record gets a ``map_mentions`` entry saying which feature
+a legend date a date record. A unit label is military map notation ("XX 4", "G/327", "Elms 507th
+Col Millett"): ``map_unit_label`` takes it apart, so the unit is found (or made) by its NAME, the part
+shown and the commander are kept on the feature (``sub_unit``, ``commander``), and the commander is
+linked to the person record when one fits (``map_person_match``). Each linked record gets a ``map_mentions`` entry saying which feature
 of which map shows it (the provenance of a record a map created), and each feature carries the ids.
 
 Geometry is never measured from the image. A place feature is a point at the place's coordinates; a
@@ -19,7 +22,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from src.utils.month_names import MONTHS
 from src.utils.observe import observe, observe_error, observe_warn, observe_warn_counted
@@ -280,6 +283,16 @@ def build_geometry(fc: Dict[str, Any], coords: Dict[str, Tuple[float, float]]) -
 # --- linking ---------------------------------------------------------------------------------
 
 
+class UnitLink(NamedTuple):
+    """What a unit label gave: its group, the part shown, the commander as printed and his
+    PersonID (each None when the label does not say or nothing fits)."""
+
+    gid: Optional[str]
+    sub_unit: Optional[str]
+    commander: Optional[str]
+    person_id: Optional[str]
+
+
 class Linker:
     """Finds or creates the records a map's labels name. One per Phase 3 run (the indexes are read
     once and kept up to date as records are made); ``start_map`` resets the per-map counts.
@@ -289,6 +302,7 @@ class Linker:
         self.out, self.book, self.grok_client = out, book, grok_client
         self.places_dir = out / "places"
         self.groups_dir = out / "people_groups"
+        self.people_dir = out / "people"
         self.dates_dir = out / "dates"
         self.files: Dict[Tuple[str, str], Path] = {}  # (kind, id) -> record file
         self.created = {"places": 0, "people_groups": 0, "dates": 0}
@@ -298,6 +312,8 @@ class Linker:
         self.limited = 0  # creations past MAX_NEW_PER_MAP: left unlinked, alerted
         self._place_names: Optional[Dict[str, str]] = None
         self._group_index: Optional[list] = None
+        self._group_names: Optional[Dict[str, set]] = None
+        self._person_index: Optional[Dict[str, list]] = None
         self._coords: Optional[Dict[str, Tuple[float, float]]] = None
         self._cache: Dict[Tuple[Any, ...], Optional[str]] = {}
         self._by_id: Dict[str, Dict[str, Path]] = {}
@@ -509,33 +525,77 @@ class Linker:
     # --- units --------------------------------------------------------------------------------
 
     def group(
-        self, label: Optional[str], affiliation, echelon, branch
+        self, label: Optional[str], affiliation, echelon, branch, parsed=None
     ) -> Optional[str]:
         """The GroupID of a unit label: an existing group (the shared unit key, narrowed by the
         symbol's affiliation, echelon and branch), else a new group (owner 2026-12-01: a unit new
-        to us is created, as every extractor does; dedup review catches a near-duplicate).
+        to us is created, as every extractor does; dedup review catches a near-duplicate). The
+        label is military map notation (owner 2026-12-16): the unit is found, and created, by its
+        parsed DESIGNATION ("4th Division" for "XX 4"), never by the raw label, and a label that
+        names only a commander has no unit.
         """
+        from src.extraction.map_unit_label import parse_unit_label
+
         if not label:
             return None
+        parsed = parsed or parse_unit_label(label, echelon, branch)
         key = ("group", label.casefold(), affiliation, echelon, branch)
         return self._cached(
-            key, lambda: self._resolve_group(label, affiliation, echelon, branch)
+            key, lambda: self._resolve_group(parsed, affiliation, echelon, branch)
         )
 
-    def _resolve_group(self, label: str, affiliation, echelon, branch) -> Optional[str]:
-        from src.extraction.map_unit_match import load_group_index, resolve_unit
+    def unit(
+        self, label: Optional[str], affiliation, echelon, branch, extra: Any = None
+    ) -> "UnitLink":
+        """A unit label's group, the part of it shown and its commander (a person record when ONE
+        fits). ``extra`` is the feature's additionalInformation ("commander: Col Millett").
+        """
+        from src.extraction.map_unit_label import commander_in, parse_unit_label
+
+        parsed = parse_unit_label(label, echelon, branch)
+        gid = self.group(label, affiliation, echelon, branch, parsed)
+        commander = parsed.person or commander_in(extra)
+        return UnitLink(
+            gid, parsed.sub_unit, commander, self.person(commander, affiliation)
+        )
+
+    def person(
+        self, text: Optional[str], affiliation: Optional[str] = None
+    ) -> Optional[str]:
+        """The PersonID of a commander printed as "Col Millett" (map_person_match: one person fits
+        and is corroborated by rank or book and the symbol's ``affiliation``, else None).
+        """
+        from src.extraction.map_person_match import load_person_index, resolve_person
+
+        if not text:
+            return None
+        if self._person_index is None:
+            self._person_index = load_person_index(self.people_dir)
+        pid = resolve_person(text, self._person_index, self.book, affiliation)
+        if pid:
+            self.note_existing("person", pid)
+        return pid
+
+    def _resolve_group(self, parsed, affiliation, echelon, branch) -> Optional[str]:
+        from src.extraction.group_resolver import build_group_name_index
+        from src.extraction.map_unit_label import creatable
+        from src.extraction.map_unit_match import load_group_index, resolve_parsed
 
         if self._group_index is None:
             self._group_index = load_group_index(self.groups_dir)
-        gid, _before = resolve_unit(
-            label, affiliation, echelon, self._group_index, branch
+        if self._group_names is None:
+            self._group_names = build_group_name_index(self.groups_dir)
+        gid = resolve_parsed(
+            parsed, affiliation, echelon, self._group_index, branch, self._group_names
         )
-        if gid or not usable_unit_label(label) or not self._room("people_groups"):
+        name = parsed.designation
+        if gid or not (name and creatable(name) and usable_unit_label(name)):
             return gid
-        return self._create_group(label)
+        return self._create_group(name) if self._room("people_groups") else None
 
     def _create_group(self, label: str) -> Optional[str]:
         from src.extraction.entity_writers import find_or_create_group
+        from src.extraction.group_resolver import add_group_name
         from src.extraction.map_unit_match import index_entry
 
         # Only the name: a symbol's "friend" / "hostile" is relative to the map's maker (a German
@@ -562,6 +622,8 @@ class Linker:
         entry = index_entry(f)
         if entry and self._group_index is not None:
             self._group_index.append(entry)  # the next label matches the new record too
+        if self._group_names is not None:
+            add_group_name(self._group_names, label, gid)
         return gid
 
     # --- dates --------------------------------------------------------------------------------
@@ -618,8 +680,14 @@ class Linker:
                 "place": self.places_dir,
                 "group": self.groups_dir,
                 "date": self.dates_dir,
+                "person": self.people_dir,
             }[kind]
-            field_ = {"place": "PlaceID", "group": "GroupID", "date": "DateID"}[kind]
+            field_ = {
+                "place": "PlaceID",
+                "group": "GroupID",
+                "date": "DateID",
+                "person": "PersonID",
+            }[kind]
             found: Dict[str, Path] = {}
             for f in sorted(d.glob("*.json")) if d.is_dir() else []:
                 skip = f.name in ("index.json", "not_duplicates.json")
@@ -710,12 +778,21 @@ def _link_own(props: Dict[str, Any], linker: "Linker") -> None:
             props.get("original_label"), props.get("additionalInformation")
         )
     elif kind == "unit_position":
-        props["GroupID"] = linker.group(
+        link = linker.unit(
             props.get("original_label"),
             props.get("affiliation"),
             props.get("echelon"),
             props.get("branch"),
+            props.get("additionalInformation"),
         )
+        props["GroupID"] = link.gid
+        for key, value in (
+            ("sub_unit", link.sub_unit),
+            ("commander", link.commander),
+            ("PersonID", link.person_id),
+        ):
+            if value:
+                props[key] = value
     elif props.get("uniqueDesignation"):
         props["GroupID"] = linker.group(props["uniqueDesignation"], None, None, None)
 
@@ -815,6 +892,16 @@ def _inside(area: Any, rec: Dict[str, Any]) -> bool:
     return c is None or area.holds(*c)
 
 
+def _unresolved(p: Dict[str, Any]) -> bool:
+    """A place or unit feature whose own record is not linked. A unit label that names only its
+    commander ("Col. Millett") is linked by the person."""
+    if p["feature_kind"] == "place":
+        return not p.get("PlaceID")
+    if p["feature_kind"] == "unit_position":
+        return not (p.get("GroupID") or p.get("PersonID"))
+    return False
+
+
 def resolve(
     fc: Dict[str, Any],
     linker: Linker,
@@ -833,8 +920,7 @@ def resolve(
     for f in fc["features"]:
         p = f["properties"]
         _link_feature(p, linker, dates, map_dates, hint_year)
-        wants = {"place": "PlaceID", "unit_position": "GroupID"}.get(p["feature_kind"])
-        unresolved += bool(wants and not p.get(wants))
+        unresolved += _unresolved(p)
     return {"unresolved": unresolved}
 
 
@@ -902,6 +988,12 @@ def _feature_mentions(map_id: str, p: Dict[str, Any], add) -> None:
     )
     # on the unit: where (a movement's path in order) and when
     add("group", gid, _mention(*base, PlaceIDs=places, DateIDs=days))
+    # on the commander: the unit he commands there, where and when (owner 2026-12-16)
+    add(
+        "person",
+        p.get("PersonID"),
+        _mention(*base, GroupID=gid, PlaceIDs=places, DateIDs=days),
+    )
     # on each place: which unit and when, and its position along a line or movement
     for i, pid in enumerate(places):
         seq = i if len(places) > 1 else None
@@ -1013,6 +1105,25 @@ def _mark_read(map_file: Path, map_rec: Dict[str, Any], fc: Dict[str, Any]) -> b
     return persist_delta(map_file, before, map_rec, map_file.parent.name)
 
 
+def stamp_book(
+    fc: Dict[str, Any], map_rec: Dict[str, Any], content_dir: Path, fallback: str = ""
+) -> bool:
+    """Stamp the book the map is printed in and its BookID on the features file (provenance back
+    to the source: the Map record's figure and the paragraphs that cite it). True when changed.
+    Only a book that is a safe slug with a ``content_dir/<book>`` folder is stamped.
+    """
+    from src.extraction.map_provenance import map_book
+    from src.utils.deterministic_ids import book_id
+
+    book = map_book(map_rec, content_dir, fallback)
+    if not book:
+        return False
+    want = {"book": book, "BookID": book_id(book)}
+    changed = any(fc.get(k) != v for k, v in want.items())
+    fc.update(want)
+    return changed
+
+
 def _is_complete(stored: bool, linker: "Linker", linked: int, wanted: int) -> bool:
     """Everything stored and linked. A map cut by MAX_FEATURES is complete too: the cut is
     recorded (features_truncated) and alerted once; re-reading gives the same answer."""
@@ -1036,6 +1147,7 @@ def persist(
     build_geometry(fc, linker.coordinates())
     mentions = collect_mentions(fc, linker)
     derive_extent(fc)
+    stamp_book(fc, map_rec, linker.out / "content", linker.book)
     for item in fc.get("legend") or []:
         item.pop("_dates", None)  # working field, not in the schema
     target = linker.out / "map_features" / f"{fc['MapID']}.json"

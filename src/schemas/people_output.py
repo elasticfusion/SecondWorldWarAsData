@@ -2,6 +2,7 @@
 
 from src.schemas import (
     EVENT_MENTIONS_SCHEMA,
+    MAP_MENTIONS_FIELD,
     METADATA_PROPERTIES,
     date_field,
     entity_version,
@@ -31,6 +32,8 @@ PEOPLE_OUTPUT_SCHEMA = {
         "nationality": make_nullable("string"),
         "side": enum_field(["allied", "axis", "neutral", "civilian"], nullable=True),
         "event_mentions": EVENT_MENTIONS_SCHEMA,
+        # the map features that name this person as a unit's commander (2.38, owner 2026-12-16)
+        "map_mentions": MAP_MENTIONS_FIELD,
         "biographical_profile": {
             "type": ["object", "null"],
             "additionalProperties": False,

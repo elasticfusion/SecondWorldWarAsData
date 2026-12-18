@@ -1013,7 +1013,9 @@ def _merge_one_secondary(
     if not _index_secondary_name(entity_dir, p, secondary, primary_file, name_fields):
         _discard_merge_record(f, primary_file)
         return False  # alerted; the secondary stays and the next dedup run retries
-    _rebase_refs_for_merge(entity_dir, old_id, new_id, id_field)
+    _rebase_refs_for_merge(
+        entity_dir, old_id, new_id, id_field, _has_event_refs(secondary)
+    )
     _refresh_generic_primary(primary_file, primary_data, primary_mentions, aliases)
 
     if not store_merge_pointer(entity_dir.name, old_id, new_id):
@@ -1054,11 +1056,23 @@ def _absorb_secondary_fields(
     extend_aliases(aliases, [sec_name, *(secondary.get("aliases") or [])], own)
 
 
+def _has_event_refs(record: Dict) -> bool:
+    """Whether a sub-event can name the record: it has an event mention. A unit only a map shows
+    (map mentions, none of events; owner 2026-12-16) is named by no sub-event."""
+    return bool(record.get("event_mentions")) or not record.get("map_mentions")
+
+
 def _rebase_refs_for_merge(
-    entity_dir: Path, old_id: str, new_id: str, id_field: str
+    entity_dir: Path,
+    old_id: str,
+    new_id: str,
+    id_field: str,
+    expect_refs: bool = True,
 ) -> None:
     """Repoint event sub-event refs old_id->new_id for a generic merge, resolving the on-disk
-    ref_key from the PK field and OBSERV-logging an unknown-ref-key or 0-ref rebase."""
+    ref_key from the PK field and OBSERV-logging an unknown-ref-key or 0-ref rebase. A unit only
+    a map shows (owner 2026-12-16) has no sub-event ref to repoint: ``expect_refs`` False, so
+    finding none is not reported."""
     if not _refs_resolvable(entity_dir.name, old_id, new_id, id_field):
         return
     if old_id == new_id:
@@ -1084,7 +1098,7 @@ def _rebase_refs_for_merge(
         )
         return
     n = update_event_refs(entity_dir.parent, old_id, new_id, ref_key)
-    if n == 0:
+    if n == 0 and expect_refs:
         observe(
             "dedup",
             "rebase.zero",

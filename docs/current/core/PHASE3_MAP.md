@@ -70,7 +70,7 @@ group; equipment_images; noaa_weather.
 | 2 | `places`, `link_parent_places`, then `geocode` | Grok hierarchy and names, parent linking, geocoding cascade. `geocode` is recorded in `source_stats` directly (`P3:223`, `:236`), not through `_run_step` | not `--people-only` |
 | 3 | `bibliography` | `enrich_bibliography`: alt-title expansion; ISBN, copyright and archive-URL checks are off in `config.yaml` | not `--people-only` |
 | 4 | `bibliography_resolve` | `resolve_bibliography_dir` | not `--people-only` |
-| 5 | `in_doc_map_links`, `image_map_vision`, `image_date_place`, `map_features` (D23) | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
+| 5 | `in_doc_map_links`, `image_map_vision`, `image_date_place`, `map_features` (D23), `map_feature_repairs` | `_run_document_media_steps` (`P3:244`) | not `--people-only`; NOT gated by `use_openserp` or `external_maps.enabled` |
 | 6 | `openserp_people`, `openserp_equipment`, `openserp_groups`, `openserp_places`, `openserp_source_sections`, `openserp_external_maps`, `image_person_link`, `link_asset_review`, `image_place_link`, `intra_corpus_links`, `event_provenance_stamp` | `_run_openserp_enrichment` (`P3:269`) | not `--people-only` and `supplemental_material.use_openserp` (true in `config.yaml`). The last five are not searches (section 6, gap 3) |
 | 7 | `equipment_images` | `_resolve_equipment_images`: candidates confirmed by Grok vision | not `--people-only`; not gated by `use_openserp` |
 | 8 | `noaa_weather` | NOAA GHCND observations | `api.noaa_api_token` non-empty and `output/weather` exists (`P3:945`) |
@@ -626,6 +626,84 @@ it and the next Phase 3 moves it again.
   (`DateID`) with `date_source_text` and `date_paragraph`. The place is the one the caption names
   among its sub-event's places (accents folded, aliases, the most specific, the lead sentence), else
   the sub-event's only place (`place_basis`).
+- `map_features` (D23, Grok vision) reads what is DRAWN on a legible map: places, unit positions,
+  lines, areas, as GeoJSON in `output/map_features/<MapID>.json`, linked to places, people_groups
+  and dates (each linked record gets a `map_mentions` entry for the feature). A unit label is
+  military map notation, so `map_unit_label.parse_unit_label` takes it apart before the unit is
+  looked up: "XX 4" is the 4th Division, "XXX 8" VIII Corps, "K 116" / "G/327" Company K of the
+  116th / Company G of the 327th, "Elms 507th Col Millett" elements of the 507th with commander
+  Col Millett, "TF 175th Inf" a task force of the 175th Infantry, "Lehr (-)" Panzer Lehr minus
+  detachments, "505 Prcht" the 505th Parachute Infantry. The unit resolver gets the DESIGNATION
+  (the raw label only as a fallback); a group is created only from a parsed designation (owner
+  2026-12-01: a unit new to us is created) and never from a label that names only a person. The
+  feature keeps `sub_unit` and `commander` (as printed); `PersonID` is set when ONE person record's
+  surname fits (`map_person_match`: rank, then the book), and that person gets the feature in
+  `map_mentions` (people 2.38). A label that does not read cleanly (two numbers, an unknown
+  abbreviation, a list) has no designation: it is tried by its raw label, and no group is made.
+- `map_feature_repairs` (no Grok, idempotent, runs on every Phase 3 right after `map_features`;
+  also `repair_map_features(out)` on any output dir): (1) provenance: each Map `references[]` item
+  ("paragraph 45", which restarts in every chapter) is found in the book's parsed chapters, by the
+  paragraph number and the first 60 characters of its text, and gets `chapter`, `EventID`,
+  `Event_Name`, `Sub_eventID`, `Sub_event_Name`, `page_number`; the Map record's empty EventID /
+  Sub_eventID are filled when every resolved reference agrees on one (the EventID alone when they
+  agree only on the event); a features file is stamped with `book` and `BookID`. (2) units: a unit
+  feature whose group only maps show (no event mention) and whose parsed designation is an existing
+  group with event mentions is repointed to it and the map-only group is folded into the real one
+  (`dedup.merge.merge_generic`: merge pointer kept, `map_mentions` unioned, the old label kept as
+  an alias), only when every feature naming it resolves to that one group and its record names
+  nothing else. A label that names only a commander takes the person and no group. What cannot be
+  resolved stays and is counted: one warning with a sample, "review these map-only groups in the
+  Dedup Review UI". (3) people: each resolved commander gets its `map_mentions`; a commander needs
+  the rank or the map's book to corroborate the surname, and the symbol's side to fit his.
+  Owner rule (2026-12-16): a unit shown on a map is recorded on its people_groups record as a
+  `map_mention` (the map and the symbol), never as a second record: a label is matched to an
+  existing group first, and only when no existing group matches is a new group created (from a
+  label that reads as a unit designation; bare numbers/letters, lone arm or echelon words and
+  over-long labels never create one). "Fold" = merging a map-only duplicate made earlier into the
+  real group (map mentions moved, ids repointed, merge pointer kept, the map-only record deleted).
+  Owner rule: EVERY map is linked to its sub-events. The Map record takes an EventID / Sub_eventID
+  only when EVERY reference resolves and agrees (a stored one that disagrees is corrected). Counters
+  `maps_fully_linked`, `maps_not_linked`, `maps_no_references`, `references_no_text`,
+  `references_unresolved`, `references_no_event`, `references_no_sub_event` (no sub-event holds the
+  paragraph, or more than one does: none or ambiguous), `references_out_of_scope`, `maps_book_unknown`;
+  ONE warning `maps_not_linked` gives the totals, and every unlinked map id is in
+  `output/metrics/map_link_report-<book>.json` (write-only, one per book, uploaded by the Phase 2/3 final sync
+  (`metrics` dir) and on a `map_not_linked` line. A map's book is the FIRST book it
+  claims (its references', then where it was found, then the features file's) that has an
+  `output/content/<book>` folder. In a book-scoped run only the references of that book are
+  resolved. A book is used only when it is a
+  safe slug with an `output/content/<book>` folder. The fold of map-only groups is REPORT-ONLY
+  unless `maps.repair_fold_apply: true` (config): the plan is logged as `fold_plan` lines (old id
+  -> target id -> label, plus `discards`: the keys the fold would not carry over). A group is folded
+  only when it holds nothing beyond `FOLDABLE_KEYS` (ids, names, aliases, map mentions, record
+  metadata, and the two lookup stamps `wikipedia_checked_at` and `grokipedia_url`: both are made
+  from the group's raw label alone, so they describe nothing the real unit lacks; any other key
+  with a value, such as a description or a human edit, leaves the group for review), and no human marked the pair "not duplicates"; the features files are
+  written first and the group deleted last, so a rerun after a crash converges. A group is not
+  folded when a features file naming it could not be written, when any features file was
+  unreadable (`features_unreadable`), or when its record gained data since the scan. Report-only
+  still WRITES the provenance, `sub_unit` / `commander` / `PersonID` (a stored PersonID the
+  resolver no longer returns is cleared: `features_person_cleared`, and his mention is dropped),
+  person `map_mentions` and the repoints that follow a merge pointer; only the merge, delete and
+  release are withheld. `BOOK_NAME` scopes the repair to that book's maps, features and groups:
+  in a scoped run a fold target or commander that lives in another book is not found
+  (conservative: the unit stays a separate map-only group). Symbol affiliation (friendly / hostile)
+  is relative to the map's MAKER, so on a map made by the enemy a unit's side reads the other
+  way: `_fits_side` can then miss (the unit or commander is not linked) but never links the wrong
+  side. A group left empty because its features are
+  the commander's alone keeps its record (a delete needs a merge pointer) and is listed apart; the
+  "left", `maps_not_linked` and `fold_plan_not_applied` warnings are not repeated while their set is
+  unchanged: the shared cache table holds one `alert_window` claim per book + alert + fingerprint of
+  the set (`map_repair#<book>#<alert>#<fingerprint>`, 30 days), so a fresh task does not warn
+  again; a local run (no table) warns once per run.
+- Map coordinates (`map_features`, `map_feature_coordinates`): a feature's geometry is GeoJSON
+  [longitude, latitude] taken from the gazetteer, never measured from the image. A place feature is
+  its place's coordinates; a unit sits at its anchor place; a line, route or movement runs through
+  its anchor places in order; an area is a polygon through three or more. They are APPROXIMATE (the
+  place's point, not where the symbol is drawn), `coordinate_source` says which
+  (`placeid_gazetteer`, `anchor_place`, or `none`: no pixel position exists). A place with no
+  lat/lon leaves the geometry null: a geocoding gap, filled by `map_feature_coordinates` after the
+  geocoder has run. Georeferencing the image (pixel to lat/lon) is future work (`TODO.md`).
 - Non-search steps inside the OpenSERP function (they sit in section 3.11's function): `image_person_link`
   (`images.link_people`, caption-driven; makes no Grok request, because it calls
   `ImageCaptioner.caption(None, ...)`), `link_asset_review` (`links.review_external`, relevancy gate,

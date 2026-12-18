@@ -6,7 +6,9 @@ entity-graph links (PlaceID/GroupID/DateID) + provenance. Adapts GeoJSON + the
 TacticalJSON/APP-6 profile (see docs/current/features/maps/MAP_FEATURES_SCHEMA.md).
 
 Coordinates come from the resolved PlaceID (geocode cascade), NEVER map pixels; so
-`geometry` is null until geocoded and `coordinate_source` is never "map_pixels".
+`geometry` is null until geocoded and `coordinate_source` is never "map_pixels". They are GeoJSON
+[lon, lat] of the PLACE a feature is anchored on (the gazetteer's coordinates for that place), so
+a unit's point is approximate: it is where the anchor place is, not where the symbol is drawn.
 """
 
 from src.schemas import (
@@ -89,6 +91,12 @@ _FEATURE_PROPERTIES = {
         "echelon": make_nullable("string"),
         "branch": make_nullable("string"),
         "posture": enum_field(["attack", "defend", "axis"], nullable=True),
+        # The part of the unit shown ("Company K", "2d Battalion", "elements", "task force",
+        # "remnants", "minus detachments") and its commander as printed ("Col Millett") (2.28,
+        # owner 2026-12-16): military map notation read by src/extraction/map_unit_label. The
+        # commander's PersonID is set when ONE person record fits (map_person_match).
+        "sub_unit": make_nullable("string"),
+        "commander": make_nullable("string"),
     },
     "required": ["FeatureID", "feature_kind", "source"],
 }
@@ -116,6 +124,10 @@ MAP_FEATURES_OUTPUT_SCHEMA = {
         "type": enum_field(["FeatureCollection"]),
         "MapID": ulid_field(nullable=True),
         "map_number": make_nullable("string"),
+        # The book the map is printed in and its BookID (2.28): the map's provenance back to the
+        # source (the Map record's figure and the paragraphs that cite it)
+        "book": make_nullable("string"),
+        "BookID": ulid_field(nullable=True),
         "map_title": make_nullable("string"),
         "title_en": make_nullable("string"),
         "legend": {"type": ["array", "null"], "items": _LEGEND_ITEM},
