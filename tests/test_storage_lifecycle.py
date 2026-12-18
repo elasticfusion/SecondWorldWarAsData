@@ -15,7 +15,15 @@ KEPT = (
     "dedup/", "needs-review/", "person_photos/",
 )  # fmt: skip
 # High-churn prefixes whose superseded versions must expire (else they pile up).
-CHURN = ("tmp/", "cache/", "scratch/", "av-test/", "relocated/", "manifests/")
+CHURN = (
+    "tmp/",
+    "cache/",
+    "scratch/",
+    "av-test/",
+    "relocated/",
+    "manifests/",
+    "unscanned/",
+)
 
 
 class _CfnLoader(yaml.SafeLoader):
@@ -76,3 +84,20 @@ def test_churn_prefixes_expire_old_versions():
     covered = {_prefix(r) for r in _noncurrent_rules()}
     for churn in CHURN:
         assert churn in covered, f"superseded versions under {churn} never expire"
+
+
+def test_the_av_heartbeat_expires_its_noncurrent_versions_and_only_that_key():
+    """R7 C-minor4: last_verdict.json is overwritten by every scan result; its superseded versions
+    expire, scoped to that ONE key so no other av-scan/ object (a release record, a held marker, a
+    scan result) loses a version."""
+    rules = [r for r in _noncurrent_rules() if _prefix(r).startswith("av-scan/")]
+    assert [_prefix(r) for r in rules] == ["av-scan/last_verdict.json"]
+    # R8 S-L2: a fortnight of heartbeat history (canary / probe / alert marks), not three days
+    assert rules[0]["NoncurrentVersionExpiration"]["NoncurrentDays"] == 14
+    for other in (
+        "av-scan/released/",
+        "av-scan/held/",
+        "av-scan/results/",
+        "av-scan/infected/",
+    ):
+        assert not other.startswith(_prefix(rules[0]))

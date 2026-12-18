@@ -860,10 +860,13 @@ def _download_keys(keys: list, local_dir: Path) -> int:
     downloaded = set()
     for prefix in all_prefixes:
         paginator = s3.get_paginator("list_objects_v2")
+        guard = _UploadGuard(s3, prefix)
         for page in paginator.paginate(Bucket=BUCKET, Prefix=prefix):
-            for obj in page.get("Contents", []):
+            contents = page.get("Contents", [])
+            refused = guard.refused(contents)
+            for obj in contents:
                 k = obj["Key"]
-                if k not in downloaded:
+                if k not in downloaded and k not in refused:
                     local = _download_target(local_dir, k)
                     if local is None:
                         continue
@@ -1009,15 +1012,72 @@ def _unchanged_downloads(local_dir: Optional[Path] = None) -> set:
     return out
 
 
+class _UploadGuard:
+    """The AV "refused upload" check for the downloads of contentrepository/: an upload whose
+    quarantine move failed (BLOCKED) or that the scan could not judge (HELD, not known clean) must
+    never be parsed (``av_scan.refused_keys``, the ONE check the trigger and Phase 1 make too).
+    Other prefixes are not checked and cost nothing. The two marker listings are made once per
+    guard. A marker that cannot be read raises (alerted): a phase must not parse what it cannot
+    tell from a blocked or held upload.
+    """
+
+    def __init__(self, s3, prefix: str):
+        self._s3 = s3
+        self._on = prefix.startswith("contentrepository/")
+        self._markers: "tuple[set[str], set[str]] | None" = None
+
+    def refused(self, objects: list) -> set:
+        """The keys of ``objects`` (list_objects_v2 ``Contents``) that are blocked or held uploads."""
+        found = {
+            o["Key"]: o.get("ETag", "")
+            for o in objects
+            if self._on and o["Key"].startswith("contentrepository/")
+        }
+        if not found:
+            return set()
+        from src.ingestion.av_scan import (
+            BlockedCheckFailed,
+            alert_blocked_check_failed,
+            list_blocked_markers,
+            list_held_markers,
+            refused_keys,
+            say_refused,
+        )
+
+        try:
+            if self._markers is None:
+                self._markers = (
+                    list_blocked_markers(self._s3, BUCKET),
+                    list_held_markers(self._s3, BUCKET),
+                )
+            blocked, held = refused_keys(self._s3, BUCKET, found, self._markers)
+        except BlockedCheckFailed as e:
+            alert_blocked_check_failed(
+                e,
+                len(found),
+                "this task stops rather than parse an upload it cannot tell from a blocked "
+                "or held one; fix the permission and re-run the phase",
+            )
+            raise
+        say_refused(blocked, held)
+        return blocked | held
+
+
 def s3_sync_down(prefix: str, local_dir: Path) -> int:
-    """Download S3 prefix to local dir. Returns file count. Skips folder-marker keys and unsafe
-    keys (see ``_download_target``)."""
+    """Download S3 prefix to local dir. Returns file count. Skips folder-marker keys, unsafe
+    keys (see ``_download_target``) and blocked or held uploads (see ``_UploadGuard``).
+    """
     s3 = _s3_client()
     paginator = s3.get_paginator("list_objects_v2")
+    guard = _UploadGuard(s3, prefix)
     count = 0
     for page in paginator.paginate(Bucket=BUCKET, Prefix=prefix):
-        for obj in page.get("Contents", []):
+        contents = page.get("Contents", [])
+        refused = guard.refused(contents)
+        for obj in contents:
             key = obj["Key"]
+            if key in refused:
+                continue
             local = _download_target(local_dir, key)
             if local is None:
                 continue

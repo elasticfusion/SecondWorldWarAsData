@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.utils.aws_clients import is_s3_not_found
+from src.utils.aws_clients import PRECONDITION_CODES, is_s3_not_found
 from src.utils.observe import observe, observe_error, observe_warn_counted
 from src.utils.record_lock import LEASE_MAX_S, RecordLockTimeout, record_lock
 from src.utils.record_merge import merge_records
@@ -120,7 +120,7 @@ def _load(raw: bytes) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-_CHANGED_CODES = ("PreconditionFailed", "412", "ConditionalRequestConflict")
+_CHANGED_CODES = PRECONDITION_CODES
 
 
 def _head_etag(s3: Any, bucket: str, key: str) -> Optional[str]:

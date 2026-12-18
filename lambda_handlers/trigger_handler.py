@@ -11,7 +11,7 @@ import re as _re_title
 import time
 import urllib.parse
 import uuid
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 import boto3
 
@@ -834,8 +834,9 @@ _METADATA_SIDECAR_SUFFIX = "-meta.yaml"
 
 # A book's derived figures (src/ingestion/pdf_figures: maps, charts, photos extracted from its
 # PDF, + figures.json) live in a reserved folder beside its content. They are the pipeline's
-# own output, not uploads: never OCR'd (an image here would otherwise go to Chandra), parsed or
-# AV-scanned as new content. Leading underscore = reserved, like "_oob" and "_system".
+# own output, not uploads: never OCR'd (an image here would otherwise go to Chandra) or parsed.
+# They are NOT exempt from the AV gate (owner 2026-12-17, "ok scan"): every figure is scanned like
+# any other binary (``_figure_keys``, ``_av_gate``). Leading underscore = reserved, like "_oob".
 _FIGURES_DIR = "_figures"
 
 
@@ -844,8 +845,9 @@ def _is_derived_figure(key: str) -> bool:
     _figures/...`` exactly (case-sensitive; no empty or '..' segment but a trailing folder
     marker): a book's figures, written by the pipeline. SECURITY: SYSTEM namespace only - a
     contributor path (user-/contrib-/org-) is NEVER exempt, so an upload cannot skip the AV
-    gate by naming a ``_figures`` folder; readers of ``_figures/`` treat it as pipeline output
-    of the system namespace and nothing else."""
+    route by naming a ``_figures`` folder; readers of ``_figures/`` treat it as pipeline output
+    of the system namespace and nothing else. (Routing only: a figure is AV-scanned either way.)
+    """
     parts = _clean_content_parts(key)
     if parts is None:
         return False
@@ -887,7 +889,9 @@ def _is_metadata_sidecar(key: str) -> bool:
 
 
 def _content_keys(keys: list) -> list:
-    """Keep only processable content keys; drop compressed files and non-content."""
+    """Keep only processable content keys; drop compressed files and non-content. A book's derived
+    figures are dropped here (never OCR'd or parsed); ``_figure_keys`` hands them to the AV gate.
+    """
     out = []
     figures = 0
     for k in keys:
@@ -2047,6 +2051,7 @@ def _handle_manual_trigger(event):
 
 def handler(event, _context):
     """Main entry point."""
+    deadline = _lambda_deadline(_context)
     # Manual invocation: {"source": "manual", "book": "BookName"}
     if event.get("source") == "manual":
         return _handle_manual_trigger(event)
@@ -2087,20 +2092,20 @@ def handler(event, _context):
         logger.info("Phase-complete event: phase=%s -> driving next phase", completed)
         return _drive_next_phase(completed)
 
-    return _handle_records(event, _context)
+    return _handle_records(event, _context, deadline)
 
 
-def _handle_records(event, context=None):
+def _handle_records(event, context=None, deadline: "float | None" = None):
     """SNS/SQS records: a trigger-queue batch reports its failing records (``_handle_sqs_batch``);
     anything else is processed as one event."""
     records = event.get("Records") or []
     if records and all(r.get("eventSource") == "aws:sqs" for r in records):
-        return _handle_sqs_batch(records, context)
-    _process_records(event)
+        return _handle_sqs_batch(records, context, deadline)
+    _process_records(event, deadline)
     return None
 
 
-def _process_records(event) -> None:
+def _process_records(event, deadline: "float | None" = None) -> None:
     """Extract topics and S3 keys from SQS/SNS records, keep the manifest, route each topic."""
     topics, s3_keys = _extract_records(event)
     logger.info("Trigger topics: %s, keys: %d", topics, len(s3_keys))
@@ -2115,7 +2120,7 @@ def _process_records(event) -> None:
         except Exception as e:  # noqa: BLE001 - re-raised after routing
             manifest_error = e
 
-    _route_topics(topics, s3_keys)
+    _route_topics(topics, s3_keys, deadline)
     if manifest_error is not None:
         raise manifest_error
 
@@ -2125,7 +2130,9 @@ SQS_FALLBACK_RESERVE_MS = (
 )
 
 
-def _handle_sqs_batch(records: list, context=None) -> dict:
+def _handle_sqs_batch(
+    records: list, context=None, deadline: "float | None" = None
+) -> dict:
     """A batch from the trigger queue (task 1.2f): handled together (the S3 events of one upload
     debounce into one launch); if that fails, each record is tried on its own and only the ones
     that fail again go back to the queue (``ReportBatchItemFailures``: after 5 receives, to the
@@ -2134,11 +2141,11 @@ def _handle_sqs_batch(records: list, context=None) -> dict:
     """
     if not all(r.get("messageId") for r in records):
         _process_records(
-            {"Records": records}
+            {"Records": records}, deadline
         )  # cannot report per record: all or nothing
         return {"batchItemFailures": []}
     try:
-        _process_records({"Records": records})
+        _process_records({"Records": records}, deadline)
         return {"batchItemFailures": []}
     except Exception as e:  # noqa: BLE001 - narrowed to the failing records below
         if len(records) == 1:
@@ -2159,7 +2166,7 @@ def _handle_sqs_batch(records: list, context=None) -> dict:
             failed += [{"itemIdentifier": r["messageId"]} for r in records[i:]]
             break
         try:
-            _process_records({"Records": [record]})
+            _process_records({"Records": [record]}, deadline)
         except Exception as e:  # noqa: BLE001 - this record goes back to the queue
             failed.append({"itemIdentifier": record["messageId"]})
             _alert_record_failed(record, e)
@@ -2187,13 +2194,13 @@ def _alert_record_failed(record: dict, e: Exception) -> None:
     )
 
 
-def _route_topics(topics, s3_keys) -> None:
+def _route_topics(topics, s3_keys, deadline: "float | None" = None) -> None:
     """Route each SNS/SQS topic to its handler: content uploads -> media routing; parsed chapters
     -> Phase 2; dedup-complete -> releases the books held for the review (Phase 3 per book). (ENTITY_TOPIC is a dead path; unknown topics warn.)
     """
     for topic_name in topics:
         if topic_name == CONTENT_TOPIC:
-            _handle_content_topic(s3_keys)
+            _handle_content_topic(s3_keys, deadline=deadline)
         elif topic_name == PARSED_TOPIC:
             _queue_parsed(s3_keys)
             if _multi_doc_active():
@@ -2256,19 +2263,49 @@ def _release_dedup_review_books() -> None:
         _reconcile_phase3("dedup-complete")
 
 
-def _handle_content_topic(s3_keys: list) -> None:
+def _handle_content_topic(
+    s3_keys: list, *, retry_held: bool = False, deadline: "float | None" = None
+) -> None:
     """Handle a CONTENT_TOPIC upload batch: fire on ALL contentrepository/ uploads and route by
     media. OCR/convert/video go to their Phase-0 tasks (whose output re-triggers parse); parseable
-    keys are queued + Phase-1 launched (or seeded to the multi-doc dispatcher)."""
+    keys are queued + Phase-1 launched (or seeded to the multi-doc dispatcher). ``retry_held``: the
+    drain's re-run of held uploads (``_retry_held_uploads``): they pass the held-marker check on
+    purpose, to go through the AV gate again. ``deadline``: this invocation's Lambda end
+    (``time.monotonic()``), which the AV scan stops before."""
+    figures = _figure_keys(s3_keys)
     content = _content_keys(s3_keys)
-    if not content:
+    # an upload whose quarantine move failed is blocked by an av-scan/blocked/ marker: never
+    # processed (av_scan). A marker that cannot be read RAISES (the SQS record is retried).
+    kept = set(_av_refuse_blocked(content + figures, refuse_held=not retry_held))
+    content = [k for k in content if k in kept]
+    figures = [k for k in figures if k in kept]
+    if not content and not figures:
         logger.info("No processable content in upload batch — nothing to do")
         return
+    parse_keys = _gate_and_route_media(content, figures, deadline)
+    if parse_keys:
+        _start_parse(parse_keys)
+
+
+def _gate_and_route_media(
+    content: list, figures: list, deadline: "float | None" = None
+) -> list:
+    """AV-gate the batch, then send its binaries to their Phase-0 tasks; return the parse keys.
+
+    AV gate (demand-launched, binary-only): scan pdf/image/video/office AND the book's figures
+    BEFORE any parser (fitz/ffmpeg/torch/pandoc) touches the bytes, in ONE gate pass (one scan
+    launch per ~85 keys). Infected/unscannable -> quarantine + alert + freeze-submitter
+    (fail-closed); only clean binaries proceed. Figures are scanned, never routed anywhere.
+    """
     ocr_keys, convert_keys, video_keys, parse_keys = _split_by_media(content)
-    # AV gate (demand-launched, binary-only): scan pdf/image/video/office BEFORE any parser
-    # (fitz/ffmpeg/torch/pandoc) touches the bytes. Infected/unscannable -> quarantine + alert +
-    # freeze-submitter (fail-closed); only clean binaries proceed. Text/md skip AV entirely.
-    ocr_keys, convert_keys, video_keys = _av_gate(ocr_keys, convert_keys, video_keys)
+    ocr_keys, convert_keys, video_keys = _av_gate(
+        ocr_keys, convert_keys, video_keys, figures, deadline
+    )
+    parse_keys = _av_gate_text(
+        parse_keys, deadline
+    )  # a binary renamed .txt/.md is scanned too
+    if not content:
+        return []  # figures only: scanned above, never routed to OCR or parse
     # Raw PDFs/images -> Chandra OCR (Phase 0). OCR output later re-triggers the parse path.
     _submit_ocr_batch(ocr_keys)
     # EPUB/DOCX -> Phase-0 convert task (pandoc); its chapter-structure upload re-triggers parse.
@@ -2277,8 +2314,11 @@ def _handle_content_topic(s3_keys: list) -> None:
     # Video -> Phase-0 video task (transcribe + speaker-id) -> chapter structure -> parse.
     for k in video_keys:
         _submit_phase0(k, PHASE0_VIDEO_TASK_DEF, "content-uploaded-video", "VIDEO_KEY")
-    if not parse_keys:
-        return
+    return parse_keys
+
+
+def _start_parse(parse_keys: list) -> None:
+    """Queue the clean text keys for Phase 1 and launch it (or seed the multi-doc dispatcher)."""
     parse_keys = _validate_parse_keys(parse_keys)
     if not parse_keys:
         return
@@ -2307,7 +2347,9 @@ def _submit_ocr_batch(ocr_keys: list) -> None:
 
 
 # one ClamAV chunk: the task launch plus its result poll (av_scan._poll_av_result, 600 s), with
-# margin - a drain invocation starts a chunk only while this much time is left
+# margin - a drain invocation starts a chunk only while this much time is left. A chunk is ONE scan
+# wave (25 keys fit one task) and the scanner's shared deadline (EcsClamavScanner) stops it before
+# this invocation's end, so this assumption holds even when the task is dead
 _AV_CHUNK_BUDGET_S = 700
 
 
@@ -2395,13 +2437,23 @@ def _run_av_drain(context) -> dict:
     """
     from src.ingestion.av_scan import drain_unscanned
 
+    lambda_deadline = _lambda_deadline(context)
     remaining = context.get_remaining_time_in_millis() / 1000 if context else 900.0
     deadline = time.monotonic() + max(0.0, remaining - _AV_CHUNK_BUDGET_S)
     from src.utils import av_totals
 
+    held_lock = False  # this invocation held the drain lock (only then are held uploads retried)
     try:
         try:
-            out = drain_unscanned(s3, BUCKET, _make_av_scanner(), deadline=deadline)
+            # the drain's scans stop ``_AV_HELD_RESERVE_S`` before this Lambda's end, so the held
+            # retry below always has the time of one scan wave
+            out = drain_unscanned(
+                s3,
+                BUCKET,
+                _make_av_scanner(_before(lambda_deadline, _AV_HELD_RESERVE_S)),
+                deadline=deadline,
+            )
+            held_lock = getattr(out, "lock_held", False) is True
         except Exception as e:  # noqa: BLE001 - said; the scheduled check drains again
             observe(
                 "av",
@@ -2416,11 +2468,140 @@ def _run_av_drain(context) -> dict:
             # an earlier drain's move errors are no longer what is true now
             av_totals.set_last_errors(dynamo, {})
             return {"action": "av_drain", "ok": False}
+        # uploads the gate held (stale signature database, malformed result, scan budget, gate
+        # error) are sent through the gate again: their upload event is spent. Only by the
+        # drainer that held the lock, and BEFORE ``_after_av_drain`` starts the continue-drain
+        # (which would retry the same keys in a second invocation)
+        if held_lock:
+            _retry_held_uploads(deadline, lambda_deadline)
         return _after_av_drain(out)
     finally:
         # the backstop runs whatever the drain did - a drain that fails every time is exactly
         # when files pile up in unscanned/ (review 2026-12-11)
         av_totals.alert_if_stuck(dynamo, s3, BUCKET)
+        # files held for being unscannable (oversize/encrypted/broken) were alerted ONCE: a weekly
+        # reminder lists them rather than leaving them in silence
+        av_totals.remind_held(dynamo, s3, BUCKET)
+
+
+# uploads re-run through the gate per drain: each costs a scan, and a drain must finish in time
+_AV_HELD_RETRY_MAX = 25
+#: time kept for the held retry at the end of a drain invocation: one scan wave
+#: (``av_scan._AV_MIN_WAVE_S``, 180 s) and the scan's own end margin, so the held uploads are
+#: retried (at least one unit) every drain even under a drain backlog
+_AV_HELD_RESERVE_S = 300
+
+
+def _before(deadline: "float | None", reserve: float) -> "float | None":
+    """``deadline`` (a monotonic time, or None) ``reserve`` seconds earlier."""
+    return None if deadline is None else deadline - reserve
+
+
+#: scan tasks a drain's held retry may launch at most (config ``av.held_retry_max_tasks``): every
+#: retry costs a Fargate task, so a backlog of held uploads cannot run up the bill or the vCPU quota
+_AV_HELD_RETRY_TASKS = 8
+
+
+#: the least ``av.held_retry_max_tasks`` that works: ``_held_units`` keeps one task for the keys
+#: retried together, so with 1 an alone-held poison file would never get a task of its own (or the
+#: together keys would never run)
+_AV_HELD_RETRY_TASKS_MIN = 2
+
+
+def _held_task_cap() -> int:
+    """Config ``av.held_retry_max_tasks`` as a whole number, raised to ``_AV_HELD_RETRY_TASKS_MIN``
+    when lower; ``_AV_HELD_RETRY_TASKS`` when it is not a whole number."""
+    value = (_trigger_config().get("av") or {}).get("held_retry_max_tasks")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return _AV_HELD_RETRY_TASKS
+    return max(_AV_HELD_RETRY_TASKS_MIN, value)
+
+
+def _held_units(held: list, max_tasks: int = _AV_HELD_RETRY_TASKS) -> "list[list[str]]":
+    """The gate passes of one held retry, at most ``max_tasks`` scan tasks in all: each key held for
+    the scan deadline repeatedly on its OWN first (the longest-held first: ``take_held_detailed``
+    lists them so; a poison file is not starved by the rest), then the keys held for other reasons
+    (or only once) together. One task is always kept for the together unit when there is one, so
+    neither side starves the other. What does not fit waits for the next drain (it is the
+    longest-held then)."""
+    from src.ingestion.av_scan import chunk_keys
+
+    alone = [[h.key] for h in held if h.alone]
+    together = [h.key for h in held if not h.alone]
+    if together:
+        alone = alone[: max(0, max_tasks - 1)]
+        chunks = chunk_keys(together)[: max(1, max_tasks - len(alone))]
+        together = [k for chunk in chunks for k in chunk]
+    else:
+        alone = alone[:max_tasks]
+    return alone + ([together] if together else [])
+
+
+def _retry_held_unit(
+    unit: list, lambda_deadline: "float | None", markers: "dict | None" = None
+) -> None:
+    """One gate pass over the keys of ``unit`` that no other invocation is retrying (per-key claim,
+    then the held marker is read again: ``markers`` are the ETags ``take_held_detailed`` saw).
+    """
+    from src.ingestion.av_scan import claim_held_keys, release_held_claims
+
+    mine = claim_held_keys(s3, BUCKET, unit, markers)
+    if not mine:
+        return
+    try:
+        _handle_content_topic(mine, retry_held=True, deadline=lambda_deadline)
+    finally:
+        release_held_claims(s3, BUCKET, mine)
+
+
+def _retry_held_uploads(
+    deadline: float, lambda_deadline: "float | None" = None
+) -> None:
+    """Re-run the upload gate over the uploads it held (``av_scan.take_held_detailed``: marker +
+    same ETag, the longest-held first). A replaced or deleted upload is dropped from the list there.
+    The keys held for the scan deadline twice or more are each retried ALONE (one scan task per
+    key), so one file the scan cannot finish does not hold the others; at most
+    ``av.held_retry_max_tasks`` scan tasks are launched per drain (``_held_units``). The FIRST unit
+    always runs (the drain keeps ``_AV_HELD_RESERVE_S`` for it, so a backlog cannot starve the held
+    uploads); later units only before ``deadline``. A key is retried by one invocation only
+    (``claim_held_keys``). Never raises: a failure is alerted and the markers stay for the next
+    drain.
+    """
+    if not AV_SCAN_ENABLED:
+        return
+    from src.ingestion.av_scan import take_held_detailed
+
+    try:
+        held = take_held_detailed(
+            s3, BUCKET, _AV_HELD_RETRY_MAX, _make_av_scanner(lambda_deadline)
+        )
+        if not held:
+            return
+        units = _held_units(held, _held_task_cap())
+        observe(
+            "av",
+            "held_retry",
+            status="ok",
+            count=len(held),
+            retried=sum(len(u) for u in units),
+            units=len(units),
+        )
+        markers = {h.key: h.marker_etag for h in held}
+        for i, unit in enumerate(units):
+            if i and time.monotonic() >= deadline:
+                break  # the rest is retried by the next drain
+            _retry_held_unit(unit, lambda_deadline, markers)
+    except (
+        Exception
+    ) as e:  # noqa: BLE001 - said; the markers stay, the next drain retries
+        observe_error(
+            "av",
+            "held_retry_failed",
+            err=type(e).__name__,
+            note="re-running the upload gate over the held uploads failed; their markers stay "
+            "(av-scan/held/) and the next 15-minute drain retries. Read the trigger Lambda log "
+            "for the traceback",
+        )
 
 
 def _after_av_drain(out) -> dict:
@@ -2851,59 +3032,99 @@ def _cancel_delayed_teardown():
         pass  # Schedule may not exist
 
 
-def _av_gate(ocr_keys, convert_keys, video_keys):
+def _av_gate(
+    ocr_keys, convert_keys, video_keys, figures=(), deadline: "float | None" = None
+):
     """Scan binary keys before any parser touches them; return the clean subsets.
 
     Demand-launched + binary-only: all three track lists are binaries, so when AV
-    is enabled and any are present, launch the ClamAV scan task over them.
+    is enabled and any are present, launch the ClamAV scan task over them. ``figures``: a book's
+    ``_figures/`` keys, scanned in the same pass (their verdicts are applied by the gate itself:
+    a figure is never routed anywhere, so nothing of it is returned).
     Infected/unscannable keys are quarantined + alerted + freeze-hooked inside the
     gate (fail-closed); only clean keys are returned to proceed. When AV is
     disabled, the lists pass through unchanged. Fail-safe: on any gate error we
-    fail closed by dropping the binaries from this batch (they stay in S3 for a
-    retry) rather than advancing unscanned bytes.
+    fail closed: alert and raise (``_av_gate_failed``), so the SQS record is retried, rather
+    than advancing unscanned bytes or dropping the upload.
     """
-    binaries = list(ocr_keys) + list(convert_keys) + list(video_keys)
+    binaries = list(ocr_keys) + list(convert_keys) + list(video_keys) + list(figures)
     if not AV_SCAN_ENABLED or not binaries:
         return ocr_keys, convert_keys, video_keys
     try:
-        return _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries)
+        return _av_scan_and_filter(
+            ocr_keys, convert_keys, video_keys, binaries, deadline
+        )
     except Exception as e:  # noqa: BLE001 - fail closed: do not advance unscanned
-        logger.error("AV gate failed (failing closed, binaries held): %s", e)
-        return [], [], []
+        _av_gate_failed(binaries, e, "binaries")
 
 
-def _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries):
-    """Run the ClamAV scan over ``binaries`` and return the clean subsets.
+_AV_GATE_FAILED_KEYS_MAX = 20  # keys named in the alert (the count says the rest)
 
-    Success path of _av_gate, extracted verbatim. Any exception propagates to the
-    caller's fail-closed handler (which drops the binaries) — this helper does NOT
-    swallow errors, preserving the fail-closed gate.
-    """
+
+def _av_gate_failed(keys, e: Exception, what: str) -> NoReturn:
+    """The AV gate itself failed over ``keys`` (e.g. the scanner task would not launch): alert
+    (actionable) and RAISE, so the SQS record is not acked and is retried (``_handle_sqs_batch``
+    returns only the failing records; after 5 receives they land in the alarmed trigger DLQ).
+    The upload is never quarantined, moved or marked for a gate failure: it is not infected, and
+    it is not advanced. A re-run over an upload already judged is idempotent."""
+    observe_error(
+        "av",
+        "gate_failed",
+        keys=",".join(list(keys)[:_AV_GATE_FAILED_KEYS_MAX]),
+        count=len(keys),
+        what=what,
+        err=type(e).__name__,
+        note=f"the AV gate raised ({type(e).__name__}) over {len(keys)} {what}, so none was "
+        "advanced (fail-closed) and none was moved or dropped: the trigger message goes back "
+        "to the queue and is retried, and after 5 receives lands in the alarmed trigger DLQ "
+        "(<env>-wwii-trigger-dlq-not-empty). Read the trigger Lambda log for the traceback; "
+        "check the ClamAV task (AvScanTaskDef) and this role's ecs:RunTask and S3 access",
+    )
+    raise e
+
+
+def _av_run_gate(keys, held: str, deadline: "float | None" = None):
+    """Run the AV gate (``av_scan.scan_and_gate``) over ``keys``; return the set that is clear to
+    proceed. Logs what it quarantined/held, adds the run's AV totals, says what stayed unscanned.
+    Any exception propagates to the caller's fail-closed handler."""
     from src.ingestion.av_scan import scan_and_gate
 
     outcome = scan_and_gate(
         s3,
         BUCKET,
-        binaries,
-        _make_av_scanner(),
+        keys,
+        _make_av_scanner(deadline),
         region=get_aws_region(),
     )
-    clean = set(outcome.clean_keys)
     if outcome.quarantined_keys or outcome.unscanned_keys:
         logger.warning(
             "AV gate: %d of %d binaries quarantined, %d unscanned (held, not advanced)",
             len(outcome.quarantined_keys),
-            len(binaries),
+            len(keys),
             len(outcome.unscanned_keys),
         )
     _add_av_totals(outcome, gate=True)
-    _say_drain_left(
-        outcome,
-        where="gate",
-        held="the scanner gave no verdict for these binaries, so they were held back from "
-        "this batch (never advanced unscanned) and stay in S3 for a retry. If it repeats, "
-        "check the ClamAV task (AvScanTaskDef) logs",
-    )
+    _say_drain_left(outcome, where="gate", held=held)
+    return set(outcome.clean_keys)
+
+
+_AV_GATE_HELD = (
+    "the scanner gave no verdict for these binaries, so they were held back from "
+    "this batch (never advanced unscanned) and stay in S3 for a retry. If it repeats, "
+    "check the ClamAV task (AvScanTaskDef) logs"
+)
+
+
+def _av_scan_and_filter(
+    ocr_keys, convert_keys, video_keys, binaries, deadline: "float | None" = None
+):
+    """Run the ClamAV scan over ``binaries`` and return the clean subsets.
+
+    Success path of _av_gate. Any exception propagates to the caller's fail-closed handler
+    (``_av_gate_failed``: alert + raise) — this helper does NOT swallow errors, preserving the
+    fail-closed gate.
+    """
+    clean = _av_run_gate(binaries, _AV_GATE_HELD, deadline)
     return (
         [k for k in ocr_keys if k in clean],
         [k for k in convert_keys if k in clean],
@@ -2911,12 +3132,78 @@ def _av_scan_and_filter(ocr_keys, convert_keys, video_keys, binaries):
     )
 
 
-def _make_av_scanner():
+def _figure_keys(s3_keys) -> list:
+    """A batch's derived-figure objects (``_is_derived_figure``, no folder markers), each once:
+    never OCR'd or parsed, but scanned like any other binary (``_av_gate``)."""
+    return [
+        k
+        for k in dict.fromkeys(s3_keys)
+        if _is_derived_figure(k) and not k.endswith("/")
+    ]
+
+
+def _av_gate_text(parse_keys, deadline: "float | None" = None):
+    """The AV gate for the keys named as text (.md/.txt/...): ``scan_and_gate`` reads each (a text
+    suffix is no proof of text) and scans the ones that are not text - a binary renamed ``.txt``
+    must not reach a parser unscanned. Returns the keys clear to proceed; on any gate error it
+    alerts and raises (fail-closed, as ``_av_gate``, one path: ``_av_gate_failed``)."""
+    if not AV_SCAN_ENABLED or not parse_keys:
+        return parse_keys
+    try:
+        clean = _av_run_gate(list(parse_keys), _AV_GATE_HELD, deadline)
+    except Exception as e:  # noqa: BLE001 - fail closed: do not advance unscanned
+        _av_gate_failed(parse_keys, e, "text uploads")
+    return [k for k in parse_keys if k in clean]
+
+
+def _av_refuse_blocked(keys, *, refuse_held: bool = True):
+    """``keys`` without the blocked uploads (their quarantine move failed: an
+    ``av-scan/blocked/`` marker names the key's current ETag; av_scan retries the move) and the
+    held ones (``av-scan/held/``: the scan could not judge them; ``refuse_held=False`` only for the
+    gate's own retry of them): such a file is never processed. The ONE check (``av_scan.refuse_blocked``) every reader of
+    contentrepository/ makes: the phase tasks' downloads call it too (ecs_entrypoint). A marker
+    that cannot be read raises (alerted), so the SQS record is retried, not acked.
+    """
+    from src.ingestion.av_scan import refuse_blocked
+
+    return refuse_blocked(
+        s3,
+        BUCKET,
+        keys,
+        refuse_held=refuse_held,
+        then="the trigger message goes back to the queue and is retried (after 5 receives it "
+        "lands in the alarmed trigger DLQ); fix the trigger role's s3:ListBucket on the bucket "
+        "and s3:GetObject on av-scan/blocked/ and av-scan/held/",
+    )
+
+
+def _lambda_deadline(context) -> "float | None":
+    """``time.monotonic()`` at which THIS invocation's Lambda timeout hits (None: not known, e.g.
+    no Lambda context). It is passed down to ``_make_av_scanner``: the scan stops before it, so
+    dead scan tasks end in held uploads, not a Lambda timeout."""
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    try:
+        return time.monotonic() + float(remaining()) / 1000  # type: ignore[misc]
+    except (
+        TypeError,
+        ValueError,
+    ):  # no (usable) Lambda context: the scan has its own window
+        return None
+
+
+def _make_av_scanner(deadline: "float | None" = None):
     """The shared ECS ClamAV scanner, wired with THIS lambda's _run_task + s3 + task def (same code
-    all phases — the scanner class lives in src.ingestion.av_scan)."""
+    all phases — the scanner class lives in src.ingestion.av_scan). ``deadline``: this
+    invocation's Lambda end (``_lambda_deadline``)."""
     from src.ingestion.av_scan import EcsClamavScanner
 
-    return EcsClamavScanner(_run_task, s3, AV_SCAN_TASK_DEF)
+    return EcsClamavScanner(
+        _run_task,
+        s3,
+        AV_SCAN_TASK_DEF,
+        max_parallel=(_trigger_config().get("av") or {}).get("max_parallel_scans"),
+        deadline=deadline,
+    )
 
 
 _SOURCE_BIND_MAX_BYTES = int(os.environ.get("SOURCE_BIND_MAX_BYTES", str(512 << 20)))

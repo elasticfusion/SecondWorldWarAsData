@@ -77,8 +77,14 @@ if it is false outside dev/local/test.
 - **Clean** → the key proceeds to its track.
 - **Infected** → **quarantine** (moved to `quarantine/{key}`, *not* deleted) +
   reject-to-review `needs-review/av-infected/` + alert + **freeze-submitter hook**.
-- **Unscannable** (scanner outage/error/timeout, or a binary the scanner didn't
-  report on) → **fail-closed**: quarantined-for-review, never advanced unscanned.
+- **Unscannable** (a file ClamAV cannot judge: encrypted, broken, over its limits; or one file that
+  ran into the scan deadline of a full poll window four times while the scanner was alive) →
+  **fail-closed**: quarantined (moved, never deleted) with a `needs-review/av-unscannable/` marker
+  (not `av-infected`, no submitter freeze), never advanced unscanned. A scan that merely did not
+  finish (stale signature database, malformed result, no verdict, scanner outage) is **held**, not
+  quarantined: it stays at its key, `av-scan/held/` retries it every drain, and it is never advanced
+  until judged. An operator who scanned a quarantined or long-held file offline releases it with
+  `scripts/av_release.py` (RUNBOOK).
 
 ### NOT invoked (skipped) — and the underlying assumptions
 | Input | AV? | Underlying assumption (why skipping is safe) |
@@ -168,7 +174,8 @@ Categories in use:
 | `convert-failed` | pandoc failed AND Grok MD-correction could not recover |
 | `convert-error` | the convert task raised (`phase0_convert`, fail-safe off-ramp) |
 | `bad-markdown` | a direct `.md/.txt` upload with fewer than `PARSE_MIN_USABLE_CHARS` (20) usable characters (`_validate_parse_keys`) |
-| `av-infected` | ClamAV found a signature (or the file was unscannable) |
+| `av-infected` | ClamAV found a signature |
+| `av-unscannable` | ClamAV could not judge the file (encrypted, broken, over its limits, or a single file that timed out four times while the scanner was alive); release with `scripts/av_release.py` after an offline scan |
 | `unnamed-upload` / `source-renamed` | no safe slug / already ingested under another slug |
 | `duplicate` / `title-collision` / `model-unavailable` | title-sameness check at launch (`_resolve_title_identity`): same work already ingested, same title but a different work, or the Grok model unavailable |
 | `metadata` | raised in `src/ingestion/review_reject.py` (source-metadata completeness) |

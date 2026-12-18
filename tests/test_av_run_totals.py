@@ -45,18 +45,28 @@ class _Table:
 
 
 class _S3:
-    def __init__(self, ages_h, extra=()):
+    def __init__(self, ages_h, extra=(), markers=()):
         now = dt.datetime.now(dt.timezone.utc)
         self.contents = [
             {
                 "Key": f"unscanned/find-pages/pages/{i}.html",
+                "ETag": f'"e{i}"',
                 "LastModified": now - dt.timedelta(hours=h),
             }
             for i, h in enumerate(ages_h)
         ] + [{"Key": k, "LastModified": now - dt.timedelta(hours=99)} for k in extra]
+        # oversize markers, given as (key, etag)
+        self.markers = [
+            {"Key": f"av-scan/oversize/{k}.{e}.json", "LastModified": now}
+            for k, e in markers
+        ]
 
     def get_paginator(self, name):
-        return SimpleNamespace(paginate=lambda **k: [{"Contents": self.contents}])
+        def paginate(Bucket, Prefix):
+            both = self.contents + self.markers
+            return [{"Contents": [o for o in both if o["Key"].startswith(Prefix)]}]
+
+        return SimpleNamespace(paginate=paginate)
 
 
 # --- the counters ------------------------------------------------------------------------------
@@ -95,6 +105,7 @@ def test_a_flooded_zone_is_counted_up_to_the_cap(monkeypatch):
         3,
         pytest.approx(3, abs=0.1),
         True,
+        0,
     )
 
 
@@ -153,6 +164,37 @@ def test_files_stuck_past_the_limit_alert_once_a_day(monkeypatch):
         and fields["files"] == 1
         and "once a day" in fields["note"]
     )
+
+
+def test_a_held_oversize_file_is_counted_apart_and_never_stuck(monkeypatch):
+    monkeypatch.setenv("AV_STUCK_ALERT_HOURS", "6")
+    s3 = _S3([50.0, 1.0], markers=[("unscanned/find-pages/pages/0.html", "e0")])
+    w = av_totals.waiting(s3, "b")
+    assert (w.files, w.held) == (1, 1) and w.oldest_hours < 2  # the old one is held
+    assert not av_totals.is_stuck(w)
+    claims, sent = [], []
+    monkeypatch.setattr(
+        "src.utils.alert_window.claim", lambda *a, **k: claims.append(1) or True
+    )
+    monkeypatch.setattr(
+        av_totals, "observe_alert", lambda s, e, **k: sent.append(e) or True
+    )
+    assert av_totals.alert_if_stuck(None, s3, "b") is False
+    assert sent == [] and claims == []  # no repeated alert for a file already alerted
+
+
+def test_a_marker_for_other_bytes_does_not_hold_the_file(monkeypatch):
+    s3 = _S3([50.0], markers=[("unscanned/find-pages/pages/0.html", "old-etag")])
+    w = av_totals.waiting(s3, "b")
+    assert (w.files, w.held) == (1, 0) and av_totals.is_stuck(w)
+
+
+def test_the_run_line_names_held_files_without_asking_for_action():
+    line = av_totals.run_line(
+        {"promoted": 1}, {"promoted": 1}, av_totals.Waiting(0, 0.0, False, 2), {}
+    )
+    assert "2 file(s) held in unscanned/" in line.line
+    assert not line.action and not line.empty
 
 
 def test_an_undelivered_stuck_alert_gives_its_day_back(monkeypatch):
@@ -232,7 +274,7 @@ def _failed_move(**kw):
             errors=errors,
             **kw,
         )
-    assert ok is False
+    assert ok is None
     return sent[0], errors
 
 
@@ -252,7 +294,7 @@ def test_the_gate_quarantine_and_the_infected_move_ask_for_the_alert():
 
     seen = []
     with mock.patch.object(
-        av_scan, "_move_object", lambda *a, **k: seen.append(k.get("alert")) or False
+        av_scan, "_move_object", lambda *a, **k: seen.append(k.get("alert")) or None
     ):
         av_scan._quarantine(
             mock.Mock(),
@@ -294,8 +336,8 @@ def test_an_infected_file_whose_move_keeps_failing_is_counted_once(monkeypatch):
     """Two drains fail to move the same infected upload, the third moves it: one infected."""
     from src.ingestion import av_scan
 
-    moves = iter([False, False, True])
-    monkeypatch.setattr(av_scan, "_move_infected", lambda *a: next(moves))
+    moves = iter([None, None, "quarantine-v1"])
+    monkeypatch.setattr(av_scan, "_move_infected", lambda *a, **k: next(moves))
     monkeypatch.setattr(av_scan, "_submitter_identity", lambda *a: "")
     monkeypatch.setattr(av_scan, "freeze_submitter", lambda *a, **k: None)
     monkeypatch.setattr(av_scan, "reject_to_review", lambda *a, **k: None)

@@ -183,3 +183,27 @@ def test_handler_multiple_records():
         out = sf.handler(ev, None)
     assert out["count"] == 2
     assert sns.publish.call_count == 2
+
+
+def test_an_object_key_in_an_alert_cannot_open_a_slack_link_or_mention():
+    """S-L5: keys come from uploaded file names. ``<``, ``>`` and ``&`` are escaped by the ONE shared
+    formatter (so ``<url|label>``, ``<!channel>`` and ``<@U123>`` are shown, never acted on, and the
+    ``|`` is inert without them) for the description and the title alike."""
+    key = "contentrepository/x/<!channel>|<https://evil.example|click> & <@U123>.pdf"
+    out = sf._to_chatbot_custom(f"AV {key}", f"{key} was held")
+    for text in (out["content"]["description"], out["content"]["title"]):
+        assert "<" not in text and ">" not in text
+        assert "&lt;!channel&gt;" in text
+    # the only angle brackets left are the formatter's own View-logs link
+    assert all(s.startswith("<https://") for s in out["content"]["nextSteps"])
+
+
+def test_a_backtick_in_an_alert_cannot_open_a_code_span_and_the_nextsteps_links_survive():
+    """S-L5: a backtick in a key would open/close a Slack code span; it is replaced. The formatter's
+    own ``<url|label>`` link is built after the escape, so it keeps its markup."""
+    out = sf._to_chatbot_custom("AV `x`", "key a`b`c was held")
+    for text in (out["content"]["description"], out["content"]["title"]):
+        assert "`" not in text
+    assert "a'b'c" in out["content"]["description"]
+    link, *_rest = out["content"]["nextSteps"]
+    assert link.startswith("<https://") and "|View logs" in link and link.endswith(">")

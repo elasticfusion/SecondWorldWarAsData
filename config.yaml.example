@@ -186,6 +186,14 @@ batch:
 provenance_validation:
   gate: warn
 
+# Antivirus scan (the trigger Lambda's ClamAV launcher). Optional; absent = the default.
+av:
+  max_parallel_scans: 4                # ClamAV Fargate tasks launched at once (Fargate vCPU quota);
+                                       #   more chunks wait for the next wave, never dropped
+  held_retry_max_tasks: 8              # (minimum 2: a lower number is raised to 2) most ClamAV tasks one drain's held-upload retry launches (cost + Fargate
+                                       #   vCPU cap): files held for a scan deadline run alone, one task each;
+                                       #   the rest wait for the next drain, longest-held first
+
 # Deduplication scoring. All values optional — if a key (or the whole block) is
 # absent, the built-in defaults below are used (= current behavior). Auto-merge stays
 # conservative: with these defaults, nothing new auto-merges beyond byte-identical

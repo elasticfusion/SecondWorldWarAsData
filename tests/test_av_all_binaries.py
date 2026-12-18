@@ -153,7 +153,7 @@ class _S3:
     def put_object(self, Bucket, Key, Body):
         self.puts.append(Key)
 
-    def head_object(self, Bucket, Key):
+    def head_object(self, Bucket, Key, **kw):
         if Key not in self.present:
             err = KeyError(Key)
             err.response = {
@@ -204,7 +204,7 @@ def _drain_world(monkeypatch, keys, verdict="clean"):
     scanned = []
     monkeypatch.setattr(av_scan, "_acquire_drain_lock", lambda c, b: object())
     monkeypatch.setattr(av_scan, "_release_drain_lock", lambda c, b, lock: None)
-    monkeypatch.setattr(av_scan, "_list_unscanned_keys", lambda c, b: list(keys))
+    monkeypatch.setattr(av_scan, "_list_unscanned", lambda c, b: {k: "" for k in keys})
 
     def scan_chunk(client, bucket, chunk, scanner, region=""):
         scanned.append(list(chunk))
@@ -299,7 +299,7 @@ def test_a_drain_that_made_no_progress_does_not_reinvoke(monkeypatch):
     monkeypatch.setattr(
         av, "drain_unscanned", lambda *a, **k: av.AvOutcome(more=True)
     )  # deadline reached, nothing decided
-    monkeypatch.setattr(th, "_make_av_scanner", lambda: object())
+    monkeypatch.setattr(th, "_make_av_scanner", lambda *a: object())
     monkeypatch.setattr(th, "_start_av_drain", lambda reason: started.append(reason))
     th._run_av_drain(None)
     assert started == []
@@ -319,7 +319,7 @@ def test_a_drain_with_keys_left_hands_them_to_a_new_invocation(monkeypatch):
 
     started = []
     monkeypatch.setattr(av, "drain_unscanned", drain)
-    monkeypatch.setattr(th, "_make_av_scanner", lambda: object())
+    monkeypatch.setattr(th, "_make_av_scanner", lambda *a: object())
     monkeypatch.setattr(th, "_start_av_drain", lambda reason: started.append(reason))
 
     class _Ctx:

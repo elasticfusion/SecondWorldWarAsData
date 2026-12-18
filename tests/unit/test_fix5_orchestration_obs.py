@@ -243,7 +243,7 @@ def test_a_manifest_failure_still_routes_then_raises(th, monkeypatch):
     monkeypatch.setattr(
         th, "_update_manifest", mock.Mock(side_effect=RuntimeError("s3 down"))
     )
-    monkeypatch.setattr(th, "_route_topics", lambda t, k: routed.append((t, k)))
+    monkeypatch.setattr(th, "_route_topics", lambda t, k, d=None: routed.append((t, k)))
     with pytest.raises(RuntimeError):
         th._process_records({})
     assert routed == [(["t"], ["k"])]

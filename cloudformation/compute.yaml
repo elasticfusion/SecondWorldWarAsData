@@ -397,23 +397,100 @@ Resources:
       LogGroupName: !Sub /ecs/${EnvironmentName}-wwii-av-scan
       RetentionInDays: 30
 
+  # The two AV tasks run under roles of their own (review round 1, SEC M3): the scan result JSON
+  # (av-scan/results/) and the signature database (clamav-sigs/) decide what is cleared, so only
+  # these roles may write them - the DataBucketPolicy (storage.yaml, DenyAvResultsPutExceptScanTask
+  # / DenyAvSignatureWritesExceptFreshclam) denies every other principal, the ECS task role and the
+  # trigger included. The role NAMES are fixed (the bucket policy names them; a test pins both).
+  AvScanTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-av-scan-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AvScan
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadScannedObjectsAndSignatures
+                # the objects it is asked to scan (the upload gate: contentrepository/; the drain:
+                # unscanned/) and the signature database it syncs. HeadObject (size ordering) needs
+                # s3:GetObject too. Nothing else is readable.
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/unscanned/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/clamav-sigs/*
+              - Sid: ListBucket
+                # no s3:prefix condition on purpose (see the section comment above): without a
+                # bucket-level ListBucket S3 answers a GetObject of a MISSING key with 403, and the
+                # result entry would not say the object vanished. The signature sync lists clamav-sigs/.
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucketName}
+              - Sid: WriteResults
+                # the ONLY writer of the verdict JSON (bucket policy: nobody else may)
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${DataBucketName}/av-scan/results/*
+
+  AvFreshclamTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-av-freshclam-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AvFreshclam
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteSignatures
+                # the ONLY writer of the signature database (bucket policy: nobody else may);
+                # upload_file is multipart above 8 MB (main.cvd is ~160 MB)
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                Resource: !Sub arn:aws:s3:::${DataBucketName}/clamav-sigs/*
+              - Sid: Alerts
+                # a failed refresh alerts (av_entrypoint._freshclam_fail -> observe_error)
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+
   AvScanTaskDef:
     Type: AWS::ECS::TaskDefinition
     Properties:
       Family: !Sub ${EnvironmentName}-wwii-av-scan
       # Fargate so ANY size scans (incl. 2.4GB video) with no Lambda /tmp cliff.
+      # Sized for a 4000M file (AV_MAX_FILESIZE): 8 GiB RAM holds the signature DB (~1.5 GiB);
+      # the default 20 GiB ephemeral disk holds the file (4000M) + an archive unpacked up to
+      # AV_MAX_SCANSIZE (3900M) + the signatures (~0.3 GiB) = ~8 GiB, one file at a time.
       Cpu: '2048'
       Memory: '8192'
       NetworkMode: awsvpc
       RequiresCompatibilities: [FARGATE]
-      TaskRoleArn: !Ref ECSTaskRoleArn
+      TaskRoleArn: !GetAtt AvScanTaskRole.Arn
       ExecutionRoleArn: !Ref ECSTaskExecutionRoleArn
       ContainerDefinitions:
         - Name: clamav
           Image: !Ref AvImageUri
           StopTimeout: 60
           # Syncs signatures from s3://bucket/clamav-sigs/, clamscan's each key in
-          # AV_KEYS, writes av-scan/results/{run}.json = {key:{verdict,signature}}.
+          # AV_KEYS, writes av-scan/results/{run}.json = {db:{built_at,version},
+          # results:{key:{verdict,signature,detail,etag,version_id,size}}}. etag = the object
+          # that was scanned: the trigger promotes only while the key still has it.
           Command: ['scan']
           Environment:
             - Name: AWS_DEFAULT_REGION
@@ -424,6 +501,11 @@ Resources:
               Value: clamav-sigs/
             - Name: NOTIFICATION_TOPIC_ARN
               Value: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
+            # the scan's total time budget: the result is written well inside the trigger's 600 s
+            # poll (task start + signature sync take ~1-2 min of it); files not reached are
+            # reported error/scan_budget (held, retried), never silently dropped
+            - Name: AV_SCAN_BUDGET_S
+              Value: '420'
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -441,7 +523,7 @@ Resources:
       Memory: '2048'
       NetworkMode: awsvpc
       RequiresCompatibilities: [FARGATE]
-      TaskRoleArn: !Ref ECSTaskRoleArn
+      TaskRoleArn: !GetAtt AvFreshclamTaskRole.Arn
       ExecutionRoleArn: !Ref ECSTaskExecutionRoleArn
       ContainerDefinitions:
         - Name: freshclam
@@ -456,12 +538,53 @@ Resources:
               Value: !Ref DataBucketName
             - Name: AV_SIG_PREFIX
               Value: clamav-sigs/
+            # a failed refresh alerts (observe_error -> this topic -> email + Slack): stale
+            # signatures stop the trigger from clearing files after AV_DB_MAX_AGE_DAYS
+            - Name: NOTIFICATION_TOPIC_ARN
+              Value: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${EnvironmentName}-wwii-phase2-complete
           LogConfiguration:
             LogDriver: awslogs
             Options:
               awslogs-group: !Ref AvScanLogGroup
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: freshclam
+
+  # EventBridge (events.amazonaws.com) runs the daily freshclam task with this role, which is its
+  # own (least privilege): the ECS task role cannot be assumed by EventBridge and may not pass
+  # AvFreshclamTaskRole. It can start ONLY the freshclam task definition on the pipeline cluster
+  # and pass only the freshclam task role and the shared execution role to ECS.
+  AvFreshclamScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-wwii-av-freshclam-schedule-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunFreshclam
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RunFreshclamTask
+                Effect: Allow
+                Action: ecs:RunTask
+                # every revision of the freshclam family (a new revision is registered per deploy)
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${EnvironmentName}-wwii-av-freshclam:*
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EnvironmentName}-wwii-pipeline
+              - Sid: PassFreshclamRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt AvFreshclamTaskRole.Arn
+                  - !Ref ECSTaskExecutionRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
 
   AvFreshclamSchedule:
     Type: AWS::Events::Rule
@@ -473,7 +596,7 @@ Resources:
       Targets:
         - Id: freshclam
           Arn: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EnvironmentName}-wwii-pipeline
-          RoleArn: !Ref ECSTaskRoleArn
+          RoleArn: !GetAtt AvFreshclamScheduleRole.Arn
           EcsParameters:
             TaskDefinitionArn: !Ref AvSignatureUpdateTaskDef
             TaskCount: 1
@@ -718,6 +841,25 @@ Resources:
                   - !Sub arn:aws:s3:::${DataBucketName}/find-pages/*
                   - !Sub arn:aws:s3:::${DataBucketName}/link-lists/*
                   - !Sub arn:aws:s3:::${DataBucketName}/corpus-links/*
+              # The AV gate copies the exact scanned version (CopySource VersionId, from
+              # unscanned/ and contentrepository/) and reads back the exact copy (head_object
+              # VersionId, on quarantine/ and the staged destinations, av_scan.STAGED_PREFIXES).
+              # Without this both are 403 and no quarantine or promotion completes (round-10
+              # review). Limited to those prefixes (least privilege: no old versions elsewhere).
+              - Sid: S3ReadExactVersion
+                Effect: Allow
+                Action: s3:GetObjectVersion
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}/contentrepository/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/unscanned/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/quarantine/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/output/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/artifacts/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/person_photos/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/award_sources/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/find-pages/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/link-lists/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/corpus-links/*
               - Sid: S3List
                 Effect: Allow
                 Action: s3:ListBucket
@@ -732,7 +874,18 @@ Resources:
                   - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
                   - !Sub arn:aws:s3:::${DataBucketName}/unscanned/*
                   - !Sub arn:aws:s3:::${DataBucketName}/quarantine/*
-                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/*
+                  # the AV state the trigger writes (av_scan.py): blocked/ held/ held-claim/ oversize/
+                  # infected/ markers, quarantine-reason/ records and last_verdict.json. NOT av-scan/results/ (the scan task's) nor
+                  # av-scan/released/ (an operator's): storage.yaml denies those to every other principal
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/blocked/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/held/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/held-claim/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/oversize/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/infected/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/last_verdict.json
+                  # why a file was quarantined (av_scan._write_quarantine_reason): scripts/av_release.py
+                  # trusts it for the category
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/quarantine-reason/*
                   # promotion destinations of av_scan._move_key: exactly av_scan.STAGED_PREFIXES
                   # (tests/unit/test_lambda_roles.py pins the two together). output/* because
                   # ecs_entrypoint.s3_sync_up stages any binary under output/
@@ -755,7 +908,10 @@ Resources:
                   - !Sub arn:aws:s3:::${DataBucketName}/ocr-output/*
                   - !Sub arn:aws:s3:::${DataBucketName}/needs-review/*
                   - !Sub arn:aws:s3:::${DataBucketName}/unscanned/*
-                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/*
+                  # only the markers the trigger removes (av_scan._delete_blocked_marker, claims)
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/blocked/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/held/*
+                  - !Sub arn:aws:s3:::${DataBucketName}/av-scan/held-claim/*
                   - !Sub arn:aws:s3:::${DataBucketName}/output/photos/*
                   - !Sub arn:aws:s3:::${DataBucketName}/output/maps/*
                   - !Sub arn:aws:s3:::${DataBucketName}/output/images/*
@@ -810,6 +966,14 @@ Resources:
                 Resource:
                   - !Ref ECSTaskRoleArn
                   - !Ref ECSTaskExecutionRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: PassAvScanTaskRole
+                # the ClamAV scan task runs under its own least-privilege role (AvScanTaskRole)
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt AvScanTaskRole.Arn
                 Condition:
                   StringEquals:
                     iam:PassedToService: ecs-tasks.amazonaws.com

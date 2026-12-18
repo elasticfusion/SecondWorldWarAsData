@@ -124,6 +124,34 @@ def batch_phase2_param(action: str, requested: Optional[str], existing: list) ->
     return {"ParameterKey": "BatchPhase2", "ParameterValue": "true"}
 
 
+def _av_arns_param(
+    key: str, action: str, requested: Optional[str], existing: list
+) -> dict:
+    """CloudFormation parameter dict for a comma-separated ARN-list parameter of the AV bucket policy.
+
+    update_stack resets an omitted parameter to the template default (empty = nobody), so the live
+    value is kept (UsePreviousValue) unless ``requested`` (comma-separated ARNs) is given; a
+    parameter new to the stack falls back to '' (the template validates the ARNs).
+    """
+    if requested is not None:
+        return {"ParameterKey": key, "ParameterValue": requested}
+    if action == "update" and any(p.get("ParameterKey") == key for p in existing):
+        return {"ParameterKey": key, "UsePreviousValue": True}
+    return {"ParameterKey": key, "ParameterValue": ""}
+
+
+def av_release_operators_param(
+    action: str, requested: Optional[str], existing: list
+) -> dict:
+    """``AvReleaseOperatorArns``: who may write AV release records (see ``_av_arns_param``)."""
+    return _av_arns_param("AvReleaseOperatorArns", action, requested, existing)
+
+
+def av_admins_param(action: str, requested: Optional[str], existing: list) -> dict:
+    """``AvAdminArns``: who may DELETE under av-scan/ (never put; see ``_av_arns_param``)."""
+    return _av_arns_param("AvAdminArns", action, requested, existing)
+
+
 def cmd_deploy(args):
     """Deploy or update the CloudFormation stack."""
     if not cmd_validate(args):
@@ -224,6 +252,12 @@ def cmd_deploy(args):
                 },
                 batch_phase2_param(
                     action, getattr(args, "batch_phase2", None), existing_params
+                ),
+                av_release_operators_param(
+                    action, getattr(args, "av_release_operators", None), existing_params
+                ),
+                av_admins_param(
+                    action, getattr(args, "av_admins", None), existing_params
                 ),
                 {"ParameterKey": "GpuAz1", "ParameterValue": gpu_az1},
                 {"ParameterKey": "GpuAz2", "ParameterValue": gpu_az2},
@@ -368,6 +402,21 @@ def main():
         choices=["true", "false"],
         help="Phase-2 extraction mode (BATCH_PHASE2): true = async xAI Batch API, false = "
         "synchronous. Omitted = keep the live value.",
+    )
+
+    deploy_parser.add_argument(
+        "--av-release-operators",
+        default=None,
+        help="AvReleaseOperatorArns: comma-separated IAM role/user ARNs allowed to write AV release "
+        "records (RUNBOOK). Omitted = keep the live value.",
+    )
+
+    deploy_parser.add_argument(
+        "--av-admins",
+        default=None,
+        help="AvAdminArns: comma-separated IAM role/user ARNs allowed to DELETE (not write) under "
+        "av-scan/ (RUNBOOK; an IAM Identity Center role ARN includes its path "
+        "role/aws-reserved/sso.amazonaws.com/...). Omitted = keep the live value.",
     )
 
     args = parser.parse_args()

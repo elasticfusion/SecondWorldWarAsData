@@ -11,6 +11,9 @@ phase notice says, in ONE line:
   from the zone when the run ends, never summed per pass), with the S3 error codes of the last
   drain's failed moves (``av#last_move_errors``, overwritten by each drain).
 
+An oversize file the operator was already alerted to (``av.file_too_large_to_scan``) is held by
+the drain and counted apart (``Waiting.held``): it is not "stuck" and never re-alerts the backstop.
+
 Still alerted at once: an INFECTED file, the upload gate's scanner outage and failed quarantine
 (its files sit outside unscanned/), and the backstop - files waiting in unscanned/ longer than
 ``AV_STUCK_ALERT_HOURS``, once a day (a drain with no phase running must not hide a lasting fault).
@@ -27,6 +30,9 @@ from src.utils.observe import observe, observe_alert, observe_warn_counted
 KEY = "av#totals"
 LAST_ERRORS_KEY = "av#last_move_errors"
 STUCK_ALERT_KEY = "av#stuck_alerted"
+HELD_REMIND_KEY = "av#held_reminded"
+HELD_REMIND_SECONDS = 7 * 24 * 3600
+MAX_REMINDED = 20  # held files named in the weekly reminder (the rest is counted)
 FIELDS = ("promoted", "infected")
 UNSCANNED_PREFIX = "unscanned/"
 MAX_LISTED = 5000  # unscanned/ objects counted; more is reported as "at least"
@@ -35,11 +41,14 @@ _MAX_HOURS = 168.0
 
 class Waiting(NamedTuple):
     """What waits in unscanned/: the count (-1 unknown), the oldest's age, whether the count hit
-    MAX_LISTED (an "at least")."""
+    MAX_LISTED (an "at least"). ``held`` counts the oversize files the drain skips (already
+    alerted once, their bytes unchanged): they are NOT in ``files`` and never make a file stuck.
+    """
 
     files: int
     oldest_hours: float
     capped: bool = False
+    held: int = 0
 
 
 class RunLine(NamedTuple):
@@ -157,26 +166,36 @@ def last_errors(table: Any) -> Dict[str, int]:
     return {_safe(c): int(n) for c, n in errors.items() if _is_number(n)}
 
 
+def _list_staged(s3_client: Any, bucket: str) -> "tuple[Dict[str, tuple], bool]":
+    """(key -> (ETag, last modified) of the staged files, whether MAX_LISTED was hit). Raises."""
+    from src.ingestion.av_scan import is_staged_key
+
+    staged: Dict[str, tuple] = {}
+    for page in s3_client.get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=UNSCANNED_PREFIX
+    ):
+        for obj in page.get("Contents", []) or []:
+            if is_staged_key(obj["Key"]):
+                staged[obj["Key"]] = (
+                    obj.get("ETag", ""),
+                    obj["LastModified"].timestamp(),
+                )
+                if len(staged) >= MAX_LISTED:
+                    return staged, True
+    return staged, False
+
+
 def waiting(s3_client: Any, bucket: str, now: Optional[float] = None) -> Waiting:
     """What waits in unscanned/ (the drain's own rule for which keys are staged files), at most
     MAX_LISTED counted (at most 5 LIST requests per call; when capped, the age is the oldest of
     the keys listed, not necessarily of all). Waiting(-1, 0) when it cannot be listed (said).
+    Oversize files already alerted (marker for their current ETag) are ``held``, not waiting.
     """
-    from src.ingestion.av_scan import is_staged_key
+    from src.ingestion.av_scan import split_held_oversize
 
     now = time.time() if now is None else now
-    count, oldest = 0, now
     try:
-        for page in s3_client.get_paginator("list_objects_v2").paginate(
-            Bucket=bucket, Prefix=UNSCANNED_PREFIX
-        ):
-            for obj in page.get("Contents", []) or []:
-                if not is_staged_key(obj["Key"]):
-                    continue
-                count += 1
-                oldest = min(oldest, obj["LastModified"].timestamp())
-                if count >= MAX_LISTED:
-                    return Waiting(count, (now - oldest) / 3600.0, True)
+        staged, capped = _list_staged(s3_client, bucket)
     except Exception as e:  # noqa: BLE001 - said; the line says unknown
         observe_warn_counted(
             "av",
@@ -187,7 +206,13 @@ def waiting(s3_client: Any, bucket: str, now: Optional[float] = None) -> Waiting
             err=type(e).__name__,
         )
         return Waiting(-1, 0.0)
-    return Waiting(count, (now - oldest) / 3600.0 if count else 0.0)
+    to_scan, held = split_held_oversize(
+        s3_client, bucket, {k: etag for k, (etag, _) in staged.items()}
+    )
+    oldest = min((staged[k][1] for k in to_scan), default=now)
+    return Waiting(
+        len(to_scan), (now - oldest) / 3600.0 if to_scan else 0.0, capped, len(held)
+    )
 
 
 def _counts_part(
@@ -207,14 +232,21 @@ def _counts_part(
 
 def _waiting_parts(now_waiting: Waiting, errors: Dict[str, int]) -> list:
     """The waiting part(s) of the line ([] when nothing waits)."""
-    count, age, capped = now_waiting
+    count, age, capped, held = now_waiting
     if count < 0:
         return ["files waiting for a scan: unknown (unscanned/ could not be listed)"]
+    parts = []
+    if held:
+        parts.append(
+            f"{held} file(s) held in unscanned/ (too large to scan, alerted once; see that alert)"
+        )
     if not count:
-        return []
+        return parts
     more = "at least " if capped else ""
     seen = " seen" if capped else ""
-    parts = [f"{more}{count} file(s) wait in unscanned/, the oldest{seen} {age:.1f} h"]
+    parts.append(
+        f"{more}{count} file(s) wait in unscanned/, the oldest{seen} {age:.1f} h"
+    )
     if errors:
         parts.append(
             "the last drain's move errors: "
@@ -242,7 +274,9 @@ def run_line(
             "trigger role's permissions on the destination, no verdict at the ClamAV task"
         )
     known = before is not None and after is not None
-    empty = known and not (promoted or infected or now_waiting.files)
+    empty = known and not (
+        promoted or infected or now_waiting.files or now_waiting.held
+    )
     return RunLine(line, action, empty)
 
 
@@ -312,6 +346,64 @@ def alert_if_stuck(
             key=(type(e).__name__,),
             note="the stuck-files check failed, so a lasting AV fault may go unalerted; check "
             "the trigger Lambda's DynamoDB / S3 access",
+            err=type(e).__name__,
+        )
+        return False
+
+
+def held_keys(s3_client: Any, bucket: str) -> "list[str]":
+    """The files the drain holds in unscanned/ because ClamAV cannot scan them completely and the
+    operator was already alerted (an oversize marker for their current ETag), sorted. Raises.
+    """
+    from src.ingestion.av_scan import split_held_oversize
+
+    staged, _ = _list_staged(s3_client, bucket)
+    _, held = split_held_oversize(
+        s3_client, bucket, {k: etag for k, (etag, _) in staged.items()}
+    )
+    return sorted(held)
+
+
+def remind_held(
+    table: Any, s3_client: Any, bucket: str, now: Optional[float] = None
+) -> bool:
+    """ONE reminder a week while files are held in unscanned/ as unscannable (the one-time alert
+    said so when each was found; without this they would sit in silence for ever). Lists up to
+    ``MAX_REMINDED`` keys with what to do. A reminder that was not delivered gives its week back.
+    Returns whether it alerted. Never raises."""
+    from src.utils import alert_window
+
+    try:
+        held = held_keys(s3_client, bucket)
+        if not held:
+            return False
+        if not alert_window.claim(table, HELD_REMIND_KEY, HELD_REMIND_SECONDS, now):
+            return False
+        shown = held[:MAX_REMINDED]
+        more = f" (and {len(held) - len(shown)} more)" if len(held) > len(shown) else ""
+        sent = observe_alert(
+            "av",
+            "held_unscannable_reminder",
+            note=f"{len(held)} file(s) have sat in unscanned/ unscanned because ClamAV cannot "
+            "scan them completely (too large, encrypted or broken); each was alerted once when "
+            f"found. Held{more}: "
+            + ", ".join(shown)
+            + ". Decide for each: delete it from "
+            "unscanned/, scan it offline and place it by hand, or raise the ClamAV limits and "
+            "delete its av-scan/oversize/ marker so the next drain rescans it. Repeats once a "
+            "week while any is held",
+            files=len(held),
+        )
+        if not sent:
+            alert_window.release(table, HELD_REMIND_KEY)
+        return bool(sent)
+    except Exception as e:  # noqa: BLE001 - the reminder must never break a drain
+        observe_warn_counted(
+            "av",
+            "held_reminder_failed",
+            key=(type(e).__name__,),
+            note="the weekly held-files reminder failed, so held unscannable files may sit "
+            "unmentioned; check the trigger Lambda's DynamoDB / S3 access",
             err=type(e).__name__,
         )
         return False

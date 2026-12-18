@@ -88,6 +88,7 @@ class Sc:
                 k,
                 Verdict.INFECTED if "virus" in k else Verdict.CLEAN,
                 signature="X" if "virus" in k else "",
+                etag=FakeS3._etag(b"x"),  # what every object of the fake has
             )
             for k in keys
         ]

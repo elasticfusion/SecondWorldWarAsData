@@ -19,7 +19,7 @@ class S3:
     def put_object(self, Bucket, Key, Body=b""):
         self.puts[Key] = Body
 
-    def head_object(self, Bucket, Key):
+    def head_object(self, Bucket, Key, **kw):
         return {"ContentLength": 1, "ETag": '"e"', "Metadata": {}}
 
     def copy_object(self, **kw):

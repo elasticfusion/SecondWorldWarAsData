@@ -13,6 +13,45 @@ Parameters:
       quarantine=true (data-quality backstop). Default empty = no DENY applied (the pipeline's own
       producing role must NOT be denied). Populate when a distinct RAG/API reader role exists.
 
+  AvReleaseOperatorArns:
+    Type: CommaDelimitedList
+    Default: ''
+    # S-L1: role/user ARNs only (no * or ? wildcard can widen the exemption), and never one of the
+    # pipeline roles (a CFN Rule cannot build the role ARN from EnvironmentName: Rules take no
+    # Fn::Sub/Join, so the name is excluded by this pattern's lookahead, which lists EVERY
+    # <env>-wwii-* role the templates create; a test pins the list to the RoleNames). Empty is
+    # allowed. Pinning the ARNs' account to AWS::AccountId is NOT possible in a Rule (Rules take
+    # Fn::Contains/EachMemberIn/Equals over literal strings and Refs only, no string building), so
+    # an operator ARN of another account is caught by review of the deploy command (RUNBOOK).
+    AllowedPattern: '^$|^(?!.*-wwii-(av-freshclam-schedule-role|av-freshclam-task-role|av-scan-task-role|batch-execution-role|batch-instance-role|batch-job-role|batch-poller-role|batch-service-role|chatbot-role|clamp-pool-role|credit-check-role|dedup-auth-role|dedup-gate-role|dedup-ui-role|dispatcher-sfn-role|ecs-exec-role|ecs-task-role|enumerate-pending-role|github-deploy|human-gate-role|idle-backstop-reaper-role|lambda-role|mdreview-ui-role|metrics-role|nat-manager-role|nat-teardown-role|ocr-controller-role|ocr-merge-role|openserp-manager-role|openserp-updater|openserp-updater-launcher|openserp-worker-autoscaler-role|openserp-worker-task-role|price-refresh-role|s3-notif-role|s3-validation-backstop-role|scheduler-role|slack-formatter-role|trigger-role|urlreview-ui-role)$)arn:aws:iam::[0-9]{12}:(role|user)/[A-Za-z0-9+=.@_/-]+$'
+    ConstraintDescription: >-
+      comma-separated IAM role/user ARNs (arn:aws:iam::<12 digits>:role/<name>), no wildcards, and
+      not a pipeline role (any <env>-wwii-* role this repo's templates create: iam, ocr, compute, ...); or empty
+    Description: >-
+      IAM role or user ARNs of the OPERATORS who may write the AV release records
+      (av-scan/released/, scripts/av_release.py) and clear AV state markers by hand
+      (av-scan/oversize/, av-scan/held/). The pipeline roles (trigger, ECS task, scan tasks) must NOT
+      be listed: a release record lets an object through the AV gate unscanned. Default empty = NO
+      principal may write a release record (every release is refused until an operator is listed).
+      Use the ARN of the role the operator assumes (arn:aws:iam::<acct>:role/<name>), or of the IAM
+      user. See docs/current/RUNBOOK.md "Releasing an unscannable upload".
+
+  AvAdminArns:
+    Type: CommaDelimitedList
+    Default: ''
+    AllowedPattern: '^$|^(?!.*-wwii-(av-freshclam-schedule-role|av-freshclam-task-role|av-scan-task-role|batch-execution-role|batch-instance-role|batch-job-role|batch-poller-role|batch-service-role|chatbot-role|clamp-pool-role|credit-check-role|dedup-auth-role|dedup-gate-role|dedup-ui-role|dispatcher-sfn-role|ecs-exec-role|ecs-task-role|enumerate-pending-role|github-deploy|human-gate-role|idle-backstop-reaper-role|lambda-role|mdreview-ui-role|metrics-role|nat-manager-role|nat-teardown-role|ocr-controller-role|ocr-merge-role|openserp-manager-role|openserp-updater|openserp-updater-launcher|openserp-worker-autoscaler-role|openserp-worker-task-role|price-refresh-role|s3-notif-role|s3-validation-backstop-role|scheduler-role|slack-formatter-role|trigger-role|urlreview-ui-role)$)arn:aws:iam::[0-9]{12}:(role|user)/[A-Za-z0-9+=.@_/-]+$'
+    ConstraintDescription: >-
+      comma-separated IAM role/user ARNs (arn:aws:iam::<12 digits>:role/<name>; an SSO role includes its path), no wildcards, and
+      not a pipeline role (any <env>-wwii-* role this repo's templates create: iam, ocr, compute, ...); or empty
+    Description: >-
+      Administrators who may DELETE (s3:DeleteObject, s3:DeleteObjectVersion; never PutObject)
+      under av-scan/, to clear a stuck AV state marker or record by hand: exempt from every av-scan/
+      Deny for deletion only, so an admin cannot forge state. An IAM Identity Center role ARN
+      includes its path (arn:aws:iam::<acct>:role/aws-reserved/sso.amazonaws.com/[<region>/]AWSReservedSSO_<Permission>_<hash>;
+      aws iam list-roles --path-prefix /aws-reserved/sso.amazonaws.com/). Passed to StorageStack.
+      Default empty = nobody. Keep the stack's value on every deploy
+      (scripts/deploy_aws.py --av-admins). See docs/current/RUNBOOK.md "Releasing an unscannable upload".
+
   RequestArchiveExpireDays:
     Type: Number
     Default: 90
@@ -23,6 +62,8 @@ Parameters:
 
 Conditions:
   HasQuarantineDenyRoles: !Not [!Equals [!Join ['', !Ref QuarantineDenyRoleArns], '']]
+  HasAvReleaseOperators: !Not [!Equals [!Join ['', !Ref AvReleaseOperatorArns], '']]
+  HasAvAdmins: !Not [!Equals [!Join ['', !Ref AvAdminArns], '']]
   ExpireRequestArchive: !Not [!Equals [!Ref RequestArchiveExpireDays, 0]]
 
 Resources:
@@ -187,11 +228,33 @@ Resources:
             Status: Enabled
             NoncurrentVersionExpiration:
               NoncurrentDays: 7
+          # unscanned/ is the AV staging area: a scanned file is promoted by copy + DELETE of the
+          # original, and the upload gate / drain delete an infected one with a CONDITIONAL delete
+          # (If-Match). On this versioned bucket every delete leaves a noncurrent version (an
+          # infected one included) in the zone, so those expire within days (review round 1, B1).
+          - Id: ExpireUnscannedVersions
+            Prefix: unscanned/
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 3
+            ExpiredObjectDeleteMarker: true
           - Id: ExpireManifestVersions
             Prefix: manifests/
             Status: Enabled
             NoncurrentVersionExpiration:
               NoncurrentDays: 30
+          # av-scan/last_verdict.json is the scanner's liveness heartbeat (av_scan.record_verdict_seen):
+          # one overwrite per scan task result, so on this versioned bucket its noncurrent versions
+          # pile up with nothing to show for it. Scoped to that ONE key (a prefix is a string
+          # prefix); every other av-scan/ object (results, held, released, infected markers) keeps
+          # its versions. Expiring superseded heartbeats is not deleting a record: the current
+          # value is all that is ever read, and it is the only thing it ever holds. 14 days (not 3):
+          # long enough to look back over a fortnight of canary / probe / alert-mark history.
+          - Id: ExpireAvHeartbeatVersions
+            Prefix: av-scan/last_verdict.json
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 14
       Tags:
         - Key: Environment
           Value: !Ref EnvironmentName
@@ -215,6 +278,244 @@ Resources:
             Condition:
               Bool:
                 'aws:SecureTransport': 'false'
+          # The AV verdicts decide what is cleared: only the scan task may write them, and only the
+          # freshclam task the signature database they are made with (SEC M3). Both roles are
+          # named here by their fixed RoleName (compute.yaml AvScanTaskRole / AvFreshclamTaskRole;
+          # a test pins the two together). Everyone else - the ECS task role, the trigger, an
+          # operator - is denied; a lifecycle expiry is not a principal and is unaffected.
+          # Deletion is the one thing an administrator (AvAdminArns) may do under av-scan/: every
+          # av-scan/ Deny is split into a PUT half (no admin exemption: an admin cannot forge state)
+          # and a DELETE half (exempting the admins, who clear a stuck marker or record by hand).
+          - Sid: DenyAvResultsPutExceptScanTask
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${DataBucket.Arn}/av-scan/results/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn': !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+          - Sid: DenyAvResultsDeleteExceptScanTaskAndAdmins
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub '${DataBucket.Arn}/av-scan/results/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn': !If
+                  - HasAvAdmins
+                  - !Split
+                    - ','
+                    - !Join
+                      - ','
+                      - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+                        - !Join [',', !Ref AvAdminArns]
+                  - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+          - Sid: DenyAvSignatureWritesExceptFreshclam
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub '${DataBucket.Arn}/clamav-sigs/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn': !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-freshclam-task-role'
+          # An operator release record lets exactly one stored object (VersionId) through the AV gate
+          # WITHOUT a scan, so it must not be forgeable by a pipeline role: only the operators named
+          # in AvReleaseOperatorArns may write or delete one (S-H1). With no operator listed nobody may.
+          - Sid: DenyAvReleasePutExceptOperators
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${DataBucket.Arn}/av-scan/released/*'
+            Condition: !If
+              - HasAvReleaseOperators
+              - ArnNotEquals:
+                  'aws:PrincipalArn': !Ref AvReleaseOperatorArns
+              - !Ref AWS::NoValue
+          - Sid: DenyAvReleaseDeleteExceptOperatorsAndAdmins
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub '${DataBucket.Arn}/av-scan/released/*'
+            Condition: !If
+              - HasAvReleaseOperators
+              - ArnNotEquals:
+                  'aws:PrincipalArn': !If
+                    - HasAvAdmins
+                    - !Split
+                      - ','
+                      - !Join
+                        - ','
+                        - - !Join [',', !Ref AvReleaseOperatorArns]
+                          - !Join [',', !Ref AvAdminArns]
+                    - !Ref AvReleaseOperatorArns
+              - !If
+                - HasAvAdmins
+                - ArnNotEquals:
+                    'aws:PrincipalArn': !Ref AvAdminArns
+                - !Ref AWS::NoValue
+          # Everything else under av-scan/ is AV state that steers what is retried, alerted,
+          # quarantined, released or re-admitted (held/held-claim/oversize/blocked/infected markers,
+          # last_verdict.json, quarantine-reason/ records ...). PROTECTED BY DEFAULT (R8 S-M2): one
+          # Deny on av-scan/* for every principal except the trigger (av_scan.py runs there), the
+          # operators (who clear a marker by hand, RUNBOOK) and the scan task, so a prefix added
+          # later is closed to the pipeline roles with no policy change. The two statements above
+          # carve the exceptions back out: results/ is the scan task's alone (denies the trigger and
+          # the operators), released/ is the operators' alone (denies the trigger and the scan task),
+          # and the next statement keeps the scan task out of everything but results/. Explicit
+          # Deny always wins, so the trigger writes everything under av-scan/ except results/ and
+          # released/; the operators everything except results/. The ECS task role, OCR/Batch roles
+          # and every other Lambda are denied (grep: only av_scan.py, run by the trigger, av_release
+          # (operator) and av_entrypoint (scan task, results/ only) write under av-scan/; ecs_entrypoint,
+          # phase1_handler and web_photos only read). A lifecycle expiry is not a principal.
+          # The administrators (AvAdminArns) are exempt from the DELETE half only (see above).
+          - Sid: DenyAvStatePutExceptTrigger
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${DataBucket.Arn}/av-scan/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn': !If
+                  - HasAvReleaseOperators
+                  - !Split
+                    - ','
+                    - !Join
+                      - ','
+                      - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+                        - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+                        - !Join [',', !Ref AvReleaseOperatorArns]
+                  - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+                    - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+          - Sid: DenyAvStateDeleteExceptTriggerAndAdmins
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub '${DataBucket.Arn}/av-scan/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn': !If
+                  - HasAvReleaseOperators
+                  - !If
+                    - HasAvAdmins
+                    - !Split
+                      - ','
+                      - !Join
+                        - ','
+                        - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+                          - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+                          - !Join [',', !Ref AvReleaseOperatorArns]
+                          - !Join [',', !Ref AvAdminArns]
+                    - !Split
+                      - ','
+                      - !Join
+                        - ','
+                        - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+                          - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+                          - !Join [',', !Ref AvReleaseOperatorArns]
+                  - !If
+                    - HasAvAdmins
+                    - !Split
+                      - ','
+                      - !Join
+                        - ','
+                        - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+                          - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+                          - !Join [',', !Ref AvAdminArns]
+                    - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+                      - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+          # The scan task writes ONLY av-scan/results/*: its IAM grants nothing else, and this keeps a
+          # later widening of that role from letting it forge a marker (NotResource: every other key).
+          - Sid: DenyAvScanTaskWritesOutsideResults
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            NotResource: !Sub '${DataBucket.Arn}/av-scan/results/*'
+            Condition:
+              ArnEquals:
+                'aws:PrincipalArn': !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-av-scan-task-role'
+          # A book's derived figures (contentrepository/[_system/]<TITLE>/_figures/) are pipeline
+          # output. Every figure is AV-scanned like any other binary (owner 2026-12-17: no
+          # exemption), and this is defence in depth: only the roles that legitimately write there
+          # may put an object: the ECS task role (Phase 1 extracts a book's figures,
+          # src/ingestion/book_figures) and the trigger role (the AV drain's promotion copy). An
+          # uploader (an operator, a user) is denied; anything that still lands there is scanned
+          # by the trigger gate.
+          - Sid: DenyFiguresWritesExceptPipeline
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource:
+              - !Sub '${DataBucket.Arn}/contentrepository/*/_figures/*'
+              - !Sub '${DataBucket.Arn}/contentrepository/_system/*/_figures/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn':
+                  - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-ecs-task-role'
+                  - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+          # quarantine/<key> is the copy of an infected or unscannable file, and av_release.py trusts
+          # what is there (R9 M1: a pipeline role that could PUT quarantine/<key> could pair a forged
+          # "infected" copy with the trigger's av-unscannable record). grep of every writer of
+          # quarantine/ (src/, scripts/, lambda_handlers/, ecs_entrypoint.py): only av_scan.py,
+          # which runs in the TRIGGER role (_quarantine, the drain's _move_infected, the
+          # quarantine/.keep prefix marker and quarantine/frozen/ submitter markers); the scan task
+          # writes only av-scan/results/, the ECS task role, the OCR/Batch roles and every other
+          # Lambda never write quarantine/. So PUT is the trigger's and the operators' (a hand
+          # quarantine, RUNBOOK); no administrator (AvAdminArns) PUT, as under av-scan/.
+          - Sid: DenyQuarantinePutExceptTriggerAndOperators
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${DataBucket.Arn}/quarantine/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn': !If
+                  - HasAvReleaseOperators
+                  - !Split
+                    - ','
+                    - !Join
+                      - ','
+                      - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+                        - !Join [',', !Ref AvReleaseOperatorArns]
+                  - - !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EnvironmentName}-wwii-trigger-role'
+          # No pipeline role deletes under quarantine/ (the trigger's IAM grants no DeleteObject
+          # there): the operators (av_release.py removes the copy it released) and the
+          # administrators (AvAdminArns: delete, never put) may. Same shape as av-scan/released/.
+          - Sid: DenyQuarantineDeleteExceptOperatorsAndAdmins
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub '${DataBucket.Arn}/quarantine/*'
+            Condition: !If
+              - HasAvReleaseOperators
+              - ArnNotEquals:
+                  'aws:PrincipalArn': !If
+                    - HasAvAdmins
+                    - !Split
+                      - ','
+                      - !Join
+                        - ','
+                        - - !Join [',', !Ref AvReleaseOperatorArns]
+                          - !Join [',', !Ref AvAdminArns]
+                    - !Ref AvReleaseOperatorArns
+              - !If
+                - HasAvAdmins
+                - ArnNotEquals:
+                    'aws:PrincipalArn': !Ref AvAdminArns
+                - !Ref AWS::NoValue
           - !If
             - HasQuarantineDenyRoles
             - Sid: DenyReadOfQuarantinedObjects
