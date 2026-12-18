@@ -202,26 +202,69 @@ def test_a_lost_race_for_a_new_row_retries(table):
 def test_gives_up_loudly_after_bounded_tries(table):
     sl.record_reclaim(table, "f", "B", 256, 512, RATES, task_id="t0")
     with mock.patch.object(sl, "_put_if_unchanged", return_value=False) as put:
-        with mock.patch.object(sl, "observe_error") as err:
+        with (
+            mock.patch.object(sl, "observe_error") as err,
+            mock.patch.object(sl, "_sleep") as slept,
+        ):
             with pytest.raises(RuntimeError):
                 sl.record_reclaim(table, "f", "B", 256, 512, RATES, task_id="x")
     assert put.call_count == sl.CLIMB_TRIES
+    # it backs off between tries (never before the first), each wait within the cap
+    assert slept.call_count == sl.CLIMB_TRIES - 1
+    assert all(0 <= c.args[0] <= sl.CLIMB_BACKOFF_CAP_S for c in slept.call_args_list)
     assert err.call_args.args[:2] == ("spot_ladder", "reclaim_not_recorded")
 
 
+def _atomic_puts(table):
+    """moto 5.x checks a ConditionExpression and writes the item without a lock, so two threads can
+    both pass the same condition and one update is lost (CI 2026-12-18: 6 == 8 with no error).
+    Real DynamoDB evaluates the condition and writes atomically per item: serialise put_item to
+    model that, so this test checks OUR retry logic, not moto's thread safety. (spot_ladder writes
+    only through put_item; a future update_item write would need the same wrapper.)"""
+    lock = threading.Lock()
+    real_put = table.put_item
+
+    def put_item(**kw):
+        with lock:
+            return real_put(**kw)
+
+    return mock.patch.object(table, "put_item", side_effect=put_item)
+
+
 def test_threads_recording_different_stops_all_count(table):
-    ids = [f"t{i}" for i in range(4)]
-    ts = [
-        threading.Thread(
-            target=sl.record_reclaim,
-            args=(table, "f", "B", 256, 512, RATES),
-            kwargs={"task_id": i},
-        )
-        for i in ids
-    ]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
-    assert sl.get_state(table, "f", "B")["reclaims"] == 4
+    # 2026-12-18 CI flakes (3 == 4, then 6 == 8 with no thread error): moto's conditional put is
+    # not atomic across threads (see _atomic_puts). A thread's error now fails the test too.
+    errors = []
+
+    def record(task_id):
+        try:
+            sl.record_reclaim(table, "f", "B", 256, 512, RATES, task_id=task_id)
+        except Exception as e:  # noqa: BLE001 - surfaced by the assert below
+            errors.append(e)
+
+    ids = [f"t{i}" for i in range(8)]
+    # a put fails only when another thread's put succeeded, so with N threads a thread loses at most
+    # N-1 times: tries >= threads makes this deterministic, whatever the jitter
+    assert len(ids) <= sl.CLIMB_TRIES
+    ts = [threading.Thread(target=record, args=(i,)) for i in ids]
+    with _atomic_puts(table):
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    assert errors == []
+    assert sl.get_state(table, "f", "B")["reclaims"] == 8
+
+
+def test_backoff_grows_and_is_capped():
+    with (
+        mock.patch.object(sl, "_sleep") as slept,
+        mock.patch.object(sl.random, "uniform", side_effect=lambda lo, hi: hi),
+    ):
+        for attempt in range(1, 10):
+            sl._backoff(attempt)
+    waits = [c.args[0] for c in slept.call_args_list]
+    assert waits[0] == sl.CLIMB_BACKOFF_BASE_S * 2
+    assert waits == sorted(waits)
+    assert max(waits) == sl.CLIMB_BACKOFF_CAP_S
 
 
 def test_a_row_without_reclaims_is_updated_not_retried_forever():
@@ -246,3 +289,25 @@ def test_a_row_without_reclaims_is_updated_not_retried_forever():
     kw = table.put_item.call_args.kwargs
     assert "attribute_not_exists(reclaims)" in kw["ConditionExpression"]
     assert kw["ExpressionAttributeValues"][":zero"] == 0
+
+
+def test_a_contended_reclaim_is_reported_as_info_not_an_alert(table):
+    real = sl._put_if_unchanged
+    lost = []
+
+    def put(*a, **k):
+        if not lost:
+            lost.append(1)
+            return False
+        return real(*a, **k)
+
+    with (
+        mock.patch.object(sl, "_put_if_unchanged", side_effect=put),
+        mock.patch.object(sl, "_sleep"),
+        mock.patch.object(sl, "observe") as obs,
+        mock.patch.object(sl, "observe_error") as err,
+    ):
+        sl.record_reclaim(table, "f", "C", 256, 512, RATES, task_id="c1")
+    assert obs.call_args.args[:2] == ("spot_ladder", "reclaim_contended")
+    assert obs.call_args.kwargs["tries"] == 2
+    err.assert_not_called()
