@@ -26,6 +26,10 @@ LOGISTICS_OUTPUT_SCHEMA = {
         "severity": enum_field(["critical", "high", "medium", "low"], nullable=True),
         "status": make_nullable("string"),
         "temporal": {"type": ["object", "string", "null"]},
+        # 2.28 (owner 2026-12-16): a unit's plain movement / reinforcement is the unit's: the
+        # GroupIDs whose people_groups ``movements`` hold it (logistics_repairs). The record is
+        # kept (its mentions and references stay whole); logistics views leave it out.
+        "recorded_on_unit": {"type": ["array", "null"], "items": ulid_field()},
         "delivery_method": make_nullable("string"),
         "quantity": {"type": ["object", "string", "number", "null"]},
         "resolution": {"type": ["object", "string", "null"]},

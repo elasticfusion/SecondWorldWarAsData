@@ -130,6 +130,62 @@ GROUPS_OUTPUT_SCHEMA = {
             "role_in_event",
             **MENTION_LANGUAGE,  # 2.35
         ),
+        # 2.36 (owner 2026-12-16): a unit's plain MOVEMENTS and REINFORCEMENTS ("the 8th Infantry
+        # battalions moved inland") belong to the unit, not to logistics (logistics keeps the
+        # problems: shortages, delays, disruptions). Recorded from the logistics record whose
+        # LogisticsID it keeps (the record stays, marked recorded_on_unit), with its quote,
+        # sub-event, date and places.
+        "movements": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["LogisticsID", "original_text", "Sub_eventID"],
+                "properties": {
+                    "LogisticsID": ulid_field(),
+                    "kind": enum_field(["movement", "reinforcement"], nullable=True),
+                    "description": make_nullable("string"),
+                    "original_text": {"type": "string"},
+                    "EventID": ulid_field(nullable=True),
+                    "Sub_eventID": ulid_field(),
+                    "paragraph_numbers": {
+                        "type": ["array", "null"],
+                        "items": {"type": "integer"},
+                    },
+                    "date": make_nullable("string"),
+                    "date_end": make_nullable("string"),
+                    "DateID": ulid_field(nullable=True),
+                    "date_basis": make_nullable("string"),
+                    "date_source_text": make_nullable("string"),
+                    "places": {
+                        "type": ["array", "null"],
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "PlaceID": ulid_field(nullable=True),
+                                "place_name": make_nullable("string"),
+                                "place_basis": make_nullable("string"),
+                            },
+                        },
+                    },
+                    "people": {
+                        "type": ["array", "null"],
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "PersonID": ulid_field(nullable=True),
+                                "name": make_nullable("string"),
+                            },
+                        },
+                    },
+                    "quantity": {"type": ["object", "string", "number", "null"]},
+                    "status": make_nullable("string"),
+                    "extracted_date": make_nullable("string"),
+                },
+            },
+        },
         "enrichment_status": enum_field(
             ["enriched", "not_found", "ambiguous"], nullable=True
         ),

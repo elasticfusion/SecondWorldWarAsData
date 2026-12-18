@@ -6,8 +6,8 @@ prompt_template: |
   ACTIVITIES (supplies issued, loading/embarkation, marshaling, movement/transport of units,
   reinforcement, resupply delivered) AND logistics PROBLEMS (shortages, delays, disruptions,
   capacity constraints). Logistics is the movement and supply of men and materiel — a successful
-  supply/embarkation/movement is a logistics fact just as much as a shortage is. Do NOT limit to
-  problems.
+  supply/embarkation/movement is a logistics fact just as much as a shortage is (a unit's plain
+  movement or reinforcement is recorded on that unit's own record). Do NOT limit to problems.
 
   Sub-events:
   {sub_event_block}
@@ -25,6 +25,7 @@ schema: |
         "original_text": "ammunition supplies were critically low",
         "severity": "critical",
         "date_string": "1944-07-15",
+        "date_source": "on 15 July",
         "delivery_method": "truck convoy",
         "status": "unresolved",
         "quantity": {"amount": 500, "unit": "tons", "shortfall": 200},
@@ -80,7 +81,36 @@ rules:
   - "  'The division was forced to halt its advance due to complete lack of fuel' = critical (explicitly halted)"
   - "  'Supply trucks were delayed by muddy roads, requiring an extra day' = medium (delay, operations continue)"
   - "  'Artillery units rationed shells to 10 per gun per day instead of 25' = high (significant degradation, workaround in place)"
-  - Status values: resolved, unresolved, in_progress, worsened
+  - Status values: resolved, unresolved, in_progress, worsened, planned
+  - |
+    PLANNED IS NOT DONE. A plan, order, estimate or intention that the text does not say was carried
+    out ("will be landed", "was to follow up", "the plan called for") has status "planned". Never
+    report a plan as a movement, reinforcement or shortage that happened.
+  - |
+    GIVE THE UNIT. impacted_organizations names at least one unit or command for every
+    fact, as the text names it: the unit the sentence names; when the sentence names none, the unit
+    the surrounding paragraph or sub-event makes responsible for or affected by the fact (the corps
+    landing on that beach, the division whose supply it is); for a plan, an estimate or a decision
+    at the top, the headquarters that made or owns it as the text names it (for example COSSAC,
+    SHAEF, 21 Army Group, First Army, OB WEST). Leave it empty only when the text gives no unit at
+    all.
+  - |
+    THE DATE FROM THE CONTEXT. date_string is the date the text gives for this fact; when the
+    sentence gives none, the date its paragraph or sub-event gives for it. date_source is the
+    verbatim words the date comes from (for example "On the morning of 7 June"). Never invent a
+    date: null when the text gives none.
+  - |
+    THE PLACE FROM THE CONTEXT. impacted_places names the place the text gives for this fact; when
+    the sentence names none, the place its paragraph names for it. Leave it empty only when the
+    text gives no place.
+  - |
+    QUANTITY NEEDS ITS NUMBER. quantity.amount is the number the text states (shortfall the stated
+    shortage), with its unit. When the text states no number, leave quantity out: a unit alone is
+    not a quantity.
+  - |
+    UNIT MOVEMENTS. Keep extracting a unit's plain movement (type "movement") and the arrival of
+    reinforcements (type "reinforcement") WITH the unit: they are recorded on the unit's own record.
+    A delay, a congestion or a lack of transport in a movement is a logistics PROBLEM type instead.
   - Country codes use ISO 3166-1 alpha-3
   - If no logistics issues found for a sub-event, return empty array for that key
   - |

@@ -40,6 +40,9 @@ class QuantityInfo(BaseModel):
     unit: Optional[str] = None
     shortage: Optional[float] = None
     excess: Optional[float] = None
+    # owner 2026-12-16: the prompt asks for "amount" (the number the text states) and the model
+    # had no such field, so every stated number was dropped and only the unit was kept
+    amount: Optional[float] = None
 
 
 class TemporalInfo(BaseModel):
@@ -50,6 +53,10 @@ class TemporalInfo(BaseModel):
     date_type: str = Field(description="specific or range")
     DateID_start: Optional[str] = None
     DateID_end: Optional[str] = None
+    # how the date was found (logistics_repairs: same_sentence ... event_range; "stated" = the
+    # text of the fact itself) and the verbatim words it came from
+    date_basis: Optional[str] = None
+    date_source_text: Optional[str] = None
 
 
 class ImpactedOrganization(BaseModel):
@@ -174,7 +181,9 @@ _VALID_CATEGORIES = {
     "transport",
 }
 _VALID_SEVERITIES = {"critical", "high", "medium", "low"}
-_VALID_STATUSES = {"unresolved", "in_progress", "resolved", "worsened"}
+# "planned": a plan or order not (yet) carried out (owner 2026-12-16: a COSSAC plan's "will be
+# landed ... followed up on D Day" is not a reinforcement that happened)
+_VALID_STATUSES = {"unresolved", "in_progress", "resolved", "worsened", "planned"}
 
 
 def _clamp_enum(value: str, valid: set, default: str) -> str:
@@ -198,6 +207,9 @@ class LogisticsExtraction(BaseModel):
         default=None, description="ISO date or approximate date"
     )
     date_end: Optional[str] = Field(default=None, description="ISO date for ranges")
+    date_source: Optional[str] = Field(
+        default=None, description="the verbatim words the date comes from"
+    )
     delivery_method: Optional[str] = Field(
         default=None,
         description="sea_transport, air_delivery, ground_transport, rail, pipeline, mixed",
@@ -505,6 +517,11 @@ def _normalize_logistics_shape(item: Dict[str, Any]) -> Dict[str, Any]:
     ):
         if src_k in out and not out.get(dst_k):
             out[dst_k] = out.pop(src_k)
+    quantity = out.get("quantity")
+    if isinstance(quantity, dict) and "shortfall" in quantity:
+        quantity = dict(quantity)
+        quantity.setdefault("shortage", quantity.pop("shortfall"))
+        out["quantity"] = quantity
     return out
 
 
@@ -612,6 +629,17 @@ Return JSON with "logistics" array. Extract ALL logistics issues mentioned, even
         return None
 
 
+def _date_basis(extraction: LogisticsExtraction) -> Optional[str]:
+    """ "stated" when the words the date comes from are in the fact's own quote; "model_context"
+    when the model took them from elsewhere (unverified here: the deterministic context repair,
+    logistics_repairs, may replace it with a date it can show the text for)."""
+    source = " ".join(str(extraction.date_source or "").lower().split())
+    if not source:
+        return None
+    quote = " ".join(str(extraction.original_text or "").lower().split())
+    return "stated" if source in quote else "model_context"
+
+
 def _build_temporal(
     extraction: LogisticsExtraction, dates_index: Dict[str, Any]
 ) -> TemporalInfo:
@@ -641,6 +669,8 @@ def _build_temporal(
         date_type=date_type,
         DateID_start=date_id_start,
         DateID_end=date_id_end,
+        date_basis=_date_basis(extraction),
+        date_source_text=(extraction.date_source or None),
     )
 
 
@@ -657,13 +687,15 @@ def _link_people(
 
 
 def _link_groups(names: List[str], groups_index: Any) -> List[Dict[str, Any]]:
-    """Organizations -> PeopleGroupID via the shared unit_key resolver (structural match;
-    no risky substring fallback)."""
-    from src.extraction.group_resolver import resolve_group_id
+    """Organizations -> PeopleGroupID via the shared resolver: the unit key for a numbered unit,
+    the exact name or alias for an unnumbered group (no risky substring fallback).
+    ``groups_index`` is ``(unit-key index, name index)``."""
+    from src.extraction.group_resolver import resolve_group
 
+    unit_keys, group_names = groups_index
     out = []
     for name in names or []:
-        gid = resolve_group_id(name, groups_index)
+        gid = resolve_group(name, unit_keys, group_names)
         out.append({"PeopleGroupID": gid, "group_name": name, "impact_description": ""})
     return out
 
@@ -784,7 +816,7 @@ def _build_logistics_data(
     event_data: Dict[str, Any],
     sub_event: Dict[str, Any],
     people_index: Dict[str, str],
-    groups_index: Dict[str, str],
+    groups_index: Any,
     places_index: Dict[str, str],
     equipment_index: Dict[str, str],
     weather_index: Dict[str, str],
@@ -995,13 +1027,20 @@ def extract_logistics_from_event(
         return None
 
     # Build entity indexes via the SHARED libraries (not bespoke exact/substring matching).
-    from src.extraction.group_resolver import build_group_unitkey_index
+    from src.extraction.group_resolver import (
+        build_group_name_index,
+        build_group_unitkey_index,
+    )
     from src.extraction.places import _build_place_name_index
     from src.extraction.weather_central import _build_date_id_lookup
     from src.utils.entity_index import build_name_index
 
     people_index = build_name_index(output_root / "people", "PersonID", "name")
-    groups_index = build_group_unitkey_index(output_root / "people_groups")
+    # numbered units by unit key, unnumbered groups (SHAEF, OB WEST) by exact name
+    groups_index = (
+        build_group_unitkey_index(output_root / "people_groups"),
+        build_group_name_index(output_root / "people_groups"),
+    )
     places_index, _ = _build_place_name_index(output_root / "places")
     equipment_index = build_name_index(
         output_root / "equipment", "EquipmentID", "common_name"
