@@ -215,10 +215,25 @@ def test_gives_up_loudly_after_bounded_tries(table):
     assert err.call_args.args[:2] == ("spot_ladder", "reclaim_not_recorded")
 
 
+def _atomic_puts(table):
+    """moto 5.x checks a ConditionExpression and writes the item without a lock, so two threads can
+    both pass the same condition and one update is lost (CI 2026-12-18: 6 == 8 with no error).
+    Real DynamoDB evaluates the condition and writes atomically per item: serialise put_item to
+    model that, so this test checks OUR retry logic, not moto's thread safety. (spot_ladder writes
+    only through put_item; a future update_item write would need the same wrapper.)"""
+    lock = threading.Lock()
+    real_put = table.put_item
+
+    def put_item(**kw):
+        with lock:
+            return real_put(**kw)
+
+    return mock.patch.object(table, "put_item", side_effect=put_item)
+
+
 def test_threads_recording_different_stops_all_count(table):
-    # 2026-12-18: flaked on CI (3 == 4) - four threads retried in lock-step with no backoff and one
-    # used up its tries; its RuntimeError died with the thread. Now jittered backoff, and a thread's
-    # error fails the test instead of vanishing.
+    # 2026-12-18 CI flakes (3 == 4, then 6 == 8 with no thread error): moto's conditional put is
+    # not atomic across threads (see _atomic_puts). A thread's error now fails the test too.
     errors = []
 
     def record(task_id):
@@ -232,8 +247,9 @@ def test_threads_recording_different_stops_all_count(table):
     # N-1 times: tries >= threads makes this deterministic, whatever the jitter
     assert len(ids) <= sl.CLIMB_TRIES
     ts = [threading.Thread(target=record, args=(i,)) for i in ids]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
+    with _atomic_puts(table):
+        [t.start() for t in ts]
+        [t.join() for t in ts]
     assert errors == []
     assert sl.get_state(table, "f", "B")["reclaims"] == 8
 
