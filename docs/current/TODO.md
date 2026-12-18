@@ -264,6 +264,13 @@ environment").
   works again (owner 2026-12-15: "when it is back to working, we should include it"; re-asked
   2026-12-16: "Add ABMC to the to-do list"). Check it is back before building; details in item 13.
 
+- [ ] **OPEN - photo dates from the Signal Corps / NARA record (images, owner 2026-12-16):** the
+  date a document photo was TAKEN (`dateCreated`) is only citable from its archival record: these
+  histories credit photos by Signal Corps number (SC-xxxxxx), whose NARA catalog entry dates it. Read
+  the photo number from the caption / credit, look it up in the NARA catalog, and set `dateCreated`
+  with the catalog URL as its source. Never from Grok's memory (no provenance). Until then the image
+  `date` is the date of the ACTION it illustrates (`image_date_place`, `date_basis`).
+
 1. **Record every source's data; never resolve conflicts** (owner: "We should capture all data in
    Grokipedia and Wikipedia. If there are disagreements, we leave that to the user ... DO NOT RESOLVE
    CONFLICTS, simply record the data"). Today `enrich_biographies._merge_enrichment` only fills EMPTY

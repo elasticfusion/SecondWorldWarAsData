@@ -321,6 +321,10 @@ def _run_document_media_steps(args, config, grok_client, run_step) -> int:
         "image_map_vision",
         lambda: _resolve_pending_image_map_vision(out, grok_client, config),
     )
+    # The place and the date of the action each document image illustrates, from its caption,
+    # a date written in it (read by the vision step above), the nearest dated paragraph, then
+    # its sub-event / event range (owner 2026-12-16). Deterministic: no Grok.
+    produced += run_step("image_date_place", lambda: _link_image_dates_places(out))
     # D23: what is DRAWN on each relevant, legible map (places, units, lines, areas) as GeoJSON,
     # linked to places / people_groups / dates. One read per map, never repeated.
     produced += run_step(
@@ -1123,6 +1127,14 @@ def _fill_map_feature_coordinates(out) -> int:
     from src.extraction.map_feature_links import fill_coordinates
 
     return fill_coordinates(out)
+
+
+def _link_image_dates_places(out) -> int:
+    """Fill each document image's place and date (src/extraction/image_date_place). Returns the
+    images changed."""
+    from src.extraction.image_date_place import link_image_dates_places
+
+    return int(link_image_dates_places(out).get("changed", 0))
 
 
 def _resolve_pending_image_map_vision(out, grok_client, config) -> int:

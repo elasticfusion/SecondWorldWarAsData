@@ -55,6 +55,9 @@ class ImageCaption:
     confidence: float
     needs_review: bool
     method: str  # "grok-vision" | "context-only" | "error"
+    # a date WRITTEN in the image (a stamp, a sign, a hand-written note), verbatim; "" when none.
+    # Never the date the photo was taken from memory (owner 2026-12-16: no provenance, a guess).
+    date_written: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -94,7 +97,10 @@ def _prompt(context: dict) -> str:
         '  "description": "<factual description of what the image shows, grounded '
         'in the image + context; empty if nothing can be said>",\n'
         '  "classification": "photograph|diagram|map|unknown",\n'
-        '  "confidence": 0.0\n'
+        '  "confidence": 0.0,\n'
+        '  "date_written": "<a date that is WRITTEN in the image itself (a stamp, sign, label or '
+        "note), copied exactly as written; empty when no date is written in the image. Do NOT "
+        'give the date the photo was taken from knowledge or from the context>"\n'
         "}"
     )
 
@@ -159,6 +165,7 @@ def _caption_from_result(result: dict, context: dict) -> ImageCaption:
         confidence=conf,
         needs_review=needs_review,
         method="grok-vision",
+        date_written=str(result.get("date_written") or "").strip()[:80],
     )
 
 

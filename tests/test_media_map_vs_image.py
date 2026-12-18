@@ -253,8 +253,11 @@ def test_phase3_undecided_stays_pending_and_alerts(tmp_path, monkeypatch):
     f = _pending_image(tmp_path)
     alerts = []
     monkeypatch.setattr(imv, "observe_warn", lambda *a, **k: alerts.append((a, k)))
-    monkeypatch.setattr(imv, "_image_bytes", lambda rec, root: None)
-    counts = imv.resolve_pending(tmp_path, None)
+    # changed on purpose (2026-12-16 review): no bytes / no client is a call failure, so the
+    # image is undecided here only when Grok answered and did not decide
+    monkeypatch.setattr(imv, "_image_bytes", lambda rec, root: b"img")
+    monkeypatch.setattr(imv, "vision_is_map", lambda b, c, g: (None, None))
+    counts = imv.resolve_pending(tmp_path, object())
     assert counts["undecided"] == 1
     assert (
         json.loads(f.read_text())["map_check"] == "pending_vision"
@@ -421,7 +424,12 @@ def test_document_media_steps_run_without_openserp(monkeypatch, tmp_path):
     p3._run_document_media_steps(
         args, config, None, lambda name, fn: ran.append(name) or 0
     )
-    assert ran == ["in_doc_map_links", "image_map_vision", "map_features"]
+    assert ran == [
+        "in_doc_map_links",
+        "image_map_vision",
+        "image_date_place",
+        "map_features",
+    ]
 
 
 def test_in_doc_maps_persist_always_but_are_read_only_when_enabled(

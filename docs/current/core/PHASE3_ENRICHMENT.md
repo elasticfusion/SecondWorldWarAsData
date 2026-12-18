@@ -36,7 +36,7 @@ fields written, the geocoding cascade, the OpenSERP group and the batch re-run a
 | 2 | `places`, `link_parent_places`, `geocode` | Places: hierarchy and names, then coordinates |
 | 3 | `bibliography` | Bibliography: alt titles (ISBN, copyright and archive checks are off by default) |
 | 4 | `bibliography_resolve` | Bibliography: find online copies (NARA, OpenSERP, Archive.org, Gutenberg, Grok) |
-| 5 | `in_doc_map_links`, `image_map_vision` | Maps and Images from the source documents |
+| 5 | `in_doc_map_links`, `image_map_vision`, `image_date_place` | Maps and Images from the source documents |
 | 6 | `openserp_*` (and five non-search steps in the same function) | People, Equipment, People Groups, Places, Source Section; gated by `supplemental_material.use_openserp` |
 | 7 | `equipment_images` | Equipment: vision-confirmed images |
 | 8 | `noaa_weather` | Weather; needs `api.noaa_api_token` |
