@@ -94,6 +94,18 @@ def marker_name(category: str, safe_book: str, key: str) -> str:
     return f"{safe_book}-{digest}"
 
 
+def _marker_key(safe_category: str, safe_book: str, key: str) -> str:
+    return f"needs-review/{safe_category}/{marker_name(safe_category, safe_book, key)}.json"
+
+
+def review_marker_key(book: str, category: str, key: str) -> str:
+    """The key of the needs-review marker ``reject_to_review`` writes for ``key`` (the ONE rule: a
+    reader such as scripts/av_release.py finds a marker with it)."""
+    return _marker_key(
+        _sanitize_segment(category, "intake"), _sanitize_segment(book, "unknown"), key
+    )
+
+
 def reject_to_review(
     s3_client,
     bucket: str,
@@ -129,7 +141,7 @@ def reject_to_review(
     region = region or get_aws_region()
     safe_book = _sanitize_segment(book, "unknown")
     safe_category = _sanitize_segment(category, "intake")
-    marker_key = f"needs-review/{safe_category}/{marker_name(safe_category, safe_book, key)}.json"
+    marker_key = _marker_key(safe_category, safe_book, key)
     body = json.dumps(
         {
             "source_key": key,

@@ -456,7 +456,7 @@ environment").
 - **DONE in code 2026-12-10 for 79 of 92: the check read the quote from `event_context`, which the schema gives no quote field (now the record's `original_text`); 19 records with no quote take their `description`, proven verbatim in the chapter. LEFT: 13 casualties whose description is a paraphrase - their source sentence needs Grok or a person (validate_phase2 still warns). — was TODO (found 2026-12-10) [MED · provenance] 92 casualty records with an empty `original_text`
   (validate_phase2 A3 warning).** Find why the casualty extractor stores no quote; a casualty
   figure must trace to its sentence.
-- **TODO (owner 2026-12-09) [HIGH · cost/AV] Skip AV for figures derived from an already-scanned
+- **(1) SUPERSEDED (owner 2026-12-17: every figure is scanned, no exemption); (2) and (3) still open [HIGH · cost/AV] Skip AV for figures derived from an already-scanned
   source; one ClamAV task per drained set.** (1) a figure read from
   `contentrepository/<book>/_figures/files/` and written to `output/images/files/` is registered
   as a trusted copy (figure key + sha256 of the bytes); the sync uploads it to `output/` only when
@@ -4122,8 +4122,8 @@ Findings:
   ClamAV image if missing and stops rather than deploy with scanning off. OPEN (reviews): a quarantined
   binary is fetched, staged and scanned again on every encounter (no tombstone); `AvImageUri` is still
   optional in CloudFormation (only `deploy_all.sh` enforces it); a persistently unscannable key is retried on
-  every drain (no attempt cap). Exempt by design: a book's own figures (cut from an already-scanned PDF) - ask
-  the owner whether they should be scanned too. Existing objects already in production are not re-scanned
+  every drain (no attempt cap). A book's own figures are SCANNED too (owner 2026-12-17, "ok scan": no
+  figure exemption; AV_SCANNING_DESIGN.md "`_figures/` keys are scanned like any other binary"). Existing objects already in production are not re-scanned
   (dev; owner 2026-11-23: no cleanup).
 - **DONE (2026-11-23) step 1 of web photos: equipment (owner 2026-11-23).** OpenSERP's "photo" searches used the
   WEB search, so every "photo" was a page URL judged on its title; for equipment the later vision step then
@@ -6612,7 +6612,7 @@ before equipment resolves place_name->PlaceID) + never-drop/observability. (Rais
     channels). Fits the planned submit/review web interface (§2).
 - **[LOW · security · 2026-11-08] Deny writes to `contentrepository/**/_figures/*` for every
   principal but the pipeline role** (IAM / bucket policy). The trigger exempts the system
-  namespace's `_figures/` from intake (no AV / OCR: it is pipeline output); contributor
+  namespace's `_figures/` from OCR/parse (since owner 2026-12-17 it IS AV-scanned); contributor
   namespaces are never exempt, but an operator credential could still write there. Any future
   reader (site, CDN) must treat `_figures/` as trusted only because of that deny.
 - **[MED · DESIGN · owner 2026-11-08] Maps of a scanned-PDF book: take them from the PDF (its
@@ -6778,6 +6778,21 @@ Full contract:
    binaries bypass quarantine/scan/alert. Now urgent: Step 5b writes image bytes to disk + 5c-ii
    forwards them to Grok vision. Route downloaded binary bytes through quarantine->scan->alert
    before persist/forward.
+
+### AV result JSON: drop the flat keys (next release after fix/av-scan) (LOW)
+
+`scripts/av_entrypoint._put_result` writes the scan result as `{db, results}` PLUS the previous
+release's flat `{<key>: entry}` so a Lambda of either release reads it (deploy order: ClamAV image
+first, then the Lambda; AV_SCANNING_DESIGN.md "Result shape, deploy order and duplicates"). Once the
+new Lambda is deployed everywhere and no old image runs, delete the flat copy in `_put_result` and its
+test (`test_the_old_reader_reads_the_new_json_the_entrypoint_writes`).
+
+### AV: the cleared bytes are not pinned for the OCR / convert / video tasks (ACCEPTED RISK, owner 2026-12-17)
+
+The upload gate clears a key, the OCR/convert/video task reads it MINUTES later; an overwrite in that
+window is processed unscanned (text-suffix keys likewise). Options: a pinned processing copy, or the
+cleared VersionId passed to every consumer. Owner accepted the risk (uploaders are authenticated); revisit if
+upload access widens or a parser is found exploitable. See AV_SCANNING_DESIGN.md "Residual window".
 
 ### TEST: simulate a virus file end-to-end through the AV gate (EICAR) (MED)
 

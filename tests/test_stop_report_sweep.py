@@ -261,7 +261,7 @@ def _sqs(mid, body="{}"):
 def test_one_bad_record_goes_back_alone(trigger, monkeypatch):
     seen = []
 
-    def process(event):
+    def process(event, deadline=None):
         ids = [r["messageId"] for r in event["Records"]]
         seen.append(ids)
         if "bad" in ids:
@@ -276,7 +276,9 @@ def test_one_bad_record_goes_back_alone(trigger, monkeypatch):
 def test_a_healthy_batch_is_handled_together(trigger, monkeypatch):
     seen = []
     monkeypatch.setattr(
-        trigger, "_process_records", lambda e: seen.append(len(e["Records"]))
+        trigger,
+        "_process_records",
+        lambda e, deadline=None: seen.append(len(e["Records"])),
     )
     assert trigger.handler({"Records": [_sqs("a"), _sqs("b")]}, None) == {
         "batchItemFailures": []
@@ -294,7 +296,8 @@ def test_a_single_failing_record_goes_back_without_a_second_try(trigger, monkeyp
     monkeypatch.setattr(
         trigger,
         "_process_records",
-        lambda e: calls.append(1) or (_ for _ in ()).throw(RuntimeError("x")),
+        lambda e, deadline=None: calls.append(1)
+        or (_ for _ in ()).throw(RuntimeError("x")),
     )
     monkeypatch.setattr(trigger, "observe_error", lambda s, e, **k: alerts.append(e))
     out = trigger.handler({"Records": [_sqs("only")]}, None)
@@ -305,7 +308,7 @@ def test_a_single_failing_record_goes_back_without_a_second_try(trigger, monkeyp
 
 
 def test_records_without_ids_fail_the_whole_batch(trigger, monkeypatch):
-    def boom(e):
+    def boom(e, deadline=None):
         raise RuntimeError("x")
 
     monkeypatch.setattr(trigger, "_process_records", boom)
@@ -314,7 +317,7 @@ def test_records_without_ids_fail_the_whole_batch(trigger, monkeypatch):
 
 
 def test_the_per_record_retry_stops_near_the_lambda_timeout(trigger, monkeypatch):
-    def boom(e):
+    def boom(e, deadline=None):
         if len(e["Records"]) > 1:
             raise RuntimeError("batch")
 

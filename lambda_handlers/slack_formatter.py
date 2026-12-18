@@ -151,7 +151,18 @@ def _render_parsed_body(parsed, body: str) -> str:
 
 
 def _escape(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """Defang Slack mrkdwn in untrusted alert text (an uploaded file name, a page title): ``&``,
+    ``<`` and ``>`` are escaped as Slack requires (so ``<!channel>``, ``<@U1>`` and ``<url|label>``
+    are shown, never acted on; the ``|`` is inert without them), and a backtick becomes an
+    apostrophe (it would end or open a code span and let the rest of the text format itself). The
+    formatter's own links (``_next_steps``) are built AFTER this and are not passed through it.
+    """
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("`", "'")
+    )
 
 
 def _description(subject: str, message: str) -> str:

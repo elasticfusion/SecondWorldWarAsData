@@ -12,11 +12,15 @@
 #   freshclam — scheduled job: refresh signatures and upload them to S3.
 #
 # See docs/current/dataquality/AV_SCANNING_DESIGN.md.
+# clamscan flags the entrypoint relies on, verified against the ClamAV this base installs (1.4.6, 2026-12;
+# podman, apt-get install clamav): --alert-exceeds-max, --alert-encrypted-archive, --alert-encrypted-doc,
+# --alert-broken, --max-filesize/--max-scansize/--max-scantime (docs AV_SCANNING_DESIGN.md). Re-check
+# them when the base image or the clamav package version changes.
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends \
-        clamav clamav-daemon clamav-freshclam python3 python3-boto3 awscli && \
+        clamav clamav-daemon clamav-freshclam python3 python3-boto3 python3-yaml awscli && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /app /var/lib/clamav && \
     # freshclam/clamscan internally drop privileges to the packaged `clamav`
@@ -29,6 +33,11 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
 
 WORKDIR /app
 COPY scripts/av_entrypoint.py /app/av_entrypoint.py
+# the entrypoint alerts through the standard path (observe_error -> publish_alert -> the
+# phase2-complete topic): the modules that path imports (observe, text_controls, and config for the
+# region rule, which needs PyYAML), as the `src.utils` package (stub __init__ files)
+RUN mkdir -p /app/src/utils && touch /app/src/__init__.py /app/src/utils/__init__.py
+COPY src/utils/observe.py src/utils/text_controls.py src/utils/config.py /app/src/utils/
 
 ENV PYTHONUNBUFFERED=1
 ENTRYPOINT ["python3", "/app/av_entrypoint.py"]

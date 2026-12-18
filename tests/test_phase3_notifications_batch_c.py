@@ -484,9 +484,9 @@ def test_a_failing_quarantine_move_alerts_once_per_file_per_hour(monkeypatch):
         )
 
     for _ in range(3):  # three 15-minute drains
-        assert move() is False
+        assert move() is None
         clock.advance(900)
-    assert move("unscanned/other.pdf") is False  # a different file: its own alert
+    assert move("unscanned/other.pdf") is None  # a different file: its own alert
     flags = [c.kwargs["escalate"] for c in err.call_args_list]
     assert flags == [True, False, False, True]
     clock.advance(3600)

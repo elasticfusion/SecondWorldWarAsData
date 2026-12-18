@@ -6,6 +6,8 @@ needs each grant, is in docs/current/LAMBDA_IAM_MATRIX.md.
 """
 
 import fnmatch
+import re
+import json
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple
 
@@ -416,6 +418,10 @@ def test_only_the_roles_that_run_tasks_may_pass_the_ecs_roles():
             if "iam:PassRole" in actions
         ]
         if name in runners:
+            # the trigger also launches the ClamAV scan task: its own role, passed on its own
+            extra = [p for p in passes if p[0] == ["<GetAtt:AvScanTaskRole.Arn>"]]
+            assert len(extra) == (name == "TriggerRole"), name
+            passes = [p for p in passes if p not in extra]
             assert len(passes) == 1, name
             resources, st = passes[0]
             assert sorted(resources) == [
@@ -425,6 +431,10 @@ def test_only_the_roles_that_run_tasks_may_pass_the_ecs_roles():
             assert st["Condition"]["StringEquals"]["iam:PassedToService"] == (
                 "ecs-tasks.amazonaws.com"
             )
+            for _resources, st in extra:
+                assert st["Condition"]["StringEquals"]["iam:PassedToService"] == (
+                    "ecs-tasks.amazonaws.com"
+                )
         elif name == "NatTeardownRole":
             ((resources, st),) = passes
             assert resources == [
@@ -516,7 +526,7 @@ def _denies(role: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 
 def test_roles_that_write_the_bucket_deny_writes_to_the_pinned_weather_copy():
-    for name, role in ROLES.items():
+    for _name, role in ROLES.items():
         if _can(role, "s3:PutObject") or _can(role, "s3:DeleteObject"):
             deny = _denies(role)["NoPinnedWeatherWrites"]
             assert (
@@ -527,7 +537,7 @@ def test_roles_that_write_the_bucket_deny_writes_to_the_pinned_weather_copy():
 
 
 def test_roles_with_an_unrestricted_cache_table_write_deny_the_operator_rows():
-    for name, role in ROLES.items():
+    for _name, role in ROLES.items():
         unrestricted = [
             st
             for actions, res, st in _allows(role)
@@ -652,13 +662,14 @@ def test_the_trigger_role_can_promote_every_staged_prefix_and_no_other():
         "needs-review/",
         UNSCANNED_PREFIX,
         "quarantine/",
-        "av-scan/",
     }
     from src.dedup import REVIEW_STATUS_KEY
 
     for r in puts:
         if r == f"{base}{REVIEW_STATUS_KEY}":
             continue  # the Phase 1 launch resets the dedup review (trigger._reset_dedup_review)
+        if r.startswith(f"{base}av-scan/"):
+            continue  # its AV state sub-prefixes: test_the_trigger_role_writes_only_the_av_state_it_owns
         assert r.startswith(base) and r.endswith("/*"), r
         assert r[len(base) : -1] in own | set(STAGED_PREFIXES), r
     for prefix in (UNSCANNED_PREFIX,):
@@ -694,7 +705,7 @@ def test_the_ecs_task_role_cannot_release_phase3_and_calls_only_what_the_code_ca
 def test_nat_manager_deletes_only_what_it_tagged():
     role = COMPUTE["NatManagerRole"]
     cond = {}
-    for actions, resources, st in _allows(role):
+    for actions, _resources, st in _allows(role):
         for a in ("ec2:DeleteNatGateway", "ec2:DeleteVpcEndpoints"):
             if a in actions:
                 assert actions == [a]
@@ -787,6 +798,202 @@ def test_the_trigger_role_can_read_back_every_promotion_destination():
         ), f"the AV drain cannot verify a copy promoted into {prefix}"
 
 
+def test_no_role_tags_objects_for_the_av_block_any_more():
+    """Review round 1 (M2/M8): the block is a marker object, not a tag (PutObjectTagging replaces
+    the whole tag set and wiped the tags other writers set)."""
+    role = COMPUTE["TriggerRole"]
+    assert not _can(role, "s3:PutObjectTagging")
+    assert not _can(role, "s3:GetObjectTagging")
+    base = f"arn:aws:s3:::{BUCKET}/"
+    # the trigger reads all of av-scan/ and writes/deletes only the sub-prefixes it owns (below)
+    assert f"{base}av-scan/*" in _trigger_s3_resources("s3:GetObject")
+    for action in ("s3:PutObject", "s3:DeleteObject"):
+        assert f"{base}av-scan/*" not in _trigger_s3_resources(action)
+    blocked = f"{base}av-scan/blocked/x.json"
+    for action in ("s3:PutObject", "s3:DeleteObject"):
+        assert any(fnmatch.fnmatch(blocked, r) for r in _trigger_s3_resources(action))
+
+
+def test_the_conditional_delete_needs_get_and_delete_on_every_key_it_deletes():
+    """``delete_object(IfMatch=...)`` needs BOTH s3:DeleteObject and s3:GetObject on the key (S3
+    conditional deletes, 2025-09): every Delete grant of the roles that make one has a Get grant.
+    """
+    base = f"arn:aws:s3:::{BUCKET}/"
+    gets = _trigger_s3_resources("s3:GetObject")
+    deletes = _trigger_s3_resources("s3:DeleteObject")
+    assert deletes
+    for resource in deletes:
+        assert any(
+            fnmatch.fnmatch(resource.replace("*", "x"), g) for g in gets
+        ), f"the trigger can delete {resource} but not read it: a conditional delete would 403"
+    # the paths av_scan deletes conditionally: the staged original, a blocked/quarantined upload,
+    # the drain lock
+    for key in ("unscanned/a.png", "contentrepository/b/x.pdf", "unscanned/.scan-lock"):
+        assert any(fnmatch.fnmatch(base + key, g) for g in gets), key
+        assert any(fnmatch.fnmatch(base + key, d) for d in deletes), key
+    ecs = _res("iam.yaml")["ECSTaskRole"]
+    assert _can(ecs, "s3:GetObject") and _can(ecs, "s3:DeleteObject")
+
+
+AV_SCAN_ROLE = f"{ENV}-wwii-av-scan-task-role"
+AV_FRESHCLAM_ROLE = f"{ENV}-wwii-av-freshclam-task-role"
+
+
+def _task_role(task_def: str) -> str:
+    role = COMPUTE[task_def]["Properties"]["TaskRoleArn"]
+    assert (
+        "GetAtt" in role
+    ), f"{task_def} must run under a role of its own, not {role!r}"
+    return role["GetAtt"].split(".")[0]
+
+
+def test_the_av_tasks_run_under_roles_of_their_own_not_the_shared_task_role():
+    assert _task_role("AvScanTaskDef") == "AvScanTaskRole"
+    assert _task_role("AvSignatureUpdateTaskDef") == "AvFreshclamTaskRole"
+    assert COMPUTE["AvScanTaskRole"]["Properties"]["RoleName"] == {
+        "Sub": "${EnvironmentName}-wwii-av-scan-task-role"
+    }
+    assert COMPUTE["AvFreshclamTaskRole"]["Properties"]["RoleName"] == {
+        "Sub": "${EnvironmentName}-wwii-av-freshclam-task-role"
+    }
+    for name in ("AvScanTaskRole", "AvFreshclamTaskRole"):
+        trust = COMPUTE[name]["Properties"]["AssumeRolePolicyDocument"]["Statement"]
+        assert trust[0]["Principal"] == {"Service": "ecs-tasks.amazonaws.com"}
+
+
+def test_the_scan_task_role_reads_what_it_scans_and_writes_only_its_results():
+    role = COMPUTE["AvScanTaskRole"]
+    base = f"arn:aws:s3:::{BUCKET}/"
+    grants = {a: r for actions, r, _ in _allows(role) for a in actions}
+    assert set(grants["s3:GetObject"]) == {
+        f"{base}contentrepository/*",
+        f"{base}unscanned/*",
+        f"{base}clamav-sigs/*",
+    }
+    assert grants["s3:PutObject"] == [f"{base}av-scan/results/*"]
+    assert not _can(role, "s3:DeleteObject") and not _can(role, "s3:PutObjectTagging")
+    assert not _can(role, "dynamodb:PutItem") and not _can(role, "ecs:RunTask")
+    assert not any("*" == r for _a, rs, _ in _allows(role) for r in rs)
+
+
+def test_the_freshclam_role_writes_only_the_signature_database():
+    role = COMPUTE["AvFreshclamTaskRole"]
+    base = f"arn:aws:s3:::{BUCKET}/"
+    s3 = [(a, r) for a, r, _ in _allows(role) if any(x.startswith("s3:") for x in a)]
+    assert len(s3) == 1
+    actions, resources = s3[0]
+    assert resources == [f"{base}clamav-sigs/*"]
+    assert set(actions) == {"s3:PutObject", "s3:AbortMultipartUpload"}
+    assert not _can(role, "s3:GetObject") and not _can(role, "s3:DeleteObject")
+
+
+def test_the_freshclam_schedule_runs_under_its_own_events_role():
+    """EventBridge cannot assume the ECS task role, which has no PassRole on the freshclam task
+    role: the rule uses a role of its own (trust events.amazonaws.com), least privilege.
+    """
+    rule = COMPUTE["AvFreshclamSchedule"]["Properties"]
+    (target,) = rule["Targets"]
+    assert target["RoleArn"] == {"GetAtt": "AvFreshclamScheduleRole.Arn"}
+    role = COMPUTE["AvFreshclamScheduleRole"]
+    trust = role["Properties"]["AssumeRolePolicyDocument"]["Statement"]
+    assert [t["Principal"] for t in trust] == [{"Service": "events.amazonaws.com"}]
+    grants = {a: (r, st) for actions, r, st in _allows(role) for a in actions}
+    assert set(grants) == {"ecs:RunTask", "iam:PassRole"}
+    run, run_st = grants["ecs:RunTask"]
+    assert run == [
+        f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{ENV}-wwii-av-freshclam:*"
+    ]
+    assert "ecs:cluster" in run_st["Condition"]["ArnEquals"]
+    passed, pass_st = grants["iam:PassRole"]
+    assert passed == [
+        "<GetAtt:AvFreshclamTaskRole.Arn>",
+        "<Ref:ECSTaskExecutionRoleArn>",
+    ]
+    assert pass_st["Condition"]["StringEquals"] == {
+        "iam:PassedToService": "ecs-tasks.amazonaws.com"
+    }
+    assert "*" not in "".join(passed)
+
+
+def test_the_trigger_role_cannot_write_the_scan_results_or_the_signatures():
+    """It may write av-scan/ (markers) - the BUCKET POLICY is what denies it av-scan/results/ and
+    clamav-sigs/ (see the next test); and the trigger role grants nothing on clamav-sigs/.
+    """
+    role = COMPUTE["TriggerRole"]
+    assert not any("clamav-sigs" in r for _a, rs, _ in _allows(role) for r in rs)
+
+
+def _bucket_policy_statements() -> Dict[str, Dict[str, Any]]:
+    policy = _res("storage.yaml")["DataBucketPolicy"]["Properties"]["PolicyDocument"]
+    return {
+        st["Sid"]: st
+        for st in policy["Statement"]
+        if isinstance(st, dict) and "Sid" in st
+    }
+
+
+@pytest.mark.parametrize(
+    "sid, prefix, role",
+    [
+        ("DenyAvSignatureWritesExceptFreshclam", "clamav-sigs/*", AV_FRESHCLAM_ROLE),
+    ],
+)
+def test_the_bucket_policy_denies_every_other_principal_the_av_results_and_signatures(
+    sid, prefix, role
+):
+    st = _bucket_policy_statements()[sid]
+    assert st["Effect"] == "Deny" and st["Principal"] == "*"
+    assert {"s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"} <= set(
+        st["Action"]
+    )
+    assert st["Resource"]["Sub"] == "${DataBucket.Arn}/" + prefix
+    cond = st["Condition"]["ArnNotEquals"]["aws:PrincipalArn"]["Sub"]
+    assert (
+        cond
+        == f"arn:aws:iam::${{AWS::AccountId}}:role/${{EnvironmentName}}-wwii-{role.split('-wwii-')[1]}"
+    )
+    # the named role is the one the stack creates (the policy names it by its fixed RoleName)
+    created = {
+        v["Properties"]["RoleName"]["Sub"].replace("${EnvironmentName}", ENV)
+        for v in COMPUTE.values()
+        if v["Type"] == "AWS::IAM::Role"
+    }
+    assert role in created
+
+
+def test_the_unscanned_zone_expires_noncurrent_versions_within_days():
+    rules = {
+        r["Id"]: r
+        for r in _res("storage.yaml")["DataBucket"]["Properties"][
+            "LifecycleConfiguration"
+        ]["Rules"]
+    }
+    rule = rules["ExpireUnscannedVersions"]
+    assert rule["Prefix"] == "unscanned/" and rule["Status"] == "Enabled"
+    assert 1 <= rule["NoncurrentVersionExpiration"]["NoncurrentDays"] <= 7
+    assert rule["ExpiredObjectDeleteMarker"] is True
+    # a few days, not forever, and nothing else of the zone's neighbours is touched
+    assert not any(
+        r.get("Prefix", "").startswith(("quarantine/", "contentrepository/"))
+        for r in rules.values()
+        if "NoncurrentVersionExpiration" in r
+    )
+
+
+def test_the_freshclam_task_alerts_to_the_phase2_complete_topic():
+    """A failed signature refresh alerts through observe_error: the task needs the topic."""
+    env = {
+        e["Name"]: _text(e["Value"])
+        for e in COMPUTE["AvSignatureUpdateTaskDef"]["Properties"][
+            "ContainerDefinitions"
+        ][0]["Environment"]
+    }
+    assert env["NOTIFICATION_TOPIC_ARN"].endswith("-wwii-phase2-complete")
+    assert env[
+        "AWS_DEFAULT_REGION"
+    ]  # the container has no config.yaml to learn the region from
+
+
 def test_s3_error_code_reads_a_client_error_and_nothing_else():
     from botocore.exceptions import ClientError
 
@@ -796,3 +1003,540 @@ def test_s3_error_code_reads_a_client_error_and_nothing_else():
         "AccessDenied"
     )
     assert s3_error_code(ValueError("x")) == ""
+
+
+# --- review round 6 (S-H1): who may write the AV state under av-scan/ ---------------------------
+
+
+def _covers(action: str, key: str) -> bool:
+    base = f"arn:aws:s3:::{BUCKET}/"
+    return any(fnmatch.fnmatch(base + key, r) for r in _trigger_s3_resources(action))
+
+
+def test_the_trigger_role_writes_only_the_av_state_it_owns():
+    """Every av-scan/ key av_scan.py writes (and deletes) is granted, and nothing else under
+    av-scan/: not the scan results (the scan task's) and not the operator release records.
+    """
+    import src.ingestion.av_scan as av
+
+    writes = [
+        f"{prefix}x.json"
+        for prefix in (
+            av.BLOCKED_MARKERS,
+            av.HELD_MARKERS,
+            av.HELD_CLAIMS,
+            av.OVERSIZE_MARKERS,
+            av.INFECTED_MARKERS,
+        )
+    ] + [av.LAST_VERDICT_KEY]
+    for key in writes:
+        assert _covers("s3:PutObject", key), key
+    for prefix in (av.BLOCKED_MARKERS, av.HELD_MARKERS, av.HELD_CLAIMS):
+        assert _covers("s3:DeleteObject", f"{prefix}x.json"), prefix
+    for key in ("av-scan/results/r.json", f"{av.RELEASED_MARKERS}x.json"):
+        assert not _covers("s3:PutObject", key), key
+        assert not _covers("s3:DeleteObject", key), key
+    assert not _covers("s3:DeleteObject", av.LAST_VERDICT_KEY)
+
+
+STORAGE = _load("storage.yaml")
+
+
+def _principals(st: Dict[str, Any]) -> List[str]:
+    """The ARNs a Deny statement exempts (``ArnNotEquals``), every branch of an ``!If`` flattened,
+    with the operator parameter shown as ``<Ref:AvReleaseOperatorArns>``."""
+    raw = json.dumps(st["Condition"])
+    return sorted(set(re.findall(r"role/\$\{EnvironmentName\}-wwii-[a-z0-9-]+", raw)))
+
+
+def test_the_release_records_are_writable_only_by_the_listed_operators():
+    st = _bucket_policy_statements()["DenyAvReleasePutExceptOperators"]
+    assert st["Effect"] == "Deny" and st["Principal"] == "*"
+    assert st["Action"] == "s3:PutObject"  # (deletion: the next test)
+    assert st["Resource"]["Sub"] == "${DataBucket.Arn}/av-scan/released/*"
+    # with operators: everyone but them is denied; without: everyone (no Condition at all)
+    cond = st["Condition"]["If"]
+    assert cond[0] == "HasAvReleaseOperators"
+    assert cond[1] == {
+        "ArnNotEquals": {"aws:PrincipalArn": {"Ref": "AvReleaseOperatorArns"}}
+    }
+    assert cond[2] == {"Ref": "AWS::NoValue"}
+    # no pipeline role is an exception: the only exempted principals are the parameter's
+    assert _principals(st) == []
+    param = STORAGE["Parameters"]["AvReleaseOperatorArns"]
+    assert param["Type"] == "CommaDelimitedList" and param["Default"] == ""
+    assert "HasAvReleaseOperators" in STORAGE["Conditions"]
+
+
+def _cond_value(node: Any, params: Dict[str, str]) -> Any:
+    """A template Conditions expression evaluated with ``params`` (Ref -> its value)."""
+    if not isinstance(node, dict):
+        return node
+    ((fn, arg),) = node.items()
+    if fn == "Ref":
+        return params[arg]
+    if fn == "Join":
+        return arg[0].join(str(_cond_value(x, params)) for x in arg[1])
+    if fn == "Equals":
+        return _cond_value(arg[0], params) == _cond_value(arg[1], params)
+    if fn == "Not":
+        return not _cond_value(arg[0], params)
+    raise AssertionError(f"unhandled condition function {fn}")
+
+
+def _av_conditions(ops: bool, admins: bool) -> Dict[str, bool]:
+    """The template's own Conditions resolved for an empty / non-empty AvReleaseOperatorArns and
+    AvAdminArns (a list parameter is a list: its Join is the empty string when it is empty).
+    """
+    params = {
+        "AvReleaseOperatorArns": ["arn-op-1", "arn-op-2"] if ops else [],
+        "AvAdminArns": ["arn-admin"] if admins else [],
+    }
+
+    def lists(node):  # Join over a Ref to a list parameter
+        if isinstance(node, dict) and set(node) == {"Join"}:
+            sep, inner = node["Join"]
+            if isinstance(inner, dict) and set(inner) == {"Ref"}:
+                return sep.join(params.get(inner["Ref"], []))
+        return None
+
+    out = {}
+    for name, expr in STORAGE["Conditions"].items():
+        if not name.startswith("HasAv"):
+            continue
+        ((fn, (eq,)),) = expr.items()  # Not: [Equals: [Join, '']]
+        assert fn == "Not" and set(eq) == {"Equals"}
+        joined, empty = eq["Equals"]
+        out[name] = not (lists(joined) == empty)
+    return out
+
+
+def _arns(node: Any, conds: Dict[str, bool]) -> "set[str]":
+    """The principals a Condition ARN-list value names, with the conditions resolved (``!If``
+    picks its branch; a parameter Ref is the operators / the admins)."""
+    if isinstance(node, list):
+        return set().union(*(_arns(x, conds) for x in node)) if node else set()
+    if not isinstance(node, dict):
+        return {node}
+    ((fn, arg),) = node.items()
+    if fn == "If":
+        return _arns(arg[1] if conds[arg[0]] else arg[2], conds)
+    if fn == "Ref":
+        return {{"AvReleaseOperatorArns": "operator", "AvAdminArns": "admin"}[arg]}
+    if fn == "Sub":
+        return set(re.findall(r"wwii-([a-z-]+)-role", arg))
+    if fn == "Join":
+        return _arns(arg[1], conds)
+    if fn == "Split":
+        return _arns(arg[1], conds)
+    raise AssertionError(f"unhandled function {fn}")
+
+
+def _deny_applies(cond: Any, principal: str, conds: Dict[str, bool]) -> bool:
+    """Whether one Deny's Condition holds for ``principal`` (``"anonymous"``: the request has no
+    aws:PrincipalArn key at all: ArnNotEquals is then true, ArnEquals false)."""
+    while isinstance(cond, dict) and set(cond) == {"If"}:
+        _, yes, no = cond["If"]
+        cond = yes if conds[cond["If"][0]] else no
+    if cond is None or cond == {"Ref": "AWS::NoValue"}:
+        return True  # no Condition: the Deny holds for everyone
+    ((op, body),) = cond.items()
+    named = _arns(body["aws:PrincipalArn"], conds)
+    if op == "ArnNotEquals":
+        return principal == "anonymous" or principal not in named
+    assert op == "ArnEquals", op
+    return principal != "anonymous" and principal in named
+
+
+def _av_denied(
+    principal: str,
+    key: str,
+    action: str = "s3:PutObject",
+    ops: bool = True,
+    admins: bool = True,
+) -> bool:
+    """True when the bucket policy denies ``principal`` (trigger, av-scan-task, ecs-task, operator,
+    admin, other, anonymous) ``action`` on ``key``: every Deny evaluated against the template with
+    its Conditions resolved for a non-empty / empty operator list and administrator list.
+    """
+    import fnmatch
+
+    base = "${DataBucket.Arn}/"
+    conds = _av_conditions(ops, admins)
+    for st in _bucket_policy_statements().values():
+        actions = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+        if st["Effect"] != "Deny" or action not in actions:
+            continue
+        if "Resource" in st:
+            res = st["Resource"]
+            res = res if isinstance(res, list) else [res]
+            hit = any(
+                isinstance(r, dict)
+                and "Sub" in r
+                and r["Sub"].startswith(base)
+                and fnmatch.fnmatch(key, r["Sub"][len(base) :])
+                for r in res
+            )
+        else:
+            nr = st["NotResource"]["Sub"][len(base) :]
+            hit = not fnmatch.fnmatch(key, nr)
+        if hit and _deny_applies(st.get("Condition"), principal, conds):
+            return True
+    return False
+
+
+_AV_COMBOS = [(o, a) for o in (True, False) for a in (True, False)]
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_the_av_conditions_resolve_from_the_template_for_each_combination(ops, admins):
+    assert _av_conditions(ops, admins) == {
+        "HasAvReleaseOperators": ops,
+        "HasAvAdmins": admins,
+    }
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_released_put_is_denied_to_all_but_the_operators(ops, admins):
+    key = "av-scan/released/k.json"
+    for who in ("trigger", "av-scan-task", "ecs-task", "admin", "other", "anonymous"):
+        assert _av_denied(who, key, "s3:PutObject", ops, admins), who
+    assert _av_denied("operator", key, "s3:PutObject", ops, admins) is (not ops)
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_released_delete_by_operator_and_admin_follows_the_lists(ops, admins):
+    key = "av-scan/released/k.json"
+    for action in ("s3:DeleteObject", "s3:DeleteObjectVersion"):
+        for who in ("trigger", "av-scan-task", "ecs-task", "other", "anonymous"):
+            assert _av_denied(who, key, action, ops, admins), (who, action)
+        assert _av_denied("operator", key, action, ops, admins) is (not ops)
+        assert _av_denied("admin", key, action, ops, admins) is (not admins)
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_state_delete_is_the_trigger_operators_and_admins_only(ops, admins):
+    key = "av-scan/held/k.json"
+    for action in ("s3:DeleteObject", "s3:DeleteObjectVersion"):
+        assert not _av_denied("trigger", key, action, ops, admins)
+        assert _av_denied("operator", key, action, ops, admins) is (not ops)
+        assert _av_denied("admin", key, action, ops, admins) is (not admins)
+        # the scan task is kept out of everything but results/ (DenyAvScanTaskWritesOutsideResults)
+        for who in ("av-scan-task", "ecs-task", "other", "anonymous"):
+            assert _av_denied(who, key, action, ops, admins), who
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_results_delete_is_the_scan_task_and_admins_only(ops, admins):
+    key = "av-scan/results/r.json"
+    for action in ("s3:DeleteObject", "s3:DeleteObjectVersion"):
+        assert not _av_denied("av-scan-task", key, action, ops, admins)
+        assert _av_denied("admin", key, action, ops, admins) is (not admins)
+        for who in ("trigger", "operator", "ecs-task", "other", "anonymous"):
+            assert _av_denied(who, key, action, ops, admins), who
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_state_put_is_never_open_to_an_admin_and_follows_the_operators(ops, admins):
+    key = "av-scan/held/k.json"
+    assert not _av_denied("trigger", key, "s3:PutObject", ops, admins)
+    assert _av_denied("operator", key, "s3:PutObject", ops, admins) is (not ops)
+    for who in ("admin", "ecs-task", "other", "anonymous"):
+        assert _av_denied(who, key, "s3:PutObject", ops, admins), who
+
+
+def _av_prefixes_in_code() -> "set[str]":
+    """Every ``av-scan/<sub-prefix>`` the code names (constants, messages, comments): a new one
+    must be classified in ``_AV_WRITERS`` below."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    found: "set[str]" = set()
+    for path in [
+        *(root / "src").rglob("*.py"),
+        *(root / "scripts").glob("*.py"),
+        *(root / "lambda_handlers").glob("*.py"),
+        *root.glob("*.py"),
+        *(root / "ecs_modules").rglob("*.py"),
+    ]:
+        for m in re.finditer(r"av-scan/([a-z][a-z0-9_.-]*)", path.read_text()):
+            found.add(m.group(1).rstrip(".-"))
+    return found
+
+
+#: who may write each sub-prefix of av-scan/ (R8 S-M2). Anything else is "everyone but these".
+_AV_WRITERS = {
+    "results": {"av-scan-task"},
+    "released": {"operator"},
+    "held": {"trigger", "operator"},
+    "held-claim": {"trigger", "operator"},
+    "oversize": {"trigger", "operator"},
+    "blocked": {"trigger", "operator"},
+    "infected": {"trigger", "operator"},
+    "quarantine-reason": {"trigger", "operator"},
+    "last_verdict.json": {"trigger", "operator"},
+}
+_AV_PRINCIPALS = ("trigger", "av-scan-task", "ecs-task", "operator", "admin", "other")
+
+
+def test_every_av_scan_prefix_the_code_names_is_writable_by_exactly_its_writer():
+    """R8 S-M2: grep of every ``av-scan/<sub>`` in the code; each is classified, and the bucket
+    policy denies every principal but its intended writers (also for a prefix added tomorrow).
+    """
+    code = _av_prefixes_in_code()
+    assert code <= set(
+        _AV_WRITERS
+    ), f"classify new av-scan/ prefixes: {code - set(_AV_WRITERS)}"
+    # the writers that exist: av_scan.py (trigger), av_release.py (operator), av_entrypoint.py
+    # (scan task, results/ only); ecs_entrypoint / phase1_handler / web_photos / av_totals only read
+    for prefix, writers in {
+        **_AV_WRITERS,
+        "a-prefix-added-later": {"trigger", "operator"},
+    }.items():
+        key = f"av-scan/{prefix}/x.json" if "." not in prefix else f"av-scan/{prefix}"
+        for who in _AV_PRINCIPALS:
+            assert _av_denied(who, key, "s3:PutObject") is (who not in writers), (
+                who,
+                key,
+            )
+            # R8 owner rule: an administrator may DELETE anywhere under av-scan/, never PUT
+            deleters = writers | {"admin"}
+            for action in ("s3:DeleteObject", "s3:DeleteObjectVersion"):
+                assert _av_denied(who, key, action) is (who not in deleters), (
+                    who,
+                    key,
+                    action,
+                )
+
+
+def test_an_admin_can_delete_but_not_put_under_av_scan_and_only_there():
+    for key in (
+        "av-scan/results/r.json",
+        "av-scan/released/k.json",
+        "av-scan/held/k.json",
+    ):
+        assert not _av_denied("admin", key, "s3:DeleteObject")
+        assert not _av_denied("admin", key, "s3:DeleteObjectVersion")
+        assert _av_denied("admin", key, "s3:PutObject")
+    # the exemption is the parameter's: nobody is an admin by default, and no pipeline role is
+    param = STORAGE["Parameters"]["AvAdminArns"]
+    assert param["Type"] == "CommaDelimitedList" and param["Default"] == ""
+    assert "HasAvAdmins" in STORAGE["Conditions"]
+    assert (
+        param["AllowedPattern"]
+        == STORAGE["Parameters"]["AvReleaseOperatorArns"]["AllowedPattern"]
+    )
+    for sid, st in _bucket_policy_statements().items():
+        if "Put" in sid and sid.startswith("DenyAv"):
+            assert "AvAdminArns" not in json.dumps(st), sid
+
+
+def test_the_admin_pattern_accepts_an_identity_center_role_path_and_no_pipeline_role():
+    pattern = STORAGE["Parameters"]["AvAdminArns"]["AllowedPattern"]
+    acct = "arn:aws:iam::123456789012:role/"
+    sso = acct + "aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0123456789abcdef"
+    assert re.match(pattern, sso)
+    assert re.match(
+        pattern,
+        acct + "aws-reserved/sso.amazonaws.com/eu-west-1/AWSReservedSSO_Admin_ab",
+    )
+    for bad in (
+        acct + "*",
+        acct + "dev-wwii-trigger-role",
+        acct + "dev-wwii-lambda-role",
+    ):
+        assert not re.match(pattern, bad), bad
+    main = _load("main.yaml")["Parameters"]["AvAdminArns"]
+    assert main["AllowedPattern"] == pattern and main["Default"] == ""
+
+
+def test_the_scan_task_writes_nothing_but_its_results_anywhere_in_the_bucket():
+    for key in (
+        "av-scan/held/x.json",
+        "contentrepository/a.pdf",
+        "clamav-sigs/main.cvd",
+    ):
+        assert _av_denied("av-scan-task", key)
+    assert not _av_denied("av-scan-task", "av-scan/results/r.json")
+
+
+def test_every_trigger_writable_av_prefix_is_granted_to_the_trigger_role():
+    """The bucket policy leaves the trigger room; its IAM grant must hold every prefix it writes."""
+    for prefix, writers in _AV_WRITERS.items():
+        if "trigger" in writers:
+            key = (
+                f"av-scan/{prefix}/x.json" if "." not in prefix else f"av-scan/{prefix}"
+            )
+            assert _covers("s3:PutObject", key), key
+
+
+def test_the_av_state_policy_exempts_the_trigger_the_scan_task_and_the_operators_only():
+    st = _bucket_policy_statements()["DenyAvStatePutExceptTrigger"]
+    assert st["Effect"] == "Deny" and st["Principal"] == "*"
+    assert st["Action"] == "s3:PutObject"
+    assert st["Resource"]["Sub"] == "${DataBucket.Arn}/av-scan/*"
+    assert "AvAdminArns" not in json.dumps(st)  # an administrator cannot forge state
+    assert _principals(st) == [
+        "role/${EnvironmentName}-wwii-av-scan-task-role",
+        "role/${EnvironmentName}-wwii-trigger-role",
+    ]
+    exempt = json.dumps(st["Condition"])
+    assert "ecs-task-role" not in exempt and "AvReleaseOperatorArns" in exempt
+
+
+def test_only_the_trigger_writes_the_blocked_and_infected_markers():
+    """R7 S-H1: the denial of ``av-scan/blocked/*`` and ``av-scan/infected/*`` may only exempt the
+    roles that really write them. Both are written by ``av_scan`` alone, which only the trigger
+    Lambda runs; every other module that touches them (ecs_entrypoint, phase1_handler, web_photos)
+    only READS them, so no ECS/OCR/Lambda write is denied."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    writers = []
+    for path in [
+        *(root / "src").rglob("*.py"),
+        *(root / "scripts").glob("*.py"),
+        *(root / "lambda_handlers").glob("*.py"),
+        *root.glob("*.py"),
+        *(root / "ecs_modules").rglob("*.py"),
+    ]:
+        text = path.read_text()
+        if re.search(
+            r"BLOCKED_MARKERS|INFECTED_MARKERS|av-scan/(blocked|infected)", text
+        ):
+            writers.append(path.relative_to(root).as_posix())
+    # av_scan owns the prefixes; nothing else names them (the entrypoint / handler / web_photos
+    # use av_scan's functions: refused_keys, list_blocked_markers, was_infected)
+    assert sorted(writers) == [
+        "lambda_handlers/phase1_handler.py",  # comments pointing the operator at the prefix
+        "lambda_handlers/trigger_handler.py",  # (the trigger is the role that runs av_scan)
+        "src/ingestion/av_scan.py",
+    ]
+    # the one role that runs av_scan's drain: trigger (compute.yaml S3Write lists both prefixes)
+    compute = (root / "cloudformation" / "compute.yaml").read_text()
+    assert "av-scan/blocked/*" in compute and "av-scan/infected/*" in compute
+
+
+def test_the_operator_pattern_excludes_every_pipeline_role_the_templates_create():
+    """R8 S-L1: the AllowedPattern lookahead names EVERY ``<env>-wwii-*`` role of the templates (a
+    CFN Rule cannot pin the operators' account to AWS::AccountId: Rules build no strings), in both
+    the parent and the storage stack."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "cloudformation"
+    names = {
+        m
+        for f in root.glob("*.yaml")
+        for m in re.findall(
+            r"RoleName: !Sub \$\{EnvironmentName\}-wwii-(\S+)", f.read_text()
+        )
+    }
+    assert len(names) > 30
+    for template in ("main.yaml", "storage.yaml"):
+        text = (root / template).read_text()
+        pattern = re.search(r"AllowedPattern: '(\^\$\|[^']+)'", text).group(1)
+        assert re.fullmatch(r"\^\$\|\^\(\?!\.\*-wwii-\(([^)]+)\)\$\)arn:.*", pattern)
+        listed = set(re.search(r"-wwii-\(([^)]+)\)\$", pattern).group(1).split("|"))
+        assert names <= listed, names - listed
+        rx = re.compile(pattern)
+        acct = "arn:aws:iam::123456789012:role/"
+        for name in (
+            "trigger-role",
+            "ecs-task-role",
+            "batch-job-role",
+            "github-deploy",
+        ):
+            assert not rx.match(f"{acct}dev-wwii-{name}"), name
+        assert rx.match(f"{acct}dev-ops") and rx.match("")
+
+
+def test_no_pipeline_role_is_an_av_release_operator_by_default():
+    """The default lists nobody, and the three pipeline roles are not named in any release rule."""
+    stmts = _bucket_policy_statements()
+    text = json.dumps(
+        [
+            stmts["DenyAvReleasePutExceptOperators"],
+            stmts["DenyAvReleaseDeleteExceptOperatorsAndAdmins"],
+        ]
+    )
+    for role in ("trigger-role", "ecs-task-role", "av-scan-task-role"):
+        assert role not in text
+    assert STORAGE["Parameters"]["AvReleaseOperatorArns"]["Default"] == ""
+
+
+# --- review round 9 (M1b): quarantine/ is written by the trigger and the operators only ----------
+# grep of every writer of "quarantine/" (src/, scripts/, lambda_handlers/, ecs_entrypoint.py):
+# av_scan.py, run by the trigger role (_quarantine, the drain's _move_infected, the quarantine/.keep
+# marker, quarantine/frozen/ submitter markers), and av_release.py (an operator, delete only).
+_QUARANTINE_KEYS = (
+    "quarantine/contentrepository/user-x/book.pdf",
+    "quarantine/.keep",
+    "quarantine/frozen/someone.json",
+)
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_quarantine_put_is_the_trigger_and_the_operators_only(ops, admins):
+    for key in _QUARANTINE_KEYS:
+        assert not _av_denied("trigger", key, "s3:PutObject", ops, admins), key
+        assert _av_denied("operator", key, "s3:PutObject", ops, admins) is (not ops)
+        # the scan task, the ECS task role (and with it the OCR/Batch task), every other Lambda,
+        # an administrator (delete, never put) and an anonymous caller
+        for who in ("av-scan-task", "ecs-task", "admin", "other", "anonymous"):
+            assert _av_denied(who, key, "s3:PutObject", ops, admins), (who, key)
+
+
+@pytest.mark.parametrize("ops, admins", _AV_COMBOS)
+def test_quarantine_delete_is_the_operators_and_admins_only(ops, admins):
+    for key in _QUARANTINE_KEYS:
+        for action in ("s3:DeleteObject", "s3:DeleteObjectVersion"):
+            assert _av_denied("operator", key, action, ops, admins) is (not ops)
+            assert _av_denied("admin", key, action, ops, admins) is (not admins)
+            # the trigger never deletes under quarantine/ (its IAM grants none)
+            for who in ("trigger", "av-scan-task", "ecs-task", "other", "anonymous"):
+                assert _av_denied(who, key, action, ops, admins), (who, key, action)
+
+
+def test_the_quarantine_denies_cover_only_quarantine_and_no_prefix_a_task_writes():
+    """Nothing a pipeline task legitimately writes is denied: the quarantine/ Deny names that
+    prefix alone (the ECS task role, whose IAM covers the whole bucket, keeps every other key).
+    """
+    for key in (
+        "contentrepository/x/book.pdf",
+        "unscanned/contentrepository/x/book.pdf",
+        "needs-review/av-infected/x.json",
+        "ocr-output/x/page1.json",
+        "output/content/x/chapter1.json",
+    ):
+        assert not _av_denied("ecs-task", key, "s3:PutObject")
+        assert not _av_denied("trigger", key, "s3:PutObject")
+
+
+def test_the_trigger_role_keeps_its_iam_put_on_quarantine():
+    """The Deny exempts the trigger; its Allow must still be there (compute.yaml S3Write)."""
+    assert f"arn:aws:s3:::{BUCKET}/quarantine/*" in _trigger_s3_resources(
+        "s3:PutObject"
+    )
+
+
+def test_the_trigger_reads_exact_versions_only_where_the_av_gate_does():
+    """Round-10 reviews: the AV gate copies the exact scanned version (CopySource VersionId, from
+    unscanned/ and contentrepository/) and reads back the exact copy (head_object VersionId, on
+    quarantine/ and every staged destination). IAM is not evaluated by moto, so pin it: exactly
+    those prefixes get s3:GetObjectVersion (least privilege: no old versions elsewhere).
+    """
+    from src.ingestion.av_scan import STAGED_PREFIXES
+
+    want = {"contentrepository/*", "unscanned/*", "quarantine/*"} | {
+        f"{p}*" for p in STAGED_PREFIXES
+    }
+    got = {
+        r.split(":::", 1)[1].split("/", 1)[1]
+        for r in _trigger_s3_resources("s3:GetObjectVersion")
+    }
+    assert got == want
+    assert {
+        r.split(":::", 1)[1].split("/", 1)[1]
+        for r in _trigger_s3_resources("s3:GetObject")
+    } >= want

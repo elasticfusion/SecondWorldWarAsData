@@ -16,9 +16,18 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 # ---------------------------------------------------------------------------
 # P1-B: Lambda path-traversal containment + book_name validation
 # ---------------------------------------------------------------------------
-def test_p1b_path_traversal_key_is_contained(tmp_path, caplog):
+def test_p1b_path_traversal_key_is_contained(tmp_path, caplog, monkeypatch):
     """A '..'-containing S3 key must never write outside tmpdir; it is skipped + logged."""
     import lambda_handlers.phase1_handler as H
+
+    # the AV blocked-marker check is its own test (test_av_*): here every contained key passes
+    seen = {}
+
+    def no_blocks(s3, bucket, keys, **_kw):
+        seen["keys"] = list(keys)
+        return list(keys)
+
+    monkeypatch.setattr("src.ingestion.av_scan.refuse_blocked", no_blocks)
 
     # Sentinel outside the tmp sandbox that must NOT be created.
     outside = tmp_path / "escape_target.txt"
@@ -42,6 +51,8 @@ def test_p1b_path_traversal_key_is_contained(tmp_path, caplog):
     storage.read_bytes.assert_called_once_with(good_key)
     # The safe file landed inside the sandbox.
     assert (sandbox / good_key).exists()
+    # the escaping key never reached the S3 blocked-marker lookup
+    assert seen["keys"] == [good_key]
 
 
 def test_p1b_bad_book_name_falls_back_and_logs(caplog):

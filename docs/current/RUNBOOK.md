@@ -366,6 +366,150 @@ bash scripts/utils/pipeline_status.sh
 
 ---
 
+## Deploy the AV changes (compute before storage)
+
+The AV scan and freshclam tasks run under their own roles (`AvScanTaskRole`, `AvFreshclamTaskRole`), and
+the daily freshclam rule under `AvFreshclamScheduleRole` (all in `compute.yaml`). The bucket policy in
+`storage.yaml` denies every other principal writing `av-scan/results/` and `clamav-sigs/`. **Deploy the
+compute stack first, or together with the storage stack**, never storage alone: a scan task still
+running under the old task definition (shared ECS task role) would be denied writing its result and its
+uploads would be held. A new task definition revision does not affect running tasks. Order: compute (or
+compute + storage), the ClamAV image, then the Lambdas. Details:
+`docs/current/dataquality/AV_SCANNING_DESIGN.md` ("Deploy order (AV round 2)").
+
+---
+
+## Release a file the AV gate keeps out (offline scan)
+
+**One-time setup: name the operators.** A release record lets an object through the AV gate unscanned,
+so only the principals listed in the storage stack parameter `AvReleaseOperatorArns` can write one
+(bucket policy `DenyAvReleasePutExceptOperators` / `DenyAvReleaseDeleteExceptOperatorsAndAdmins`; the same principals may also clear an
+`av-scan/oversize/` or `av-scan/held/` marker by hand). Default: empty = nobody, every release fails with
+AccessDenied. Set it to the ARN(s) of the role or IAM user an operator uses (the role ARN, not the
+session ARN), comma separated, never a pipeline role (trigger, ECS task, scan task):
+
+```bash
+python scripts/deploy_aws.py deploy --av-release-operators arn:aws:iam::<acct>:role/<operator-role>[,<arn>...]
+```
+
+The parameter belongs to the ROOT stack (`AvReleaseOperatorArns` in `main.yaml`, passed to the storage
+nested stack). Do NOT deploy `storage.yaml` directly: the nested stack would drift from the root. Any
+other `deploy_aws.py deploy` and the GitHub deploy workflow keep the current value (they do not name the
+parameter, so CloudFormation uses the previous one); only `--av-release-operators` changes it, and
+`--av-release-operators ""` clears it. Each element must be one role/user ARN (no wildcard, not a
+pipeline role: every `<env>-wwii-*` role the templates create is excluded); CloudFormation rejects anything
+else. The account of an operator ARN cannot be pinned to this account in a CFN Rule (Rules build no strings):
+check the account number in the command you deploy.
+
+**Confirm the list parameter once with a change set (round 9; NOT yet done, record the result here).**
+`AvReleaseOperatorArns` / `AvAdminArns` are `CommaDelimitedList`s whose `AllowedPattern` CloudFormation
+applies to EACH element. Before relying on it, create (do not execute) two change sets on a dev stack and
+record the outcome and the date below:
+1. two operator ARNs, `arn:aws:iam::<acct>:role/<op-1>,arn:aws:iam::<acct>:role/<op-2>`: must be ACCEPTED;
+2. the same list plus a pipeline role (`arn:aws:iam::<acct>:role/<env>-wwii-trigger-role`): must be REJECTED
+   by the pattern.
+Delete both change sets afterwards. If (1) is rejected or (2) accepted, the pattern is wrong: fix
+`AllowedPattern` in `main.yaml` and `storage.yaml` (they must be identical) before setting the parameter.
+Result: _not yet recorded_ (date / who / accepted? / rejected?).
+
+**Administrators may delete, never write (round 8).** Everything under `av-scan/` is closed to every
+principal except the trigger, the scan task (`results/` only) and the operators. A person who must only
+DELETE a stuck marker or record by hand (a held or oversize marker, a wrong release record) is named in
+`AvAdminArns` (default empty = nobody): exempt from every `av-scan/` Deny for `s3:DeleteObject` and
+`s3:DeleteObjectVersion` ONLY, so an admin cannot forge state with `PutObject`:
+
+```bash
+python scripts/deploy_aws.py deploy --av-admins arn:aws:iam::<acct>:role/<admin-role>[,<arn>...]
+```
+
+With BOTH `AvReleaseOperatorArns` and `AvAdminArns` empty (the defaults), nobody can delete under
+`quarantine/`, `av-scan/released/` or the other `av-scan/` state - not even an account admin - until one
+of the lists is set and the stack is deployed. This fails safe (no release is possible without
+operators either); set the lists before you need to release or clean up anything.
+
+The trigger reads exact object versions (`s3:GetObjectVersion`) only on `contentrepository/`,
+`unscanned/`, `quarantine/` and the staged destinations (`av_scan.STAGED_PREFIXES`); a new staged
+prefix needs adding to the trigger's `S3ReadExactVersion` statement (a test pins the two equal).
+
+Kept on every other deploy (`UsePreviousValue`), cleared with `--av-admins ""`. For an IAM Identity Center
+user the ARN in the bucket policy (`aws:PrincipalArn`) is the permission-set ROLE ARN, which includes its
+path, not the `assumed-role/...` session ARN that `aws sts get-caller-identity` prints:
+`arn:aws:iam::<acct>:role/aws-reserved/sso.amazonaws.com/[<region>/]AWSReservedSSO_<PermissionSet>_<hash>`.
+Find it with `aws iam list-roles --path-prefix /aws-reserved/sso.amazonaws.com/`. The pattern accepts that
+path form. The IAM identity policy of the admin must also allow the delete (the bucket policy only stops
+denying it).
+
+**Why a file was quarantined (round 8).** `scripts/av_release.py quarantine` no longer believes the
+needs-review marker (a pipeline role can write one). The trigger writes
+`av-scan/quarantine-reason/<key>.json` (`reason`, `category`, `version_id`, `etag`, `at`) when it
+quarantines a file, and only the trigger and the operators can write there. The release is refused unless
+that record says `av-unscannable` and names the quarantined object (single-part ETags compared). A file
+quarantined before this existed, or whose record could not be written (`av.quarantine_reason_write_failed`
+alert), has none: it is refused with that message, and `--i-know-infected` overrides it (recorded in the
+release record and the alert). The needs-review marker stays as the human queue.
+
+**Round 9 security: the record must name the exact copy.** The reason record also carries
+`quarantine_version_id`, the VersionId of the `quarantine/<key>` copy the trigger made, and the release
+requires it to be the CURRENT version of `quarantine/<key>` (and the record to be written within -60 s /
++300 s of the copy). A record without it (a quarantine from before this change, or a bucket without
+versioning) is "no usable record": the release is refused, and `--i-know-infected` is the override, after
+you have scanned the file offline. If a release says "no usable quarantine-reason record" for a file you
+know the trigger quarantined, someone replaced `quarantine/<key>` after it: look at the object's versions
+(`aws s3api list-object-versions --prefix quarantine/<key>`) before overriding. Only the trigger role and
+the `AvReleaseOperatorArns` can put under `quarantine/` (bucket policy), and only the operators and
+`AvAdminArns` can delete there. Staged infected files now get an `av-infected` record too.
+
+Two cases. In both, scan the file yourself first (download it, scan it with ClamAV and a second engine
+off the pipeline) and only release a file you are satisfied is clean. The release script
+`scripts/av_release.py` is a dry run unless `--apply`; the dry run prints the object's ETag, VersionId
+and size, and `--apply` needs `--version-id <that VersionId>` (it refuses if the object has been replaced
+since: scan again, dry-run again). It records who you are from `sts:GetCallerIdentity` (the `--who` text
+is kept beside it), never deletes a record, and writes an audit record `av-scan/released/<key>.json`
+(caller ARN, when, why, the VersionId(s) and ETag(s) released; earlier releases stay in its `history`)
+and sends one `av.released` alert naming the caller. The gate lets exactly that stored version through
+without a scan; any other upload of the key, identical bytes included, is a new version and is scanned,
+so the record never needs an expiry. Only `contentrepository/` keys can be released.
+
+```bash
+# (a) a file quarantined as unscannable (quarantine/<key>, review category av-unscannable):
+#     encrypted, broken, over the ClamAV limits, or timed out alone four times with a live scanner.
+S3_BUCKET=<env>-wwii-data-pipeline python scripts/av_release.py quarantine contentrepository/<slug>/<file> \
+    --why "scanned offline with <engine>, clean"          # dry run: prints ETag, VersionId, size
+S3_BUCKET=<env>-wwii-data-pipeline python scripts/av_release.py quarantine contentrepository/<slug>/<file> \
+    --why "..." --version-id <VersionId from the dry run> --apply
+#     copies that version of quarantine/<key> back to <key> (never over an existing object), reads the
+#     copy back, records its VersionId, and only then removes the quarantine copy. If the removal fails
+#     the command says what is left (the key is in place and recorded, quarantine/<key> remains): run the
+#     same command again to finish. The copy's upload event runs the gate, which passes it. The
+#     needs-review marker stays (the record of the quarantine). Over 5 GiB: copy by hand, then use (b).
+#     Only a file whose needs-review category is av-unscannable is released. One quarantined as
+#     av-infected (ClamAV found malware), or with no marker, is refused; if two engines offline prove it
+#     clean add --i-know-infected (kept in the record as i_know_infected and named in the alert).
+#     Before the quarantine copy is removed, production is read again and must still be the copy that
+#     was recorded; if not, quarantine/<key> stays, av.release_unconfirmed alerts: check, run again.
+
+# (b) a large clean file held forever by scan_budget (a ClamAV task that cannot finish it in
+#     AV_SCAN_BUDGET_S), shown by the daily av.held_too_long alert.
+S3_BUCKET=<env>-wwii-data-pipeline python scripts/av_release.py held contentrepository/<slug>/<file> \
+    --why "..." --version-id <VersionId from the dry run> --apply
+#     the held marker stays as the retry trigger; the next 15-minute drain's gate passes the released
+#     version and settles the marker, and the upload then proceeds.
+```
+
+If the `av.scanner_silent` alert fires ("no scan task has returned a canary or file verdict since <t>",
+at most once a day; every scan task also scans an EICAR canary and the drain launches a probe task when
+nothing else proves the scanner alive), the ClamAV task is not answering (check the `/ecs/<env>-wwii-av-scan` log group, the Fargate vCPU quota and the image pull):
+held files are NOT quarantined meanwhile and need no release; they are retried when the scanner is back.
+If `av.canary_failed` fires, a scan task did not call the EICAR test string infected: its signatures or
+scanner are faulty (check `clamav-sigs/` and the freshclam task); nothing it returned counts as proof of life.
+
+To scan such a file instead of releasing it, raise `AV_SCAN_BUDGET_S` in `AvScanTaskDef`
+(`cloudformation/compute.yaml`; the scan must also end before the trigger's poll window, so keep it
+under the 600 s `_AV_POLL_WINDOW_S`) and redeploy compute: the held file is retried by the drain.
+A change to the task definition does not affect running tasks.
+
+---
+
 ## Emergency Stop
 
 ```bash

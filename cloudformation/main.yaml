@@ -31,6 +31,33 @@ Parameters:
     AllowedPattern: ".+/.+"
     ConstraintDescription: REQUIRED - the ClamAV image URI (ClamAV is on for every binary object)
     Description: ECR image URI for the separate ClamAV scanning container (REQUIRED)
+  AvReleaseOperatorArns:
+    Type: CommaDelimitedList
+    Default: ''
+    AllowedPattern: '^$|^(?!.*-wwii-(av-freshclam-schedule-role|av-freshclam-task-role|av-scan-task-role|batch-execution-role|batch-instance-role|batch-job-role|batch-poller-role|batch-service-role|chatbot-role|clamp-pool-role|credit-check-role|dedup-auth-role|dedup-gate-role|dedup-ui-role|dispatcher-sfn-role|ecs-exec-role|ecs-task-role|enumerate-pending-role|github-deploy|human-gate-role|idle-backstop-reaper-role|lambda-role|mdreview-ui-role|metrics-role|nat-manager-role|nat-teardown-role|ocr-controller-role|ocr-merge-role|openserp-manager-role|openserp-updater|openserp-updater-launcher|openserp-worker-autoscaler-role|openserp-worker-task-role|price-refresh-role|s3-notif-role|s3-validation-backstop-role|scheduler-role|slack-formatter-role|trigger-role|urlreview-ui-role)$)arn:aws:iam::[0-9]{12}:(role|user)/[A-Za-z0-9+=.@_/-]+$'
+    ConstraintDescription: >-
+      comma-separated IAM role/user ARNs (arn:aws:iam::<12 digits>:role/<name>), no wildcards, and
+      not a pipeline role (any <env>-wwii-* role this repo's templates create: iam, ocr, compute, ...); or empty
+    Description: >-
+      Operators who may write AV release records (av-scan/released/) and clear AV state markers by
+      hand; passed to StorageStack. Default empty = nobody. Keep the stack's value on every deploy
+      (scripts/deploy_aws.py --av-release-operators; deploy.yml keeps the previous value). See
+      docs/current/RUNBOOK.md "Releasing an unscannable upload".
+  AvAdminArns:
+    Type: CommaDelimitedList
+    Default: ''
+    AllowedPattern: '^$|^(?!.*-wwii-(av-freshclam-schedule-role|av-freshclam-task-role|av-scan-task-role|batch-execution-role|batch-instance-role|batch-job-role|batch-poller-role|batch-service-role|chatbot-role|clamp-pool-role|credit-check-role|dedup-auth-role|dedup-gate-role|dedup-ui-role|dispatcher-sfn-role|ecs-exec-role|ecs-task-role|enumerate-pending-role|github-deploy|human-gate-role|idle-backstop-reaper-role|lambda-role|mdreview-ui-role|metrics-role|nat-manager-role|nat-teardown-role|ocr-controller-role|ocr-merge-role|openserp-manager-role|openserp-updater|openserp-updater-launcher|openserp-worker-autoscaler-role|openserp-worker-task-role|price-refresh-role|s3-notif-role|s3-validation-backstop-role|scheduler-role|slack-formatter-role|trigger-role|urlreview-ui-role)$)arn:aws:iam::[0-9]{12}:(role|user)/[A-Za-z0-9+=.@_/-]+$'
+    ConstraintDescription: >-
+      comma-separated IAM role/user ARNs (arn:aws:iam::<12 digits>:role/<name>; an SSO role includes its path), no wildcards, and
+      not a pipeline role (any <env>-wwii-* role this repo's templates create: iam, ocr, compute, ...); or empty
+    Description: >-
+      Administrators who may DELETE (s3:DeleteObject, s3:DeleteObjectVersion; never PutObject)
+      under av-scan/, to clear a stuck AV state marker or record by hand: exempt from every av-scan/
+      Deny for deletion only, so an admin cannot forge state. An IAM Identity Center role ARN
+      includes its path (arn:aws:iam::<acct>:role/aws-reserved/sso.amazonaws.com/[<region>/]AWSReservedSSO_<Permission>_<hash>;
+      aws iam list-roles --path-prefix /aws-reserved/sso.amazonaws.com/). Passed to StorageStack.
+      Default empty = nobody. Keep the stack's value on every deploy
+      (scripts/deploy_aws.py --av-admins). See docs/current/RUNBOOK.md "Releasing an unscannable upload".
   NotificationEmail:
     Type: String
     Default: ''
@@ -92,6 +119,8 @@ Resources:
       TemplateURL: !Sub https://${TemplateBucket}.s3.amazonaws.com/cloudformation/storage.yaml
       Parameters:
         EnvironmentName: !Ref EnvironmentName
+        AvReleaseOperatorArns: !Join [',', !Ref AvReleaseOperatorArns]
+        AvAdminArns: !Join [',', !Ref AvAdminArns]
         RequestArchiveExpireDays: !If [IsProd, 0, 90]
 
   IAMStack:

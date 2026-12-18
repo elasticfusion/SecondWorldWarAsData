@@ -24,7 +24,7 @@ class _ErrScanner:
 def _world(monkeypatch):
     monkeypatch.setattr(av_scan, "_acquire_drain_lock", lambda c, b: object())
     monkeypatch.setattr(av_scan, "_release_drain_lock", lambda c, b, lock: None)
-    monkeypatch.setattr(av_scan, "_list_unscanned_keys", lambda c, b: list(KEYS))
+    monkeypatch.setattr(av_scan, "_list_unscanned", lambda c, b: {k: "" for k in KEYS})
     alerts = []
     import src.utils.observe as observe
 
@@ -54,7 +54,11 @@ def test_partial_verdicts_keep_draining(monkeypatch):
     class Mixed:
         def scan(self, bucket, keys):
             return [
-                ScanResult(k, Verdict.ERROR if k.endswith("0.jpg") else Verdict.CLEAN)
+                ScanResult(
+                    k,
+                    Verdict.ERROR if k.endswith("0.jpg") else Verdict.CLEAN,
+                    etag='"e"',
+                )
                 for k in keys
             ]
 

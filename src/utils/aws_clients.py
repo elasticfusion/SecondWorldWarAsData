@@ -218,6 +218,12 @@ def s3_error_code(e: BaseException) -> str:
     return str(error.get("Code", "") or "") if isinstance(error, dict) else ""
 
 
+#: S3 codes of a failed condition (``If-Match`` / ``If-None-Match`` on a write, a copy source or a
+#: delete: 412) or of a concurrent conditional write that won (409): "the object is not the one the
+#: caller saw". The ONE list (shared_record_upload and av_scan both use it).
+PRECONDITION_CODES = ("PreconditionFailed", "412", "ConditionalRequestConflict")
+
+
 def is_s3_not_found(e: BaseException) -> bool:
     """True for an S3 "no such key" (``NoSuchKey``, ``404``, ``NotFound``): an expected
     absence. Any other error, including a non-ClientError or a ``response`` of None, is False.

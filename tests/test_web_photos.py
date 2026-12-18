@@ -982,7 +982,7 @@ class _AvS3:
     def __init__(self, present=()):
         self.objects, self.deleted, self.puts = set(present), [], {}
 
-    def delete_object(self, Bucket, Key):
+    def delete_object(self, Bucket, Key, **kw):
         self.deleted.append(Key)
         self.objects.discard(Key)
 
@@ -993,12 +993,15 @@ class _AvS3:
     def head_object(self, Bucket, Key):
         if Key not in self.objects:
             raise KeyError(Key)
+        return {"ETag": '"e1"', "ContentLength": 1}
 
 
 def _infected_result(key):
     from src.ingestion import av_scan
 
-    return av_scan.ScanResult(key, av_scan.Verdict.INFECTED, signature="Eicar-Test")
+    return av_scan.ScanResult(
+        key, av_scan.Verdict.INFECTED, signature="Eicar-Test", etag='"e1"'
+    )
 
 
 def test_an_infected_fetched_photo_is_deleted_not_quarantined(monkeypatch):
@@ -1028,7 +1031,9 @@ def test_an_infected_upload_is_still_quarantined_and_reviewed(monkeypatch):
 
     moved, reviewed = [], []
     monkeypatch.setattr(
-        av_scan, "_move_infected", lambda c, b, src, dst, sig: moved.append(dst) or True
+        av_scan,
+        "_move_infected",
+        lambda c, b, src, dst, sig, **k: moved.append(dst) or "qv1",
     )
     monkeypatch.setattr(av_scan, "_submitter_identity", lambda *a: "")
     monkeypatch.setattr(
@@ -1126,7 +1131,7 @@ def test_the_marker_is_written_before_the_delete(monkeypatch):
         def put_object(self, Bucket, Key, Body):
             order.append("mark")
 
-        def delete_object(self, Bucket, Key):
+        def delete_object(self, Bucket, Key, **kw):
             order.append("delete")
 
     monkeypatch.setattr("src.utils.observe.publish_alert", lambda *a, **k: True)
@@ -1151,7 +1156,7 @@ def test_a_failed_delete_is_said_in_the_alert(monkeypatch, caplog):
     )
 
     class _S3(_AvS3):
-        def delete_object(self, Bucket, Key):
+        def delete_object(self, Bucket, Key, **kw):
             raise RuntimeError("AccessDenied")
 
     with caplog.at_level(logging.ERROR):
@@ -1179,7 +1184,7 @@ def test_anything_not_fetched_from_the_web_is_quarantined_not_deleted(monkeypatc
 
     moved = []
     monkeypatch.setattr(
-        av_scan, "_move_infected", lambda c, b, s, d, sig: moved.append(d) or True
+        av_scan, "_move_infected", lambda c, b, s, d, sig, **k: moved.append(d) or "qv1"
     )
     monkeypatch.setattr(av_scan, "_submitter_identity", lambda *a: "")
     monkeypatch.setattr(av_scan, "reject_to_review", lambda *a, **k: None)

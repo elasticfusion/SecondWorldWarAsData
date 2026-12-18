@@ -58,16 +58,70 @@ The state-machine role (DispatcherStateMachineRole) is unchanged; it invokes the
 ListBucket makes S3 answer a GET/HEAD of a missing key with 403 instead of 404 (handlers branch on 404:
 `trigger_handler._read_manifest`/`_s3_key_missing`, `review_reject.clear_metadata_gap`).
 
+### ClamAV task roles (AvScanTaskRole, AvFreshclamTaskRole, AvFreshclamScheduleRole; `compute.yaml`, not Lambdas)
+Review round 1 (SEC M3). The scan task and the freshclam task no longer run under the shared ECS task
+role. Fixed `RoleName`s, which `storage.yaml` DataBucketPolicy names: it DENIES `s3:PutObject` /
+`DeleteObject` / `DeleteObjectVersion` on `av-scan/results/*` to every principal except the scan task
+role, and on `clamav-sigs/*` to every principal except the freshclam task role (the ECS task role, the
+trigger and operators included). Pinned by `tests/unit/test_lambda_roles.py`.
+Round 6 (S-H1) adds two more Denies (same style): `DenyAvReleasePutExceptOperators` on
+`av-scan/released/*` (every principal except the ARNs in the storage parameter `AvReleaseOperatorArns`;
+default empty = nobody) and `DenyAvStatePutExceptTrigger` on `av-scan/held/*`, `held-claim/*`,
+`oversize/*`, `blocked/*`, `infected/*` and `last_verdict.json` (every principal except the trigger role and those operators). No
+ECS task role writes any of them (grep of `ecs_entrypoint.py`, `src/`, `scripts/`).
+Round 8 (S-M2) inverts the state Deny: ONE Deny on `av-scan/*` (a new prefix is closed by default) for every
+principal except the trigger role, the scan task role and the operators; `results/*` (scan task only),
+`released/*` (operators only) and `DenyAvScanTaskWritesOutsideResults` (NotResource `results/*`: the scan
+task writes nothing else in the bucket) carve the rest. Every Deny is a PUT half and a DELETE half
+(`...DeleteExcept...AndAdmins`); the DELETE half also exempts `AvAdminArns` (default empty), so an
+administrator can delete but never put. The trigger's S3Write gains `av-scan/quarantine-reason/*`
+(`av_scan._write_quarantine_reason`; read by `scripts/av_release.py`, an operator). Grep of every writer
+under `av-scan/`: `av_scan.py` (trigger), `av_release.py` (operator), `av_entrypoint.py` (scan task,
+`results/`); `av_totals.py`, `ecs_entrypoint.py`, `phase1_handler.py`, `web_photos.py` only read. Pinned by
+`tests/unit/test_lambda_roles.py::test_every_av_scan_prefix_the_code_names_is_writable_by_exactly_its_writer`.
+
+Round 9 (M1b) adds `DenyQuarantinePutExceptTriggerAndOperators` (`s3:PutObject` on `quarantine/*`: everyone
+except the trigger role and `AvReleaseOperatorArns`; no administrator put) and
+`DenyQuarantineDeleteExceptOperatorsAndAdmins` (`DeleteObject`/`DeleteObjectVersion`: operators and
+`AvAdminArns` only; with neither listed nobody). Grep of every writer of `quarantine/` (`src/`, `scripts/`,
+`lambda_handlers/`, `ecs_entrypoint.py`, phase scripts, `web_photos`, dedup, `review_reject`, `av_scan`):
+
+| Writer | Key | Role |
+|---|---|---|
+| `av_scan._quarantine` (upload gate, held-retry quarantine) | `quarantine/<key>` | trigger |
+| `av_scan._move_infected` (drain, unscanned/ -> quarantine/) via `_ensure_prefix` | `quarantine/<key>`, `quarantine/.keep` | trigger (the drain runs in the trigger Lambda; the scan task writes only `av-scan/results/`) |
+| `av_scan.freeze_submitter` | `quarantine/frozen/<identity>.json` | trigger |
+| `av_release.py` | deletes `quarantine/<key>` after a release | operator |
+
+No ECS task role, OCR/Batch role or other Lambda writes `quarantine/` (`s3_validation_backstop` /
+`record_quarantine` tag in place under `output/`; `source_retrieval`, `shared_record_upload`,
+`review_reject` use other prefixes), so no exception beyond the trigger was needed. Pinned by
+`tests/unit/test_lambda_roles.py::test_quarantine_put_is_the_trigger_and_the_operators_only`,
+`::test_quarantine_delete_is_the_operators_and_admins_only` and
+`::test_the_quarantine_denies_cover_only_quarantine_and_no_prefix_a_task_writes`.
+
+| Role | Actions | Resources | Evidence |
+|---|---|---|---|
+| AvScanTaskRole | s3:GetObject | B/contentrepository/*, B/unscanned/*, B/clamav-sigs/* | `av_entrypoint._download_scanned` / `_size_of` (HEAD needs GetObject) / `_sync_signatures_from_s3` |
+| AvScanTaskRole | s3:ListBucket | B (no prefix condition: 404 semantics) | the signature sync lists `clamav-sigs/` |
+| AvScanTaskRole | s3:PutObject | B/av-scan/results/* | `av_entrypoint._put_result` |
+| AvFreshclamTaskRole | s3:PutObject, s3:AbortMultipartUpload | B/clamav-sigs/* | `av_entrypoint._freshclam` upload_file (multipart above 8 MB) |
+| AvFreshclamTaskRole | sns:Publish | phase2-complete | `_freshclam_fail` -> observe_error |
+| AvFreshclamScheduleRole (trust events.amazonaws.com) | ecs:RunTask | task-definition/<env>-wwii-av-freshclam:* , condition ecs:cluster = the pipeline cluster | `AvFreshclamSchedule` target `RoleArn` (round 2: it used the ECS task role, which EventBridge cannot assume) |
+| AvFreshclamScheduleRole | iam:PassRole | AvFreshclamTaskRole, the ECS execution role; PassedToService ecs-tasks.amazonaws.com | RunTask passes the task and execution roles |
+
 ### trigger (TriggerRole)
 | Actions | Resources | Evidence |
 |---|---|---|
 | s3:GetObject | B/{contentrepository,ocr-output,manifests,needs-review,unscanned,quarantine,av-scan,output,person_photos,award_sources,artifacts,find-pages,link-lists,corpus-links}/*, B/dedup/review_status.json (find-pages, link-lists, corpus-links added 2026-12-11: `av_scan._copy_verified` reads a promoted copy back) | `trigger_handler._read_manifest`, `_parse_key`/get_object (l.239,255), `_dedup_review_complete` (l.2030), `_queue_parsed` head_object on output/content (l.3516), `av_scan` head/get (l.151, 959), `book_metadata.existing` |
 | s3:ListBucket | B | `av_scan._list_unscanned_keys` (l.743), 404 semantics above |
-| s3:PutObject | contentrepository, ocr-output, manifests, needs-review, unscanned, quarantine, av-scan; **UNCERTAIN breadth** output/*, person_photos, award_sources, artifacts | `.structured` marker (l.1247), `manifests/pending.json` (l.2433), `review_reject.reject_to_review` (needs-review), `av_scan._quarantine/_move_key/_ensure_prefix/.scan-lock`; promote copies unscanned/<prod> to its production key (any binary landing zone) |
-| s3:DeleteObject | contentrepository, ocr-output, needs-review, unscanned, av-scan, output/{photos,maps,images}, person_photos, award_sources, artifacts | `av_scan._quarantine` / `_move_key` (copy then delete), `_delete_infected` (FETCHED_PREFIXES), `clear_metadata_gap`, `ocr_chunk_manifest` conditional delete, `.scan-lock` release |
+| s3:PutObject | contentrepository, ocr-output, manifests, needs-review, unscanned, quarantine, av-scan/{blocked,held,held-claim,oversize,infected}/* and av-scan/last_verdict.json (round 6: no longer all of av-scan/*; not results/, not released/); **UNCERTAIN breadth** output/*, person_photos, award_sources, artifacts | `.structured` marker (l.1247), `manifests/pending.json` (l.2433), `review_reject.reject_to_review` (needs-review), `av_scan._quarantine/_move_key/_ensure_prefix/.scan-lock`; promote copies unscanned/<prod> to its production key (any binary landing zone) |
+| s3:DeleteObject | contentrepository, ocr-output, needs-review, unscanned, av-scan/{blocked,held,held-claim}/*, output/{photos,maps,images}, person_photos, award_sources, artifacts | `av_scan._quarantine` / `_move_key` (copy then delete), `_delete_infected` (FETCHED_PREFIXES), `clear_metadata_gap`, `ocr_chunk_manifest` conditional delete, `.scan-lock` release |
+| (no object tagging) | - | review round 1 (2026-12): the blocked-upload state is a marker object `av-scan/blocked/<key>.json` naming the blocked object's ETag, under the `av-scan/*` Get/Put/Delete grants above (`av_scan._block_in_place`, `refuse_blocked`, `retry_blocked_uploads`); the held-upload retry markers are `av-scan/held/<key>.json` (`hold_for_retry`, `take_held`). PutObjectTagging replaced the whole tag set and wiped other writers' tags (e.g. archive=cold), so the tag grants were removed |
 | dynamodb Get/Put/Update/DeleteItem, Scan on T (Deny rounds#,reclock#,pull#,pullscan#,copynote# writes) | T | locks/claims (l.158-430, 693, 1137-1288), stop reports (l.1490-1669), pending queue (`pending_queue`, `ddb_scan.scan_prefix`), spot ladder, credit holds (`credit_hold`), `job_queue`, `task_marker`, `doc_lifecycle` |
 | secretsmanager:GetSecretValue | secret `<env>-wwii-pipeline/grok-api-key-??????` | `_grok_api_key` (l.264-272), env SECRETS_ID |
 | sns:Publish | phase2-complete | `_alert_anomaly` (l.954), `_notify_launch` (l.3385,3440), `review_reject`, `av_scan` freeze alert, `observe` |
+| iam:PassRole (AvScanTaskRole) | the ClamAV scan task's own role, `iam:PassedToService` = ecs-tasks | `_ecs_run` of AV_SCAN_TASK_DEF: the scan task no longer runs under the shared ECS task role |
 | ecs:RunTask | task-definition/<env>-wwii-{phase0-convert,phase0-video,phase1-parse,phase2-extract,phase3-enrich,av-scan}:*; condition ecs:cluster = pipeline | `_ecs_run` (l.3225); env PHASE*_TASK_DEF, AV_SCAN_TASK_DEF |
 | ecs:ListTasks | *(region) (API takes no resource) | l.2220, 2318, 2799, 3421, 3578 |
 | iam:PassRole | ECSTaskRole, ECSTaskExecutionRole; PassedToService ecs-tasks | RunTask of the task defs |

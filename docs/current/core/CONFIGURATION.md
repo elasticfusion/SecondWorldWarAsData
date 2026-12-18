@@ -444,6 +444,27 @@ aws:
 
 ---
 
+## Antivirus scan (`av`)
+
+```yaml
+av:
+  max_parallel_scans: 4   # ClamAV scan tasks launched at once
+  held_retry_max_tasks: 8 # most scan tasks one drain's held-upload retry launches (default 8)
+```
+
+Read by the trigger Lambda (`trigger_handler._make_av_scanner`, via `_trigger_config`) and passed to
+`EcsClamavScanner`. Code default 4 (`av_scan.AV_MAX_PARALLEL_SCANS`); a value that is not a whole
+number >= 1 means 4. Each scan task is a Fargate task that shares the account's vCPU quota with the
+phase tasks; the keys of chunks beyond the cap are scanned in later waves, or held and retried by the
+15-minute drain when the invocation has no time left (never dropped). `held_retry_max_tasks`
+(code default 8, `trigger_handler._AV_HELD_RETRY_TASKS`; a whole number below 2 is raised to 2 (one task is
+always kept for the together unit, so 1 would starve the alone-held files); anything that is not a whole number means 8) bounds the ClamAV tasks ONE drain's held-upload retry launches: a held file that keeps timing out
+is retried alone (one task), the rest together, the longest-held first; what does not fit waits for
+the next drain. See
+`docs/current/dataquality/AV_SCANNING_DESIGN.md`, "Round 3".
+
+---
+
 ## Prompt Templates
 
 Extraction prompts are loaded from YAML files in `prompts/` (34 files, listed in `PROMPT_REFERENCE.md`). Search query templates are in `search_queries/` (8 files). Missing files cause a hard build failure (validated by `deploy_all.sh`).

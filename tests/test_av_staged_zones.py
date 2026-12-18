@@ -22,14 +22,18 @@ class FakeS3:
     def put_object(self, Bucket, Key, Body=b""):
         self.objs[Key] = Body
 
-    def copy_object(self, Bucket, CopySource, Key):
+    def copy_object(self, Bucket, CopySource, Key, **extra):
         self.objs[Key] = self.objs[CopySource["Key"]]
 
-    def delete_object(self, Bucket, Key):
+    def delete_object(self, Bucket, Key, **extra):
         self.objs.pop(Key, None)
 
-    def head_object(self, Bucket, Key):
-        return {"Metadata": {}, "ContentLength": len(self.objs.get(Key, b""))}
+    def head_object(self, Bucket, Key, **kw):
+        return {
+            "Metadata": {},
+            "ContentLength": len(self.objs.get(Key, b"")),
+            "ETag": '"e1"',  # every object of these fakes has it; the scanner reports it
+        }
 
 
 class MockScanner:
@@ -43,7 +47,10 @@ class MockScanner:
                 if tag in k:
                     out.append(
                         ScanResult(
-                            k, v, signature="Eicar" if v is Verdict.INFECTED else ""
+                            k,
+                            v,
+                            signature="Eicar" if v is Verdict.INFECTED else "",
+                            etag='"e1"',
                         )
                     )
                     break
@@ -132,7 +139,7 @@ def test_traversal_staged_key_rejected():
     s3 = FakeS3()
     s3.objs["unscanned/../output/evil.jpg"] = b"x"
     s3.objs["unscanned/output/ok.jpg"] = b"x"
-    out = scan_staged_binaries(
+    scan_staged_binaries(
         s3,
         "b",
         list(s3.objs),
@@ -159,20 +166,21 @@ class IdentityS3:
     def put_object(self, Bucket, Key, Body=b""):
         self.objs[Key] = Body
 
-    def copy_object(self, Bucket, CopySource, Key):
+    def copy_object(self, Bucket, CopySource, Key, **extra):
         self.objs[Key] = self.objs[CopySource["Key"]]
         self.meta[Key] = self.meta.get(CopySource["Key"], {})
 
-    def delete_object(self, Bucket, Key):
+    def delete_object(self, Bucket, Key, **extra):
         self.objs.pop(Key, None)
         self.meta.pop(Key, None)
 
-    def head_object(self, Bucket, Key):
+    def head_object(self, Bucket, Key, **kw):
         if Key not in self.objs:
             return {"Metadata": {}}  # deleted -> no identity (the bug would hit this)
         return {
             "Metadata": self.meta.get(Key, {}),
             "ContentLength": len(self.objs[Key]),
+            "ETag": '"e1"',
         }
 
 

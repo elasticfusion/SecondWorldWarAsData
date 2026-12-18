@@ -11,7 +11,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-from src.utils.observe import observe, observe_warn  # noqa: E402
+from src.utils.observe import observe, observe_warn, observe_warn_counted  # noqa: E402
 from src.utils.config import get_aws_region  # noqa: E402
 
 logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
@@ -72,15 +72,36 @@ def handler(event, _context):
 
             # Download to temp dir for local parsing
             with tempfile.TemporaryDirectory() as tmpdir:
-                _download_book(storage, book_name, Path(tmpdir))
+                skipped = _download_book(storage, book_name, Path(tmpdir))
                 _run_parse(Path(tmpdir), book_name, storage)
 
             results["processed"] += 1
+            if isinstance(skipped, int) and skipped:
+                _say_partial(results, book_name, skipped)
         except Exception as e:
             logger.error("Failed to parse %s: %s", key, e)
             results["failed"] += 1
 
     return results
+
+
+def _say_partial(results: dict, book_name: str, held: int) -> None:
+    """The book was parsed WITHOUT ``held`` file(s) the AV gate holds back (not known clean, or
+    blocked): say so in the result and in a counted warning, so a partial parse is never read as a
+    complete one."""
+    results["held"] = results.get("held", 0) + held
+    results["partial"] = f"partial parse, {results['held']} held"
+    observe_warn_counted(
+        "phase1",
+        "partial_parse",
+        key=(book_name,),
+        every=1,
+        book=book_name,
+        held=held,
+        note=f"{book_name} was parsed without {held} file(s) the AV gate holds back (held or "
+        "blocked: see the av.upload_refused lines). Re-run Phase 1 for the book once the 15-minute "
+        "AV drain has cleared them",
+    )
 
 
 def _extract_s3_records(event: dict) -> list[tuple[str, str]]:
@@ -90,19 +111,22 @@ def _extract_s3_records(event: dict) -> list[tuple[str, str]]:
     return extract_s3_records(event)
 
 
-def _download_book(storage, book_name: str, tmpdir: Path) -> None:
+def _download_book(storage, book_name: str, tmpdir: Path) -> int:
     """Download all content files for a book to local temp dir.
 
     ``path`` is a FULL S3 key from storage.list_files and may contain ``..``.
     Each resolved destination MUST stay under ``tmpdir`` or it is skipped with a
     loud OBSERV phase1.path_traversal_blocked (never write outside tmpdir).
+    Returns how many files the AV gate refused (held or blocked), which were not downloaded.
     """
     tmp_root = tmpdir.resolve()
     prefix = f"contentrepository/{book_name}"
+    from src.ingestion.av_scan import refuse_blocked
+
+    contained = []
     for path in storage.list_files(prefix, "*"):
-        local = tmpdir / path
-        resolved = local.resolve()
-        # Containment check BEFORE any read/write. is_relative_to (3.9+).
+        resolved = (tmpdir / path).resolve()
+        # Containment check BEFORE any read/write (and before any S3 lookup). is_relative_to 3.9+.
         if resolved != tmp_root and not resolved.is_relative_to(tmp_root):
             observe(
                 "phase1",
@@ -113,9 +137,23 @@ def _download_book(storage, book_name: str, tmpdir: Path) -> None:
                 resolved=resolved,
             )
             continue
+        contained.append(path)
+    # an upload whose AV quarantine move failed is never parsed (the ONE check, av_scan)
+    # (a marker that cannot be read raises, alerted: Phase 1 fails rather than parse zero files)
+    allowed = refuse_blocked(
+        storage.s3,
+        storage.bucket,
+        contained,
+        then="Phase 1 for this book fails and is not recorded as parsed (zero files are NOT "
+        "parsed silently); fix the Phase 1 role's s3:ListBucket on the bucket and s3:GetObject "
+        "on av-scan/blocked/, then re-run Phase 1",
+    )
+    for path in allowed:
+        local = tmpdir / path
         data = storage.read_bytes(path)
         local.parent.mkdir(parents=True, exist_ok=True)
         local.write_bytes(data)
+    return len(contained) - len(allowed)
 
 
 def _run_parse(tmpdir: Path, book_name: str, storage) -> None:
