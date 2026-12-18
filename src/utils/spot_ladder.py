@@ -22,12 +22,13 @@ reclaim count.
 
 from __future__ import annotations
 
+import random
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Union
 
 from src.utils.fargate_prices import Rates
-from src.utils.observe import observe_error
+from src.utils.observe import observe, observe_error
 from src.utils.record_lock import condition_failed
 
 ONDEMAND = "ondemand"
@@ -35,8 +36,23 @@ SPOT = "FARGATE_SPOT"
 FARGATE = "FARGATE"
 STATE_TTL_DAYS = 30
 CLIMB_TRIES = (
-    5  # reads+conditional writes of one reclaim before it gives up (and alerts)
+    8  # reads+conditional writes of one reclaim before it gives up (and alerts)
 )
+# Between lost conditional writes: full-jitter exponential backoff (AWS guidance for optimistic
+# concurrency), so concurrent stops of one book stop colliding in lock-step. Worst case over all
+# tries is about 2.5 s, well inside the stop handler's time.
+CLIMB_BACKOFF_BASE_S = 0.02
+CLIMB_BACKOFF_CAP_S = 0.64
+_sleep = time.sleep  # patched in tests
+
+
+def _backoff(attempt: int) -> None:
+    """Sleep a random time in [0, min(cap, base * 2**attempt)] after a lost write."""
+    _sleep(
+        random.uniform(0, min(CLIMB_BACKOFF_CAP_S, CLIMB_BACKOFF_BASE_S * (2**attempt)))
+    )
+
+
 RECENT_TASKS = (
     10  # reclaims already counted: a retried report of any of them is not counted again
 )
@@ -213,12 +229,24 @@ def record_reclaim(
     Idempotent per ``task_id`` (the last RECENT_TASKS are kept): a retried report of a stop does
     not climb twice, even if other reclaims of the book were recorded in between.
     """
-    for _ in range(CLIMB_TRIES):
+    for attempt in range(CLIMB_TRIES):
+        if attempt:
+            _backoff(attempt)
         found = get_state(table, family, book)
         if found and task_id and task_id in found.get("recent_tasks", []):
             return found
         state = _climbed(found, task_id, task_cpu, task_mem, rates, max_fraction, base)
         if _put_if_unchanged(table, family, book, state, found):
+            if attempt:
+                # info line, not an alert: shows contention before it ever ends in a give-up
+                observe(
+                    "spot_ladder",
+                    "reclaim_contended",
+                    status="ok",
+                    family=family,
+                    book=book or "all",
+                    tries=attempt + 1,
+                )
             return state
     observe_error(
         "spot_ladder",
