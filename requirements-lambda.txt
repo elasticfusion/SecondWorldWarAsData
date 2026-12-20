@@ -15,7 +15,7 @@ beautifulsoup4
 soupsieve==4.1
 html5lib==1.1
 html2text
-pypdf>=4.0.0
+pypdf>=7.4.1
 # boto3/botocore are PACKAGED (the Lambda runtime's bundled copy is older and need not know the
 # S3 conditional delete the AV gate and the drain lock make: delete_object(IfMatch=...), added to
 # botocore in 1.40/2025-09). Without the pin the trigger would raise ParamValidationError on every
