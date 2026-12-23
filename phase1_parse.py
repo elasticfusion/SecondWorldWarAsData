@@ -86,6 +86,9 @@ def _paragraph_dict(p) -> dict:
         ),
         "section_id": p.section_id,
         "source_file": p.source_file,
+        **(
+            {"page_numbers": p.page_numbers} if getattr(p, "page_numbers", None) else {}
+        ),
         **({"is_quote": True} if p.is_quote else {}),
         **({"quote_attribution": p.quote_attribution} if p.quote_attribution else {}),
         **(

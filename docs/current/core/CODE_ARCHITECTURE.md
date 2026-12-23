@@ -301,6 +301,7 @@ class Paragraph:
     page_number: Optional[int]
     translated_from: Optional[str]   # Phase 0 translation provenance, set by the parser (Footnote has it too)
     page_end: Optional[int]
+    page_numbers: Optional[List[int]]  # every page a rejoined paragraph spans (paragraph_join)
     section_id: str
     source_file: str
     is_quote: bool
