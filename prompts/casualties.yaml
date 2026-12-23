@@ -32,6 +32,7 @@ schema: |
           "total": {"value": 175, "qualifier": "exact"}
         },
         "date_string": "1944-07-11",
+        "original_text": "The 2nd Division lost 45 killed, 120 wounded and 10 missing in the assault on Hill 192",
         "impacted_organizations": [
           {"name": "2nd Infantry Division", "PeopleGroupID": "<COPY from Available entities > Organizations, or null>", "nationality": "USA", "role": "attacking_force"}
         ],
@@ -40,6 +41,22 @@ schema: |
         ],
         "impacted_places": [{"name": "Hill 192", "PlaceID": "<COPY from Available entities > Places, or null>"}],
         "impacted_equipment": [{"name": "M4 Sherman", "EquipmentID": "<COPY from Available entities > Equipment, or null>", "relation": "causative"}]
+      },
+      {
+        "type": "pow",
+        "side": "axis",
+        "nationality": "DEU",
+        "description": "Garrison of 200 men taken prisoner",
+        "count": {"captured": {"value": 200, "qualifier": "exact"}},
+        "date_string": "1944-06-12",
+        "original_text": "The garrison of 200 men surrendered to the 2nd Battalion",
+        "impacted_organizations": [
+          {"name": "the surrendering garrison", "PeopleGroupID": "<COPY from Available entities > Organizations, or null>", "nationality": "DEU", "role": "captured"},
+          {"name": "2nd Battalion", "PeopleGroupID": "<COPY from Available entities > Organizations, or null>", "nationality": "USA", "role": "captor"}
+        ],
+        "impacted_people": [],
+        "impacted_places": [],
+        "impacted_equipment": []
       },
       {
         "type": "non_battle",
@@ -92,7 +109,21 @@ rules:
     (e.g. "200 Americans were killed as compared to 400 Germans"), emit TWO separate records —
     one (nationality "USA", side "allied", killed 200) and one (nationality "DEU", side "axis",
     killed 400) — never combine opposing losses into one record.
-  - POW entries MUST include both "captured" (the prisoners) and "captor" (who captured them) organizations
+  - >-
+    PRISONERS OF WAR ARE THEIR OWN RECORD, never part of a casualty record. Men taken prisoner,
+    captured or surrendered ("took 100 prisoners", "the garrison surrendered", "200 were
+    captured") are a record of type "pow" whose count is {"captured": {"value": N, "qualifier":
+    ...}} - the number of prisoners - with side and nationality of the men who were captured. Put
+    no prisoners in killed, wounded, missing or total, and give a pow record no total. If one
+    passage gives both losses and prisoners ("300 killed and 100 captured"), emit TWO records: a
+    casualties record (killed 300) and a pow record (captured 100).
+  - POW entries MUST include both "captured" (the prisoners) and "captor" (who captured them) organizations; name an organization only when the text does, otherwise leave its list empty
+  - >-
+    original_text is REQUIRED on every record, not only non-battle ones: the VERBATIM sentence
+    (or the shortest verbatim passage) the facts come from, copied exactly from the sub-event
+    text. Never paraphrase it, never write a summary, and never leave it out. When the facts are
+    spread over several sentences or a table row, copy the one verbatim sentence or row that
+    carries the main number.
   - Country codes use ISO 3166-1 alpha-3
   - If no casualties found for a sub-event, return empty array for that key
   - |

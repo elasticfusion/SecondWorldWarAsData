@@ -33,6 +33,7 @@ involves, so it is queryable by who/where/when rather than only as free text.
   "type": "casualties|killed|wounded|pow|missing|non_battle (free-form)",
   "cause": "combat|weather_exposure|disease|accident|other|null",
   "side": "allied|axis|civilian|unknown",
+  "nationality": "USA|DEU|... ISO 3166-1 alpha-3 of who SUFFERED it, or absent",
   "description": "...",
   "original_text": "exact quote from source",
   "PersonID": "01ULID...|null",
@@ -62,6 +63,17 @@ involves, so it is queryable by who/where/when rather than only as free text.
 ### Field notes
 - **`type`** — free-form string (`killed`/`wounded`/`pow`/`missing`/`non_battle`/
   `casualties`, …).
+- **Prisoners of war are their own record** (owner 2026-12-16): `type: pow`, `count.captured` =
+  the prisoners, organizations with roles `captured` and `captor`, and no `total` (prisoners
+  never add to a casualty total). Losses and prisoners in one passage are two records. A record
+  Grok typed `casualties` whose only stated count is `captured` becomes `pow`
+  (`_classify_pow`, logged as `casualties.pow_type_derived`).
+- **`count`** entries are `{value, qualifier}` as the prompt asks. Until 2026-12-16 the reader
+  turned that shape into 0 / unknown, so every casualty stored before then has zero counts (dev: 92 of 92 records; rebuilt from Grok's cached answers with the fix, 63 have counts, 91 a nationality, 14 are `pow`): they
+  are re-extracted (the cached answers hold the numbers; the prompt's text changed, so it is a
+  new request). The re-extraction mints new `CasualtyID`s: the old `casualties_<id>.json` files of a
+  re-extracted book are cleared first (the reset script), or duplicates remain.
+- **`original_text`** is required by the prompt on every record (Grok left it out of 12 of 86).
 - **`cause`** — enum `combat | weather_exposure | disease | accident | other`; validated
   against `_VALID_CAUSES`, unknown values dropped.
 - **`side`** — enum `allied | axis | civilian | unknown` (who suffered); validated against
