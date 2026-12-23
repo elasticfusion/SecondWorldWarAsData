@@ -166,7 +166,9 @@ def test_a_legacy_enriched_record_is_asked_of_the_missing_source_only():
     cunningham = {
         "name": "Andrew B. Cunningham",
         "enrichment_status": "enriched",
-        "biographical_profile": {"biography_sources": [{"source": "Wikipedia"}]},
+        "biographical_profile": {
+            "biography_sources": [{"source": "Wikipedia", "values": {"rank": "x"}}]
+        },
     }
     assert _pages(bs.sources_to_ask(cunningham)) == ["Grokipedia"]
 
@@ -232,7 +234,9 @@ def test_only_the_due_source_is_asked(monkeypatch, no_extras):
     person = {
         "name": "Andrew B. Cunningham",
         "enrichment_status": "enriched",
-        "biographical_profile": {"biography_sources": [{"source": "Wikipedia"}]},
+        "biographical_profile": {
+            "biography_sources": [{"source": "Wikipedia", "values": {"rank": "x"}}]
+        },
     }
     assert eb.enrich_person_from_sources(person, object())
     assert asked == ["G"]
@@ -520,3 +524,123 @@ def test_abbreviations_are_not_lookup_names_and_unknown_kinds_create_nothing(
         eb._affiliation_group_file(odd, {}, tmp_path, {"name": "A"}) is None
         and not made
     )
+
+
+# ---- a source answered by the first extraction prompt is asked once more ---------------------------
+
+
+def test_an_entry_without_its_whole_answer_is_asked_again():
+    """Owner 2026-12-16 ("include all biography/people related fixes"): every stored entry before
+    people 2.34 lacks ``values`` - it was extracted by a prompt that asked for no non-US ranks /
+    units / schools and no group affiliations (Cunningham). Each such source is due once more.
+    """
+    legacy = {
+        "enrichment_status": "enriched",
+        "biographical_profile": {
+            "biography_sources": [{"source": "Grokipedia"}, {"source": "Wikipedia"}]
+        },
+    }
+    assert _pages(bs.sources_to_ask(legacy)) == ["Grokipedia", "Wikipedia"]
+    recorded = {
+        "enrichment_status": "enriched",
+        "biographical_profile": {
+            "biography_sources": [
+                {"source": "Grokipedia", "values": {"rank": "x"}},
+                {"source": "Wikipedia", "values": {"rank": "x"}},
+            ]
+        },
+    }
+    assert _pages(bs.sources_to_ask(recorded)) == []
+
+
+def test_a_source_asked_again_keeps_its_credit_and_does_not_differ_from_itself():
+    profile = {
+        "birth_place": "Rathmines, Dublin",
+        "biography_sources": [
+            {
+                "source": "Wikipedia",
+                "page": "https://en.wikipedia.org/wiki/A",
+                "fields_sourced": ["birth_place", "birth_date"],
+            }
+        ],
+    }
+    before = json.loads(json.dumps(profile))
+    values = {"birth_place": "Dublin", "ranks": [{"rank": "Admiral of the Fleet"}]}
+    profile["ranks"] = values["ranks"]  # what the merge fills
+    entry = bs.source_entry(
+        before, profile, "Wikipedia", {"page": "https://en.wikipedia.org/wiki/A"}, values,
+        ["birth_place"],
+    )  # fmt: skip
+    assert "differs_from" not in entry  # a re-extraction is not a disagreement
+    bs.put_entry(profile, entry)
+    [only] = profile["biography_sources"]  # replaced, not added
+    assert only["values"] == values
+    # birth_place / birth_date were set by the replaced entry: still credited to Wikipedia
+    assert set(only["fields_set"]) == {"birth_place", "birth_date", "ranks"}
+
+
+def test_a_source_asked_again_still_differs_from_another_source():
+    before = {
+        "birth_place": "Mannheim",
+        "biography_sources": [
+            {"source": "Grokipedia", "page": "g", "fields_set": ["birth_place"]},
+            {"source": "Wikipedia", "page": "w"},
+        ],
+    }
+    entry = bs.source_entry(
+        before,
+        before,
+        "Wikipedia",
+        {"page": "w"},
+        {"birth_place": "Munich"},
+        ["birth_place"],
+    )
+    assert entry["differs_from"] == {"birth_place": "Grokipedia"}
+
+
+def test_a_replaced_entry_keeps_its_place_so_credit_does_not_move():
+    # two legacy entries both list birth_date; only Grokipedia is asked again: it stays first
+    profile = {
+        "biography_sources": [
+            {"source": "Grokipedia", "page": "g", "fields_sourced": ["birth_date"]},
+            {"source": "Wikipedia", "page": "w", "fields_sourced": ["birth_date"]},
+        ]
+    }
+    bs.put_entry(
+        profile,
+        {
+            "source": "Grokipedia",
+            "page": "g",
+            "values": {"birth_date": "x"},
+            "fields_set": [],
+        },
+    )
+    assert [s["source"] for s in profile["biography_sources"]] == [
+        "Grokipedia",
+        "Wikipedia",
+    ]
+    assert bs._first_setter(profile, "birth_date") == "Grokipedia"
+
+
+def test_a_re_ask_that_finds_nothing_leaves_the_entry_and_is_not_asked_again(
+    monkeypatch,
+):
+    from src.enrichment import enrichment_gate
+
+    monkeypatch.setattr(enrichment_gate, "should_re_search", lambda d: False)
+    today = utc_today_iso()
+    person = {
+        "enrichment_status": "enriched",
+        "biographical_profile": {
+            "biography_sources": [{"source": "Wikipedia", "page": "w"}],
+            "biography_lookups": {
+                "Wikipedia": {"asked_at": today, "result": "not_found"}
+            },
+        },
+    }
+    assert "Wikipedia" not in bs.sources_to_ask(
+        person
+    )  # the lookup, not the legacy rule, decides
+    assert person["biographical_profile"]["biography_sources"] == [
+        {"source": "Wikipedia", "page": "w"}
+    ]
